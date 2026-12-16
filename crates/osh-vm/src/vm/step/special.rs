@@ -366,23 +366,46 @@ pub(crate) fn step_for_in_next(
         Some(mut vals) => {
             let policy = state.policy.clone();
             let first_v = vals.remove(0);
-            state.scopes.set_var(
-                var,
-                osh_state::Value::Scalar(first_v),
-                osh_hir::AssignScope::Default,
-                &policy,
-            )?;
+            assign_for_var(state, var, first_v, &policy)?;
             for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
-                state.scopes.set_var(
-                    ev_sym,
-                    osh_state::Value::Scalar(ev_val),
-                    osh_hir::AssignScope::Default,
-                    &policy,
-                )?;
+                assign_for_var(state, ev_sym, ev_val, &policy)?;
             }
         }
         None => frame.pc = exit_pc as usize,
     }
+    Ok(())
+}
+
+fn assign_for_var(
+    state: &mut ShellState,
+    var: osh_core::Symbol,
+    val: SmallBytes,
+    policy: &osh_core::SemanticsPolicy,
+) -> Result<(), VmError> {
+    if let Some(name) = state.interner.try_resolve(var)
+        && !name.is_empty()
+        && name.iter().all(u8::is_ascii_digit)
+        && let Ok(s) = std::str::from_utf8(name)
+        && let Ok(n) = s.parse::<usize>()
+    {
+        if n == 0 {
+            state.arg0 = val;
+        } else {
+            let mut params = state.scopes.positional_params().to_vec();
+            if params.len() < n {
+                params.resize(n, SmallBytes::empty());
+            }
+            params[n - 1] = val;
+            state.scopes.set_positional_params(params);
+        }
+        return Ok(());
+    }
+    state.scopes.set_var(
+        var,
+        osh_state::Value::Scalar(val),
+        osh_hir::AssignScope::Default,
+        policy,
+    )?;
     Ok(())
 }
 

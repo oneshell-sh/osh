@@ -26,7 +26,7 @@ pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize) -> bool 
         }
     }
     match raw.get(i).copied() {
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' => true,
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => true,
         Some(b'*' | b'@') if saw_hash => true,
         _ => false,
     }
@@ -83,6 +83,21 @@ pub(crate) fn parse_unbraced_zsh_prefixed_param(
     let (target, end) = match raw[i] {
         b'*' => (ParamTarget::Special(SpecialParam::AllStar), i + 1),
         b'@' => (ParamTarget::Special(SpecialParam::AllAt), i + 1),
+        b if b.is_ascii_digit() => {
+            let num_start = i;
+            while i < raw.len() && raw[i].is_ascii_digit() {
+                i += 1;
+            }
+            let n = std::str::from_utf8(&raw[num_start..i])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if n == 0 {
+                (ParamTarget::Special(SpecialParam::Arg0), i)
+            } else {
+                (ParamTarget::Positional(n), i)
+            }
+        }
         _ => {
             let name_start = i;
             while i < raw.len() && (raw[i].is_ascii_alphanumeric() || raw[i] == b'_') {

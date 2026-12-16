@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::util::{is_valid_ident, write_stderr};
 
-type OptEntry = (Vec<u8>, Option<SmallBytes>);
+type OptEntry = (Vec<u8>, Option<SmallBytes>, bool);
 type ArrayResults = FxHashMap<SmallBytes, Vec<OptEntry>>;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -55,7 +55,7 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
 
     while idx < args.len() {
         let b = args[idx].as_bytes();
-        if b == b"--" {
+        if b == b"--" || b == b"-" {
             idx += 1;
             break;
         }
@@ -127,8 +127,12 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
     let mut pi = 0usize;
     while pi < params.len() {
         let arg = params[pi].as_bytes();
-        if arg == b"--" {
-            remaining.extend_from_slice(&params[pi..]);
+        if arg == b"--" || arg == b"-" {
+            if flags.keep_unknown {
+                remaining.extend_from_slice(&params[pi..]);
+            } else {
+                remaining.extend_from_slice(&params[pi + 1..]);
+            }
             break;
         }
         if arg.len() < 2 || arg[0] != b'-' {
@@ -197,8 +201,8 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
         }
 
         // 2. Try short single-character clustered options (`-ab`, `-abval`).
-        if !arg.starts_with(b"--")
-            && let Some(consumed_next) = try_match_short_cluster(
+        if !arg.starts_with(b"--") {
+            match try_match_short_cluster(
                 arg,
                 params.get(pi + 1),
                 &specs,
@@ -206,17 +210,21 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
                 &mut array_results,
                 &mut assoc_results,
                 world,
-            )?
-        {
-            pi += if consumed_next { 2 } else { 1 };
-            continue;
+            )? {
+                ClusterMatch::Matched(consumed_next) => {
+                    pi += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                ClusterMatch::FatalError => return Ok(ExitStatus::FAILURE),
+                ClusterMatch::NotMatched => {}
+            }
         }
 
         if flags.fail_unknown {
             write_stderr(
                 world,
                 "zparseopts",
-                &format!("unrecognized option: {}", String::from_utf8_lossy(arg)),
+                &format!("bad option: {}", String::from_utf8_lossy(arg)),
             );
             return Ok(ExitStatus::FAILURE);
         }
@@ -253,50 +261,62 @@ fn parse_opt_spec(raw: &[u8]) -> Option<OptSpec> {
     if raw.is_empty() {
         return None;
     }
-    let (head, target_array) = match raw.iter().position(|&b| b == b'=') {
-        Some(eq) => (
-            &raw[..eq],
-            (!raw[eq + 1..].is_empty()).then(|| SmallBytes::from_slice(&raw[eq + 1..])),
-        ),
-        None => (raw, None),
-    };
-    if head.is_empty() {
+    let mut name = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'\\' && i + 1 < raw.len() {
+            name.push(raw[i + 1]);
+            i += 2;
+            continue;
+        }
+        // First byte of a spec is always literal (e.g. `+`, `:`, `=`, `\`).
+        if i > 0 && matches!(b, b':' | b'+' | b'=') {
+            break;
+        }
+        name.push(b);
+        i += 1;
+    }
+    if name.is_empty() {
         return None;
     }
 
-    let mut slice = head;
+    let mut rest = &raw[i..];
     let mut accumulate = false;
-    if let Some(stripped) = slice.strip_suffix(b"+") {
+    let mut arg_mode = ArgMode::None;
+    let mut target_array = None;
+
+    if let Some(after) = rest.strip_prefix(b"+") {
         accumulate = true;
-        slice = stripped;
+        rest = after;
     }
-    let arg_mode = if let Some(stripped) = slice.strip_suffix(b"::") {
-        slice = stripped;
-        ArgMode::Optional
-    } else if let Some(stripped) = slice.strip_suffix(b":-") {
-        slice = stripped;
-        ArgMode::RequiredSameOrNext
-    } else if let Some(stripped) = slice.strip_suffix(b":") {
-        slice = stripped;
-        ArgMode::Required
-    } else {
-        ArgMode::None
-    };
-    if let Some(stripped) = slice.strip_suffix(b"+") {
+    if let Some(after) = rest.strip_prefix(b"::") {
+        arg_mode = ArgMode::Optional;
+        rest = after;
+    } else if let Some(after) = rest.strip_prefix(b":-") {
+        arg_mode = ArgMode::RequiredSameOrNext;
+        rest = after;
+    } else if let Some(after) = rest.strip_prefix(b":") {
+        arg_mode = ArgMode::Required;
+        rest = after;
+    }
+    if let Some(after) = rest.strip_prefix(b"+") {
         accumulate = true;
-        slice = stripped;
+        rest = after;
     }
-    if slice.is_empty() {
-        return None;
+    if let Some(after) = rest.strip_prefix(b"=")
+        && !after.is_empty()
+    {
+        target_array = Some(SmallBytes::from_slice(after));
     }
 
-    let mut opt_token = Vec::with_capacity(slice.len() + 1);
+    let mut opt_token = Vec::with_capacity(name.len() + 1);
     opt_token.push(b'-');
-    opt_token.extend_from_slice(slice);
+    opt_token.extend_from_slice(&name);
 
     Some(OptSpec {
         opt_token,
-        spec_name: slice.to_vec(),
+        spec_name: name,
         arg_mode,
         accumulate,
         target_array,
@@ -325,34 +345,25 @@ fn resolve_equivalences(specs: &mut [OptSpec]) {
 }
 
 fn match_full_option<'a>(arg: &'a [u8], specs: &[OptSpec]) -> Option<(usize, Option<&'a [u8]>)> {
-    // Prefer exact token match first.
-    for (idx, spec) in specs.iter().enumerate() {
+    // Zsh scans specs in reverse definition order so later specs override earlier ones.
+    for (idx, spec) in specs.iter().enumerate().rev() {
         if arg == spec.opt_token.as_slice() {
             return Some((idx, None));
         }
-    }
-    // Check `--long=value` or attached argument for options that accept an argument.
-    let mut best: Option<(usize, usize, &'a [u8])> = None;
-    for (idx, spec) in specs.iter().enumerate() {
-        if spec.arg_mode == ArgMode::None {
-            continue;
-        }
-        if let Some(rest) = arg.strip_prefix(spec.opt_token.as_slice()) {
-            let val = if spec.opt_token.starts_with(b"--") {
-                rest.strip_prefix(b"=")
-            } else if !rest.is_empty() {
-                Some(rest)
-            } else {
-                None
-            };
-            if let Some(v) = val
-                && best.is_none_or(|(_, best_len, _)| spec.opt_token.len() > best_len)
-            {
-                best = Some((idx, spec.opt_token.len(), v));
-            }
+        if spec.arg_mode != ArgMode::None
+            && let Some(rest) = arg.strip_prefix(spec.opt_token.as_slice())
+            && !rest.is_empty()
+        {
+            return Some((idx, Some(rest)));
         }
     }
-    best.map(|(idx, _, val)| (idx, Some(val)))
+    None
+}
+
+enum ClusterMatch {
+    Matched(bool),
+    NotMatched,
+    FatalError,
 }
 
 fn try_match_short_cluster<W: OsWorld>(
@@ -363,19 +374,26 @@ fn try_match_short_cluster<W: OsWorld>(
     array_results: &mut ArrayResults,
     assoc_results: &mut FxHashMap<SmallBytes, SmallBytes>,
     world: &mut W,
-) -> Result<Option<bool>, VmError> {
+) -> Result<ClusterMatch, VmError> {
     let chars = &arg[1..];
     if chars.len() < 2 {
-        return Ok(None);
+        return Ok(ClusterMatch::NotMatched);
     }
-    // Pre-validate that every character in the cluster matches a single-char spec.
     let mut steps: Vec<(usize, Option<&[u8]>, bool)> = Vec::new();
     let mut ci = 0usize;
     let mut consumed_next = false;
     while ci < chars.len() {
         let needle = [b'-', chars[ci]];
-        let Some(spec_idx) = specs.iter().position(|s| s.opt_token.as_slice() == needle) else {
-            return Ok(None);
+        let Some(spec_idx) = specs.iter().rposition(|s| s.opt_token.as_slice() == needle) else {
+            if flags.fail_unknown {
+                write_stderr(
+                    world,
+                    "zparseopts",
+                    &format!("bad option: -{}", chars[ci] as char),
+                );
+                return Ok(ClusterMatch::FatalError);
+            }
+            return Ok(ClusterMatch::NotMatched);
         };
         match specs[spec_idx].arg_mode {
             ArgMode::None => {
@@ -401,7 +419,7 @@ fn try_match_short_cluster<W: OsWorld>(
                         "zparseopts",
                         &format!("missing argument for option: -{}", chars[ci] as char),
                     );
-                    return Ok(None);
+                    return Ok(ClusterMatch::FatalError);
                 }
                 break;
             }
@@ -418,7 +436,7 @@ fn try_match_short_cluster<W: OsWorld>(
         };
         record_match(&specs[spec_idx], val, flags, array_results, assoc_results);
     }
-    Ok(Some(consumed_next))
+    Ok(ClusterMatch::Matched(consumed_next))
 }
 
 fn record_match(
@@ -437,13 +455,14 @@ fn record_match(
         }
         None => spec.opt_token.clone(),
     };
+    let attach_arg = spec.arg_mode == ArgMode::RequiredSameOrNext;
 
     if let Some(target_arr) = spec.target_array.as_ref().or(flags.default_array.as_ref()) {
         let entry = array_results.entry(target_arr.clone()).or_default();
         if !spec.accumulate {
-            entry.retain(|(tok, _)| tok != &key_token);
+            entry.retain(|(tok, _, _)| tok != &key_token);
         }
-        entry.push((key_token.clone(), opt_val.clone()));
+        entry.push((key_token.clone(), opt_val.clone(), attach_arg));
     }
 
     if flags.default_assoc.is_some() && spec.target_array.is_none() {
@@ -495,10 +514,16 @@ fn commit_results<W: OsWorld>(
             continue;
         }
         let mut flat = Vec::with_capacity(items.len() * 2);
-        for (tok, val) in items {
-            flat.push(SmallBytes::from(tok));
-            if let Some(v) = val {
-                flat.push(v);
+        for (tok, val, attach_arg) in items {
+            if attach_arg && let Some(v) = val {
+                let mut combined = tok;
+                combined.extend_from_slice(v.as_bytes());
+                flat.push(SmallBytes::from(combined));
+            } else {
+                flat.push(SmallBytes::from(tok));
+                if let Some(v) = val {
+                    flat.push(v);
+                }
             }
         }
         let sym = state.intern(name.as_bytes());

@@ -2,11 +2,13 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError, expand_prompt};
 
 use crate::printf::run_printf;
+use crate::printf::spec::expand_tabs_into;
 use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
 
 /// `echo [-neE] [args...]`
@@ -79,6 +81,10 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut prompt_expand = false;
     let mut sort_asc = false;
     let mut sort_desc = false;
+    let mut sort_ci = false;
+    let mut filter_match = false;
+    let mut dir_replace = false;
+    let mut tab_expand: Option<(usize, bool)> = None;
     let mut out_fd = Fd::STDOUT;
     let mut printf_fmt: Option<SmallBytes> = None;
     let mut target_var: Option<SmallBytes> = None;
@@ -112,6 +118,9 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     sort_desc = true;
                     sort_asc = false;
                 }
+                b'i' => sort_ci = true,
+                b'm' => filter_match = true,
+                b'D' => dir_replace = true,
                 b'z' | b's' => to_buffer = true,
                 b'u' => {
                     let fd_bytes = if ci + 1 < bytes.len() {
@@ -159,7 +168,33 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     target_var = Some(var_val);
                     break;
                 }
-                b'm' | b'a' | b'c' | b'C' | b'i' | b'D' | b'p' => {}
+                b'C' => {
+                    if ci + 1 < bytes.len() {
+                        break;
+                    }
+                    if let Some(next) = args.get(idx + 1)
+                        && !next.is_empty()
+                        && next.as_bytes().iter().all(u8::is_ascii_digit)
+                    {
+                        consumed_next = true;
+                    }
+                }
+                b'x' | b'X' => {
+                    let all_tabs = bytes[ci] == b'X';
+                    let num_b = if ci + 1 < bytes.len() {
+                        &bytes[ci + 1..]
+                    } else if let Some(next) = args.get(idx + 1) {
+                        consumed_next = true;
+                        next.as_bytes()
+                    } else {
+                        write_stderr(world, "print", "option requires an argument");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    let tab = parse_int_arg(num_b).unwrap_or(0).max(0) as usize;
+                    tab_expand = Some((tab, all_tabs));
+                    break;
+                }
+                b'a' | b'c' | b'p' => {}
                 _ => {
                     valid_cluster = false;
                     break;
@@ -182,29 +217,80 @@ pub(crate) fn builtin_print<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
+    let mut items: Vec<SmallBytes> = args[idx..].to_vec();
+    if filter_match {
+        if items.is_empty() {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        let pat_raw = items.remove(0);
+        let pat = compile_pattern_bytes(
+            pat_raw.as_bytes(),
+            PatternOpts {
+                extended_glob: state.syntax.extended_glob,
+                ksh_glob: state.syntax.ksh_glob,
+                nocase: state.policy.glob_nocase,
+            },
+        );
+        items.retain(|it| pat.is_match(it.as_bytes()));
+        if items.is_empty() {
+            return Ok(ExitStatus::SUCCESS);
+        }
+    }
+    if sort_asc || sort_desc {
+        if sort_ci {
+            items.sort_by(|a, b| {
+                let ord = a
+                    .as_bytes()
+                    .to_ascii_lowercase()
+                    .cmp(&b.as_bytes().to_ascii_lowercase())
+                    .then_with(|| a.cmp(b));
+                if sort_desc { ord.reverse() } else { ord }
+            });
+        } else if sort_desc {
+            items.sort_by(|a, b| b.cmp(a));
+        } else {
+            items.sort();
+        }
+    }
+    if dir_replace {
+        let home = state
+            .interner
+            .lookup(b"HOME")
+            .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '));
+        for item in &mut items {
+            let b = item.as_bytes();
+            if let Some(ref h) = home
+                && !h.is_empty()
+                && h.as_bytes() != b"/"
+                && let Some(rest) = b.strip_prefix(h.as_bytes())
+                && (rest.is_empty() || rest.starts_with(b"/"))
+            {
+                let mut v = Vec::with_capacity(1 + rest.len());
+                v.push(b'~');
+                v.extend_from_slice(rest);
+                *item = SmallBytes::from(v);
+            }
+        }
+    }
+
     if let Some(fmt_val) = printf_fmt {
-        let mut pf_args = Vec::with_capacity(args.len() - idx + 4);
+        let mut pf_args = Vec::with_capacity(items.len() + 4);
         if let Some(var_name) = target_var {
             pf_args.push(SmallBytes::from("-v"));
             pf_args.push(var_name);
         }
         pf_args.push(SmallBytes::from("--"));
         pf_args.push(fmt_val);
-        for arg in &args[idx..] {
+        for arg in items {
             if prompt_expand {
                 pf_args.push(expand_prompt(arg.as_bytes(), state, world));
             } else {
-                pf_args.push(arg.clone());
+                pf_args.push(arg);
             }
         }
         return run_printf(&pf_args, state, world, out_fd);
-    }
-
-    let mut items: Vec<SmallBytes> = args[idx..].to_vec();
-    if sort_asc {
-        items.sort();
-    } else if sort_desc {
-        items.sort_by(|a, b| b.cmp(a));
     }
 
     let sep: u8 = if nul_sep {
@@ -236,7 +322,12 @@ pub(crate) fn builtin_print<W: OsWorld>(
         }
         if prompt_expand {
             let p = expand_prompt(&expanded, state, world);
-            out.extend_from_slice(p.as_bytes());
+            expanded = p.as_bytes().to_vec();
+        }
+        if let Some((tab_stop, all_tabs)) = tab_expand
+            && tab_stop > 0
+        {
+            expand_tabs_into(&expanded, tab_stop, all_tabs, &mut out);
         } else {
             out.extend_from_slice(&expanded);
         }

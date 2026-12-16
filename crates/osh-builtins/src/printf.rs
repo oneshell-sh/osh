@@ -1,4 +1,6 @@
-//! POSIX / Zsh `printf` builtin implementation (`-v var`, `%q`, `%b`, argument cycling).
+//! POSIX / Zsh `printf` builtin implementation (`-v var`, `%q`, `%b`, `%n`, positional args).
+
+pub(crate) mod spec;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
@@ -6,21 +8,10 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
-use crate::util::{
-    is_valid_ident, parse_int_arg, shell_quote_zsh, unescape_bytes, write_all_fd, write_stderr,
+use crate::printf::spec::{
+    ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, parse_spec, quote_printf_q,
 };
-
-#[derive(Default)]
-struct FmtSpec {
-    left: bool,
-    plus: bool,
-    space: bool,
-    alt: bool,
-    zero: bool,
-    width: Option<usize>,
-    precision: Option<usize>,
-    conv: u8,
-}
+use crate::util::{is_valid_ident, unescape_bytes, write_all_fd, write_stderr};
 
 /// Runs `printf [-v var] format [args...]`, writing output to `out_fd` unless `-v` is given.
 pub(crate) fn run_printf<W: OsWorld>(
@@ -65,14 +56,27 @@ pub(crate) fn run_printf<W: OsWorld>(
 
     let fmt_bytes = args[idx].as_bytes();
     let val_args = &args[idx + 1..];
-    let mut out = Vec::with_capacity(fmt_bytes.len() + 32);
     let mut status = ExitStatus::SUCCESS;
+    let mut pass_outputs: Vec<Vec<u8>> = Vec::new();
 
-    let mut arg_idx = 0usize;
+    let mut base_idx = 0usize;
     loop {
-        let start_arg = arg_idx;
-        let stopped = format_once(fmt_bytes, val_args, &mut arg_idx, &mut out, &mut status);
-        if stopped || arg_idx >= val_args.len() || arg_idx == start_arg {
+        let mut pass_out = Vec::with_capacity(fmt_bytes.len() + 32);
+        let mut cursor = ArgCursor::new(&val_args[base_idx..]);
+        let stopped = format_once(
+            fmt_bytes,
+            &mut cursor,
+            &mut pass_out,
+            &mut status,
+            state,
+            world,
+        )?;
+        if !pass_out.is_empty() || pass_outputs.is_empty() {
+            pass_outputs.push(pass_out);
+        }
+        let consumed = cursor.max_used;
+        base_idx += consumed;
+        if stopped || base_idx >= val_args.len() || consumed == 0 {
             break;
         }
     }
@@ -83,34 +87,52 @@ pub(crate) fn run_printf<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name);
+        let existing_is_array = state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .is_some_and(Value::is_array);
         let policy = state.policy.clone();
-        state.scopes.set_var(
-            sym,
-            Value::Scalar(SmallBytes::from(out)),
-            AssignScope::Default,
-            &policy,
-        )?;
+        let val = if pass_outputs.len() > 1 && existing_is_array {
+            Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect())
+        } else {
+            let mut combined = Vec::new();
+            for p in pass_outputs {
+                combined.extend_from_slice(&p);
+            }
+            Value::Scalar(SmallBytes::from(combined))
+        };
+        state
+            .scopes
+            .set_var(sym, val, AssignScope::Default, &policy)?;
         return Ok(status);
     }
 
-    write_all_fd(world, out_fd, &out)?;
+    let mut combined = Vec::new();
+    for p in pass_outputs {
+        combined.extend_from_slice(&p);
+    }
+    if !combined.is_empty() {
+        write_all_fd(world, out_fd, &combined)?;
+    }
     Ok(status)
 }
 
-fn format_once(
+fn format_once<W: OsWorld>(
     fmt: &[u8],
-    args: &[SmallBytes],
-    arg_idx: &mut usize,
+    cursor: &mut ArgCursor<'_>,
     out: &mut Vec<u8>,
     status: &mut ExitStatus,
-) -> bool {
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<bool, VmError> {
     let mut i = 0;
     while i < fmt.len() {
         match fmt[i] {
             b'\\' => {
                 let consumed = decode_single_escape(&fmt[i..], out);
                 if consumed == 0 {
-                    return true;
+                    return Ok(true);
                 }
                 i += consumed;
             }
@@ -120,10 +142,30 @@ fn format_once(
                     i += 2;
                     continue;
                 }
-                let (spec, next_i) = parse_spec(fmt, i + 1, args, arg_idx);
+                let (spec, next_i) = match parse_spec(fmt, i + 1, cursor, state) {
+                    Ok(pair) => pair,
+                    Err(SpecErr::OutOfRange(n)) => {
+                        write_stderr(
+                            world,
+                            "printf",
+                            &format!("{n}: argument specifier out of range"),
+                        );
+                        *status = ExitStatus::FAILURE;
+                        return Ok(true);
+                    }
+                    Err(SpecErr::InvalidDirective(dir)) => {
+                        write_stderr(
+                            world,
+                            "printf",
+                            &format!("{}: invalid directive", String::from_utf8_lossy(&dir)),
+                        );
+                        *status = ExitStatus::FAILURE;
+                        return Ok(true);
+                    }
+                };
                 i = next_i;
-                if format_arg(&spec, args, arg_idx, out, status) {
-                    return true;
+                if format_arg(&spec, cursor, out, status, state, world)? {
+                    return Ok(true);
                 }
             }
             b => {
@@ -132,7 +174,7 @@ fn format_once(
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Decodes one escape sequence at the start of `s` (starting with `\\`).
@@ -264,140 +306,29 @@ fn hex_digit(b: u8) -> Option<u32> {
     }
 }
 
-fn parse_spec(
-    fmt: &[u8],
-    mut i: usize,
-    args: &[SmallBytes],
-    arg_idx: &mut usize,
-) -> (FmtSpec, usize) {
-    let mut spec = FmtSpec::default();
-    while i < fmt.len() {
-        match fmt[i] {
-            b'-' => spec.left = true,
-            b'+' => spec.plus = true,
-            b' ' => spec.space = true,
-            b'#' => spec.alt = true,
-            b'0' => spec.zero = true,
-            _ => break,
-        }
-        i += 1;
-    }
-
-    if i < fmt.len() && fmt[i] == b'*' {
-        i += 1;
-        let w = take_int_arg(args, arg_idx).0;
-        if w < 0 {
-            spec.left = true;
-            spec.width = Some(w.unsigned_abs() as usize);
-        } else {
-            spec.width = Some(w as usize);
-        }
-    } else {
-        let start = i;
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i > start {
-            spec.width = std::str::from_utf8(&fmt[start..i])
-                .ok()
-                .and_then(|s| s.parse().ok());
-        }
-    }
-
-    if i < fmt.len() && fmt[i] == b'.' {
-        i += 1;
-        if i < fmt.len() && fmt[i] == b'*' {
-            i += 1;
-            let p = take_int_arg(args, arg_idx).0;
-            spec.precision = (p >= 0).then_some(p as usize);
-        } else {
-            let start = i;
-            while i < fmt.len() && fmt[i].is_ascii_digit() {
-                i += 1;
-            }
-            let val = if i > start {
-                std::str::from_utf8(&fmt[start..i])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            spec.precision = Some(val);
-        }
-    }
-
-    while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b'j' | b't') {
-        i += 1;
-    }
-
-    if i < fmt.len() {
-        spec.conv = fmt[i];
-        i += 1;
-    }
-    (spec, i)
-}
-
-fn take_raw_arg<'a>(args: &'a [SmallBytes], arg_idx: &mut usize) -> &'a [u8] {
-    if *arg_idx < args.len() {
-        let a = args[*arg_idx].as_bytes();
-        *arg_idx += 1;
-        a
-    } else {
-        b""
-    }
-}
-
-fn take_int_arg(args: &[SmallBytes], arg_idx: &mut usize) -> (i64, bool) {
-    let raw = take_raw_arg(args, arg_idx);
-    if raw.is_empty() {
-        return (0, true);
-    }
-    if (raw[0] == b'\'' || raw[0] == b'"') && raw.len() >= 2 {
-        if let Ok(s) = std::str::from_utf8(&raw[1..])
-            && let Some(ch) = s.chars().next()
-        {
-            return (i64::from(ch as u32), true);
-        }
-        return (i64::from(raw[1]), true);
-    }
-    match parse_int_arg(raw) {
-        Some(n) => (n, true),
-        None => (0, false),
-    }
-}
-
-fn take_float_arg(args: &[SmallBytes], arg_idx: &mut usize) -> (f64, bool) {
-    let raw = take_raw_arg(args, arg_idx);
-    if raw.is_empty() {
-        return (0.0, true);
-    }
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return (0.0, false);
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return (0.0, true);
-    }
-    if let Ok(f) = trimmed.parse::<f64>() {
-        return (f, true);
-    }
-    match parse_int_arg(raw) {
-        Some(n) => (n as f64, true),
-        None => (0.0, false),
-    }
-}
-
-fn format_arg(
+fn format_arg<W: OsWorld>(
     spec: &FmtSpec,
-    args: &[SmallBytes],
-    arg_idx: &mut usize,
+    cursor: &mut ArgCursor<'_>,
     out: &mut Vec<u8>,
     status: &mut ExitStatus,
-) -> bool {
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<bool, VmError> {
+    let raw = match cursor.take_for_spec(spec.val_pos) {
+        Ok(b) => b,
+        Err(SpecErr::OutOfRange(n)) => {
+            write_stderr(
+                world,
+                "printf",
+                &format!("{n}: argument specifier out of range"),
+            );
+            *status = ExitStatus::FAILURE;
+            return Ok(true);
+        }
+        Err(SpecErr::InvalidDirective(_)) => return Ok(true),
+    };
     match spec.conv {
         b's' => {
-            let raw = take_raw_arg(args, arg_idx);
             let slice = match spec.precision {
                 Some(p) if p < raw.len() => &raw[..p],
                 _ => raw,
@@ -405,7 +336,6 @@ fn format_arg(
             pad_bytes(slice, spec.width, spec.left, b' ', out);
         }
         b'b' => {
-            let raw = take_raw_arg(args, arg_idx);
             let mut expanded = Vec::with_capacity(raw.len());
             let stop = unescape_bytes(raw, &mut expanded, false);
             let slice = match spec.precision {
@@ -413,21 +343,36 @@ fn format_arg(
                 _ => &expanded,
             };
             pad_bytes(slice, spec.width, spec.left, b' ', out);
-            return stop;
+            return Ok(stop);
         }
         b'q' => {
-            let raw = take_raw_arg(args, arg_idx);
-            let quoted = shell_quote_zsh(raw);
+            let quoted = quote_printf_q(raw);
             pad_bytes(&quoted, spec.width, spec.left, b' ', out);
         }
         b'c' => {
-            let raw = take_raw_arg(args, arg_idx);
             let ch = raw.first().copied().unwrap_or(0);
             pad_bytes(&[ch], spec.width, spec.left, b' ', out);
         }
+        b'n' => {
+            if is_valid_ident(raw) {
+                let sym = state.intern(raw);
+                let policy = state.policy.clone();
+                state.scopes.set_var(
+                    sym,
+                    Value::Integer(out.len() as i64),
+                    AssignScope::Default,
+                    &policy,
+                )?;
+            }
+        }
         b'd' | b'i' => {
-            let (n, ok) = take_int_arg(args, arg_idx);
+            let (n, ok) = eval_int_arg(raw, state);
             if !ok {
+                write_stderr(
+                    world,
+                    "printf",
+                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
+                );
                 *status = ExitStatus::FAILURE;
             }
             let sign = if n < 0 {
@@ -443,16 +388,26 @@ fn format_arg(
             format_numeric(sign, &mag.to_string(), spec, out);
         }
         b'u' => {
-            let (n, ok) = take_int_arg(args, arg_idx);
+            let (n, ok) = eval_int_arg(raw, state);
             if !ok {
+                write_stderr(
+                    world,
+                    "printf",
+                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
+                );
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
             format_numeric("", &u.to_string(), spec, out);
         }
         b'x' | b'X' => {
-            let (n, ok) = take_int_arg(args, arg_idx);
+            let (n, ok) = eval_int_arg(raw, state);
             if !ok {
+                write_stderr(
+                    world,
+                    "printf",
+                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
+                );
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
@@ -469,8 +424,13 @@ fn format_arg(
             format_numeric(prefix, &digits, spec, out);
         }
         b'o' => {
-            let (n, ok) = take_int_arg(args, arg_idx);
+            let (n, ok) = eval_int_arg(raw, state);
             if !ok {
+                write_stderr(
+                    world,
+                    "printf",
+                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
+                );
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
@@ -479,13 +439,25 @@ fn format_arg(
             format_numeric(prefix, &digits, spec, out);
         }
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
-            let (f, ok) = take_float_arg(args, arg_idx);
+            let (f, ok) = eval_float_arg(raw, state);
             if !ok {
+                write_stderr(
+                    world,
+                    "printf",
+                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
+                );
                 *status = ExitStatus::FAILURE;
             }
-            let prec = spec.precision.unwrap_or(6);
+            if f.is_nan() {
+                let body = if matches!(spec.conv, b'F' | b'E' | b'G') {
+                    "NAN"
+                } else {
+                    "nan"
+                };
+                pad_bytes(body.as_bytes(), spec.width, spec.left, b' ', out);
+                return Ok(false);
+            }
             let neg = f.is_sign_negative();
-            let abs = f.abs();
             let sign = if neg {
                 "-"
             } else if spec.plus {
@@ -495,6 +467,20 @@ fn format_arg(
             } else {
                 ""
             };
+            if f.is_infinite() {
+                let body = if matches!(spec.conv, b'F' | b'E' | b'G') {
+                    "INF"
+                } else {
+                    "inf"
+                };
+                let mut full = String::with_capacity(sign.len() + body.len());
+                full.push_str(sign);
+                full.push_str(body);
+                pad_bytes(full.as_bytes(), spec.width, spec.left, b' ', out);
+                return Ok(false);
+            }
+            let prec = spec.precision.unwrap_or(6);
+            let abs = f.abs();
             let body = match spec.conv {
                 b'f' | b'F' => format!("{abs:.prec$}"),
                 b'e' => format_exp(abs, prec, 'e'),
@@ -519,7 +505,7 @@ fn format_arg(
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn format_numeric(prefix: &str, digits: &str, spec: &FmtSpec, out: &mut Vec<u8>) {

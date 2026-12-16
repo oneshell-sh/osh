@@ -1,0 +1,337 @@
+//! Format specification parsing and Zsh numeric argument evaluation for `printf`.
+
+use osh_core::SmallBytes;
+use osh_state::{ShellState, Value};
+
+use crate::util::parse_int_arg;
+
+#[derive(Default)]
+pub(super) struct FmtSpec {
+    pub(super) left: bool,
+    pub(super) plus: bool,
+    pub(super) space: bool,
+    pub(super) alt: bool,
+    pub(super) zero: bool,
+    pub(super) val_pos: Option<usize>,
+    pub(super) width: Option<usize>,
+    pub(super) precision: Option<usize>,
+    pub(super) conv: u8,
+}
+
+pub(super) enum SpecErr {
+    OutOfRange(usize),
+    InvalidDirective(Vec<u8>),
+}
+
+/// Positional/sequential argument cursor for one pass over a `printf` format string.
+pub(super) struct ArgCursor<'a> {
+    pub(super) args: &'a [SmallBytes],
+    pub(super) seq: usize,
+    pub(super) max_used: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    pub(super) const fn new(args: &'a [SmallBytes]) -> Self {
+        Self {
+            args,
+            seq: 0,
+            max_used: 0,
+        }
+    }
+
+    pub(super) fn take_seq(&mut self) -> &'a [u8] {
+        let idx = self.seq;
+        self.seq += 1;
+        if self.seq > self.max_used {
+            self.max_used = self.seq;
+        }
+        self.args.get(idx).map_or(b"", SmallBytes::as_bytes)
+    }
+
+    pub(super) fn take_pos(&mut self, pos: usize, advance_seq: bool) -> Result<&'a [u8], SpecErr> {
+        if pos == 0 || pos > self.args.len() {
+            return Err(SpecErr::OutOfRange(pos));
+        }
+        if pos > self.max_used {
+            self.max_used = pos;
+        }
+        if advance_seq && pos > self.seq {
+            self.seq = pos;
+        }
+        Ok(self.args[pos - 1].as_bytes())
+    }
+
+    pub(super) fn take_for_spec(&mut self, pos: Option<usize>) -> Result<&'a [u8], SpecErr> {
+        match pos {
+            Some(n) => self.take_pos(n, false),
+            None => Ok(self.take_seq()),
+        }
+    }
+}
+
+pub(super) fn parse_spec(
+    fmt: &[u8],
+    mut i: usize,
+    cursor: &mut ArgCursor<'_>,
+    state: &ShellState,
+) -> Result<(FmtSpec, usize), SpecErr> {
+    let mut spec = FmtSpec::default();
+    if i >= fmt.len() || fmt[i] == 0 {
+        return Err(SpecErr::InvalidDirective(b"%".to_vec()));
+    }
+
+    // Optional positional argument index `N$` before flags (may also appear mixed with flags).
+    if let Some((pos, next_i)) = try_parse_dollar_pos(fmt, i) {
+        if pos == 0 || pos > cursor.args.len() {
+            return Err(SpecErr::OutOfRange(pos));
+        }
+        spec.val_pos = Some(pos);
+        i = next_i;
+    }
+
+    while i < fmt.len() {
+        match fmt[i] {
+            b'-' => spec.left = true,
+            b'+' => spec.plus = true,
+            b' ' => spec.space = true,
+            b'#' => spec.alt = true,
+            b'0' => spec.zero = true,
+            b'\'' => {}
+            _ => break,
+        }
+        i += 1;
+    }
+
+    if i < fmt.len() && fmt[i] == b'*' {
+        i += 1;
+        let raw = if let Some((pos, next_i)) = try_parse_dollar_pos(fmt, i) {
+            i = next_i;
+            cursor.take_pos(pos, true)?
+        } else {
+            cursor.take_seq()
+        };
+        let (w, _) = eval_int_arg(raw, state);
+        if w < 0 {
+            spec.left = true;
+            spec.width = Some(w.unsigned_abs() as usize);
+        } else {
+            spec.width = Some(w as usize);
+        }
+    } else {
+        let start = i;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > start {
+            spec.width = std::str::from_utf8(&fmt[start..i])
+                .ok()
+                .and_then(|s| s.parse().ok());
+        }
+    }
+
+    if i < fmt.len() && fmt[i] == b'.' {
+        i += 1;
+        if i < fmt.len() && fmt[i] == b'*' {
+            i += 1;
+            let raw = if let Some((pos, next_i)) = try_parse_dollar_pos(fmt, i) {
+                i = next_i;
+                cursor.take_pos(pos, true)?
+            } else {
+                cursor.take_seq()
+            };
+            let (p, _) = eval_int_arg(raw, state);
+            spec.precision = (p >= 0).then_some(p as usize);
+        } else {
+            let start = i;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            let val = if i > start {
+                std::str::from_utf8(&fmt[start..i])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            spec.precision = Some(val);
+        }
+    }
+
+    while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b'j' | b't') {
+        i += 1;
+    }
+
+    if i >= fmt.len() || fmt[i] == 0 {
+        return Err(SpecErr::InvalidDirective(b"%".to_vec()));
+    }
+    let conv = fmt[i];
+    i += 1;
+    if !matches!(
+        conv,
+        b's' | b'b'
+            | b'q'
+            | b'c'
+            | b'd'
+            | b'i'
+            | b'u'
+            | b'x'
+            | b'X'
+            | b'o'
+            | b'f'
+            | b'F'
+            | b'e'
+            | b'E'
+            | b'g'
+            | b'G'
+            | b'n'
+    ) {
+        return Err(SpecErr::InvalidDirective(vec![b'%', conv]));
+    }
+    spec.conv = conv;
+    Ok((spec, i))
+}
+
+fn try_parse_dollar_pos(fmt: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut j = start;
+    while j < fmt.len() && fmt[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > start && fmt.get(j) == Some(&b'$') {
+        let pos = std::str::from_utf8(&fmt[start..j]).ok()?.parse().ok()?;
+        return Some((pos, j + 1));
+    }
+    None
+}
+
+/// Evaluates a Zsh `printf` integer argument (char quote `'A`, int, float, or variable name).
+pub(super) fn eval_int_arg(raw: &[u8], state: &ShellState) -> (i64, bool) {
+    if raw.is_empty() {
+        return (0, true);
+    }
+    if (raw[0] == b'\'' || raw[0] == b'"') && raw.len() >= 2 {
+        if let Ok(s) = std::str::from_utf8(&raw[1..])
+            && let Some(ch) = s.chars().next()
+        {
+            return (i64::from(ch as u32), true);
+        }
+        return (i64::from(raw[1]), true);
+    }
+    if let Some(n) = parse_int_arg(raw) {
+        return (n, true);
+    }
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return (0, true);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            return (f as i64, true);
+        }
+        if let Some(val) = lookup_var_numeric(trimmed.as_bytes(), state) {
+            return (val.to_int(), true);
+        }
+    }
+    (0, false)
+}
+
+/// Evaluates a Zsh `printf` floating-point argument (char quote `'B`, inf/nan, float, int, or var).
+pub(super) fn eval_float_arg(raw: &[u8], state: &ShellState) -> (f64, bool) {
+    if raw.is_empty() {
+        return (0.0, true);
+    }
+    if (raw[0] == b'\'' || raw[0] == b'"') && raw.len() >= 2 {
+        if let Ok(s) = std::str::from_utf8(&raw[1..])
+            && let Some(ch) = s.chars().next()
+        {
+            return (f64::from(ch as u32), true);
+        }
+        return (f64::from(raw[1]), true);
+    }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return (0.0, false);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (0.0, true);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => return (f64::INFINITY, true),
+        "-inf" | "-infinity" => return (f64::NEG_INFINITY, true),
+        "nan" | "+nan" | "-nan" => return (f64::NAN, true),
+        _ => {}
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        return (f, true);
+    }
+    if let Some(n) = parse_int_arg(raw) {
+        return (n as f64, true);
+    }
+    if let Some(val) = lookup_var_numeric(trimmed.as_bytes(), state) {
+        return (val.to_float(), true);
+    }
+    (0.0, false)
+}
+
+fn lookup_var_numeric(name: &[u8], state: &ShellState) -> Option<Value> {
+    if !crate::util::is_valid_ident(name) {
+        return None;
+    }
+    let sym = state.interner.lookup(name)?;
+    state
+        .scopes
+        .get(sym, state.policy.scope_mode)
+        .and_then(|s| s.value.clone())
+}
+
+/// Zsh `printf %q` quoting (only escapes `=` at byte 0; leaves `!` unescaped).
+pub(super) fn quote_printf_q(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 4);
+    for (idx, &b) in raw.iter().enumerate() {
+        let needs_escape = match b {
+            b'=' => idx == 0,
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'_'
+            | b'-'
+            | b'.'
+            | b'/'
+            | b':'
+            | b'@'
+            | b'+'
+            | b','
+            | b'%'
+            | b'!' => false,
+            _ => true,
+        };
+        if needs_escape {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Expands leading (`all_tabs = false`, `print -xN`) or all (`all_tabs = true`, `print -XN`) tabs.
+pub(crate) fn expand_tabs_into(input: &[u8], tab_stop: usize, all_tabs: bool, out: &mut Vec<u8>) {
+    let mut col = 0usize;
+    let mut leading = true;
+    for &b in input {
+        if b == b'\n' {
+            out.push(b);
+            col = 0;
+            leading = true;
+        } else if b == b'\t' && (all_tabs || leading) {
+            let spaces = tab_stop - (col % tab_stop);
+            out.resize(out.len() + spaces, b' ');
+            col += spaces;
+        } else {
+            if b != b' ' {
+                leading = false;
+            }
+            out.push(b);
+            col += 1;
+        }
+    }
+}

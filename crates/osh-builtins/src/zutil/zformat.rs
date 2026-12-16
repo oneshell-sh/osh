@@ -45,7 +45,8 @@ fn zformat_format<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let param = args[0].as_bytes();
-    if !is_valid_ident(param) {
+    let is_positional = !param.is_empty() && param.iter().all(u8::is_ascii_digit);
+    if !is_positional && !is_valid_ident(param) {
         write_stderr(world, "zformat", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
@@ -63,6 +64,24 @@ fn zformat_format<W: OsWorld>(
     if !expand_zformat_slice(fmt, &specs, non_empty_mode, &mut out) {
         write_stderr(world, "zformat", "malformed format string");
         return Ok(ExitStatus::FAILURE);
+    }
+
+    if is_positional {
+        let pos = std::str::from_utf8(param)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        if pos == 0 {
+            state.arg0 = SmallBytes::from(out);
+        } else {
+            let mut params = state.scopes.positional_params().to_vec();
+            if params.len() < pos {
+                params.resize(pos, SmallBytes::empty());
+            }
+            params[pos - 1] = SmallBytes::from(out);
+            state.scopes.set_positional_params(params);
+        }
+        return Ok(ExitStatus::SUCCESS);
     }
 
     let sym = state.intern(param);
@@ -100,7 +119,6 @@ fn expand_zformat_slice(
             i += 1;
             continue;
         }
-        let num_start = i;
         let left_align = if fmt[i] == b'-' {
             i += 1;
             true
@@ -112,24 +130,36 @@ fn expand_zformat_slice(
             i += 1;
         }
         if i < fmt.len() && fmt[i] == b'(' {
-            let pre_num: Option<i64> = if i > width_start {
-                parse_int_arg(&fmt[num_start..i])
+            let pre_num: Option<(bool, u64)> = if i > width_start {
+                parse_int_arg(&fmt[width_start..i]).map(|v| (left_align, v.unsigned_abs()))
             } else {
                 None
             };
             i += 1; // consume '('
-            let post_start = i;
-            if i < fmt.len() && fmt[i] == b'-' {
+            let post_neg = if i < fmt.len() && fmt[i] == b'-' {
                 i += 1;
-            }
+                true
+            } else {
+                false
+            };
             let post_digits = i;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
                 i += 1;
             }
-            let test_num = if i > post_digits {
-                parse_int_arg(&fmt[post_start..i]).unwrap_or(0)
+            let (is_neg, abs_num) = if i > post_digits {
+                (
+                    post_neg,
+                    parse_int_arg(&fmt[post_digits..i])
+                        .unwrap_or(0)
+                        .unsigned_abs(),
+                )
             } else {
-                pre_num.unwrap_or(0)
+                pre_num.unwrap_or((false, 0))
+            };
+            let test_num: i64 = if is_neg {
+                -(abs_num as i64)
+            } else {
+                abs_num as i64
             };
             if i + 1 >= fmt.len() {
                 return false;
@@ -149,12 +179,10 @@ fn expand_zformat_slice(
                 .map(|&(_, v)| v);
             let is_true = if non_empty_mode {
                 spec_val.is_some_and(|v| {
-                    if test_num == 0 {
-                        !v.is_empty()
-                    } else if test_num > 0 {
-                        v.len() >= test_num as usize
+                    if is_neg {
+                        v.len() <= abs_num as usize
                     } else {
-                        v.len() <= test_num.unsigned_abs() as usize
+                        v.len() > abs_num as usize
                     }
                 })
             } else {
@@ -304,6 +332,17 @@ fn zformat_align<W: OsWorld>(
         out_arr.push(SmallBytes::from(line));
     }
 
+    if arr_name == b"argv"
+        && state
+            .interner
+            .lookup(b"argv")
+            .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+            .is_none()
+    {
+        state.scopes.set_positional_params(out_arr);
+        return Ok(ExitStatus::SUCCESS);
+    }
+
     let sym = state.intern(arr_name);
     let policy = state.policy.clone();
     state.scopes.set_var(
@@ -319,8 +358,8 @@ fn split_zformat_spec(raw: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     let mut left = Vec::with_capacity(raw.len());
     let mut i = 0usize;
     while i < raw.len() {
-        if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == b':' {
-            left.push(b':');
+        if raw[i] == b'\\' && i + 1 < raw.len() && matches!(raw[i + 1], b':' | b'\\') {
+            left.push(raw[i + 1]);
             i += 2;
         } else if raw[i] == b':' {
             return (left, Some(raw[i + 1..].to_vec()));

@@ -291,7 +291,8 @@ pub(crate) fn quote_zsh_minimal(bytes: &[u8]) -> Vec<u8> {
                 0x0b => out.extend_from_slice(b"\\v"),
                 b'\\' => out.extend_from_slice(b"\\\\"),
                 b'\'' => out.extend_from_slice(b"\\'"),
-                0..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
+                0 => out.extend_from_slice(b"\\C-@"),
+                1..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
                 _ => out.push(b),
             }
         }
