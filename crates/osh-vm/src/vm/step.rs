@@ -138,7 +138,7 @@ impl ShellVm {
                             return Err(VmError::MaxCallDepth);
                         }
                         let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
-                        let prev_xtrace = state.get_zsh_option("xtrace").unwrap_or(false);
+                        let prev_xtrace = state.extra_option("xtrace", false);
                         let prev_local = state.xtrace_local;
                         let saved_xtrace = if func_traced {
                             let _ = state.set_zsh_option("xtrace", true);

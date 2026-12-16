@@ -242,7 +242,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"%" => Ok(val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world))),
         b"%%" => {
             let expanded = val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world));
-            if ctx.state.get_zsh_option("promptsubst").unwrap_or(false) {
+            if ctx.state.prompt_subst {
                 eval_zsh_e_flag(ctx, expanded)
             } else {
                 Ok(expanded)

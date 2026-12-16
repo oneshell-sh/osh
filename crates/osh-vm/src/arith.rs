@@ -121,7 +121,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?
         .0
         .clone();
-    let force_float = ctx.state.get_zsh_option("forcefloat").unwrap_or(false);
+    let force_float = ctx.state.extra_option("forcefloat", false);
 
     match expr {
         ArithExpr::Int(n) => Ok(if force_float {
@@ -156,7 +156,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ArithExpr::LeadingZeroInt(raw) => {
             let s = std::str::from_utf8(raw.as_bytes()).unwrap_or("0");
-            let val = if ctx.state.get_zsh_option("octalzeroes").unwrap_or(false) {
+            let val = if ctx.state.extra_option("octalzeroes", false) {
                 i64::from_str_radix(&s[1..], 8)
                     .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
             } else {
@@ -177,7 +177,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             expr: inner,
         } => {
             let v = eval_arith(ctx, unit, inner)?;
-            let c_bases = ctx.state.get_zsh_option("cbases").unwrap_or(false);
+            let c_bases = ctx.state.extra_option("cbases", false);
             let group = sep_group.unwrap_or(0);
             if v.is_float() {
                 Ok(ArithVal::FormattedFloat {

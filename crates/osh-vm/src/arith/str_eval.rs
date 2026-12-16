@@ -382,7 +382,7 @@ impl<'a> StrArithParser<'a> {
                 self.pos += 1;
             }
             let num = parse_zsh_number(&self.raw[start..self.pos]).unwrap_or(ArithVal::Int(0));
-            return Ok(if ctx.state.get_zsh_option("forcefloat").unwrap_or(false) {
+            return Ok(if ctx.state.extra_option("forcefloat", false) {
                 ArithVal::Float(num.to_float())
             } else {
                 num

@@ -179,7 +179,7 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if param.exists_test {
         let exists = if has_indirect_p {
-            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
+            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
             let name = resolved.val.to_scalar(b" ");
             if name.is_empty() {
                 false
@@ -193,11 +193,21 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 eval_lazy_exists(ctx, name.as_bytes(), None)
             }
-        } else if let Some(Subscript::Key(kw)) = param.subscript.as_ref() {
-            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
-            if matches!(resolved.val, ParamVal::Array(_))
-                && let Some(pat_exists) =
-                    ops::pattern_subscript_exists(ctx, unit, &resolved.val, *kw)?
+        } else if let Some(Subscript::Key(kw)) = param.subscript.as_ref()
+            && matches!(
+                param.target,
+                osh_hir::ParamTarget::Named(sym)
+                    if matches!(
+                        ctx.state
+                            .scopes
+                            .get(sym, ctx.state.policy.scope_mode)
+                            .and_then(|s| s.value.as_ref()),
+                        Some(osh_state::Value::DenseArray(_) | osh_state::Value::SparseArray(_))
+                    )
+            )
+        {
+            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
+            if let Some(pat_exists) = ops::pattern_subscript_exists(ctx, unit, &resolved.val, *kw)?
             {
                 pat_exists
             } else {
@@ -233,7 +243,12 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         (direct, None, Some(*sym))
     } else {
-        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
+        let need_meta = has_indirect_p
+            || param
+                .zsh_flags
+                .iter()
+                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"t"));
+        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, need_meta)?;
         let mut val = resolved.val;
         let type_meta = resolved.type_meta;
         let target_sym = resolved.sym;
@@ -264,7 +279,7 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else if !skip_sub_for_op_keys
             && !matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
             && matches!(param.target, osh_hir::ParamTarget::Named(_))
-            && ctx.state.get_zsh_option("ksharrays").unwrap_or(false)
+            && ctx.state.policy.array_base == ArrayBase::ZeroBased
             && let ParamVal::Array(elems) = val
         {
             val = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());

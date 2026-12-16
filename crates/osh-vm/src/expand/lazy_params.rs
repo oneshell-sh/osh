@@ -225,9 +225,10 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     target: &ParamTarget,
     in_double_quotes: bool,
+    need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
     match target {
-        ParamTarget::Named(sym) => resolve_named(ctx, *sym),
+        ParamTarget::Named(sym) => resolve_named_with_meta(ctx, *sym, need_meta),
         ParamTarget::Positional(n) => {
             if *n == 0 {
                 return Ok(ResolvedTarget {
@@ -267,6 +268,21 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> Result<ResolvedTarget, VmError> {
+    resolve_named_with_meta(ctx, sym, false)
+}
+
+fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+    need_meta: bool,
+) -> Result<ResolvedTarget, VmError> {
+    const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
+        .union(VarFlags::FLOAT)
+        .union(VarFlags::LOWERCASE)
+        .union(VarFlags::UPPERCASE)
+        .union(VarFlags::LEFT_JUSTIFY)
+        .union(VarFlags::RIGHT_JUSTIFY)
+        .union(VarFlags::ZERO_FILL);
     let mode = ctx.state.policy.scope_mode;
     if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?.cloned() {
         let Some(val) = slot.value else {
@@ -276,17 +292,37 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
                 sym: Some(sym),
             });
         };
-        let meta = Some((val.clone(), slot.flags));
-        let c_bases = ctx.state.get_zsh_option("cbases").unwrap_or(false);
-        let octal_zeroes = ctx.state.get_zsh_option("octalzeroes").unwrap_or(false);
-        return Ok(ResolvedTarget {
-            val: crate::expand::var_format::format_slot_value(
+        let meta = need_meta.then(|| (val.clone(), slot.flags));
+        let formatted = if !slot.flags.intersects(FORMAT_FLAGS) {
+            match val {
+                Value::Scalar(s) => ParamVal::Scalar(s),
+                Value::DenseArray(v) => ParamVal::Array(v),
+                Value::AssocArray(m) => ParamVal::Assoc(m.into_iter().collect()),
+                other => {
+                    let c_bases = ctx.state.extra_option("cbases", false);
+                    let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
+                    crate::expand::var_format::format_slot_value(
+                        other,
+                        slot.flags,
+                        slot.justify_width,
+                        c_bases,
+                        octal_zeroes,
+                    )
+                }
+            }
+        } else {
+            let c_bases = ctx.state.extra_option("cbases", false);
+            let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
+            crate::expand::var_format::format_slot_value(
                 val,
                 slot.flags,
                 slot.justify_width,
                 c_bases,
                 octal_zeroes,
-            ),
+            )
+        };
+        return Ok(ResolvedTarget {
+            val: formatted,
             type_meta: meta,
             sym: Some(sym),
         });

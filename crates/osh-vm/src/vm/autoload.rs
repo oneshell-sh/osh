@@ -40,7 +40,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state.syntax.interactive_comments = true;
     ctx.state.current_source_file = Some(found_path.clone());
 
-    let ksh_style = spec.ksh_style || ctx.state.get_zsh_option("kshautoload").unwrap_or(false);
+    let ksh_style = spec.ksh_style || ctx.state.extra_option("kshautoload", false);
     let eval_res = if !ksh_style {
         let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
         ctx.host

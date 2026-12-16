@@ -88,12 +88,12 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
-    let effective_glob =
-        if glob_mode == GlobMode::Disabled || !ctx.state.get_zsh_option("glob").unwrap_or(true) {
-            GlobMode::Disabled
-        } else {
-            glob_mode
-        };
+    let effective_glob = if glob_mode == GlobMode::Disabled || !ctx.state.extra_option("glob", true)
+    {
+        GlobMode::Disabled
+    } else {
+        glob_mode
+    };
 
     if let Some(fast) = try_zsh_fast_path(ctx, unit, word, effective_glob)? {
         return Ok(fast);

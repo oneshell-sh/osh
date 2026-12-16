@@ -339,6 +339,22 @@ fn extended_option_default(canonical: &str, interactive: bool) -> bool {
 }
 
 impl ShellState {
+    /// Fast O(1) lookup for a canonical extended Zsh option in [`Self::extra_options`].
+    ///
+    /// Returns `default` in a single empty-map check when no extended options have been
+    /// modified, avoiding string normalization and binary search on VM hot paths.
+    #[inline]
+    #[must_use]
+    pub fn extra_option(&self, canonical: &str, default: bool) -> bool {
+        if self.extra_options.is_empty() {
+            return default;
+        }
+        self.extra_options
+            .get(canonical.as_bytes())
+            .copied()
+            .unwrap_or(default)
+    }
+
     /// Resolves a Zsh option name via [`resolve_option`].
     #[inline]
     #[must_use]

@@ -53,7 +53,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && cmd.assigns.is_empty()
         && !cmd.redirs.is_empty()
         && ctx.state.policy.dialect == DialectId::Zsh
-        && !ctx.state.get_zsh_option("shnullcmd").unwrap_or(false)
+        && !ctx.state.policy.sh_nullcmd
     {
         return try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
@@ -128,7 +128,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let rest = &argv[idx..];
     if rest.is_empty() {
-        if !cmd.assigns.is_empty() && ctx.state.get_zsh_option("posixbuiltins").unwrap_or(false) {
+        if !cmd.assigns.is_empty() && ctx.state.extra_option("posixbuiltins", false) {
             apply_assignments(ctx, unit, &cmd.assigns, false)?;
         }
         saved.commit_permanent(ctx.world);
@@ -526,10 +526,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     crate::vm::xtrace::emit_xtrace_line(state, world, b"'(anon)'");
     let saved_xtrace = if anon_traced {
-        let prev = (
-            state.get_zsh_option("xtrace").unwrap_or(false),
-            state.xtrace_local,
-        );
+        let prev = (state.extra_option("xtrace", false), state.xtrace_local);
         let _ = state.set_zsh_option("xtrace", true);
         state.xtrace_local = true;
         Some(prev)

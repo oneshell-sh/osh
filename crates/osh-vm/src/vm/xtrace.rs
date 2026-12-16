@@ -16,7 +16,7 @@ const DEFAULT_PS4: &[u8] = b"+%N:%i> ";
 #[inline]
 #[must_use]
 pub(crate) fn is_xtrace_active(state: &ShellState) -> bool {
-    state.get_zsh_option("xtrace").unwrap_or(false)
+    state.extra_option("xtrace", false)
 }
 
 /// Expands `$PS4` (default `+%N:%i> `) via Zsh prompt expansion.

@@ -190,7 +190,7 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         BraceExpr::Ccl(word_id) => {
             let expanded = crate::expand::expand_word_scalar(ctx, unit, *word_id)?;
-            if !ctx.state.get_zsh_option("braceccl").unwrap_or(false) {
+            if !ctx.state.extra_option("braceccl", false) {
                 let mut lit = Vec::with_capacity(expanded.len() + 2);
                 lit.push(b'{');
                 lit.extend_from_slice(expanded.as_bytes());

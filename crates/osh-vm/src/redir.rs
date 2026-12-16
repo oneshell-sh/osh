@@ -451,8 +451,7 @@ fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Ok(meta) = ctx.world.stat(&path)
         && meta.is_file
     {
-        let allow_empty =
-            meta.size == 0 && ctx.state.get_zsh_option("clobberempty").unwrap_or(false);
+        let allow_empty = meta.size == 0 && ctx.state.extra_option("clobberempty", false);
         if !allow_empty {
             return Err(VmError::Runtime(format!(
                 "file exists (noclobber): {}",

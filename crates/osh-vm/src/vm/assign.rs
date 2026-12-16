@@ -361,7 +361,7 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Value, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
-            if ctx.state.get_zsh_option("globassign").unwrap_or(false) && !existing_is_assoc {
+            if ctx.state.extra_option("globassign", false) && !existing_is_assoc {
                 let raw_word = expand_word_scalar(ctx, unit, *word_id)?;
                 if raw_word
                     .as_bytes()
@@ -489,7 +489,7 @@ fn append_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(old) = existing else {
         return Ok((rhs, false));
     };
-    let ksh_arrays = ctx.state.get_zsh_option("ksharrays").unwrap_or(false);
+    let ksh_arrays = ctx.state.policy.array_base == osh_core::ArrayBase::ZeroBased;
     match (old, rhs) {
         (Value::DenseArray(mut a), Value::DenseArray(b)) => {
             a.extend(b);
