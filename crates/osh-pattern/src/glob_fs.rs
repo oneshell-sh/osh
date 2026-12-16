@@ -30,6 +30,8 @@ pub struct GlobFsOpts {
     pub extended_glob: bool,
     /// Enable Ksh / Bash `extglob` syntax inside path segments.
     pub ksh_glob: bool,
+    /// Sort matching filenames numerically on embedded digit runs (`NUMERIC_GLOB_SORT` / `(n)`).
+    pub numeric_glob_sort: bool,
     /// Zsh glob qualifiers applied to matched paths (merged with any inline trailing `(...)`).
     pub qualifiers: Vec<ZshGlobQualifier>,
 }
@@ -286,12 +288,26 @@ fn finish_glob_matches(
         match qual.sort {
             Some((b'N', _)) => {}
             Some((_, reverse)) => {
-                modified.sort();
+                if qual.numeric_sort {
+                    modified.sort_by(|a, b| {
+                        qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
+                    });
+                } else {
+                    modified.sort();
+                }
                 if reverse {
                     modified.reverse();
                 }
             }
-            None => modified.sort(),
+            None => {
+                if qual.numeric_sort {
+                    modified.sort_by(|a, b| {
+                        qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
+                    });
+                } else {
+                    modified.sort();
+                }
+            }
         }
         apply_slice(modified, qual.slice)
     };

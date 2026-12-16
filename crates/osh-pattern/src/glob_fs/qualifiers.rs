@@ -9,8 +9,8 @@ use osh_sys::{FileMeta, OsWorld};
 use super::GlobFsOpts;
 pub(super) use super::qual_mode::{GlobPathMod, apply_path_modifiers};
 use super::qual_mode::{
-    ModeClause, eval_mode_clauses, parse_delimited_arg, parse_f_qualifier_arg, parse_glob_modifier,
-    unescape_glob_arg,
+    ModeClause, eval_mode_clauses, natural_cmp_bytes, parse_delimited_arg, parse_f_qualifier_arg,
+    parse_glob_modifier, unescape_glob_arg,
 };
 
 #[derive(Clone, Debug)]
@@ -42,6 +42,7 @@ pub(super) struct ParsedInlineQualifiers {
     branches: Vec<Vec<QualPred>>,
     nullglob: bool,
     dotglob: bool,
+    numeric_sort: Option<bool>,
     sort: Option<(u8, bool)>,
     slice: Option<(i32, Option<i32>)>,
     modifiers: Vec<GlobPathMod>,
@@ -55,6 +56,7 @@ pub(super) struct EffectiveQualifiers {
     branches: Vec<Vec<QualPred>>,
     pub(super) nullglob: bool,
     pub(super) dotglob: bool,
+    pub(super) numeric_sort: bool,
     pub(super) sort: Option<(u8, bool)>,
     pub(super) slice: Option<(i32, Option<i32>)>,
     pub(super) modifiers: Vec<GlobPathMod>,
@@ -70,6 +72,7 @@ impl EffectiveQualifiers {
     ) -> Self {
         let mut eff = Self {
             dotglob: opts.dotglob,
+            numeric_sort: opts.numeric_glob_sort,
             ..Self::default()
         };
         let mut opt_branch = Vec::new();
@@ -82,6 +85,9 @@ impl EffectiveQualifiers {
         if let Some(parsed) = inline {
             eff.nullglob |= parsed.nullglob;
             eff.dotglob |= parsed.dotglob;
+            if let Some(ns) = parsed.numeric_sort {
+                eff.numeric_sort = ns;
+            }
             if parsed.sort.is_some() {
                 eff.sort = parsed.sort;
             }
@@ -244,6 +250,10 @@ pub(super) fn sort_and_dedup(
     }
 }
 
+pub(super) fn natural_cmp_bytes_delegate(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    natural_cmp_bytes(a, b)
+}
+
 fn path_size(world: &dyn OsWorld, path: &[u8]) -> u64 {
     let trimmed = path.strip_suffix(b"/").unwrap_or(path);
     NulFreeBytes::new(trimmed)
@@ -401,7 +411,11 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                 out.dotglob = true;
                 i += 1;
             }
-            b'M' | b'T' | b'n' | b'C' | b'q' => i += 1,
+            b'n' => {
+                out.numeric_sort = Some(!negate);
+                i += 1;
+            }
+            b'M' | b'T' | b'C' | b'q' => i += 1,
             b'P' => {
                 i += 1;
                 let Some(arg) = parse_delimited_arg(bytes, &mut i) else {

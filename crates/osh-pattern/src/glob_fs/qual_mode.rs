@@ -440,3 +440,41 @@ fn trim_slashes(bytes: &[u8]) -> &[u8] {
     }
     &bytes[..end]
 }
+
+/// Compares two byte slices numerically on embedded ASCII digit runs (`NUMERIC_GLOB_SORT`).
+pub(super) fn natural_cmp_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < a.len() && ib < b.len() {
+        if a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
+            let sa = ia;
+            while ia < a.len() && a[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < b.len() && b[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let na = std::str::from_utf8(&a[sa..ia])
+                .ok()
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            let nb = std::str::from_utf8(&b[sb..ib])
+                .ok()
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            let ord = na.cmp(&nb);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = a[ia].cmp(&b[ib]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+    a.len().cmp(&b.len())
+}

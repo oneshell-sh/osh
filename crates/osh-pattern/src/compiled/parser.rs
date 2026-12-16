@@ -29,9 +29,6 @@ impl PatternParser<'_> {
 
     fn parse_alt(&mut self, in_group: bool) -> GlobNode {
         let first = self.parse_exclude(in_group);
-        if !in_group {
-            return first;
-        }
         let mut branches = vec![first];
         while self.peek() == Some(b'|') {
             self.pos += 1;
@@ -49,8 +46,8 @@ impl PatternParser<'_> {
             return false;
         }
         match self.src.get(self.pos + 1).copied() {
-            None | Some(b'~') => false,
-            Some(b')' | b'|') if in_group => false,
+            None | Some(b'~' | b'|') => false,
+            Some(b')') if in_group => false,
             Some(_) => true,
         }
     }
@@ -78,7 +75,7 @@ impl PatternParser<'_> {
     fn parse_seq(&mut self, in_group: bool) -> GlobNode {
         let mut nodes = Vec::new();
         while let Some(b) = self.peek() {
-            if in_group && matches!(b, b')' | b'|') {
+            if b == b'|' || (in_group && b == b')') {
                 break;
             }
             if self.is_exclude_tilde(in_group) {
