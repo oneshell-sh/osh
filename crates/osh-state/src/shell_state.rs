@@ -319,7 +319,7 @@ impl ShellState {
         let saved_extra_options =
             (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
         let saved_disabled_patterns =
-            (!self.disabled_patterns.is_empty()).then(|| self.disabled_patterns.clone());
+            (!self.disabled_patterns.is_empty()).then(|| Box::new(self.disabled_patterns.clone()));
         let fn_name = ((name.0 as usize) < self.interner.len())
             .then(|| self.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
@@ -333,7 +333,7 @@ impl ShellState {
         } else {
             None
         };
-        let saved_traps = (!self.traps.is_empty()).then(|| self.traps.clone());
+        let saved_traps = (!self.traps.is_empty()).then(|| Box::new(self.traps.clone()));
         let saved_trap_fns = (!self.active_trap_fns.is_empty()).then(|| {
             Box::new(
                 self.active_trap_fns
@@ -395,10 +395,12 @@ impl ShellState {
             self.noerrreturn = saved_noerrreturn;
             let restore_options = self.policy.local_options;
             let restore_traps = self.policy.local_traps;
-            let restore_patterns = self.extra_option("localpatterns", false);
+            let restore_patterns = (!self.disabled_patterns.is_empty()
+                || saved_disabled_patterns.is_some())
+                && self.extra_option("localpatterns", false);
             if restore_patterns {
                 match saved_disabled_patterns.take() {
-                    Some(saved) => self.disabled_patterns = saved,
+                    Some(saved) => self.disabled_patterns = *saved,
                     None => self.disabled_patterns.clear(),
                 }
             }
@@ -436,7 +438,7 @@ impl ShellState {
                     None
                 };
                 match saved_traps.take() {
-                    Some(traps) => self.traps = traps,
+                    Some(traps) => self.traps = *traps,
                     None => self.traps.clear(),
                 }
                 let prev_active = std::mem::take(&mut self.active_trap_fns);

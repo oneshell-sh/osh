@@ -71,17 +71,21 @@ impl DialectFrontend for ZshFrontend {
             return Ok(None);
         };
         let end_pos = cursor.pos().max(start_pos);
+        let line_base = cursor.line_at_pos(start_pos);
         let full_bytes = cursor.bytes();
-        let line_base = full_bytes[..start_pos.min(full_bytes.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count() as u32
-            + 1;
         unit.source_byte_base = start_pos as u32;
         unit.source_line_base = line_base;
         let slice_end = end_pos.min(full_bytes.len());
         let slice_start = start_pos.min(slice_end);
-        unit.source = Some(std::sync::Arc::from(&full_bytes[slice_start..slice_end]));
+        let slice = &full_bytes[slice_start..slice_end];
+        if slice.contains(&b'\n')
+            || unit
+                .stmts
+                .iter()
+                .any(|(s, _)| matches!(s, osh_hir::Stmt::FuncDef { .. }))
+        {
+            unit.source = Some(std::sync::Arc::from(slice));
+        }
         unit.set_root(root_id);
         Ok(Some(unit))
     }

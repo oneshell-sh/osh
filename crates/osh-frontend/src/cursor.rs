@@ -8,6 +8,8 @@ pub struct SourceCursor<'a> {
     source_id: SourceId,
     bytes: &'a [u8],
     pos: usize,
+    scanned_line_pos: usize,
+    scanned_line_num: u32,
 }
 
 impl<'a> SourceCursor<'a> {
@@ -19,7 +21,32 @@ impl<'a> SourceCursor<'a> {
             source_id,
             bytes,
             pos: 0,
+            scanned_line_pos: 0,
+            scanned_line_num: 1,
         }
+    }
+
+    /// Returns the 1-based line number at `target_pos` in amortized O(1) time for
+    /// forward-moving parsing (avoiding quadratic newline rescans on large scripts).
+    #[inline]
+    pub fn line_at_pos(&mut self, target_pos: usize) -> u32 {
+        let clamped = target_pos.min(self.bytes.len());
+        if clamped >= self.scanned_line_pos {
+            let delta = self.bytes[self.scanned_line_pos..clamped]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32;
+            self.scanned_line_pos = clamped;
+            self.scanned_line_num = self.scanned_line_num.saturating_add(delta);
+        } else {
+            let count = self.bytes[..clamped]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count() as u32;
+            self.scanned_line_pos = clamped;
+            self.scanned_line_num = count.saturating_add(1);
+        }
+        self.scanned_line_num
     }
 
     /// Returns the source identifier associated with this buffer.

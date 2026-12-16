@@ -1,7 +1,8 @@
 //! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
 
-use osh_core::{ArrayBase, SmallBytes};
+use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript};
+use osh_state::{HotOptions, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
@@ -9,8 +10,8 @@ use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
 use crate::expand::subscript::{
-    expand_assoc_key_word, index_param_val, resolve_pos, slice_param_val,
-    try_apply_pattern_subscript,
+    ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val, resolve_pos,
+    slice_param_val, try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
@@ -636,4 +637,93 @@ fn lookup_assoc_pairs(pairs: Vec<(SmallBytes, SmallBytes)>, key: &SmallBytes) ->
         }
     }
     ParamVal::Unset
+}
+
+/// O(1) direct subscript lookup on `ScopeStack`-stored `AssocArray` and `DenseArray` values,
+/// avoiding deep cloning of large hash maps/arrays (e.g., `$_comps[$key]`, `$ZSH_HIGHLIGHT_STYLES[$key]`).
+pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    sym: Symbol,
+    sub: &Subscript,
+) -> Result<Option<ParamVal>, VmError> {
+    const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
+        .union(VarFlags::FLOAT)
+        .union(VarFlags::LOWERCASE)
+        .union(VarFlags::UPPERCASE)
+        .union(VarFlags::LEFT_JUSTIFY)
+        .union(VarFlags::RIGHT_JUSTIFY)
+        .union(VarFlags::ZERO_FILL);
+    let mode = ctx.state.policy.scope_mode;
+    let is_assoc = {
+        let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
+            return Ok(None);
+        };
+        if slot.flags.intersects(FORMAT_FLAGS) {
+            return Ok(None);
+        }
+        match slot.value.as_ref() {
+            Some(Value::AssocArray(_)) => {
+                if ctx.state.interner.try_resolve(sym) == Some(b"sysparams") {
+                    return Ok(None);
+                }
+                true
+            }
+            Some(Value::DenseArray(_)) => false,
+            _ => return Ok(None),
+        }
+    };
+    if is_assoc {
+        let key = match sub {
+            Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
+            Subscript::IndexOrKey { key, .. } => expand_assoc_key_word(ctx, unit, *key)?,
+            Subscript::Slice {
+                raw_key: Some(key), ..
+            } => expand_assoc_key_word(ctx, unit, *key)?,
+            Subscript::Key(w) => {
+                let (flags, k) = expand_subscript_key_word(ctx, unit, *w)?;
+                if flags.as_ref().is_some_and(ParsedSubFlags::has_mode) {
+                    return Ok(None);
+                }
+                k
+            }
+            Subscript::At
+            | Subscript::Star
+            | Subscript::Slice { raw_key: None, .. }
+            | Subscript::Fish(_) => return Ok(None),
+        };
+        let mode = ctx.state.policy.scope_mode;
+        if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?
+            && let Some(Value::AssocArray(map)) = slot.value.as_ref()
+        {
+            return Ok(Some(
+                map.get(key.as_bytes())
+                    .cloned()
+                    .map_or(ParamVal::Unset, ParamVal::Scalar),
+            ));
+        }
+        return Ok(None);
+    }
+
+    if ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
+        return Ok(None);
+    }
+    let idx = match sub {
+        Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
+            eval_arith(ctx, unit, *a)?.to_int()
+        }
+        _ => return Ok(None),
+    };
+    let mode = ctx.state.policy.scope_mode;
+    let base = ctx.state.policy.array_base;
+    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?
+        && let Some(Value::DenseArray(elems)) = slot.value.as_ref()
+    {
+        return Ok(Some(
+            resolve_pos(idx, elems.len(), base)
+                .and_then(|pos| elems.get(pos).cloned())
+                .map_or(ParamVal::Unset, ParamVal::Scalar),
+        ));
+    }
+    Ok(None)
 }

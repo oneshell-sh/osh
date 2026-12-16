@@ -361,16 +361,15 @@ impl ScopeStack {
         while idx > 0 {
             idx -= 1;
             let frame = &self.frames[idx];
-            if let Some(slot) = frame.find_slot(name) {
-                if !self.has_private_vars
+            if let Some(slot) = frame.find_slot(name)
+                && (!self.has_private_vars
                     || idx == active_local_frame
                     || !matches!(
                         &frame.slots[slot],
                         ScopeCell::Slot(s) if s.flags.contains(VarFlags::PRIVATE)
-                    )
-                {
-                    return Some((idx, slot));
-                }
+                    ))
+            {
+                return Some((idx, slot));
             }
             if mode == ScopeLookupMode::Lexical
                 && matches!(

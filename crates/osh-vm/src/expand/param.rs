@@ -295,22 +295,29 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         in_double_quotes
     };
 
-    // O(1) fast path for direct subscript reads on lazy Zsh special associative tables
+    let need_meta = has_indirect_p
+        || param
+            .zsh_flags
+            .iter()
+            .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"t"));
+
+    // O(1) fast path for direct subscript reads on ScopeStack AssocArray/DenseArray values
+    // (`$_comps[$k]`, `$ZSH_HIGHLIGHT_STYLES[$k]`, `$arr[$i]`) and lazy Zsh special tables
     // (`$commands[(e)ls]`, `$builtins[cd]`, `$functions[f]`, `$aliases[ll]`, `$options[x]`, ...).
-    let (mut val, type_meta, target_sym) = if !has_indirect_p
+    let (mut val, type_meta, target_sym) = if !need_meta
+        && !has_indirect_p
         && !is_colon_slice
         && !skip_sub_for_op_keys
         && !wants_keys_flag
+        && !wants_values_flag
         && let (osh_hir::ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
-        && let Some(direct) = try_resolve_lazy_subscript(ctx, unit, *sym, sub)?
-    {
+        && let Some(direct) =
+            match slice_ops::try_resolve_direct_scope_subscript(ctx, unit, *sym, sub)? {
+                Some(v) => Some(v),
+                None => try_resolve_lazy_subscript(ctx, unit, *sym, sub)?,
+            } {
         (direct, None, Some(*sym))
     } else {
-        let need_meta = has_indirect_p
-            || param
-                .zsh_flags
-                .iter()
-                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"t"));
         let resolved = resolve_target(ctx, unit, &param.target, resolve_dquotes, need_meta)?;
         let mut val = resolved.val;
         let mut type_meta = resolved.type_meta;

@@ -228,6 +228,8 @@ pub fn compile_hir_with_id(
         },
         debug_hooks: Vec::new(),
         has_lines,
+        line_scan_rel: 0,
+        line_scan_file_line: unit.source_line_base,
         current_line: u32::MAX,
         unwind: Vec::new(),
         redir_lists: Vec::new(),
@@ -287,6 +289,8 @@ pub(super) struct Compiler<'a> {
     pub(super) pc_lines: Vec<u32>,
     pub(super) debug_hooks: Vec<DebugHook>,
     pub(super) has_lines: bool,
+    pub(super) line_scan_rel: usize,
+    pub(super) line_scan_file_line: u32,
     pub(super) current_line: u32,
     pub(super) unwind: Vec<UnwindEntry>,
     pub(super) redir_lists: Vec<SmallVec<[RedirId; 2]>>,
@@ -295,6 +299,37 @@ pub(super) struct Compiler<'a> {
 }
 
 impl Compiler<'_> {
+    #[inline]
+    pub(super) fn lineno_at_offset(&mut self, offset: u32) -> Option<u32> {
+        if self.unit.source_line_base == 0 {
+            return None;
+        }
+        let file_line = match self.unit.source.as_deref() {
+            None => self.unit.source_line_base,
+            Some(src) => {
+                let rel =
+                    (offset.saturating_sub(self.unit.source_byte_base) as usize).min(src.len());
+                if rel >= self.line_scan_rel {
+                    let delta = src[self.line_scan_rel..rel]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count() as u32;
+                    self.line_scan_rel = rel;
+                    self.line_scan_file_line = self.line_scan_file_line.saturating_add(delta);
+                } else {
+                    let count = src[..rel].iter().filter(|&&b| b == b'\n').count() as u32;
+                    self.line_scan_rel = rel;
+                    self.line_scan_file_line = self.unit.source_line_base.saturating_add(count);
+                }
+                self.line_scan_file_line
+            }
+        };
+        Some(match self.unit.func_line_base {
+            Some(base) => file_line.saturating_sub(base),
+            None => file_line,
+        })
+    }
+
     #[inline]
     pub(super) fn pc(&self) -> u32 {
         u32::try_from(self.ops.len()).expect("bytecode chunk exceeded u32::MAX ops")
@@ -332,7 +367,7 @@ impl Compiler<'_> {
             }
             _ => {
                 let prev_line = self.current_line;
-                let lineno = self.unit.lineno_at_offset(span.start).unwrap_or(0);
+                let lineno = self.lineno_at_offset(span.start).unwrap_or(0);
                 if self.has_lines {
                     self.current_line = lineno;
                 }
@@ -423,7 +458,7 @@ impl Compiler<'_> {
             .ok_or_else(|| VmError::Runtime(format!("invalid stmt handle {id}")))?;
         let prev_line = self.current_line;
         if self.has_lines
-            && let Some(ln) = self.unit.lineno_at_offset(span.start)
+            && let Some(ln) = self.lineno_at_offset(span.start)
         {
             self.current_line = ln;
         }
