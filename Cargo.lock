@@ -18,6 +18,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -149,6 +155,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "osh-frontend"
+version = "0.1.0"
+dependencies = [
+ "osh-core",
+ "osh-hir",
+ "rustc-hash",
+ "smallvec",
+]
+
+[[package]]
 name = "osh-hir"
 version = "0.1.0"
 dependencies = [
@@ -178,6 +194,37 @@ dependencies = [
  "osh-core",
  "osh-hir",
  "smallvec",
+]
+
+[[package]]
+name = "osh-parse-zsh"
+version = "0.1.0"
+dependencies = [
+ "osh-core",
+ "osh-frontend",
+ "osh-hir",
+ "smallvec",
+]
+
+[[package]]
+name = "osh-pattern"
+version = "0.1.0"
+dependencies = [
+ "osh-core",
+ "osh-hir",
+ "osh-sys",
+ "smallvec",
+]
+
+[[package]]
+name = "osh-state"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "osh-core",
+ "osh-hir",
+ "osh-mir",
+ "rustc-hash",
 ]
 
 [[package]]

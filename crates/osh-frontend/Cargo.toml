@@ -1,0 +1,15 @@
+[package]
+name = "osh-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+osh-core.workspace = true
+osh-hir.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
