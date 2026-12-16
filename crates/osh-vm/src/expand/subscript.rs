@@ -1,22 +1,24 @@
 //! Zsh subscript pattern flags (`[(i)pat]`, `[(I)pat]`, `[(r)pat]`, `[(R)pat]`,
-//! `[(k)pat]`, `[(K)pat]`, and `e` exact match).
+//! `[(k)pat]`, `[(K)pat]`, `b:N:` begin index, and `e` exact match).
+
+mod scalar;
 
 use osh_core::{ArrayBase, SmallBytes};
 use osh_hir::{HirUnit, WordId, WordPart, ZshParamFlag};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
+use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
+use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
+pub(crate) use crate::expand::subscript::scalar::{index_param_val, resolve_pos, slice_param_val};
 use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal};
-use crate::expand::{
-    append_fragment_pattern, append_fragment_scalar, expand_part, expand_word_pattern,
-    expand_word_scalar,
-};
+use crate::expand::{append_fragment_scalar, expand_part, expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum SubFlagMode {
+pub(super) enum SubFlagMode {
     /// `[(i)pat]`: first matching key (assoc) or index (array).
     FirstKey,
     /// `[(I)pat]`: all matching keys (assoc) or last matching index (array).
@@ -31,15 +33,16 @@ enum SubFlagMode {
     AllKeyPat,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ParsedSubFlags {
-    mode: Option<SubFlagMode>,
-    exact: bool,
+    pub(super) mode: Option<SubFlagMode>,
+    pub(super) exact: bool,
+    pub(super) begin_expr: Option<SmallBytes>,
 }
 
 impl ParsedSubFlags {
     #[inline]
-    pub(super) const fn has_mode(self) -> bool {
+    pub(super) const fn has_mode(&self) -> bool {
         self.mode.is_some()
     }
 }
@@ -103,7 +106,7 @@ pub(crate) fn expand_assoc_key_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
     let (flags, key) = expand_subscript_key_word(ctx, unit, word_id)?;
-    if flags.is_none_or(|f| f.mode.is_none()) {
+    if flags.as_ref().is_none_or(|f| f.mode.is_none()) {
         Ok(key)
     } else {
         expand_word_scalar(ctx, unit, word_id)
@@ -154,8 +157,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut pb = tail.to_vec();
                 let mut pquals = Vec::new();
                 for part in &word.parts[1..] {
-                    let frag = expand_part(ctx, unit, part, false, &mut pquals)?;
-                    append_fragment_pattern(&frag, &mut pb);
+                    scalar::append_subscript_pattern_part(ctx, unit, part, &mut pb, &mut pquals)?;
                 }
                 pb
             };
@@ -169,6 +171,31 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             let scalar_rest = strip_flag_prefix_scalar(scalar_word.as_bytes()).unwrap_or(pat_rest);
             (flags, pat_rest.to_vec(), scalar_rest.to_vec())
         };
+
+    // Check for pattern-bounded range slice like `$string[(r)b?r,(R)b?r]`.
+    if !matches!(val, ParamVal::Assoc(_))
+        && let Some(comma) = scalar::find_top_level_comma(&scalar_rest_owned)
+        && flags.mode.is_some()
+    {
+        let opts = PatternOpts {
+            extended_glob: ctx.state.syntax.extended_glob,
+            ksh_glob: ctx.state.syntax.ksh_glob,
+            nocase: ctx.state.policy.glob_nocase,
+        };
+        let base = ctx.state.policy.array_base;
+        if let Some(sliced) = scalar::try_apply_pattern_range_slice(
+            ctx,
+            val,
+            &flags,
+            &pat_rest_owned,
+            &scalar_rest_owned,
+            comma,
+            opts,
+            base,
+        )? {
+            return Ok(Some(sliced));
+        }
+    }
 
     let Some(mode) = flags.mode else {
         return Ok(match val {
@@ -197,6 +224,11 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let base = ctx.state.policy.array_base;
 
+    let begin = match &flags.begin_expr {
+        Some(expr) => Some(coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int()),
+        None => None,
+    };
+
     let result = match val {
         ParamVal::Unset => ParamVal::Unset,
         ParamVal::Assoc(pairs) => apply_assoc_pattern_sub(
@@ -216,20 +248,19 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             &pat_rest_owned,
             &scalar_rest_owned,
             opts,
+            begin,
             base,
         ),
-        ParamVal::Scalar(s) => {
-            let elems = [s.clone()];
-            apply_array_pattern_sub(
-                &elems,
-                mode,
-                flags.exact,
-                &pat_rest_owned,
-                &scalar_rest_owned,
-                opts,
-                base,
-            )
-        }
+        ParamVal::Scalar(s) => scalar::apply_scalar_pattern_sub(
+            s,
+            mode,
+            flags.exact,
+            &pat_rest_owned,
+            &scalar_rest_owned,
+            opts,
+            begin,
+            base,
+        ),
     };
     Ok(Some(result))
 }
@@ -248,11 +279,17 @@ fn apply_assoc_pattern_sub(
     wants_keys: bool,
     wants_values: bool,
 ) -> ParamVal {
-    let compiled = (!exact && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat))
-        .then(|| compile_pattern_bytes(pat_rest, opts));
+    let bad_pat = !exact
+        && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat)
+        && scalar::is_bad_pattern(pat_rest);
+    let compiled =
+        (!exact && !bad_pat && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat))
+            .then(|| compile_pattern_bytes(pat_rest, opts));
     let matches = |haystack: &[u8]| -> bool {
         if exact {
             haystack == scalar_rest
+        } else if bad_pat {
+            false
         } else {
             compiled.as_ref().is_some_and(|pat| pat.is_match(haystack))
         }
@@ -272,7 +309,9 @@ fn apply_assoc_pattern_sub(
                 .iter()
                 .find(|(_, v)| matches(v.as_bytes()))
                 .map_or(ParamVal::Unset, |(k, v)| {
-                    if wants_keys && !wants_values {
+                    if wants_keys && wants_values {
+                        ParamVal::Assoc(vec![(k.clone(), v.clone())])
+                    } else if wants_keys {
                         ParamVal::Scalar(k.clone())
                     } else {
                         ParamVal::Scalar(v.clone())
@@ -296,7 +335,9 @@ fn apply_assoc_pattern_sub(
                 .iter()
                 .find(|(k, _)| matches(k.as_bytes()))
                 .map_or(ParamVal::Unset, |(k, v)| {
-                    if wants_values && !wants_keys {
+                    if wants_keys && wants_values {
+                        ParamVal::Assoc(vec![(k.clone(), v.clone())])
+                    } else if wants_values {
                         ParamVal::Scalar(v.clone())
                     } else {
                         ParamVal::Scalar(k.clone())
@@ -309,6 +350,8 @@ fn apply_assoc_pattern_sub(
                 .filter(|(k, _)| {
                     if exact {
                         k.as_bytes() == scalar_rest
+                    } else if scalar::is_bad_pattern(k.as_bytes()) {
+                        false
                     } else {
                         compile_pattern_bytes(k.as_bytes(), opts).is_match(scalar_rest)
                     }
@@ -322,12 +365,16 @@ fn apply_assoc_pattern_sub(
             .find(|(k, _)| {
                 if exact {
                     k.as_bytes() == scalar_rest
+                } else if scalar::is_bad_pattern(k.as_bytes()) {
+                    false
                 } else {
                     compile_pattern_bytes(k.as_bytes(), opts).is_match(scalar_rest)
                 }
             })
             .map_or(ParamVal::Unset, |(k, v)| {
-                if wants_keys && !wants_values {
+                if wants_keys && wants_values {
+                    ParamVal::Assoc(vec![(k.clone(), v.clone())])
+                } else if wants_keys {
                     ParamVal::Scalar(k.clone())
                 } else {
                     ParamVal::Scalar(v.clone())
@@ -336,6 +383,10 @@ fn apply_assoc_pattern_sub(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "array pattern subscript carries mode, exact flag, pattern/scalar slices, options, begin index, and base"
+)]
 fn apply_array_pattern_sub(
     elems: &[SmallBytes],
     mode: SubFlagMode,
@@ -343,13 +394,20 @@ fn apply_array_pattern_sub(
     pat_rest: &[u8],
     scalar_rest: &[u8],
     opts: PatternOpts,
+    begin: Option<i64>,
     base: ArrayBase,
 ) -> ParamVal {
-    let compiled = (!exact && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat))
-        .then(|| compile_pattern_bytes(pat_rest, opts));
+    let bad_pat = !exact
+        && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat)
+        && scalar::is_bad_pattern(pat_rest);
+    let compiled =
+        (!exact && !bad_pat && !matches!(mode, SubFlagMode::FirstKeyPat | SubFlagMode::AllKeyPat))
+            .then(|| compile_pattern_bytes(pat_rest, opts));
     let matches = |haystack: &[u8]| -> bool {
         if exact {
             haystack == scalar_rest
+        } else if bad_pat {
+            false
         } else {
             compiled.as_ref().is_some_and(|pat| pat.is_match(haystack))
         }
@@ -358,29 +416,29 @@ fn apply_array_pattern_sub(
 
     match mode {
         SubFlagMode::FirstKey => {
-            let idx = elems
-                .iter()
-                .position(|e| matches(e.as_bytes()))
-                .map_or(elems.len() + offset, |pos| pos + offset);
+            let found = scalar::resolve_begin_forward(begin, elems.len(), base).and_then(|start| {
+                elems[start..]
+                    .iter()
+                    .position(|e| matches(e.as_bytes()))
+                    .map(|rel| start + rel)
+            });
+            let idx = found.map_or(elems.len() + offset, |pos| pos + offset);
             ParamVal::Scalar(SmallBytes::from(idx.to_string()))
         }
         SubFlagMode::AllKey => {
-            let idx: isize = elems
-                .iter()
-                .rposition(|e| matches(e.as_bytes()))
+            let found = scalar::resolve_begin_reverse(begin, elems.len(), base)
+                .and_then(|end| elems[..=end].iter().rposition(|e| matches(e.as_bytes())));
+            let idx: isize = found
                 .map_or(if base == ArrayBase::OneBased { 0 } else { -1 }, |pos| {
                     (pos + offset) as isize
                 });
             ParamVal::Scalar(SmallBytes::from(idx.to_string()))
         }
-        SubFlagMode::FirstVal => elems
-            .iter()
-            .find(|e| matches(e.as_bytes()))
+        SubFlagMode::FirstVal => scalar::resolve_begin_forward(begin, elems.len(), base)
+            .and_then(|start| elems[start..].iter().find(|e| matches(e.as_bytes())))
             .map_or(ParamVal::Unset, |e| ParamVal::Scalar(e.clone())),
-        SubFlagMode::AllVal => elems
-            .iter()
-            .rev()
-            .find(|e| matches(e.as_bytes()))
+        SubFlagMode::AllVal => scalar::resolve_begin_reverse(begin, elems.len(), base)
+            .and_then(|end| elems[..=end].iter().rev().find(|e| matches(e.as_bytes())))
             .map_or(ParamVal::Unset, |e| ParamVal::Scalar(e.clone())),
         SubFlagMode::FirstKeyPat => elems
             .iter()
@@ -417,6 +475,7 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
     }
     let mut mode: Option<SubFlagMode> = None;
     let mut exact = false;
+    let mut begin_expr: Option<SmallBytes> = None;
     let mut i = 0usize;
     while i < flag_bytes.len() {
         let b = flag_bytes[i];
@@ -430,8 +489,11 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
             b'K' => mode = Some(SubFlagMode::AllKeyPat),
             b'e' => exact = true,
             b'w' | b'f' | b'p' => {}
-            b'b' | b'n' | b's' => {
-                // Skip delimited argument such as `b:2:` or `b.1.`.
+            b'b' => {
+                let arg = read_delim_arg(flag_bytes, &mut i)?;
+                begin_expr = Some(SmallBytes::from_slice(arg));
+            }
+            b'n' | b's' => {
                 if !skip_delim_arg(flag_bytes, &mut i) {
                     return None;
                 }
@@ -439,7 +501,41 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
             _ => return None,
         }
     }
-    Some((ParsedSubFlags { mode, exact }, &raw[close + 1..]))
+    Some((
+        ParsedSubFlags {
+            mode,
+            exact,
+            begin_expr,
+        },
+        &raw[close + 1..],
+    ))
+}
+
+fn read_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let &delim = raw.get(*pos)?;
+    *pos += 1;
+    let close = match delim {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b'<' => b'>',
+        c => c,
+    };
+    let start = *pos;
+    while *pos < raw.len() && raw[*pos] != close {
+        if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
+            *pos += 2;
+        } else {
+            *pos += 1;
+        }
+    }
+    if *pos < raw.len() && raw[*pos] == close {
+        let arg = &raw[start..*pos];
+        *pos += 1;
+        Some(arg)
+    } else {
+        None
+    }
 }
 
 fn strip_flag_prefix_scalar(raw: &[u8]) -> Option<&[u8]> {
@@ -492,13 +588,16 @@ fn skip_delim_arg(raw: &[u8], pos: &mut usize) -> bool {
     }
 }
 
-pub(super) fn param_val_len(val: &ParamVal) -> usize {
+pub(super) fn param_val_len(val: &ParamVal, indexing: StrIndexing) -> usize {
     match val {
         ParamVal::Unset => 0,
-        ParamVal::Scalar(s) => match s.as_str() {
-            Ok(t) => t.chars().count(),
-            Err(_) => s.len(),
-        },
+        ParamVal::Scalar(s) => {
+            if indexing.is_utf8() {
+                s.as_str().map_or_else(|_| s.len(), |t| t.chars().count())
+            } else {
+                s.len()
+            }
+        }
         ParamVal::Array(v) => v.len(),
         ParamVal::Assoc(p) => p.len(),
     }
@@ -559,101 +658,11 @@ pub(super) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if count_result {
         consumed.hash_count = true;
+        let indexing = active_str_indexing(ctx);
         Ok(ParamVal::Scalar(SmallBytes::from(
-            param_val_len(&filtered).to_string(),
+            param_val_len(&filtered, indexing).to_string(),
         )))
     } else {
         Ok(filtered)
-    }
-}
-
-pub(super) fn resolve_pos(idx: i64, len: usize, base: ArrayBase) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).ok()?;
-        len.checked_sub(dist)
-    } else {
-        let pos = match base {
-            ArrayBase::ZeroBased => usize::try_from(idx).ok()?,
-            ArrayBase::OneBased => {
-                if idx == 0 {
-                    return None;
-                }
-                usize::try_from(idx - 1).ok()?
-            }
-        };
-        (pos < len).then_some(pos)
-    }
-}
-
-pub(super) fn slice_param_val(
-    val: ParamVal,
-    start: i64,
-    end: Option<i64>,
-    base: ArrayBase,
-) -> ParamVal {
-    match val {
-        ParamVal::Unset => ParamVal::Unset,
-        ParamVal::Scalar(s) => {
-            let len = s.len();
-            if len == 0 {
-                return ParamVal::Scalar(SmallBytes::empty());
-            }
-            let sp = resolve_slice_start(start, len, base);
-            let ep = match end {
-                Some(e) => resolve_slice_end_inclusive(e, len, base),
-                None => len,
-            };
-            if sp < ep && ep <= len {
-                ParamVal::Scalar(s.slice(sp..ep))
-            } else {
-                ParamVal::Scalar(SmallBytes::empty())
-            }
-        }
-        ParamVal::Array(v) => {
-            let len = v.len();
-            if len == 0 {
-                return ParamVal::Array(Vec::new());
-            }
-            let sp = resolve_slice_start(start, len, base);
-            let ep = match end {
-                Some(e) => resolve_slice_end_inclusive(e, len, base),
-                None => len,
-            };
-            if sp < ep && ep <= len {
-                ParamVal::Array(v[sp..ep].to_vec())
-            } else {
-                ParamVal::Array(Vec::new())
-            }
-        }
-        ParamVal::Assoc(_) => ParamVal::Array(Vec::new()),
-    }
-}
-
-pub(super) fn resolve_slice_start(idx: i64, len: usize, base: ArrayBase) -> usize {
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len);
-        len.saturating_sub(dist)
-    } else {
-        match base {
-            ArrayBase::ZeroBased => usize::try_from(idx).unwrap_or(len).min(len),
-            ArrayBase::OneBased => usize::try_from(idx.saturating_sub(1)).unwrap_or(0).min(len),
-        }
-    }
-}
-
-pub(super) fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
-        len.saturating_add(1).saturating_sub(dist).min(len)
-    } else {
-        match base {
-            ArrayBase::ZeroBased => usize::try_from(idx.saturating_add(1))
-                .unwrap_or(len)
-                .min(len),
-            ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0).min(len),
-        }
     }
 }

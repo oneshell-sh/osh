@@ -16,30 +16,28 @@ pub(super) fn path_head_n(s: SmallBytes, count: u32) -> SmallBytes {
     if bytes.is_empty() {
         return s;
     }
-    let is_abs = bytes[0] == b'/';
-    let mut parts: Vec<&[u8]> = bytes
-        .split(|&b| b == b'/')
-        .filter(|p| !p.is_empty())
-        .collect();
-    let total = parts.len() + usize::from(is_abs);
-    let keep = (count as usize).min(total);
+    let keep = count as usize;
     if keep == 0 {
         return SmallBytes::empty();
     }
+    let spans = component_spans(bytes);
+    let is_abs = bytes[0] == b'/';
     if is_abs {
         if keep == 1 {
             return SmallBytes::from("/");
         }
-        parts.truncate(keep - 1);
-        let mut out = Vec::new();
-        for p in parts {
-            out.push(b'/');
-            out.extend_from_slice(p);
+        let comp_keep = keep - 1;
+        if comp_keep >= spans.len() {
+            return SmallBytes::from_slice(bytes);
         }
-        SmallBytes::from(out)
+        let (_, end) = spans[comp_keep - 1];
+        SmallBytes::from_slice(&bytes[..end])
     } else {
-        parts.truncate(keep);
-        SmallBytes::from(parts.join(&b'/'))
+        if keep >= spans.len() {
+            return SmallBytes::from_slice(bytes);
+        }
+        let (_, end) = spans[keep - 1];
+        SmallBytes::from_slice(&bytes[..end])
     }
 }
 
@@ -56,20 +54,40 @@ pub(super) fn path_tail_n(s: SmallBytes, count: u32) -> SmallBytes {
     if bytes.is_empty() {
         return s;
     }
-    let is_abs = bytes[0] == b'/';
-    let parts: Vec<&[u8]> = bytes
-        .split(|&b| b == b'/')
-        .filter(|p| !p.is_empty())
-        .collect();
     let keep = count as usize;
     if keep == 0 {
         return SmallBytes::empty();
     }
-    if keep >= parts.len() + usize::from(is_abs) || (keep > parts.len() && is_abs) {
+    let spans = component_spans(bytes);
+    let is_abs = bytes[0] == b'/';
+    if keep >= spans.len() + usize::from(is_abs) || (keep > spans.len() && is_abs) {
         return SmallBytes::from_slice(bytes);
     }
-    let start = parts.len().saturating_sub(keep);
-    SmallBytes::from(parts[start..].join(&b'/'))
+    if spans.is_empty() {
+        return SmallBytes::from_slice(bytes);
+    }
+    let start_idx = spans.len().saturating_sub(keep);
+    let (start, _) = spans[start_idx];
+    SmallBytes::from_slice(&bytes[start..])
+}
+
+/// Returns `(start, end)` byte spans of non-empty path components, treating runs of `/` as one separator.
+fn component_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b'/' {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'/' {
+            i += 1;
+        }
+        if i > start {
+            spans.push((start, i));
+        }
+    }
+    spans
 }
 
 pub(super) fn path_root(s: SmallBytes) -> SmallBytes {

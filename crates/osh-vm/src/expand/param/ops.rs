@@ -8,10 +8,10 @@ use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
 
 use crate::error::VmError;
+use crate::expand::expand_word_scalar;
 use crate::expand::lazy_params::resolve_named;
-use crate::expand::param::first_ifs_byte;
+use crate::expand::param::slice_ops::{expand_assign_array_elems, join_with_ifs};
 use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
-use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -41,15 +41,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(val);
     }
     if has_raw_flag(zsh_flags, b"A") {
-        let mut elems = expand_word_fields_with_glob(ctx, unit, word, GlobMode::Disabled)?;
-        if split_override == Some(true) {
-            let ifs = crate::expand::glob_ifs::read_ifs(ctx);
-            let mut split_elems = Vec::new();
-            for e in elems {
-                split_elems.extend(split_by_ifs_bytes(e.as_bytes(), ifs.as_bytes()));
-            }
-            elems = split_elems;
-        }
+        let elems = expand_assign_array_elems(ctx, unit, word, split_override)?;
         if let Some(sym) = target_sym {
             let policy = ctx.state.policy.clone();
             ctx.state.scopes.set_var(
@@ -74,31 +66,6 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ParamVal::Scalar(fallback))
 }
 
-fn split_by_ifs_bytes(bytes: &[u8], ifs: &[u8]) -> Vec<SmallBytes> {
-    if ifs.is_empty() {
-        return if bytes.is_empty() {
-            Vec::new()
-        } else {
-            vec![SmallBytes::from_slice(bytes)]
-        };
-    }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && ifs.contains(&bytes[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && !ifs.contains(&bytes[i]) {
-            i += 1;
-        }
-        if i > start {
-            out.push(SmallBytes::from_slice(&bytes[start..i]));
-        }
-    }
-    out
-}
-
 /// Handles Zsh `${arr:|excl}`, `${arr:*inter}`, `${arr:^other}`, `${arr:^^other}`.
 pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -118,18 +85,38 @@ pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
     let other_name = expand_word_scalar(ctx, unit, word)?;
-    let other_elems: Vec<SmallBytes> =
-        if let Some(sym) = ctx.state.interner.lookup(other_name.as_bytes()) {
-            resolve_named(ctx, sym)?.val.into_elements()
-        } else {
-            Vec::new()
-        };
+    if matches!(op_bytes, b":^" | b":^^") && !is_valid_zsh_ident(other_name.as_bytes()) {
+        return Err(VmError::Runtime(format!(
+            "not an identifier: {}",
+            String::from_utf8_lossy(other_name.as_bytes())
+        )));
+    }
+    if matches!(op_bytes, b":^" | b":^^")
+        && ctx.state.policy.nounset
+        && matches!(val, ParamVal::Unset)
+    {
+        return Err(VmError::Runtime("parameter not set".to_owned()));
+    }
+    let other_val = if let Some(sym) = ctx.state.interner.lookup(other_name.as_bytes()) {
+        resolve_named(ctx, sym)?.val
+    } else {
+        ParamVal::Unset
+    };
+    if matches!(op_bytes, b":^" | b":^^")
+        && ctx.state.policy.nounset
+        && matches!(other_val, ParamVal::Unset)
+    {
+        return Err(VmError::Runtime(format!(
+            "{}: parameter not set",
+            String::from_utf8_lossy(other_name.as_bytes())
+        )));
+    }
+    let other_elems: Vec<SmallBytes> = other_val.into_elements();
     let join_lhs_scalar = in_double_quotes && !has_raw_flag(zsh_flags, b"@");
     let lhs_elems: Vec<SmallBytes> = if join_lhs_scalar {
-        let sep = first_ifs_byte(ctx);
         match val {
             ParamVal::Unset => Vec::new(),
-            _ => vec![val.to_scalar(&[sep])],
+            _ => vec![join_with_ifs(ctx, val)],
         }
     } else {
         match val {
@@ -166,8 +153,10 @@ pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(out)
         }
         b":^^" => {
-            if lhs_elems.is_empty() || other_elems.is_empty() {
-                ParamVal::Array(Vec::new())
+            if lhs_elems.is_empty() {
+                ParamVal::Array(other_elems)
+            } else if other_elems.is_empty() {
+                ParamVal::Array(lhs_elems)
             } else {
                 let n = lhs_elems.len().max(other_elems.len());
                 let mut out = Vec::with_capacity(n * 2);
@@ -181,6 +170,16 @@ pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => unreachable!(),
     };
     Ok(Some(res))
+}
+
+fn is_valid_zsh_ident(name: &[u8]) -> bool {
+    let Some(&first) = name.first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && name[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Applies Zsh `(S)` substring trim with `(M)` / `(B)` / `(E)` / `(N)` flags.

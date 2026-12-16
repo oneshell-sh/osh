@@ -436,3 +436,54 @@ pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: osh_core::Array
     let arr = Value::DenseArray(vec![SmallBytes::empty(); len]);
     arr.get_indexed(idx, base).is_some()
 }
+
+/// Formats Zsh single-letter active option flags for `$-` using direct `policy` / `extra_option` reads.
+pub(super) fn format_shell_flags(state: &osh_state::ShellState) -> SmallBytes {
+    let mut flags = String::with_capacity(12);
+    if state.extra_option("notify", true) {
+        flags.push('5');
+    }
+    if state.extra_option("bgnice", true) {
+        flags.push('6');
+    }
+    if state.extra_option("globalrcs", true) {
+        flags.push('9');
+    }
+    if !state.extra_option("clobber", true) {
+        flags.push('C');
+    }
+    if !state.extra_option("glob", true) {
+        flags.push('F');
+    }
+    if state.policy.glob_nomatch == osh_core::NoMatchPolicy::NullGlob {
+        flags.push('G');
+    }
+    if state.extra_option("allexport", false) {
+        flags.push('a');
+    }
+    if state.policy.errexit {
+        flags.push('e');
+    }
+    if !state.extra_option("rcs", true) {
+        flags.push('f');
+    }
+    if state.interactive {
+        flags.push('i');
+    }
+    if state.extra_option("monitor", state.interactive) {
+        flags.push('m');
+    }
+    if state.policy.nounset {
+        flags.push('u');
+    }
+    if state.extra_option("verbose", false) {
+        flags.push('v');
+    }
+    if state.extra_option("xtrace", false) {
+        flags.push('x');
+    }
+    if state.policy.word_split_default {
+        flags.push('y');
+    }
+    SmallBytes::from(flags)
+}

@@ -15,11 +15,12 @@ use crate::expand::lazy_tables::{
     build_functions_source_assoc, build_functrace, build_modules_assoc, build_nameddirs_assoc,
     build_options_assoc, build_parameters_assoc, build_path_array, build_path_scalar,
     build_reswords_array, build_widgets_assoc, check_indexed_exists, default_arch, default_ostype,
-    default_vendor, format_widget_kind, lookup_scope_scalar,
+    default_vendor, format_shell_flags, format_widget_kind, lookup_scope_scalar,
 };
-use crate::expand::param::{eval_param_value, first_ifs_byte};
+use crate::expand::param::slice_ops::{join_with_ifs, split_param_val_by_ifs};
+use crate::expand::param::{eval_param_value, preserves_array_in_dquotes};
 use crate::expand::subscript::{expand_assoc_key_word, expand_subscript_key_word};
-use crate::expand::zsh_flags::{ParamVal, describe_param_type, join_with_bytes};
+use crate::expand::zsh_flags::{ParamVal, describe_param_type};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -249,12 +250,25 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         ParamTarget::Special(sp) => Ok(ResolvedTarget {
-            val: resolve_special(ctx, *sp, in_double_quotes),
+            val: resolve_special(ctx, *sp),
             type_meta: None,
             sym: None,
         }),
         ParamTarget::Nested(inner) => {
-            let val = eval_param_value(ctx, unit, inner, in_double_quotes)?;
+            let mut val = eval_param_value(ctx, unit, inner, in_double_quotes)?;
+            if in_double_quotes && !preserves_array_in_dquotes(unit, inner) {
+                if matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_)) {
+                    val = ParamVal::Scalar(join_with_ifs(ctx, &val));
+                }
+            } else if !in_double_quotes {
+                let split_nested = match inner.split_override {
+                    Some(v) => v,
+                    None => ctx.state.policy.word_split_default,
+                };
+                if split_nested {
+                    val = split_param_val_by_ifs(ctx, val);
+                }
+            }
             Ok(ResolvedTarget {
                 val,
                 type_meta: None,
@@ -495,7 +509,10 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         } => expand_assoc_key_word(ctx, unit, *key)?,
         Subscript::Key(w) => {
             let (flags, k) = expand_subscript_key_word(ctx, unit, *w)?;
-            if flags.is_some_and(crate::expand::subscript::ParsedSubFlags::has_mode) {
+            if flags
+                .as_ref()
+                .is_some_and(crate::expand::subscript::ParsedSubFlags::has_mode)
+            {
                 return Ok(None);
             }
             k
@@ -682,18 +699,10 @@ pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sp: SpecialParam,
-    in_double_quotes: bool,
 ) -> ParamVal {
     match sp {
-        SpecialParam::AllAt => ParamVal::Array(ctx.state.scopes.positional_params().to_vec()),
-        SpecialParam::AllStar => {
-            let params = ctx.state.scopes.positional_params();
-            if in_double_quotes {
-                let sep = first_ifs_byte(ctx);
-                ParamVal::Scalar(join_with_bytes(params, &[sep]))
-            } else {
-                ParamVal::Array(params.to_vec())
-            }
+        SpecialParam::AllAt | SpecialParam::AllStar => {
+            ParamVal::Array(ctx.state.scopes.positional_params().to_vec())
         }
         SpecialParam::ArgCount => ParamVal::Scalar(SmallBytes::from(
             ctx.state.scopes.positional_params().len().to_string(),
@@ -706,19 +715,7 @@ fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
             None => ParamVal::Scalar(SmallBytes::empty()),
         },
-        SpecialParam::Flags => {
-            let mut flags = String::new();
-            if ctx.state.policy.errexit {
-                flags.push('e');
-            }
-            if ctx.state.policy.nounset {
-                flags.push('u');
-            }
-            if ctx.state.interactive {
-                flags.push('i');
-            }
-            ParamVal::Scalar(SmallBytes::from(flags))
-        }
+        SpecialParam::Flags => ParamVal::Scalar(format_shell_flags(ctx.state)),
         SpecialParam::Arg0 => ParamVal::Scalar(resolve_arg0(ctx)),
         SpecialParam::LastArg => {
             let last = ctx

@@ -1,21 +1,21 @@
 //! Tilde expansion, brace expansion, IFS field splitting, and pathname globbing helpers.
 
+mod brace;
+
+pub(crate) use brace::expand_brace;
+
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{
-    AssignScope, BraceExpr, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix,
-    ZshGlobQualifier,
+    AssignScope, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier,
 };
 use osh_pattern::{GlobFsOpts, expand_pathname_glob_with_eval, has_inline_qualifiers};
 use osh_state::Value;
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_pattern};
+use crate::expand::{Segment, expand_word_pattern};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-
-/// Hard safety cap on generated brace sequence elements to prevent OOM DoS.
-const MAX_BRACE_EXPANSION_ITEMS: usize = 65_536;
 
 pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
@@ -77,165 +77,6 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
                 })
         }
     }
-}
-
-pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    brace: &BraceExpr,
-) -> Result<WordFragment, VmError> {
-    let mut items: Vec<Vec<Segment>> = Vec::new();
-    match brace {
-        BraceExpr::Alternation(words) => {
-            for &word_id in words {
-                let word = unit
-                    .word(word_id)
-                    .ok_or_else(|| VmError::Runtime(format!("invalid brace word {word_id}")))?
-                    .0
-                    .clone();
-                let mut quals = Vec::new();
-                let mut sub_frags = Vec::with_capacity(word.parts.len());
-                for p in &word.parts {
-                    sub_frags.push(expand_part(ctx, unit, p, false, &mut quals)?);
-                }
-                let combined = combine_fragments(sub_frags);
-                if combined.is_empty() {
-                    items.push(Vec::new());
-                } else {
-                    items.extend(combined);
-                }
-            }
-        }
-        BraceExpr::IntSeq {
-            start,
-            end,
-            step,
-            pad_width,
-        } => {
-            let raw_step = step.unwrap_or(if start <= end { 1 } else { -1 });
-            if raw_step == 0 {
-                return Err(VmError::Runtime(
-                    "brace sequence step cannot be 0".to_owned(),
-                ));
-            }
-            let dir_step = if start <= end {
-                raw_step.abs()
-            } else {
-                -raw_step.abs()
-            };
-            let reverse_order = step.is_some_and(|s| s < 0);
-            let mut cur = *start;
-            let width = usize::from(*pad_width);
-            while (dir_step > 0 && cur <= *end) || (dir_step < 0 && cur >= *end) {
-                if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
-                    return Err(VmError::Runtime(
-                        "brace expansion limit exceeded".to_owned(),
-                    ));
-                }
-                let formatted = if width > 0 {
-                    format!("{cur:0width$}")
-                } else {
-                    cur.to_string()
-                };
-                items.push(vec![Segment {
-                    bytes: SmallBytes::from(formatted),
-                    quoted: false,
-                    split_eligible: false,
-                    glob_eligible: false,
-                }]);
-                let Some(next) = cur.checked_add(dir_step) else {
-                    break;
-                };
-                cur = next;
-            }
-            if reverse_order {
-                items.reverse();
-            }
-        }
-        BraceExpr::CharSeq { start, end, step } => {
-            let s = *start as i64;
-            let e = *end as i64;
-            let raw_step = step.unwrap_or(if s <= e { 1 } else { -1 });
-            if raw_step == 0 {
-                return Err(VmError::Runtime(
-                    "brace sequence step cannot be 0".to_owned(),
-                ));
-            }
-            let dir_step = if s <= e {
-                raw_step.abs()
-            } else {
-                -raw_step.abs()
-            };
-            let reverse_order = step.is_some_and(|st| st < 0);
-            let mut cur = s;
-            while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
-                if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
-                    return Err(VmError::Runtime(
-                        "brace expansion limit exceeded".to_owned(),
-                    ));
-                }
-                if let Some(ch) = u32::try_from(cur).ok().and_then(char::from_u32) {
-                    let mut buf = [0u8; 4];
-                    let encoded = ch.encode_utf8(&mut buf);
-                    items.push(vec![Segment {
-                        bytes: SmallBytes::from_slice(encoded.as_bytes()),
-                        quoted: true,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    }]);
-                }
-                cur += dir_step;
-            }
-            if reverse_order {
-                items.reverse();
-            }
-        }
-        BraceExpr::Ccl(word_id) => {
-            let expanded = crate::expand::expand_word_scalar(ctx, unit, *word_id)?;
-            if !ctx.state.extra_option("braceccl", false) {
-                let mut lit = Vec::with_capacity(expanded.len() + 2);
-                lit.push(b'{');
-                lit.extend_from_slice(expanded.as_bytes());
-                lit.push(b'}');
-                return Ok(WordFragment::Single(vec![Segment {
-                    bytes: SmallBytes::from(lit),
-                    quoted: false,
-                    split_eligible: false,
-                    glob_eligible: false,
-                }]));
-            }
-            let bytes = expanded.as_bytes();
-            let mut chars = [false; 256];
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if i + 2 < bytes.len() && bytes[i + 1] == b'-' {
-                    let lo = bytes[i].min(bytes[i + 2]);
-                    let hi = bytes[i].max(bytes[i + 2]);
-                    for b in lo..=hi {
-                        chars[usize::from(b)] = true;
-                    }
-                    i += 3;
-                } else {
-                    chars[usize::from(bytes[i])] = true;
-                    i += 1;
-                }
-            }
-            for (b, present) in chars.iter().enumerate() {
-                if *present {
-                    items.push(vec![Segment {
-                        bytes: SmallBytes::from_slice(&[b as u8]),
-                        quoted: true,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    }]);
-                }
-            }
-        }
-    }
-    Ok(WordFragment::Cartesian {
-        items,
-        empty_annihilates: false,
-    })
 }
 
 pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> SmallBytes {
@@ -320,6 +161,10 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     qualifiers: &[ZshGlobQualifier],
     out: &mut Vec<SmallBytes>,
 ) -> Result<(), VmError> {
+    // Under GLOB_SUBST (`$~a`), a leading unquoted `~`, `~+`, or `~-` undergoes tilde expansion.
+    let expanded_tilde_field: Option<Vec<Segment>> = try_expand_glob_subst_tilde(ctx, field);
+    let field: &[Segment] = expanded_tilde_field.as_deref().unwrap_or(field);
+
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
     let has_meta = !qualifiers.is_empty()
@@ -369,6 +214,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         nocase: ctx.state.policy.glob_nocase,
         extended_glob: ext,
         ksh_glob: ksh,
+        numeric_glob_sort: ctx.state.extra_option("numericglobsort", false),
         qualifiers: effective_quals,
     };
 
@@ -624,6 +470,44 @@ pub(super) fn concat_segments_literal(field: &[Segment]) -> SmallBytes {
             SmallBytes::from(buf)
         }
     }
+}
+
+fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    field: &[Segment],
+) -> Option<Vec<Segment>> {
+    let first = field.first()?;
+    if !first.glob_eligible || !first.bytes.as_bytes().starts_with(b"~") {
+        return None;
+    }
+    let b = first.bytes.as_bytes();
+    let (prefix, rest_offset) = if b == b"~" || b.starts_with(b"~/") {
+        (TildePrefix::Home, 1usize)
+    } else if b == b"~+" || b.starts_with(b"~+/") {
+        (TildePrefix::Pwd, 2usize)
+    } else if b == b"~-" || b.starts_with(b"~-/") {
+        (TildePrefix::OldPwd, 2usize)
+    } else {
+        return None;
+    };
+    let expanded = expand_tilde(ctx, &prefix);
+    let mut new_field = Vec::with_capacity(field.len() + 1);
+    new_field.push(Segment {
+        bytes: expanded,
+        quoted: true,
+        split_eligible: false,
+        glob_eligible: false,
+    });
+    if rest_offset < b.len() {
+        new_field.push(Segment {
+            bytes: first.bytes.slice(rest_offset..),
+            quoted: first.quoted,
+            split_eligible: first.split_eligible,
+            glob_eligible: first.glob_eligible,
+        });
+    }
+    new_field.extend(field[1..].iter().cloned());
+    Some(new_field)
 }
 
 fn is_ifs_whitespace(b: u8, ifs: &[u8]) -> bool {

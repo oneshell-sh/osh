@@ -1,0 +1,633 @@
+//! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
+
+use osh_core::{ArrayBase, SmallBytes};
+use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript};
+use osh_sys::OsWorld;
+
+use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
+use crate::error::VmError;
+use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
+use crate::expand::lazy_params::{resolve_arg0, resolve_named};
+use crate::expand::subscript::{
+    expand_assoc_key_word, index_param_val, resolve_pos, slice_param_val,
+    try_apply_pattern_subscript,
+};
+use crate::expand::zsh_flags::ParamVal;
+use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+/// Controls whether string length, indexing, slicing, case conversion, and quoting
+/// operate on UTF-8 scalar values or single bytes (per `MULTIBYTE` + `LC_ALL`/`LC_CTYPE`/`LANG`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum StrIndexing {
+    Bytes,
+    Utf8Chars,
+}
+
+impl StrIndexing {
+    #[inline]
+    pub(crate) const fn is_utf8(self) -> bool {
+        matches!(self, Self::Utf8Chars)
+    }
+}
+
+/// Returns the first byte of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar, etc.):
+/// - `IFS` unset -> `Some(b' ')`
+/// - `IFS=""` (set and empty) -> `None` (join with empty separator `b""`)
+/// - `IFS` non-empty -> `Some(first_byte)`
+pub(crate) fn first_ifs_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> Option<u8> {
+    let Some(slot) = ctx
+        .state
+        .interner
+        .lookup(b"IFS")
+        .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+    else {
+        return Some(b' ');
+    };
+    let Some(val) = slot.value.as_ref() else {
+        return Some(b' ');
+    };
+    val.to_scalar_bytes(b' ').as_bytes().first().copied()
+}
+
+/// Applies IFS word splitting to a nested parameter expansion result (Zsh Rule 9).
+pub(crate) fn split_param_val_by_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    val: ParamVal,
+) -> ParamVal {
+    let ifs = read_ifs(ctx);
+    if ifs.is_empty() {
+        return val;
+    }
+    let elems = match val {
+        ParamVal::Unset => return ParamVal::Unset,
+        other => other.into_elements(),
+    };
+    let mut split_fields = Vec::new();
+    for elem in elems {
+        let seg = vec![Segment {
+            bytes: elem,
+            quoted: false,
+            split_eligible: true,
+            glob_eligible: false,
+        }];
+        split_field_by_ifs(seg, &ifs, &mut split_fields);
+    }
+    ParamVal::Array(
+        split_fields
+            .iter()
+            .map(|f| concat_segments_literal(f))
+            .collect(),
+    )
+}
+
+/// Expands a `${var:-word}` / `${var:+word}` fallback word directly into a [`WordFragment`]
+/// preserving per-part quoting, tilde, glob, and split attributes.
+pub(super) fn expand_fallback_word_fragment<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: osh_hir::WordId,
+    in_double_quotes: bool,
+    split_override: Option<bool>,
+    glob_override: Option<bool>,
+) -> Result<WordFragment, VmError> {
+    let word = unit
+        .word(word_id)
+        .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
+        .0
+        .clone();
+    let split_unquoted = match split_override {
+        Some(v) => v,
+        None => !in_double_quotes && ctx.state.policy.word_split_default,
+    };
+    let mut quals = Vec::new();
+    let mut frags = Vec::with_capacity(word.parts.len());
+    for part in &word.parts {
+        let part_dquotes = in_double_quotes && split_override != Some(true);
+        let mut frag = expand_part(ctx, unit, part, part_dquotes, &mut quals)?;
+        adjust_fallback_fragment(
+            &mut frag,
+            in_double_quotes,
+            split_override,
+            split_unquoted,
+            glob_override,
+        );
+        frags.push(frag);
+    }
+    let fields = combine_fragments(frags);
+    if fields.len() == 1 {
+        Ok(WordFragment::Single(
+            fields.into_iter().next().unwrap_or_default(),
+        ))
+    } else {
+        Ok(WordFragment::Splice(fields))
+    }
+}
+
+/// Expands the RHS of `${(A)var=...}` preserving per-part quoting while applying `split_override`
+/// (`=`) only to unquoted segments.
+pub(super) fn expand_assign_array_elems<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: osh_hir::WordId,
+    split_override: Option<bool>,
+) -> Result<Vec<SmallBytes>, VmError> {
+    let frag =
+        expand_fallback_word_fragment(ctx, unit, word_id, false, split_override, Some(false))?;
+    let fields = combine_fragments(vec![frag]);
+    let ifs = read_ifs(ctx);
+    let mut after_split = Vec::with_capacity(fields.len());
+    for field in fields {
+        split_field_by_ifs(field, &ifs, &mut after_split);
+    }
+    Ok(after_split
+        .iter()
+        .map(|f| concat_segments_literal(f))
+        .collect())
+}
+
+fn adjust_fallback_fragment(
+    frag: &mut WordFragment,
+    in_double_quotes: bool,
+    split_override: Option<bool>,
+    split_unquoted: bool,
+    glob_override: Option<bool>,
+) {
+    let adjust_seg = |seg: &mut Segment| {
+        if in_double_quotes {
+            seg.glob_eligible = false;
+            seg.split_eligible = !seg.quoted && split_override == Some(true);
+            return;
+        }
+        if split_override == Some(false) {
+            seg.split_eligible = false;
+        } else if !seg.quoted && split_unquoted {
+            seg.split_eligible = true;
+        }
+        if let Some(g) = glob_override
+            && !seg.quoted
+        {
+            seg.glob_eligible = g;
+        }
+    };
+    match frag {
+        WordFragment::Single(segs) => {
+            for s in segs {
+                adjust_seg(s);
+            }
+        }
+        WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
+            for item in items {
+                for s in item {
+                    adjust_seg(s);
+                }
+            }
+        }
+    }
+}
+
+/// Joins `val` into a scalar using `first_ifs_sep(ctx)`.
+pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    val: &ParamVal,
+) -> SmallBytes {
+    match first_ifs_sep(ctx) {
+        Some(b) => val.to_scalar(&[b]),
+        None => val.to_scalar(b""),
+    }
+}
+
+/// Returns [`StrIndexing::Utf8Chars`] when `MULTIBYTE` is enabled and the active locale
+/// (`LC_ALL` > `LC_CTYPE` > `LANG`) uses UTF-8; otherwise [`StrIndexing::Bytes`].
+pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> StrIndexing {
+    if !ctx.state.extra_option("multibyte", true) {
+        return StrIndexing::Bytes;
+    }
+    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
+        if let Some(sym) = ctx.state.interner.lookup(name)
+            && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+            && let Some(ref val) = slot.value
+        {
+            let s = val.to_scalar_bytes(b' ');
+            let raw = s.as_bytes();
+            if raw.is_empty() {
+                continue;
+            }
+            return if locale_is_utf8(raw) {
+                StrIndexing::Utf8Chars
+            } else {
+                StrIndexing::Bytes
+            };
+        }
+    }
+    StrIndexing::Utf8Chars
+}
+
+/// Pure predicate checking whether a locale string (e.g. `C`, `POSIX`, `en_US.UTF-8`) uses UTF-8.
+#[must_use]
+pub(crate) fn locale_is_utf8(raw: &[u8]) -> bool {
+    if raw.eq_ignore_ascii_case(b"C") || raw.eq_ignore_ascii_case(b"POSIX") {
+        return false;
+    }
+    raw.windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"UTF-8") || w.eq_ignore_ascii_case(b"UTF8"))
+        || raw.windows(4).any(|w| w.eq_ignore_ascii_case(b"UTF8"))
+}
+
+/// Evaluates `${var:offset[:length]}` (flagged with `Raw(":slice")` by the parser).
+pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+    mut val: ParamVal,
+    sub: &Subscript,
+) -> Result<ParamVal, VmError> {
+    // In Zsh/Bash, `${*:offset:len}` and `${@:offset:len}` include `$0` at offset 0.
+    let is_positional_all = matches!(
+        param.target,
+        ParamTarget::Special(SpecialParam::AllStar | SpecialParam::AllAt)
+    );
+    if is_positional_all {
+        let mut with_zero = Vec::new();
+        with_zero.push(resolve_arg0(ctx));
+        with_zero.extend(val.into_elements());
+        val = ParamVal::Array(with_zero);
+    } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
+        && matches!(param.target, ParamTarget::Named(_))
+        && let ParamVal::Array(elems) = val
+    {
+        // Under `KSH_ARRAYS` / `emulate sh`, bare `${a:0:2}` slices `a[0]` as a scalar.
+        val = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());
+    }
+
+    let (offset, length) = eval_colon_slice_args(ctx, unit, sub)?;
+    let indexing = active_str_indexing(ctx);
+    slice_offset_len(val, offset, length, indexing)
+}
+
+/// Resolves Zsh `(P)` indirect variable lookup, including internal `name[sub]` subscripts
+/// and rejecting multi-element array names (`parameter name reference used with array`).
+pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    val: &ParamVal,
+    type_meta: Option<&(osh_state::Value, osh_state::VarFlags)>,
+) -> Result<ParamVal, VmError> {
+    if let ParamVal::Array(elems) = val
+        && elems.len() > 1
+    {
+        return Err(VmError::Runtime(
+            "parameter name reference used with array".to_owned(),
+        ));
+    }
+    let name = match type_meta {
+        Some((raw_v, _)) => raw_v.to_scalar_bytes(b' '),
+        None => val.to_scalar(b" "),
+    };
+    let raw = name.as_bytes();
+    if let Some(open) = raw.iter().position(|&b| b == b'[')
+        && raw.ends_with(b"]")
+    {
+        let base_name = &raw[..open];
+        let sub_raw = &raw[open + 1..raw.len() - 1];
+        let Some(sym) = ctx.state.interner.lookup(base_name) else {
+            return Ok(ParamVal::Unset);
+        };
+        let target_val = resolve_named(ctx, sym)?.val;
+        return Ok(match target_val {
+            ParamVal::Assoc(pairs) => {
+                let key = SmallBytes::from_slice(sub_raw);
+                pairs
+                    .into_iter()
+                    .find(|(k, _)| *k == key)
+                    .map_or(ParamVal::Unset, |(_, v)| ParamVal::Scalar(v))
+            }
+            other => {
+                let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
+                index_param_val(
+                    other,
+                    idx,
+                    ctx.state.policy.array_base,
+                    active_str_indexing(ctx),
+                )
+            }
+        });
+    }
+    if let Some(sym) = ctx.state.interner.lookup(raw) {
+        Ok(resolve_named(ctx, sym)?.val)
+    } else {
+        Ok(ParamVal::Unset)
+    }
+}
+
+/// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.
+pub(super) fn normalize_replace_anchors(
+    mode: osh_hir::ReplaceMode,
+    pat: &[u8],
+) -> (osh_hir::ReplaceMode, &[u8]) {
+    match mode {
+        osh_hir::ReplaceMode::All => {
+            if let Some(rest) = pat.strip_prefix(b"#%") {
+                (osh_hir::ReplaceMode::Whole, rest)
+            } else if let Some(rest) = pat.strip_prefix(b"#") {
+                (osh_hir::ReplaceMode::Prefix, rest)
+            } else if let Some(rest) = pat.strip_prefix(b"%") {
+                (osh_hir::ReplaceMode::Suffix, rest)
+            } else {
+                (mode, pat)
+            }
+        }
+        osh_hir::ReplaceMode::Prefix => {
+            if let Some(rest) = pat.strip_prefix(b"%") {
+                (osh_hir::ReplaceMode::Whole, rest)
+            } else {
+                (mode, pat)
+            }
+        }
+        _ => (mode, pat),
+    }
+}
+
+fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    sub: &Subscript,
+) -> Result<(i64, Option<i64>), VmError> {
+    match sub {
+        Subscript::Slice { start, end, .. } => {
+            let off = eval_arith(ctx, unit, *start)?.to_int();
+            let len = match end {
+                Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
+                None => None,
+            };
+            Ok((off, len))
+        }
+        Subscript::Key(wid) => {
+            let raw = expand_word_scalar(ctx, unit, *wid)?;
+            let bytes = raw.as_bytes();
+            let (off_bytes, len_opt) = split_slice_colon(bytes);
+            let off_trim = trim_ascii_ws(off_bytes);
+            let off = if off_trim.is_empty() {
+                0
+            } else {
+                coerce_scalar_to_arith(ctx, off_trim, 0)?.to_int()
+            };
+            let len = match len_opt {
+                None => None,
+                Some(lb) => {
+                    if lb.is_empty() {
+                        return Err(VmError::Runtime("unrecognized modifier".to_owned()));
+                    }
+                    let lt = trim_ascii_ws(lb);
+                    if lt.is_empty() {
+                        Some(0)
+                    } else {
+                        Some(coerce_scalar_to_arith(ctx, lt, 0)?.to_int())
+                    }
+                }
+            };
+            Ok((off, len))
+        }
+        _ => Ok((0, None)),
+    }
+}
+
+fn split_slice_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    (bytes, None)
+}
+
+fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first.is_ascii_whitespace() {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last.is_ascii_whitespace() {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn resolve_offset_bounds(
+    total_len: usize,
+    offset: i64,
+    length: Option<i64>,
+) -> Result<(usize, usize), VmError> {
+    let total = total_len as i64;
+    let start = if offset < 0 {
+        (total + offset).max(0) as usize
+    } else {
+        (offset as usize).min(total_len)
+    };
+    let end = match length {
+        None => total_len,
+        Some(len) if len >= 0 => start.saturating_add(len as usize).min(total_len),
+        Some(neg) => {
+            let target = total + neg;
+            if target < start as i64 {
+                return Err(VmError::Runtime(format!(
+                    "substring expression: {target} < {start}"
+                )));
+            }
+            (target as usize).min(total_len)
+        }
+    };
+    Ok((start, end))
+}
+
+fn slice_offset_len(
+    val: ParamVal,
+    offset: i64,
+    length: Option<i64>,
+    indexing: StrIndexing,
+) -> Result<ParamVal, VmError> {
+    match val {
+        ParamVal::Unset => Ok(ParamVal::Unset),
+        ParamVal::Scalar(s) => {
+            if indexing.is_utf8()
+                && let Ok(text) = s.as_str()
+            {
+                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                let char_len = offsets.len();
+                let (start, end) = resolve_offset_bounds(char_len, offset, length)?;
+                if start >= end {
+                    return Ok(ParamVal::Scalar(SmallBytes::empty()));
+                }
+                let b_start = offsets[start];
+                let b_end = if end >= char_len {
+                    text.len()
+                } else {
+                    offsets[end]
+                };
+                return Ok(ParamVal::Scalar(s.slice(b_start..b_end)));
+            }
+            let len = s.len();
+            let (start, end) = resolve_offset_bounds(len, offset, length)?;
+            if start >= end {
+                Ok(ParamVal::Scalar(SmallBytes::empty()))
+            } else {
+                Ok(ParamVal::Scalar(s.slice(start..end)))
+            }
+        }
+        ParamVal::Array(v) => {
+            let (start, end) = resolve_offset_bounds(v.len(), offset, length)?;
+            if start >= end {
+                Ok(ParamVal::Array(Vec::new()))
+            } else {
+                Ok(ParamVal::Array(v[start..end].to_vec()))
+            }
+        }
+        ParamVal::Assoc(pairs) => {
+            let vals: Vec<SmallBytes> = pairs.into_iter().map(|(_, v)| v).collect();
+            let (start, end) = resolve_offset_bounds(vals.len(), offset, length)?;
+            if start >= end {
+                Ok(ParamVal::Array(Vec::new()))
+            } else {
+                Ok(ParamVal::Array(vals[start..end].to_vec()))
+            }
+        }
+    }
+}
+
+pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    val: ParamVal,
+    sub: &Subscript,
+    in_double_quotes: bool,
+    wants_keys: bool,
+    wants_values: bool,
+) -> Result<ParamVal, VmError> {
+    let base = ctx.state.policy.array_base;
+    match sub {
+        Subscript::At => Ok(val),
+        Subscript::Star => {
+            if in_double_quotes {
+                Ok(ParamVal::Scalar(join_with_ifs(ctx, &val)))
+            } else {
+                Ok(val)
+            }
+        }
+        Subscript::Key(w) => {
+            if let Some(matched) =
+                try_apply_pattern_subscript(ctx, unit, &val, *w, wants_keys, wants_values)?
+            {
+                return Ok(matched);
+            }
+            let key = expand_assoc_key_word(ctx, unit, *w)?;
+            match val {
+                ParamVal::Assoc(pairs) => Ok(lookup_assoc_pairs(pairs, &key)),
+                other => {
+                    let idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
+                    Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                }
+            }
+        }
+        Subscript::Index(a) => match val {
+            ParamVal::Assoc(pairs) => {
+                let key = eval_assoc_key(ctx, unit, *a)?;
+                Ok(lookup_assoc_pairs(pairs, &key))
+            }
+            other => {
+                let idx = eval_arith(ctx, unit, *a)?.to_int();
+                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+            }
+        },
+        Subscript::IndexOrKey { arith, key } => match val {
+            ParamVal::Assoc(pairs) => {
+                let k = expand_assoc_key_word(ctx, unit, *key)?;
+                Ok(lookup_assoc_pairs(pairs, &k))
+            }
+            other => {
+                let idx = eval_arith(ctx, unit, *arith)?.to_int();
+                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+            }
+        },
+        Subscript::Slice {
+            start,
+            end,
+            raw_key,
+        } => {
+            if let Some(key_w) = raw_key
+                && let ParamVal::Assoc(pairs) = val
+            {
+                let k = expand_assoc_key_word(ctx, unit, *key_w)?;
+                return Ok(lookup_assoc_pairs(pairs, &k));
+            }
+            let s_idx = eval_arith(ctx, unit, *start)?.to_int();
+            let e_idx = match end {
+                Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
+                None => None,
+            };
+            Ok(slice_param_val(
+                val,
+                s_idx,
+                e_idx,
+                base,
+                active_str_indexing(ctx),
+            ))
+        }
+        Subscript::Fish(indices) => {
+            let elems = val.into_elements();
+            let mut out = Vec::new();
+            for item in indices {
+                match item {
+                    FishIndex::Single(a) => {
+                        let idx = eval_arith(ctx, unit, *a)?.to_int();
+                        if let Some(pos) = resolve_pos(idx, elems.len(), ArrayBase::OneBased) {
+                            out.push(elems[pos].clone());
+                        }
+                    }
+                    FishIndex::Range { start, end } => {
+                        let s = match start {
+                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
+                            None => 1,
+                        };
+                        let e = match end {
+                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
+                            None => elems.len() as i64,
+                        };
+                        if let (Some(sp), Some(ep)) = (
+                            resolve_pos(s, elems.len(), ArrayBase::OneBased),
+                            resolve_pos(e, elems.len(), ArrayBase::OneBased),
+                        ) && sp <= ep
+                        {
+                            out.extend(elems[sp..=ep].iter().cloned());
+                        }
+                    }
+                }
+            }
+            Ok(ParamVal::Array(out))
+        }
+    }
+}
+
+fn lookup_assoc_pairs(pairs: Vec<(SmallBytes, SmallBytes)>, key: &SmallBytes) -> ParamVal {
+    for (k, v) in pairs {
+        if k == *key {
+            return ParamVal::Scalar(v);
+        }
+    }
+    ParamVal::Unset
+}

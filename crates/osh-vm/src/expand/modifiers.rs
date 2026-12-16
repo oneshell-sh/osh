@@ -13,6 +13,7 @@ use crate::expand::modifiers_path::{
     make_absolute, make_physical_realpath, make_realpath, path_ext, path_head, path_head_n,
     path_root, path_tail, path_tail_n,
 };
+use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
 use crate::expand::zsh_flags::{ParamVal, to_lower_bytes, to_upper_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -43,9 +44,25 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
         ZshModifier::TailCount(n) => Ok(val.map_strings(|s| path_tail_n(s, *n))),
         ZshModifier::Root => Ok(val.map_strings(path_root)),
         ZshModifier::Extension => Ok(val.map_strings(path_ext)),
-        ZshModifier::Lower => Ok(val.map_strings(to_lower_bytes)),
-        ZshModifier::Upper => Ok(val.map_strings(to_upper_bytes)),
-        ZshModifier::Quote => Ok(val.map_strings(|s| zsh_quote_backslash(s.as_bytes()))),
+        ZshModifier::Lower => {
+            let indexing = active_str_indexing(ctx);
+            Ok(val.map_strings(|s| to_lower_bytes(s, indexing)))
+        }
+        ZshModifier::Upper => {
+            let indexing = active_str_indexing(ctx);
+            Ok(val.map_strings(|s| to_upper_bytes(s, indexing)))
+        }
+        ZshModifier::Quote => {
+            let equals_opt = ctx.state.extra_option("equals", true);
+            let indexing = active_str_indexing(ctx);
+            Ok(val.map_strings(|s| {
+                if s.is_empty() {
+                    s
+                } else {
+                    zsh_quote_backslash(s.as_bytes(), equals_opt, indexing)
+                }
+            }))
+        }
         ZshModifier::Unquote => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
         ZshModifier::Absolute => {
             let cwd = ctx
@@ -113,72 +130,151 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 pub(crate) fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    natural_cmp_inner(a, b, false)
+    natural_cmp_inner(a, b, false, false)
 }
 
 pub(crate) fn natural_cmp_ci(a: &[u8], b: &[u8]) -> Ordering {
-    natural_cmp_inner(a, b, true)
+    natural_cmp_inner(a, b, true, false)
 }
 
-fn natural_cmp_inner(a: &[u8], b: &[u8], ci: bool) -> Ordering {
+pub(crate) fn natural_cmp_signed(a: &[u8], b: &[u8], ci: bool) -> Ordering {
+    natural_cmp_inner(a, b, ci, true)
+}
+
+fn parse_signed_run(s: &[u8], i: &mut usize, signed: bool) -> Option<i128> {
+    let start = *i;
+    let neg = signed && s.get(*i) == Some(&b'-') && s.get(*i + 1).is_some_and(u8::is_ascii_digit);
+    if neg {
+        *i += 1;
+    }
+    let digits_start = *i;
+    while *i < s.len() && s[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i == digits_start {
+        *i = start;
+        return None;
+    }
+    let mag = std::str::from_utf8(&s[digits_start..*i])
+        .ok()
+        .and_then(|t| t.parse::<i128>().ok())
+        .unwrap_or(0);
+    Some(if neg { -mag } else { mag })
+}
+
+fn natural_cmp_inner(a: &[u8], b: &[u8], ci: bool, signed: bool) -> Ordering {
     let mut ia = 0;
     let mut ib = 0;
     while ia < a.len() && ib < b.len() {
-        if a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
-            let sa = ia;
-            while ia < a.len() && a[ia].is_ascii_digit() {
-                ia += 1;
-            }
-            let sb = ib;
-            while ib < b.len() && b[ib].is_ascii_digit() {
-                ib += 1;
-            }
-            let na = std::str::from_utf8(&a[sa..ia])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
-            let nb = std::str::from_utf8(&b[sb..ib])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
+        let a_is_num = a[ia].is_ascii_digit()
+            || (signed && a[ia] == b'-' && a.get(ia + 1).is_some_and(u8::is_ascii_digit));
+        let b_is_num = b[ib].is_ascii_digit()
+            || (signed && b[ib] == b'-' && b.get(ib + 1).is_some_and(u8::is_ascii_digit));
+        if a_is_num
+            && b_is_num
+            && let (Some(na), Some(nb)) = (
+                parse_signed_run(a, &mut ia, signed),
+                parse_signed_run(b, &mut ib, signed),
+            )
+        {
             let ord = na.cmp(&nb);
             if ord != Ordering::Equal {
                 return ord;
             }
-        } else {
-            let ca = if ci {
-                a[ia].to_ascii_lowercase()
-            } else {
-                a[ia]
-            };
-            let cb = if ci {
-                b[ib].to_ascii_lowercase()
-            } else {
-                b[ib]
-            };
-            let ord = ca.cmp(&cb);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            ia += 1;
-            ib += 1;
+            continue;
         }
+        let ca = if ci {
+            a[ia].to_ascii_lowercase()
+        } else {
+            a[ia]
+        };
+        let cb = if ci {
+            b[ib].to_ascii_lowercase()
+        } else {
+            b[ib]
+        };
+        let ord = ca.cmp(&cb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        ia += 1;
+        ib += 1;
     }
     a.len().cmp(&b.len())
 }
 
-/// Zsh `(q)` / `:q` backslash quoting.
-pub(crate) fn zsh_quote_backslash(input: &[u8]) -> SmallBytes {
-    if input.is_empty() {
-        return SmallBytes::from_slice(b"''");
-    }
+/// Zsh `(b)` pattern-only quoting: escapes glob metacharacters so `${~${(b)var}}` matches literally.
+pub(crate) fn zsh_quote_pattern(input: &[u8]) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
         if matches!(
             b,
-            b' ' | b'\t'
-                | b'\n'
-                | b'\\'
+            b'\\'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+                | b'('
+                | b')'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'#'
+                | b'<'
+                | b'>'
+        ) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    SmallBytes::from(out)
+}
+
+/// Zsh `(q)` / `:q` backslash quoting with `$'...'` for control/unprintable/invalid bytes.
+pub(crate) fn zsh_quote_backslash(
+    input: &[u8],
+    equals_opt: bool,
+    indexing: StrIndexing,
+) -> SmallBytes {
+    if input.is_empty() {
+        return SmallBytes::from_slice(b"''");
+    }
+    let mut out = Vec::with_capacity(input.len() + 8);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if i == 0 && b == b'=' && equals_opt {
+            out.extend_from_slice(b"\\=");
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            emit_dollar_quote_byte(b, &mut out);
+            i += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            if indexing.is_utf8()
+                && let Some(ch) = decode_valid_utf8_at(input, i)
+            {
+                let clen = ch.len_utf8();
+                if ch.is_control() {
+                    for &cb in &input[i..i + clen] {
+                        emit_dollar_quote_byte(cb, &mut out);
+                    }
+                } else {
+                    out.extend_from_slice(&input[i..i + clen]);
+                }
+                i += clen;
+                continue;
+            }
+            emit_dollar_quote_byte(b, &mut out);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            b,
+            b' ' | b'\\'
                 | b'\''
                 | b'"'
                 | b'$'
@@ -203,8 +299,36 @@ pub(crate) fn zsh_quote_backslash(input: &[u8]) -> SmallBytes {
             out.push(b'\\');
         }
         out.push(b);
+        i += 1;
     }
     SmallBytes::from(out)
+}
+
+fn emit_dollar_quote_byte(b: u8, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"$'");
+    match b {
+        0x07 => out.extend_from_slice(b"\\a"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x09 => out.extend_from_slice(b"\\t"),
+        0x0a => out.extend_from_slice(b"\\n"),
+        0x0b => out.extend_from_slice(b"\\v"),
+        0x0c => out.extend_from_slice(b"\\f"),
+        0x0d => out.extend_from_slice(b"\\r"),
+        0x1b => out.extend_from_slice(b"\\e"),
+        other => out.extend_from_slice(format!("\\{other:03o}").as_bytes()),
+    }
+    out.push(b'\'');
+}
+
+pub(crate) fn decode_valid_utf8_at(bytes: &[u8], pos: usize) -> Option<char> {
+    let rest = &bytes[pos..];
+    match std::str::from_utf8(rest) {
+        Ok(s) => s.chars().next(),
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&rest[..e.valid_up_to()])
+            .ok()
+            .and_then(|s| s.chars().next()),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn zsh_quote_single(input: &[u8]) -> SmallBytes {
@@ -276,56 +400,146 @@ pub(crate) fn zsh_unquote(input: &[u8]) -> SmallBytes {
     SmallBytes::from(out)
 }
 
-/// Zsh `(q+)` minimal readable quoting: unquoted if safe, `$'...'` for control bytes, else `'...'`.
-pub(crate) fn zsh_quote_plus(input: &[u8]) -> SmallBytes {
+/// Zsh `(q+)` minimal readable quoting: unquoted if safe, `$'...'` for unprintable bytes, else `'...'`.
+pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexing) -> SmallBytes {
     if input.is_empty() {
         return SmallBytes::from("''");
     }
-    let has_ctrl = input.iter().any(|&b| b < 0x20 || b == 0x7f);
-    if has_ctrl {
+    let needs_dollar = needs_dollar_quote(input, indexing);
+    if needs_dollar {
         let mut out = Vec::with_capacity(input.len() + 6);
         out.extend_from_slice(b"$'");
+        let mut i = 0usize;
+        while i < input.len() {
+            let b = input[i];
+            if b >= 0x80
+                && indexing.is_utf8()
+                && let Some(ch) = decode_valid_utf8_at(input, i)
+                && !ch.is_control()
+            {
+                let clen = ch.len_utf8();
+                out.extend_from_slice(&input[i..i + clen]);
+                i += clen;
+                continue;
+            }
+            emit_zsh_nicechar(b, &mut out);
+            i += 1;
+        }
+        out.push(b'\'');
+        return SmallBytes::from(out);
+    }
+    let all_safe = input.first() != Some(&b'=')
+        && input.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
+                )
+        });
+    if all_safe {
+        return SmallBytes::from_slice(input);
+    }
+    if rc_quotes {
+        let mut out = Vec::with_capacity(input.len() + 4);
+        out.push(b'\'');
         for &b in input {
-            match b {
-                0x07 => out.extend_from_slice(b"\\a"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x1b => out.extend_from_slice(b"\\e"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                0x0b => out.extend_from_slice(b"\\v"),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'\'' => out.extend_from_slice(b"\\'"),
-                0..=0x1f | 0x7f => {
-                    out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
-                }
-                _ => out.push(b),
+            if b == b'\'' {
+                out.extend_from_slice(b"''");
+            } else {
+                out.push(b);
             }
         }
         out.push(b'\'');
         return SmallBytes::from(out);
     }
-    let all_safe = input.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
-            )
-    });
-    if all_safe {
-        SmallBytes::from_slice(input)
-    } else {
-        zsh_quote_single(input)
+    // Single-quote with minimal `\'` at boundaries (no leading/trailing empty `''`).
+    let mut out = Vec::with_capacity(input.len() + 4);
+    let mut in_sq = false;
+    for &b in input {
+        if b == b'\'' {
+            if in_sq {
+                out.push(b'\'');
+                in_sq = false;
+            }
+            out.extend_from_slice(b"\\'");
+        } else {
+            if !in_sq {
+                out.push(b'\'');
+                in_sq = true;
+            }
+            out.push(b);
+        }
+    }
+    if in_sq {
+        out.push(b'\'');
+    }
+    SmallBytes::from(out)
+}
+
+fn needs_dollar_quote(input: &[u8], indexing: StrIndexing) -> bool {
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if b < 0x20 || b == 0x7f {
+            return true;
+        }
+        if b >= 0x80 {
+            if indexing.is_utf8()
+                && let Some(ch) = decode_valid_utf8_at(input, i)
+                && !ch.is_control()
+            {
+                i += ch.len_utf8();
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn emit_zsh_nicechar(b: u8, out: &mut Vec<u8>) {
+    match b {
+        0x07 => out.extend_from_slice(b"\\a"),
+        0x08 => out.extend_from_slice(b"\\b"),
+        0x09 => out.extend_from_slice(b"\\t"),
+        0x0a => out.extend_from_slice(b"\\n"),
+        0x0b => out.extend_from_slice(b"\\v"),
+        0x0c => out.extend_from_slice(b"\\f"),
+        0x0d => out.extend_from_slice(b"\\r"),
+        0x1b => out.extend_from_slice(b"\\e"),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\'' => out.extend_from_slice(b"\\'"),
+        0x00..=0x1f => {
+            out.extend_from_slice(b"\\C-");
+            out.push(b + 0x40);
+        }
+        0x7f => out.extend_from_slice(b"\\C-?"),
+        0x80..=0xff => {
+            let lo = b & 0x7f;
+            if lo < 0x20 {
+                out.extend_from_slice(b"\\M-\\C-");
+                out.push(lo + 0x40);
+            } else if lo == 0x7f {
+                out.extend_from_slice(b"\\M-\\C-?");
+            } else {
+                out.extend_from_slice(b"\\M-");
+                out.push(lo);
+            }
+        }
+        _ => out.push(b),
     }
 }
 
-/// Zsh `(#)` flag: converts an integer codepoint string into its UTF-8 character.
-pub(crate) fn zsh_codepoint_to_utf8(input: &[u8]) -> SmallBytes {
+/// Zsh `(#)` flag: converts an integer codepoint string into its character (UTF-8 or single byte).
+pub(crate) fn zsh_codepoint_to_utf8(input: &[u8], indexing: StrIndexing) -> SmallBytes {
     let Some(val) = crate::arith::parse::parse_zsh_number(input) else {
         return SmallBytes::empty();
     };
     let n = val.to_int();
+    if !indexing.is_utf8() {
+        return SmallBytes::from_slice(&[(n & 0xff) as u8]);
+    }
     if let Ok(code) = u32::try_from(n)
         && let Some(ch) = char::from_u32(code)
     {
@@ -333,110 +547,6 @@ pub(crate) fn zsh_codepoint_to_utf8(input: &[u8]) -> SmallBytes {
         return SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
     SmallBytes::empty()
-}
-
-/// Zsh `(l:w::s1::s2:)` / `(r:w::s1::s2:)` left/right padding and truncation.
-pub(crate) fn apply_zsh_pad(s: SmallBytes, raw: &[u8]) -> SmallBytes {
-    let is_left = raw[0] == b'l';
-    let mut pos = 1usize;
-    let Some(&delim) = raw.get(pos) else {
-        return s;
-    };
-    let width_bytes = read_pad_delim_arg(raw, &mut pos);
-    let width = crate::arith::parse::parse_zsh_number(width_bytes)
-        .map_or(0, |v| v.to_int().max(0) as usize);
-    let pad_bytes = if raw.get(pos) == Some(&delim) {
-        read_pad_delim_arg(raw, &mut pos)
-    } else {
-        b" "
-    };
-    let once_bytes = if raw.get(pos) == Some(&delim) {
-        read_pad_delim_arg(raw, &mut pos)
-    } else {
-        b""
-    };
-    let pad_str = if pad_bytes.is_empty() {
-        " "
-    } else {
-        std::str::from_utf8(pad_bytes).unwrap_or(" ")
-    };
-    let once_str = std::str::from_utf8(once_bytes).unwrap_or("");
-    let text = match s.as_str() {
-        Ok(t) => t,
-        Err(_) => return s,
-    };
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() == width {
-        return s;
-    }
-    if chars.len() > width {
-        let sliced: String = if is_left {
-            chars[chars.len() - width..].iter().collect()
-        } else {
-            chars[..width].iter().collect()
-        };
-        return SmallBytes::from(sliced);
-    }
-    let need = width - chars.len();
-    let once_chars: Vec<char> = once_str.chars().collect();
-    let pad_chars: Vec<char> = pad_str.chars().collect();
-    let mut out = String::with_capacity(width);
-    if is_left {
-        let once_take = once_chars.len().min(need);
-        let fill_need = need - once_take;
-        if fill_need > 0 && !pad_chars.is_empty() {
-            let plen = pad_chars.len();
-            let start = (plen - (fill_need % plen)) % plen;
-            for k in 0..fill_need {
-                out.push(pad_chars[(start + k) % plen]);
-            }
-        }
-        for &ch in &once_chars[once_chars.len() - once_take..] {
-            out.push(ch);
-        }
-        out.push_str(text);
-    } else {
-        out.push_str(text);
-        let once_take = once_chars.len().min(need);
-        for &ch in &once_chars[..once_take] {
-            out.push(ch);
-        }
-        let fill_need = need - once_take;
-        if fill_need > 0 && !pad_chars.is_empty() {
-            let plen = pad_chars.len();
-            for k in 0..fill_need {
-                out.push(pad_chars[k % plen]);
-            }
-        }
-    }
-    SmallBytes::from(out)
-}
-
-fn read_pad_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> &'a [u8] {
-    let Some(&open) = raw.get(*pos) else {
-        return b"";
-    };
-    *pos += 1;
-    let close = match open {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        b'<' => b'>',
-        c => c,
-    };
-    let start = *pos;
-    while *pos < raw.len() && raw[*pos] != close {
-        if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
-            *pos += 2;
-        } else {
-            *pos += 1;
-        }
-    }
-    let arg = &raw[start..*pos];
-    if *pos < raw.len() && raw[*pos] == close {
-        *pos += 1;
-    }
-    arg
 }
 
 fn subst_literal_bytes(haystack: &[u8], pat: &[u8], rep: &[u8], global: bool) -> SmallBytes {
