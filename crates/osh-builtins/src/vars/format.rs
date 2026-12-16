@@ -557,6 +557,7 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
     rest: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn osh_vm::EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if rest.len() != 2 {
         crate::util::write_stderr(world, "functions", "-c requires two arguments");
@@ -566,6 +567,24 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         crate::util::write_stderr(world, "functions", "no such function");
         return Ok(ExitStatus::FAILURE);
     };
+    if !state.functions.contains(src_sym)
+        && let Some(aspec) = state.autoloads.get(src_sym).cloned()
+        && !crate::system::autoload_cmd::eager_load_autoload(
+            rest[0].as_bytes(),
+            src_sym,
+            &aspec,
+            state,
+            world,
+            host,
+        )?
+    {
+        crate::util::write_stderr(
+            world,
+            &String::from_utf8_lossy(rest[0].as_bytes()),
+            "function definition file not found",
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
     if let Some(entry) = state.functions.get(src_sym).cloned() {
         let dst_sym = state.intern(rest[1].as_bytes());
         let _ = state.functions_mut().define(
@@ -575,16 +594,18 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
             entry.defined_at,
             entry.source_text.clone(),
         );
+        if entry.source_file.is_some() || entry.source_line > 0 {
+            let _ = state.functions_mut().set_source(
+                dst_sym,
+                entry.source_file.clone(),
+                entry.source_line,
+            );
+        }
         if entry.traced {
             let _ = state
                 .functions_mut()
                 .set_trace(dst_sym, entry.traced, entry.trace_local);
         }
-        return Ok(ExitStatus::SUCCESS);
-    }
-    if let Some(aspec) = state.autoloads.get(src_sym).copied() {
-        let dst_sym = state.intern(rest[1].as_bytes());
-        state.autoloads.register(dst_sym, aspec);
         return Ok(ExitStatus::SUCCESS);
     }
     crate::util::write_stderr(world, "functions", "no such function");
@@ -617,11 +638,18 @@ pub(crate) fn format_function_entry(
             trimmed
         };
         if !body.is_empty() {
-            for line in body.lines() {
+            let lines: Vec<&str> = body.lines().collect();
+            let single = lines.len() == 1;
+            for line in lines {
                 let l = line.trim();
                 if l.is_empty() {
                     continue;
                 }
+                let l = if single {
+                    l.strip_suffix(';').map(str::trim_end).unwrap_or(l)
+                } else {
+                    l
+                };
                 out.extend_from_slice(indent);
                 out.extend_from_slice(l.as_bytes());
                 out.push(b'\n');

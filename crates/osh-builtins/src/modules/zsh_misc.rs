@@ -15,13 +15,16 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut autoload_flag = false;
     let mut spec = AutoloadSpec::default();
     let mut names_only = false;
     let mut pattern_mode = false;
     let mut copy_mode = false;
+    let mut math_mode = false;
+    let mut math_remove = false;
+    let mut math_string_arg = false;
     let mut set_trace_t: Option<bool> = None;
     let mut set_trace_cap_t: Option<bool> = None;
     let mut idx = 0usize;
@@ -57,7 +60,12 @@ pub(crate) fn builtin_functions<W: OsWorld>(
                 b'c' => copy_mode = !is_plus,
                 b't' => set_trace_t = Some(!is_plus),
                 b'T' => set_trace_cap_t = Some(!is_plus),
-                b'w' | b'X' | b'x' | b'M' | b's' | b'W' => {}
+                b'M' => {
+                    math_mode = true;
+                    math_remove = is_plus;
+                }
+                b's' => math_string_arg = !is_plus,
+                b'w' | b'X' | b'x' | b'W' => {}
                 _ => {
                     write_stderr(
                         world,
@@ -72,8 +80,17 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     }
 
     let rest = &args[idx..];
+    if math_mode {
+        return crate::system::autoload_cmd::handle_functions_math(
+            rest,
+            math_remove,
+            math_string_arg,
+            state,
+            world,
+        );
+    }
     if copy_mode {
-        return crate::vars::format::copy_function_entry(rest, state, world);
+        return crate::vars::format::copy_function_entry(rest, state, world, host);
     }
     if (set_trace_t.is_some() || set_trace_cap_t.is_some()) && !rest.is_empty() && !pattern_mode {
         return crate::vars::format::apply_function_trace_flags(
@@ -86,7 +103,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     if autoload_flag && !rest.is_empty() && !names_only && !pattern_mode {
         for name in rest {
             let sym = state.intern(name.as_bytes());
-            state.autoloads.register(sym, spec);
+            state.autoloads.register(sym, spec.clone());
         }
         return Ok(ExitStatus::SUCCESS);
     }

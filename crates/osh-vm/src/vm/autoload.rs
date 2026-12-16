@@ -23,13 +23,25 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
     cmd_name: &[u8],
-    spec: AutoloadSpec,
+    spec: &AutoloadSpec,
 ) -> Result<AutoloadOutcome, VmError> {
-    let fpath_dirs = resolve_fpath_dirs(ctx);
-    let Some((found_path, file_bytes)) = read_autoload_file(ctx.world, &fpath_dirs, cmd_name)?
-    else {
+    let found = if let Some(ref explicit) = spec.explicit_path {
+        if let Some(pair) = read_single_autoload_file(ctx.world, explicit.as_bytes())? {
+            Some(pair)
+        } else if spec.resolve_default_fpath {
+            let fpath_dirs = resolve_fpath_dirs(ctx);
+            read_autoload_file(ctx.world, &fpath_dirs, cmd_name)?
+        } else {
+            None
+        }
+    } else {
+        let fpath_dirs = resolve_fpath_dirs(ctx);
+        read_autoload_file(ctx.world, &fpath_dirs, cmd_name)?
+    };
+    let Some((raw_found_path, file_bytes)) = found else {
         return Ok(AutoloadOutcome::NotFound);
     };
+    let found_path = absolutize_path(ctx.world, raw_found_path.as_bytes());
 
     let saved_alias_mode = ctx.state.syntax.alias_mode;
     let saved_comments = ctx.state.syntax.interactive_comments;
@@ -41,7 +53,11 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state.current_source_file = Some(found_path.clone());
 
     let ksh_style = spec.ksh_style || ctx.state.extra_option("kshautoload", false);
-    let eval_res = if !ksh_style {
+    let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
+    let eval_res = if is_sole_fn_def {
+        ctx.host
+            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &file_bytes)
+    } else if !ksh_style {
         let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
         ctx.host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &wrapped)
@@ -165,6 +181,103 @@ fn read_autoload_file<W: OsWorld>(
         return Ok(Some((SmallBytes::from_slice(nfb.as_bytes()), content)));
     }
     Ok(None)
+}
+
+fn read_single_autoload_file<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+) -> Result<Option<(SmallBytes, Vec<u8>)>, VmError> {
+    if path.is_empty() || path.contains(&0) {
+        return Ok(None);
+    }
+    let Ok(nfb) = NulFreeBytes::new(path) else {
+        return Ok(None);
+    };
+    if !world.stat(&nfb).is_ok_and(|m| m.is_file) {
+        return Ok(None);
+    }
+    let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
+        return Ok(None);
+    };
+    let mut content = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut read_err = None;
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => content.extend_from_slice(&buf[..n]),
+            Err(err) if err.is_interrupted() => continue,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = world.close_fd(fd);
+    if let Some(err) = read_err {
+        return Err(VmError::Sys(err));
+    }
+    Ok(Some((SmallBytes::from_slice(nfb.as_bytes()), content)))
+}
+
+fn absolutize_path<W: OsWorld>(world: &W, raw: &[u8]) -> SmallBytes {
+    let full = if raw.starts_with(b"/") {
+        raw.to_vec()
+    } else {
+        let mut cwd = world
+            .getcwd()
+            .map(|c| c.as_bytes().to_vec())
+            .unwrap_or_else(|_| b"/".to_vec());
+        if !cwd.ends_with(b"/") {
+            cwd.push(b'/');
+        }
+        cwd.extend_from_slice(raw);
+        cwd
+    };
+    let mut comps: Vec<&[u8]> = Vec::new();
+    for seg in full.split(|&b| b == b'/') {
+        match seg {
+            b"" | b"." => {}
+            b".." => {
+                comps.pop();
+            }
+            other => comps.push(other),
+        }
+    }
+    let mut out = Vec::new();
+    if comps.is_empty() {
+        out.push(b'/');
+    } else {
+        for c in comps {
+            out.push(b'/');
+            out.extend_from_slice(c);
+        }
+    }
+    SmallBytes::from(out)
+}
+
+fn looks_like_sole_fn_def(cmd_name: &[u8], body: &[u8]) -> bool {
+    let trimmed = body
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .map_or(&b""[..], |s| &body[s..]);
+    let trimmed = trimmed
+        .iter()
+        .rposition(|&b| !b.is_ascii_whitespace())
+        .map_or(&b""[..], |e| &trimmed[..=e]);
+    if !trimmed.ends_with(b"}") {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(cmd_name) {
+        let rest = rest
+            .iter()
+            .position(|&b| !b.is_ascii_whitespace())
+            .map_or(&b""[..], |s| &rest[s..]);
+        if rest.starts_with(b"()") {
+            return true;
+        }
+    }
+    false
 }
 
 fn wrap_zsh_autoload_body(cmd_name: &[u8], body: &[u8]) -> Vec<u8> {

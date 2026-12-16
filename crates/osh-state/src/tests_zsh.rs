@@ -20,17 +20,15 @@ fn autoload_and_compdef_tables() {
     let uz = AutoloadSpec {
         unaliased: true,
         zsh_style: true,
-        ksh_style: false,
-        silent: false,
+        ..AutoloadSpec::default()
     };
     let xk = AutoloadSpec {
-        unaliased: false,
-        zsh_style: false,
         ksh_style: true,
         silent: true,
+        ..AutoloadSpec::default()
     };
-    assert_eq!(table.register(compinit, uz), None);
-    assert_eq!(table.register(colors, xk), None);
+    assert_eq!(table.register(compinit, uz.clone()), None);
+    assert_eq!(table.register(colors, xk.clone()), None);
     assert_eq!(table.len(), 2);
     assert!(table.contains(compinit));
     assert_eq!(table.get(compinit), Some(&uz));

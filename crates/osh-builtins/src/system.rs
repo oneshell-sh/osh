@@ -1,14 +1,14 @@
 //! Directory navigation and umask builtins (`cd`, `pwd`, `pushd`, `popd`, `dirs`, `umask`)
 //! plus re-exports for command lookup, jobs, signals, `autoload`, and `zmodload`.
 
+pub(crate) mod autoload_cmd;
 mod jobs;
 mod lookup;
 
+pub(crate) use autoload_cmd::builtin_autoload;
 #[cfg(test)]
 pub(crate) use jobs::KNOWN_ZSH_MODULES;
-pub(crate) use jobs::{
-    builtin_autoload, builtin_jobs, builtin_kill, builtin_wait, builtin_zmodload,
-};
+pub(crate) use jobs::{builtin_jobs, builtin_kill, builtin_wait, builtin_zmodload};
 pub(crate) use lookup::{
     builtin_builtin, builtin_command, builtin_exec, builtin_hash, builtin_rehash, builtin_type,
     builtin_unhash, builtin_whence, builtin_which,

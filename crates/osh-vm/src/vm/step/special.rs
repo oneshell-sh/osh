@@ -305,6 +305,10 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     match crate::arith::eval_arith(ctx, unit, arith_id) {
         Ok(val) => {
+            ctx.state.last_arith_val = match val {
+                crate::arith::ArithVal::Float(f) => (val.to_int(), true, f),
+                _ => (val.to_int(), false, val.to_float()),
+            };
             if update_status {
                 ctx.state.last_status = if val.is_truthy() {
                     ExitStatus::SUCCESS

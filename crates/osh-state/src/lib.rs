@@ -69,6 +69,6 @@ pub use tables::{
 };
 pub use value::{Value, VarFlags};
 pub use zsh_ext::{
-    AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable, WidgetKind,
-    WidgetTable, ZStyleRule, ZStyleTable,
+    AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable,
+    MathFuncSpec, WidgetKind, WidgetTable, ZStyleRule, ZStyleTable,
 };

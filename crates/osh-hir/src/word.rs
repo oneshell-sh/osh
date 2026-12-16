@@ -458,6 +458,7 @@ pub enum ArithExpr {
     Call {
         name: Symbol,
         args: SmallVec<[ArithId; 2]>,
+        raw_args: Option<SmallBytes>,
     },
     /// Zsh `#var` character codepoint of the first character of `$var`.
     CharCode(Symbol),

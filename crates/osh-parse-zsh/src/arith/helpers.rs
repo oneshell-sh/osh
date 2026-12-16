@@ -53,6 +53,27 @@ pub(super) fn parse_format_prefix_inner(inner: &[u8]) -> Option<ArithFormatSpec>
     })
 }
 
+/// Scans raw bytes inside a math function call `(...)` until its matching `)`.
+pub(super) fn scan_raw_call_args(input: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    let mut pos = start;
+    let mut depth = 1usize;
+    while pos < input.len() && depth > 0 {
+        match input[pos] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth > 0 {
+            pos += 1;
+        }
+    }
+    if depth == 0 {
+        Some((&input[start..pos], pos + 1))
+    } else {
+        None
+    }
+}
+
 /// Decodes a Zsh `##<char>` character literal starting right after `##`, returning `(codepoint, consumed_bytes)`.
 pub(super) fn decode_hash_hash_char(slice: &[u8]) -> Option<(i64, usize)> {
     let &first = slice.first()?;

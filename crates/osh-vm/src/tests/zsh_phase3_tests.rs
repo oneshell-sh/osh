@@ -463,8 +463,7 @@ fn autoload_uz_loads_from_mock_fpath_and_invokes_with_args() {
         AutoloadSpec {
             unaliased: true,
             zsh_style: true,
-            ksh_style: false,
-            silent: false,
+            ..AutoloadSpec::default()
         },
     );
 

@@ -492,11 +492,20 @@ impl<'a> ArithParser<'a> {
             self.skip_ws();
             if self.peek() == Some(b'(') {
                 self.pos += 1;
+                let raw_start = self.pos;
+                let saved_pos = self.pos;
                 let mut call_args: SmallVec<[ArithId; 2]> = SmallVec::new();
                 self.skip_ws();
+                let mut parsed_ok = true;
                 if self.peek() != Some(b')') {
                     loop {
-                        call_args.push(self.parse_assign(ctx)?);
+                        match self.parse_assign(ctx) {
+                            Ok(arg) => call_args.push(arg),
+                            Err(_) => {
+                                parsed_ok = false;
+                                break;
+                            }
+                        }
                         self.skip_ws();
                         if self.peek() == Some(b',') {
                             self.pos += 1;
@@ -505,17 +514,33 @@ impl<'a> ArithParser<'a> {
                         break;
                     }
                 }
-                if self.peek() != Some(b')') {
+                if parsed_ok && self.peek() == Some(b')') {
+                    let raw_slice = &self.input[raw_start..self.pos];
+                    self.pos += 1;
+                    return Ok(ctx.unit.alloc_arith(
+                        ArithExpr::Call {
+                            name: sym,
+                            args: call_args,
+                            raw_args: Some(SmallBytes::from_slice(raw_slice)),
+                        },
+                        self.span,
+                    ));
+                }
+                // Fallback for `functions -Ms` raw string math arguments (e.g., `strlen(a, b c)`).
+                let Some((raw_slice, next_pos)) =
+                    helpers::scan_raw_call_args(self.input, saved_pos)
+                else {
                     return Err(Diagnostic::new(
                         self.span,
                         "expected ')' closing math function call",
                     ));
-                }
-                self.pos += 1;
+                };
+                self.pos = next_pos;
                 return Ok(ctx.unit.alloc_arith(
                     ArithExpr::Call {
                         name: sym,
-                        args: call_args,
+                        args: SmallVec::new(),
+                        raw_args: Some(SmallBytes::from_slice(raw_slice)),
                     },
                     self.span,
                 ));

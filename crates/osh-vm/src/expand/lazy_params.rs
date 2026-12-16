@@ -435,7 +435,7 @@ fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                     continue;
                 }
                 if let Some(kname) = ctx.state.interner.try_resolve(k) {
-                    pairs.push((SmallBytes::from_slice(kname), format_autoload_body(*spec)));
+                    pairs.push((SmallBytes::from_slice(kname), format_autoload_body(spec)));
                 }
             }
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -541,10 +541,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                             .map_or_else(|| SmallBytes::from("builtin"), SmallBytes::from),
                     )
                 } else {
-                    ctx.state
-                        .autoloads
-                        .get(s)
-                        .map(|spec| format_autoload_body(*spec))
+                    ctx.state.autoloads.get(s).map(format_autoload_body)
                 }
             })
             .map_or(ParamVal::Unset, ParamVal::Scalar),
@@ -609,7 +606,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(Some(val))
 }
 
-fn format_autoload_body(spec: AutoloadSpec) -> SmallBytes {
+fn format_autoload_body(spec: &AutoloadSpec) -> SmallBytes {
     if spec.unaliased {
         SmallBytes::from("builtin autoload -XU")
     } else {

@@ -15,7 +15,7 @@ use crate::tables::{
 };
 use crate::value::Value;
 use crate::zsh_ext::{
-    AutoloadTable, CompDefTable, HistoryStore, KeymapTable, WidgetTable, ZStyleTable,
+    AutoloadTable, CompDefTable, HistoryStore, KeymapTable, MathFuncSpec, WidgetTable, ZStyleTable,
 };
 pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 
@@ -72,6 +72,8 @@ pub struct ShellState {
     pub zerr_already_fired: bool,
     pub func_exit_trap: Option<FuncExitTrap>,
     pub active_trap_fns: Vec<Symbol>,
+    pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
+    pub last_arith_val: (i64, bool, f64),
 }
 
 impl Default for ShellState {
@@ -129,6 +131,8 @@ impl ShellState {
             zerr_already_fired: false,
             func_exit_trap: None,
             active_trap_fns: Vec::new(),
+            math_funcs: FxHashMap::default(),
+            last_arith_val: (0, false, 0.0),
         }
     }
 

@@ -455,7 +455,17 @@ fn run_whence<W: OsWorld>(
                 } else if csh || show_func {
                     crate::vars::format::format_function_entry(raw, entry, tab_spaces, &mut out);
                 } else if verbose {
-                    out.extend_from_slice(format!("{name_s} is a shell function\n").as_bytes());
+                    if let Some(ref sf) = entry.source_file {
+                        out.extend_from_slice(
+                            format!(
+                                "{name_s} is a shell function from {}\n",
+                                String::from_utf8_lossy(sf.as_bytes())
+                            )
+                            .as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(format!("{name_s} is a shell function\n").as_bytes());
+                    }
                 } else {
                     out.extend_from_slice(raw);
                     out.push(b'\n');

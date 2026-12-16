@@ -198,7 +198,11 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             "bad math expression: {}",
             String::from_utf8_lossy(msg.as_bytes())
         ))),
-        ArithExpr::Call { name, args } => eval_math_call(ctx, unit, name, &args),
+        ArithExpr::Call {
+            name,
+            args,
+            raw_args,
+        } => eval_math_call(ctx, unit, name, &args, raw_args.as_ref()),
         ArithExpr::Unary { op, expr } => eval_unary(ctx, unit, op, expr),
         ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, op, lhs, rhs),
         ArithExpr::Assign {
@@ -234,8 +238,12 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     name: Symbol,
     arg_ids: &[ArithId],
+    raw_args: Option<&SmallBytes>,
 ) -> Result<ArithVal, VmError> {
     let fn_name = ctx.state.interner.try_resolve(name).unwrap_or(b"").to_vec();
+    if let Some(spec) = ctx.state.math_funcs.get(fn_name.as_slice()).cloned() {
+        return eval_user_math_func(ctx, unit, &fn_name, &spec, arg_ids, raw_args);
+    }
     if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
         return Err(VmError::Runtime(format!(
             "unknown function: {}",
@@ -252,6 +260,70 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Float(r));
     }
     eval_math_func(&fn_name, &vals)
+}
+
+fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    fn_name: &[u8],
+    spec: &osh_state::MathFuncSpec,
+    arg_ids: &[ArithId],
+    raw_args: Option<&SmallBytes>,
+) -> Result<ArithVal, VmError> {
+    let str_args: Vec<SmallBytes> = if spec.string_arg {
+        let raw = raw_args.map_or(b"".as_slice(), SmallBytes::as_bytes);
+        if raw.is_empty() && spec.min_args == 0 {
+            Vec::new()
+        } else {
+            vec![SmallBytes::from_slice(raw)]
+        }
+    } else {
+        let mut out = Vec::with_capacity(arg_ids.len());
+        for &aid in arg_ids {
+            out.push(eval_arith(ctx, unit, aid)?.to_small_bytes());
+        }
+        out
+    };
+    let argc = str_args.len() as u32;
+    if argc < spec.min_args || spec.max_args.is_some_and(|m| argc > m) {
+        return Err(VmError::Runtime(format!(
+            "wrong number of arguments: {}({})",
+            String::from_utf8_lossy(fn_name),
+            raw_args.map_or_else(String::new, |r| String::from_utf8_lossy(r.as_bytes())
+                .into_owned()),
+        )));
+    }
+    let mut cmd = Vec::with_capacity(spec.shell_func.len() + 32);
+    cmd.extend_from_slice(spec.shell_func.as_bytes());
+    for arg in &str_args {
+        cmd.push(b' ');
+        cmd.push(b'\'');
+        for &b in arg.as_bytes() {
+            if b == b'\'' {
+                cmd.extend_from_slice(b"'\\''");
+            } else {
+                cmd.push(b);
+            }
+        }
+        cmd.push(b'\'');
+    }
+    let prev_arith = ctx.state.last_arith_val;
+    let prev_arg0 = std::mem::replace(&mut ctx.state.arg0, SmallBytes::from_slice(fn_name));
+    let prev_farg0 = ctx.state.extra_option("functionargzero", true);
+    let _ = ctx.state.set_zsh_option("functionargzero", false);
+    ctx.state.last_arith_val = (0, false, 0.0);
+    let dialect = ctx.state.policy.dialect;
+    let res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &cmd);
+    let result_tuple = ctx.state.last_arith_val;
+    ctx.state.arg0 = prev_arg0;
+    let _ = ctx.state.set_zsh_option("functionargzero", prev_farg0);
+    ctx.state.last_arith_val = prev_arith;
+    res?;
+    Ok(if result_tuple.1 {
+        ArithVal::Float(result_tuple.2)
+    } else {
+        ArithVal::Int(result_tuple.0)
+    })
 }
 
 fn eval_unary<W: OsWorld, B: BuiltinDispatcher<W>>(

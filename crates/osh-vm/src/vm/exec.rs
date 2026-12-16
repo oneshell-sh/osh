@@ -92,8 +92,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // Fast path: assignment-only simple command with no argv and no redirs.
     if cmd.args.is_empty() && cmd.redirs.is_empty() {
-        ctx.state.last_status = ExitStatus::SUCCESS;
+        ctx.vm.cmd_subst_ran = false;
         apply_assignments(ctx, unit, &cmd.assigns, false)?;
+        if !ctx.vm.cmd_subst_ran {
+            ctx.state.last_status = ExitStatus::SUCCESS;
+        }
         return Ok(SimpleOutcome::Done(ctx.state.last_status));
     }
 
@@ -200,10 +203,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if func_target.is_none()
         && !is_posix_special
         && let Some(sym) = ctx.state.interner.lookup(argv[0].as_bytes())
-        && let Some(spec) = ctx.state.autoloads.get(sym).copied()
+        && let Some(spec) = ctx.state.autoloads.get(sym).cloned()
     {
         let cmd_name = argv[0].clone();
-        match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), spec)? {
+        match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), &spec)? {
             AutoloadOutcome::Loaded(entry) => {
                 func_target = Some((
                     entry.id,
@@ -422,6 +425,29 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
         found
     } else {
+        if cmd != b"command_not_found_handler"
+            && let Some(sym) = ctx.state.interner.lookup(b"command_not_found_handler")
+            && ctx.state.functions.contains(sym)
+        {
+            let mut invoke = b"command_not_found_handler".to_vec();
+            for arg in argv {
+                invoke.push(b' ');
+                invoke.push(b'\'');
+                for &b in arg.as_bytes() {
+                    if b == b'\'' {
+                        invoke.extend_from_slice(b"'\\''");
+                    } else {
+                        invoke.push(b);
+                    }
+                }
+                invoke.push(b'\'');
+            }
+            let dialect = ctx.state.policy.dialect;
+            let st = ctx
+                .host
+                .eval_bytes(ctx.state, ctx.world, dialect, &invoke)?;
+            return Ok(st);
+        }
         let _ = write_stderr_msg(ctx.world, cmd, "command not found");
         return Ok(ExitStatus::NOT_FOUND);
     };

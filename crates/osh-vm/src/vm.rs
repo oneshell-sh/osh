@@ -210,6 +210,7 @@ pub struct ShellVm {
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
     pub(crate) sym_underscore: Option<Symbol>,
+    pub(crate) cmd_subst_ran: bool,
     rng_state: u64,
     start_instant: Instant,
 }
@@ -247,6 +248,7 @@ impl ShellVm {
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
             sym_underscore: None,
+            cmd_subst_ran: false,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -266,6 +268,7 @@ impl ShellVm {
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
             sym_underscore: None,
+            cmd_subst_ran: false,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }

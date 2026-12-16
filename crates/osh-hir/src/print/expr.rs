@@ -366,7 +366,7 @@ impl Printer<'_> {
                 self.sym(*var);
                 self.out.push(')');
             }
-            ArithExpr::Call { name, args } => {
+            ArithExpr::Call { name, args, .. } => {
                 self.out.push_str("(call ");
                 self.sym(*name);
                 for &arg in args {

@@ -4,12 +4,23 @@ use rustc_hash::FxHashMap;
 pub use crate::zsh_zle::{KeymapTable, WidgetKind, WidgetTable};
 
 /// Options recorded by `autoload` for a lazy-loaded shell function (`autoload -Uz`, `-Xk`, etc.).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Default, Debug)]
 pub struct AutoloadSpec {
     pub unaliased: bool,
     pub zsh_style: bool,
     pub ksh_style: bool,
     pub silent: bool,
+    pub explicit_path: Option<SmallBytes>,
+    pub resolve_default_fpath: bool,
+}
+
+/// User-defined Zsh math function registered via `functions -M [-s] name [min [max [shellfunc]]]`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct MathFuncSpec {
+    pub min_args: u32,
+    pub max_args: Option<u32>,
+    pub shell_func: SmallBytes,
+    pub string_arg: bool,
 }
 
 /// Registry of functions marked for lazy autoloading via `autoload`.

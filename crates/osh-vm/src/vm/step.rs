@@ -123,12 +123,27 @@ impl ShellVm {
                         has_temp_env,
                     } => {
                         let depth = frames.iter().filter(|f| f.is_function).count();
-                        if depth >= state.max_call_depth as usize {
+                        let max_depth = effective_funcnest(state);
+                        if depth >= max_depth {
                             if has_temp_env {
                                 let _ = state.scopes.pop_frame();
                             }
                             let _ = saved_redirs.restore(world);
-                            return Err(VmError::MaxCallDepth);
+                            let name_s = state
+                                .interner
+                                .try_resolve(func_name)
+                                .map(|b| String::from_utf8_lossy(b).into_owned())
+                                .unwrap_or_else(|| "osh".to_owned());
+                            let msg = format!(
+                                "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
+                            );
+                            let _ = crate::redir::write_all_fd(
+                                world,
+                                osh_core::Fd::STDERR,
+                                msg.as_bytes(),
+                            );
+                            state.last_status = ExitStatus::FAILURE;
+                            return Ok(ControlFlow::Normal);
                         }
                         let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
                         if is_empty_stmt(&hir, hir.root) {
@@ -644,6 +659,24 @@ impl ShellVm {
             }
         }
     }
+}
+
+fn effective_funcnest(state: &ShellState) -> usize {
+    if let Some(sym) = state.interner.lookup(b"FUNCNEST")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        let s = val.to_scalar_bytes(b' ');
+        if let Ok(n) = std::str::from_utf8(s.as_bytes())
+            .unwrap_or("")
+            .trim()
+            .parse::<i64>()
+            && n >= 0
+        {
+            return n as usize;
+        }
+    }
+    state.max_call_depth as usize
 }
 
 fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
