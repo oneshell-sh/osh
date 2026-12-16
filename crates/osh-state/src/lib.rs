@@ -1,1 +1,64 @@
 #![forbid(unsafe_code)]
+
+//! Instantiable runtime state, dense variable scopes, Zsh options, and shell tables
+//! for `osh`.
+//!
+//! Zero process-global mutable state exists in this crate: each [`ShellState`] owns its
+//! own [`osh_core::Interner`], [`ScopeStack`], policy, alias/function/trap/job/module
+//! tables, and can be cloned into an isolated logical subshell via
+//! [`ShellState::fork_logical`].
+//!
+//! # Examples
+//!
+//! ```
+//! use osh_core::{DialectId, ScopeLookupMode, SmallBytes};
+//! use osh_hir::AssignScope;
+//! use osh_state::{ShellState, Value};
+//!
+//! let mut sh = ShellState::new(DialectId::Zsh, false);
+//! let sym_path = sh.intern_str("PATH");
+//! let sym_arr = sh.intern_str("path");
+//! sh.scopes.tie_vars(sym_path, sym_arr, b':', false).unwrap();
+//!
+//! let policy = sh.policy.clone();
+//! sh.scopes
+//!     .set_var(
+//!         sym_path,
+//!         Value::Scalar(SmallBytes::from("/usr/bin:/bin")),
+//!         AssignScope::Default,
+//!         &policy,
+//!     )
+//!     .unwrap();
+//!
+//! let arr = sh
+//!     .scopes
+//!     .get(sym_arr, ScopeLookupMode::Dynamic)
+//!     .and_then(|s| s.value.as_ref())
+//!     .unwrap();
+//! assert_eq!(
+//!     arr.as_slice_elements(),
+//!     vec![SmallBytes::from("/usr/bin"), SmallBytes::from("/bin")]
+//! );
+//! ```
+
+mod exec_tables;
+pub mod scope;
+mod scope_ops;
+pub mod shell_state;
+pub mod tables;
+pub mod value;
+
+#[cfg(test)]
+mod tests;
+
+pub use scope::{
+    MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError, VarSlot,
+};
+pub use shell_state::{
+    DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
+};
+pub use tables::{
+    AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable, ModuleRegistry,
+    ModuleState, TrapAction, TrapTable, TrapTrigger, ZshHookKind, ZshHookTable,
+};
+pub use value::{Value, VarFlags};

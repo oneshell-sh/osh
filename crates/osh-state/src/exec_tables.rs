@@ -1,0 +1,356 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
+use osh_hir::HirUnit;
+use osh_mir::MirFunction;
+use rustc_hash::FxHashMap;
+
+/// Execution status of a background or stopped job.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum JobState {
+    Running,
+    Stopped(Signal),
+    Done(ExitStatus),
+}
+
+/// Metadata tracked for one pipeline job in [`JobTable`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct JobEntry {
+    pub id: JobId,
+    pub pgid: Pgid,
+    pub pids: Vec<Pid>,
+    pub command: SmallBytes,
+    pub state: JobState,
+    pub background: bool,
+    pub notified: bool,
+}
+
+/// Deterministic job table tracking active, stopped, and completed jobs.
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub struct JobTable {
+    jobs: BTreeMap<JobId, JobEntry>,
+    next_id: u32,
+    current: Option<JobId>,
+    previous: Option<JobId>,
+}
+
+impl JobTable {
+    /// Creates an empty job table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a new running job and assigns the next monotonic 1-based [`JobId`].
+    pub fn insert(
+        &mut self,
+        pgid: Pgid,
+        pids: Vec<Pid>,
+        command: SmallBytes,
+        background: bool,
+    ) -> JobId {
+        self.next_id = self.next_id.checked_add(1).expect("job id overflow");
+        let id = JobId(self.next_id);
+        self.previous = self.current;
+        self.current = Some(id);
+        self.jobs.insert(
+            id,
+            JobEntry {
+                id,
+                pgid,
+                pids,
+                command,
+                state: JobState::Running,
+                background,
+                notified: false,
+            },
+        );
+        id
+    }
+
+    /// Looks up a job by [`JobId`].
+    #[inline]
+    #[must_use]
+    pub fn get(&self, id: JobId) -> Option<&JobEntry> {
+        self.jobs.get(&id)
+    }
+
+    /// Mutably looks up a job by [`JobId`].
+    #[inline]
+    #[must_use]
+    pub fn get_mut(&mut self, id: JobId) -> Option<&mut JobEntry> {
+        self.jobs.get_mut(&id)
+    }
+
+    /// Updates a job's state, resetting `notified` when the state changes.
+    pub fn update_state(&mut self, id: JobId, state: JobState) -> bool {
+        let Some(entry) = self.jobs.get_mut(&id) else {
+            return false;
+        };
+        if entry.state != state {
+            entry.state = state;
+            entry.notified = false;
+        }
+        true
+    }
+
+    /// Finds the job owning `pid`, if any.
+    #[must_use]
+    pub fn find_by_pid(&self, pid: Pid) -> Option<&JobEntry> {
+        self.jobs.values().find(|entry| entry.pids.contains(&pid))
+    }
+
+    /// Removes a job from the table and updates `%+` / `%-` markers.
+    pub fn remove(&mut self, id: JobId) -> Option<JobEntry> {
+        let removed = self.jobs.remove(&id)?;
+        if self.current == Some(id) {
+            self.current = self.previous.filter(|prev| self.jobs.contains_key(prev));
+            if self.current.is_none() {
+                self.current = self.jobs.keys().next_back().copied();
+            }
+            self.previous = self
+                .jobs
+                .keys()
+                .rev()
+                .find(|&&k| Some(k) != self.current)
+                .copied();
+        } else if self.previous == Some(id) {
+            self.previous = self
+                .jobs
+                .keys()
+                .rev()
+                .find(|&&k| Some(k) != self.current)
+                .copied();
+        }
+        if self.jobs.is_empty() {
+            self.next_id = 0;
+        }
+        Some(removed)
+    }
+
+    /// Removes and returns all jobs in [`JobState::Done`] state.
+    pub fn reap_done(&mut self) -> Vec<JobEntry> {
+        let done_ids: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter_map(|(&id, entry)| matches!(entry.state, JobState::Done(_)).then_some(id))
+            .collect();
+        done_ids
+            .into_iter()
+            .filter_map(|id| self.remove(id))
+            .collect()
+    }
+
+    /// Returns the current (`%+`) job ID, if any.
+    #[inline]
+    #[must_use]
+    pub const fn current(&self) -> Option<JobId> {
+        self.current
+    }
+
+    /// Returns the previous (`%-`) job ID, if any.
+    #[inline]
+    #[must_use]
+    pub const fn previous(&self) -> Option<JobId> {
+        self.previous
+    }
+
+    /// Iterates over all tracked jobs in ascending [`JobId`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (&JobId, &JobEntry)> {
+        self.jobs.iter()
+    }
+
+    /// Returns the number of tracked jobs.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Returns `true` if no jobs are tracked.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+}
+
+/// Authoritative shell function definition storing HIR, optional lowered MIR, and hotness counter.
+#[derive(Clone, Debug)]
+pub struct FunctionEntry {
+    pub id: u64,
+    pub name: Symbol,
+    pub dialect: DialectId,
+    pub hir: Arc<HirUnit>,
+    pub mir: Option<Arc<MirFunction>>,
+    pub call_count: u32,
+    pub defined_at: Span,
+    pub source_text: Option<Arc<str>>,
+}
+
+/// Single authoritative function store with monotonic per-definition IDs.
+#[derive(Clone, Default, Debug)]
+pub struct FuncTable {
+    entries: FxHashMap<Symbol, Arc<FunctionEntry>>,
+    next_id: u64,
+}
+
+impl FuncTable {
+    /// Creates an empty function table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Defines or redefines a shell function, assigning a fresh monotonic `id`.
+    pub fn define(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        hir: Arc<HirUnit>,
+        defined_at: Span,
+        source_text: Option<Arc<str>>,
+    ) -> Arc<FunctionEntry> {
+        self.next_id = self.next_id.checked_add(1).expect("function id overflow");
+        let entry = Arc::new(FunctionEntry {
+            id: self.next_id,
+            name,
+            dialect,
+            hir,
+            mir: None,
+            call_count: 0,
+            defined_at,
+            source_text,
+        });
+        self.entries.insert(name, Arc::clone(&entry));
+        entry
+    }
+
+    /// Looks up a function entry by interned symbol.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, name: Symbol) -> Option<&Arc<FunctionEntry>> {
+        self.entries.get(&name)
+    }
+
+    /// Removes a function definition (`unfunction` / `unset -f`).
+    pub fn remove(&mut self, name: Symbol) -> Option<Arc<FunctionEntry>> {
+        self.entries.remove(&name)
+    }
+
+    /// Returns `true` if `name` is defined.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, name: Symbol) -> bool {
+        self.entries.contains_key(&name)
+    }
+
+    /// Increments the call counter for `name` (saturating) and returns the updated count.
+    pub fn record_call(&mut self, name: Symbol) -> Option<u32> {
+        let entry = self.entries.get_mut(&name)?;
+        let inner = Arc::make_mut(entry);
+        inner.call_count = inner.call_count.saturating_add(1);
+        Some(inner.call_count)
+    }
+
+    /// Attaches lazily lowered [`MirFunction`] to an existing function entry.
+    pub fn set_mir(&mut self, name: Symbol, mir: Arc<MirFunction>) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        Arc::make_mut(entry).mir = Some(mir);
+        true
+    }
+
+    /// Iterates over all defined functions.
+    pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &Arc<FunctionEntry>)> {
+        self.entries.iter()
+    }
+
+    /// Returns the number of defined functions.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no functions are defined.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Lifecycle state of a `zmodload` module.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ModuleState {
+    Loaded,
+    Autoloaded,
+}
+
+/// Tracks loaded and autoloaded `zmodload` modules (e.g. `zsh/parameter`, `zsh/datetime`).
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub struct ModuleRegistry {
+    modules: FxHashMap<SmallBytes, ModuleState>,
+}
+
+impl ModuleRegistry {
+    /// Creates an empty module registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks a module as [`ModuleState::Loaded`].
+    pub fn load(&mut self, name: impl Into<SmallBytes>) {
+        self.modules.insert(name.into(), ModuleState::Loaded);
+    }
+
+    /// Registers a module for lazy autoloading unless already [`ModuleState::Loaded`].
+    pub fn autoload(&mut self, name: impl Into<SmallBytes>) {
+        let key = name.into();
+        if self.modules.get(&key) != Some(&ModuleState::Loaded) {
+            self.modules.insert(key, ModuleState::Autoloaded);
+        }
+    }
+
+    /// Unloads a module, returning its previous state.
+    pub fn unload(&mut self, name: &[u8]) -> Option<ModuleState> {
+        self.modules.remove(name)
+    }
+
+    /// Queries a module's current state.
+    #[inline]
+    #[must_use]
+    pub fn state(&self, name: &[u8]) -> Option<ModuleState> {
+        self.modules.get(name).copied()
+    }
+
+    /// Returns `true` iff the module is currently [`ModuleState::Loaded`].
+    #[inline]
+    #[must_use]
+    pub fn is_loaded(&self, name: &[u8]) -> bool {
+        self.modules.get(name) == Some(&ModuleState::Loaded)
+    }
+
+    /// Iterates over all tracked modules and their states.
+    pub fn iter(&self) -> impl Iterator<Item = (&SmallBytes, &ModuleState)> {
+        self.modules.iter()
+    }
+
+    /// Returns the number of registered modules.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns `true` if no modules are loaded or autoloaded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+}

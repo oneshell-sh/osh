@@ -1,0 +1,295 @@
+use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, Symbol};
+use osh_hir::AssignScope;
+use rustc_hash::FxHashMap;
+
+use crate::scope::{GLOBAL_FRAME_IDX, ScopeCell, ScopeStack, StateError, VarSlot};
+use crate::value::{
+    Value, VarFlags, dedup_small_bytes_in_place, join_small_bytes, split_small_bytes,
+};
+
+impl ScopeStack {
+    /// Ties a scalar variable and an array variable with separator `sep` (`typeset -T`).
+    ///
+    /// Synchronizes their initial values immediately if either side is already populated.
+    pub fn tie_vars(
+        &mut self,
+        scalar: Symbol,
+        array: Symbol,
+        sep: u8,
+        local: bool,
+    ) -> Result<(), StateError> {
+        if scalar == array {
+            return Err(StateError::InvalidTiedPair { scalar, array });
+        }
+        let frame_idx = if local {
+            self.local_target_frame_idx()
+        } else {
+            GLOBAL_FRAME_IDX
+        };
+
+        let scalar_slot = self.frames[frame_idx].find_slot(scalar);
+        let array_slot = self.frames[frame_idx].find_slot(array);
+
+        let scalar_existing = scalar_slot.and_then(|i| match &self.frames[frame_idx].slots[i] {
+            ScopeCell::Slot(s) => Some(s.clone()),
+            _ => None,
+        });
+        let array_existing = array_slot.and_then(|i| match &self.frames[frame_idx].slots[i] {
+            ScopeCell::Slot(s) => Some(s.clone()),
+            _ => None,
+        });
+
+        if scalar_existing
+            .as_ref()
+            .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
+        {
+            return Err(StateError::ReadonlyVariable { name: scalar });
+        }
+        if array_existing
+            .as_ref()
+            .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
+        {
+            return Err(StateError::ReadonlyVariable { name: array });
+        }
+
+        let mut scalar_flags = scalar_existing
+            .as_ref()
+            .map_or(VarFlags::empty(), |s| s.flags)
+            | VarFlags::PATH_SPLIT;
+        let mut array_flags = array_existing
+            .as_ref()
+            .map_or(VarFlags::empty(), |s| s.flags);
+        if frame_idx > GLOBAL_FRAME_IDX {
+            scalar_flags |= VarFlags::LOCAL;
+            array_flags |= VarFlags::LOCAL;
+        }
+        let dedup =
+            scalar_flags.contains(VarFlags::UNIQUE) || array_flags.contains(VarFlags::UNIQUE);
+
+        let (scalar_val, array_val) = if let Some(val) = scalar_existing.and_then(|s| s.value) {
+            let (s, a) = split_tied_pair(val, sep, true, dedup);
+            (Some(s), Some(a))
+        } else if let Some(val) = array_existing.and_then(|s| s.value) {
+            let (a, s) = split_tied_pair(val, sep, false, dedup);
+            (Some(s), Some(a))
+        } else {
+            (None, None)
+        };
+
+        self.write_slot_in_frame(
+            frame_idx,
+            scalar_slot,
+            VarSlot {
+                name: scalar,
+                value: scalar_val,
+                flags: scalar_flags,
+                tied_peer: Some((array, sep)),
+            },
+        );
+        self.write_slot_in_frame(
+            frame_idx,
+            array_slot,
+            VarSlot {
+                name: array,
+                value: array_val,
+                flags: array_flags,
+                tied_peer: Some((scalar, sep)),
+            },
+        );
+        Ok(())
+    }
+
+    /// Formats all currently visible exported variables as `KEY=VALUE` [`NulFreeBytes`]
+    /// pairs suitable for `SpawnSpec::envp`, sorted deterministically.
+    ///
+    /// Variables carrying [`VarFlags::PATH_SPLIT`] join array values with their tied
+    /// separator (default `:`). Embedded NUL bytes in values are truncated at the first NUL
+    /// to match POSIX `execve` C-string semantics.
+    #[must_use]
+    pub fn export_env_pairs(&self, interner: &Interner) -> Vec<NulFreeBytes> {
+        let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
+        for frame in &self.frames {
+            if let Some(ref index) = frame.index {
+                for (&sym, &slot_idx) in index {
+                    match &frame.slots[slot_idx as usize] {
+                        ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
+                            visible.insert(sym, Some(slot));
+                        }
+                        ScopeCell::Slot(_) | ScopeCell::UnsetShadow => {
+                            visible.insert(sym, None);
+                        }
+                        ScopeCell::Nameref { .. } => {}
+                    }
+                }
+            } else {
+                for cell in &frame.slots {
+                    if let ScopeCell::Slot(slot) = cell {
+                        if slot.flags.contains(VarFlags::EXPORT) {
+                            visible.insert(slot.name, Some(slot));
+                        } else {
+                            visible.insert(slot.name, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut envp = Vec::with_capacity(visible.len());
+        for slot in visible.into_values().flatten() {
+            let Some(ref val) = slot.value else {
+                continue;
+            };
+            let Some(key) = interner.try_resolve(slot.name) else {
+                continue;
+            };
+            if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
+                continue;
+            }
+            let sep = if slot.flags.contains(VarFlags::PATH_SPLIT) {
+                slot.tied_peer.map_or(b':', |(_, delim)| delim)
+            } else {
+                b' '
+            };
+            let scalar = val.to_scalar_bytes(sep);
+            let raw_val = scalar.as_bytes();
+            let val_end = raw_val
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw_val.len());
+            let mut pair = Vec::with_capacity(key.len() + 1 + val_end);
+            pair.extend_from_slice(key);
+            pair.push(b'=');
+            pair.extend_from_slice(&raw_val[..val_end]);
+            if let Ok(entry) = NulFreeBytes::new(pair) {
+                envp.push(entry);
+            }
+        }
+        envp.sort_unstable();
+        envp
+    }
+
+    pub(crate) fn sync_tied_peer(
+        &mut self,
+        preferred_frame: usize,
+        peer_sym: Symbol,
+        peer_val: Value,
+        primary_sym: Symbol,
+        sep: u8,
+        mode: ScopeLookupMode,
+    ) {
+        let peer_loc = self.frames[preferred_frame]
+            .find_slot(peer_sym)
+            .map(|slot| (preferred_frame, slot))
+            .or_else(|| self.find_cell_in_visible_frames(peer_sym, mode));
+        match peer_loc {
+            Some((frame_idx, slot_idx)) => {
+                let (flags, tied_peer) = match &self.frames[frame_idx].slots[slot_idx] {
+                    ScopeCell::Slot(existing) => (existing.flags, existing.tied_peer),
+                    _ => (VarFlags::empty(), Some((primary_sym, sep))),
+                };
+                let coerced = peer_val.apply_case_flags(flags);
+                self.write_slot_in_frame(
+                    frame_idx,
+                    Some(slot_idx),
+                    VarSlot {
+                        name: peer_sym,
+                        value: Some(coerced),
+                        flags,
+                        tied_peer: tied_peer.or(Some((primary_sym, sep))),
+                    },
+                );
+            }
+            None => {
+                let flags = if preferred_frame > GLOBAL_FRAME_IDX {
+                    VarFlags::LOCAL
+                } else {
+                    VarFlags::empty()
+                };
+                self.write_slot_in_frame(
+                    preferred_frame,
+                    None,
+                    VarSlot {
+                        name: peer_sym,
+                        value: Some(peer_val),
+                        flags,
+                        tied_peer: Some((primary_sym, sep)),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Computes `(primary_val, peer_val)` for a tied scalar/array pair with separator `sep`.
+pub(crate) fn split_tied_pair(
+    val: Value,
+    sep: u8,
+    primary_is_scalar: bool,
+    dedup: bool,
+) -> (Value, Value) {
+    let mut elems = if primary_is_scalar {
+        let raw = val.to_scalar_bytes(sep);
+        split_small_bytes(raw.as_bytes(), sep)
+    } else {
+        val.as_slice_elements()
+    };
+    if dedup {
+        dedup_small_bytes_in_place(&mut elems);
+    }
+    let joined = join_small_bytes(elems.iter(), sep);
+    if primary_is_scalar {
+        (Value::Scalar(joined), Value::DenseArray(elems))
+    } else {
+        (Value::DenseArray(elems), Value::Scalar(joined))
+    }
+}
+
+pub(crate) fn apply_scope_flags(flags: &mut VarFlags, scope: AssignScope, target_frame: usize) {
+    match scope {
+        AssignScope::Default | AssignScope::Global | AssignScope::Array | AssignScope::Assoc => {}
+        AssignScope::EnvPrefix | AssignScope::Export => *flags |= VarFlags::EXPORT,
+        AssignScope::Local => {
+            if target_frame > GLOBAL_FRAME_IDX {
+                *flags |= VarFlags::LOCAL;
+            }
+        }
+        AssignScope::Readonly => *flags |= VarFlags::READONLY,
+        AssignScope::Integer => {
+            flags.remove(VarFlags::FLOAT);
+            *flags |= VarFlags::INTEGER;
+        }
+        AssignScope::Float => {
+            flags.remove(VarFlags::INTEGER);
+            *flags |= VarFlags::FLOAT;
+        }
+    }
+}
+
+pub(crate) fn prepare_value(
+    val: Value,
+    scope: AssignScope,
+    flags: VarFlags,
+    nul_policy: NulPolicy,
+) -> Value {
+    let val = if nul_policy == NulPolicy::StripSilent {
+        val.strip_nuls()
+    } else {
+        val
+    };
+    let mut val = if flags.contains(VarFlags::INTEGER) {
+        Value::Integer(val.to_int())
+    } else if flags.contains(VarFlags::FLOAT) {
+        Value::Float(val.to_float())
+    } else if scope == AssignScope::Array && !val.is_array() {
+        Value::DenseArray(vec![val.to_scalar_bytes(b' ')])
+    } else {
+        val
+    };
+    if flags.intersects(VarFlags::LOWERCASE | VarFlags::UPPERCASE) {
+        val = val.apply_case_flags(flags);
+    }
+    if flags.contains(VarFlags::UNIQUE) {
+        val.apply_unique();
+    }
+    val
+}
