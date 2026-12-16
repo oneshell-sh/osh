@@ -42,6 +42,7 @@
 //! ```
 
 mod exec_tables;
+pub mod module_features;
 pub mod scope;
 mod scope_ops;
 pub mod shell_state;
@@ -56,6 +57,7 @@ mod tests;
 #[cfg(test)]
 mod tests_zsh;
 
+pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
     VarSlot,
@@ -64,8 +66,9 @@ pub use shell_state::{
     DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
 };
 pub use tables::{
-    AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,
-    ModuleRegistry, ModuleState, TrapAction, TrapTable, TrapTrigger, ZshHookKind, ZshHookTable,
+    AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,
+    JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
+    ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags};
 pub use zsh_ext::{

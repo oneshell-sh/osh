@@ -164,12 +164,14 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         let saved_syntax = state.syntax;
         let saved_extra = state.extra_options.clone();
         let saved_prompt_subst = state.prompt_subst;
+        let saved_no_exec = state.no_exec;
         apply_emulation(state, target, false, reset_all, &extra_opts);
         let res = host.eval_bytes(state, world, target.dialect(), code.as_bytes());
         state.policy = saved_policy;
         state.syntax = saved_syntax;
         state.extra_options = saved_extra;
         state.prompt_subst = saved_prompt_subst;
+        state.no_exec = saved_no_exec;
         return res;
     }
 

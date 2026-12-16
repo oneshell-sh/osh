@@ -345,6 +345,44 @@ impl ScopeStack {
         }
     }
 
+    /// Resolves the innermost visible frame and slot index for `name`, enforcing
+    /// `VarFlags::PRIVATE` frame-depth visibility and `ScopeLookupMode::Lexical` barriers.
+    pub(crate) fn find_cell_in_visible_frames(
+        &self,
+        name: Symbol,
+        mode: ScopeLookupMode,
+    ) -> Option<(usize, usize)> {
+        let active_local_frame = self.local_target_frame_idx();
+        let mut idx = self.frames.len();
+        while idx > 0 {
+            idx -= 1;
+            let frame = &self.frames[idx];
+            if let Some(slot) = frame.find_slot(name) {
+                let hidden_private = idx != active_local_frame
+                    && matches!(
+                        &frame.slots[slot],
+                        ScopeCell::Slot(s) if s.flags.contains(VarFlags::PRIVATE)
+                    );
+                if !hidden_private {
+                    return Some((idx, slot));
+                }
+            }
+            if mode == ScopeLookupMode::Lexical
+                && matches!(
+                    frame.kind,
+                    ScopeKind::Function {
+                        lexical_barrier: true,
+                        ..
+                    }
+                )
+                && idx > GLOBAL_FRAME_IDX
+            {
+                idx = GLOBAL_FRAME_IDX + 1;
+            }
+        }
+        None
+    }
+
     pub(super) fn env_prefix_target_frame_idx(&self) -> usize {
         for (idx, frame) in self.frames.iter().enumerate().rev() {
             if matches!(frame.kind, ScopeKind::TempEnv) {

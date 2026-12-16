@@ -317,6 +317,8 @@ pub enum ParamOp {
         mode: CaseMode,
         pattern: Option<WordId>,
     },
+    /// Deferred invalid parameter substitution (e.g. `${...}`) reported at runtime.
+    BadSubst(SmallBytes),
 }
 
 /// Which end of a string a trim operation strips (`#`/`##` vs `%`/`%%`).
@@ -372,6 +374,8 @@ pub enum ZshParamFlag {
     SortDesc,
     Quote,
     SplitWords,
+    /// Zsh `(Z:opts:)` shell-word splitting with explicit option letters (`c`, `C`, `n`).
+    SplitWordsZ(SmallBytes),
     EvalParam,
     Raw(SmallBytes),
 }

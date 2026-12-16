@@ -189,7 +189,10 @@ pub(crate) fn builtin_private<W: OsWorld>(
         }
     }
 
-    vars::builtin_local(args, state, world, host)
+    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    forwarded.push(SmallBytes::from("-P"));
+    forwarded.extend_from_slice(args);
+    vars::builtin_local(&forwarded, state, world, host)
 }
 
 fn split_assign_name(raw: &[u8]) -> &[u8] {

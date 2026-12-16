@@ -129,6 +129,7 @@ pub enum ScopeKind {
         saved_func_exit_trap: Option<Box<FuncExitTrap>>,
         saved_noerrreturn: u32,
         saved_prompt_subst: bool,
+        saved_no_exec: bool,
         saved_extra_options: Option<FxHashMap<SmallBytes, bool>>,
         saved_arg0: Option<SmallBytes>,
         saved_script_name: Option<SmallBytes>,
@@ -604,6 +605,13 @@ impl ScopeStack {
         self.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
+    /// Returns the index of the innermost non-`TempEnv` scope frame (the active local frame).
+    #[inline]
+    #[must_use]
+    pub fn active_local_frame_idx(&self) -> usize {
+        self.local_target_frame_idx()
+    }
+
     pub(crate) fn local_target_frame_idx(&self) -> usize {
         for (idx, frame) in self.frames.iter().enumerate().rev() {
             if !matches!(frame.kind, ScopeKind::TempEnv) {
@@ -647,34 +655,6 @@ impl ScopeStack {
         {
             self.mark_export_change(frame_idx);
         }
-    }
-
-    pub(crate) fn find_cell_in_visible_frames(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Option<(usize, usize)> {
-        let mut idx = self.frames.len();
-        while idx > 0 {
-            idx -= 1;
-            let frame = &self.frames[idx];
-            if let Some(slot) = frame.find_slot(name) {
-                return Some((idx, slot));
-            }
-            if mode == ScopeLookupMode::Lexical
-                && matches!(
-                    frame.kind,
-                    ScopeKind::Function {
-                        lexical_barrier: true,
-                        ..
-                    }
-                )
-                && idx > GLOBAL_FRAME_IDX
-            {
-                idx = GLOBAL_FRAME_IDX + 1;
-            }
-        }
-        None
     }
 
     pub(crate) fn bump_epoch_pub(&mut self) {

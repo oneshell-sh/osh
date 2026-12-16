@@ -158,13 +158,13 @@ fn selected_legacy_kind(opts: &ZmodloadOpts) -> Option<ModuleFeatureKind> {
 }
 
 pub(crate) fn resolve_module_name(state: &ShellState, raw: &[u8]) -> SmallBytes {
-    let resolved = state.autoloads.module_features.resolve_alias(raw);
+    let resolved = state.modules.features.resolve_alias(raw);
     canonicalize_module_name(resolved)
 }
 
 pub(crate) fn is_module_loaded(state: &ShellState, canon: &[u8]) -> bool {
     if canon == b"zsh/main" {
-        state.autoloads.module_features.is_main_loaded()
+        state.modules.features.is_main_loaded()
     } else {
         state.modules.is_loaded(canon)
     }
@@ -178,8 +178,8 @@ fn handle_aliases<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if rest.is_empty() {
         let mut pairs: Vec<(&[u8], &[u8])> = state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .aliases()
             .map(|(a, t)| (a.as_bytes(), t.as_bytes()))
             .collect();
@@ -197,13 +197,13 @@ fn handle_aliases<W: OsWorld>(
     for arg in rest {
         let b = arg.as_bytes();
         if let Some(eq) = b.iter().position(|&c| c == b'=') {
-            state.autoloads.module_features.set_alias(
+            state.modules.features.set_alias(
                 SmallBytes::from_slice(&b[..eq]),
                 SmallBytes::from_slice(&b[eq + 1..]),
             );
         } else if let Some(t) = state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .aliases()
             .find(|(a, _)| a.as_bytes() == b)
             .map(|(_, t)| t.as_bytes())
@@ -246,8 +246,8 @@ fn handle_remove_aliases<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     for arg in rest {
         if state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .remove_alias(arg.as_bytes())
             .is_none()
         {
@@ -270,8 +270,8 @@ fn handle_deps<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if rest.is_empty() {
         let mut entries: Vec<(&[u8], &[SmallBytes])> = state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .all_deps()
             .map(|(m, d)| (m.as_bytes(), d))
             .collect();
@@ -298,14 +298,11 @@ fn handle_deps<W: OsWorld>(
     let mod_name = rest[0].clone();
     if opts.unload {
         state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .remove_deps(mod_name.as_bytes(), &rest[1..]);
     } else if rest.len() > 1 {
-        state
-            .autoloads
-            .module_features
-            .add_deps(mod_name, &rest[1..]);
+        state.modules.features.add_deps(mod_name, &rest[1..]);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -323,14 +320,14 @@ fn handle_legacy_autoloads<W: OsWorld>(
         for name in rest {
             let feat = ModuleFeature::new(kind, name.clone());
             let removed = state
-                .autoloads
-                .module_features
+                .modules
+                .features
                 .remove_legacy_autoload(&feat)
                 .is_some()
                 || (kind == ModuleFeatureKind::Condition
                     && state
-                        .autoloads
-                        .module_features
+                        .modules
+                        .features
                         .remove_legacy_autoload(&ModuleFeature::new(
                             ModuleFeatureKind::InfixCond,
                             name.clone(),
@@ -353,8 +350,8 @@ fn handle_legacy_autoloads<W: OsWorld>(
 
     if rest.is_empty() {
         let mut items: Vec<(&[u8], &[u8])> = state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .legacy_autoloads()
             .filter(|(f, _)| f.kind == kind)
             .map(|(f, m)| (f.name.as_bytes(), m.as_bytes()))
@@ -389,8 +386,8 @@ fn handle_legacy_autoloads<W: OsWorld>(
     };
     for name in targets {
         state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .add_legacy_autoload(ModuleFeature::new(kind, name.clone()), mod_name.clone());
     }
     Ok(ExitStatus::SUCCESS)
@@ -416,7 +413,7 @@ fn handle_unload<W: OsWorld>(
     for m in rest {
         let canon = resolve_module_name(state, m.as_bytes());
         if canon.as_bytes() == b"zsh/main" {
-            if !state.autoloads.module_features.is_main_loaded() {
+            if !state.modules.features.is_main_loaded() {
                 if !opts.ignore_errors {
                     write_stderr(
                         world,
@@ -426,7 +423,7 @@ fn handle_unload<W: OsWorld>(
                     status = ExitStatus::FAILURE;
                 }
             } else {
-                state.autoloads.module_features.set_main_unloaded(true);
+                state.modules.features.set_main_unloaded(true);
             }
             continue;
         }
@@ -459,8 +456,8 @@ fn handle_unload<W: OsWorld>(
         }
         state.modules.unload(canon.as_bytes());
         state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .clear_enabled_features(canon.as_bytes());
     }
     Ok(status)
@@ -476,8 +473,7 @@ fn handle_list_loaded<W: OsWorld>(
         .iter()
         .filter_map(|(name, &st)| (st == ModuleState::Loaded).then_some(name.as_bytes()))
         .collect();
-    if state.autoloads.module_features.is_main_loaded() && !loaded.contains(&b"zsh/main".as_slice())
-    {
+    if state.modules.features.is_main_loaded() && !loaded.contains(&b"zsh/main".as_slice()) {
         loaded.push(b"zsh/main");
     }
     loaded.sort_unstable();
@@ -503,7 +499,7 @@ fn handle_load<W: OsWorld>(
     for m in rest {
         let canon = resolve_module_name(state, m.as_bytes());
         if canon.as_bytes() == b"zsh/main" {
-            state.autoloads.module_features.set_main_unloaded(false);
+            state.modules.features.set_main_unloaded(false);
             continue;
         }
         let Some(entry) = lookup_module(canon.as_bytes()) else {
@@ -537,10 +533,7 @@ fn handle_load<W: OsWorld>(
                     }
                 }
             }
-            state
-                .autoloads
-                .module_features
-                .set_enabled_features(canon, enabled);
+            state.modules.features.set_enabled_features(canon, enabled);
         }
     }
     Ok(status)

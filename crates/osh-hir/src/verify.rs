@@ -359,7 +359,7 @@ impl Verifier<'_> {
                 for item in items {
                     match item {
                         ArrayInitItem::Value(w) => self.word(*w)?,
-                        ArrayInitItem::Keyed { key, value } => {
+                        ArrayInitItem::Keyed { key, value, .. } => {
                             self.word(*key)?;
                             self.word(*value)?;
                         }
@@ -493,7 +493,11 @@ impl Verifier<'_> {
             }
         }
         match &param.op {
-            ParamOp::None | ParamOp::Length | ParamOp::Keys { .. } | ParamOp::Indirect => {}
+            ParamOp::None
+            | ParamOp::Length
+            | ParamOp::Keys { .. }
+            | ParamOp::Indirect
+            | ParamOp::BadSubst(_) => {}
             ParamOp::Default { word, .. }
             | ParamOp::AssignDefault { word, .. }
             | ParamOp::Alternate { word, .. }

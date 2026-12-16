@@ -314,6 +314,7 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 b'u' => state.policy_mut().nounset = enable,
                 b'f' => state.policy_mut().glob_on_expansion = !enable,
                 b'C' => state.policy_mut().noclobber = enable,
+                b'n' => state.no_exec = enable,
                 b'x' => {
                     let _ = state.set_zsh_option("xtrace", enable);
                 }

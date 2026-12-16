@@ -3,7 +3,7 @@
 //! `$reswords`, `$nameddirs`, `$dirstack`, `$path`/`$PATH`, `$fpath`/`$FPATH`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_state::{ModuleState, ScopeCell, ScopeKind, Value, VarSlot, WidgetKind};
+use osh_state::{ModuleState, ScopeCell, ScopeKind, Value, VarFlags, VarSlot, WidgetKind};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
@@ -217,14 +217,18 @@ pub(super) enum TraceMode {
 pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> ParamVal {
+    let active_local = ctx.state.scopes.active_local_frame_idx();
     let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-    for frame in &ctx.state.scopes.frames {
+    for (frame_idx, frame) in ctx.state.scopes.frames.iter().enumerate() {
         if let Some(ref index) = frame.index {
             for (&sym, &slot_idx) in index {
                 match &frame.slots[slot_idx as usize] {
-                    ScopeCell::Slot(slot) => {
+                    ScopeCell::Slot(slot)
+                        if frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE) =>
+                    {
                         visible.insert(sym, Some(slot));
                     }
+                    ScopeCell::Slot(_) => {}
                     ScopeCell::UnsetShadow => {
                         visible.insert(sym, None);
                     }
@@ -233,7 +237,9 @@ pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         } else {
             for cell in &frame.slots {
-                if let ScopeCell::Slot(slot) = cell {
+                if let ScopeCell::Slot(slot) = cell
+                    && (frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE))
+                {
                     visible.insert(slot.name, Some(slot));
                 }
             }

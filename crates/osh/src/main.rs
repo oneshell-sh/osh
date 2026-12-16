@@ -74,6 +74,7 @@ fn main() {
                 insert(b"PWD", pwd);
             }
         });
+        session.state.init_zsh_defaults();
         session.set_invocation_args(config.arg0, config.positional);
 
         for (flag, enable) in config.short_opts {
@@ -81,6 +82,13 @@ fn main() {
                 b'e' => session.state.policy_mut().errexit = enable,
                 b'u' => session.state.policy_mut().nounset = enable,
                 b'C' => session.state.policy_mut().noclobber = enable,
+                b'n' => session.state.no_exec = enable,
+                b'x' => {
+                    let _ = session.state.set_zsh_option("xtrace", enable);
+                }
+                b'a' => {
+                    let _ = session.state.set_zsh_option("allexport", enable);
+                }
                 _ => {}
             }
         }

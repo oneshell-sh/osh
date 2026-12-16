@@ -445,14 +445,23 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
             let is_assoc =
                 scope == AssignScope::Assoc || (scope != AssignScope::Array && existing_is_assoc);
             if is_assoc {
-                let mut map = FxHashMap::default();
+                let mut map: FxHashMap<SmallBytes, SmallBytes> = FxHashMap::default();
                 let mut flat: Vec<SmallBytes> = Vec::new();
                 for item in items {
                     match item {
-                        ArrayInitItem::Keyed { key, value } => {
+                        ArrayInitItem::Keyed { key, value, append } => {
                             let k = expand_assoc_key_word(ctx, unit, *key)?;
                             let v = expand_word_scalar(ctx, unit, *value)?;
-                            map.insert(k, v);
+                            if *append {
+                                let mut buf = map
+                                    .get(&k)
+                                    .map(|old| old.as_bytes().to_vec())
+                                    .unwrap_or_default();
+                                buf.extend_from_slice(v.as_bytes());
+                                map.insert(k, SmallBytes::from(buf));
+                            } else {
+                                map.insert(k, v);
+                            }
                         }
                         ArrayInitItem::Value(w) => {
                             flat.extend(expand_word_fields(ctx, unit, *w)?);
@@ -476,7 +485,7 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ArrayInitItem::Value(w) => {
                             elems.extend(expand_word_fields(ctx, unit, *w)?);
                         }
-                        ArrayInitItem::Keyed { key, value } => {
+                        ArrayInitItem::Keyed { key, value, append } => {
                             let k_str = expand_word_scalar(ctx, unit, *key)?;
                             let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
                             let v = expand_word_scalar(ctx, unit, *value)?;
@@ -488,7 +497,13 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                             if pos >= elems.len() {
                                 elems.resize(pos + 1, SmallBytes::empty());
                             }
-                            elems[pos] = v;
+                            if *append {
+                                let mut buf = elems[pos].as_bytes().to_vec();
+                                buf.extend_from_slice(v.as_bytes());
+                                elems[pos] = SmallBytes::from(buf);
+                            } else {
+                                elems[pos] = v;
+                            }
                         }
                     }
                 }

@@ -379,8 +379,12 @@ impl Printer<'_> {
                     self.out.push(' ');
                     match item {
                         ArrayInitItem::Value(w) => self.word(*w),
-                        ArrayInitItem::Keyed { key, value } => {
-                            self.out.push_str("(kv ");
+                        ArrayInitItem::Keyed { key, value, append } => {
+                            if *append {
+                                self.out.push_str("(kv+ ");
+                            } else {
+                                self.out.push_str("(kv ");
+                            }
                             self.word(*key);
                             self.out.push(' ');
                             self.word(*value);

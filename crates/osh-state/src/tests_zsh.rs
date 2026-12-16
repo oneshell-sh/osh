@@ -6,7 +6,7 @@ use osh_hir::{AssignScope, HirUnit};
 use crate::zsh_options::OPTION_SPECS;
 use crate::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryStore, KeymapTable, ResolvedOption,
-    ShellState, Value, WidgetKind, WidgetTable, ZStyleTable, ZshOption, resolve_option,
+    ShellState, Value, VarFlags, WidgetKind, WidgetTable, ZStyleTable, ZshOption, resolve_option,
 };
 
 #[test]
@@ -507,5 +507,158 @@ fn default_fpath_starts_with_zsh_site_functions_order() {
     assert_eq!(
         sh.fpath[1],
         SmallBytes::from("/usr/share/zsh/site-functions")
+    );
+}
+
+#[test]
+fn syntax_options_and_noexec_project_through_zsh_options() {
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    for (opt, check) in [
+        (
+            "shglob",
+            (|s: &ShellState| s.syntax.sh_glob) as fn(&ShellState) -> bool,
+        ),
+        ("posixaliases", |s| s.syntax.posix_aliases),
+        ("posixstrings", |s| s.syntax.posix_strings),
+        ("aliasfuncdef", |s| s.syntax.alias_func_def),
+        ("ignoreclosebraces", |s| s.syntax.ignore_close_braces),
+        ("cshjunkieloops", |s| s.syntax.csh_junkie_loops),
+        ("cshjunkiequotes", |s| s.syntax.csh_junkie_quotes),
+        ("shortrepeat", |s| s.syntax.short_repeat),
+        ("kshtypeset", |s| s.syntax.ksh_typeset),
+    ] {
+        assert!(!check(&sh), "{opt} should default false in Zsh");
+        sh.set_zsh_option(opt, true).unwrap();
+        assert!(check(&sh), "{opt} should project true");
+        assert_eq!(sh.get_zsh_option(opt), Some(true));
+        sh.set_zsh_option(opt, false).unwrap();
+        assert!(!check(&sh), "{opt} should project false");
+    }
+
+    assert!(!sh.no_exec);
+    assert_eq!(sh.get_zsh_option("exec"), Some(true));
+    assert_eq!(sh.get_zsh_option("noexec"), Some(false));
+    sh.set_zsh_option("noexec", true).unwrap();
+    assert!(sh.no_exec);
+    assert_eq!(sh.get_zsh_option("exec"), Some(false));
+    sh.set_zsh_option("exec", true).unwrap();
+    assert!(!sh.no_exec);
+}
+
+#[test]
+fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    let policy = Arc::clone(&sh.policy);
+    let x = sh.intern_str("x");
+    let exp = sh.intern_str("exp_priv");
+    let outer_fn = sh.intern_str("outer");
+    let inner_fn = sh.intern_str("inner");
+
+    sh.scopes
+        .set_var(
+            x,
+            Value::Scalar("global".into()),
+            AssignScope::Global,
+            &policy,
+        )
+        .unwrap();
+
+    sh.push_function_frame(outer_fn, DialectId::Zsh, Vec::new());
+    sh.scopes
+        .declare_local(x, Some(Value::Scalar("in_outer".into())), VarFlags::PRIVATE)
+        .unwrap();
+    sh.scopes
+        .declare_local(
+            exp,
+            Some(Value::Scalar("exported".into())),
+            VarFlags::PRIVATE | VarFlags::EXPORT,
+        )
+        .unwrap();
+    assert_eq!(
+        sh.scopes
+            .get(x, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("in_outer".into()))
+    );
+
+    sh.push_function_frame(inner_fn, DialectId::Zsh, Vec::new());
+    // Inner function cannot see outer's private `x`; it sees global `x`.
+    assert_eq!(
+        sh.scopes
+            .get(x, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("global".into()))
+    );
+    // Inner function cannot see outer's private `exp_priv`, but child envp still exports it.
+    assert!(sh.scopes.get(exp, ScopeLookupMode::Dynamic).is_none());
+    let envp = sh.scopes.export_env_pairs(&sh.interner);
+    assert!(envp.iter().any(|e| e.as_bytes() == b"exp_priv=exported"));
+
+    // Mutating `x` in inner updates global `x`, leaving outer's private `x` untouched.
+    sh.scopes
+        .set_var(
+            x,
+            Value::Scalar("mutated".into()),
+            AssignScope::Default,
+            &policy,
+        )
+        .unwrap();
+    sh.pop_function_frame();
+
+    assert_eq!(
+        sh.scopes
+            .get(x, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("in_outer".into()))
+    );
+    sh.pop_function_frame();
+    assert_eq!(
+        sh.scopes
+            .get(x, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("mutated".into()))
+    );
+}
+
+#[test]
+fn module_registry_feature_gating_and_zsh_defaults() {
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    assert!(sh.modules.is_builtin_enabled(b"print"));
+    assert!(!sh.modules.is_builtin_enabled(b"strftime"));
+    assert!(!sh.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
+    assert!(sh.modules.is_builtin_enabled(b"zstyle"));
+    assert!(sh.modules.is_param_feature_enabled(b"options"));
+
+    sh.modules.load("zsh/datetime");
+    sh.modules.features.set_enabled_features(
+        SmallBytes::from("zsh/datetime"),
+        vec![crate::ModuleFeature::new(
+            crate::ModuleFeatureKind::Param,
+            "EPOCHSECONDS",
+        )],
+    );
+    assert!(!sh.modules.is_builtin_enabled(b"strftime"));
+    assert!(sh.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
+    assert!(!sh.modules.is_param_feature_enabled(b"EPOCHREALTIME"));
+
+    sh.init_zsh_defaults();
+    let nullcmd = sh.interner.lookup(b"NULLCMD").unwrap();
+    let readnullcmd = sh.interner.lookup(b"READNULLCMD").unwrap();
+    let run_help = sh.interner.lookup(b"run-help").unwrap();
+    assert_eq!(
+        sh.scopes
+            .get(nullcmd, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("cat".into()))
+    );
+    assert_eq!(
+        sh.scopes
+            .get(readnullcmd, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Scalar("more".into()))
+    );
+    assert_eq!(
+        sh.aliases.get_normal(run_help).map(SmallBytes::as_bytes),
+        Some(b"man".as_slice())
     );
 }

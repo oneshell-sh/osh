@@ -57,11 +57,6 @@ mod zmodload_catalog;
 mod zmodload_features;
 pub mod zutil;
 
-/// Retains a public compile-time reference to the legacy `system::builtin_zmodload` entry point
-/// while `system/` is frozen by parallel worktree ownership.
-#[doc(hidden)]
-pub const _KEEP_LEGACY_ZMODLOAD: BuiltinFn<osh_sys::MockWorld> = system::builtin_zmodload;
-
 #[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
@@ -82,7 +77,7 @@ mod tests {
 
     use super::*;
     use crate::registry::{ALL_BUILTIN_NAMES, SPECIAL_BUILTINS, static_table_names};
-    use crate::system::KNOWN_ZSH_MODULES;
+    use crate::zmodload_catalog::MODULE_CATALOG;
 
     fn sb(list: &[&str]) -> Vec<SmallBytes> {
         list.iter().map(|&s| SmallBytes::from(s)).collect()
@@ -144,7 +139,7 @@ mod tests {
         assert_eq!(entry_names.as_slice(), ALL_BUILTIN_NAMES);
         assert!(entry_names.windows(2).all(|w| w[0] < w[1]));
         assert!(SPECIAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));
-        assert!(KNOWN_ZSH_MODULES.windows(2).all(|w| w[0] < w[1]));
+        assert!(MODULE_CATALOG.windows(2).all(|w| w[0].name < w[1].name));
 
         let reg = BuiltinRegistry::new();
         for &name in ALL_BUILTIN_NAMES {

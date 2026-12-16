@@ -42,6 +42,24 @@ pub struct SyntaxOptions {
     pub ignore_braces: bool,
     /// Enable `<(...)`, `>(...)` (and Zsh `=(...)`) process substitution syntax.
     pub process_subst: bool,
+    /// Zsh `SH_GLOB` (disable bare `(`, `|`, `)` and `<m-n>` globbing syntax).
+    pub sh_glob: bool,
+    /// Zsh `POSIX_ALIASES` (do not expand aliases matching reserved words).
+    pub posix_aliases: bool,
+    /// Zsh `POSIX_STRINGS` (strip embedded NULs in `$'...'` strings).
+    pub posix_strings: bool,
+    /// Zsh `ALIAS_FUNC_DEF` (allow alias expansion of function names in `name() { ... }`).
+    pub alias_func_def: bool,
+    /// Zsh `IGNORE_CLOSE_BRACES` (suppress unmatched `}` error in brace expansion).
+    pub ignore_close_braces: bool,
+    /// Zsh `CSH_JUNKIE_LOOPS` (allow `while cond; body; end` loop syntax).
+    pub csh_junkie_loops: bool,
+    /// Zsh `CSH_JUNKIE_QUOTES` (complain about unescaped newlines inside quotes).
+    pub csh_junkie_quotes: bool,
+    /// Zsh `SHORT_REPEAT` (allow `repeat N cmd` without braces).
+    pub short_repeat: bool,
+    /// Zsh `KSH_TYPESET` (disable glob/word-splitting quirks on `typeset` arguments).
+    pub ksh_typeset: bool,
 }
 
 impl SyntaxOptions {
@@ -59,6 +77,15 @@ impl SyntaxOptions {
                 interactive_comments: !interactive,
                 ignore_braces: false,
                 process_subst: true,
+                sh_glob: false,
+                posix_aliases: false,
+                posix_strings: false,
+                alias_func_def: false,
+                ignore_close_braces: false,
+                csh_junkie_loops: false,
+                csh_junkie_quotes: false,
+                short_repeat: false,
+                ksh_typeset: false,
             },
             DialectId::Posix => Self {
                 dialect,
@@ -70,6 +97,15 @@ impl SyntaxOptions {
                 interactive_comments: true,
                 ignore_braces: true,
                 process_subst: false,
+                sh_glob: true,
+                posix_aliases: true,
+                posix_strings: true,
+                alias_func_def: false,
+                ignore_close_braces: false,
+                csh_junkie_loops: false,
+                csh_junkie_quotes: false,
+                short_repeat: false,
+                ksh_typeset: false,
             },
             DialectId::Bash => Self {
                 dialect,
@@ -85,6 +121,15 @@ impl SyntaxOptions {
                 interactive_comments: true,
                 ignore_braces: false,
                 process_subst: true,
+                sh_glob: false,
+                posix_aliases: false,
+                posix_strings: false,
+                alias_func_def: false,
+                ignore_close_braces: false,
+                csh_junkie_loops: false,
+                csh_junkie_quotes: false,
+                short_repeat: false,
+                ksh_typeset: false,
             },
             DialectId::Fish => Self {
                 dialect,
@@ -96,6 +141,15 @@ impl SyntaxOptions {
                 interactive_comments: true,
                 ignore_braces: false,
                 process_subst: false,
+                sh_glob: false,
+                posix_aliases: false,
+                posix_strings: false,
+                alias_func_def: false,
+                ignore_close_braces: false,
+                csh_junkie_loops: false,
+                csh_junkie_quotes: false,
+                short_repeat: false,
+                ksh_typeset: false,
             },
         }
     }
@@ -409,6 +463,15 @@ mod tests {
         assert!(zsh_script.interactive_comments);
         assert!(!zsh_script.ignore_braces);
         assert!(zsh_script.process_subst);
+        assert!(!zsh_script.sh_glob);
+        assert!(!zsh_script.posix_aliases);
+        assert!(!zsh_script.posix_strings);
+        assert!(!zsh_script.alias_func_def);
+        assert!(!zsh_script.ignore_close_braces);
+        assert!(!zsh_script.csh_junkie_loops);
+        assert!(!zsh_script.csh_junkie_quotes);
+        assert!(!zsh_script.short_repeat);
+        assert!(!zsh_script.ksh_typeset);
 
         let zsh_interactive = SyntaxOptions::for_dialect(DialectId::Zsh, true);
         assert!(!zsh_interactive.interactive_comments);
@@ -418,6 +481,10 @@ mod tests {
         assert!(posix.ignore_braces);
         assert!(!posix.process_subst);
         assert!(posix.interactive_comments);
+        assert!(posix.sh_glob);
+        assert!(posix.posix_aliases);
+        assert!(posix.posix_strings);
+        assert!(!posix.alias_func_def);
 
         let bash_script = SyntaxOptions::for_dialect(DialectId::Bash, false);
         assert_eq!(bash_script.alias_mode, AliasMode::Disabled);

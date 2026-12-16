@@ -150,7 +150,10 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     let has_split_flag = flags.iter().any(|f| {
         matches!(
             f,
-            ZshParamFlag::SplitLines | ZshParamFlag::SplitOn(_) | ZshParamFlag::SplitWords
+            ZshParamFlag::SplitLines
+                | ZshParamFlag::SplitOn(_)
+                | ZshParamFlag::SplitWords
+                | ZshParamFlag::SplitWordsZ(_)
         )
     });
     let mut join_done = false;
@@ -247,8 +250,28 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let opts = ZSplitOpts {
                     comments: ZCommentMode::Default,
                     newline_as_ws: false,
-                    csh_junkie_quotes: ctx.state.extra_option("cshjunkiequotes", false),
-                    interactive_comments: ctx.state.extra_option("interactivecomments", false),
+                    csh_junkie_quotes: ctx.state.syntax.csh_junkie_quotes,
+                    interactive_comments: ctx.state.syntax.interactive_comments,
+                };
+                ParamVal::Array(zsh_split_words(s.as_bytes(), opts))
+            }
+            ZshParamFlag::SplitWordsZ(raw_opts) => {
+                let s = val.to_scalar(b" ");
+                let mut comments = ZCommentMode::Default;
+                let mut newline_as_ws = false;
+                for &ch in raw_opts.as_bytes() {
+                    match ch {
+                        b'c' => comments = ZCommentMode::Strip,
+                        b'C' => comments = ZCommentMode::Keep,
+                        b'n' => newline_as_ws = true,
+                        _ => {}
+                    }
+                }
+                let opts = ZSplitOpts {
+                    comments,
+                    newline_as_ws,
+                    csh_junkie_quotes: ctx.state.syntax.csh_junkie_quotes,
+                    interactive_comments: ctx.state.syntax.interactive_comments,
                 };
                 ParamVal::Array(zsh_split_words(s.as_bytes(), opts))
             }

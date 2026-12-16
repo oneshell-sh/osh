@@ -181,7 +181,7 @@ where
                     }
                     b'l' => login = enable,
                     b's' => read_stdin = enable,
-                    b'e' | b'u' | b'x' | b'C' | b'a' => {
+                    b'e' | b'u' | b'x' | b'C' | b'a' | b'n' => {
                         short_opts.push((bytes[ci], enable));
                     }
                     b'o' => {

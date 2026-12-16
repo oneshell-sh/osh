@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use osh_core::{
-    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
+    DialectId, ExitStatus, Fd, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
     SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
@@ -10,8 +10,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
-    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
-    ZshHookTable,
+    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
+    TrapTrigger, ZshHookTable,
 };
 use crate::value::Value;
 use crate::zsh_ext::{
@@ -66,8 +66,10 @@ pub struct ShellState {
     pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
     pub disabled_builtins: FxHashSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
+    pub disabled_patterns: FxHashSet<SmallBytes>,
     pub extra_options: FxHashMap<SmallBytes, bool>,
     pub xtrace_local: bool,
+    pub no_exec: bool,
     pub noerrexit: u32,
     pub noerrreturn: u32,
     pub zerr_already_fired: bool,
@@ -75,6 +77,14 @@ pub struct ShellState {
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
     pub last_arith_val: (i64, bool, f64),
+    /// Stack of Zsh `$ZSH_EVAL_CONTEXT` / `$zsh_eval_context` tokens (`toplevel`, `shfunc`, `eval`, ...).
+    pub eval_context: Vec<SmallBytes>,
+    /// Active Zsh coprocess pipe descriptors `(from_child_read, to_child_write)`.
+    pub coproc_fds: Option<(Fd, Fd)>,
+    /// Call-site stack `(caller_label_or_file, call_line)` for `$functrace` / `$funcfiletrace`.
+    pub call_trace: Vec<(SmallBytes, u32)>,
+    /// Currently active sticky emulation profile (`emulate <mode> -c` or sticky function call).
+    pub active_sticky: Option<Box<StickyEmulation>>,
 }
 
 impl Default for ShellState {
@@ -126,8 +136,10 @@ impl ShellState {
             named_dirs: FxHashMap::default(),
             disabled_builtins: FxHashSet::default(),
             disabled_reswords: FxHashSet::default(),
+            disabled_patterns: FxHashSet::default(),
             extra_options: FxHashMap::default(),
             xtrace_local: false,
+            no_exec: false,
             noerrexit: 0,
             noerrreturn: 0,
             zerr_already_fired: false,
@@ -135,6 +147,10 @@ impl ShellState {
             active_trap_fns: Vec::new(),
             math_funcs: FxHashMap::default(),
             last_arith_val: (0, false, 0.0),
+            eval_context: Vec::new(),
+            coproc_fds: None,
+            call_trace: Vec::new(),
+            active_sticky: None,
         }
     }
 
@@ -291,6 +307,7 @@ impl ShellState {
             saved_func_exit_trap,
             saved_noerrreturn,
             saved_prompt_subst: self.prompt_subst,
+            saved_no_exec: self.no_exec,
             saved_extra_options,
             saved_arg0,
             saved_script_name,
@@ -311,6 +328,7 @@ impl ShellState {
             ref mut saved_func_exit_trap,
             saved_noerrreturn,
             saved_prompt_subst,
+            saved_no_exec,
             ref mut saved_extra_options,
             ref mut saved_arg0,
             ref mut saved_script_name,
@@ -333,6 +351,7 @@ impl ShellState {
                     self.syntax = syntax;
                 }
                 self.prompt_subst = saved_prompt_subst;
+                self.no_exec = saved_no_exec;
                 match saved_extra_options.take() {
                     Some(saved) => self.extra_options = saved,
                     None => self.extra_options.clear(),
@@ -486,6 +505,35 @@ impl ShellState {
         let _ = self
             .scopes
             .tie_vars(sym_fpath_upper, sym_fpath_lower, b':', false);
+    }
+
+    /// Seeds Zsh 5.9 startup defaults (`NULLCMD=cat`, `READNULLCMD=more`, `alias run-help=man`,
+    /// `alias which-command=whence`) when running in [`DialectId::Zsh`], preserving any
+    /// preexisting environment or alias bindings.
+    pub fn init_zsh_defaults(&mut self) {
+        if self.policy.dialect != DialectId::Zsh {
+            return;
+        }
+        let policy = Arc::clone(&self.policy);
+        let mode = policy.scope_mode;
+        for (name, default_val) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
+            let sym = self.intern_str(name);
+            if self.scopes.get(sym, mode).is_none() {
+                let _ = self.scopes.set_var(
+                    sym,
+                    Value::Scalar(SmallBytes::from(default_val)),
+                    AssignScope::Global,
+                    &policy,
+                );
+            }
+        }
+        for (alias_name, expansion) in [("run-help", "man"), ("which-command", "whence")] {
+            let sym = self.intern_str(alias_name);
+            if self.aliases.get_normal(sym).is_none() {
+                self.aliases_mut()
+                    .set_normal(sym, SmallBytes::from(expansion));
+            }
+        }
     }
 }
 

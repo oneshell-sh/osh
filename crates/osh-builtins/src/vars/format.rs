@@ -74,14 +74,18 @@ pub(super) enum PrintVarMode {
 }
 
 pub(super) fn collect_visible_slots(state: &ShellState) -> FxHashMap<Symbol, Option<&VarSlot>> {
+    let active_local = state.scopes.active_local_frame_idx();
     let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-    for frame in &state.scopes.frames {
+    for (frame_idx, frame) in state.scopes.frames.iter().enumerate() {
         if let Some(ref index) = frame.index {
             for (&sym, &slot_idx) in index {
                 match &frame.slots[slot_idx as usize] {
-                    ScopeCell::Slot(slot) => {
+                    ScopeCell::Slot(slot)
+                        if frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE) =>
+                    {
                         visible.insert(sym, Some(slot));
                     }
+                    ScopeCell::Slot(_) => {}
                     ScopeCell::UnsetShadow => {
                         visible.insert(sym, None);
                     }
@@ -90,7 +94,9 @@ pub(super) fn collect_visible_slots(state: &ShellState) -> FxHashMap<Symbol, Opt
             }
         } else {
             for cell in &frame.slots {
-                if let ScopeCell::Slot(slot) = cell {
+                if let ScopeCell::Slot(slot) = cell
+                    && (frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE))
+                {
                     visible.insert(slot.name, Some(slot));
                 }
             }

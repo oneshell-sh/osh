@@ -252,6 +252,10 @@ fn run_typeset<W: OsWorld>(
                     set_flag(&mut opts, VarFlags::HIDE_SPECIAL, adding);
                     opts.has_attr_flags = true;
                 }
+                b'P' if state.modules.is_loaded(b"zsh/param/private") => {
+                    set_flag(&mut opts, VarFlags::PRIVATE, adding);
+                    opts.has_attr_flags = true;
+                }
                 b'T' => {
                     if opts.functions {
                         opts.func_trace_local = Some(adding);

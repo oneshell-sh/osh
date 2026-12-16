@@ -8,9 +8,7 @@ mod lookup;
 
 pub(crate) use autoload_cmd::builtin_autoload;
 pub(crate) use hash_cmd::{builtin_hash, builtin_rehash, builtin_unhash};
-#[cfg(test)]
-pub(crate) use jobs::KNOWN_ZSH_MODULES;
-pub(crate) use jobs::{builtin_jobs, builtin_kill, builtin_wait, builtin_zmodload};
+pub(crate) use jobs::{builtin_jobs, builtin_kill, builtin_wait};
 pub(crate) use lookup::{
     builtin_builtin, builtin_command, builtin_exec, builtin_type, builtin_whence, builtin_which,
 };

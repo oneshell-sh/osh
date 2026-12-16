@@ -315,7 +315,11 @@ pub enum AssignRhs {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum ArrayInitItem {
     Value(WordId),
-    Keyed { key: WordId, value: WordId },
+    Keyed {
+        key: WordId,
+        value: WordId,
+        append: bool,
+    },
 }
 
 /// I/O redirection attached to a command or compound statement.

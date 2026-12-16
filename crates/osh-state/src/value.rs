@@ -43,10 +43,14 @@ bitflags! {
         const TAGGED        = 1 << 14;
         /// Hide specialness of a parameter in local scope (`typeset -h`).
         const HIDE_SPECIAL  = 1 << 15;
+        // Note: bits 16..=28 are reserved for integer radix (`16..=21`), float fixed/sci (`22`),
+        // and float precision (`23..=28`) in `osh-builtins::vars::format` and `osh-vm::arith`.
         /// Indexed array type flag (`typeset -a`), preserved even when unset.
         const ARRAY         = 1 << 29;
         /// Associative array type flag (`typeset -A`), preserved even when unset.
         const ASSOC         = 1 << 30;
+        /// Function-private variable (`zsh/param/private`): visible only in its defining frame.
+        const PRIVATE       = 1 << 31;
     }
 }
 

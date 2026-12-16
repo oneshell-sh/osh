@@ -19,7 +19,7 @@ pub(crate) fn effective_autoloads_for_module(
     state: &ShellState,
     canon: &[u8],
 ) -> Vec<(ModuleFeature, bool)> {
-    let reg = &state.autoloads.module_features;
+    let reg = &state.modules.features;
     if reg.has_custom_autoloads(canon) {
         return reg
             .autoload_features(canon)
@@ -44,7 +44,7 @@ pub(crate) fn current_enabled_features(
     }
     let entry = lookup_module(canon)?;
     let all = catalog_features(entry)?;
-    if let Some(explicit) = state.autoloads.module_features.enabled_features(canon) {
+    if let Some(explicit) = state.modules.features.enabled_features(canon) {
         Some(explicit.to_vec())
     } else {
         Some(all)
@@ -66,8 +66,8 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     let catalog = lookup_module(canon.as_bytes()).and_then(catalog_features);
 
     if !state
-        .autoloads
-        .module_features
+        .modules
+        .features
         .has_custom_autoloads(canon.as_bytes())
         && let Some(entry) = lookup_module(canon.as_bytes())
         && entry.default_autoload
@@ -75,8 +75,8 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     {
         for f in defaults {
             state
-                .autoloads
-                .module_features
+                .modules
+                .features
                 .set_autoload_feature(canon.clone(), f, true);
         }
     }
@@ -110,8 +110,8 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
         }
         let enable = !(opts.unload || enable_opt == Some(false));
         state
-            .autoloads
-            .module_features
+            .modules
+            .features
             .set_autoload_feature(canon.clone(), feat, enable);
     }
     if !loaded {
@@ -135,7 +135,7 @@ fn list_feature_autoloads<W: OsWorld>(
             .filter(|e| e.default_autoload)
             .map(|e| SmallBytes::from(e.name))
             .collect();
-        for (m, _) in state.autoloads.module_features.all_autoload_features() {
+        for (m, _) in state.modules.features.all_autoload_features() {
             if !all.contains(m) {
                 all.push(m.clone());
             }
@@ -295,10 +295,7 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
         }
     }
 
-    state
-        .autoloads
-        .module_features
-        .set_enabled_features(canon, enabled);
+    state.modules.features.set_enabled_features(canon, enabled);
     Ok(status)
 }
 

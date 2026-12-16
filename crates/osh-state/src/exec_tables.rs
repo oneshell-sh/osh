@@ -6,6 +6,10 @@ use osh_hir::HirUnit;
 use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
+use crate::module_features::{
+    ModuleFeatureKind, ModuleFeatureRegistry, module_for_builtin, module_for_param,
+};
+
 /// Execution status of a background or stopped job.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum JobState {
@@ -176,6 +180,37 @@ impl JobTable {
     }
 }
 
+/// Emulation mode targeted by Zsh `emulate` and sticky function emulation (`emulate <mode> -c`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum EmulationMode {
+    Zsh,
+    Sh,
+    Ksh,
+    Csh,
+}
+
+impl EmulationMode {
+    /// Returns the underlying parser/runtime [`DialectId`] for this emulation mode.
+    #[inline]
+    #[must_use]
+    pub const fn dialect(self) -> DialectId {
+        match self {
+            Self::Zsh | Self::Csh => DialectId::Zsh,
+            Self::Sh | Self::Ksh => DialectId::Posix,
+        }
+    }
+}
+
+/// Sticky emulation profile attached to functions defined inside `emulate <mode> [-R] [-o opt] -c`.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub struct StickyEmulation {
+    pub mode: EmulationMode,
+    pub dialect: DialectId,
+    pub reset_all: bool,
+    /// Canonicalized explicit `-o`/`+o` option overrides (sorted for exact equality checks).
+    pub option_overrides: Vec<(SmallBytes, bool)>,
+}
+
 /// Authoritative shell function definition storing HIR, optional lowered MIR, and hotness counter.
 #[derive(Clone, Debug)]
 pub struct FunctionEntry {
@@ -191,6 +226,8 @@ pub struct FunctionEntry {
     pub source_line: u32,
     pub traced: bool,
     pub trace_local: bool,
+    /// Optional sticky emulation profile inherited from an enclosing `emulate <mode> -c`.
+    pub sticky_emulation: Option<Box<StickyEmulation>>,
 }
 
 /// Single authoritative function store with monotonic per-definition IDs.
@@ -230,6 +267,7 @@ impl FuncTable {
             source_line: 0,
             traced: false,
             trace_local: false,
+            sticky_emulation: None,
         });
         self.entries.insert(name, Arc::clone(&entry));
         entry
@@ -309,6 +347,15 @@ impl FuncTable {
         true
     }
 
+    /// Attaches or clears a sticky emulation profile (`emulate <mode> -c`) on `name`.
+    pub fn set_sticky_emulation(&mut self, name: Symbol, sticky: Option<StickyEmulation>) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        Arc::make_mut(entry).sticky_emulation = sticky.map(Box::new);
+        true
+    }
+
     /// Iterates over all defined functions.
     pub fn iter(&self) -> impl Iterator<Item = (&Symbol, &Arc<FunctionEntry>)> {
         self.entries.iter()
@@ -336,10 +383,12 @@ pub enum ModuleState {
     Autoloaded,
 }
 
-/// Tracks loaded and autoloaded `zmodload` modules (e.g. `zsh/parameter`, `zsh/datetime`).
+/// Tracks loaded and autoloaded `zmodload` modules (e.g. `zsh/parameter`, `zsh/datetime`)
+/// together with per-module feature enablement, aliases, and dependencies.
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct ModuleRegistry {
     modules: FxHashMap<SmallBytes, ModuleState>,
+    pub features: ModuleFeatureRegistry,
 }
 
 impl ModuleRegistry {
@@ -398,5 +447,68 @@ impl ModuleRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
+    }
+
+    /// Returns `true` if builtin `name` is currently enabled under loaded module feature rules.
+    ///
+    /// Core `zsh/main` builtins take the O(1) fast path and return `true`. Module-owned builtins
+    /// consult loaded feature lists (when loaded) or default-autoload policy (when unloaded).
+    #[inline]
+    #[must_use]
+    pub fn is_builtin_enabled(&self, name: &[u8]) -> bool {
+        let Some((mod_name, default_autoload)) = module_for_builtin(name) else {
+            return true;
+        };
+        if self.is_loaded(mod_name) {
+            return match self.features.enabled_features(mod_name) {
+                Some(list) => list
+                    .iter()
+                    .any(|f| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name),
+                None => true,
+            };
+        }
+        if !default_autoload {
+            return false;
+        }
+        if let Some(autoloads) = self.features.autoload_features(mod_name)
+            && let Some((_, enabled)) = autoloads
+                .iter()
+                .find(|(f, _)| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name)
+        {
+            return *enabled;
+        }
+        true
+    }
+
+    /// Returns `true` if special parameter `name` is currently enabled under loaded module feature rules.
+    ///
+    /// Non-module parameters take the O(1) fast path and return `true`. Loadable module parameters
+    /// such as `EPOCHSECONDS`/`EPOCHREALTIME`/`epochtime` require their owning module to be loaded
+    /// with the parameter feature enabled.
+    #[inline]
+    #[must_use]
+    pub fn is_param_feature_enabled(&self, name: &[u8]) -> bool {
+        let Some((mod_name, default_autoload)) = module_for_param(name) else {
+            return true;
+        };
+        if self.is_loaded(mod_name) {
+            return match self.features.enabled_features(mod_name) {
+                Some(list) => list
+                    .iter()
+                    .any(|f| f.kind == ModuleFeatureKind::Param && f.name.as_bytes() == name),
+                None => true,
+            };
+        }
+        if !default_autoload {
+            return false;
+        }
+        if let Some(autoloads) = self.features.autoload_features(mod_name)
+            && let Some((_, enabled)) = autoloads
+                .iter()
+                .find(|(f, _)| f.kind == ModuleFeatureKind::Param && f.name.as_bytes() == name)
+        {
+            return *enabled;
+        }
+        true
     }
 }

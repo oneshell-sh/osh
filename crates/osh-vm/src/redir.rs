@@ -265,7 +265,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             } else if raw == b"p" || raw == b"p-" {
                 let close_coproc = *move_fd || raw == b"p-";
-                let Some((coproc_in, coproc_out)) = ctx.vm.coproc_fds else {
+                let Some((coproc_in, coproc_out)) = ctx.state.coproc_fds else {
                     return Err(VmError::Runtime(
                         "coprocess: bad file descriptor".to_owned(),
                     ));

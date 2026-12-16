@@ -10,7 +10,7 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::pipeline::exec_async;
 
-/// Launches `body` as a Zsh coprocess wired to two CLOEXEC pipes stored in `ctx.vm.coproc_fds`.
+/// Launches `body` as a Zsh coprocess wired to two CLOEXEC pipes stored in `ctx.state.coproc_fds`.
 ///
 /// Closes any previously active coprocess descriptors before installing the new pair.
 pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -18,7 +18,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
-    if let Some((old_in, old_out)) = ctx.vm.coproc_fds.take() {
+    if let Some((old_in, old_out)) = ctx.state.coproc_fds.take() {
         let _ = ctx.world.close_fd(old_in);
         let _ = ctx.world.close_fd(old_out);
     }
@@ -61,7 +61,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Parent { child }) => {
             let _ = ctx.world.close_fd(to_child_r);
             let _ = ctx.world.close_fd(from_child_w);
-            ctx.vm.coproc_fds = Some((from_child_r, to_child_w));
+            ctx.state.coproc_fds = Some((from_child_r, to_child_w));
             ctx.state.last_bg_pid = Some(child);
             ctx.state.last_status = ExitStatus::SUCCESS;
             Ok(ExitStatus::SUCCESS)

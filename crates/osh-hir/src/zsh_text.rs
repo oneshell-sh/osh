@@ -69,10 +69,14 @@ fn fmt_stmt(unit: &HirUnit, stmt_id: StmtId, interner: &Interner, depth: usize, 
                             }
                             match item {
                                 crate::ArrayInitItem::Value(w) => fmt_word(unit, *w, out),
-                                crate::ArrayInitItem::Keyed { key, value } => {
+                                crate::ArrayInitItem::Keyed { key, value, append } => {
                                     out.push(b'[');
                                     fmt_word(unit, *key, out);
-                                    out.extend_from_slice(b"]=");
+                                    if *append {
+                                        out.extend_from_slice(b"]+=");
+                                    } else {
+                                        out.extend_from_slice(b"]=");
+                                    }
                                     fmt_word(unit, *value, out);
                                 }
                             }

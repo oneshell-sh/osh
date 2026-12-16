@@ -272,6 +272,9 @@ impl Printer<'_> {
                     self.word(*w);
                 }
             }
+            ParamOp::BadSubst(msg) => {
+                let _ = write!(self.out, " :bad-subst({:?})", msg.as_bytes());
+            }
         }
     }
 

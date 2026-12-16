@@ -381,8 +381,10 @@ impl<W: OsWorld> ShellSession<W> {
         interactive: bool,
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
+        let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
+        state.init_zsh_defaults();
         Self {
-            state: ShellState::from_env_pairs_with(dialect, interactive, pairs),
+            state,
             world,
             vm: ShellVm::new_lazy_jit(true),
             builtins: BuiltinRegistry::new(),
@@ -602,8 +604,13 @@ impl<W: OsWorld> ShellSession<W> {
             }
             Err(VmError::SyntaxError(msg)) => {
                 write_session_stderr(&mut self.world, &msg);
-                self.state.last_status = ExitStatus::MISUSE;
-                ExitStatus::MISUSE
+                let code = if self.state.policy.dialect == DialectId::Zsh {
+                    ExitStatus::FAILURE
+                } else {
+                    ExitStatus::MISUSE
+                };
+                self.state.last_status = code;
+                code
             }
             Err(err) => {
                 write_session_stderr(&mut self.world, &err.to_string());

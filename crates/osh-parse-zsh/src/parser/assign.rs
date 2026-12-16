@@ -180,7 +180,11 @@ impl ZshParser<'_, '_, '_, '_> {
                     if let Some((key_raw, val_raw)) = split_keyed_array_item(raw.as_bytes()) {
                         let key = self.alloc_word(key_raw, tok.span)?;
                         let value = self.alloc_word(val_raw, tok.span)?;
-                        items.push(ArrayInitItem::Keyed { key, value });
+                        items.push(ArrayInitItem::Keyed {
+                            key,
+                            value,
+                            append: false,
+                        });
                     } else {
                         let w = self.alloc_word(raw.as_bytes(), tok.span)?;
                         items.push(ArrayInitItem::Value(w));

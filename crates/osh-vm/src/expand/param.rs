@@ -35,6 +35,14 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<WordFragment, VmError> {
+    if let ParamOp::BadSubst(ref msg) = param.op {
+        let text = if msg.is_empty() {
+            "bad substitution".to_owned()
+        } else {
+            String::from_utf8_lossy(msg.as_bytes()).into_owned()
+        };
+        return Err(VmError::Runtime(text));
+    }
     let assign_array_consumed_split = matches!(param.op, ParamOp::AssignDefault { .. })
         && ops::has_raw_flag(&param.zsh_flags, b"A")
         && param.split_override == Some(true);
@@ -169,7 +177,10 @@ pub(super) fn preserves_array_in_dquotes(unit: &HirUnit, param: &ParamExpand) ->
         || param.zsh_flags.iter().any(|f| {
             matches!(
                 f,
-                ZshParamFlag::SplitLines | ZshParamFlag::SplitOn(_) | ZshParamFlag::SplitWords
+                ZshParamFlag::SplitLines
+                    | ZshParamFlag::SplitOn(_)
+                    | ZshParamFlag::SplitWords
+                    | ZshParamFlag::SplitWordsZ(_)
             ) || matches!(
                 f,
                 ZshParamFlag::Raw(r) if matches!(r.as_bytes(), b"@" | b":^" | b":^^" | b"Z")
@@ -623,6 +634,14 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), eff_mode)))
         }
         ParamOp::CaseMod { mode, .. } => Ok(val.map_strings(|s| apply_case_mod(s, *mode))),
+        ParamOp::BadSubst(msg) => {
+            let text = if msg.is_empty() {
+                "bad substitution".to_owned()
+            } else {
+                String::from_utf8_lossy(msg.as_bytes()).into_owned()
+            };
+            Err(VmError::Runtime(text))
+        }
     }
 }
 
