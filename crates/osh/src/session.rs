@@ -197,11 +197,36 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         world: &mut W,
         path: &SmallBytes,
         dialect: Option<DialectId>,
-        _args: &[SmallBytes],
+        args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
         let bytes = read_file_via_world(world, path.as_bytes())?;
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
-        self.eval_bytes(state, world, target_dialect, &bytes)
+        let prev_comments = state.syntax.interactive_comments;
+        let prev_source = state.current_source_file.replace(path.clone());
+        let prev_arg0 = state.arg0.clone();
+        let prev_positional = if args.is_empty() {
+            None
+        } else {
+            let old = state.scopes.positional_params().to_vec();
+            state.scopes.set_positional_params(args.to_vec());
+            Some(old)
+        };
+        state.syntax.interactive_comments = true;
+        state.arg0 = path.clone();
+        let res = self.eval_bytes(state, world, target_dialect, &bytes);
+        state.syntax.interactive_comments = prev_comments;
+        state.current_source_file = prev_source;
+        state.arg0 = prev_arg0;
+        if let Some(old) = prev_positional {
+            state.scopes.set_positional_params(old);
+        }
+        match res {
+            Err(VmError::Control(ControlFlow::Return(status))) => {
+                state.last_status = status;
+                Ok(status)
+            }
+            other => other,
+        }
     }
 
     fn exec_hir_unit(
@@ -286,6 +311,8 @@ impl<W: OsWorld> ShellSession<W> {
 
     /// Sets `$0` and positional parameters `$1..$N`.
     pub fn set_invocation_args(&mut self, arg0: SmallBytes, positional: Vec<SmallBytes>) {
+        self.state.arg0 = arg0.clone();
+        self.state.zsh_argzero = arg0.clone();
         let sym0 = self.state.intern_str("0");
         let policy = self.state.policy.clone();
         let _ = self
@@ -310,7 +337,16 @@ impl<W: OsWorld> ShellSession<W> {
     /// Reads and executes a script file via [`OsWorld`].
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
         match read_file_via_world(&mut self.world, path) {
-            Ok(bytes) => self.eval_source(&bytes),
+            Ok(bytes) => {
+                let path_sb = SmallBytes::from_slice(path);
+                let prev_comments = self.state.syntax.interactive_comments;
+                let prev_source = self.state.current_source_file.replace(path_sb);
+                self.state.syntax.interactive_comments = true;
+                let status = self.eval_source(&bytes);
+                self.state.syntax.interactive_comments = prev_comments;
+                self.state.current_source_file = prev_source;
+                status
+            }
             Err(err) => {
                 write_session_stderr(
                     &mut self.world,
@@ -344,7 +380,16 @@ impl<W: OsWorld> ShellSession<W> {
     /// Sources `path` silently if it exists and is readable (used for `~/.zshenv`, `~/.zshrc`).
     pub fn source_rc_if_exists(&mut self, path: &[u8]) {
         if let Ok(bytes) = read_file_via_world(&mut self.world, path) {
+            let path_sb = SmallBytes::from_slice(path);
+            let prev_comments = self.state.syntax.interactive_comments;
+            let prev_source = self.state.current_source_file.replace(path_sb.clone());
+            let prev_arg0 = self.state.arg0.clone();
+            self.state.syntax.interactive_comments = true;
+            self.state.arg0 = path_sb;
             let _ = self.eval_source(&bytes);
+            self.state.syntax.interactive_comments = prev_comments;
+            self.state.current_source_file = prev_source;
+            self.state.arg0 = prev_arg0;
         }
     }
 
