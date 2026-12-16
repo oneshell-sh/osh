@@ -405,20 +405,30 @@ impl ShellState {
             ZshOption::ShWordSplit => self.policy_mut().word_split_default = effective,
             ZshOption::GlobSubst => self.policy_mut().glob_on_expansion = effective,
             ZshOption::NoMatch => {
-                self.policy_mut().glob_nomatch = if effective {
-                    NoMatchPolicy::Error
-                } else {
-                    NoMatchPolicy::KeepLiteral
-                };
+                self.extra_options
+                    .insert(SmallBytes::from("nomatch"), effective);
+                let nullglob = self.policy.glob_nomatch == NoMatchPolicy::NullGlob;
+                if !nullglob {
+                    self.policy_mut().glob_nomatch = if effective {
+                        NoMatchPolicy::Error
+                    } else {
+                        NoMatchPolicy::KeepLiteral
+                    };
+                }
             }
             ZshOption::NullGlob => {
+                let nomatch = self.extra_option(
+                    "nomatch",
+                    matches!(self.policy.dialect, DialectId::Zsh | DialectId::Fish),
+                );
                 let policy = self.policy_mut();
                 if effective {
                     policy.glob_nomatch = NoMatchPolicy::NullGlob;
-                } else if policy.glob_nomatch == NoMatchPolicy::NullGlob {
-                    policy.glob_nomatch = match policy.dialect {
-                        DialectId::Zsh | DialectId::Fish => NoMatchPolicy::Error,
-                        DialectId::Posix | DialectId::Bash => NoMatchPolicy::KeepLiteral,
+                } else {
+                    policy.glob_nomatch = if nomatch {
+                        NoMatchPolicy::Error
+                    } else {
+                        NoMatchPolicy::KeepLiteral
                     };
                 }
             }
@@ -468,6 +478,20 @@ impl ShellState {
                 };
             }
             ZshOption::Extended("interactive") => self.interactive = effective,
+            ZshOption::Extended("allexport") => {
+                self.scopes.allexport = effective;
+                self.extra_options
+                    .insert(SmallBytes::from("allexport"), effective);
+            }
+            ZshOption::Extended("restricted") => {
+                if !effective && self.extra_option("restricted", false) {
+                    return Err(StateError::UnknownOption {
+                        name: "can't change option: restricted".to_owned(),
+                    });
+                }
+                self.extra_options
+                    .insert(SmallBytes::from("restricted"), effective);
+            }
             ZshOption::Extended(key) => {
                 self.extra_options.insert(SmallBytes::from(key), effective);
             }
@@ -479,7 +503,10 @@ impl ShellState {
         match option {
             ZshOption::ShWordSplit => self.policy.word_split_default,
             ZshOption::GlobSubst => self.policy.glob_on_expansion,
-            ZshOption::NoMatch => self.policy.glob_nomatch == NoMatchPolicy::Error,
+            ZshOption::NoMatch => self.extra_option(
+                "nomatch",
+                self.policy.glob_nomatch != NoMatchPolicy::KeepLiteral,
+            ),
             ZshOption::NullGlob => self.policy.glob_nomatch == NoMatchPolicy::NullGlob,
             ZshOption::GlobDots => self.policy.glob_dot,
             ZshOption::GlobStar => self.policy.glob_star,

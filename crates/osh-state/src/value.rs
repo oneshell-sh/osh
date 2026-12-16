@@ -41,6 +41,12 @@ bitflags! {
         const ZERO_FILL     = 1 << 13;
         /// User-defined tag flag (`typeset -t`).
         const TAGGED        = 1 << 14;
+        /// Hide specialness of a parameter in local scope (`typeset -h`).
+        const HIDE_SPECIAL  = 1 << 15;
+        /// Indexed array type flag (`typeset -a`), preserved even when unset.
+        const ARRAY         = 1 << 29;
+        /// Associative array type flag (`typeset -A`), preserved even when unset.
+        const ASSOC         = 1 << 30;
     }
 }
 

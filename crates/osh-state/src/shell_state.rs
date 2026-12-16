@@ -40,6 +40,7 @@ pub struct ShellState {
     pub jobs: JobTable,
     pub modules: ModuleRegistry,
     pub dir_stack: Vec<SmallBytes>,
+    pub buffer_stack: Vec<SmallBytes>,
     pub fpath: Vec<SmallBytes>,
     pub last_status: ExitStatus,
     pub pipestatus: Vec<ExitStatus>,
@@ -99,6 +100,7 @@ impl ShellState {
             jobs: JobTable::new(),
             modules: ModuleRegistry::new(),
             dir_stack: Vec::new(),
+            buffer_stack: Vec::new(),
             fpath: Vec::new(),
             last_status: ExitStatus::SUCCESS,
             pipestatus: Vec::new(),
@@ -335,6 +337,7 @@ impl ShellState {
                     Some(saved) => self.extra_options = saved,
                     None => self.extra_options.clear(),
                 }
+                self.scopes.allexport = self.extra_option("allexport", false);
             }
             if restore_traps {
                 let keep_posix_exit = self.extra_option("posixtraps", false);

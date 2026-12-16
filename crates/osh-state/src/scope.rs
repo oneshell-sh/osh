@@ -240,6 +240,8 @@ pub struct ScopeStack {
     pub(crate) export_epoch: u64,
     pub(crate) cached_envp: Option<(u64, Arc<[NulFreeBytes]>)>,
     pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
+    /// Mirrors Zsh `ALL_EXPORT` (`set -a` / `setopt allexport`) for O(1) assignment checks.
+    pub allexport: bool,
 }
 
 impl Default for ScopeStack {
@@ -262,6 +264,7 @@ impl ScopeStack {
             export_epoch: 0,
             cached_envp: None,
             frame_storage_pool: Vec::new(),
+            allexport: false,
         }
     }
 
@@ -392,6 +395,14 @@ impl ScopeStack {
         let mut flags = existing_meta.map_or(VarFlags::empty(), |(f, _, _)| f);
         let justify_width = existing_meta.map_or(0, |(_, _, w)| w);
         apply_scope_flags(&mut flags, scope, target_frame);
+        if self.allexport {
+            flags |= VarFlags::EXPORT;
+        }
+        if matches!(val, Value::Scalar(_) | Value::Integer(_) | Value::Float(_))
+            && scope != AssignScope::Array
+        {
+            flags.remove(VarFlags::ARRAY | VarFlags::ASSOC);
+        }
         let tied_peer = existing_meta.and_then(|(_, peer, _)| peer);
         let val = prepare_value(val, scope, flags, policy.nul_in_scalar);
 
@@ -672,15 +683,6 @@ impl ScopeStack {
 
     fn bump_epoch(&mut self) {
         *self.scope_epoch = self.scope_epoch.wrapping_add(1);
-    }
-
-    fn env_prefix_target_frame_idx(&self) -> usize {
-        for (idx, frame) in self.frames.iter().enumerate().rev() {
-            if matches!(frame.kind, ScopeKind::TempEnv) {
-                return idx;
-            }
-        }
-        self.frames.len().saturating_sub(1)
     }
 
     fn locate_assign_target(

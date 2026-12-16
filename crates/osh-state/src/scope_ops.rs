@@ -163,18 +163,28 @@ impl ScopeStack {
             | VarFlags::PATH_SPLIT;
         let mut array_flags = array_existing
             .as_ref()
-            .map_or(VarFlags::empty(), |s| s.flags);
+            .map_or(VarFlags::empty(), |s| s.flags)
+            | VarFlags::ARRAY;
         if frame_idx > GLOBAL_FRAME_IDX {
             scalar_flags |= VarFlags::LOCAL;
             array_flags |= VarFlags::LOCAL;
         }
         let dedup =
             scalar_flags.contains(VarFlags::UNIQUE) || array_flags.contains(VarFlags::UNIQUE);
+        let already_tied = scalar_existing
+            .as_ref()
+            .is_some_and(|s| s.tied_peer.is_some_and(|(p, _)| p == array));
 
-        let (scalar_val, array_val) = if let Some(val) = scalar_existing.and_then(|s| s.value) {
+        let scalar_existing_val = scalar_existing.and_then(|s| s.value);
+        let array_existing_val = array_existing.and_then(|s| s.value);
+        let (scalar_val, array_val) = if already_tied && let Some(val) = array_existing_val {
+            let joined = val.to_scalar_bytes(sep);
+            let (s, a) = split_tied_pair(Value::Scalar(joined), sep, true, dedup);
+            (Some(s), Some(a))
+        } else if let Some(val) = scalar_existing_val {
             let (s, a) = split_tied_pair(val, sep, true, dedup);
             (Some(s), Some(a))
-        } else if let Some(val) = array_existing.and_then(|s| s.value) {
+        } else if let Some(val) = array_existing_val {
             let (a, s) = split_tied_pair(val, sep, false, dedup);
             (Some(s), Some(a))
         } else {
@@ -333,6 +343,15 @@ impl ScopeStack {
                 );
             }
         }
+    }
+
+    pub(super) fn env_prefix_target_frame_idx(&self) -> usize {
+        for (idx, frame) in self.frames.iter().enumerate().rev() {
+            if matches!(frame.kind, ScopeKind::TempEnv) {
+                return idx;
+            }
+        }
+        self.frames.len().saturating_sub(1)
     }
 
     pub(super) fn is_readonly_in_scope(
