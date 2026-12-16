@@ -365,23 +365,28 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: &[SmallBytes],
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
-    let program = if cmd.contains(&b'/') {
+    let has_slash = cmd.contains(&b'/');
+    let program = if has_slash {
         let Ok(nfb) = NulFreeBytes::new(cmd) else {
             return Ok(ExitStatus::NOT_FOUND);
         };
-        match ctx.world.stat(&nfb) {
-            Ok(meta) if meta.is_dir => {
-                let _ = write_stderr_msg(ctx.world, cmd, "is a directory");
-                return Ok(ExitStatus::NOT_EXECUTABLE);
-            }
-            Ok(meta) if (meta.mode & 0o111) == 0 => {
-                let _ = write_stderr_msg(ctx.world, cmd, "permission denied");
-                return Ok(ExitStatus::NOT_EXECUTABLE);
-            }
-            Ok(_) => nfb,
-            Err(_) => {
-                let _ = write_stderr_msg(ctx.world, cmd, "no such file or directory");
-                return Ok(ExitStatus::NOT_FOUND);
+        if ctx.world.spawn_validates_program() {
+            nfb
+        } else {
+            match ctx.world.stat(&nfb) {
+                Ok(meta) if meta.is_dir => {
+                    let _ = write_stderr_msg(ctx.world, cmd, "is a directory");
+                    return Ok(ExitStatus::NOT_EXECUTABLE);
+                }
+                Ok(meta) if (meta.mode & 0o111) == 0 => {
+                    let _ = write_stderr_msg(ctx.world, cmd, "permission denied");
+                    return Ok(ExitStatus::NOT_EXECUTABLE);
+                }
+                Ok(_) => nfb,
+                Err(_) => {
+                    let _ = write_stderr_msg(ctx.world, cmd, "no such file or directory");
+                    return Ok(ExitStatus::NOT_FOUND);
+                }
             }
         }
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
@@ -417,11 +422,21 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.spawn_external_with_envp(&spec, &envp) {
         Ok(pid) => Ok(wait_for_exit_status(ctx.world, pid)),
         Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
-            let _ = write_stderr_msg(ctx.world, cmd, "command not found");
+            let msg = if has_slash {
+                "no such file or directory"
+            } else {
+                "command not found"
+            };
+            let _ = write_stderr_msg(ctx.world, cmd, msg);
             Ok(ExitStatus::NOT_FOUND)
         }
         Err(err) if err.to_io_error().kind() == io::ErrorKind::PermissionDenied => {
-            let _ = write_stderr_msg(ctx.world, cmd, "permission denied");
+            let msg = if has_slash && ctx.world.stat(&spec.program).is_ok_and(|m| m.is_dir) {
+                "is a directory"
+            } else {
+                "permission denied"
+            };
+            let _ = write_stderr_msg(ctx.world, cmd, msg);
             Ok(ExitStatus::NOT_EXECUTABLE)
         }
         Err(err) => Err(VmError::Sys(err)),

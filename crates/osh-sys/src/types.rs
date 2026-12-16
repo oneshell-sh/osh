@@ -483,6 +483,13 @@ pub trait OsWorld {
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
 
+    /// Returns `true` when `spawn_external*` validates executable paths directly in the kernel
+    /// (so callers may defer `stat` to the error path for slash-qualified programs).
+    #[inline]
+    fn spawn_validates_program(&self) -> bool {
+        false
+    }
+
     /// Spawns an external executable according to `spec`.
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
 

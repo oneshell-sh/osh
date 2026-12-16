@@ -180,6 +180,11 @@ impl OsWorld for UnixWorld {
         Ok(n as usize)
     }
 
+    #[inline]
+    fn spawn_validates_program(&self) -> bool {
+        true
+    }
+
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
     }
