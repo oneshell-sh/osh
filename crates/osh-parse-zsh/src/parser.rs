@@ -19,6 +19,8 @@ pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
     pub(crate) unit: &'b mut HirUnit,
     pub(crate) heredocs: HereDocQueue,
     pub(crate) brace_depth: usize,
+    pub(crate) if_depth: usize,
+    pub(crate) loop_depth: usize,
     peeked: Option<Token>,
 }
 
@@ -35,6 +37,8 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             unit,
             heredocs: HereDocQueue::new(),
             brace_depth: 0,
+            if_depth: 0,
+            loop_depth: 0,
             peeked: None,
         }
     }
@@ -494,6 +498,12 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                             self.try_parse_decl_array_assign(&raw, tok.span, *scope)?
                         {
                             decl_array_assigns.push(arr_assign);
+                            continue;
+                        } else if let Some(wid) =
+                            self.try_alloc_decl_scalar_assign_word(&raw, tok.span)?
+                        {
+                            decl_has_non_flag_args = true;
+                            args.push(wid);
                             continue;
                         } else {
                             decl_has_non_flag_args = true;

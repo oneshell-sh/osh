@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 
 use crate::param::{find_matching_bracket, parse_braced_param};
 use crate::word::{
-    WordCtx, find_arith_end, find_matching_brace, find_matching_paren, parse_word_expr,
+    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_word_expr,
     skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 
@@ -611,7 +611,7 @@ impl<'a> ArithParser<'a> {
                 self.pos = self.input.len();
             }
         } else if self.starts_with(b"$(") {
-            if let Some(end) = find_matching_paren(self.input, self.pos + 1) {
+            if let Some(end) = find_matching_paren_shell(self.input, self.pos + 1) {
                 self.pos = end + 1;
             } else {
                 self.pos = self.input.len();

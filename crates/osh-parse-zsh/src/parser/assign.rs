@@ -1,10 +1,13 @@
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment};
+use osh_hir::{
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, WordExpr, WordId, WordPart,
+};
 use smallvec::SmallVec;
 
 use crate::lexer::{TokenKind, is_valid_ident};
 use crate::parser::ZshParser;
+use crate::word::{parse_assign_rhs_word, parse_word_no_glob};
 
 impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn try_parse_assignment(
@@ -67,6 +70,56 @@ impl ZshParser<'_, '_, '_, '_> {
         }))
     }
 
+    pub(crate) fn try_alloc_decl_scalar_assign_word(
+        &mut self,
+        raw: &SmallBytes,
+        span: Span,
+    ) -> Result<Option<WordId>, Diagnostic> {
+        let Some((lhs, append, rhs_bytes)) = split_assignment(raw.as_bytes()) else {
+            return Ok(None);
+        };
+        if !is_valid_decl_assign_lhs(lhs) {
+            return Ok(None);
+        }
+        let lhs_expr = {
+            let mut ctx = self.word_ctx();
+            parse_word_no_glob(lhs, span, &mut ctx)?
+        };
+        let rhs_expr = {
+            let mut ctx = self.word_ctx();
+            parse_assign_rhs_word(rhs_bytes, span, &mut ctx)?
+        };
+        let mut combined: Vec<WordPart> =
+            Vec::with_capacity(lhs_expr.parts.len() + rhs_expr.parts.len() + 1);
+        combined.extend(lhs_expr.parts);
+        combined.push(WordPart::Literal {
+            bytes: SmallBytes::from_slice(if append { b"+=" } else { b"=" }),
+            quoted: true,
+        });
+        combined.extend(rhs_expr.parts);
+
+        let word = if combined
+            .iter()
+            .all(|p| matches!(p, WordPart::Literal { .. }))
+        {
+            let mut merged = Vec::new();
+            for p in combined {
+                if let WordPart::Literal { bytes, .. } = p {
+                    merged.extend_from_slice(bytes.as_bytes());
+                }
+            }
+            WordExpr::literal(merged, true)
+        } else {
+            let mut parts = SmallVec::new();
+            parts.push(WordPart::DoubleQuoted(combined));
+            WordExpr {
+                parts,
+                concat_override: None,
+            }
+        };
+        Ok(Some(self.unit.alloc_word(word, span)))
+    }
+
     fn parse_assign_target(
         &mut self,
         lhs: &[u8],
@@ -79,7 +132,7 @@ impl ZshParser<'_, '_, '_, '_> {
             let var = self.interner.intern(&lhs[..lb]);
             let index = self.alloc_word(&lhs[lb + 1..lhs.len() - 1], span)?;
             Ok(Some(AssignTarget::Subscript { var, index }))
-        } else if is_valid_ident(lhs) {
+        } else if is_valid_assign_var(lhs) {
             Ok(Some(AssignTarget::Var(self.interner.intern(lhs))))
         } else {
             Ok(None)
@@ -159,6 +212,19 @@ pub(crate) fn update_decl_scope(scope: &mut AssignScope, flag_word: &[u8]) {
             b'r' if *scope == AssignScope::Default => *scope = AssignScope::Readonly,
             _ => {}
         }
+    }
+}
+
+#[inline]
+fn is_valid_assign_var(bytes: &[u8]) -> bool {
+    is_valid_ident(bytes) || bytes == b"0"
+}
+
+fn is_valid_decl_assign_lhs(lhs: &[u8]) -> bool {
+    if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
+        lhs.ends_with(b"]") && is_valid_ident(&lhs[..lb])
+    } else {
+        is_valid_assign_var(lhs)
     }
 }
 

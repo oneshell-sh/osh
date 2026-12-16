@@ -3,6 +3,7 @@ use osh_frontend::Diagnostic;
 use osh_hir::{BraceExpr, CharClassItem, GlobPart, TildePrefix, WordId, ZshGlobQualifier};
 use smallvec::SmallVec;
 
+use super::case_paren::CaseParenTracker;
 use super::{WordCtx, parse_word_expr};
 
 pub(super) fn try_parse_tilde(raw: &[u8]) -> Option<(TildePrefix, usize)> {
@@ -308,7 +309,7 @@ pub(crate) fn skip_double_quoted(bytes: &[u8], open: usize) -> Option<usize> {
                 if bytes.get(i + 2) == Some(&b'(') {
                     i = find_arith_end(bytes, i + 3)? + 2;
                 } else {
-                    i = find_matching_paren(bytes, i + 1)? + 1;
+                    i = find_matching_paren_shell(bytes, i + 1)? + 1;
                 }
             }
             b'$' if bytes.get(i + 1) == Some(&b'\'') => {
@@ -351,7 +352,7 @@ pub(crate) fn find_matching_param_brace(
                 if bytes.get(i + 2) == Some(&b'(') {
                     i = find_arith_end(bytes, i + 3)? + 2;
                 } else {
-                    i = find_matching_paren(bytes, i + 1)? + 1;
+                    i = find_matching_paren_shell(bytes, i + 1)? + 1;
                 }
             }
             b'{' if i == open || !in_double => {
@@ -373,6 +374,130 @@ pub(crate) fn find_matching_param_brace(
 
 pub(crate) fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
     find_matching_param_brace(bytes, open, false)
+}
+
+pub(crate) fn find_matching_paren_shell(bytes: &[u8], open: usize) -> Option<usize> {
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut tracker = CaseParenTracker::new();
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                tracker.on_opaque_part();
+                i = (i + 2).min(bytes.len());
+            }
+            b'\'' => {
+                tracker.on_opaque_part();
+                i = skip_single_quoted(bytes, i)?;
+            }
+            b'"' => {
+                tracker.on_opaque_part();
+                i = skip_double_quoted(bytes, i)?;
+            }
+            b'`' => {
+                tracker.on_opaque_part();
+                i = skip_backtick(bytes, i)?;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                tracker.on_opaque_part();
+                i = skip_ansi_c_quoted(bytes, i)?;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                tracker.on_opaque_part();
+                i = find_matching_brace(bytes, i + 1)? + 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                tracker.on_opaque_part();
+                if bytes.get(i + 2) == Some(&b'(') {
+                    i = find_arith_end(bytes, i + 3)? + 2;
+                } else {
+                    i = find_matching_paren_shell(bytes, i + 1)? + 1;
+                }
+            }
+            b'#' if i == open + 1 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'(') => {
+                tracker.on_comment();
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'[' if tracker.in_case_pattern() => {
+                tracker.on_opaque_part();
+                i = skip_bracket_class(bytes, i);
+            }
+            b' ' | b'\t' | b'\r' => {
+                tracker.on_whitespace();
+                i += 1;
+            }
+            b'\n' => {
+                tracker.on_newline();
+                i += 1;
+            }
+            b';' => {
+                if tracker.on_semi(bytes.get(i + 1).copied()) {
+                    i += 2;
+                    if bytes.get(i - 1) == Some(&b';') && bytes.get(i) == Some(&b'&') {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'&' | b'|' => {
+                tracker.on_amp_or_pipe();
+                i += 1;
+            }
+            b'(' => {
+                tracker.on_lparen();
+                i += 1;
+            }
+            b')' => {
+                if tracker.on_rparen(bytes.get(i + 1).copied()) {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            other => {
+                tracker.on_word_byte(other);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_bracket_class(bytes: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    let mut first = true;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            first = false;
+            continue;
+        }
+        if bytes[i] == b'[' && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b':' && bytes.get(i + 1) == Some(&b']') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            first = false;
+            continue;
+        }
+        let b = bytes[i];
+        i += 1;
+        if b == b']' && !first {
+            return i;
+        }
+        if !(first && matches!(b, b'!' | b'^')) {
+            first = false;
+        }
+    }
+    i
 }
 
 pub(crate) fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
@@ -450,7 +575,38 @@ fn split_top_level(bytes: &[u8], sep: u8) -> Vec<&[u8]> {
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 1,
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'\'' => {
+                i = skip_single_quoted(bytes, i).unwrap_or(bytes.len());
+                continue;
+            }
+            b'"' => {
+                i = skip_double_quoted(bytes, i).unwrap_or(bytes.len());
+                continue;
+            }
+            b'`' => {
+                i = skip_backtick(bytes, i).unwrap_or(bytes.len());
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_ansi_c_quoted(bytes, i).unwrap_or(bytes.len());
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = find_matching_brace(bytes, i + 1).map_or(bytes.len(), |e| e + 1);
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i = if bytes.get(i + 2) == Some(&b'(') {
+                    find_arith_end(bytes, i + 3).map_or(bytes.len(), |e| e + 2)
+                } else {
+                    find_matching_paren_shell(bytes, i + 1).map_or(bytes.len(), |e| e + 1)
+                };
+                continue;
+            }
             b'{' => brace_depth += 1,
             b'}' => brace_depth = brace_depth.saturating_sub(1),
             b'(' => paren_depth += 1,
@@ -465,4 +621,60 @@ fn split_top_level(bytes: &[u8], sep: u8) -> Vec<&[u8]> {
     }
     parts.push(&bytes[start..]);
     parts
+}
+
+/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
+#[must_use]
+pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\'' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() {
+                    if raw[i] == b'\'' {
+                        if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
+                            out.push(b'\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b'"' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                        i += 1;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+                if i < raw.len() {
+                    i += 1;
+                }
+            }
+            b'\\' => {
+                quoted = true;
+                i += 1;
+                if i < raw.len() {
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    (SmallBytes::from(out), quoted)
 }

@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 
 use crate::arith::parse_arith_expr;
 use crate::word::{
-    WordCtx, find_arith_end, find_matching_brace, find_matching_paren, parse_word_expr,
+    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_word_expr,
     skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 
@@ -220,7 +220,7 @@ pub(crate) fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> 
                 if bytes.get(i + 2) == Some(&b'(') {
                     i = find_arith_end(bytes, i + 3)? + 2;
                 } else {
-                    i = find_matching_paren(bytes, i + 1)? + 1;
+                    i = find_matching_paren_shell(bytes, i + 1)? + 1;
                 }
             }
             b'[' => {

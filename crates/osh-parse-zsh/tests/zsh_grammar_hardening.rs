@@ -1,8 +1,9 @@
 use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::SyntaxView;
 use osh_hir::{
-    AssignRhs, AssignScope, CmdSubstMode, CondExpr, HirUnit, ListOp, LoopStmt, OpenMode, ParamOp,
-    ParamTarget, ProcSubstDir, RedirKind, Stmt, Subscript, WordPart, ZshParamFlag, verify_hir,
+    AssignRhs, AssignScope, AssignTarget, BraceExpr, CmdSubstMode, CondExpr, HirUnit, ListOp,
+    LoopStmt, OpenMode, ParamOp, ParamTarget, ProcSubstDir, RedirKind, SpecialParam, Stmt,
+    Subscript, TildePrefix, TrimSide, WordPart, ZshParamFlag, verify_hir,
 };
 use osh_parse_zsh::parse_zsh_all;
 
@@ -323,4 +324,337 @@ fn parses_multivar_for_foreach_case_patterns_empty_redirs_and_anon_func() {
     };
     assert!(matches!(up.op, ParamOp::None));
     assert!(matches!(up.subscript, Some(Subscript::Index(_))));
+}
+
+#[test]
+fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
+    // Plain `0=...` and `0+=...` lower to AssignTarget::Var("0").
+    let (u_simple, interner) = parse_one(b"0=my_script\n");
+    let Stmt::Simple(cmd) = &u_simple.stmt(u_simple.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert!(cmd.args.is_empty());
+    assert_eq!(cmd.assigns.len(), 1);
+    assert_eq!(cmd.assigns[0].scope, AssignScope::Default);
+    assert!(!cmd.assigns[0].append);
+    assert_eq!(
+        cmd.assigns[0].target,
+        AssignTarget::Var(interner.lookup(b"0").unwrap())
+    );
+
+    let (u_append, interner_app) = parse_one(b"0+=.zsh\n");
+    let Stmt::Simple(acmd) = &u_append.stmt(u_append.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert!(acmd.args.is_empty());
+    assert_eq!(acmd.assigns.len(), 1);
+    assert!(acmd.assigns[0].append);
+    assert_eq!(
+        acmd.assigns[0].target,
+        AssignTarget::Var(interner_app.lookup(b"0").unwrap())
+    );
+
+    // Non-zero numeric LHS must remain a command word, not a variable assignment.
+    for src in [b"1=foo\n".as_slice(), b"01=foo\n".as_slice()] {
+        let (u_num, _) = parse_one(src);
+        let Stmt::Simple(ncmd) = &u_num.stmt(u_num.root).unwrap().0 else {
+            panic!("expected Simple");
+        };
+        assert!(ncmd.assigns.is_empty());
+        assert_eq!(ncmd.args.len(), 1);
+    }
+
+    // Zsh plugin standard idiom: `0=${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}`
+    let (u_idiom, interner_id) = parse_one(b"0=${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}\n");
+    let Stmt::Simple(icmd) = &u_idiom.stmt(u_idiom.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert!(icmd.args.is_empty());
+    assert_eq!(icmd.assigns.len(), 1);
+    assert_eq!(
+        icmd.assigns[0].target,
+        AssignTarget::Var(interner_id.lookup(b"0").unwrap())
+    );
+    let AssignRhs::Scalar(rhs_id) = icmd.assigns[0].rhs else {
+        panic!("expected scalar RHS");
+    };
+    let WordPart::Param(outer) = &u_idiom.word(rhs_id).unwrap().0.parts[0] else {
+        panic!("expected outer Param");
+    };
+    let ParamTarget::Nested(inner_zero) = &outer.target else {
+        panic!("expected nested ZERO param");
+    };
+    assert_eq!(
+        inner_zero.target,
+        ParamTarget::Named(interner_id.lookup(b"ZERO").unwrap())
+    );
+    let ParamOp::Default {
+        colon_null: true,
+        word: arg0_trim_wid,
+    } = inner_zero.op
+    else {
+        panic!("expected ZERO:-... Default op");
+    };
+    let WordPart::Param(arg0_trim) = &u_idiom.word(arg0_trim_wid).unwrap().0.parts[0] else {
+        panic!("expected nested ${{0:#...}}");
+    };
+    assert_eq!(arg0_trim.target, ParamTarget::Special(SpecialParam::Arg0));
+    assert!(
+        arg0_trim
+            .zsh_flags
+            .contains(&ZshParamFlag::Raw(SmallBytes::from(":#")))
+    );
+    assert!(matches!(
+        arg0_trim.op,
+        ParamOp::Trim {
+            side: TrimSide::Prefix,
+            longest: false,
+            ..
+        }
+    ));
+
+    let ParamOp::Default {
+        colon_null: true,
+        word: fallback_wid,
+    } = outer.op
+    else {
+        panic!("expected outer :- fallback");
+    };
+    let WordPart::Param(pct_param) = &u_idiom.word(fallback_wid).unwrap().0.parts[0] else {
+        panic!("expected ${{(%):-%N}}");
+    };
+    assert_eq!(
+        pct_param.zsh_flags.as_slice(),
+        &[ZshParamFlag::Raw(SmallBytes::from("%"))]
+    );
+    let ParamOp::Default {
+        colon_null: true,
+        word: pct_n_wid,
+    } = pct_param.op
+    else {
+        panic!("expected :-%%N default op");
+    };
+    assert_eq!(
+        u_idiom.word(pct_n_wid).unwrap().0.parts[0],
+        WordPart::Literal {
+            bytes: SmallBytes::from("%N"),
+            quoted: false,
+        }
+    );
+
+    // Double-quoted `${(%):-%N}` also preserves `(%)`.
+    let (u_dq, _) = parse_one(b"print \"${(%):-%N}\"\n");
+    let Stmt::Simple(dq_cmd) = &u_dq.stmt(u_dq.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::DoubleQuoted(dq_parts) = &u_dq.word(dq_cmd.args[1]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted");
+    };
+    let WordPart::Param(dq_param) = &dq_parts[0] else {
+        panic!("expected Param inside DoubleQuoted");
+    };
+    assert_eq!(
+        dq_param.zsh_flags.as_slice(),
+        &[ZshParamFlag::Raw(SmallBytes::from("%"))]
+    );
+
+    // Anonymous functions with `0=...` inside.
+    let (u_anon, interner_an) =
+        parse_one(b"() { 0=${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}; echo ${0:A:h}; } arg1\n");
+    let Stmt::AnonFunc { body, args, .. } = &u_anon.stmt(u_anon.root).unwrap().0 else {
+        panic!("expected AnonFunc");
+    };
+    assert_eq!(args.len(), 1);
+    let Stmt::Block { body: blk_body, .. } = &u_anon.stmt(*body).unwrap().0 else {
+        panic!("expected Block");
+    };
+    let Stmt::List { first, .. } = &u_anon.stmt(*blk_body).unwrap().0 else {
+        panic!("expected List");
+    };
+    let Stmt::Simple(first_cmd) = &u_anon.stmt(*first).unwrap().0 else {
+        panic!("expected Simple assignment");
+    };
+    assert!(first_cmd.args.is_empty());
+    assert_eq!(
+        first_cmd.assigns[0].target,
+        AssignTarget::Var(interner_an.lookup(b"0").unwrap())
+    );
+    let _ = parse_one(b"function () { 0=custom; print $0; }\n");
+}
+
+#[test]
+fn parses_decl_scalar_no_glob_and_cond_v_subscript() {
+    // `export FOO=*.bar` suppresses globbing and brace expansion on assignment RHS.
+    let (u_exp, _) = parse_one(b"export FOO=*.bar PAT={a,b} DIR=~/sub VAL=$x*.baz\n");
+    let Stmt::Simple(ecmd) = &u_exp.stmt(u_exp.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert_eq!(ecmd.args.len(), 5);
+    assert_eq!(
+        u_exp.word(ecmd.args[1]).unwrap().0.parts[0],
+        WordPart::Literal {
+            bytes: SmallBytes::from("FOO=*.bar"),
+            quoted: true,
+        }
+    );
+    assert_eq!(
+        u_exp.word(ecmd.args[2]).unwrap().0.parts[0],
+        WordPart::Literal {
+            bytes: SmallBytes::from("PAT={a,b}"),
+            quoted: true,
+        }
+    );
+    let WordPart::DoubleQuoted(dir_parts) = &u_exp.word(ecmd.args[3]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted for DIR=~/sub");
+    };
+    assert!(
+        dir_parts
+            .iter()
+            .any(|p| matches!(p, WordPart::Tilde(TildePrefix::Home)))
+    );
+    let WordPart::DoubleQuoted(val_parts) = &u_exp.word(ecmd.args[4]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted for VAL=$x*.baz");
+    };
+    assert!(val_parts.iter().any(|p| matches!(p, WordPart::Param(_))));
+    assert!(!val_parts.iter().any(|p| matches!(p, WordPart::Glob(_))));
+
+    // `local tmpfile==(:)` preserves TempFile process substitution on the RHS.
+    let (u_proc, _) = parse_one(b"local tmpfile==(:)\n");
+    let Stmt::Simple(pcmd) = &u_proc.stmt(u_proc.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::DoubleQuoted(proc_parts) = &u_proc.word(pcmd.args[1]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted for local tmpfile==(:)");
+    };
+    assert!(proc_parts.iter().any(|p| matches!(
+        p,
+        WordPart::ProcSubst {
+            dir: ProcSubstDir::TempFile,
+            ..
+        }
+    )));
+
+    // `[[ -v arr[key] ]]`, `[[ -v arr[$k] ]]`, and `[[ -v arr[!bang] ]]` avoid glob CharClass.
+    let (u_v1, _) = parse_one(b"[[ -v arr[key] ]]\n");
+    let Stmt::CondCmd { expr, .. } = &u_v1.stmt(u_v1.root).unwrap().0 else {
+        panic!("expected CondCmd");
+    };
+    let CondExpr::Unary { op, arg } = &u_v1.cond(*expr).unwrap().0 else {
+        panic!("expected Unary -v");
+    };
+    assert_eq!(op.as_bytes(), b"-v");
+    assert_eq!(
+        u_v1.word(*arg).unwrap().0.parts[0],
+        WordPart::Literal {
+            bytes: SmallBytes::from("arr[key]"),
+            quoted: true,
+        }
+    );
+
+    let (u_v2, _) = parse_one(b"[[ -v arr[$k] ]]\n");
+    let Stmt::CondCmd { expr: expr2, .. } = &u_v2.stmt(u_v2.root).unwrap().0 else {
+        panic!("expected CondCmd");
+    };
+    let CondExpr::Unary { arg: arg2, .. } = &u_v2.cond(*expr2).unwrap().0 else {
+        panic!("expected Unary -v");
+    };
+    let parts2 = &u_v2.word(*arg2).unwrap().0.parts;
+    assert!(parts2.iter().any(|p| matches!(p, WordPart::Param(_))));
+    assert!(!parts2.iter().any(|p| matches!(p, WordPart::Glob(_))));
+
+    let (u_v3, _) = parse_one(b"[[ -v arr[!bang] ]]\n");
+    let Stmt::CondCmd { expr: expr3, .. } = &u_v3.stmt(u_v3.root).unwrap().0 else {
+        panic!("expected CondCmd");
+    };
+    let CondExpr::Unary { arg: arg3, .. } = &u_v3.cond(*expr3).unwrap().0 else {
+        panic!("expected Unary -v");
+    };
+    assert_eq!(
+        u_v3.word(*arg3).unwrap().0.parts[0],
+        WordPart::Literal {
+            bytes: SmallBytes::from("arr[!bang]"),
+            quoted: true,
+        }
+    );
+}
+
+#[test]
+fn parses_plugin_hardening_braces_cmdsubst_case_and_nested_if() {
+    // Quoted comma inside braces must NOT split as brace alternation.
+    let (u_brace_lit, _) = parse_one(b"PROMPT=$'a'%D{\"%a %b %d, %H:%M\"}$'b'\n");
+    let Stmt::Simple(bcmd) = &u_brace_lit.stmt(u_brace_lit.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let AssignRhs::Scalar(bwid) = bcmd.assigns[0].rhs else {
+        panic!("expected scalar");
+    };
+    assert!(
+        !u_brace_lit
+            .word(bwid)
+            .unwrap()
+            .0
+            .parts
+            .iter()
+            .any(|p| matches!(p, WordPart::Brace(_)))
+    );
+
+    // Unquoted comma alongside a quoted comma inside braces still forms a 2-arm alternation.
+    let (u_brace_alt, _) = parse_one(b"echo {\"a,b\",c}\n");
+    let Stmt::Simple(alt_cmd) = &u_brace_alt.stmt(u_brace_alt.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::Brace(BraceExpr::Alternation(alts)) =
+        &u_brace_alt.word(alt_cmd.args[1]).unwrap().0.parts[0]
+    else {
+        panic!("expected BraceExpr::Alternation");
+    };
+    assert_eq!(alts.len(), 2);
+
+    // `case ... esac` inside `$(...)` with bare `)`, optional `(pat)`, glob groups,
+    // `[)]` char classes, literal `esac` arguments, and nested `case`.
+    let case_snippets: &[&[u8]] = &[
+        b"local x=$(\n  case \"${v:-}\" in\n  a) echo 1 ;;\n  *) echo 2 ;;\n  esac\n)\n",
+        b"x=$(case $v in (a|b) echo 1;; (c|d)e) echo 2;; [)]) echo 3;; esac)\n",
+        b"x=$(case $v in a) echo esac;; esac)\n",
+        b"x=$(case $v in a) case $w in b) echo 1;; esac;; esac)\n",
+        b"x=\"$(case $v in a) echo hi;; esac)\"\n",
+    ];
+    for src in case_snippets {
+        let _ = parse_ok(src);
+    }
+
+    // Ksh extglob `*(case|in)` must NOT confuse plain paren matching with `case ... in`.
+    let opts = SyntaxOptions {
+        ksh_glob: true,
+        ..SyntaxOptions::default()
+    };
+    let view = SyntaxView::with_options(&opts);
+    let mut interner = Interner::new();
+    let units = parse_zsh_all(b"echo *(case|in)\n", SourceId(0), &view, &mut interner)
+        .expect("extglob *(case|in) parses");
+    assert_eq!(units.len(), 1);
+    assert_eq!(verify_hir(&units[0]), Ok(()));
+
+    // Zsh `if <cond>` without `then` inside an enclosing compound construct.
+    let nested_if_snippets: &[&[u8]] = &[
+        b"f() {\n  if [[ $a -gt 0 ]]; then\n    echo 1\n  else\n    if ! [[ -n $b ]] && echo 2\n    local c=3\n  fi\n}\n",
+        b"f() {\n  if [[ $a -gt 0 ]]; then\n    echo 1\n  else\n    if [[ -n $b ]] && echo 2\n    local c=3\n  fi\n}\n",
+        b"f() { if true; echo hi; }\n",
+        b"while false; do if true; echo hi; done\n",
+    ];
+    for src in nested_if_snippets {
+        let _ = parse_ok(src);
+    }
+
+    // Top-level `if` without `then` must still fail with a syntax diagnostic.
+    let default_opts = SyntaxOptions::default();
+    let default_view = SyntaxView::with_options(&default_opts);
+    let mut err_interner = Interner::new();
+    let err = parse_zsh_all(
+        b"if true; echo hi; fi\n",
+        SourceId(0),
+        &default_view,
+        &mut err_interner,
+    );
+    assert!(err.is_err(), "expected top-level missing 'then' to fail");
 }

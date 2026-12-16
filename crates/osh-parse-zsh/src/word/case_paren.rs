@@ -1,0 +1,217 @@
+use smallvec::SmallVec;
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum CaseStage {
+    Header,
+    Pattern { pat_parens: usize },
+    Body { body_parens: usize },
+}
+
+/// Tracks nested `case ... esac` frames while scanning balanced parentheses in
+/// shell command/process substitutions (`$(...)`, `<(...)`, `>(...)`, `=(...)`).
+///
+/// Outside `case` patterns, `(` and `)` balance normally. Inside a `case` pattern
+/// list, an arm-terminating `)` transitions to [`CaseStage::Body`] instead of
+/// closing the enclosing substitution.
+pub(crate) struct CaseParenTracker {
+    depth: usize,
+    cases: SmallVec<[CaseStage; 2]>,
+    word: SmallVec<[u8; 8]>,
+    word_invalid: bool,
+    cmd_pos: bool,
+}
+
+impl CaseParenTracker {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            depth: 1,
+            cases: SmallVec::new(),
+            word: SmallVec::new(),
+            word_invalid: false,
+            cmd_pos: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn in_case_pattern(&self) -> bool {
+        matches!(self.cases.last(), Some(CaseStage::Pattern { .. }))
+    }
+
+    #[inline]
+    pub(crate) fn on_opaque_part(&mut self) {
+        self.word_invalid = true;
+    }
+
+    #[inline]
+    pub(crate) fn on_comment(&mut self) {
+        self.flush_word();
+    }
+
+    #[inline]
+    pub(crate) fn on_whitespace(&mut self) {
+        self.flush_word();
+    }
+
+    #[inline]
+    pub(crate) fn on_newline(&mut self) {
+        self.flush_word();
+        if !matches!(
+            self.cases.last(),
+            Some(CaseStage::Header | CaseStage::Pattern { .. })
+        ) {
+            self.cmd_pos = true;
+        }
+    }
+
+    /// Handles `;` and reports whether `next` forms a 2-byte `case` arm terminator
+    /// (`;;`, `;&`, `;|`) that the caller should consume alongside `;`.
+    pub(crate) fn on_semi(&mut self, next: Option<u8>) -> bool {
+        self.flush_word();
+        if matches!(next, Some(b';' | b'&' | b'|')) {
+            if let Some(CaseStage::Body { body_parens: 0 }) = self.cases.last_mut() {
+                *self.cases.last_mut().expect("checked") = CaseStage::Pattern { pat_parens: 0 };
+                self.cmd_pos = false;
+            }
+            return true;
+        }
+        if !matches!(
+            self.cases.last(),
+            Some(CaseStage::Header | CaseStage::Pattern { .. })
+        ) {
+            self.cmd_pos = true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn on_amp_or_pipe(&mut self) {
+        self.flush_word();
+        if !matches!(
+            self.cases.last(),
+            Some(CaseStage::Header | CaseStage::Pattern { .. })
+        ) {
+            self.cmd_pos = true;
+        }
+    }
+
+    pub(crate) fn on_lparen(&mut self) {
+        self.flush_word();
+        match self.cases.last_mut() {
+            Some(CaseStage::Pattern { pat_parens }) => {
+                *pat_parens += 1;
+            }
+            Some(CaseStage::Body { body_parens }) => {
+                *body_parens += 1;
+                self.depth += 1;
+                self.cmd_pos = true;
+            }
+            Some(CaseStage::Header) | None => {
+                self.depth += 1;
+                self.cmd_pos = true;
+            }
+        }
+    }
+
+    /// Handles `)` and returns `true` when it closes the outer substitution (`depth == 0`).
+    pub(crate) fn on_rparen(&mut self, next_byte: Option<u8>) -> bool {
+        self.flush_word();
+        match self.cases.last_mut() {
+            Some(CaseStage::Pattern { pat_parens }) => {
+                if *pat_parens > 0 {
+                    *pat_parens -= 1;
+                    if *pat_parens == 0 && is_case_pat_rparen_follower(next_byte) {
+                        *self.cases.last_mut().expect("checked") =
+                            CaseStage::Body { body_parens: 0 };
+                        self.cmd_pos = true;
+                    }
+                } else {
+                    *self.cases.last_mut().expect("checked") = CaseStage::Body { body_parens: 0 };
+                    self.cmd_pos = true;
+                }
+                false
+            }
+            Some(CaseStage::Body { body_parens }) if *body_parens > 0 => {
+                *body_parens -= 1;
+                self.depth -= 1;
+                self.cmd_pos = false;
+                self.depth == 0
+            }
+            _ => {
+                self.depth -= 1;
+                self.cmd_pos = false;
+                self.depth == 0
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_word_byte(&mut self, b: u8) {
+        if !self.word_invalid {
+            if self.word.len() < 8 {
+                self.word.push(b);
+            } else {
+                self.word_invalid = true;
+            }
+        }
+    }
+
+    fn flush_word(&mut self) {
+        if self.word.is_empty() && !self.word_invalid {
+            return;
+        }
+        let kw = if self.word_invalid {
+            None
+        } else {
+            Some(self.word.as_slice())
+        };
+        match self.cases.last() {
+            Some(CaseStage::Header) => {
+                if kw == Some(b"in") {
+                    *self.cases.last_mut().expect("checked") = CaseStage::Pattern { pat_parens: 0 };
+                    self.cmd_pos = false;
+                }
+            }
+            Some(CaseStage::Pattern { pat_parens: 0 }) => {
+                if kw == Some(b"esac") {
+                    self.cases.pop();
+                    self.cmd_pos = false;
+                }
+            }
+            Some(CaseStage::Pattern { .. }) => {}
+            Some(CaseStage::Body { body_parens: 0 }) => {
+                if self.cmd_pos && kw == Some(b"esac") {
+                    self.cases.pop();
+                    self.cmd_pos = false;
+                } else {
+                    apply_cmd_word(&mut self.cases, &mut self.cmd_pos, kw);
+                }
+            }
+            _ => apply_cmd_word(&mut self.cases, &mut self.cmd_pos, kw),
+        }
+        self.word.clear();
+        self.word_invalid = false;
+    }
+}
+
+fn apply_cmd_word(cases: &mut SmallVec<[CaseStage; 2]>, cmd_pos: &mut bool, kw: Option<&[u8]>) {
+    if *cmd_pos && kw == Some(b"case") {
+        cases.push(CaseStage::Header);
+        *cmd_pos = false;
+    } else {
+        *cmd_pos = *cmd_pos
+            && matches!(
+                kw,
+                Some(b"then" | b"do" | b"else" | b"elif" | b"!" | b"time" | b"{")
+            );
+    }
+}
+
+#[inline]
+fn is_case_pat_rparen_follower(next: Option<u8>) -> bool {
+    matches!(
+        next,
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'#')
+    )
+}

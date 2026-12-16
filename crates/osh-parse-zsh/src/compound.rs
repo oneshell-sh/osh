@@ -182,34 +182,79 @@ impl ZshParser<'_, '_, '_, '_> {
                     if_tok.span,
                 ));
             }
-            let cond_full = self.finish_cond_list(cond, |t| t.is_keyword(b"then"))?;
-            self.expect_keyword(b"then")?;
-            let body = self.parse_compound_list(|t| {
-                t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-            })?;
-            branches.push((cond_full, body));
+            let enclosing = self.enclosing_scope();
+            let cond_full =
+                self.finish_cond_list(cond, |t| t.is_keyword(b"then") || enclosing.closes_on(t))?;
+            if self.peek(true)?.is_keyword(b"then") {
+                self.expect_keyword(b"then")?;
+                self.if_depth += 1;
+                let body = self.parse_compound_list(|t| {
+                    t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
+                });
+                self.if_depth -= 1;
+                branches.push((cond_full, body?));
+            } else if enclosing.closes_on(self.peek(true)?) {
+                let empty = self.unit.alloc_stmt(Stmt::Empty, if_tok.span);
+                branches.push((cond_full, empty));
+                let redirs = self.parse_trailing_redirs()?;
+                return Ok(self.unit.alloc_stmt(
+                    Stmt::If {
+                        branches,
+                        else_body: None,
+                        redirs,
+                    },
+                    if_tok.span,
+                ));
+            } else {
+                self.expect_keyword(b"then")?;
+            }
         } else {
-            let cond = self.parse_compound_list(|t| t.is_keyword(b"then"))?;
-            self.expect_keyword(b"then")?;
-            let body = self.parse_compound_list(|t| {
-                t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-            })?;
-            branches.push((cond, body));
+            let enclosing = self.enclosing_scope();
+            let cond =
+                self.parse_compound_list(|t| t.is_keyword(b"then") || enclosing.closes_on(t))?;
+            if self.peek(true)?.is_keyword(b"then") {
+                self.expect_keyword(b"then")?;
+                self.if_depth += 1;
+                let body = self.parse_compound_list(|t| {
+                    t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
+                });
+                self.if_depth -= 1;
+                branches.push((cond, body?));
+            } else if enclosing.closes_on(self.peek(true)?) {
+                let empty = self.unit.alloc_stmt(Stmt::Empty, if_tok.span);
+                branches.push((cond, empty));
+                let redirs = self.parse_trailing_redirs()?;
+                return Ok(self.unit.alloc_stmt(
+                    Stmt::If {
+                        branches,
+                        else_body: None,
+                        redirs,
+                    },
+                    if_tok.span,
+                ));
+            } else {
+                self.expect_keyword(b"then")?;
+            }
         }
 
         while self.peek(true)?.is_keyword(b"elif") {
             let _elif = self.next_tok(true)?;
             let cond = self.parse_compound_list(|t| t.is_keyword(b"then"))?;
             self.expect_keyword(b"then")?;
+            self.if_depth += 1;
             let body = self.parse_compound_list(|t| {
                 t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-            })?;
-            branches.push((cond, body));
+            });
+            self.if_depth -= 1;
+            branches.push((cond, body?));
         }
 
         if self.peek(true)?.is_keyword(b"else") {
             let _else = self.next_tok(true)?;
-            else_body = Some(self.parse_compound_list(|t| t.is_keyword(b"fi"))?);
+            self.if_depth += 1;
+            let body = self.parse_compound_list(|t| t.is_keyword(b"fi"));
+            self.if_depth -= 1;
+            else_body = Some(body?);
         }
 
         self.expect_keyword(b"fi")?;
@@ -235,14 +280,20 @@ impl ZshParser<'_, '_, '_, '_> {
             } else {
                 let cond = self.finish_cond_list(first, |t| t.is_keyword(b"do"))?;
                 self.expect_keyword(b"do")?;
-                let body = self.parse_compound_list(|t| t.is_keyword(b"done"))?;
+                self.loop_depth += 1;
+                let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
+                self.loop_depth -= 1;
+                let body = body?;
                 self.expect_keyword(b"done")?;
                 (cond, body)
             }
         } else {
             let cond = self.parse_compound_list(|t| t.is_keyword(b"do"))?;
             self.expect_keyword(b"do")?;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"done"))?;
+            self.loop_depth += 1;
+            let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
+            self.loop_depth -= 1;
+            let body = body?;
             self.expect_keyword(b"done")?;
             (cond, body)
         };
@@ -503,10 +554,21 @@ impl ZshParser<'_, '_, '_, '_> {
         )
     }
 
+    fn enclosing_scope(&self) -> EnclosingScope {
+        EnclosingScope {
+            in_brace: self.brace_depth > 0,
+            in_if: self.if_depth > 0,
+            in_loop: self.loop_depth > 0,
+        }
+    }
+
     fn parse_loop_body(&mut self) -> Result<StmtId, Diagnostic> {
         if self.peek(true)?.is_keyword(b"do") {
             let _do = self.next_tok(true)?;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"done"))?;
+            self.loop_depth += 1;
+            let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
+            self.loop_depth -= 1;
+            let body = body?;
             self.expect_keyword(b"done")?;
             Ok(body)
         } else if self.lexer.view().options.short_loops {
@@ -562,6 +624,21 @@ impl ZshParser<'_, '_, '_, '_> {
                 _ => return Ok(acc),
             }
         }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct EnclosingScope {
+    in_brace: bool,
+    in_if: bool,
+    in_loop: bool,
+}
+
+impl EnclosingScope {
+    fn closes_on(self, tok: &Token) -> bool {
+        (self.in_brace && tok.is_keyword(b"}"))
+            || (self.in_if && tok.is_keyword(b"fi"))
+            || (self.in_loop && tok.is_keyword(b"done"))
     }
 }
 

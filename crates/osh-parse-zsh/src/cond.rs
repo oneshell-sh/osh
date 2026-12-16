@@ -3,7 +3,7 @@ use osh_frontend::Diagnostic;
 use osh_hir::{CondExpr, CondId};
 
 use crate::lexer::{Lexer, Token, TokenKind};
-use crate::word::{WordCtx, parse_word_expr};
+use crate::word::{WordCtx, parse_word_expr, parse_word_no_glob};
 
 /// Parses a `[[ ... ]]` conditional expression after the opening `[[` has been consumed.
 ///
@@ -154,7 +154,11 @@ impl CondParser<'_, '_, '_, '_> {
                             "expected operand after unary conditional operator",
                         ));
                     };
-                    let arg_word = parse_word_expr(arg_raw.as_bytes(), arg_tok.span, ctx)?;
+                    let arg_word = if first_raw.as_bytes() == b"-v" {
+                        parse_word_no_glob(arg_raw.as_bytes(), arg_tok.span, ctx)?
+                    } else {
+                        parse_word_expr(arg_raw.as_bytes(), arg_tok.span, ctx)?
+                    };
                     let arg = ctx.unit.alloc_word(arg_word, arg_tok.span);
                     return Ok(ctx
                         .unit

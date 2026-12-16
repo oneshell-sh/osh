@@ -1,3 +1,4 @@
+pub(crate) mod case_paren;
 mod glob;
 
 use osh_core::{Interner, SmallBytes, SourceId, Span};
@@ -10,7 +11,8 @@ use smallvec::SmallVec;
 
 pub(crate) use glob::{
     find_arith_end, find_matching_brace, find_matching_param_brace, find_matching_paren,
-    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+    find_matching_paren_shell, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
+    skip_single_quoted, unquote_heredoc_delimiter,
 };
 use glob::{
     parse_extglob_alts, parse_zsh_qualifiers, try_parse_brace, try_parse_char_class,
@@ -33,6 +35,13 @@ pub(crate) struct WordCtx<'view, 'b> {
     pub unit: &'b mut HirUnit,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum WordMode {
+    Normal,
+    AssignRhs,
+    NoGlob,
+}
+
 /// Parses a raw Zsh shell word slice into a structured [`WordExpr`] with zero PUA bytes.
 ///
 /// # Errors
@@ -44,16 +53,49 @@ pub(crate) fn parse_word_expr(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordExpr, Diagnostic> {
+    parse_word_expr_mode(raw, span, ctx, WordMode::Normal)
+}
+
+/// Parses a declaration assignment RHS (tilde and process substitution enabled,
+/// globbing and brace expansion suppressed).
+pub(crate) fn parse_assign_rhs_word(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    parse_word_expr_mode(raw, span, ctx, WordMode::AssignRhs)
+}
+
+/// Parses a word with quotes and expansions active, but globbing, brace expansion,
+/// tilde, and process substitution suppressed (e.g., `[[ -v arr[$k] ]]` operands).
+pub(crate) fn parse_word_no_glob(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    parse_word_expr_mode(raw, span, ctx, WordMode::NoGlob)
+}
+
+fn parse_word_expr_mode(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+    mode: WordMode,
+) -> Result<WordExpr, Diagnostic> {
+    let allow_glob = mode == WordMode::Normal;
+    let allow_tilde_proc = mode != WordMode::NoGlob;
+    let default_quoted = mode != WordMode::Normal;
     let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
     let mut pos = 0usize;
     let mut saw_glob = false;
 
-    if raw.starts_with(b"~") {
+    if allow_tilde_proc && raw.starts_with(b"~") {
         if let Some((tilde, consumed)) = try_parse_tilde(raw) {
             parts.push(WordPart::Tilde(tilde));
             pos = consumed;
         }
-    } else if ctx.view.options.process_subst
+    } else if allow_tilde_proc
+        && ctx.view.options.process_subst
         && matches!(raw.first(), Some(b'<' | b'>' | b'='))
         && raw.get(1) == Some(&b'(')
     {
@@ -62,7 +104,7 @@ pub(crate) fn parse_word_expr(
             b'>' => ProcSubstDir::WriteTo,
             _ => ProcSubstDir::TempFile,
         };
-        let end = find_matching_paren(raw, 1)
+        let end = find_matching_paren_shell(raw, 1)
             .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
         let body = parse_nested_stmt(
             &raw[2..end],
@@ -80,7 +122,7 @@ pub(crate) fn parse_word_expr(
         let b = raw[pos];
         match b {
             b'\'' => {
-                flush_lit(&mut lit_buf, false, &mut parts);
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 let (bytes, next) =
                     parse_single_quoted(raw, pos, ctx.view.options.rc_quotes, span)?;
                 parts.push(WordPart::Literal {
@@ -90,13 +132,13 @@ pub(crate) fn parse_word_expr(
                 pos = next;
             }
             b'"' => {
-                flush_lit(&mut lit_buf, false, &mut parts);
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 let (dq, next) = parse_double_quoted(raw, pos, span, ctx)?;
                 parts.push(WordPart::DoubleQuoted(dq));
                 pos = next;
             }
             b'\\' => {
-                flush_lit(&mut lit_buf, false, &mut parts);
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 pos += 1;
                 if let Some(&esc) = raw.get(pos) {
                     parts.push(WordPart::Literal {
@@ -107,18 +149,18 @@ pub(crate) fn parse_word_expr(
                 }
             }
             b'$' => {
-                flush_lit(&mut lit_buf, false, &mut parts);
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 let (part, next) = parse_dollar_part(raw, pos, false, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
             b'`' => {
-                flush_lit(&mut lit_buf, false, &mut parts);
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 let (part, next) = parse_backtick_part(raw, pos, false, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
-            b'{' if !ctx.view.options.ignore_braces => {
+            b'{' if allow_glob && !ctx.view.options.ignore_braces => {
                 if let Some((brace, next)) = try_parse_brace(raw, pos, span, ctx)? {
                     flush_lit(&mut lit_buf, false, &mut parts);
                     parts.push(WordPart::Brace(brace));
@@ -129,7 +171,7 @@ pub(crate) fn parse_word_expr(
                 }
             }
             b'?' | b'*' | b'+' | b'@' | b'!'
-                if ctx.view.options.ksh_glob && raw.get(pos + 1) == Some(&b'(') =>
+                if allow_glob && ctx.view.options.ksh_glob && raw.get(pos + 1) == Some(&b'(') =>
             {
                 if let Some(end) = find_matching_paren(raw, pos + 1) {
                     flush_lit(&mut lit_buf, false, &mut parts);
@@ -149,7 +191,7 @@ pub(crate) fn parse_word_expr(
                 lit_buf.push(b);
                 pos += 1;
             }
-            b'*' => {
+            b'*' if allow_glob => {
                 flush_lit(&mut lit_buf, false, &mut parts);
                 saw_glob = true;
                 if raw[pos..].starts_with(b"***") {
@@ -163,13 +205,13 @@ pub(crate) fn parse_word_expr(
                     pos += 1;
                 }
             }
-            b'?' => {
+            b'?' if allow_glob => {
                 flush_lit(&mut lit_buf, false, &mut parts);
                 saw_glob = true;
                 parts.push(WordPart::Glob(GlobPart::Question));
                 pos += 1;
             }
-            b'[' => {
+            b'[' if allow_glob => {
                 if let Some((cc, next)) = try_parse_char_class(raw, pos) {
                     flush_lit(&mut lit_buf, false, &mut parts);
                     saw_glob = true;
@@ -180,7 +222,10 @@ pub(crate) fn parse_word_expr(
                     pos += 1;
                 }
             }
-            b'(' if saw_glob && find_matching_paren(raw, pos) == Some(raw.len() - 1) => {
+            b'(' if allow_glob
+                && saw_glob
+                && find_matching_paren(raw, pos) == Some(raw.len() - 1) =>
+            {
                 flush_lit(&mut lit_buf, false, &mut parts);
                 let quals = parse_zsh_qualifiers(&raw[pos + 1..raw.len() - 1]);
                 parts.push(WordPart::Glob(GlobPart::ZshQualifiers(quals)));
@@ -192,7 +237,7 @@ pub(crate) fn parse_word_expr(
             }
         }
     }
-    flush_lit(&mut lit_buf, false, &mut parts);
+    flush_lit(&mut lit_buf, default_quoted, &mut parts);
 
     Ok(WordExpr {
         parts,
@@ -315,62 +360,6 @@ pub(crate) fn parse_heredoc_word(
         parts,
         concat_override: None,
     })
-}
-
-/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
-#[must_use]
-pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut quoted = false;
-    let mut i = 0usize;
-    while i < raw.len() {
-        match raw[i] {
-            b'\'' => {
-                quoted = true;
-                i += 1;
-                while i < raw.len() {
-                    if raw[i] == b'\'' {
-                        if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
-                            out.push(b'\'');
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    out.push(raw[i]);
-                    i += 1;
-                }
-            }
-            b'"' => {
-                quoted = true;
-                i += 1;
-                while i < raw.len() && raw[i] != b'"' {
-                    if raw[i] == b'\\' && i + 1 < raw.len() {
-                        i += 1;
-                    }
-                    out.push(raw[i]);
-                    i += 1;
-                }
-                if i < raw.len() {
-                    i += 1;
-                }
-            }
-            b'\\' => {
-                quoted = true;
-                i += 1;
-                if i < raw.len() {
-                    out.push(raw[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    (SmallBytes::from(out), quoted)
 }
 
 fn flush_lit(buf: &mut Vec<u8>, quoted: bool, out: &mut SmallVec<[WordPart; 4]>) {
@@ -595,7 +584,7 @@ fn parse_dollar_part(
             Ok((WordPart::Arith(arith_id), end + 2))
         }
         Some(b'(') => {
-            let end = find_matching_paren(raw, pos + 1)
+            let end = find_matching_paren_shell(raw, pos + 1)
                 .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
             let body = parse_nested_stmt(
                 &raw[pos + 2..end],

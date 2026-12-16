@@ -17,8 +17,8 @@ pub(crate) use unbraced::{
 use crate::arith::parse_arith_expr;
 use crate::word::{
     WordCtx, find_arith_end, find_matching_param_brace, find_matching_paren,
-    parse_dquoted_param_word, parse_word_expr, skip_ansi_c_quoted, skip_backtick,
-    skip_double_quoted, skip_single_quoted,
+    find_matching_paren_shell, parse_dquoted_param_word, parse_word_expr, skip_ansi_c_quoted,
+    skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 use flags::{find_zsh_flag_end, is_history_modifier_start, parse_modifiers, parse_zsh_flags};
 
@@ -248,7 +248,7 @@ fn parse_param_target(
                 .map(|i| i + 1)
                 .ok_or_else(|| Diagnostic::new(span, "unterminated '$((...))' inside '${...}'"))?
         } else {
-            find_matching_paren(body, *pos + 1)
+            find_matching_paren_shell(body, *pos + 1)
                 .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)' inside '${...}'"))?
         };
         let slice = &body[*pos..=end];
@@ -666,7 +666,7 @@ fn split_unescaped_slash(bytes: &[u8], in_double: bool) -> (&[u8], &[u8]) {
                     .map_or(bytes.len(), |e| e + 1);
             }
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                i = find_matching_paren(bytes, i + 1).map_or(bytes.len(), |e| e + 1);
+                i = find_matching_paren_shell(bytes, i + 1).map_or(bytes.len(), |e| e + 1);
             }
             b'/' => return (&bytes[..i], &bytes[i + 1..]),
             _ => i += 1,

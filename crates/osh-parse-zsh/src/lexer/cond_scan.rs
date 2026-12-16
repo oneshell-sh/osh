@@ -1,6 +1,8 @@
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 
+use crate::word::case_paren::CaseParenTracker;
+
 use super::Lexer;
 
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
@@ -345,5 +347,99 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn scan_balanced_parens_shell(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        let mut tracker = CaseParenTracker::new();
+        while let Some(b) = self.peek_raw() {
+            match b {
+                b'\'' => {
+                    tracker.on_opaque_part();
+                    self.scan_single_quoted(out, mark)?;
+                }
+                b'"' => {
+                    tracker.on_opaque_part();
+                    self.scan_double_quoted(out, mark)?;
+                }
+                b'\\' => {
+                    tracker.on_opaque_part();
+                    out.push(self.bump_raw().expect("\\"));
+                    if let Some(esc) = self.bump_raw() {
+                        out.push(esc);
+                    }
+                }
+                b'$' => {
+                    tracker.on_opaque_part();
+                    let mut dummy = false;
+                    self.scan_dollar(out, &mut dummy, mark, false)?;
+                }
+                b'`' => {
+                    tracker.on_opaque_part();
+                    self.scan_backtick(out, mark)?;
+                }
+                b'#' if self.view.options.interactive_comments
+                    && out
+                        .last()
+                        .is_none_or(|&p| matches!(p, b' ' | b'\t' | b'\n' | b';' | b'(')) =>
+                {
+                    tracker.on_comment();
+                    while let Some(cb) = self.peek_raw() {
+                        if cb == b'\n' {
+                            break;
+                        }
+                        out.push(self.bump_raw().expect("checked"));
+                    }
+                }
+                b'[' if tracker.in_case_pattern() => {
+                    tracker.on_opaque_part();
+                    out.push(self.bump_raw().expect("["));
+                    self.scan_cond_bracket_group(out, mark)?;
+                }
+                b' ' | b'\t' | b'\r' => {
+                    tracker.on_whitespace();
+                    out.push(self.bump_raw().expect("ws"));
+                }
+                b'\n' => {
+                    tracker.on_newline();
+                    out.push(self.bump_raw().expect("nl"));
+                }
+                b';' => {
+                    out.push(self.bump_raw().expect(";"));
+                    if tracker.on_semi(self.peek_raw()) {
+                        let second = self.bump_raw().expect("second");
+                        out.push(second);
+                        if second == b';' && self.peek_raw() == Some(b'&') {
+                            out.push(self.bump_raw().expect("&"));
+                        }
+                    }
+                }
+                b'&' | b'|' => {
+                    tracker.on_amp_or_pipe();
+                    out.push(self.bump_raw().expect("op"));
+                }
+                b'(' => {
+                    tracker.on_lparen();
+                    out.push(self.bump_raw().expect("("));
+                }
+                b')' => {
+                    out.push(self.bump_raw().expect(")"));
+                    if tracker.on_rparen(self.peek_raw()) {
+                        return Ok(());
+                    }
+                }
+                other => {
+                    tracker.on_word_byte(other);
+                    out.push(self.bump_raw().expect("checked"));
+                }
+            }
+        }
+        Err(Diagnostic::new(
+            self.finish_span(mark),
+            "unterminated parenthesized substitution",
+        ))
     }
 }

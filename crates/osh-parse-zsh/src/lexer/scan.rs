@@ -141,7 +141,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             let lp = self.bump_raw().expect("checked");
             out.push(dir);
             out.push(lp);
-            self.scan_balanced_parens(&mut out, mark)?;
+            self.scan_balanced_parens_shell(&mut out, mark)?;
         }
 
         while let Some(b) = self.peek_raw() {
@@ -176,7 +176,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'=' if out.last() == Some(&b'=') && self.starts_process_subst() => {
                     out.push(self.bump_raw().expect("="));
                     out.push(self.bump_raw().expect("("));
-                    self.scan_balanced_parens(&mut out, mark)?;
+                    self.scan_balanced_parens_shell(&mut out, mark)?;
                 }
                 b'\'' => {
                     quoted = true;
@@ -338,7 +338,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             Some(b'(') => {
                 out.push(self.bump_raw().expect("$"));
                 out.push(self.bump_raw().expect("("));
-                self.scan_balanced_parens(out, mark)
+                self.scan_balanced_parens_shell(out, mark)
             }
             _ => {
                 out.push(self.bump_raw().expect("$"));
