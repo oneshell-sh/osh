@@ -75,7 +75,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
         let mut out = Vec::new();
         for arg in rest {
             let pat = compile_pattern_bytes(arg.as_bytes(), opts);
-            collect_aliases_formatted(state, scope, Some(&pat), reusable, &mut out);
+            collect_aliases_formatted(state, world, scope, Some(&pat), reusable, &mut out);
         }
         write_all_fd(world, Fd::STDOUT, &out)?;
         return Ok(ExitStatus::SUCCESS);
@@ -128,9 +128,20 @@ pub(crate) fn builtin_alias<W: OsWorld>(
                     .map(|v| (AliasKind::Suffix, v)),
             });
             if let Some((kind, val)) = found {
-                let mut line = Vec::new();
-                format_alias_line(b, val.as_bytes(), kind, reusable, &mut line);
-                write_all_fd(world, Fd::STDOUT, &line)?;
+                if b.contains(&b'=') {
+                    write_stderr(
+                        world,
+                        "alias",
+                        &format!(
+                            "invalid alias '{}' encountered while printing aliases",
+                            String::from_utf8_lossy(b)
+                        ),
+                    );
+                } else {
+                    let mut line = Vec::new();
+                    format_alias_line(b, val.as_bytes(), kind, reusable, &mut line);
+                    write_all_fd(world, Fd::STDOUT, &line)?;
+                }
             } else {
                 status = ExitStatus::FAILURE;
             }
@@ -147,13 +158,14 @@ fn print_aliases<W: OsWorld>(
     reusable: bool,
 ) -> Result<ExitStatus, VmError> {
     let mut out = Vec::new();
-    collect_aliases_formatted(state, scope, pat, reusable, &mut out);
+    collect_aliases_formatted(state, world, scope, pat, reusable, &mut out);
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
 }
 
-fn collect_aliases_formatted(
+fn collect_aliases_formatted<W: OsWorld>(
     state: &ShellState,
+    world: &mut W,
     scope: AliasScope,
     pat: Option<&Pattern>,
     reusable: bool,
@@ -194,6 +206,17 @@ fn collect_aliases_formatted(
     items.sort_unstable_by_key(|(k, _, _)| *k);
 
     for (k, v, kind) in items {
+        if k.contains(&b'=') {
+            write_stderr(
+                world,
+                "alias",
+                &format!(
+                    "invalid alias '{}' encountered while printing aliases",
+                    String::from_utf8_lossy(k)
+                ),
+            );
+            continue;
+        }
         format_alias_line(k, v, kind, reusable, out);
     }
 }

@@ -189,38 +189,57 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .map(|(&id, e)| (id, e.pids.clone()))
             .collect();
         for (id, jpids) in pids {
-            let last = jpids
-                .into_iter()
-                .fold(ExitStatus::SUCCESS, |_, pid| wait_one(world, pid));
+            let last = jpids.into_iter().fold(ExitStatus::SUCCESS, |_, pid| {
+                wait_one(world, pid).unwrap_or(ExitStatus::NOT_FOUND)
+            });
             state.jobs.update_state(id, JobState::Done(last));
         }
         let _ = state.jobs.reap_done();
         return Ok(ExitStatus::SUCCESS);
     }
 
+    let posix_builtins = state.extra_option("posixbuiltins", false);
     let mut last_status = ExitStatus::SUCCESS;
     for arg in args {
-        if arg.as_bytes().starts_with(b"%") {
-            let Some(id) = resolve_jobs_spec(state, arg.as_bytes()) else {
-                return Ok(ExitStatus::NOT_FOUND);
+        let raw = arg.as_bytes();
+        if raw.starts_with(b"%") {
+            let Some(id) = resolve_jobs_spec(state, raw) else {
+                if !posix_builtins {
+                    emit_missing_job_warning(world, raw);
+                }
+                last_status = ExitStatus::NOT_FOUND;
+                continue;
             };
             let Some(entry) = state.jobs.get(id).cloned() else {
-                return Ok(ExitStatus::NOT_FOUND);
+                if !posix_builtins {
+                    emit_missing_job_warning(world, raw);
+                }
+                last_status = ExitStatus::NOT_FOUND;
+                continue;
             };
             last_status = match entry.state {
                 JobState::Done(st) => st,
-                _ => entry
-                    .pids
-                    .into_iter()
-                    .fold(last_status, |_, pid| wait_one(world, pid)),
+                _ => entry.pids.into_iter().fold(last_status, |_, pid| {
+                    wait_one(world, pid).unwrap_or(ExitStatus::NOT_FOUND)
+                }),
             };
             state.jobs.update_state(id, JobState::Done(last_status));
             state.jobs.remove(id);
-        } else if let Some(pid_num) =
-            parse_int_arg(arg.as_bytes()).and_then(|n| i32::try_from(n).ok())
-        {
+        } else if let Some(pid_num) = parse_int_arg(raw).and_then(|n| i32::try_from(n).ok()) {
             let pid = Pid(pid_num);
-            last_status = wait_one(world, pid);
+            match wait_one(world, pid) {
+                Some(st) => last_status = st,
+                None => {
+                    if !posix_builtins {
+                        write_stderr(
+                            world,
+                            "wait",
+                            &format!("pid {pid_num} is not a child of this shell"),
+                        );
+                    }
+                    last_status = ExitStatus::NOT_FOUND;
+                }
+            }
             if let Some(id) = state.jobs.find_by_pid(pid).map(|e| e.id) {
                 state.jobs.update_state(id, JobState::Done(last_status));
                 state.jobs.remove(id);
@@ -229,7 +248,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             write_stderr(
                 world,
                 "wait",
-                &format!("invalid pid: {}", String::from_utf8_lossy(arg.as_bytes())),
+                &format!("invalid pid: {}", String::from_utf8_lossy(raw)),
             );
             return Ok(ExitStatus::FAILURE);
         }
@@ -237,15 +256,25 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     Ok(last_status)
 }
 
-fn wait_one<W: OsWorld>(world: &mut W, pid: Pid) -> ExitStatus {
+fn emit_missing_job_warning<W: OsWorld>(world: &mut W, raw: &[u8]) {
+    let s = String::from_utf8_lossy(raw);
+    let rest = s.strip_prefix('%').unwrap_or(&s);
+    if matches!(rest, "" | "%" | "+" | "-") || rest.chars().all(|c| c.is_ascii_digit()) {
+        write_stderr(world, "wait", &format!("{s}: no such job"));
+    } else {
+        write_stderr(world, "wait", &format!("job not found: {rest}"));
+    }
+}
+
+fn wait_one<W: OsWorld>(world: &mut W, pid: Pid) -> Option<ExitStatus> {
     loop {
         match world.wait_pid(pid, WaitOpts::default()) {
-            Ok(WaitStatus::Exited(st)) => return st,
-            Ok(WaitStatus::Signaled(sig)) => return ExitStatus::from_signal(sig),
-            Ok(WaitStatus::Stopped(sig)) => return ExitStatus::from_signal(sig),
+            Ok(WaitStatus::Exited(st)) => return Some(st),
+            Ok(WaitStatus::Signaled(sig)) => return Some(ExitStatus::from_signal(sig)),
+            Ok(WaitStatus::Stopped(sig)) => return Some(ExitStatus::from_signal(sig)),
             Ok(WaitStatus::Running) => continue,
             Err(err) if err.is_interrupted() => continue,
-            Err(_) => return ExitStatus::NOT_FOUND,
+            Err(_) => return None,
         }
     }
 }

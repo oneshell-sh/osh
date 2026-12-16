@@ -87,7 +87,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let path_override = use_default_path.then_some(b"/usr/bin:/bin".as_slice());
+    let path_override = use_default_path.then_some(b"/bin:/usr/bin".as_slice());
 
     if describe_short || describe_long {
         let mut status = ExitStatus::SUCCESS;
@@ -154,7 +154,10 @@ fn describe_command_v<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, line.as_bytes())?;
         return Ok(true);
     }
-    if is_known_builtin(name) {
+    if is_known_builtin(name)
+        && state.modules.is_builtin_enabled(name)
+        && !state.disabled_builtins.contains(name)
+    {
         let line = if verbose {
             format!("{} is a shell builtin\n", String::from_utf8_lossy(name))
         } else {
@@ -196,7 +199,10 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     let Some(name) = args.first() else {
         return Ok(ExitStatus::SUCCESS);
     };
-    if !is_known_builtin(name.as_bytes()) {
+    if !is_known_builtin(name.as_bytes())
+        || !state.modules.is_builtin_enabled(name.as_bytes())
+        || state.disabled_builtins.contains(name.as_bytes())
+    {
         write_stderr(
             world,
             "builtin",
@@ -493,7 +499,9 @@ fn run_whence<W: OsWorld>(
                 if kind_only {
                     out.extend_from_slice(format!("{name_s}: function\n").as_bytes());
                 } else if csh || show_func {
-                    crate::vars::format::format_function_entry(raw, entry, tab_spaces, &mut out);
+                    crate::vars::format::format_function_entry(
+                        raw, entry, tab_spaces, state, &mut out,
+                    );
                 } else if verbose {
                     if let Some(ref sf) = entry.source_file {
                         out.extend_from_slice(
@@ -513,9 +521,43 @@ fn run_whence<W: OsWorld>(
                 if !all {
                     continue;
                 }
+            } else if let Some(sym) = state.interner.lookup(raw)
+                && let Some(aspec) = state.autoloads.get(sym)
+            {
+                found = true;
+                if kind_only {
+                    out.extend_from_slice(format!("{name_s}: function\n").as_bytes());
+                } else if csh || show_func {
+                    crate::vars::format::format_autoload_entry(
+                        raw, aspec, tab_spaces, state, &mut out,
+                    );
+                } else if verbose {
+                    if let Some(ref ep) = aspec.explicit_path {
+                        out.extend_from_slice(
+                            format!(
+                                "{name_s} is an autoload shell function from {}\n",
+                                String::from_utf8_lossy(ep.as_bytes())
+                            )
+                            .as_bytes(),
+                        );
+                    } else {
+                        out.extend_from_slice(
+                            format!("{name_s} is an autoload shell function\n").as_bytes(),
+                        );
+                    }
+                } else {
+                    out.extend_from_slice(raw);
+                    out.push(b'\n');
+                }
+                if !all {
+                    continue;
+                }
             }
 
-            if is_known_builtin(raw) {
+            if is_known_builtin(raw)
+                && state.modules.is_builtin_enabled(raw)
+                && !state.disabled_builtins.contains(raw)
+            {
                 found = true;
                 if kind_only {
                     out.extend_from_slice(format!("{name_s}: builtin\n").as_bytes());
@@ -565,6 +607,35 @@ fn run_whence<W: OsWorld>(
                 out.extend_from_slice(p.as_bytes());
                 out.extend_from_slice(&symlink_suffix);
                 out.push(b'\n');
+            }
+        }
+
+        if !found
+            && !path_only
+            && let Some(dot) = raw.iter().rposition(|&b| b == b'.')
+            && dot + 1 < raw.len()
+        {
+            let suffix = &raw[dot + 1..];
+            if let Some(sym) = state.interner.lookup(suffix)
+                && let Some(val) = state.aliases.get_suffix(sym)
+            {
+                found = true;
+                let suf_s = String::from_utf8_lossy(suffix);
+                let val_s = String::from_utf8_lossy(val.as_bytes());
+                if kind_only {
+                    out.extend_from_slice(format!("{suf_s}: suffix alias\n").as_bytes());
+                } else if csh {
+                    out.extend_from_slice(
+                        format!("{suf_s}: suffix aliased to {val_s}\n").as_bytes(),
+                    );
+                } else if verbose {
+                    out.extend_from_slice(
+                        format!("{suf_s} is a suffix alias for {val_s}\n").as_bytes(),
+                    );
+                } else {
+                    out.extend_from_slice(val.as_bytes());
+                    out.push(b'\n');
+                }
             }
         }
 

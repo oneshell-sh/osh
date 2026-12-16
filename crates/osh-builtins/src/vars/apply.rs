@@ -1,15 +1,47 @@
 //! Helpers for `typeset` option parsing, subscript assignment, and slot flag updates.
 
-use osh_core::{ArrayBase, ExitStatus, SmallBytes, Symbol};
+use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
-use osh_vm::VmError;
+use osh_vm::{EvalHost, VmError};
+use rustc_hash::FxHashMap;
 
-use super::TypesetOpts;
-use super::format::collect_visible_slots;
-use crate::util::{parse_int_arg, write_stderr};
+use super::format::{
+    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, collect_visible_slots, encode_float_fmt,
+    encode_int_base, format_var_assign_only,
+};
+use super::tied::{ensure_special_tied_initialized, special_tied_peer};
+use crate::util::{eval_arith_int_arg, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+
+#[derive(Default)]
+pub(super) struct TypesetOpts {
+    pub(super) add_flags: VarFlags,
+    pub(super) remove_flags: VarFlags,
+    pub(super) int_base: Option<u8>,
+    pub(super) float_fixed: Option<bool>,
+    pub(super) float_prec: Option<u8>,
+    pub(super) justify_width: Option<u16>,
+    pub(super) global_flag: Option<bool>,
+    pub(super) force_local: bool,
+    pub(super) has_attr_flags: bool,
+    pub(super) array: bool,
+    pub(super) assoc: bool,
+    pub(super) tied: bool,
+    pub(super) untie_error: bool,
+    pub(super) nameref: bool,
+    pub(super) print_mode: bool,
+    pub(super) print_one_per_line: bool,
+    pub(super) functions: bool,
+    pub(super) functions_names_only: bool,
+    pub(super) func_tab_spaces: Option<usize>,
+    pub(super) func_trace: Option<bool>,
+    pub(super) func_trace_local: Option<bool>,
+    pub(super) pattern_mode: bool,
+    pub(super) pattern_plus: bool,
+    pub(super) unexport: bool,
+}
 
 /// Global frame index inside `ScopeStack::frames` (`Universal = 0`, `Global = 1`).
 pub(super) const GLOBAL_FRAME_IDX: usize = 1;
@@ -275,5 +307,319 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
             status = ExitStatus::FAILURE;
         }
     }
+    Ok(status)
+}
+
+pub(super) fn apply_typeset_args<W: OsWorld>(
+    cmd_name: &str,
+    rest: &[SmallBytes],
+    opts: &TypesetOpts,
+    make_local: bool,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let typeset_to_unset = state.extra_option("typesettounset", false);
+    let typeset_silent = state.extra_option("typesetsilent", false);
+    let mut status = ExitStatus::SUCCESS;
+
+    for arg in rest {
+        let (name_b, val_opt) = split_name_val(arg.as_bytes());
+        if let Some(lb) = name_b.iter().position(|&b| b == b'[')
+            && name_b.ends_with(b"]")
+            && is_valid_ident(&name_b[..lb])
+        {
+            if !apply_typeset_subscript(
+                cmd_name,
+                &name_b[..lb],
+                &name_b[lb + 1..name_b.len() - 1],
+                val_opt.unwrap_or(b""),
+                make_local,
+                state,
+                world,
+            )? {
+                status = ExitStatus::FAILURE;
+            }
+            continue;
+        }
+        if !is_valid_ident(name_b) {
+            write_stderr(
+                world,
+                cmd_name,
+                &format!("not valid identifier: {}", String::from_utf8_lossy(name_b)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+
+        if !make_local && !opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
+            ensure_special_tied_initialized(state, name_b);
+        }
+
+        let sym = state.intern(name_b);
+
+        if opts.nameref {
+            if let Some(target_b) = val_opt {
+                let target = state.intern(target_b);
+                state.scopes.declare_nameref(sym, target, opts.add_flags);
+            }
+            continue;
+        }
+
+        if val_opt.is_none()
+            && !opts.has_attr_flags
+            && opts.add_flags.is_empty()
+            && opts.remove_flags.is_empty()
+            && opts.global_flag.is_none()
+            && !make_local
+            && !typeset_silent
+            && matches!(cmd_name, "typeset" | "declare")
+            && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        {
+            let mut out = Vec::new();
+            format_var_assign_only(state, name_b, slot, &mut out);
+            write_all_fd(world, Fd::STDOUT, &out)?;
+            continue;
+        }
+
+        let existing_in_target = if make_local {
+            let tf = local_frame_idx(state);
+            state.scopes.frames[tf].find_slot(sym).and_then(|si| {
+                match &state.scopes.frames[tf].slots[si] {
+                    ScopeCell::Slot(s) => Some(s),
+                    _ => None,
+                }
+            })
+        } else {
+            state.scopes.get(sym, state.policy.scope_mode)
+        };
+        let existing_is_assoc = existing_in_target.is_some_and(|s| {
+            s.flags.contains(VarFlags::ASSOC) || matches!(s.value, Some(Value::AssocArray(_)))
+        });
+        let existing_is_arr = existing_in_target.is_some_and(|s| {
+            s.flags.contains(VarFlags::ARRAY)
+                || matches!(s.value, Some(Value::DenseArray(_) | Value::SparseArray(_)))
+        });
+        let existing_is_private =
+            existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
+
+        if make_local
+            && existing_is_private
+            && !opts.add_flags.contains(VarFlags::PRIVATE)
+            && (((existing_is_arr || existing_is_assoc)
+                && !opts.array
+                && !opts.assoc
+                && val_opt.is_some())
+                || (opts.array && !existing_is_arr)
+                || (opts.assoc && !existing_is_assoc))
+        {
+            write_stderr(
+                world,
+                cmd_name,
+                &format!(
+                    "{}: inconsistent type for assignment",
+                    String::from_utf8_lossy(name_b)
+                ),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+
+        let is_local_special_arr = make_local
+            && !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
+            && !opts.assoc
+            && !opts
+                .add_flags
+                .intersects(VarFlags::INTEGER | VarFlags::FLOAT)
+            && matches!(special_tied_peer(name_b), Some((_, false)));
+
+        let initial_val = match val_opt {
+            Some(v) => Some(if opts.assoc {
+                Value::AssocArray(FxHashMap::default())
+            } else if opts.array || is_local_special_arr {
+                if is_local_special_arr && v.is_empty() {
+                    Value::DenseArray(Vec::new())
+                } else {
+                    Value::DenseArray(vec![SmallBytes::from_slice(v)])
+                }
+            } else if opts.add_flags.contains(VarFlags::INTEGER) {
+                let n = if let Some(simple) = parse_int_arg(v) {
+                    simple
+                } else {
+                    eval_arith_int_arg(v, state, world, host)?
+                        .unwrap_or_else(|| Value::Scalar(SmallBytes::from_slice(v)).to_int())
+                };
+                Value::Integer(n)
+            } else if opts.add_flags.contains(VarFlags::FLOAT) {
+                Value::Float(Value::Scalar(SmallBytes::from_slice(v)).to_float())
+            } else {
+                Value::Scalar(SmallBytes::from_slice(v))
+            }),
+            None => {
+                if opts.assoc {
+                    if existing_is_assoc || typeset_to_unset {
+                        None
+                    } else {
+                        Some(Value::AssocArray(FxHashMap::default()))
+                    }
+                } else if opts.array {
+                    if existing_is_arr || typeset_to_unset {
+                        None
+                    } else {
+                        Some(Value::DenseArray(Vec::new()))
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if make_local {
+            let target_frame = local_frame_idx(state);
+            let exists_in_local = state.scopes.frames[target_frame].find_slot(sym).is_some();
+            let val_to_set = match initial_val {
+                Some(v) => Some(v),
+                None if exists_in_local => None,
+                None if typeset_to_unset => None,
+                None if name_b == b"OPTIND" => Some(Value::Integer(1)),
+                None if opts.add_flags.contains(VarFlags::INTEGER) => Some(Value::Integer(0)),
+                None if opts.add_flags.contains(VarFlags::FLOAT) => Some(Value::Float(0.0)),
+                None if is_local_special_arr => Some(Value::DenseArray(Vec::new())),
+                None => Some(Value::Scalar(SmallBytes::empty())),
+            };
+            let mut effective_add = match opts.int_base {
+                Some(b) => opts.add_flags | encode_int_base(b),
+                None => opts.add_flags,
+            };
+            if is_local_special_arr {
+                effective_add |= VarFlags::ARRAY;
+            }
+            if let Some(fixed) = opts.float_fixed {
+                effective_add |= encode_float_fmt(fixed, opts.float_prec);
+            }
+            if exists_in_local && val_to_set.is_none() && (existing_is_assoc || existing_is_arr) {
+                if let Err(err) = update_slot_flags(
+                    state,
+                    sym,
+                    effective_add,
+                    opts.remove_flags,
+                    opts.justify_width,
+                    true,
+                ) {
+                    write_stderr(world, cmd_name, &err.to_string());
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
+            } else {
+                if let Err(err) = state.scopes.declare_local(sym, val_to_set, effective_add) {
+                    write_stderr(world, cmd_name, &err.to_string());
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
+                if opts.int_base.is_some()
+                    || opts.float_fixed.is_some()
+                    || opts.justify_width.is_some()
+                    || !opts.remove_flags.is_empty()
+                    || opts.add_flags.contains(VarFlags::UNIQUE)
+                {
+                    let mut clear = opts.remove_flags;
+                    if opts.int_base.is_some() {
+                        clear |= VarFlags::from_bits_retain(INT_BASE_MASK);
+                    }
+                    if opts.float_fixed.is_some() {
+                        clear |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
+                    }
+                    if opts.float_prec.is_some() {
+                        clear |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
+                    }
+                    let mut add_b = opts.int_base.map_or(VarFlags::empty(), encode_int_base);
+                    if let Some(fixed) = opts.float_fixed {
+                        add_b |= encode_float_fmt(fixed, opts.float_prec);
+                    }
+                    let _ = update_slot_flags(state, sym, add_b, clear, opts.justify_width, true);
+                }
+            }
+        } else {
+            let mode = state.policy.scope_mode;
+            let already_exists = state.scopes.get(sym, mode).is_some();
+            let is_global_explicit = opts.global_flag == Some(true);
+            if let Some(val) = initial_val {
+                let policy = state.policy.clone();
+                let scope = if is_global_explicit {
+                    AssignScope::Global
+                } else {
+                    AssignScope::Default
+                };
+                if let Err(err) = state.scopes.set_var(sym, val, scope, &policy) {
+                    write_stderr(world, cmd_name, &err.to_string());
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
+            } else if !already_exists {
+                let default_val = if typeset_to_unset {
+                    None
+                } else if opts.add_flags.contains(VarFlags::INTEGER) {
+                    Some(Value::Integer(0))
+                } else if opts.add_flags.contains(VarFlags::FLOAT) {
+                    Some(Value::Float(0.0))
+                } else if opts.add_flags.contains(VarFlags::READONLY)
+                    && state.extra_option("posixbuiltins", false)
+                {
+                    None
+                } else {
+                    Some(Value::Scalar(SmallBytes::empty()))
+                };
+                if let Some(v) = default_val {
+                    let policy = state.policy.clone();
+                    let _ = state.scopes.set_var(sym, v, AssignScope::Global, &policy);
+                } else {
+                    let slot = VarSlot::new(sym, None, opts.add_flags);
+                    state.scopes.frames[GLOBAL_FRAME_IDX]
+                        .slots
+                        .push(ScopeCell::Slot(slot));
+                    state.scopes.frames[GLOBAL_FRAME_IDX].index = None;
+                    state.scopes.frames[GLOBAL_FRAME_IDX].ensure_index();
+                }
+            }
+            let mut effective_add = match opts.int_base {
+                Some(b) => opts.add_flags | encode_int_base(b),
+                None => opts.add_flags,
+            };
+            if let Some(fixed) = opts.float_fixed {
+                effective_add |= encode_float_fmt(fixed, opts.float_prec);
+            }
+            let mut effective_remove = opts.remove_flags;
+            if opts.int_base.is_some() {
+                effective_remove |= VarFlags::from_bits_retain(INT_BASE_MASK);
+            }
+            if opts.float_fixed.is_some() {
+                effective_remove |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
+            }
+            if opts.float_prec.is_some() {
+                effective_remove |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
+            }
+            if (!effective_add.is_empty()
+                || !effective_remove.is_empty()
+                || opts.justify_width.is_some())
+                && let Err(err) = update_slot_flags(
+                    state,
+                    sym,
+                    effective_add,
+                    effective_remove,
+                    opts.justify_width,
+                    false,
+                )
+            {
+                write_stderr(world, cmd_name, &err.to_string());
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+        }
+
+        if name_b == b"PATH" {
+            state.path_cache.clear();
+        }
+    }
+
     Ok(status)
 }

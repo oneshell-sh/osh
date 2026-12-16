@@ -87,6 +87,7 @@ pub(crate) const ALL_BUILTIN_NAMES: &[&[u8]] = &[
     b"jobs",
     b"kill",
     b"let",
+    b"limit",
     b"local",
     b"popd",
     b"print",
@@ -118,6 +119,7 @@ pub(crate) const ALL_BUILTIN_NAMES: &[&[u8]] = &[
     b"unalias",
     b"unfunction",
     b"unhash",
+    b"unlimit",
     b"unset",
     b"unsetopt",
     b"vared",
@@ -145,7 +147,7 @@ struct StaticTable<W: OsWorld>(PhantomData<W>);
 
 impl<W: OsWorld> StaticTable<W> {
     /// Sorted static dispatch table stored in `.rodata` (zero heap allocation at startup).
-    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 101] = [
+    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 103] = [
         (b".", control::builtin_dot),
         (b":", control::builtin_colon),
         (b"[", control::builtin_bracket),
@@ -195,6 +197,7 @@ impl<W: OsWorld> StaticTable<W> {
         (b"jobs", system::builtin_jobs),
         (b"kill", system::builtin_kill),
         (b"let", control::builtin_let),
+        (b"limit", modules::builtin_limit),
         (b"local", vars::builtin_local),
         (b"popd", system::builtin_popd),
         (b"print", io::builtin_print),
@@ -226,6 +229,7 @@ impl<W: OsWorld> StaticTable<W> {
         (b"unalias", control::builtin_unalias),
         (b"unfunction", vars::builtin_unfunction),
         (b"unhash", system::builtin_unhash),
+        (b"unlimit", modules::builtin_unlimit),
         (b"unset", vars::builtin_unset),
         (b"unsetopt", vars::builtin_unsetopt),
         (b"vared", modules::builtin_vared),

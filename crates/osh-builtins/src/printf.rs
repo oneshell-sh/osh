@@ -329,24 +329,21 @@ fn format_arg<W: OsWorld>(
     };
     match spec.conv {
         b's' => {
-            let slice = match spec.precision {
-                Some(p) if p < raw.len() => &raw[..p],
-                _ => raw,
-            };
-            pad_bytes(slice, spec.width, spec.left, b' ', out);
+            let multibyte = state.extra_option("multibyte", true);
+            let utf8 = crate::util::is_utf8_locale(state);
+            format_string_spec(raw, spec, multibyte, utf8, out);
         }
         b'b' => {
             let mut expanded = Vec::with_capacity(raw.len());
             let stop = unescape_bytes(raw, &mut expanded, false);
-            let slice = match spec.precision {
-                Some(p) if p < expanded.len() => &expanded[..p],
-                _ => &expanded,
-            };
-            pad_bytes(slice, spec.width, spec.left, b' ', out);
+            let multibyte = state.extra_option("multibyte", true);
+            let utf8 = crate::util::is_utf8_locale(state);
+            format_string_spec(&expanded, spec, multibyte, utf8, out);
             return Ok(stop);
         }
         b'q' => {
-            let quoted = quote_printf_q(raw);
+            let utf8 = crate::util::is_utf8_locale(state);
+            let quoted = quote_printf_q(raw, utf8);
             pad_bytes(&quoted, spec.width, spec.left, b' ', out);
         }
         b'c' => {
@@ -545,6 +542,72 @@ fn format_zero_padded_signed(prefix: &str, body: &str, width: Option<usize>, out
         }
     }
     out.extend_from_slice(body.as_bytes());
+}
+
+fn format_string_spec(raw: &[u8], spec: &FmtSpec, multibyte: bool, utf8: bool, out: &mut Vec<u8>) {
+    if !multibyte {
+        let slice = match spec.precision {
+            Some(p) if p < raw.len() => &raw[..p],
+            _ => raw,
+        };
+        pad_bytes(slice, spec.width, spec.left, b' ', out);
+        return;
+    }
+    if utf8 {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            let truncated = match spec.precision {
+                Some(p) => match s.char_indices().nth(p) {
+                    Some((byte_idx, _)) => &s[..byte_idx],
+                    None => s,
+                },
+                None => s,
+            };
+            let disp_len = truncated.chars().count();
+            pad_with_len(
+                truncated.as_bytes(),
+                disp_len,
+                spec.width,
+                spec.left,
+                b' ',
+                out,
+            );
+            return;
+        }
+    } else if let Some(p) = spec.precision {
+        // In C/POSIX locale with MULTIBYTE on, any non-ASCII byte before precision `p` fails
+        // multibyte decoding, matching Zsh's fallback of printing the untruncated string.
+        let check_end = p.min(raw.len());
+        if raw[..check_end].iter().all(|&b| b < 0x80) {
+            pad_bytes(&raw[..check_end], spec.width, spec.left, b' ', out);
+        } else {
+            pad_bytes(raw, spec.width, spec.left, b' ', out);
+        }
+        return;
+    }
+    pad_bytes(raw, spec.width, spec.left, b' ', out);
+}
+
+fn pad_with_len(
+    data: &[u8],
+    disp_len: usize,
+    width: Option<usize>,
+    left: bool,
+    pad: u8,
+    out: &mut Vec<u8>,
+) {
+    let w = width.unwrap_or(0);
+    if w <= disp_len {
+        out.extend_from_slice(data);
+        return;
+    }
+    let diff = w - disp_len;
+    if left {
+        out.extend_from_slice(data);
+        out.resize(out.len() + diff, b' ');
+    } else {
+        out.resize(out.len() + diff, pad);
+        out.extend_from_slice(data);
+    }
 }
 
 fn pad_bytes(data: &[u8], width: Option<usize>, left: bool, pad: u8, out: &mut Vec<u8>) {

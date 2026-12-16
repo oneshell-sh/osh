@@ -1,16 +1,18 @@
 //! Shell function listing, tracing, copying, and formatting helpers for `typeset -f` / `functions`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{FunctionEntry, ShellState};
+use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+pub(crate) use super::func_format::{format_autoload_entry, format_function_entry};
 use crate::util::{write_all_fd, write_stderr};
 
 pub(super) fn list_functions<W: OsWorld>(
     names: &[SmallBytes],
     names_only: bool,
     pattern_mode: bool,
+    tab_spaces: Option<usize>,
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
@@ -66,10 +68,19 @@ pub(super) fn list_functions<W: OsWorld>(
         } else if let Some(sym) = state.interner.lookup(n)
             && let Some(entry) = state.functions.get(sym)
         {
-            format_function_entry(n, entry, None, &mut out);
+            format_function_entry(n, entry, tab_spaces, state, &mut out);
+        } else if let Some(sym) = state.interner.lookup(n)
+            && let Some(spec) = state.autoloads.get(sym)
+        {
+            format_autoload_entry(n, spec, tab_spaces, state, &mut out);
         } else {
-            out.extend_from_slice(n);
-            out.extend_from_slice(b" () {\n\t# undefined\n\tbuiltin autoload -X\n}\n");
+            format_autoload_entry(
+                n,
+                &osh_state::AutoloadSpec::default(),
+                tab_spaces,
+                state,
+                &mut out,
+            );
         }
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
@@ -171,58 +182,13 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
                 .functions_mut()
                 .set_trace(dst_sym, entry.traced, entry.trace_local);
         }
+        if let Some(ref sticky) = entry.sticky_emulation {
+            let _ = state
+                .functions_mut()
+                .set_sticky_emulation(dst_sym, Some((**sticky).clone()));
+        }
         return Ok(ExitStatus::SUCCESS);
     }
     write_stderr(world, "functions", "no such function");
     Ok(ExitStatus::FAILURE)
-}
-
-/// Formats a shell function definition for `functions`, `typeset -f`, and `which`.
-pub(crate) fn format_function_entry(
-    name: &[u8],
-    entry: &FunctionEntry,
-    tab_spaces: Option<usize>,
-    out: &mut Vec<u8>,
-) {
-    let indent_str: String = match tab_spaces {
-        Some(n) => " ".repeat(n),
-        None => "\t".to_owned(),
-    };
-    let indent = indent_str.as_bytes();
-    out.extend_from_slice(name);
-    out.extend_from_slice(b" () {\n");
-    if entry.traced {
-        out.extend_from_slice(indent);
-        out.extend_from_slice(b"# traced\n");
-    }
-    if let Some(ref src) = entry.source_text {
-        let trimmed = src.trim();
-        let body = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            trimmed[1..trimmed.len() - 1].trim()
-        } else {
-            trimmed
-        };
-        if !body.is_empty() {
-            let lines: Vec<&str> = body.lines().collect();
-            let single = lines.len() == 1;
-            for line in lines {
-                let l = line.trim();
-                if l.is_empty() {
-                    continue;
-                }
-                let l = if single {
-                    l.strip_suffix(';').map(str::trim_end).unwrap_or(l)
-                } else {
-                    l
-                };
-                out.extend_from_slice(indent);
-                out.extend_from_slice(l.as_bytes());
-                out.push(b'\n');
-            }
-        }
-    } else {
-        out.extend_from_slice(indent);
-        out.extend_from_slice(b"# function\n");
-    }
-    out.extend_from_slice(b"}\n");
 }

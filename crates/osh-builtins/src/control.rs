@@ -536,6 +536,9 @@ pub(crate) fn builtin_let<W: OsWorld>(
         snippet.extend_from_slice(expr.as_bytes());
         snippet.extend_from_slice(b" ))");
         last = host.eval_bytes(state, world, dialect, &snippet)?;
+        if !last.is_success() {
+            last = ExitStatus::FAILURE;
+        }
     }
     Ok(last)
 }

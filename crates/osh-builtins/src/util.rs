@@ -4,6 +4,11 @@ use osh_core::{Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::{OsWorld, SysError};
 
+/// POSIX `EBADF` errno value (Bad file descriptor).
+pub(crate) const ERRNO_EBADF: i32 = 9;
+/// POSIX `EPIPE` errno value (Broken pipe).
+pub(crate) const ERRNO_EPIPE: i32 = 32;
+
 /// Writes every byte in `buf` to `fd`, retrying on `EINTR`.
 pub(crate) fn write_all_fd<W: OsWorld>(
     world: &mut W,
@@ -30,6 +35,27 @@ pub(crate) fn write_stderr<W: OsWorld>(world: &mut W, cmd: &str, msg: &str) {
     buf.extend_from_slice(msg.as_bytes());
     buf.push(b'\n');
     let _ = write_all_fd(world, Fd::STDERR, &buf);
+}
+
+/// Returns `true` when `MULTIBYTE` is enabled and the effective locale (`LC_ALL` > `LC_CTYPE` >
+/// `LANG`) is UTF-8 rather than `C`/`POSIX`.
+#[must_use]
+pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
+    if !state.extra_option("multibyte", true) {
+        return false;
+    }
+    for var in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
+        if let Some(val) = get_var_scalar(state, var)
+            && !val.is_empty()
+        {
+            let lower = String::from_utf8_lossy(val.as_bytes()).to_ascii_lowercase();
+            if lower == "c" || lower == "posix" {
+                return false;
+            }
+            return lower.contains("utf-8") || lower.contains("utf8");
+        }
+    }
+    true
 }
 
 /// Returns `true` when `bytes` is a valid ASCII shell identifier (`[A-Za-z_][A-Za-z0-9_]*`).

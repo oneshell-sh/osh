@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SemanticsPolicy, SmallBytes, SyntaxOptions};
-use osh_state::ShellState;
+use osh_core::{
+    ArrayBase, DialectId, ExitStatus, Fd, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
+};
+use osh_state::{EmulationMode, ShellState, StickyEmulation, ZshOption};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
+use rustc_hash::FxHashMap;
 
 use crate::util::{write_all_fd, write_stderr};
 
@@ -31,6 +34,15 @@ impl EmulMode {
         match self {
             Self::Zsh | Self::Csh => DialectId::Zsh,
             Self::Sh | Self::Ksh => DialectId::Posix,
+        }
+    }
+
+    const fn to_state_mode(self) -> EmulationMode {
+        match self {
+            Self::Zsh => EmulationMode::Zsh,
+            Self::Sh => EmulationMode::Sh,
+            Self::Ksh => EmulationMode::Ksh,
+            Self::Csh => EmulationMode::Csh,
         }
     }
 
@@ -160,18 +172,42 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
 
     if let Some(code) = eval_code {
         let target = parsed_mode.unwrap_or_else(|| current_emulation_mode(state));
+        let sticky = build_sticky_profile(target, reset_all, &extra_opts);
+        let before_ids: FxHashMap<Symbol, u64> = state
+            .functions
+            .iter()
+            .map(|(&sym, entry)| (sym, entry.id))
+            .collect();
         let saved_policy = Arc::clone(&state.policy);
         let saved_syntax = state.syntax;
         let saved_extra = state.extra_options.clone();
         let saved_prompt_subst = state.prompt_subst;
         let saved_no_exec = state.no_exec;
+        let saved_sticky = state.active_sticky.replace(Box::new(sticky.clone()));
         apply_emulation(state, target, false, reset_all, &extra_opts);
         let res = host.eval_bytes(state, world, target.dialect(), code.as_bytes());
+        state.active_sticky = saved_sticky;
         state.policy = saved_policy;
         state.syntax = saved_syntax;
         state.extra_options = saved_extra;
         state.prompt_subst = saved_prompt_subst;
         state.no_exec = saved_no_exec;
+
+        // Attach the sticky emulation profile to every function newly defined or redefined
+        // during `emulate <mode> -c`.
+        let defined_syms: Vec<Symbol> = state
+            .functions
+            .iter()
+            .filter_map(|(&sym, entry)| {
+                let prev = before_ids.get(&sym).copied();
+                (prev != Some(entry.id) && entry.sticky_emulation.is_none()).then_some(sym)
+            })
+            .collect();
+        for sym in defined_syms {
+            let _ = state
+                .functions_mut()
+                .set_sticky_emulation(sym, Some(sticky.clone()));
+        }
         return res;
     }
 
@@ -286,5 +322,73 @@ fn apply_emulation(
     for (opt, on) in extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());
         let _ = state.set_zsh_option(&name, *on);
+    }
+}
+
+fn build_sticky_profile(
+    target: EmulMode,
+    reset_all: bool,
+    extra_opts: &[(SmallBytes, bool)],
+) -> StickyEmulation {
+    let mut map: FxHashMap<&'static str, bool> = FxHashMap::default();
+    for (opt, on) in extra_opts {
+        let name = String::from_utf8_lossy(opt.as_bytes());
+        if let Some(resolved) = ShellState::resolve_option(&name) {
+            let canon = canonical_zsh_option_name(resolved.option);
+            let effective = if resolved.negated { !*on } else { *on };
+            map.insert(canon, effective);
+        }
+    }
+    let mut option_overrides: Vec<(SmallBytes, bool)> = map
+        .into_iter()
+        .map(|(k, v)| (SmallBytes::from(k), v))
+        .collect();
+    option_overrides.sort_by(|a, b| a.0.cmp(&b.0));
+    StickyEmulation {
+        mode: target.to_state_mode(),
+        dialect: target.dialect(),
+        reset_all,
+        option_overrides,
+    }
+}
+
+const fn canonical_zsh_option_name(opt: ZshOption) -> &'static str {
+    match opt {
+        ZshOption::ShWordSplit => "shwordsplit",
+        ZshOption::GlobSubst => "globsubst",
+        ZshOption::NoMatch => "nomatch",
+        ZshOption::NullGlob => "nullglob",
+        ZshOption::GlobDots => "globdots",
+        ZshOption::GlobStar => "globstarshort",
+        ZshOption::CaseGlob => "caseglob",
+        ZshOption::KshArrays => "ksharrays",
+        ZshOption::KshGlob => "kshglob",
+        ZshOption::LocalOptions => "localoptions",
+        ZshOption::LocalTraps => "localtraps",
+        ZshOption::Multios => "multios",
+        ZshOption::ExtendedGlob => "extendedglob",
+        ZshOption::RcQuotes => "rcquotes",
+        ZshOption::ShortLoops => "shortloops",
+        ZshOption::InteractiveComments => "interactivecomments",
+        ZshOption::IgnoreBraces => "ignorebraces",
+        ZshOption::ErrExit => "errexit",
+        ZshOption::Unset => "unset",
+        ZshOption::PipeFail => "pipefail",
+        ZshOption::Clobber => "clobber",
+        ZshOption::RcExpandParam => "rcexpandparam",
+        ZshOption::PromptSubst => "promptsubst",
+        ZshOption::ShNullCmd => "shnullcmd",
+        ZshOption::Aliases => "aliases",
+        ZshOption::ShGlob => "shglob",
+        ZshOption::PosixAliases => "posixaliases",
+        ZshOption::PosixStrings => "posixstrings",
+        ZshOption::AliasFuncDef => "aliasfuncdef",
+        ZshOption::IgnoreCloseBraces => "ignoreclosebraces",
+        ZshOption::CshJunkieLoops => "cshjunkieloops",
+        ZshOption::CshJunkieQuotes => "cshjunkiequotes",
+        ZshOption::ShortRepeat => "shortrepeat",
+        ZshOption::KshTypeset => "kshtypeset",
+        ZshOption::Exec => "exec",
+        ZshOption::Extended(s) => s,
     }
 }

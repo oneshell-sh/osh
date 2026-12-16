@@ -17,7 +17,17 @@ pub(crate) fn builtin_unset<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut funcs = false;
+    run_unset("unset", args, false, state, world)
+}
+
+fn run_unset<W: OsWorld>(
+    cmd_name: &str,
+    args: &[SmallBytes],
+    default_funcs: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut funcs = default_funcs;
     let mut pattern_mode = false;
     let mut idx = 0usize;
 
@@ -38,7 +48,7 @@ pub(crate) fn builtin_unset<W: OsWorld>(
                 _ => {
                     write_stderr(
                         world,
-                        "unset",
+                        cmd_name,
                         &format!("bad option: {}", String::from_utf8_lossy(b)),
                     );
                     return Ok(ExitStatus::FAILURE);
@@ -54,6 +64,8 @@ pub(crate) fn builtin_unset<W: OsWorld>(
         ksh_glob: state.syntax.ksh_glob,
         nocase: state.policy.glob_nocase,
     };
+    let strict_unfunc =
+        state.policy.dialect == DialectId::Zsh && !state.extra_option("posixbuiltins", false);
 
     for arg in &args[idx..] {
         let raw = arg.as_bytes();
@@ -68,18 +80,51 @@ pub(crate) fn builtin_unset<W: OsWorld>(
                         pat.is_match(name).then_some(sym)
                     })
                     .collect();
+                let auto_matching: Vec<Symbol> = state
+                    .autoloads
+                    .iter()
+                    .filter_map(|(&sym, _)| {
+                        let name = state.interner.try_resolve(sym)?;
+                        pat.is_match(name).then_some(sym)
+                    })
+                    .collect();
+                if matching.is_empty() && auto_matching.is_empty() && strict_unfunc {
+                    status = ExitStatus::FAILURE;
+                }
                 for sym in matching {
                     state.functions_mut().remove(sym);
                     state.unrecord_trap_fn(sym);
+                }
+                for sym in auto_matching {
+                    state.autoloads.remove(sym);
                 }
             } else if raw == b"TRAPEXIT"
                 && state.in_function()
                 && !state.extra_option("posixtraps", false)
             {
                 state.func_exit_trap = None;
-            } else if let Some(sym) = state.interner.lookup(raw) {
-                state.functions_mut().remove(sym);
-                state.unrecord_trap_fn(sym);
+            } else {
+                let mut existed = false;
+                if let Some(sym) = state.interner.lookup(raw) {
+                    if state.functions_mut().remove(sym).is_some() {
+                        existed = true;
+                    }
+                    if state.autoloads.remove(sym).is_some() {
+                        existed = true;
+                    }
+                    state.unrecord_trap_fn(sym);
+                }
+                if !existed && strict_unfunc {
+                    write_stderr(
+                        world,
+                        cmd_name,
+                        &format!(
+                            "no such hash table element: {}",
+                            String::from_utf8_lossy(raw)
+                        ),
+                    );
+                    status = ExitStatus::FAILURE;
+                }
             }
             continue;
         }
@@ -136,10 +181,17 @@ pub(crate) fn builtin_unset<W: OsWorld>(
 
         if let Some(sym) = state.interner.lookup(raw) {
             if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
-                write_stderr(world, "unset", &err.to_string());
+                write_stderr(world, cmd_name, &err.to_string());
                 status = ExitStatus::FAILURE;
             }
-            if raw == b"PATH" {
+            if let Some((peer_name, _)) = super::tied::special_tied_peer(raw)
+                && !super::tied::is_hidden_special(state, raw)
+                && !super::tied::is_hidden_special(state, peer_name)
+                && let Some(peer_sym) = state.interner.lookup(peer_name)
+            {
+                let _ = state.scopes.unset_var(peer_sym, state.policy.scope_mode);
+            }
+            if raw == b"PATH" || raw == b"path" {
                 state.path_cache.clear();
             }
         }
@@ -148,17 +200,14 @@ pub(crate) fn builtin_unset<W: OsWorld>(
     Ok(status)
 }
 
-/// `unfunction name ...` (Zsh alias for `unset -f`)
+/// `unfunction name ...` (Zsh alias for `unhash -f`)
 pub(crate) fn builtin_unfunction<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    host: &mut dyn EvalHost<W>,
+    _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut forwarded = Vec::with_capacity(args.len() + 1);
-    forwarded.push(SmallBytes::from("-f"));
-    forwarded.extend_from_slice(args);
-    builtin_unset(&forwarded, state, world, host)
+    run_unset("unfunction", args, true, state, world)
 }
 
 /// `shift [-p] [n] [array_name ...]`
@@ -335,8 +384,13 @@ pub(crate) fn builtin_set<W: OsWorld>(
                         None => {
                             let mut out = Vec::new();
                             for (opt, on) in state.list_zsh_options() {
-                                let name = String::from_utf8_lossy(opt.as_bytes());
-                                let line = format!("{name:<22}{}\n", if on { "on" } else { "off" });
+                                let raw_name = String::from_utf8_lossy(opt.as_bytes());
+                                let (disp_name, disp_on) =
+                                    format_set_o_option(&raw_name, on, state);
+                                let line = format!(
+                                    "{disp_name:<22}{}\n",
+                                    if disp_on { "on" } else { "off" }
+                                );
                                 out.extend_from_slice(line.as_bytes());
                             }
                             write_all_fd(world, Fd::STDOUT, &out)?;
@@ -499,8 +553,8 @@ fn run_setopt<W: OsWorld>(
                 idx += 1;
                 if let Some(opt_arg) = args.get(idx) {
                     let name = String::from_utf8_lossy(opt_arg.as_bytes());
-                    if let Err(err) = state.set_zsh_option(&name, effective) {
-                        write_stderr(world, cmd_name, &err.to_string());
+                    if let Err(err) = set_option_checked(state, &name, effective) {
+                        write_stderr(world, cmd_name, &err);
                         status = ExitStatus::FAILURE;
                     }
                     idx += 1;
@@ -533,12 +587,56 @@ fn run_setopt<W: OsWorld>(
             }
         } else {
             let name = String::from_utf8_lossy(b);
-            if let Err(err) = state.set_zsh_option(&name, enable) {
-                write_stderr(world, cmd_name, &err.to_string());
+            if let Err(err) = set_option_checked(state, &name, enable) {
+                write_stderr(world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
         }
         idx += 1;
     }
     Ok(status)
+}
+
+fn set_option_checked(state: &mut ShellState, name: &str, enable: bool) -> Result<(), String> {
+    let norm: String = name
+        .chars()
+        .filter(|&c| c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let (base, target_on) = if let Some(rest) = norm.strip_prefix("no") {
+        (rest, !enable)
+    } else {
+        (norm.as_str(), enable)
+    };
+    if base == "restricted" && !target_on && state.extra_option("restricted", false) {
+        return Err("can't change option: restricted".to_owned());
+    }
+    state
+        .set_zsh_option(name, enable)
+        .map_err(|e| e.to_string())
+}
+
+/// Formats a `set -o` option line matching Zsh's `options.c` convention: options whose default
+/// state in the active emulation mode is ON are displayed negated (`no<opt>`) with inverted state.
+fn format_set_o_option(name: &str, on: bool, state: &ShellState) -> (String, bool) {
+    let is_sh = state.policy.dialect == DialectId::Posix
+        || state.active_sticky.as_ref().is_some_and(|s| {
+            matches!(
+                s.mode,
+                osh_state::EmulationMode::Sh | osh_state::EmulationMode::Ksh
+            )
+        });
+    let default_on = match name {
+        "aliases" | "badpattern" | "bareglobqual" | "caseglob" | "casematch" | "clobber"
+        | "evallineno" | "exec" | "functionargzero" | "glob" | "multibyte" | "multios"
+        | "nomatch" | "promptpercent" | "shortloops" | "unset" => true,
+        "posixtraps" | "posixbuiltins" | "shwordsplit" | "bsdecho" | "globsubst"
+        | "ignorebraces" | "cprecedences" | "ksharrays" => is_sh,
+        _ => false,
+    };
+    if default_on {
+        (format!("no{name}"), !on)
+    } else {
+        (name.to_owned(), on)
+    }
 }

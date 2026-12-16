@@ -175,6 +175,50 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
     let scalar_sym = state.intern(scalar_name);
     let array_sym = state.intern(array_name);
 
+    let check_frame = if local {
+        local_frame_idx(state)
+    } else {
+        GLOBAL_FRAME_IDX
+    };
+    if let Some(si) = state.scopes.frames[check_frame].find_slot(scalar_sym)
+        && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
+        && slot.tied_peer.is_some()
+        && (slot.flags.contains(VarFlags::ARRAY)
+            || matches!(
+                slot.value,
+                Some(Value::DenseArray(_) | Value::SparseArray(_))
+            ))
+    {
+        write_stderr(
+            world,
+            cmd_name,
+            &format!(
+                "already tied as non-scalar: {}",
+                String::from_utf8_lossy(scalar_name)
+            ),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
+    if let Some(si) = state.scopes.frames[check_frame].find_slot(array_sym)
+        && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
+        && slot.tied_peer.is_some()
+        && !slot.flags.contains(VarFlags::ARRAY)
+        && !matches!(
+            slot.value,
+            Some(Value::DenseArray(_) | Value::SparseArray(_))
+        )
+    {
+        write_stderr(
+            world,
+            cmd_name,
+            &format!(
+                "already tied as scalar: {}",
+                String::from_utf8_lossy(array_name)
+            ),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
+
     state.scopes.tie_vars(scalar_sym, array_sym, sep, local)?;
 
     if !opts.add_flags.is_empty() || !opts.remove_flags.is_empty() || opts.justify_width.is_some() {

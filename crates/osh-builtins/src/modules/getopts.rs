@@ -9,6 +9,7 @@ use osh_vm::{EvalHost, VmError};
 use crate::util::{get_var_scalar, is_valid_ident, parse_int_arg, write_stderr};
 
 const GETOPTS_OFF_VAR: &str = "__osh_getopts_off";
+const END_OF_WORD_OFF: usize = usize::MAX;
 
 /// `getopts optstring name [args...]`
 pub(crate) fn builtin_getopts<W: OsWorld>(
@@ -40,12 +41,17 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         state.scopes.positional_params().to_vec()
     };
 
-    let optind: usize = get_var_scalar(state, b"OPTIND")
+    let mut optind: usize = get_var_scalar(state, b"OPTIND")
         .and_then(|s| parse_int_arg(s.as_bytes()))
         .filter(|&n| n >= 1)
         .map_or(1, |n| n as usize);
 
-    let char_off = read_getopts_offset(state, optind);
+    let posix_builtins = state.extra_option("posixbuiltins", false);
+    let mut char_off = read_getopts_offset(state, optind);
+    if char_off == END_OF_WORD_OFF {
+        optind += 1;
+        char_off = 0;
+    }
     let policy = state.policy.clone();
     let var_sym = state.intern(var_name);
     let optind_sym = state.intern_str("OPTIND");
@@ -97,7 +103,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     let spec_pos = spec_bytes.iter().position(|&b| b == opt_char && b != b':');
 
     let Some(sp) = spec_pos else {
-        advance_getopts_cursor(state, optind, pos, arg_b.len())?;
+        advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
         state.scopes.set_var(
             var_sym,
             Value::Scalar(SmallBytes::from("?")),
@@ -124,7 +130,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
 
     let needs_arg = spec_bytes.get(sp + 1) == Some(&b':');
     if !needs_arg {
-        advance_getopts_cursor(state, optind, pos, arg_b.len())?;
+        advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
         state.scopes.set_var(
             var_sym,
             Value::Scalar(SmallBytes::from_slice(&[opt_char])),
@@ -174,9 +180,14 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let next_ind = optind + 1;
-    set_optind(state, optind_sym, next_ind as i64)?;
-    set_getopts_offset(state, next_ind, 0);
+    if posix_builtins {
+        let next_ind = optind + 1;
+        set_optind(state, optind_sym, next_ind as i64)?;
+        set_getopts_offset(state, next_ind, 0);
+    } else {
+        set_optind(state, optind_sym, optind as i64)?;
+        set_getopts_offset(state, optind, END_OF_WORD_OFF);
+    }
     if silent {
         state.scopes.set_var(
             var_sym,
@@ -226,8 +237,22 @@ fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {
 
 fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
     let sym = state.intern_str(GETOPTS_OFF_VAR);
-    let policy = state.policy.clone();
     let encoded = SmallBytes::from(format!("{optind}:{off}"));
+    if state.policy.dialect == DialectId::Zsh
+        && let Some(frame) = state
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find(|f| !matches!(f.kind, ScopeKind::TempEnv))
+        && matches!(frame.kind, ScopeKind::Function { .. })
+    {
+        let _ = state
+            .scopes
+            .declare_local(sym, Some(Value::Scalar(encoded)), VarFlags::HIDE);
+        return;
+    }
+    let policy = state.policy.clone();
     let _ = state
         .scopes
         .set_var(sym, Value::Scalar(encoded), AssignScope::Global, &policy);
@@ -274,15 +299,19 @@ fn advance_getopts_cursor(
     optind: usize,
     pos: usize,
     arg_len: usize,
+    posix_builtins: bool,
 ) -> Result<(), VmError> {
     let optind_sym = state.intern_str("OPTIND");
     if pos + 1 < arg_len {
         set_optind(state, optind_sym, optind as i64)?;
         set_getopts_offset(state, optind, pos + 1);
-    } else {
+    } else if posix_builtins {
         let next_ind = optind + 1;
         set_optind(state, optind_sym, next_ind as i64)?;
         set_getopts_offset(state, next_ind, 0);
+    } else {
+        set_optind(state, optind_sym, optind as i64)?;
+        set_getopts_offset(state, optind, END_OF_WORD_OFF);
     }
     Ok(())
 }

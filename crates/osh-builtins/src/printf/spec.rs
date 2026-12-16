@@ -284,10 +284,28 @@ fn lookup_var_numeric(name: &[u8], state: &ShellState) -> Option<Value> {
         .and_then(|s| s.value.clone())
 }
 
-/// Zsh `printf %q` quoting (only escapes `=` at byte 0; leaves `!` unescaped).
-pub(super) fn quote_printf_q(raw: &[u8]) -> Vec<u8> {
+/// Zsh `printf %q` quoting (only escapes `=` at byte 0; leaves `!` unescaped; formats
+/// non-ASCII bytes as `$'\ooo'` octal in C/POSIX locale or leaves valid printable UTF-8 intact).
+pub(super) fn quote_printf_q(raw: &[u8], utf8: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + 4);
-    for (idx, &b) in raw.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let b = raw[idx];
+        if b >= 0x80 {
+            if utf8
+                && let Ok(s) = std::str::from_utf8(&raw[idx..])
+                && let Some(ch) = s.chars().next()
+                && !ch.is_control()
+            {
+                let len = ch.len_utf8();
+                out.extend_from_slice(&raw[idx..idx + len]);
+                idx += len;
+                continue;
+            }
+            out.extend_from_slice(format!("$'\\{:03o}'", b).as_bytes());
+            idx += 1;
+            continue;
+        }
         let needs_escape = match b {
             b'=' => idx == 0,
             b'a'..=b'z'
@@ -309,6 +327,7 @@ pub(super) fn quote_printf_q(raw: &[u8]) -> Vec<u8> {
             out.push(b'\\');
         }
         out.push(b);
+        idx += 1;
     }
     out
 }

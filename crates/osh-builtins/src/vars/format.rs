@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 pub(super) use super::funcs::list_functions;
 pub(crate) use super::funcs::{
-    apply_function_trace_flags, copy_function_entry, format_function_entry,
+    apply_function_trace_flags, copy_function_entry, format_autoload_entry, format_function_entry,
 };
 use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd, write_stderr};
 
@@ -499,7 +499,12 @@ fn format_typeset_p_line(
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ASSOC),
     };
-    let is_local = slot.flags.contains(VarFlags::LOCAL);
+    let active_local = state.scopes.active_local_frame_idx();
+    let in_current_frame = active_local > 1
+        && state.scopes.frames[active_local]
+            .find_slot(slot.name)
+            .is_some();
+    let is_local = slot.flags.contains(VarFlags::LOCAL) && in_current_frame;
     if slot.flags.contains(VarFlags::INTEGER) {
         flag_str.push('i');
         if let Some(base) = decode_int_base(slot.flags) {

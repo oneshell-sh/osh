@@ -96,7 +96,34 @@ pub(crate) fn trim_ifs_ws<'a>(mut s: &'a [u8], ifs: &[u8]) -> &'a [u8] {
     s
 }
 
-pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes) -> Vec<SmallBytes> {
+fn next_ifs_match(slice: &[u8], ifs: &[u8], utf8: bool) -> Option<(usize, bool)> {
+    let &first = slice.first()?;
+    if !utf8 {
+        if ifs.contains(&first) {
+            return Some((1, is_ifs_ws(first, ifs)));
+        }
+        return None;
+    }
+    let ch = std::str::from_utf8(slice)
+        .ok()
+        .and_then(|s| s.chars().next());
+    if let Some(c) = ch
+        && let Ok(ifs_str) = std::str::from_utf8(ifs)
+    {
+        if ifs_str.contains(c) {
+            let ws = matches!(c, ' ' | '\t' | '\n');
+            return Some((c.len_utf8(), ws));
+        }
+        return None;
+    }
+    if ifs.contains(&first) {
+        Some((1, is_ifs_ws(first, ifs)))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<SmallBytes> {
     let ifs_b = ifs.as_bytes();
     if ifs_b.is_empty() {
         return if line.is_empty() {
@@ -107,54 +134,82 @@ pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes) -> Vec<SmallBytes> {
     }
     let mut fields = Vec::new();
     let mut i = 0;
-    while i < line.len() && is_ifs_ws(line[i], ifs_b) {
-        i += 1;
+    while i < line.len() {
+        if let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
+            i += len;
+        } else {
+            break;
+        }
     }
     while i < line.len() {
         let start = i;
-        while i < line.len() && !ifs_b.contains(&line[i]) {
-            i += 1;
+        while i < line.len() && next_ifs_match(&line[i..], ifs_b, utf8).is_none() {
+            i += if utf8 {
+                std::str::from_utf8(&line[i..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map_or(1, char::len_utf8)
+            } else {
+                1
+            };
         }
         fields.push(SmallBytes::from_slice(&line[start..i]));
         let mut saw_non_ws = false;
-        while i < line.len() && ifs_b.contains(&line[i]) {
-            if !is_ifs_ws(line[i], ifs_b) {
+        while i < line.len() {
+            let Some((len, ws)) = next_ifs_match(&line[i..], ifs_b, utf8) else {
+                break;
+            };
+            if !ws {
                 if saw_non_ws {
                     fields.push(SmallBytes::empty());
                 }
                 saw_non_ws = true;
             }
-            i += 1;
+            i += len;
         }
     }
     fields
 }
 
-pub(crate) fn split_ifs_n(line: &[u8], ifs: &SmallBytes, n: usize) -> Vec<SmallBytes> {
+pub(crate) fn split_ifs_n(line: &[u8], ifs: &SmallBytes, n: usize, utf8: bool) -> Vec<SmallBytes> {
     let ifs_b = ifs.as_bytes();
     if ifs_b.is_empty() {
         return vec![SmallBytes::from_slice(line)];
     }
     let mut fields = Vec::with_capacity(n);
     let mut i = 0;
-    while i < line.len() && is_ifs_ws(line[i], ifs_b) {
-        i += 1;
+    while i < line.len() {
+        if let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
+            i += len;
+        } else {
+            break;
+        }
     }
     while fields.len() + 1 < n && i < line.len() {
         let start = i;
-        while i < line.len() && !ifs_b.contains(&line[i]) {
-            i += 1;
+        while i < line.len() && next_ifs_match(&line[i..], ifs_b, utf8).is_none() {
+            i += if utf8 {
+                std::str::from_utf8(&line[i..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map_or(1, char::len_utf8)
+            } else {
+                1
+            };
         }
         fields.push(SmallBytes::from_slice(&line[start..i]));
         let mut consumed_non_ws = false;
-        while i < line.len() && ifs_b.contains(&line[i]) {
-            if !is_ifs_ws(line[i], ifs_b) {
+        while i < line.len() {
+            let Some((len, ws)) = next_ifs_match(&line[i..], ifs_b, utf8) else {
+                break;
+            };
+            if !ws {
                 if consumed_non_ws {
                     break;
                 }
                 consumed_non_ws = true;
             }
-            i += 1;
+            i += len;
         }
     }
     if i < line.len() {

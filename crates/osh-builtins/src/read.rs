@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::io_columns::{get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
-use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{is_utf8_locale, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
 
 /// `read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`
 pub(crate) fn builtin_read<W: OsWorld>(
@@ -18,7 +18,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut raw = false;
     let mut read_chars: Option<usize> = None;
-    let mut delim: u8 = b'\n';
+    let mut delim: SmallBytes = SmallBytes::from("\n");
     let mut array_mode = false;
     let mut yes_no_mode = false;
     let mut from_buffer_stack = false;
@@ -26,6 +26,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut no_assign = false;
     let mut in_fd = Fd::STDIN;
     let mut idx = 0usize;
+    let utf8 = is_utf8_locale(state);
+    let multibyte = state.extra_option("multibyte", true);
 
     while idx < args.len() {
         let bytes = args[idx].as_bytes();
@@ -51,7 +53,14 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 b'E' => {
                     echo_output = true;
                 }
-                b'p' | b's' => {}
+                b'p' => {
+                    let Some((read_fd, _)) = state.coproc_fds else {
+                        write_stderr(world, "read", "no coprocess");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    in_fd = read_fd;
+                }
+                b's' => {}
                 b'k' => {
                     if ci + 1 < bytes.len() {
                         read_chars = parse_int_arg(&bytes[ci + 1..]).map(|n| n.max(0) as usize);
@@ -76,7 +85,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                         write_stderr(world, "read", "option requires an argument: -d");
                         return Ok(ExitStatus::FAILURE);
                     };
-                    delim = dbytes.first().copied().unwrap_or(0);
+                    delim = first_delim_unit(dbytes, utf8);
                     break;
                 }
                 b'u' => {
@@ -143,8 +152,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let policy = state.policy.clone();
 
     if yes_no_mode {
-        let (buf, hit_eof) = read_n_bytes(world, in_fd, 1)?;
-        let is_yes = !hit_eof && matches!(buf.first().copied(), Some(b'y' | b'Y'));
+        let Some((buf, hit_eof)) = read_one_char(world, in_fd, utf8)? else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        let is_yes = !hit_eof && buf.len() == 1 && matches!(buf[0], b'y' | b'Y');
         let answer: &[u8] = if is_yes { b"y" } else { b"n" };
         if echo_output {
             let mut out = answer.to_vec();
@@ -165,12 +176,16 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 &policy,
             )?;
         }
-        return Ok(if is_yes {
+        return Ok(if hit_eof {
+            ExitStatus(2)
+        } else if is_yes {
             ExitStatus::SUCCESS
         } else {
             ExitStatus::FAILURE
         });
     }
+
+    let ifs = validate_ifs(state, world, multibyte, utf8);
 
     let (line, hit_eof) = if from_buffer_stack {
         match state.buffer_stack.pop() {
@@ -178,9 +193,15 @@ pub(crate) fn builtin_read<W: OsWorld>(
             None => return Ok(ExitStatus::FAILURE),
         }
     } else if let Some(count) = read_chars {
-        read_n_bytes(world, in_fd, count)?
+        match read_n_chars(world, in_fd, count, utf8)? {
+            Some(pair) => pair,
+            None => return Ok(ExitStatus::FAILURE),
+        }
     } else {
-        read_until_delim(world, in_fd, delim, raw)?
+        match read_until_delim(world, in_fd, delim.as_bytes(), raw)? {
+            Some(pair) => pair,
+            None => return Ok(ExitStatus::FAILURE),
+        }
     };
 
     if array_mode {
@@ -189,8 +210,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             write_stderr(world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
-        let ifs = get_ifs(state);
-        let fields = split_ifs_all(&line, &ifs);
+        let fields = split_ifs_all(&line, &ifs, utf8);
         if echo_output {
             let mut out = Vec::new();
             for elem in &fields {
@@ -243,7 +263,6 @@ pub(crate) fn builtin_read<W: OsWorld>(
             write_stderr(world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
-        let ifs = get_ifs(state);
         let trimmed = trim_ifs_ws(&line, ifs.as_bytes());
         if echo_output {
             let mut out = trimmed.to_vec();
@@ -260,8 +279,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             )?;
         }
     } else {
-        let ifs = get_ifs(state);
-        let parts = split_ifs_n(&line, &ifs, var_names.len());
+        let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8);
         if echo_output {
             let mut out = Vec::new();
             for part in &parts {
@@ -302,41 +320,135 @@ fn is_timeout_arg(raw: &[u8]) -> bool {
     s.parse::<f64>().is_ok()
 }
 
-fn read_n_bytes<W: OsWorld>(
+fn first_delim_unit(dbytes: &[u8], utf8: bool) -> SmallBytes {
+    if dbytes.is_empty() {
+        return SmallBytes::from_slice(&[0]);
+    }
+    if utf8
+        && let Ok(s) = std::str::from_utf8(dbytes)
+        && let Some(ch) = s.chars().next()
+    {
+        return SmallBytes::from_slice(&dbytes[..ch.len_utf8()]);
+    }
+    SmallBytes::from_slice(&dbytes[..1])
+}
+
+fn validate_ifs<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    multibyte: bool,
+    utf8: bool,
+) -> SmallBytes {
+    let ifs = get_ifs(state);
+    if !multibyte {
+        return ifs;
+    }
+    let invalid = if utf8 {
+        std::str::from_utf8(ifs.as_bytes()).is_err()
+    } else {
+        ifs.as_bytes().iter().any(|&b| b >= 0x80)
+    };
+    if invalid {
+        write_stderr(
+            world,
+            "read",
+            "IFS has an invalid character; resetting IFS to default",
+        );
+        let default_ifs = SmallBytes::from(" \t\n\0");
+        let sym = state.intern_str("IFS");
+        let policy = state.policy.clone();
+        let _ = state.scopes.set_var(
+            sym,
+            Value::Scalar(default_ifs.clone()),
+            AssignScope::Default,
+            &policy,
+        );
+        return default_ifs;
+    }
+    ifs
+}
+
+fn utf8_seq_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (first & 0xe0) == 0xc0 {
+        2
+    } else if (first & 0xf0) == 0xe0 {
+        3
+    } else if (first & 0xf8) == 0xf0 {
+        4
+    } else {
+        1
+    }
+}
+
+fn read_one_char<W: OsWorld>(
     world: &mut W,
     fd: Fd,
-    count: usize,
-) -> Result<(Vec<u8>, bool), VmError> {
-    let mut out = Vec::with_capacity(count);
+    utf8: bool,
+) -> Result<Option<(Vec<u8>, bool)>, VmError> {
     let mut byte = [0u8; 1];
-    for _ in 0..count {
-        loop {
-            match world.read_fd(fd, &mut byte) {
-                Ok(0) => return Ok((out, true)),
-                Ok(_) => {
-                    out.push(byte[0]);
-                    break;
+    let first = loop {
+        match world.read_fd(fd, &mut byte) {
+            Ok(0) => return Ok(Some((Vec::new(), true))),
+            Ok(_) => break byte[0],
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) if e.errno() == crate::util::ERRNO_EBADF => return Ok(None),
+            Err(e) => return Err(VmError::Sys(e)),
+        }
+    };
+    let mut out = vec![first];
+    if utf8 {
+        let want = utf8_seq_len(first);
+        for _ in 1..want {
+            loop {
+                match world.read_fd(fd, &mut byte) {
+                    Ok(0) => return Ok(Some((out, false))),
+                    Ok(_) => {
+                        out.push(byte[0]);
+                        break;
+                    }
+                    Err(e) if e.is_interrupted() => continue,
+                    Err(e) if e.errno() == crate::util::ERRNO_EBADF => return Ok(None),
+                    Err(e) => return Err(VmError::Sys(e)),
                 }
-                Err(e) if e.is_interrupted() => continue,
-                Err(e) => return Err(VmError::Sys(e)),
             }
         }
     }
-    Ok((out, false))
+    Ok(Some((out, false)))
+}
+
+fn read_n_chars<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    count: usize,
+    utf8: bool,
+) -> Result<Option<(Vec<u8>, bool)>, VmError> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some((ch, hit_eof)) = read_one_char(world, fd, utf8)? else {
+            return Ok(None);
+        };
+        if hit_eof {
+            return Ok(Some((out, true)));
+        }
+        out.extend_from_slice(&ch);
+    }
+    Ok(Some((out, false)))
 }
 
 fn read_until_delim<W: OsWorld>(
     world: &mut W,
     fd: Fd,
-    delim: u8,
+    delim: &[u8],
     raw: bool,
-) -> Result<(Vec<u8>, bool), VmError> {
+) -> Result<Option<(Vec<u8>, bool)>, VmError> {
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
     let mut escaped = false;
     loop {
         match world.read_fd(fd, &mut byte) {
-            Ok(0) => return Ok((out, true)),
+            Ok(0) => return Ok(Some((out, true))),
             Ok(_) => {
                 let b = byte[0];
                 if escaped {
@@ -350,12 +462,14 @@ fn read_until_delim<W: OsWorld>(
                     escaped = true;
                     continue;
                 }
-                if b == delim {
-                    return Ok((out, false));
-                }
                 out.push(b);
+                if !delim.is_empty() && out.ends_with(delim) {
+                    out.truncate(out.len() - delim.len());
+                    return Ok(Some((out, false)));
+                }
             }
             Err(e) if e.is_interrupted() => continue,
+            Err(e) if e.errno() == crate::util::ERRNO_EBADF => return Ok(None),
             Err(e) => return Err(VmError::Sys(e)),
         }
     }

@@ -69,8 +69,7 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     if !no_newline && !stopped {
         out.push(b'\n');
     }
-    write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
+    write_print_output(world, Fd::STDOUT, &out, "echo")
 }
 
 /// `print [-rRnNlPuofz] [args...]`
@@ -209,7 +208,14 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     break;
                 }
                 b'a' => across = true,
-                b'c' | b'p' => {}
+                b'p' => {
+                    let Some((_, write_fd)) = state.coproc_fds else {
+                        write_stderr(world, "print", "no coprocess");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    out_fd = write_fd;
+                }
+                b'c' => {}
                 _ => {
                     valid_cluster = false;
                     break;
@@ -400,9 +406,28 @@ pub(crate) fn builtin_print<W: OsWorld>(
             &policy,
         )?;
     } else {
-        write_all_fd(world, out_fd, &out)?;
+        return write_print_output(world, out_fd, &out, "print");
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn write_print_output<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    data: &[u8],
+    cmd: &str,
+) -> Result<ExitStatus, VmError> {
+    match write_all_fd(world, fd, data) {
+        Ok(()) => Ok(ExitStatus::SUCCESS),
+        Err(e) if e.errno() == crate::util::ERRNO_EBADF => {
+            write_stderr(world, cmd, "write error: bad file descriptor");
+            Ok(ExitStatus::SUCCESS)
+        }
+        Err(e) if e.errno() == crate::util::ERRNO_EPIPE => {
+            Err(VmError::Exit(ExitStatus::from_signal(osh_core::Signal(13))))
+        }
+        Err(e) => Err(VmError::Sys(e)),
+    }
 }
 
 /// `printf [-v var] format [args...]`

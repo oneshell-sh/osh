@@ -193,13 +193,28 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(arr_name.as_bytes());
+        let is_assoc = state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .is_some_and(|slot| {
+                slot.flags.contains(osh_state::VarFlags::ASSOC)
+                    || matches!(slot.value, Some(Value::AssocArray(_)))
+            });
+        let value = if is_assoc {
+            let mut map = FxHashMap::default();
+            let mut iter = arr_out.into_iter();
+            while let Some(k) = iter.next() {
+                let v = iter.next().unwrap_or_default();
+                map.insert(k, v);
+            }
+            Value::AssocArray(map)
+        } else {
+            Value::DenseArray(arr_out)
+        };
         let policy = state.policy.clone();
-        state.scopes.set_var(
-            sym,
-            Value::DenseArray(arr_out),
-            AssignScope::Default,
-            &policy,
-        )?;
+        state
+            .scopes
+            .set_var(sym, value, AssignScope::Default, &policy)?;
     } else if !text_out.is_empty() {
         write_all_fd(world, Fd::STDOUT, &text_out)?;
     }
