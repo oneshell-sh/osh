@@ -217,7 +217,7 @@ pub(crate) fn update_decl_scope(scope: &mut AssignScope, flag_word: &[u8]) {
 
 #[inline]
 fn is_valid_assign_var(bytes: &[u8]) -> bool {
-    is_valid_ident(bytes) || bytes == b"0"
+    is_valid_ident(bytes) || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
 }
 
 fn is_valid_decl_assign_lhs(lhs: &[u8]) -> bool {

@@ -435,7 +435,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             TokenKind::ArithCmd(_) => self.parse_arith_cmd(),
             TokenKind::LParen => self.parse_subshell_or_anon_func(),
             _ => match tok.unquoted_word() {
-                Some(b"{") => self.parse_brace_or_try_always(),
+                Some(b"{" | b"{}") => self.parse_brace_or_try_always(),
                 Some(b"[[") => self.parse_cond_cmd(),
                 Some(b"if") => self.parse_if(),
                 Some(b"while") => self.parse_while_until(false),

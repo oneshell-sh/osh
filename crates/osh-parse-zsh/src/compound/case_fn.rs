@@ -166,7 +166,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 kw.span,
             ));
         }
-        if self.peek(true)?.is_keyword(b"{") {
+        if self.peek(true)?.is_keyword(b"{") || self.peek(true)?.is_keyword(b"{}") {
             let body = self.parse_brace_or_try_always()?;
             let tail = self.parse_anon_func_tail()?;
             return Ok(self.unit.alloc_stmt(
@@ -180,7 +180,7 @@ impl ZshParser<'_, '_, '_, '_> {
         }
         let mut names: SmallVec<[WordId; 1]> = SmallVec::new();
         while let TokenKind::Word(_) = self.peek(false)?.kind {
-            if self.peek(false)?.is_keyword(b"{") {
+            if self.peek(false)?.is_keyword(b"{") || self.peek(false)?.is_keyword(b"{}") {
                 break;
             }
             let tok = self.next_tok(false)?;

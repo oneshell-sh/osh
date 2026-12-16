@@ -1,9 +1,9 @@
 use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::SyntaxView;
 use osh_hir::{
-    AssignRhs, AssignScope, AssignTarget, BraceExpr, CmdSubstMode, CondExpr, HirUnit, ListOp,
-    LoopStmt, OpenMode, ParamOp, ParamTarget, ProcSubstDir, RedirKind, SpecialParam, Stmt,
-    Subscript, TildePrefix, TrimSide, WordPart, ZshParamFlag, verify_hir,
+    AssignRhs, AssignScope, AssignTarget, BlockScopeKind, BraceExpr, CmdSubstMode, CondExpr,
+    HirUnit, ListOp, LoopStmt, OpenMode, ParamOp, ParamTarget, ProcSubstDir, RedirKind,
+    SpecialParam, Stmt, Subscript, TildePrefix, TrimSide, WordPart, ZshParamFlag, verify_hir,
 };
 use osh_parse_zsh::parse_zsh_all;
 
@@ -354,15 +354,13 @@ fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
         AssignTarget::Var(interner_app.lookup(b"0").unwrap())
     );
 
-    // Non-zero numeric LHS must remain a command word, not a variable assignment.
-    for src in [b"1=foo\n".as_slice(), b"01=foo\n".as_slice()] {
-        let (u_num, _) = parse_one(src);
-        let Stmt::Simple(ncmd) = &u_num.stmt(u_num.root).unwrap().0 else {
-            panic!("expected Simple");
-        };
-        assert!(ncmd.assigns.is_empty());
-        assert_eq!(ncmd.args.len(), 1);
-    }
+    // Non-identifier LHS mixing leading digits and letters remains a command word.
+    let (u_bad, _) = parse_one(b"1a=foo\n");
+    let Stmt::Simple(ncmd) = &u_bad.stmt(u_bad.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert!(ncmd.assigns.is_empty());
+    assert_eq!(ncmd.args.len(), 1);
 
     // Zsh plugin standard idiom: `0=${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}`
     let (u_idiom, interner_id) = parse_one(b"0=${${ZERO:-${0:#$ZSH_ARGZERO}}:-${(%):-%N}}\n");
@@ -657,4 +655,92 @@ fn parses_plugin_hardening_braces_cmdsubst_case_and_nested_if() {
         &mut err_interner,
     );
     assert!(err.is_err(), "expected top-level missing 'then' to fail");
+}
+
+#[test]
+fn parses_empty_brace_fn_numeric_pos_assigns_and_len_filter() {
+    let is_empty_block = |u: &HirUnit, id| {
+        matches!(
+            &u.stmt(id).unwrap().0,
+            Stmt::Block { body: inner, scope: BlockScopeKind::Shared, .. }
+                if matches!(u.stmt(*inner).unwrap().0, Stmt::Empty)
+        )
+    };
+    for src in [
+        b"_zsh_highlight_bind_widgets(){}\n".as_slice(),
+        b"function foo {}\n",
+        b"function bar() {}\n",
+    ] {
+        let (u, _) = parse_one(src);
+        let Stmt::FuncDef { names, body, .. } = &u.stmt(u.root).unwrap().0 else {
+            panic!("expected FuncDef");
+        };
+        assert_eq!(names.len(), 1);
+        assert!(is_empty_block(&u, *body));
+    }
+    for src in [b"() {}\n".as_slice(), b"function () {}\n", b"function {}\n"] {
+        let (u, _) = parse_one(src);
+        let Stmt::AnonFunc { body, .. } = &u.stmt(u.root).unwrap().0 else {
+            panic!("expected AnonFunc");
+        };
+        assert!(is_empty_block(&u, *body));
+    }
+    let (u_quoted, _) = parse_one(b"baz() \"{}\"\n");
+    assert!(matches!(
+        &u_quoted.stmt(u_quoted.root).unwrap().0,
+        Stmt::FuncDef { body, .. } if matches!(u_quoted.stmt(*body).unwrap().0, Stmt::Simple(_))
+    ));
+
+    let (u_pos, int_p) = parse_one(b"1=foo; 4=0\n");
+    let Stmt::List {
+        first,
+        op: ListOp::Seq,
+        second,
+    } = &u_pos.stmt(u_pos.root).unwrap().0
+    else {
+        panic!("expected Seq list");
+    };
+    for (stmt_id, expected) in [(*first, b"1".as_slice()), (*second, b"4".as_slice())] {
+        let Stmt::Simple(cmd) = &u_pos.stmt(stmt_id).unwrap().0 else {
+            panic!("expected Simple");
+        };
+        assert!(cmd.args.is_empty() && cmd.assigns.len() == 1);
+        assert_eq!(
+            cmd.assigns[0].target,
+            AssignTarget::Var(int_p.lookup(expected).unwrap())
+        );
+    }
+    let (u_app, int_a) = parse_one(b"12+=baz\n");
+    let Stmt::Simple(acmd) = &u_app.stmt(u_app.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    assert!(acmd.args.is_empty() && acmd.assigns[0].append);
+    assert_eq!(
+        acmd.assigns[0].target,
+        AssignTarget::Var(int_a.lookup(b"12").unwrap())
+    );
+
+    let (u_f, int_f) = parse_one(b"print ${#arr:#pat} ${(M)#functions:#_zsh_*}\n");
+    let Stmt::Simple(fcmd) = &u_f.stmt(u_f.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    for (idx, var, flags) in [
+        (1, b"arr".as_slice(), &["#", ":#"][..]),
+        (2, b"functions".as_slice(), &["M", "#", ":#"][..]),
+    ] {
+        let WordPart::Param(p) = &u_f.word(fcmd.args[idx]).unwrap().0.parts[0] else {
+            panic!("expected Param");
+        };
+        assert_eq!(p.target, ParamTarget::Named(int_f.lookup(var).unwrap()));
+        let want: Vec<_> = flags
+            .iter()
+            .map(|s| ZshParamFlag::Raw(SmallBytes::from(*s)))
+            .collect();
+        assert_eq!(p.zsh_flags.as_slice(), want.as_slice());
+        assert!(matches!(
+            p.op,
+            ParamOp::Trim { side: TrimSide::Prefix, longest: false, pattern }
+                if !u_f.word(pattern).unwrap().0.parts.is_empty()
+        ));
+    }
 }

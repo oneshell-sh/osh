@@ -146,9 +146,14 @@ pub(crate) fn parse_braced_param_with_quote(
         ParamOp::None
     };
 
-    if pos < body.len() && !prefix_len {
+    if pos < body.len() {
         let rest = &body[pos..];
-        if is_history_modifier_start(rest) {
+        if prefix_len {
+            if rest.starts_with(b":#") {
+                zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from("#")));
+                op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
+            }
+        } else if is_history_modifier_start(rest) {
             parse_modifiers(rest, span, ctx, &mut modifiers)?;
         } else if let Some(slice_sub) = try_parse_colon_slice(rest, span, ctx)? {
             if let Some(prev_sub) = subscript.take() {

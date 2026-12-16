@@ -41,16 +41,21 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_brace_or_try_always(&mut self) -> Result<StmtId, Diagnostic> {
         let open = self.next_tok(true)?;
-        self.brace_depth += 1;
-        let body = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
-        self.brace_depth -= 1;
-        let close = self.next_tok(true)?;
-        if !close.is_keyword(b"}") {
-            return Err(Diagnostic::new(
-                close.span,
-                "expected '}' closing brace group",
-            ));
-        }
+        let body = if open.is_keyword(b"{}") {
+            self.unit.alloc_stmt(Stmt::Empty, open.span)
+        } else {
+            self.brace_depth += 1;
+            let body = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
+            self.brace_depth -= 1;
+            let close = self.next_tok(true)?;
+            if !close.is_keyword(b"}") {
+                return Err(Diagnostic::new(
+                    close.span,
+                    "expected '}' closing brace group",
+                ));
+            }
+            body
+        };
         let redirs = self.parse_trailing_redirs()?;
         let try_stmt = self.unit.alloc_stmt(
             Stmt::Block {
@@ -64,22 +69,26 @@ impl ZshParser<'_, '_, '_, '_> {
             let _always = self.next_tok(true)?;
             self.skip_newlines()?;
             let always_open = self.next_tok(true)?;
-            if !always_open.is_keyword(b"{") {
+            let always_inner = if always_open.is_keyword(b"{}") {
+                self.unit.alloc_stmt(Stmt::Empty, always_open.span)
+            } else if always_open.is_keyword(b"{") {
+                self.brace_depth += 1;
+                let inner = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
+                self.brace_depth -= 1;
+                let always_close = self.next_tok(true)?;
+                if !always_close.is_keyword(b"}") {
+                    return Err(Diagnostic::new(
+                        always_close.span,
+                        "expected '}' closing 'always' block",
+                    ));
+                }
+                inner
+            } else {
                 return Err(Diagnostic::new(
                     always_open.span,
                     "expected '{' after 'always'",
                 ));
-            }
-            self.brace_depth += 1;
-            let always_inner = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
-            self.brace_depth -= 1;
-            let always_close = self.next_tok(true)?;
-            if !always_close.is_keyword(b"}") {
-                return Err(Diagnostic::new(
-                    always_close.span,
-                    "expected '}' closing 'always' block",
-                ));
-            }
+            };
             let always_redirs = self.parse_trailing_redirs()?;
             let always_body = if always_redirs.is_empty() {
                 always_inner
@@ -147,7 +156,7 @@ impl ZshParser<'_, '_, '_, '_> {
             let cond = self.parse_command()?;
             let next = self.peek(true)?;
             if !is_cond_list_continuation(&next.kind) && !next.is_keyword(b"then") {
-                if next.is_keyword(b"{") {
+                if next.is_keyword(b"{") || next.is_keyword(b"{}") {
                     let body = self.parse_brace_or_try_always()?;
                     branches.push((cond, body));
                     while self.peek(true)?.is_keyword(b"elif") {
@@ -550,7 +559,8 @@ impl ZshParser<'_, '_, '_, '_> {
         Ok(
             matches!(tok.kind, TokenKind::ArithCmd(_) | TokenKind::LParen)
                 || tok.is_keyword(b"[[")
-                || tok.is_keyword(b"{"),
+                || tok.is_keyword(b"{")
+                || tok.is_keyword(b"{}"),
         )
     }
 
