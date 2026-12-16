@@ -1,0 +1,473 @@
+//! Loop-invariant `GuardEpoch` hoisting, redundant `GuardEpoch` elimination,
+//! static `LocalSlot` escape promotion, and `CompiledPattern` specialization.
+
+use std::collections::VecDeque;
+
+use osh_core::SmallBytes;
+use smallvec::SmallVec;
+
+use crate::ir::{MirFunction, MirInst, MirTerm};
+use crate::opt::{collect_def_blocks, compute_rpo};
+use crate::types::{CompiledPattern, DeoptPoint, DeoptPointId, MirBlockId, MirVal};
+use crate::verify::dom::Dominators;
+
+/// Upgrades simple `CompiledPattern::Glob` entries in `func.patterns` into fast-path
+/// `Literal`, `PrefixWildcard`, `SuffixWildcard`, or `Contains` variants.
+///
+/// Returns the number of patterns specialized.
+pub(crate) fn specialize_patterns(func: &mut MirFunction) -> usize {
+    let mut specialized = 0usize;
+    for pat in &mut func.patterns {
+        if let CompiledPattern::Glob(raw) = pat
+            && let Some(upgraded) = classify_simple_glob(raw.as_bytes())
+        {
+            *pat = upgraded;
+            specialized += 1;
+        }
+    }
+    specialized
+}
+
+fn classify_simple_glob(bytes: &[u8]) -> Option<CompiledPattern> {
+    let lead_stars = bytes.iter().take_while(|&&b| b == b'*').count();
+    if lead_stars == bytes.len() && lead_stars > 0 {
+        return Some(CompiledPattern::PrefixWildcard {
+            suffix: SmallBytes::empty(),
+        });
+    }
+
+    let after_lead = &bytes[lead_stars..];
+    let trail_stars = after_lead.iter().rev().take_while(|&&b| b == b'*').count();
+    let core = &after_lead[..after_lead.len() - trail_stars];
+
+    if core.iter().copied().any(is_glob_meta) {
+        return None;
+    }
+
+    let has_lead = lead_stars > 0;
+    let has_trail = trail_stars > 0;
+    let lit = SmallBytes::from_slice(core);
+    Some(match (has_lead, has_trail) {
+        (false, false) => CompiledPattern::Literal(lit),
+        (true, false) => CompiledPattern::PrefixWildcard { suffix: lit },
+        (false, true) => CompiledPattern::SuffixWildcard { prefix: lit },
+        (true, true) => CompiledPattern::Contains(lit),
+    })
+}
+
+const fn is_glob_meta(b: u8) -> bool {
+    matches!(
+        b,
+        b'*' | b'?' | b'[' | b']' | b'\\' | b'(' | b')' | b'|' | b'<' | b'>' | b'#' | b'^' | b'~'
+    )
+}
+
+/// Updates [`crate::LocalSlotMeta::escapes_to_dynamic`] for every local slot based on
+/// whether reachable code performs dynamic evaluation or dynamic-scope calls.
+///
+/// Returns the number of slots promoted from `escapes_to_dynamic = true` to `false`.
+pub(crate) fn update_local_slot_escapes(func: &mut MirFunction) -> usize {
+    if func.blocks.is_empty() || func.local_slots.is_empty() {
+        return 0;
+    }
+
+    let rpo = compute_rpo(func);
+    let mut escapes = func.effects.dynamic_eval;
+
+    if !escapes {
+        'scan: for bb in rpo {
+            for (inst, _) in &func.blocks[bb.index()].insts {
+                if matches!(
+                    inst,
+                    MirInst::CallShellFunc { .. } | MirInst::ExecSimple { .. }
+                ) {
+                    escapes = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+
+    let mut promoted = 0usize;
+    for slot in &mut func.local_slots {
+        if slot.escapes_to_dynamic && !escapes {
+            promoted += 1;
+        }
+        slot.escapes_to_dynamic = escapes;
+    }
+    promoted
+}
+
+/// Hoists loop-invariant `GuardEpoch` checks out of epoch-pure natural loops into
+/// dedicated preheaders and eliminates redundant duplicate `GuardEpoch` instructions
+/// along epoch-pure paths while preserving every guard after an epoch-mutating op.
+///
+/// Returns `(guards_hoisted, guards_eliminated)`.
+pub(crate) fn hoist_and_dedup_epoch_guards(func: &mut MirFunction) -> (usize, usize) {
+    if func.blocks.is_empty() {
+        return (0, 0);
+    }
+
+    let dom = Dominators::compute(func);
+    let rpo = compute_rpo(func);
+    let preds = build_reachable_preds(func, &rpo);
+    let def_bb = collect_def_blocks(func);
+
+    let hoisted = hoist_loop_epoch_guards(func, &dom, &rpo, &preds, &def_bb);
+    let eliminated = eliminate_redundant_epoch_guards(func, &dom, &rpo, &preds);
+    (hoisted, eliminated)
+}
+
+/// Returns `true` if `inst` may increment `ShellState::scopes.scope_epoch`.
+pub(crate) const fn mutates_scope_epoch(inst: &MirInst) -> bool {
+    matches!(
+        inst,
+        MirInst::CallShellFunc { .. }
+            | MirInst::ExecSimple { .. }
+            | MirInst::ExecBuiltinFast { .. }
+            | MirInst::ExecSubshell { .. }
+            | MirInst::ExecPipeline { .. }
+            | MirInst::StoreDynVar { .. }
+            | MirInst::ParamExpandGeneral { .. }
+            | MirInst::WordBuild { .. }
+    )
+}
+
+fn build_reachable_preds(func: &MirFunction, rpo: &[MirBlockId]) -> Vec<Vec<MirBlockId>> {
+    let n = func.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    for &bb in rpo {
+        func.blocks[bb.index()]
+            .term
+            .visit_successors(&func.switch_tables, |succ| {
+                if succ.index() < n {
+                    preds[succ.index()].push(bb);
+                }
+            });
+    }
+    preds
+}
+
+fn hoist_loop_epoch_guards(
+    func: &mut MirFunction,
+    dom: &Dominators,
+    rpo: &[MirBlockId],
+    preds: &[Vec<MirBlockId>],
+    def_bb: &[Option<MirBlockId>],
+) -> usize {
+    let mut hoisted = 0usize;
+
+    // Visit inner loops before outer loops (reverse RPO) so nested loops hoist outward cleanly.
+    for &header in rpo.iter().rev() {
+        if header == MirBlockId(0) {
+            continue;
+        }
+        let backedges: SmallVec<[MirBlockId; 2]> = preds[header.index()]
+            .iter()
+            .copied()
+            .filter(|&p| dom.dominates(header, p))
+            .collect();
+        if backedges.is_empty() {
+            continue;
+        }
+
+        let loop_mask = collect_natural_loop(func.blocks.len(), header, &backedges, preds);
+
+        // Require the entire loop body to be epoch-pure before hoisting out of the loop.
+        let is_epoch_pure = (0..func.blocks.len()).filter(|&i| loop_mask[i]).all(|i| {
+            func.blocks[i]
+                .insts
+                .iter()
+                .all(|(inst, _)| !mutates_scope_epoch(inst))
+        });
+        if !is_epoch_pure {
+            continue;
+        }
+
+        let outside_preds: SmallVec<[MirBlockId; 2]> = preds[header.index()]
+            .iter()
+            .copied()
+            .filter(|&p| !loop_mask[p.index()])
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let preheader_jump_args = match &func.blocks[preheader.index()].term {
+            MirTerm::Jump { target, args } if *target == header => args.clone(),
+            _ => continue,
+        };
+
+        let mut preheader_guards =
+            collect_active_guards_at_end(&func.blocks[preheader.index()].insts);
+        let header_params = func.blocks[header.index()].params.clone();
+
+        // Collect candidate loop-invariant GuardEpoch instructions inside the loop in RPO order.
+        let mut candidates = Vec::new();
+        for &bb in rpo {
+            if !loop_mask[bb.index()] {
+                continue;
+            }
+            for &(ref inst, span) in &func.blocks[bb.index()].insts {
+                if let MirInst::GuardEpoch {
+                    expected_epoch_val,
+                    deopt,
+                } = *inst
+                {
+                    candidates.push((expected_epoch_val, deopt, span));
+                }
+            }
+        }
+
+        for (epoch_val, deopt, span) in candidates {
+            if preheader_guards.contains(&epoch_val) {
+                continue;
+            }
+            let Some(epoch_def) = def_bb.get(epoch_val.index()).and_then(|b| *b) else {
+                continue;
+            };
+            if !dom.dominates(epoch_def, preheader) {
+                continue;
+            }
+
+            let Some(hoisted_deopt) = resolve_preheader_deopt(
+                func,
+                deopt,
+                preheader,
+                &header_params,
+                &preheader_jump_args,
+                def_bb,
+                dom,
+            ) else {
+                continue;
+            };
+
+            func.blocks[preheader.index()].insts.push((
+                MirInst::GuardEpoch {
+                    expected_epoch_val: epoch_val,
+                    deopt: hoisted_deopt,
+                },
+                span,
+            ));
+            preheader_guards.push(epoch_val);
+            hoisted += 1;
+        }
+    }
+
+    hoisted
+}
+
+fn collect_natural_loop(
+    block_count: usize,
+    header: MirBlockId,
+    backedges: &[MirBlockId],
+    preds: &[Vec<MirBlockId>],
+) -> Vec<bool> {
+    let mut in_loop = vec![false; block_count];
+    in_loop[header.index()] = true;
+    let mut worklist = VecDeque::new();
+
+    for &b in backedges {
+        if !in_loop[b.index()] {
+            in_loop[b.index()] = true;
+            worklist.push_back(b);
+        }
+    }
+
+    while let Some(curr) = worklist.pop_front() {
+        for &p in &preds[curr.index()] {
+            if !in_loop[p.index()] {
+                in_loop[p.index()] = true;
+                worklist.push_back(p);
+            }
+        }
+    }
+
+    in_loop
+}
+
+fn collect_active_guards_at_end(insts: &[(MirInst, osh_core::Span)]) -> SmallVec<[MirVal; 4]> {
+    let mut active = SmallVec::new();
+    for (inst, _) in insts {
+        if mutates_scope_epoch(inst) {
+            active.clear();
+        } else if let MirInst::GuardEpoch {
+            expected_epoch_val, ..
+        } = *inst
+            && !active.contains(&expected_epoch_val)
+        {
+            active.push(expected_epoch_val);
+        }
+    }
+    active
+}
+
+fn resolve_preheader_deopt(
+    func: &mut MirFunction,
+    deopt: DeoptPointId,
+    preheader: MirBlockId,
+    header_params: &[(MirVal, crate::types::MirTy)],
+    preheader_jump_args: &[MirVal],
+    def_bb: &[Option<MirBlockId>],
+    dom: &Dominators,
+) -> Option<DeoptPointId> {
+    let point = func.deopt_points.get(deopt.index())?;
+
+    let mut needs_remap = false;
+    let mut remapped = SmallVec::with_capacity(point.live_mappings.len());
+
+    for &(reg, val) in &point.live_mappings {
+        let val_def = def_bb.get(val.index()).and_then(|b| *b)?;
+        if dom.dominates(val_def, preheader) {
+            remapped.push((reg, val));
+            continue;
+        }
+        // Remap loop header block parameters to the preheader jump's initial arguments.
+        let param_idx = header_params.iter().position(|&(p, _)| p == val)?;
+        let init_val = *preheader_jump_args.get(param_idx)?;
+        let init_def = def_bb.get(init_val.index()).and_then(|b| *b)?;
+        if !dom.dominates(init_def, preheader) {
+            return None;
+        }
+        needs_remap = true;
+        remapped.push((reg, init_val));
+    }
+
+    if !needs_remap {
+        return Some(deopt);
+    }
+
+    let tier1_pc = point.tier1_pc;
+    let new_id = u32::try_from(func.deopt_points.len()).ok()?;
+    func.deopt_points.push(DeoptPoint {
+        tier1_pc,
+        live_mappings: remapped,
+    });
+    Some(DeoptPointId(new_id))
+}
+
+#[derive(Clone, Eq, PartialEq, Debug)]
+enum AvailGuards {
+    All,
+    Specific(SmallVec<[MirVal; 4]>),
+}
+
+impl AvailGuards {
+    fn empty() -> Self {
+        Self::Specific(SmallVec::new())
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, x) | (x, Self::All) => x.clone(),
+            (Self::Specific(a), Self::Specific(b)) => {
+                let mut out = SmallVec::new();
+                for &v in a {
+                    if b.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                Self::Specific(out)
+            }
+        }
+    }
+
+    fn insert(&mut self, val: MirVal) {
+        if let Self::Specific(list) = self
+            && let Err(pos) = list.binary_search(&val)
+        {
+            list.insert(pos, val);
+        }
+    }
+
+    fn contains(&self, val: MirVal) -> bool {
+        match self {
+            Self::All => true,
+            Self::Specific(list) => list.binary_search(&val).is_ok(),
+        }
+    }
+}
+
+fn transfer_guards(insts: &[(MirInst, osh_core::Span)], input: &AvailGuards) -> AvailGuards {
+    let mut state = input.clone();
+    for (inst, _) in insts {
+        if mutates_scope_epoch(inst) {
+            state = AvailGuards::empty();
+        } else if let MirInst::GuardEpoch {
+            expected_epoch_val, ..
+        } = *inst
+        {
+            state.insert(expected_epoch_val);
+        }
+    }
+    state
+}
+
+fn eliminate_redundant_epoch_guards(
+    func: &mut MirFunction,
+    dom: &Dominators,
+    rpo: &[MirBlockId],
+    preds: &[Vec<MirBlockId>],
+) -> usize {
+    let n = func.blocks.len();
+    let mut avail_in = vec![AvailGuards::empty(); n];
+    let mut avail_out = vec![AvailGuards::empty(); n];
+
+    for &bb in rpo {
+        if bb != MirBlockId(0) {
+            avail_in[bb.index()] = AvailGuards::All;
+        }
+        avail_out[bb.index()] =
+            transfer_guards(&func.blocks[bb.index()].insts, &avail_in[bb.index()]);
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in rpo {
+            if bb == MirBlockId(0) {
+                continue;
+            }
+            let mut merged = AvailGuards::All;
+            for &p in &preds[bb.index()] {
+                merged = merged.intersect(&avail_out[p.index()]);
+            }
+            if merged != avail_in[bb.index()] {
+                avail_in[bb.index()] = merged;
+                avail_out[bb.index()] =
+                    transfer_guards(&func.blocks[bb.index()].insts, &avail_in[bb.index()]);
+                changed = true;
+            }
+        }
+    }
+
+    let mut eliminated = 0usize;
+    for (bi, block) in func.blocks.iter_mut().enumerate() {
+        let bb = MirBlockId(bi as u32);
+        let mut active = if dom.is_reachable(bb) {
+            avail_in[bi].clone()
+        } else {
+            AvailGuards::empty()
+        };
+
+        block.insts.retain(|(inst, _)| {
+            if mutates_scope_epoch(inst) {
+                active = AvailGuards::empty();
+                return true;
+            }
+            if let MirInst::GuardEpoch {
+                expected_epoch_val, ..
+            } = *inst
+            {
+                if active.contains(expected_epoch_val) {
+                    eliminated += 1;
+                    return false;
+                }
+                active.insert(expected_epoch_val);
+            }
+            true
+        });
+    }
+
+    eliminated
+}

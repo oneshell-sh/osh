@@ -18,23 +18,31 @@
 //! let mut b = MirBuilder::new(Some(name), DialectId::Zsh);
 //! let entry = b.create_block();
 //! b.switch_to_block(entry);
-//! let z = b.const_int(0, span);
-//! let st = b.int_to_status(z, span);
+//! let a = b.const_int(2, span);
+//! let c = b.const_int(3, span);
+//! let sum = b.iadd(a, c, span);
+//! let st = b.int_to_status(sum, span);
 //! b.ret(st);
 //!
-//! let func = b.build_verified().expect("valid MIR");
+//! let mut func = b.build_verified().expect("valid MIR");
+//! let stats = osh_mir::optimize_mir(&mut func);
+//! assert!(stats.consts_folded >= 1);
+//! assert!(func.effects.pure_arith);
 //! assert_eq!(verify_mir(&func), Ok(()));
 //! assert!(format_mir(&func, &interner).contains("fn @zero"));
 //! ```
 
 mod builder;
 pub mod ir;
+pub mod opt;
 pub mod print;
 pub mod types;
 pub mod verify;
 
 pub use builder::MirBuilder;
 pub use ir::{MirBlock, MirFunction, MirInst, MirTerm};
+pub use opt::effects::analyze_effects;
+pub use opt::{OptStats, optimize_mir};
 pub use osh_hir::TrimSide;
 pub use print::format_mir;
 pub use types::{

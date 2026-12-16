@@ -311,6 +311,68 @@ impl MirInst {
         }
     }
 
+    /// Invokes `f` mutably for every SSA value operand read by this instruction.
+    pub fn visit_uses_mut(&mut self, mut f: impl FnMut(&mut MirVal)) {
+        match self {
+            Self::ConstInt { .. }
+            | Self::ConstFloat { .. }
+            | Self::ConstBytes { .. }
+            | Self::LoadLocalInt { .. }
+            | Self::LoadLocalBytes { .. }
+            | Self::LoadDynVar { .. }
+            | Self::ParamExpandGeneral { .. }
+            | Self::WordBuild { .. }
+            | Self::ExecPipeline { .. }
+            | Self::Safepoint { .. }
+            | Self::LoopBackedgeTick { .. } => {}
+            Self::IAdd { lhs, rhs, .. }
+            | Self::ISub { lhs, rhs, .. }
+            | Self::IMul { lhs, rhs, .. }
+            | Self::IDiv { lhs, rhs, .. }
+            | Self::ICmp { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Self::IntToStatus { src: v, .. }
+            | Self::StoreLocalInt { val: v, .. }
+            | Self::StoreLocalBytes { val: v, .. }
+            | Self::StoreDynVar { val: v, .. }
+            | Self::GuardEpoch {
+                expected_epoch_val: v,
+                ..
+            }
+            | Self::GuardInt { val: v, .. }
+            | Self::TrimFast { src: v, .. }
+            | Self::AssocGet { key: v, .. }
+            | Self::AssocExists { key: v, .. }
+            | Self::ExecBuiltinFast { argv: v, .. }
+            | Self::CallShellFunc { argv: v, .. } => f(v),
+            Self::ReplaceFast { src, rep, .. } => {
+                f(src);
+                f(rep);
+            }
+            Self::ExecSimple {
+                assigns,
+                argv,
+                redirs,
+                ..
+            } => {
+                if let Some(a) = assigns {
+                    f(a);
+                }
+                f(argv);
+                if let Some(r) = redirs {
+                    f(r);
+                }
+            }
+            Self::ExecSubshell { redirs, .. } => {
+                if let Some(r) = redirs {
+                    f(r);
+                }
+            }
+        }
+    }
+
     /// Returns the [`DeoptPointId`] referenced by this instruction, if any.
     #[must_use]
     pub const fn deopt_point(&self) -> Option<DeoptPointId> {
@@ -374,6 +436,33 @@ impl MirTerm {
             }
             Self::SwitchBytes { scrutinee, .. } => f(*scrutinee),
             Self::Return { status } => f(*status),
+        }
+    }
+
+    /// Invokes `f` mutably for every SSA value operand read by this terminator.
+    pub fn visit_uses_mut(&mut self, mut f: impl FnMut(&mut MirVal)) {
+        match self {
+            Self::Jump { args, .. } => {
+                for v in args {
+                    f(v);
+                }
+            }
+            Self::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(cond);
+                for v in then_args {
+                    f(v);
+                }
+                for v in else_args {
+                    f(v);
+                }
+            }
+            Self::SwitchBytes { scrutinee, .. } => f(scrutinee),
+            Self::Return { status } => f(status),
         }
     }
 

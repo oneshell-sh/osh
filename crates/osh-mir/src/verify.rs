@@ -1,4 +1,4 @@
-mod dom;
+pub(crate) mod dom;
 mod error;
 
 use crate::ir::{MirFunction, MirInst, MirTerm};

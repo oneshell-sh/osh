@@ -4,14 +4,14 @@ use crate::ir::MirFunction;
 use crate::types::MirBlockId;
 
 /// Bitset-based dominator analysis over blocks reachable from entry block `bb0`.
-pub(super) struct Dominators {
+pub(crate) struct Dominators {
     reachable: Vec<bool>,
     words: usize,
     bits: Vec<u64>,
 }
 
 impl Dominators {
-    pub(super) fn compute(func: &MirFunction) -> Self {
+    pub(crate) fn compute(func: &MirFunction) -> Self {
         let n = func.blocks.len();
         let mut reachable = vec![false; n];
         let mut queue = VecDeque::new();
@@ -75,11 +75,11 @@ impl Dominators {
         }
     }
 
-    pub(super) fn is_reachable(&self, bb: MirBlockId) -> bool {
+    pub(crate) fn is_reachable(&self, bb: MirBlockId) -> bool {
         self.reachable.get(bb.index()).copied().unwrap_or(false)
     }
 
-    pub(super) fn dominates(&self, def_bb: MirBlockId, use_bb: MirBlockId) -> bool {
+    pub(crate) fn dominates(&self, def_bb: MirBlockId, use_bb: MirBlockId) -> bool {
         let d = def_bb.index();
         let u = use_bb.index();
         if !self.is_reachable(def_bb) || !self.is_reachable(use_bb) {
