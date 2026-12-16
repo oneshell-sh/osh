@@ -1,0 +1,391 @@
+//! Explicit heap-stack Tier-1 bytecode VM with static unwinding and `JitBackend` integration hook.
+
+pub(crate) mod exec;
+pub(crate) mod pipeline;
+mod step;
+mod unwind;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use osh_core::{ExitStatus, SmallBytes};
+use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
+use osh_jit_forge::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier};
+use osh_mir::{MirFuncId, MirFunction};
+use osh_state::ShellState;
+use osh_sys::OsWorld;
+use rustc_hash::FxHashMap;
+
+use crate::bytecode::{BytecodeChunk, compile_hir, compile_hir_with_id};
+use crate::error::{ControlFlow, VmError};
+use crate::redir::SavedFdFrame;
+use crate::traits::{BuiltinDispatcher, EvalHost};
+use crate::vm::exec::resolve_command_path;
+use crate::vm::pipeline::{exec_cmd_subst, exec_proc_subst, sub_unit_for_stmt};
+use crate::vm::unwind::{cleanup_finished_frame, drain_all_frames, unwind_frames};
+
+/// Execution context bundling mutable shell state, OS world, builtins, eval host, and VM.
+pub struct ExecCtx<'a, W: OsWorld, B: BuiltinDispatcher<W>> {
+    pub state: &'a mut ShellState,
+    pub world: &'a mut W,
+    pub builtins: &'a mut B,
+    pub host: &'a mut dyn EvalHost<W>,
+    pub vm: &'a mut ShellVm,
+}
+
+impl<W: OsWorld, B: BuiltinDispatcher<W>> fmt::Debug for ExecCtx<'_, W, B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecCtx")
+            .field("vm", &self.vm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
+    /// Creates an execution context from disjoint mutable handles.
+    pub fn new(
+        state: &'a mut ShellState,
+        world: &'a mut W,
+        builtins: &'a mut B,
+        host: &'a mut dyn EvalHost<W>,
+        vm: &'a mut ShellVm,
+    ) -> Self {
+        Self {
+            state,
+            world,
+            builtins,
+            host,
+            vm,
+        }
+    }
+    pub(crate) fn resolve_command_path(&mut self, cmd: &[u8]) -> Option<osh_core::NulFreeBytes> {
+        resolve_command_path(self, cmd)
+    }
+
+    pub(crate) fn exec_cmd_subst(
+        &mut self,
+        unit: &HirUnit,
+        body: StmtId,
+        mode: CmdSubstMode,
+    ) -> Result<SmallBytes, VmError> {
+        exec_cmd_subst(self, unit, body, mode)
+    }
+
+    pub(crate) fn exec_proc_subst(
+        &mut self,
+        unit: &HirUnit,
+        dir: ProcSubstDir,
+        body: StmtId,
+    ) -> Result<SmallBytes, VmError> {
+        exec_proc_subst(self, unit, dir, body)
+    }
+
+    pub(crate) fn exec_substatement_in_current_shell(
+        &mut self,
+        unit: &HirUnit,
+        stmt: StmtId,
+    ) -> Result<ExitStatus, VmError> {
+        let sub = sub_unit_for_stmt(unit, stmt);
+        self.vm
+            .exec_hir_arc(self.state, self.world, self.builtins, self.host, sub)
+    }
+
+    pub(crate) fn exec_substatement_isolated(
+        &mut self,
+        unit: &HirUnit,
+        stmt: StmtId,
+    ) -> Result<ExitStatus, VmError> {
+        let sub = sub_unit_for_stmt(unit, stmt);
+        let mut child_state = self.state.fork_logical();
+        self.vm
+            .exec_hir_arc(&mut child_state, self.world, self.builtins, self.host, sub)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum IterState {
+    ForIn { items: Vec<SmallBytes>, idx: usize },
+    Repeat { remaining: u64 },
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ActiveLoop {
+    pub(super) break_pc: u32,
+    pub(super) continue_pc: u32,
+    pub(super) iter_depth: usize,
+    pub(super) redir_depth: usize,
+    pub(super) lexical_depth: usize,
+    pub(super) case_depth: usize,
+    pub(super) ran_body: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct ActiveCase {
+    pub(super) scrutinee: SmallBytes,
+    pub(super) matched: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct PendingAlways {
+    pub(super) flow: ControlFlow,
+    pub(super) pending_err: Option<VmError>,
+    pub(super) saved_status: ExitStatus,
+    pub(super) after_pc: u32,
+}
+
+/// Heap-allocated shell VM activation frame (enables 2,000+ deep shell recursion on 8 MB stacks).
+#[derive(Debug)]
+pub(super) struct CallFrame {
+    pub(super) chunk: Arc<BytecodeChunk>,
+    pub(super) pc: usize,
+    pub(super) is_function: bool,
+    pub(super) caller_redirs_on_return: Option<SavedFdFrame>,
+    pub(super) caller_temp_env_on_return: bool,
+    pub(super) saved_redirs: Vec<SavedFdFrame>,
+    pub(super) lexical_scopes: usize,
+    pub(super) loop_stack: Vec<ActiveLoop>,
+    pub(super) iter_stack: Vec<IterState>,
+    pub(super) case_stack: Vec<ActiveCase>,
+    pub(super) always_stack: Vec<PendingAlways>,
+}
+
+impl CallFrame {
+    fn new_root(chunk: Arc<BytecodeChunk>) -> Self {
+        Self {
+            chunk,
+            pc: 0,
+            is_function: false,
+            caller_redirs_on_return: None,
+            caller_temp_env_on_return: false,
+            saved_redirs: Vec::new(),
+            lexical_scopes: 0,
+            loop_stack: Vec::new(),
+            iter_stack: Vec::new(),
+            case_stack: Vec::new(),
+            always_stack: Vec::new(),
+        }
+    }
+
+    pub(super) fn new_function(
+        chunk: Arc<BytecodeChunk>,
+        caller_redirs: SavedFdFrame,
+        has_temp_env: bool,
+    ) -> Self {
+        Self {
+            chunk,
+            pc: 0,
+            is_function: true,
+            caller_redirs_on_return: Some(caller_redirs),
+            caller_temp_env_on_return: has_temp_env,
+            saved_redirs: Vec::new(),
+            lexical_scopes: 0,
+            loop_stack: Vec::new(),
+            iter_stack: Vec::new(),
+            case_stack: Vec::new(),
+            always_stack: Vec::new(),
+        }
+    }
+}
+
+/// Tier-1 register/slot bytecode virtual machine with explicit heap frames and Tier-2 JIT hook.
+pub struct ShellVm {
+    jit: Option<Box<dyn JitBackend>>,
+    chunk_cache: FxHashMap<u64, Arc<BytecodeChunk>>,
+    compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
+    pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
+    rng_state: u64,
+    start_instant: Instant,
+}
+
+impl fmt::Debug for ShellVm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShellVm")
+            .field("has_jit", &self.jit.is_some())
+            .field("cached_chunks", &self.chunk_cache.len())
+            .field("compiled_jit_entries", &self.compiled_jit.len())
+            .finish()
+    }
+}
+
+impl Default for ShellVm {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ShellVm {
+    /// Creates a new `ShellVm` with an optional Tier-2 [`JitBackend`] (e.g. `ForgeJitBackend`).
+    #[must_use]
+    pub fn new(jit: Option<Box<dyn JitBackend>>) -> Self {
+        Self {
+            jit,
+            chunk_cache: FxHashMap::default(),
+            compiled_jit: FxHashMap::default(),
+            loop_hotness: FxHashMap::default(),
+            rng_state: 0x9e37_79b9_7f4a_7c15,
+            start_instant: Instant::now(),
+        }
+    }
+
+    /// Returns `true` when a Tier-2 [`JitBackend`] is attached.
+    #[inline]
+    #[must_use]
+    pub fn has_jit(&self) -> bool {
+        self.jit.is_some()
+    }
+
+    /// Borrows the attached [`JitBackend`], if any.
+    #[inline]
+    pub fn jit_backend_mut(&mut self) -> Option<&mut (dyn JitBackend + 'static)> {
+        self.jit.as_deref_mut()
+    }
+
+    /// Compiles and caches a Tier-2 native entry via the attached [`JitBackend`] for Phase 2 OSR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCompileError`] if JIT compilation fails, or `Ok(None)` if no JIT backend is attached.
+    pub fn compile_mir_jit(
+        &mut self,
+        func_id: u64,
+        mir: &MirFunction,
+        tier: JitOptTier,
+    ) -> Result<Option<Arc<dyn CompiledJitEntry>>, JitCompileError> {
+        let Some(ref mut backend) = self.jit else {
+            return Ok(None);
+        };
+        let compiled = backend.compile_function(MirFuncId(func_id as u32), mir, tier)?;
+        self.compiled_jit.insert(func_id, Arc::clone(&compiled));
+        Ok(Some(compiled))
+    }
+
+    /// Returns the recorded backedge hotness count for `(func_id, loop_id)`.
+    #[inline]
+    #[must_use]
+    pub fn loop_hotness(&self, func_id: u64, loop_id: u32) -> u32 {
+        self.loop_hotness
+            .get(&(func_id, loop_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns elapsed whole seconds since VM creation (`$SECONDS`).
+    #[inline]
+    #[must_use]
+    pub fn elapsed_seconds(&self) -> u64 {
+        self.start_instant.elapsed().as_secs()
+    }
+
+    /// Produces the next pseudo-random integer in `0..32768` (`$RANDOM`).
+    #[inline]
+    pub fn next_random(&mut self) -> u16 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 49) & 0x7fff) as u16
+    }
+
+    /// Compiles and executes `unit` against `state` and `world`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on verification, state, OS, runtime, call-depth, or `exit` events.
+    pub fn exec_hir<W: OsWorld, B: BuiltinDispatcher<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtins: &mut B,
+        host: &mut dyn EvalHost<W>,
+        unit: &HirUnit,
+    ) -> Result<ExitStatus, VmError> {
+        self.exec_hir_arc(state, world, builtins, host, Arc::new(unit.clone()))
+    }
+
+    /// Compiles and executes an `Arc<HirUnit>` using the explicit heap-stack VM loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on verification, state, OS, runtime, call-depth, or `exit` events.
+    pub fn exec_hir_arc<W: OsWorld, B: BuiltinDispatcher<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtins: &mut B,
+        host: &mut dyn EvalHost<W>,
+        unit: Arc<HirUnit>,
+    ) -> Result<ExitStatus, VmError> {
+        let root_chunk = compile_hir(unit)?;
+        self.run_chunk(state, world, builtins, host, root_chunk)
+    }
+
+    pub(super) fn get_or_compile_function(
+        &mut self,
+        func_id: u64,
+        hir: &Arc<HirUnit>,
+    ) -> Result<Arc<BytecodeChunk>, VmError> {
+        if let Some(chunk) = self.chunk_cache.get(&func_id) {
+            return Ok(Arc::clone(chunk));
+        }
+        let compiled = compile_hir_with_id(Arc::clone(hir), Some(func_id))?;
+        self.chunk_cache.insert(func_id, Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    fn run_chunk<W: OsWorld, B: BuiltinDispatcher<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtins: &mut B,
+        host: &mut dyn EvalHost<W>,
+        root_chunk: Arc<BytecodeChunk>,
+    ) -> Result<ExitStatus, VmError> {
+        let mut frames: Vec<CallFrame> = Vec::with_capacity(16);
+        frames.push(CallFrame::new_root(root_chunk));
+
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return Ok(state.last_status);
+            };
+            if frame.pc >= frame.chunk.ops.len() {
+                let finished = frames.pop().expect("checked non-empty");
+                cleanup_finished_frame(finished, state, world)?;
+                continue;
+            }
+
+            let op = frame.chunk.ops[frame.pc];
+            let chunk = Arc::clone(&frame.chunk);
+            frame.pc += 1;
+
+            let step_res = self.execute_op(&mut frames, &chunk, op, state, world, builtins, host);
+
+            match step_res {
+                Ok(ControlFlow::Normal) => {}
+                Ok(flow) => {
+                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world) {
+                        drain_all_frames(&mut frames, state, world);
+                        return Err(err);
+                    }
+                }
+                Err(VmError::Exit(st)) => {
+                    if let Err(err) =
+                        unwind_frames(&mut frames, ControlFlow::Exit(st), None, state, world)
+                    {
+                        drain_all_frames(&mut frames, state, world);
+                        return Err(err);
+                    }
+                }
+                Err(err) => {
+                    if let Err(unhandled) =
+                        unwind_frames(&mut frames, ControlFlow::Normal, Some(err), state, world)
+                    {
+                        drain_all_frames(&mut frames, state, world);
+                        return Err(unhandled);
+                    }
+                }
+            }
+        }
+    }
+}

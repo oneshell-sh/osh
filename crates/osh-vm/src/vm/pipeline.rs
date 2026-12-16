@@ -1,0 +1,521 @@
+//! Pipeline, subshell, background job, command substitution, and process substitution engine.
+
+use std::sync::Arc;
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, SmallBytes};
+use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId};
+use osh_sys::{ForkOutcome, OpenFlags, OsWorld, WaitOpts, WaitStatus};
+
+use crate::error::VmError;
+use crate::redir::{SavedFdFrame, is_enosys};
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+/// Executes a multi-stage or timed [`Stmt::Pipeline`] with `lastpipe`, `pipestatus`,
+/// `pipefail`, and `!` negation.
+pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stmt_id: StmtId,
+) -> Result<ExitStatus, VmError> {
+    let (stages, pipe_stderr, negated) = match unit.stmt(stmt_id).map(|(s, _)| s) {
+        Some(Stmt::Pipeline {
+            stages,
+            pipe_stderr,
+            negated,
+            ..
+        }) => (stages.clone(), pipe_stderr.clone(), *negated),
+        _ => return Err(VmError::Runtime(format!("expected pipeline at {stmt_id}"))),
+    };
+
+    if stages.is_empty() {
+        ctx.state.pipestatus.clear();
+        let st = if negated {
+            ExitStatus::FAILURE
+        } else {
+            ExitStatus::SUCCESS
+        };
+        ctx.state.last_status = st;
+        return Ok(st);
+    }
+
+    if stages.len() == 1 {
+        let st = ctx.exec_substatement_in_current_shell(unit, stages[0])?;
+        ctx.state.pipestatus = vec![st];
+        let final_st = if negated { negate_status(st) } else { st };
+        ctx.state.last_status = final_st;
+        return Ok(final_st);
+    }
+
+    // Create N - 1 CLOEXEC pipes.
+    let n = stages.len();
+    let mut pipes: Vec<(Fd, Fd)> = Vec::with_capacity(n - 1);
+    for _ in 0..(n - 1) {
+        match ctx.world.pipe_cloexec() {
+            Ok(pair) => pipes.push(pair),
+            Err(err) => {
+                for (r, w) in pipes {
+                    let _ = ctx.world.close_fd(r);
+                    let _ = ctx.world.close_fd(w);
+                }
+                return Err(VmError::Sys(err));
+            }
+        }
+    }
+
+    // Attempt real Unix fork-based concurrent pipeline; fall back cleanly on ENOSYS (MockWorld).
+    let statuses = match exec_pipeline_forked(ctx, unit, &stages, &pipe_stderr, &pipes) {
+        Ok(sts) => sts,
+        Err(PipelineForkFallback::NoSys) => {
+            exec_pipeline_in_process(ctx, unit, &stages, &pipe_stderr, &pipes)?
+        }
+        Err(PipelineForkFallback::Error(err)) => {
+            close_all_pipes(ctx.world, &pipes);
+            return Err(err);
+        }
+    };
+
+    ctx.state.pipestatus = statuses.clone();
+    let mut final_st = if ctx.state.policy.pipefail {
+        statuses
+            .iter()
+            .rev()
+            .find(|st| !st.is_success())
+            .copied()
+            .unwrap_or(ExitStatus::SUCCESS)
+    } else {
+        statuses.last().copied().unwrap_or(ExitStatus::SUCCESS)
+    };
+    if negated {
+        final_st = negate_status(final_st);
+    }
+    ctx.state.last_status = final_st;
+    Ok(final_st)
+}
+
+enum PipelineForkFallback {
+    NoSys,
+    Error(VmError),
+}
+
+fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stages: &[StmtId],
+    pipe_stderr: &[bool],
+    pipes: &[(Fd, Fd)],
+) -> Result<Vec<ExitStatus>, PipelineForkFallback> {
+    let n = stages.len();
+    let run_last_in_parent = ctx.state.policy.lastpipe;
+    let fork_count = if run_last_in_parent { n - 1 } else { n };
+    let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
+
+    for i in 0..fork_count {
+        match ctx.world.fork_subshell() {
+            Ok(ForkOutcome::Child) => {
+                ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                if i > 0 {
+                    let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
+                }
+                if i + 1 < n {
+                    let _ = ctx.world.dup2(pipes[i].1, Fd::STDOUT);
+                    if pipe_stderr.get(i).copied().unwrap_or(false) {
+                        let _ = ctx.world.dup2(pipes[i].1, Fd::STDERR);
+                    }
+                }
+                close_all_pipes(ctx.world, pipes);
+                let code = match ctx.exec_substatement_in_current_shell(unit, stages[i]) {
+                    Ok(st) => st,
+                    Err(VmError::Exit(st)) => st,
+                    Err(_) => ExitStatus::FAILURE,
+                };
+                ctx.world.exit_subshell(code);
+            }
+            Ok(ForkOutcome::Parent { child }) => {
+                child_pids.push(child);
+            }
+            Err(err) if is_enosys(err) && i == 0 => {
+                return Err(PipelineForkFallback::NoSys);
+            }
+            Err(err) => {
+                for pid in child_pids {
+                    let _ = wait_for_exit_status(ctx.world, pid);
+                }
+                return Err(PipelineForkFallback::Error(VmError::Sys(err)));
+            }
+        }
+    }
+
+    let mut statuses: Vec<ExitStatus> = Vec::with_capacity(n);
+
+    if run_last_in_parent {
+        // Close every pipe end in parent except the read end of the final pipe.
+        let last_read = pipes[n - 2].0;
+        for (idx, &(r, w)) in pipes.iter().enumerate() {
+            if idx != n - 2 {
+                let _ = ctx.world.close_fd(r);
+            }
+            let _ = ctx.world.close_fd(w);
+        }
+        let mut saved = SavedFdFrame::new();
+        if let Err(err) = saved.save_fd(ctx.world, Fd::STDIN) {
+            let _ = ctx.world.close_fd(last_read);
+            for pid in child_pids {
+                let _ = wait_for_exit_status(ctx.world, pid);
+            }
+            return Err(PipelineForkFallback::Error(err));
+        }
+        let dup_res = ctx.world.dup2(last_read, Fd::STDIN);
+        let _ = ctx.world.close_fd(last_read);
+        if let Err(err) = dup_res {
+            let _ = saved.restore(ctx.world);
+            for pid in child_pids {
+                let _ = wait_for_exit_status(ctx.world, pid);
+            }
+            return Err(PipelineForkFallback::Error(VmError::Sys(err)));
+        }
+
+        let last_res = ctx.exec_substatement_in_current_shell(unit, stages[n - 1]);
+        let _ = saved.restore(ctx.world);
+
+        for pid in child_pids {
+            statuses.push(wait_for_exit_status(ctx.world, pid));
+        }
+        let last_st = match last_res {
+            Ok(st) => st,
+            Err(VmError::Exit(st)) => return Err(PipelineForkFallback::Error(VmError::Exit(st))),
+            Err(err) => return Err(PipelineForkFallback::Error(err)),
+        };
+        statuses.push(last_st);
+    } else {
+        close_all_pipes(ctx.world, pipes);
+        for pid in child_pids {
+            statuses.push(wait_for_exit_status(ctx.world, pid));
+        }
+    }
+
+    Ok(statuses)
+}
+
+fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stages: &[StmtId],
+    pipe_stderr: &[bool],
+    pipes: &[(Fd, Fd)],
+) -> Result<Vec<ExitStatus>, VmError> {
+    let n = stages.len();
+    let mut statuses = Vec::with_capacity(n);
+
+    for (i, &stage_id) in stages.iter().enumerate() {
+        let mut saved = SavedFdFrame::new();
+        if i > 0 {
+            saved.save_fd(ctx.world, Fd::STDIN)?;
+            ctx.world.dup2(pipes[i - 1].0, Fd::STDIN)?;
+        }
+        if i + 1 < n {
+            saved.save_fd(ctx.world, Fd::STDOUT)?;
+            ctx.world.dup2(pipes[i].1, Fd::STDOUT)?;
+            if pipe_stderr.get(i).copied().unwrap_or(false) {
+                saved.save_fd(ctx.world, Fd::STDERR)?;
+                ctx.world.dup2(pipes[i].1, Fd::STDERR)?;
+            }
+        }
+
+        let is_last_parent = i + 1 == n && ctx.state.policy.lastpipe;
+        let stage_res = if is_last_parent {
+            ctx.exec_substatement_in_current_shell(unit, stage_id)
+        } else {
+            ctx.exec_substatement_isolated(unit, stage_id)
+        };
+
+        let _ = saved.restore(ctx.world);
+        if i > 0 {
+            let _ = ctx.world.close_fd(pipes[i - 1].0);
+        }
+        if i + 1 < n {
+            let _ = ctx.world.close_fd(pipes[i].1);
+        }
+
+        let st = match stage_res {
+            Ok(st) => st,
+            Err(VmError::Exit(st)) if !is_last_parent => st,
+            Err(err) => {
+                // Close any remaining pipe descriptors before propagating error.
+                for &(r, w) in &pipes[i..] {
+                    let _ = ctx.world.close_fd(r);
+                    let _ = ctx.world.close_fd(w);
+                }
+                return Err(err);
+            }
+        };
+        statuses.push(st);
+    }
+
+    Ok(statuses)
+}
+
+/// Executes a `Stmt::Subshell` body via `fork_subshell` + `exit_subshell`, or logical fork on `MockWorld`.
+pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+) -> Result<ExitStatus, VmError> {
+    match ctx.world.fork_subshell() {
+        Ok(ForkOutcome::Child) => {
+            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            let st = match ctx.exec_substatement_in_current_shell(unit, body) {
+                Ok(st) => st,
+                Err(VmError::Exit(st)) => st,
+                Err(_) => ExitStatus::FAILURE,
+            };
+            ctx.world.exit_subshell(st);
+        }
+        Ok(ForkOutcome::Parent { child }) => {
+            let st = wait_for_exit_status(ctx.world, child);
+            ctx.state.last_status = st;
+            Ok(st)
+        }
+        Err(err) if is_enosys(err) => {
+            let st = match ctx.exec_substatement_isolated(unit, body) {
+                Ok(st) => st,
+                Err(VmError::Exit(st)) => st,
+                Err(other) => return Err(other),
+            };
+            ctx.state.last_status = st;
+            Ok(st)
+        }
+        Err(err) => Err(VmError::Sys(err)),
+    }
+}
+
+/// Launches an asynchronous background job (`cmd &` / `cmd &!`).
+pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stmt: StmtId,
+    disown: bool,
+) -> Result<ExitStatus, VmError> {
+    match ctx.world.fork_subshell() {
+        Ok(ForkOutcome::Child) => {
+            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            let st = match ctx.exec_substatement_in_current_shell(unit, stmt) {
+                Ok(st) => st,
+                Err(VmError::Exit(st)) => st,
+                Err(_) => ExitStatus::FAILURE,
+            };
+            ctx.world.exit_subshell(st);
+        }
+        Ok(ForkOutcome::Parent { child }) => {
+            ctx.state.last_bg_pid = Some(child);
+            if !disown {
+                ctx.state
+                    .jobs
+                    .insert(Pgid(child.0), vec![child], SmallBytes::from("&"), true);
+            }
+            ctx.state.last_status = ExitStatus::SUCCESS;
+            Ok(ExitStatus::SUCCESS)
+        }
+        Err(err) if is_enosys(err) => {
+            let _ = ctx.exec_substatement_isolated(unit, stmt);
+            ctx.state.last_status = ExitStatus::SUCCESS;
+            Ok(ExitStatus::SUCCESS)
+        }
+        Err(err) => Err(VmError::Sys(err)),
+    }
+}
+
+/// Captures command substitution `$(...)` / `` `...` `` / `${| ... }` output, stripping trailing `\n`.
+pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+    mode: CmdSubstMode,
+) -> Result<SmallBytes, VmError> {
+    if mode == CmdSubstMode::NoFork {
+        let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+        let mut saved = SavedFdFrame::new();
+        saved.save_fd(ctx.world, Fd::STDOUT)?;
+        ctx.world.dup2(wfd, Fd::STDOUT)?;
+        let _ = ctx.world.close_fd(wfd);
+        let run_res = ctx.exec_substatement_in_current_shell(unit, body);
+        let _ = saved.restore(ctx.world);
+        let raw = read_all_fd(ctx.world, rfd);
+        let _ = ctx.world.close_fd(rfd);
+        let status = run_res?;
+        ctx.state.last_status = status;
+        return Ok(strip_trailing_newlines(raw));
+    }
+
+    let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+    match ctx.world.fork_subshell() {
+        Ok(ForkOutcome::Child) => {
+            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            let _ = ctx.world.close_fd(rfd);
+            let _ = ctx.world.dup2(wfd, Fd::STDOUT);
+            let _ = ctx.world.close_fd(wfd);
+            let st = match ctx.exec_substatement_in_current_shell(unit, body) {
+                Ok(st) => st,
+                Err(VmError::Exit(st)) => st,
+                Err(_) => ExitStatus::FAILURE,
+            };
+            ctx.world.exit_subshell(st);
+        }
+        Ok(ForkOutcome::Parent { child }) => {
+            let _ = ctx.world.close_fd(wfd);
+            let raw = read_all_fd(ctx.world, rfd);
+            let _ = ctx.world.close_fd(rfd);
+            let st = wait_for_exit_status(ctx.world, child);
+            ctx.state.last_status = st;
+            Ok(strip_trailing_newlines(raw))
+        }
+        Err(err) if is_enosys(err) => {
+            // In-process logical subshell capture on MockWorld.
+            let mut saved = SavedFdFrame::new();
+            saved.save_fd(ctx.world, Fd::STDOUT)?;
+            ctx.world.dup2(wfd, Fd::STDOUT)?;
+            let _ = ctx.world.close_fd(wfd);
+            let run_res = ctx.exec_substatement_isolated(unit, body);
+            let _ = saved.restore(ctx.world);
+            let raw = read_all_fd(ctx.world, rfd);
+            let _ = ctx.world.close_fd(rfd);
+            let st = match run_res {
+                Ok(st) => st,
+                Err(VmError::Exit(st)) => st,
+                Err(other) => return Err(other),
+            };
+            ctx.state.last_status = st;
+            Ok(strip_trailing_newlines(raw))
+        }
+        Err(err) => {
+            let _ = ctx.world.close_fd(rfd);
+            let _ = ctx.world.close_fd(wfd);
+            Err(VmError::Sys(err))
+        }
+    }
+}
+
+/// Evaluates process substitution `<(...)`, `>(...)`, or Zsh `=(...)`.
+pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    dir: ProcSubstDir,
+    body: StmtId,
+) -> Result<SmallBytes, VmError> {
+    match dir {
+        ProcSubstDir::TempFile => {
+            let data = exec_cmd_subst(ctx, unit, body, CmdSubstMode::DollarParen)?;
+            let path_str = format!(
+                "/tmp/osh-psub-{}-{}",
+                ctx.world.pid().0,
+                ctx.vm.next_random()
+            );
+            let nfb = NulFreeBytes::new(path_str.as_bytes())
+                .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
+            let fd = ctx.world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o600)?;
+            let write_res = crate::redir::write_all_fd(ctx.world, fd, data.as_bytes());
+            let _ = ctx.world.close_fd(fd);
+            write_res?;
+            Ok(SmallBytes::from(path_str))
+        }
+        ProcSubstDir::ReadFrom | ProcSubstDir::WriteTo => {
+            let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+            match ctx.world.fork_subshell() {
+                Ok(ForkOutcome::Child) => {
+                    ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                    if dir == ProcSubstDir::ReadFrom {
+                        let _ = ctx.world.close_fd(rfd);
+                        let _ = ctx.world.dup2(wfd, Fd::STDOUT);
+                        let _ = ctx.world.close_fd(wfd);
+                    } else {
+                        let _ = ctx.world.close_fd(wfd);
+                        let _ = ctx.world.dup2(rfd, Fd::STDIN);
+                        let _ = ctx.world.close_fd(rfd);
+                    }
+                    let st = match ctx.exec_substatement_in_current_shell(unit, body) {
+                        Ok(st) => st,
+                        Err(VmError::Exit(st)) => st,
+                        Err(_) => ExitStatus::FAILURE,
+                    };
+                    ctx.world.exit_subshell(st);
+                }
+                Ok(ForkOutcome::Parent { child: _ }) => {
+                    let exposed = if dir == ProcSubstDir::ReadFrom {
+                        let _ = ctx.world.close_fd(wfd);
+                        rfd
+                    } else {
+                        let _ = ctx.world.close_fd(rfd);
+                        wfd
+                    };
+                    Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
+                }
+                Err(err) if is_enosys(err) => {
+                    let _ = ctx.world.close_fd(rfd);
+                    let _ = ctx.world.close_fd(wfd);
+                    Ok(SmallBytes::from("/dev/null"))
+                }
+                Err(err) => {
+                    let _ = ctx.world.close_fd(rfd);
+                    let _ = ctx.world.close_fd(wfd);
+                    Err(VmError::Sys(err))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn sub_unit_for_stmt(unit: &HirUnit, stmt: StmtId) -> Arc<HirUnit> {
+    let mut sub = unit.clone();
+    sub.set_root(stmt);
+    Arc::new(sub)
+}
+
+pub(crate) fn wait_for_exit_status<W: OsWorld>(world: &mut W, pid: Pid) -> ExitStatus {
+    loop {
+        match world.wait_pid(pid, WaitOpts::default()) {
+            Ok(WaitStatus::Exited(st)) => return st,
+            Ok(WaitStatus::Signaled(sig)) => return ExitStatus::from_signal(sig),
+            Ok(WaitStatus::Stopped(sig)) => return ExitStatus::from_signal(sig),
+            Ok(WaitStatus::Running) => return ExitStatus::SUCCESS,
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => return ExitStatus::FAILURE,
+        }
+    }
+}
+
+fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
+    for &(r, w) in pipes {
+        let _ = world.close_fd(r);
+        let _ = world.close_fd(w);
+    }
+}
+
+fn read_all_fd<W: OsWorld>(world: &mut W, fd: Fd) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn strip_trailing_newlines(mut bytes: Vec<u8>) -> SmallBytes {
+    while bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    SmallBytes::from(bytes)
+}
+
+#[inline]
+pub(crate) const fn negate_status(status: ExitStatus) -> ExitStatus {
+    if status.is_success() {
+        ExitStatus::FAILURE
+    } else {
+        ExitStatus::SUCCESS
+    }
+}

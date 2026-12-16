@@ -1,0 +1,542 @@
+//! Parameter expansion engine (`$x`, `${x#pat}`, subscripts, defaults, trim/replace, flags).
+
+use osh_core::{ArrayBase, ConcatMode, SmallBytes, Symbol};
+use osh_hir::{
+    AssignScope, CaseMode, FishIndex, HirUnit, ParamExpand, ParamOp, Subscript, TrimSide,
+    ZshParamFlag,
+};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::Value;
+use osh_sys::OsWorld;
+
+use crate::arith::eval_arith;
+use crate::error::VmError;
+pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
+use crate::expand::lazy_params::{eval_target_exists, resolve_named, resolve_target};
+use crate::expand::modifiers::apply_zsh_modifiers;
+use crate::expand::zsh_flags::{ParamVal, apply_zsh_flags};
+use crate::expand::{Segment, WordFragment, expand_word_pattern, expand_word_scalar};
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+/// Expands a [`ParamExpand`] into a [`WordFragment`] carrying quoting, split, and glob attributes.
+pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+    in_double_quotes: bool,
+) -> Result<WordFragment, VmError> {
+    let raw_value = eval_param_value(ctx, unit, param, in_double_quotes)?;
+
+    let split_eligible = match param.split_override {
+        Some(v) => v && !in_double_quotes,
+        None => !in_double_quotes && ctx.state.policy.word_split_default,
+    };
+    let glob_eligible = match param.glob_override {
+        Some(v) => v && !in_double_quotes,
+        None => !in_double_quotes && ctx.state.policy.glob_on_expansion,
+    };
+    let make_seg = |bytes: SmallBytes| {
+        vec![Segment {
+            bytes,
+            quoted: in_double_quotes,
+            split_eligible,
+            glob_eligible,
+        }]
+    };
+
+    let concat_mode = match param.rc_expand_override {
+        Some(true) => ConcatMode::Cartesian {
+            empty_annihilates: false,
+        },
+        Some(false) => ConcatMode::Splice,
+        None => ctx.state.policy.concat_mode,
+    };
+
+    match raw_value {
+        ParamVal::Unset => {
+            if in_double_quotes {
+                Ok(WordFragment::Single(make_seg(SmallBytes::empty())))
+            } else {
+                Ok(WordFragment::Splice(Vec::new()))
+            }
+        }
+        ParamVal::Scalar(s) => {
+            if !in_double_quotes
+                && s.is_empty()
+                && !matches!(param.op, ParamOp::Length)
+                && !param.exists_test
+            {
+                Ok(WordFragment::Splice(Vec::new()))
+            } else {
+                Ok(WordFragment::Single(make_seg(s)))
+            }
+        }
+        ParamVal::Array(elems) => {
+            let items: Vec<Vec<Segment>> = elems.into_iter().map(make_seg).collect();
+            match concat_mode {
+                ConcatMode::Splice => Ok(WordFragment::Splice(items)),
+                ConcatMode::Cartesian { empty_annihilates } => Ok(WordFragment::Cartesian {
+                    items,
+                    empty_annihilates,
+                }),
+            }
+        }
+        ParamVal::Assoc(pairs) => {
+            let items: Vec<Vec<Segment>> = pairs.into_iter().map(|(_, v)| make_seg(v)).collect();
+            match concat_mode {
+                ConcatMode::Splice => Ok(WordFragment::Splice(items)),
+                ConcatMode::Cartesian { empty_annihilates } => Ok(WordFragment::Cartesian {
+                    items,
+                    empty_annihilates,
+                }),
+            }
+        }
+    }
+}
+
+/// Evaluates a [`ParamExpand`] directly into scalar bytes without building [`Segment`] vectors.
+pub(crate) fn expand_param_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+) -> Result<SmallBytes, VmError> {
+    let val = eval_param_value(ctx, unit, param, true)?;
+    let ifs_byte = first_ifs_byte(ctx);
+    Ok(val.to_scalar(&[ifs_byte]))
+}
+
+pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+    in_double_quotes: bool,
+) -> Result<ParamVal, VmError> {
+    if param.exists_test {
+        let exists = eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?;
+        return Ok(ParamVal::Scalar(SmallBytes::from(if exists {
+            "1"
+        } else {
+            "0"
+        })));
+    }
+
+    let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
+    let mut val = resolved.val;
+    let type_meta = resolved.type_meta;
+    let target_sym = resolved.sym;
+
+    // Zsh `(P)` flag: indirect variable lookup.
+    if param.zsh_flags.iter().any(|f| {
+        matches!(f, ZshParamFlag::EvalParam)
+            || matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
+    }) {
+        let name = val.to_scalar(b" ");
+        if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
+            val = resolve_named(ctx, sym)?.val;
+        } else {
+            val = ParamVal::Unset;
+        }
+    }
+
+    let wants_keys = matches!(param.op, ParamOp::Keys { .. })
+        || param
+            .zsh_flags
+            .iter()
+            .any(|f| matches!(f, ZshParamFlag::Keys));
+    if !wants_keys && let Some(ref sub) = param.subscript {
+        val = apply_subscript(ctx, unit, val, sub, in_double_quotes)?;
+    }
+
+    val = apply_param_op(ctx, unit, val, &param.op, target_sym)?;
+
+    if !param.zsh_flags.is_empty() {
+        let meta_ref = type_meta.as_ref().map(|(v, f)| (v, *f));
+        val = apply_zsh_flags(val, &param.zsh_flags, meta_ref);
+    }
+
+    if !param.modifiers.is_empty() {
+        val = apply_zsh_modifiers(ctx, unit, val, &param.modifiers)?;
+    }
+
+    if matches!(val, ParamVal::Unset)
+        && ctx.state.policy.nounset
+        && matches!(
+            param.op,
+            ParamOp::None | ParamOp::Trim { .. } | ParamOp::Replace { .. }
+        )
+    {
+        return Err(VmError::Runtime("parameter not set".to_owned()));
+    }
+
+    Ok(val)
+}
+
+fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    val: ParamVal,
+    sub: &Subscript,
+    in_double_quotes: bool,
+) -> Result<ParamVal, VmError> {
+    let base = ctx.state.policy.array_base;
+    match sub {
+        Subscript::At => Ok(val),
+        Subscript::Star => {
+            if in_double_quotes {
+                let sep = first_ifs_byte(ctx);
+                Ok(ParamVal::Scalar(val.to_scalar(&[sep])))
+            } else {
+                Ok(val)
+            }
+        }
+        Subscript::Key(w) => {
+            let key = expand_word_scalar(ctx, unit, *w)?;
+            match val {
+                ParamVal::Assoc(pairs) => {
+                    for (k, v) in pairs {
+                        if k == key {
+                            return Ok(ParamVal::Scalar(v));
+                        }
+                    }
+                    Ok(ParamVal::Unset)
+                }
+                other => {
+                    let idx =
+                        crate::arith::coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
+                    Ok(index_param_val(other, idx, base))
+                }
+            }
+        }
+        Subscript::Index(a) => {
+            let idx = eval_arith(ctx, unit, *a)?.to_int();
+            Ok(index_param_val(val, idx, base))
+        }
+        Subscript::Slice { start, end } => {
+            let s_idx = eval_arith(ctx, unit, *start)?.to_int();
+            let e_idx = match end {
+                Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
+                None => None,
+            };
+            Ok(slice_param_val(val, s_idx, e_idx, base))
+        }
+        Subscript::Fish(indices) => {
+            let elems = val.into_elements();
+            let mut out = Vec::new();
+            for item in indices {
+                match item {
+                    FishIndex::Single(a) => {
+                        let idx = eval_arith(ctx, unit, *a)?.to_int();
+                        if let Some(pos) = resolve_pos(idx, elems.len(), ArrayBase::OneBased) {
+                            out.push(elems[pos].clone());
+                        }
+                    }
+                    FishIndex::Range { start, end } => {
+                        let s = match start {
+                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
+                            None => 1,
+                        };
+                        let e = match end {
+                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
+                            None => elems.len() as i64,
+                        };
+                        if let (Some(sp), Some(ep)) = (
+                            resolve_pos(s, elems.len(), ArrayBase::OneBased),
+                            resolve_pos(e, elems.len(), ArrayBase::OneBased),
+                        ) && sp <= ep
+                        {
+                            out.extend(elems[sp..=ep].iter().cloned());
+                        }
+                    }
+                }
+            }
+            Ok(ParamVal::Array(out))
+        }
+    }
+}
+
+fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    val: ParamVal,
+    op: &ParamOp,
+    target_sym: Option<Symbol>,
+) -> Result<ParamVal, VmError> {
+    match op {
+        ParamOp::None => Ok(val),
+        ParamOp::Length => {
+            let len = match &val {
+                ParamVal::Unset => 0,
+                ParamVal::Scalar(s) => match s.as_str() {
+                    Ok(t) => t.chars().count(),
+                    Err(_) => s.len(),
+                },
+                ParamVal::Array(v) => v.len(),
+                ParamVal::Assoc(p) => p.len(),
+            };
+            Ok(ParamVal::Scalar(SmallBytes::from(len.to_string())))
+        }
+        ParamOp::Keys { .. } => Ok(match val {
+            ParamVal::Assoc(pairs) => ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect()),
+            ParamVal::Array(v) => {
+                let start = usize::from(ctx.state.policy.array_base == ArrayBase::OneBased);
+                ParamVal::Array(
+                    (start..start + v.len())
+                        .map(|i| SmallBytes::from(i.to_string()))
+                        .collect(),
+                )
+            }
+            _ => ParamVal::Array(Vec::new()),
+        }),
+        ParamOp::Indirect => {
+            let name = val.to_scalar(b" ");
+            if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
+                Ok(resolve_named(ctx, sym)?.val)
+            } else {
+                Ok(ParamVal::Unset)
+            }
+        }
+        ParamOp::Default { colon_null, word } => {
+            if is_missing(&val, *colon_null) {
+                Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
+            } else {
+                Ok(val)
+            }
+        }
+        ParamOp::AssignDefault { colon_null, word } => {
+            if is_missing(&val, *colon_null) {
+                let fallback = expand_word_scalar(ctx, unit, *word)?;
+                if let Some(sym) = target_sym {
+                    let policy = ctx.state.policy.clone();
+                    ctx.state.scopes.set_var(
+                        sym,
+                        Value::Scalar(fallback.clone()),
+                        AssignScope::Default,
+                        &policy,
+                    )?;
+                }
+                Ok(ParamVal::Scalar(fallback))
+            } else {
+                Ok(val)
+            }
+        }
+        ParamOp::ErrorIfUnset { colon_null, msg } => {
+            if is_missing(&val, *colon_null) {
+                let message = match msg {
+                    Some(w) => expand_word_scalar(ctx, unit, *w)?,
+                    None => SmallBytes::from("parameter null or not set"),
+                };
+                Err(VmError::Runtime(
+                    String::from_utf8_lossy(message.as_bytes()).into_owned(),
+                ))
+            } else {
+                Ok(val)
+            }
+        }
+        ParamOp::Alternate { colon_null, word } => {
+            if is_missing(&val, *colon_null) {
+                Ok(ParamVal::Scalar(SmallBytes::empty()))
+            } else {
+                Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
+            }
+        }
+        ParamOp::Trim {
+            side,
+            longest,
+            pattern,
+        } => {
+            let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
+            let pat = compile_pattern_bytes(
+                pat_bytes.as_bytes(),
+                PatternOpts {
+                    extended_glob: ctx.state.syntax.extended_glob,
+                    ksh_glob: ctx.state.syntax.ksh_glob,
+                    nocase: ctx.state.policy.glob_nocase,
+                },
+            );
+            Ok(val.map_strings(|s| match side {
+                TrimSide::Prefix => pat.trim_prefix(&s, *longest),
+                TrimSide::Suffix => pat.trim_suffix(&s, *longest),
+            }))
+        }
+        ParamOp::Replace {
+            mode,
+            pattern,
+            replacement,
+        } => {
+            let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
+            let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
+            let pat = compile_pattern_bytes(
+                pat_bytes.as_bytes(),
+                PatternOpts {
+                    extended_glob: ctx.state.syntax.extended_glob,
+                    ksh_glob: ctx.state.syntax.ksh_glob,
+                    nocase: ctx.state.policy.glob_nocase,
+                },
+            );
+            Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), *mode)))
+        }
+        ParamOp::CaseMod { mode, .. } => Ok(val.map_strings(|s| apply_case_mod(s, *mode))),
+    }
+}
+
+fn is_missing(val: &ParamVal, colon_null: bool) -> bool {
+    match val {
+        ParamVal::Unset => true,
+        ParamVal::Scalar(s) => colon_null && s.is_empty(),
+        ParamVal::Array(v) => colon_null && v.is_empty(),
+        ParamVal::Assoc(p) => colon_null && p.is_empty(),
+    }
+}
+
+fn index_param_val(val: ParamVal, idx: i64, base: ArrayBase) -> ParamVal {
+    match val {
+        ParamVal::Unset => ParamVal::Unset,
+        ParamVal::Scalar(s) => resolve_pos(idx, s.len(), base)
+            .and_then(|pos| s.try_slice(pos..pos + 1))
+            .map_or(ParamVal::Unset, ParamVal::Scalar),
+        ParamVal::Array(v) => resolve_pos(idx, v.len(), base)
+            .and_then(|pos| v.get(pos).cloned())
+            .map_or(ParamVal::Unset, ParamVal::Scalar),
+        ParamVal::Assoc(pairs) => {
+            let key = SmallBytes::from(idx.to_string());
+            pairs
+                .into_iter()
+                .find(|(k, _)| *k == key)
+                .map_or(ParamVal::Unset, |(_, v)| ParamVal::Scalar(v))
+        }
+    }
+}
+
+fn slice_param_val(val: ParamVal, start: i64, end: Option<i64>, base: ArrayBase) -> ParamVal {
+    match val {
+        ParamVal::Unset => ParamVal::Unset,
+        ParamVal::Scalar(s) => {
+            let len = s.len();
+            if len == 0 {
+                return ParamVal::Scalar(SmallBytes::empty());
+            }
+            let sp = resolve_slice_start(start, len, base);
+            let ep = match end {
+                Some(e) => resolve_slice_end_inclusive(e, len, base),
+                None => len,
+            };
+            if sp < ep && ep <= len {
+                ParamVal::Scalar(s.slice(sp..ep))
+            } else {
+                ParamVal::Scalar(SmallBytes::empty())
+            }
+        }
+        ParamVal::Array(v) => {
+            let len = v.len();
+            if len == 0 {
+                return ParamVal::Array(Vec::new());
+            }
+            let sp = resolve_slice_start(start, len, base);
+            let ep = match end {
+                Some(e) => resolve_slice_end_inclusive(e, len, base),
+                None => len,
+            };
+            if sp < ep && ep <= len {
+                ParamVal::Array(v[sp..ep].to_vec())
+            } else {
+                ParamVal::Array(Vec::new())
+            }
+        }
+        ParamVal::Assoc(_) => ParamVal::Array(Vec::new()),
+    }
+}
+
+fn resolve_pos(idx: i64, len: usize, base: ArrayBase) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).ok()?;
+        len.checked_sub(dist)
+    } else {
+        let pos = match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).ok()?,
+            ArrayBase::OneBased => {
+                if idx == 0 {
+                    return None;
+                }
+                usize::try_from(idx - 1).ok()?
+            }
+        };
+        (pos < len).then_some(pos)
+    }
+}
+
+fn resolve_slice_start(idx: i64, len: usize, base: ArrayBase) -> usize {
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len);
+        len.saturating_sub(dist)
+    } else {
+        match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).unwrap_or(len).min(len),
+            ArrayBase::OneBased => usize::try_from(idx.saturating_sub(1)).unwrap_or(0).min(len),
+        }
+    }
+}
+
+fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
+        len.saturating_add(1).saturating_sub(dist).min(len)
+    } else {
+        match base {
+            ArrayBase::ZeroBased => usize::try_from(idx.saturating_add(1))
+                .unwrap_or(len)
+                .min(len),
+            ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0).min(len),
+        }
+    }
+}
+
+fn apply_case_mod(s: SmallBytes, mode: CaseMode) -> SmallBytes {
+    let mut bytes = s.as_bytes().to_vec();
+    match mode {
+        CaseMode::UpperFirst => {
+            if let Some(first) = bytes.first_mut() {
+                first.make_ascii_uppercase();
+            }
+        }
+        CaseMode::UpperAll => bytes.make_ascii_uppercase(),
+        CaseMode::LowerFirst => {
+            if let Some(first) = bytes.first_mut() {
+                first.make_ascii_lowercase();
+            }
+        }
+        CaseMode::LowerAll => bytes.make_ascii_lowercase(),
+        CaseMode::ToggleFirst => {
+            if let Some(first) = bytes.first_mut() {
+                toggle_ascii_case(first);
+            }
+        }
+        CaseMode::ToggleAll => {
+            for b in &mut bytes {
+                toggle_ascii_case(b);
+            }
+        }
+    }
+    SmallBytes::from(bytes)
+}
+
+fn toggle_ascii_case(b: &mut u8) {
+    if b.is_ascii_lowercase() {
+        b.make_ascii_uppercase();
+    } else if b.is_ascii_uppercase() {
+        b.make_ascii_lowercase();
+    }
+}
+
+pub(super) fn first_ifs_byte<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> u8 {
+    ctx.state
+        .interner
+        .lookup(b"IFS")
+        .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .and_then(|val| val.to_scalar_bytes(b' ').as_bytes().first().copied())
+        .unwrap_or(b' ')
+}

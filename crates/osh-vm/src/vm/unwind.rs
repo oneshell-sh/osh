@@ -1,0 +1,252 @@
+//! Static PC-range unwind engine for `osh-vm` (`return`, `break`, `continue`, `exit`, `always`).
+
+use osh_hir::AssignScope;
+use osh_state::{ShellState, Value};
+use osh_sys::OsWorld;
+
+use crate::bytecode::{BytecodeChunk, UnwindKind};
+use crate::error::{ControlFlow, VmError};
+use crate::vm::{CallFrame, PendingAlways};
+
+/// Unwinds active frames using the static PC-range unwind table, running any enclosing Zsh
+/// `always` blocks and restoring redirections, lexical scopes, and function frames.
+pub(super) fn unwind_frames<W: OsWorld>(
+    frames: &mut Vec<CallFrame>,
+    mut flow: ControlFlow,
+    mut pending_err: Option<VmError>,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<(), VmError> {
+    while let Some(frame) = frames.last_mut() {
+        let cur_pc = frame.pc.saturating_sub(1) as u32;
+
+        // First check if an `always` block covers `cur_pc` inside this frame.
+        if let Some((always_idx, always_pc, after_pc)) = find_enclosing_always(&frame.chunk, cur_pc)
+        {
+            unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
+            let saved_status = state.last_status;
+            let _ = set_try_block_error(state, i64::from(pending_err.is_some()));
+            frame.always_stack.push(PendingAlways {
+                flow,
+                pending_err,
+                saved_status,
+                after_pc,
+            });
+            frame.pc = always_pc as usize;
+            return Ok(());
+        }
+
+        // Handle `break` / `continue` targeting a loop inside this frame.
+        match flow {
+            ControlFlow::Break(levels) if !frame.loop_stack.is_empty() => {
+                let take = (levels as usize).min(frame.loop_stack.len());
+                let target_idx = frame.loop_stack.len() - take;
+                let target_loop = frame.loop_stack[target_idx];
+                unwind_frame_to_depths(
+                    frame,
+                    target_loop.redir_depth,
+                    target_loop.lexical_depth,
+                    target_loop.case_depth,
+                    state,
+                    world,
+                )?;
+                frame.loop_stack.truncate(target_idx + 1);
+                frame.iter_stack.truncate(target_loop.iter_depth);
+                frame.pc = target_loop.break_pc as usize;
+                return Ok(());
+            }
+            ControlFlow::Continue(levels) if !frame.loop_stack.is_empty() => {
+                let take = (levels as usize).min(frame.loop_stack.len());
+                let target_idx = frame.loop_stack.len() - take;
+                let target_loop = frame.loop_stack[target_idx];
+                unwind_frame_to_depths(
+                    frame,
+                    target_loop.redir_depth,
+                    target_loop.lexical_depth,
+                    target_loop.case_depth,
+                    state,
+                    world,
+                )?;
+                frame.loop_stack.truncate(target_idx + 1);
+                frame.pc = target_loop.continue_pc as usize;
+                return Ok(());
+            }
+            ControlFlow::Break(levels) => {
+                let finished = frames.pop().expect("active frame");
+                cleanup_finished_frame(finished, state, world)?;
+                flow = ControlFlow::Break(levels);
+                continue;
+            }
+            ControlFlow::Continue(levels) => {
+                let finished = frames.pop().expect("active frame");
+                cleanup_finished_frame(finished, state, world)?;
+                flow = ControlFlow::Continue(levels);
+                continue;
+            }
+            ControlFlow::Return(st) => {
+                let finished = frames.pop().expect("active frame");
+                let was_fn = finished.is_function;
+                cleanup_finished_frame(finished, state, world)?;
+                state.last_status = st;
+                if was_fn {
+                    return Ok(());
+                }
+                continue;
+            }
+            ControlFlow::Exit(st) => {
+                let finished = frames.pop().expect("active frame");
+                cleanup_finished_frame(finished, state, world)?;
+                if frames.is_empty() {
+                    return Err(VmError::Exit(st));
+                }
+                continue;
+            }
+            ControlFlow::Normal => {
+                let finished = frames.pop().expect("active frame");
+                cleanup_finished_frame(finished, state, world)?;
+                if frames.is_empty() {
+                    return match pending_err.take() {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+            }
+        }
+    }
+
+    if let Some(err) = pending_err {
+        return Err(err);
+    }
+    if let ControlFlow::Exit(st) = flow {
+        return Err(VmError::Exit(st));
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_finished_frame<W: OsWorld>(
+    mut frame: CallFrame,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<(), VmError> {
+    let mut first_err: Option<VmError> = None;
+    while let Some(saved) = frame.saved_redirs.pop() {
+        if let Err(err) = saved.restore(world)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    while frame.lexical_scopes > 0 {
+        frame.lexical_scopes -= 1;
+        let _ = state.scopes.pop_frame();
+    }
+    if frame.is_function {
+        let _ = state.pop_function_frame();
+    }
+    if frame.caller_temp_env_on_return {
+        let _ = state.scopes.pop_frame();
+    }
+    if let Some(caller_redirs) = frame.caller_redirs_on_return
+        && let Err(err) = caller_redirs.restore(world)
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn drain_all_frames<W: OsWorld>(
+    frames: &mut Vec<CallFrame>,
+    state: &mut ShellState,
+    world: &mut W,
+) {
+    while let Some(frame) = frames.pop() {
+        let _ = cleanup_finished_frame(frame, state, world);
+    }
+}
+
+pub(super) fn set_try_block_error(state: &mut ShellState, val: i64) -> Result<(), VmError> {
+    let sym = state.intern_str("TRY_BLOCK_ERROR");
+    let policy = state.policy.clone();
+    state
+        .scopes
+        .set_var(sym, Value::Integer(val), AssignScope::Default, &policy)?;
+    Ok(())
+}
+
+pub(super) fn read_try_block_error(state: &ShellState) -> Option<i64> {
+    let sym = state.interner.lookup(b"TRY_BLOCK_ERROR")?;
+    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    slot.value.as_ref().map(Value::to_int)
+}
+
+fn find_enclosing_always(chunk: &BytecodeChunk, pc: u32) -> Option<(usize, u32, u32)> {
+    for (idx, entry) in chunk.unwind.iter().enumerate() {
+        if entry.contains(pc)
+            && let UnwindKind::RunAlways {
+                always_pc,
+                after_pc,
+            } = entry.kind
+        {
+            return Some((idx, always_pc, after_pc));
+        }
+    }
+    None
+}
+
+fn unwind_inner_entries_before<W: OsWorld>(
+    frame: &mut CallFrame,
+    pc: u32,
+    stop_idx: Option<usize>,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<(), VmError> {
+    let limit = stop_idx.unwrap_or(frame.chunk.unwind.len());
+    for entry in &frame.chunk.unwind[..limit] {
+        if !entry.contains(pc) {
+            continue;
+        }
+        match entry.kind {
+            UnwindKind::RestoreRedir => {
+                if let Some(saved) = frame.saved_redirs.pop() {
+                    saved.restore(world)?;
+                }
+            }
+            UnwindKind::PopScope => {
+                if frame.lexical_scopes > 0 {
+                    frame.lexical_scopes -= 1;
+                    let _ = state.scopes.pop_frame();
+                }
+            }
+            UnwindKind::PopCase => {
+                let _ = frame.case_stack.pop();
+            }
+            UnwindKind::RunAlways { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn unwind_frame_to_depths<W: OsWorld>(
+    frame: &mut CallFrame,
+    redir_depth: usize,
+    lexical_depth: usize,
+    case_depth: usize,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<(), VmError> {
+    while frame.saved_redirs.len() > redir_depth {
+        if let Some(saved) = frame.saved_redirs.pop() {
+            saved.restore(world)?;
+        }
+    }
+    while frame.lexical_scopes > lexical_depth {
+        frame.lexical_scopes -= 1;
+        let _ = state.scopes.pop_frame();
+    }
+    frame.case_stack.truncate(case_depth);
+    Ok(())
+}

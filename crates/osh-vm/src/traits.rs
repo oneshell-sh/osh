@@ -1,0 +1,147 @@
+//! Host evaluation and builtin dispatch seams decoupling `osh-vm` from frontends and builtins.
+
+use osh_core::{DialectId, ExitStatus, SmallBytes};
+use osh_hir::HirUnit;
+use osh_state::ShellState;
+use osh_sys::OsWorld;
+
+use crate::error::VmError;
+
+/// Callback boundary allowing builtins and traps to parse, source, or execute shell code
+/// without creating a cyclic dependency from `osh-vm` to parsers or frontends.
+pub trait EvalHost<W: OsWorld> {
+    /// Parses and executes raw shell source bytes under `dialect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on syntax, state, OS, or runtime failure.
+    fn eval_bytes(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        dialect: DialectId,
+        source: &[u8],
+    ) -> Result<ExitStatus, VmError>;
+
+    /// Reads, parses, and executes a script file in the current shell context (`source` / `.`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the file cannot be read, parsed, or executed.
+    fn source_file(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        path: &SmallBytes,
+        dialect: Option<DialectId>,
+        args: &[SmallBytes],
+    ) -> Result<ExitStatus, VmError>;
+
+    /// Executes an already-lowered [`HirUnit`] in the current shell context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on HIR verification, state, OS, or runtime failure.
+    fn exec_hir_unit(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        unit: &HirUnit,
+    ) -> Result<ExitStatus, VmError>;
+}
+
+/// Builtin command lookup and execution seam implemented by `osh-builtins`.
+pub trait BuiltinDispatcher<W: OsWorld> {
+    /// Returns `true` if `name` is a registered builtin under `dialect`.
+    fn is_builtin(&self, name: &[u8], dialect: DialectId) -> bool;
+
+    /// Returns `true` if `name` is a POSIX/Zsh special builtin under `dialect`.
+    fn is_special_builtin(&self, name: &[u8], dialect: DialectId) -> bool;
+
+    /// Invokes builtin `name` with expanded `args` (excluding `argv[0]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] for fatal errors or structured `exit` / state errors.
+    fn run_builtin(
+        &mut self,
+        name: &[u8],
+        args: &[SmallBytes],
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut dyn EvalHost<W>,
+    ) -> Result<ExitStatus, VmError>;
+}
+
+/// Empty [`BuiltinDispatcher`] for isolated VM tests without `osh-builtins`.
+#[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
+pub struct NoopBuiltins;
+
+impl<W: OsWorld> BuiltinDispatcher<W> for NoopBuiltins {
+    #[inline]
+    fn is_builtin(&self, _name: &[u8], _dialect: DialectId) -> bool {
+        false
+    }
+
+    #[inline]
+    fn is_special_builtin(&self, _name: &[u8], _dialect: DialectId) -> bool {
+        false
+    }
+
+    fn run_builtin(
+        &mut self,
+        name: &[u8],
+        _args: &[SmallBytes],
+        _state: &mut ShellState,
+        _world: &mut W,
+        _host: &mut dyn EvalHost<W>,
+    ) -> Result<ExitStatus, VmError> {
+        Err(VmError::Runtime(format!(
+            "no builtin dispatcher registered for `{}`",
+            String::from_utf8_lossy(name)
+        )))
+    }
+}
+
+/// Stub [`EvalHost`] for isolated VM tests without a parser/frontend driver.
+#[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
+pub struct NoopEvalHost;
+
+impl<W: OsWorld> EvalHost<W> for NoopEvalHost {
+    fn eval_bytes(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _dialect: DialectId,
+        _source: &[u8],
+    ) -> Result<ExitStatus, VmError> {
+        Err(VmError::Runtime(
+            "eval_bytes is unavailable in NoopEvalHost".to_owned(),
+        ))
+    }
+
+    fn source_file(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        path: &SmallBytes,
+        _dialect: Option<DialectId>,
+        _args: &[SmallBytes],
+    ) -> Result<ExitStatus, VmError> {
+        Err(VmError::Runtime(format!(
+            "source_file is unavailable in NoopEvalHost: {}",
+            String::from_utf8_lossy(path.as_bytes())
+        )))
+    }
+
+    fn exec_hir_unit(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _unit: &HirUnit,
+    ) -> Result<ExitStatus, VmError> {
+        Err(VmError::Runtime(
+            "exec_hir_unit is unavailable in NoopEvalHost".to_owned(),
+        ))
+    }
+}

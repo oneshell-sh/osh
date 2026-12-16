@@ -1,1 +1,63 @@
 #![forbid(unsafe_code)]
+
+//! Tier-1 register/slot bytecode compiler and virtual machine for `osh`.
+//!
+//! Executes verified [`osh_hir::HirUnit`] trees through an explicit heap-allocated
+//! call frame stack (zero Rust recursion across shell function calls), attributed
+//! 2-stage word expansion, Zsh/POSIX arithmetic and `[[ ... ]]` conditional evaluators,
+//! CLOEXEC-safe redirections with Zsh `MULTIOS`, pipelines, subshells, and an optional
+//! Tier-2 [`osh_jit_forge::JitBackend`] integration hook.
+//!
+//! # Examples
+//!
+//! ```
+//! use osh_core::{DialectId, ExitStatus, SourceId, Span};
+//! use osh_hir::{ArithBinOp, ArithExpr, HirUnit, Stmt};
+//! use osh_state::ShellState;
+//! use osh_sys::MockWorld;
+//! use osh_vm::{NoopBuiltins, NoopEvalHost, ShellVm};
+//! use smallvec::smallvec;
+//!
+//! let span = Span::new(SourceId(0), 0, 1);
+//! let mut unit = HirUnit::new(DialectId::Zsh);
+//! let a = unit.alloc_arith(ArithExpr::Int(20), span);
+//! let b = unit.alloc_arith(ArithExpr::Int(22), span);
+//! let sum = unit.alloc_arith(ArithExpr::Binary { op: ArithBinOp::Add, lhs: a, rhs: b }, span);
+//! let root = unit.alloc_stmt(Stmt::ArithCmd { expr: sum, redirs: smallvec![] }, span);
+//! unit.set_root(root);
+//!
+//! let mut state = ShellState::new(DialectId::Zsh, false);
+//! let mut world = MockWorld::new();
+//! let mut builtins = NoopBuiltins;
+//! let mut host = NoopEvalHost;
+//! let mut vm = ShellVm::new(None);
+//!
+//! let status = vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit).unwrap();
+//! assert_eq!(status, ExitStatus::SUCCESS);
+//! ```
+
+pub mod arith;
+pub mod bytecode;
+pub mod cond;
+pub mod error;
+pub mod expand;
+pub mod redir;
+pub mod traits;
+pub mod vm;
+
+#[cfg(test)]
+mod tests;
+
+pub use arith::{ArithVal, eval_arith};
+pub use bytecode::{
+    BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, Op, UnwindEntry, UnwindKind, compile_hir,
+    compile_hir_with_id,
+};
+pub use cond::eval_cond;
+pub use error::{ControlFlow, VmError};
+pub use expand::{
+    Segment, WordFragment, expand_word_fields, expand_word_pattern, expand_word_scalar,
+};
+pub use redir::{SavedFdFrame, apply_redirs};
+pub use traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
+pub use vm::{ExecCtx, ShellVm};
