@@ -3,18 +3,31 @@
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 
+pub(super) enum AnsiCResult {
+    Bytes(SmallBytes),
+    RuntimeError(&'static str),
+}
+
 pub(super) fn parse_ansi_c_quoted(
     raw: &[u8],
     start: usize,
+    posix_strings: bool,
     span: Span,
-) -> Result<(SmallBytes, usize), Diagnostic> {
+) -> Result<(AnsiCResult, usize), Diagnostic> {
     let mut out = Vec::new();
+    let mut out_of_range = false;
     let mut i = start + 2;
     while i < raw.len() {
         let b = raw[i];
         i += 1;
         if b == b'\'' {
-            return Ok((SmallBytes::from(out), i));
+            if out_of_range {
+                return Ok((AnsiCResult::RuntimeError("character not in range"), i));
+            }
+            if posix_strings && let Some(nul) = out.iter().position(|&c| c == 0) {
+                out.truncate(nul);
+            }
+            return Ok((AnsiCResult::Bytes(SmallBytes::from(out)), i));
         }
         if b != b'\\' {
             out.push(b);
@@ -43,11 +56,15 @@ pub(super) fn parse_ansi_c_quoted(
             }
             b'u' => {
                 let code = read_hex_digits(raw, &mut i, 4);
-                push_unicode(&mut out, code);
+                if !push_unicode(&mut out, code) {
+                    out_of_range = true;
+                }
             }
             b'U' => {
                 let code = read_hex_digits(raw, &mut i, 8);
-                push_unicode(&mut out, code);
+                if !push_unicode(&mut out, code) {
+                    out_of_range = true;
+                }
             }
             b'C' if raw.get(i) == Some(&b'-') => {
                 if let Some(&ctrl) = raw.get(i + 1) {
@@ -168,9 +185,97 @@ fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {
     val
 }
 
-fn push_unicode(out: &mut Vec<u8>, code: u32) {
+fn push_unicode(out: &mut Vec<u8>, code: u32) -> bool {
+    if code > 0x7f && is_c_locale() {
+        return false;
+    }
     if let Some(ch) = char::from_u32(code) {
         let mut buf = [0u8; 4];
         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
     }
+    true
+}
+
+fn is_c_locale() -> bool {
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            return val == "C" || val == "POSIX";
+        }
+    }
+    false
+}
+
+/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
+#[must_use]
+pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'$' if raw.get(i + 1) == Some(&b'\'') => {
+                quoted = true;
+                if let Ok((AnsiCResult::Bytes(decoded), next_i)) = parse_ansi_c_quoted(
+                    raw,
+                    i,
+                    false,
+                    osh_core::Span::new(osh_core::SourceId(0), 0, 0),
+                ) {
+                    out.extend_from_slice(decoded.as_bytes());
+                    i = next_i;
+                } else {
+                    out.push(b'$');
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() {
+                    if raw[i] == b'\'' {
+                        if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
+                            out.push(b'\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b'"' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\'
+                        && matches!(raw.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`' | b'\n'))
+                    {
+                        i += 1;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+                if i < raw.len() {
+                    i += 1;
+                }
+            }
+            b'\\' => {
+                quoted = true;
+                i += 1;
+                if i < raw.len() {
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    (SmallBytes::from(out), quoted)
 }

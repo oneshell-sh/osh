@@ -2,7 +2,8 @@ mod ansi_c;
 pub(crate) mod case_paren;
 mod glob;
 
-use ansi_c::parse_ansi_c_quoted;
+pub(crate) use ansi_c::unquote_heredoc_delimiter;
+use ansi_c::{AnsiCResult, parse_ansi_c_quoted};
 
 use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SyntaxView};
@@ -15,7 +16,7 @@ use smallvec::SmallVec;
 pub(crate) use glob::{
     find_arith_end, find_matching_brace, find_matching_param_brace, find_matching_paren,
     find_matching_paren_shell, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
-    skip_single_quoted, unquote_heredoc_delimiter,
+    skip_single_quoted,
 };
 use glob::{
     parse_extglob_alts, try_parse_brace, try_parse_char_class, try_parse_static_zsh_qualifiers,
@@ -115,7 +116,7 @@ fn parse_word_expr_mode(
     let mut saw_glob = false;
 
     if allow_tilde_proc && raw.starts_with(b"~") {
-        if let Some((tilde, consumed)) = try_parse_tilde(raw) {
+        if let Some((tilde, consumed)) = try_parse_tilde(raw, ctx.interner) {
             parts.push(WordPart::Tilde(tilde));
             pos = consumed;
         }
@@ -146,7 +147,10 @@ fn parse_word_expr_mode(
     while pos < raw.len() {
         let b = raw[pos];
         match b {
-            b'<' if allow_glob && numeric_range_glob_len(&raw[pos..]).is_some() => {
+            b'<' if allow_glob
+                && !ctx.view.options.sh_glob
+                && numeric_range_glob_len(&raw[pos..]).is_some() =>
+            {
                 let len = numeric_range_glob_len(&raw[pos..]).expect("checked");
                 lit_buf.extend_from_slice(&raw[pos..pos + len]);
                 saw_glob = true;
@@ -277,6 +281,7 @@ fn parse_word_expr_mode(
                 }
             }
             b'(' if allow_glob
+                && !ctx.view.options.sh_glob
                 && saw_glob
                 && find_matching_paren(raw, pos) == Some(raw.len() - 1) =>
             {
@@ -547,14 +552,20 @@ pub(crate) fn parse_dollar_part(
 ) -> Result<(WordPart, usize), Diagnostic> {
     match raw.get(pos + 1).copied() {
         Some(b'\'') => {
-            let (bytes, next) = parse_ansi_c_quoted(raw, pos, span)?;
-            Ok((
-                WordPart::Literal {
+            let (res, next) = parse_ansi_c_quoted(raw, pos, ctx.view.options.posix_strings, span)?;
+            let part = match res {
+                AnsiCResult::Bytes(bytes) => WordPart::Literal {
                     bytes,
                     quoted: true,
                 },
-                next,
-            ))
+                AnsiCResult::RuntimeError(msg) => {
+                    WordPart::Param(Box::new(crate::param::bad_subst_param(
+                        SmallBytes::from_slice(msg.as_bytes()),
+                        ctx.interner,
+                    )))
+                }
+            };
+            Ok((part, next))
         }
         Some(b'{') => {
             let end = find_matching_param_brace(raw, pos + 1, in_double)
@@ -612,7 +623,13 @@ pub(crate) fn parse_dollar_part(
             let (param, next) = attach_unbraced_subscripts(param, raw, end, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), next))
         }
-        Some(b'+' | b'=' | b'~' | b'^' | b'#') if has_unbraced_zsh_prefixed_param(raw, pos + 1) => {
+        Some(b'+' | b'=' | b'~' | b'^' | b'#')
+            if has_unbraced_zsh_prefixed_param(
+                raw,
+                pos + 1,
+                ctx.view.options.dialect == osh_core::DialectId::Posix,
+            ) =>
+        {
             parse_unbraced_zsh_prefixed_param(raw, pos + 1, span, ctx)
         }
         Some(b'1'..=b'9') => {

@@ -43,7 +43,14 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'"' => in_double = true,
                 b'(' => depth += 1,
                 b')' if depth > 0 => depth -= 1,
-                b')' => return self.peek_raw_n(i + 1) == Some(b')'),
+                b')' => {
+                    let mut k = i + 1;
+                    while self.peek_raw_n(k) == Some(b'\\') && self.peek_raw_n(k + 1) == Some(b'\n')
+                    {
+                        k += 2;
+                    }
+                    return self.peek_raw_n(k) == Some(b')');
+                }
                 _ => {}
             }
             i += 1;
@@ -168,9 +175,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     out.last() == Some(&b'=') && super::cond_scan::is_assign_prefix(&out);
                 if b == b'('
                     && !is_assign_eq
-                    && (has_glob
-                        || (self.view.options.ksh_glob && is_extglob_prefix(&out))
-                        || (!out.is_empty() && self.peek_raw_n(1) != Some(b')')))
+                    && ((self.view.options.ksh_glob && is_extglob_prefix(&out))
+                        || (!self.view.options.sh_glob
+                            && (has_glob || (!out.is_empty() && self.peek_raw_n(1) != Some(b')')))))
                 {
                     out.push(self.bump_raw().expect("checked"));
                     self.scan_balanced_parens(&mut out, mark)?;
@@ -249,88 +256,6 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         Ok((SmallBytes::from(out), self.finish_span(mark)))
     }
 
-    pub(super) fn scan_single_quoted(
-        &mut self,
-        out: &mut Vec<u8>,
-        mark: (usize, Option<Span>),
-    ) -> Result<(), Diagnostic> {
-        out.push(self.bump_raw().expect("opening quote"));
-        while let Some(b) = self.bump_raw() {
-            out.push(b);
-            if b == b'\'' {
-                if self.view.options.rc_quotes && self.peek_raw() == Some(b'\'') {
-                    out.push(self.bump_raw().expect("rc quote"));
-                    continue;
-                }
-                return Ok(());
-            }
-        }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
-            "unterminated single-quoted string",
-        ))
-    }
-
-    fn scan_ansi_c_quoted(
-        &mut self,
-        out: &mut Vec<u8>,
-        mark: (usize, Option<Span>),
-    ) -> Result<(), Diagnostic> {
-        out.push(self.bump_raw().expect("$"));
-        out.push(self.bump_raw().expect("'"));
-        while let Some(b) = self.bump_raw() {
-            out.push(b);
-            if b == b'\\' {
-                if let Some(esc) = self.bump_raw() {
-                    out.push(esc);
-                }
-            } else if b == b'\'' {
-                return Ok(());
-            }
-        }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
-            "unterminated ANSI-C quoted string",
-        ))
-    }
-
-    pub(super) fn scan_double_quoted(
-        &mut self,
-        out: &mut Vec<u8>,
-        mark: (usize, Option<Span>),
-    ) -> Result<(), Diagnostic> {
-        out.push(self.bump_raw().expect("opening dquote"));
-        while let Some(b) = self.peek_raw() {
-            match b {
-                b'"' => {
-                    out.push(self.bump_raw().expect("closing dquote"));
-                    return Ok(());
-                }
-                b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
-                }
-                b'$' => {
-                    let mut dummy = false;
-                    self.scan_dollar(out, &mut dummy, mark, true)?;
-                }
-                b'`' => self.scan_backtick(out, mark)?,
-                _ => out.push(self.bump_raw().expect("checked")),
-            }
-        }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
-            "unterminated double-quoted string",
-        ))
-    }
-
     pub(super) fn scan_dollar(
         &mut self,
         out: &mut Vec<u8>,
@@ -348,18 +273,24 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 out.push(self.bump_raw().expect("{"));
                 self.scan_balanced_braces(out, mark, in_double)
             }
-            Some(b'(')
-                if self.peek_raw_n(2) == Some(b'(') && self.is_double_paren_arith_ahead(3) =>
-            {
-                out.push(self.bump_raw().expect("$"));
-                out.push(self.bump_raw().expect("("));
-                out.push(self.bump_raw().expect("("));
-                self.scan_arith_subst(out, mark)
-            }
             Some(b'(') => {
-                out.push(self.bump_raw().expect("$"));
-                out.push(self.bump_raw().expect("("));
-                self.scan_balanced_parens_shell(out, mark)
+                let mut k = 2usize;
+                while self.peek_raw_n(k) == Some(b'\\') && self.peek_raw_n(k + 1) == Some(b'\n') {
+                    k += 2;
+                }
+                if self.peek_raw_n(k) == Some(b'(') && self.is_double_paren_arith_ahead(k + 1) {
+                    out.push(self.bump_raw().expect("$"));
+                    out.push(self.bump_raw().expect("("));
+                    for _ in 0..(k - 2) {
+                        self.bump_raw();
+                    }
+                    out.push(self.bump_raw().expect("("));
+                    self.scan_arith_subst(out, mark)
+                } else {
+                    out.push(self.bump_raw().expect("$"));
+                    out.push(self.bump_raw().expect("("));
+                    self.scan_balanced_parens_shell(out, mark)
+                }
             }
             _ => {
                 out.push(self.bump_raw().expect("$"));
@@ -494,7 +425,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         while let Some(b) = self.peek_raw() {
             match b {
                 b'\\' => {
-                    out.push(self.bump_raw().expect("\\"));
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    out.push(b'\\');
                     if let Some(esc) = self.bump_raw() {
                         out.push(esc);
                     }
@@ -557,7 +493,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'\'' if !in_double => self.scan_single_quoted(out, mark)?,
                 b'"' => self.scan_double_quoted(out, mark)?,
                 b'\\' => {
-                    out.push(self.bump_raw().expect("\\"));
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    out.push(b'\\');
                     if let Some(esc) = self.bump_raw() {
                         out.push(esc);
                     }
@@ -598,7 +539,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'\'' => self.scan_single_quoted(out, mark)?,
                 b'"' => self.scan_double_quoted(out, mark)?,
                 b'\\' => {
-                    out.push(self.bump_raw().expect("\\"));
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    out.push(b'\\');
                     if let Some(esc) = self.bump_raw() {
                         out.push(esc);
                     }
@@ -651,7 +597,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'\'' => self.scan_single_quoted(out, mark)?,
                 b'"' => self.scan_double_quoted(out, mark)?,
                 b'\\' => {
-                    out.push(self.bump_raw().expect("\\"));
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    out.push(b'\\');
                     if let Some(esc) = self.bump_raw() {
                         out.push(esc);
                     }

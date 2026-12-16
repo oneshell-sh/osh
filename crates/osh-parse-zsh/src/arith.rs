@@ -58,6 +58,7 @@ fn parse_arith_expr_with_prec(
         pos: 0,
         span,
         c_precedences,
+        is_posix: ctx.view.options.dialect == osh_core::DialectId::Posix,
     };
     let fmt = p.parse_output_base_prefix();
     p.skip_ws();
@@ -157,6 +158,7 @@ struct ArithParser<'a> {
     pos: usize,
     span: Span,
     c_precedences: bool,
+    is_posix: bool,
 }
 
 impl<'a> ArithParser<'a> {
@@ -718,7 +720,7 @@ impl<'a> ArithParser<'a> {
     }
 
     fn scan_embedded_word(&mut self) {
-        self.pos = scan_embedded_word_pos(self.input, self.pos);
+        self.pos = scan_embedded_word_pos(self.input, self.pos, self.is_posix);
     }
 }
 

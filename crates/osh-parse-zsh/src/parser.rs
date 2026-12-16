@@ -492,6 +492,10 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 Some(b"case") => self.parse_case(),
                 Some(b"function") => self.parse_function_kw(),
                 Some(b"coproc") => self.parse_coproc(),
+                Some(b"end") => {
+                    let bad = self.next_tok(true)?;
+                    Err(Diagnostic::new(bad.span, "parse error near `end'"))
+                }
                 _ => self.parse_simple_or_funcdef(),
             },
         }
@@ -605,7 +609,10 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                             "expected ')' after '(' in function definition",
                         ));
                     }
-                    if any_arg_from_alias && !lp.from_alias {
+                    if any_arg_from_alias
+                        && !lp.from_alias
+                        && !self.lexer.view().options.alias_func_def
+                    {
                         return Err(Diagnostic::new(
                             start_span,
                             "defining function based on alias",

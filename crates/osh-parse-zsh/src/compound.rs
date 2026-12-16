@@ -281,7 +281,33 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_while_until(&mut self, is_until: bool) -> Result<StmtId, Diagnostic> {
         let kw = self.next_tok(true)?;
-        let (cond, body) = if self.lexer.view().options.short_loops && self.is_short_cond_start()? {
+        let (cond, body) = if self.lexer.view().options.csh_junkie_loops {
+            let cond = if self.is_short_cond_start()? {
+                let first = self.parse_command()?;
+                let piped = self.finish_pipeline_from(first, kw.span, false, false)?;
+                self.finish_and_or_from(piped)?
+            } else {
+                self.parse_and_or()?
+            };
+            self.skip_list_sep()?;
+            let body = if self.peek(true)?.is_keyword(b"do") {
+                let _do = self.next_tok(true)?;
+                self.loop_depth += 1;
+                let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
+                self.loop_depth -= 1;
+                let body = body?;
+                self.expect_keyword(b"done")?;
+                body
+            } else {
+                self.loop_depth += 1;
+                let body = self.parse_compound_list(|t| t.is_keyword(b"end"));
+                self.loop_depth -= 1;
+                let body = body?;
+                self.expect_keyword(b"end")?;
+                body
+            };
+            (cond, body)
+        } else if self.lexer.view().options.short_loops && self.is_short_cond_start()? {
             let first = self.parse_command()?;
             let next = self.peek(true)?;
             if !is_cond_list_continuation(&next.kind) && !next.is_keyword(b"do") {
@@ -554,11 +580,29 @@ impl ZshParser<'_, '_, '_, '_> {
         self.skip_list_sep()?;
         let body = if self.peek(true)?.is_keyword(b"do") {
             let _do = self.next_tok(true)?;
-            let b = self.parse_compound_list(|t| t.is_keyword(b"done"))?;
+            self.loop_depth += 1;
+            let b = self.parse_compound_list(|t| t.is_keyword(b"done"));
+            self.loop_depth -= 1;
+            let b = b?;
             self.expect_keyword(b"done")?;
             b
-        } else {
+        } else if self.lexer.view().options.csh_junkie_loops {
+            self.loop_depth += 1;
+            let b = self.parse_compound_list(|t| t.is_keyword(b"end"));
+            self.loop_depth -= 1;
+            let b = b?;
+            self.expect_keyword(b"end")?;
+            b
+        } else if self.peek(true)?.is_keyword(b"{") || self.peek(true)?.is_keyword(b"{}") {
+            self.parse_brace_or_try_always()?
+        } else if self.lexer.view().options.short_loops || self.lexer.view().options.short_repeat {
             self.parse_and_or()?
+        } else {
+            let tok = self.next_tok(true)?;
+            return Err(Diagnostic::new(
+                tok.span,
+                "expected 'do' starting 'repeat' loop body",
+            ));
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self.unit.alloc_stmt(
@@ -597,6 +641,13 @@ impl ZshParser<'_, '_, '_, '_> {
             self.loop_depth -= 1;
             let body = body?;
             self.expect_keyword(b"done")?;
+            Ok(body)
+        } else if self.lexer.view().options.csh_junkie_loops {
+            self.loop_depth += 1;
+            let body = self.parse_compound_list(|t| t.is_keyword(b"end"));
+            self.loop_depth -= 1;
+            let body = body?;
+            self.expect_keyword(b"end")?;
             Ok(body)
         } else if self.lexer.view().options.short_loops {
             self.parse_and_or()

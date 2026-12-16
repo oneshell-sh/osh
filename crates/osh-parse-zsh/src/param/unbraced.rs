@@ -1,12 +1,13 @@
-use osh_core::Span;
+use osh_core::{Interner, SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{ParamExpand, ParamOp, ParamTarget, SpecialParam, WordPart};
+use osh_hir::{ArithExpr, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript, WordPart};
 use smallvec::SmallVec;
 
 use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
-use crate::word::WordCtx;
+use crate::arith::parse_arith_expr;
+use crate::word::{WordCtx, parse_word_expr, skip_double_quoted, skip_single_quoted};
 
-pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize) -> bool {
+pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize, is_posix: bool) -> bool {
     let mut i = start;
     let mut saw_prefix = false;
     while let Some(&b) = raw.get(i) {
@@ -30,8 +31,10 @@ pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize) -> bool 
         }
     }
     match raw.get(i).copied() {
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => true,
-        Some(b'*' | b'@') if saw_prefix => true,
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => {
+            !is_posix || raw[start] != b'#'
+        }
+        Some(b'*' | b'@') if saw_prefix && !is_posix => true,
         _ => false,
     }
 }
@@ -56,24 +59,30 @@ pub(crate) fn parse_unbraced_zsh_prefixed_param(
                 i += 1;
             }
             b'=' => {
-                split_override = Some(true);
                 i += 1;
                 if raw.get(i) == Some(&b'=') {
                     i += 1;
+                    split_override = Some(false);
+                } else {
+                    split_override = Some(true);
                 }
             }
             b'~' => {
-                glob_override = Some(true);
                 i += 1;
                 if raw.get(i) == Some(&b'~') {
                     i += 1;
+                    glob_override = Some(false);
+                } else {
+                    glob_override = Some(true);
                 }
             }
             b'^' => {
-                rc_expand_override = Some(true);
                 i += 1;
                 if raw.get(i) == Some(&b'^') {
                     i += 1;
+                    rc_expand_override = Some(false);
+                } else {
+                    rc_expand_override = Some(true);
                 }
             }
             b'#' => {
@@ -168,4 +177,108 @@ fn empty_param() -> ParamExpand {
         rc_expand_override: None,
         exists_test: false,
     }
+}
+
+pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut Interner) -> ParamExpand {
+    ParamExpand {
+        target: ParamTarget::Named(interner.intern(b"")),
+        subscript: None,
+        op: ParamOp::BadSubst(msg),
+        zsh_flags: SmallVec::new(),
+        modifiers: SmallVec::new(),
+        split_override: None,
+        glob_override: None,
+        rc_expand_override: None,
+        exists_test: false,
+    }
+}
+
+pub(crate) enum ColonSlice {
+    NotSlice,
+    Slice(Subscript),
+    BadSubst(SmallBytes),
+}
+
+pub(crate) fn try_parse_colon_slice(
+    rest: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<ColonSlice, Diagnostic> {
+    if rest.starts_with(b"::=") {
+        return Ok(ColonSlice::NotSlice);
+    }
+    let Some(after) = rest.strip_prefix(b":") else {
+        return Ok(ColonSlice::NotSlice);
+    };
+    let Some(&first) = after.first() else {
+        return Ok(ColonSlice::NotSlice);
+    };
+    if !(first.is_ascii_digit() || matches!(first, b' ' | b'\t' | b'$' | b'(' | b':')) {
+        return Ok(ColonSlice::NotSlice);
+    }
+    let (off_raw, len_raw) = split_top_level_colon(after);
+    let start_res = if off_raw.iter().all(u8::is_ascii_whitespace) {
+        Ok(ctx.unit.alloc_arith(ArithExpr::Int(0), span))
+    } else {
+        parse_arith_expr(off_raw, span, ctx)
+    };
+    if let Ok(start) = start_res {
+        if let Some(len_bytes) = len_raw {
+            if len_bytes.is_empty() {
+                return Ok(ColonSlice::BadSubst(SmallBytes::from_slice(
+                    b"unrecognized modifier",
+                )));
+            }
+            if len_bytes.iter().all(u8::is_ascii_whitespace) {
+                let zero = ctx.unit.alloc_arith(ArithExpr::Int(0), span);
+                return Ok(ColonSlice::Slice(Subscript::Slice {
+                    start,
+                    end: Some(zero),
+                    raw_key: None,
+                }));
+            }
+            if let Ok(end) = parse_arith_expr(len_bytes, span, ctx) {
+                return Ok(ColonSlice::Slice(Subscript::Slice {
+                    start,
+                    end: Some(end),
+                    raw_key: None,
+                }));
+            }
+            let ch = len_bytes[0] as char;
+            return Ok(ColonSlice::BadSubst(SmallBytes::from(format!(
+                "unrecognized modifier `{ch}'"
+            ))));
+        }
+        return Ok(ColonSlice::Slice(Subscript::Slice {
+            start,
+            end: None,
+            raw_key: None,
+        }));
+    }
+    let word = parse_word_expr(after, span, ctx)?;
+    let wid = ctx.unit.alloc_word(word, span);
+    Ok(ColonSlice::Slice(Subscript::Key(wid)))
+}
+
+fn split_top_level_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => i = skip_single_quoted(bytes, i).unwrap_or(bytes.len()),
+            b'"' => i = skip_double_quoted(bytes, i).unwrap_or(bytes.len()),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
+            _ => i += 1,
+        }
+    }
+    (bytes, None)
 }

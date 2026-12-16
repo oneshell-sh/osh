@@ -591,6 +591,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         if word.is_empty() || self.frames.iter().any(|f| f.name.as_bytes() == word) {
             return None;
         }
+        if self.view.options.posix_aliases && cond_scan::is_zsh_reserved_word(word) {
+            return None;
+        }
         match self.view.options.alias_mode {
             AliasMode::Disabled => None,
             AliasMode::CommandPosition => {

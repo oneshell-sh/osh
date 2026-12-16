@@ -310,7 +310,26 @@ pub(super) fn has_c_prec_sensitive_ops(input: &[u8]) -> bool {
     false
 }
 
-pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
+pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize, is_posix: bool) -> usize {
+    let mut pos = scan_embedded_atom(input, start, is_posix);
+    while pos < input.len() {
+        let b = input[pos];
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            pos += 1;
+        } else if matches!(b, b'$' | b'\'' | b'"' | b'`') {
+            let next = scan_embedded_atom(input, pos, is_posix);
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
     let rest = &input[start..];
     if rest.starts_with(b"${") {
         crate::word::find_matching_brace(input, start + 1).map_or(input.len(), |e| e + 1)
@@ -343,6 +362,7 @@ pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
         if input
             .get(p)
             .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+            && (!is_posix || !saw_hash)
         {
             pos = p;
             while input
@@ -356,9 +376,9 @@ pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
             {
                 pos = rb + 1;
             }
-        } else if saw_hash && matches!(input.get(p), Some(b'*' | b'@')) {
+        } else if !is_posix && saw_hash && matches!(input.get(p), Some(b'*' | b'@')) {
             pos = p + 1;
-        } else if saw_hash && input.get(p).is_some_and(u8::is_ascii_digit) {
+        } else if !is_posix && saw_hash && input.get(p).is_some_and(u8::is_ascii_digit) {
             pos = p;
             while input.get(pos).is_some_and(u8::is_ascii_digit) {
                 pos += 1;

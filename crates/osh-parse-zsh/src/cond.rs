@@ -145,9 +145,20 @@ impl CondParser<'_, '_, '_, '_> {
                 let next_is_binary = self
                     .peek_tok()?
                     .unquoted_word()
-                    .is_some_and(is_binary_cond_op);
-                if !tok.quoted && !next_is_binary && is_unary_cond_op(first_raw.as_bytes()) {
+                    .is_some_and(|w| is_binary_cond_op(w) || is_custom_cond_op(w));
+                let next_is_term = is_cond_terminator(self.peek_tok()?);
+                if !tok.quoted
+                    && !next_is_binary
+                    && (is_unary_cond_op(first_raw.as_bytes())
+                        || (!next_is_term && is_custom_cond_op(first_raw.as_bytes())))
+                {
                     let arg_tok = self.next_tok(false)?;
+                    if arg_tok.is_keyword(b"]]") {
+                        return Err(Diagnostic::new(
+                            arg_tok.span,
+                            "expected operand after unary conditional operator",
+                        ));
+                    }
                     let TokenKind::Word(arg_raw) = arg_tok.kind else {
                         return Err(Diagnostic::new(
                             arg_tok.span,
@@ -188,6 +199,12 @@ impl CondParser<'_, '_, '_, '_> {
                             | b"-ge"
                     );
                     let rhs_tok = self.next_tok(allow_pattern_parens)?;
+                    if rhs_tok.is_keyword(b"]]") {
+                        return Err(Diagnostic::new(
+                            rhs_tok.span,
+                            "expected right-hand operand in conditional expression",
+                        ));
+                    }
                     let TokenKind::Word(rhs_raw) = rhs_tok.kind else {
                         return Err(Diagnostic::new(
                             rhs_tok.span,
@@ -269,6 +286,22 @@ fn is_pattern_unary_cond_op(op: &[u8]) -> bool {
         op,
         b"-prefix" | b"-suffix" | b"-iprefix" | b"-isuffix" | b"-after"
     )
+}
+
+fn is_cond_terminator(tok: &Token) -> bool {
+    matches!(
+        tok.kind,
+        TokenKind::AndIf | TokenKind::OrIf | TokenKind::RParen | TokenKind::Semi | TokenKind::Eof
+    ) || tok.is_keyword(b"]]")
+}
+
+fn is_custom_cond_op(op: &[u8]) -> bool {
+    op.len() >= 2
+        && op[0] == b'-'
+        && op[1].is_ascii_alphabetic()
+        && op[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_binary_cond_op(op: &[u8]) -> bool {

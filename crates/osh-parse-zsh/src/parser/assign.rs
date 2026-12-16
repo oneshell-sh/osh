@@ -177,14 +177,27 @@ impl ZshParser<'_, '_, '_, '_> {
                     let TokenKind::Word(raw) = tok.kind else {
                         unreachable!();
                     };
-                    if let Some((key_raw, val_raw)) = split_keyed_array_item(raw.as_bytes()) {
-                        let key = self.alloc_word(key_raw, tok.span)?;
-                        let value = self.alloc_word(val_raw, tok.span)?;
-                        items.push(ArrayInitItem::Keyed {
-                            key,
-                            value,
-                            append: false,
-                        });
+                    if let Some((key_raw, append, val_raw)) = split_keyed_array_item(raw.as_bytes())
+                    {
+                        let key_start = tok.span.start.saturating_add(1).min(tok.span.end);
+                        let key_end = key_start
+                            .saturating_add(key_raw.len() as u32)
+                            .min(tok.span.end);
+                        let key_span = Span::new(tok.span.source, key_start, key_end);
+                        let sep_len: u32 = if append { 3 } else { 2 };
+                        let val_start = key_end.saturating_add(sep_len).min(tok.span.end);
+                        let val_span = Span::new(tok.span.source, val_start, tok.span.end);
+                        let key_word = {
+                            let mut ctx = self.word_ctx();
+                            parse_word_no_glob(key_raw, key_span, &mut ctx)?
+                        };
+                        let key = self.unit.alloc_word(key_word, key_span);
+                        let val_word = {
+                            let mut ctx = self.word_ctx();
+                            parse_assign_rhs_word(val_raw, val_span, &mut ctx)?
+                        };
+                        let value = self.unit.alloc_word(val_word, val_span);
+                        items.push(ArrayInitItem::Keyed { key, value, append });
                     } else {
                         let w = self.alloc_word(raw.as_bytes(), tok.span)?;
                         items.push(ArrayInitItem::Value(w));
@@ -368,27 +381,18 @@ fn split_assignment(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
     None
 }
 
-fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
     if bytes.first() != Some(&b'[') {
         return None;
     }
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 && bytes.get(i + 1) == Some(&b'=') {
-                    return Some((&bytes[1..i], &bytes[i + 2..]));
-                }
-                if depth == 0 {
-                    return None;
-                }
-            }
-            _ => {}
-        }
+    let end = crate::param::find_matching_bracket(bytes, 0)?;
+    if bytes.get(end + 1) == Some(&b'=') {
+        Some((&bytes[1..end], false, &bytes[end + 2..]))
+    } else if bytes.get(end + 1) == Some(&b'+') && bytes.get(end + 2) == Some(&b'=') {
+        Some((&bytes[1..end], true, &bytes[end + 3..]))
+    } else {
+        None
     }
-    None
 }
 
 pub(crate) fn is_standalone_bang_end(tok: &crate::lexer::Token, brace_depth: usize) -> bool {

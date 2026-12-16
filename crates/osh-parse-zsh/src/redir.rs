@@ -16,6 +16,7 @@ impl ZshParser<'_, '_, '_, '_> {
         &mut self,
         cmd_pos: bool,
     ) -> Result<Option<RedirId>, Diagnostic> {
+        let redir_start = self.peek(cmd_pos)?.span.start;
         let mut fd = match self.peek(cmd_pos)?.kind {
             TokenKind::IoNumber(n) => {
                 let _t = self.next_tok(cmd_pos)?;
@@ -42,6 +43,12 @@ impl ZshParser<'_, '_, '_, '_> {
                 target_tok.span,
                 "expected target word after redirection operator",
             ));
+        };
+
+        let full_span = if redir_start <= target_tok.span.end {
+            osh_core::Span::new(op_tok.span.source, redir_start, target_tok.span.end)
+        } else {
+            op_tok.span
         };
 
         let kind = match op_tok.kind {
@@ -140,7 +147,7 @@ impl ZshParser<'_, '_, '_, '_> {
                             body: HereDocBody::Literal(SmallBytes::empty()),
                         },
                     },
-                    op_tok.span,
+                    full_span,
                 );
                 self.heredocs.push(PendingHereDoc {
                     redir_id,
@@ -157,7 +164,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 ));
             }
         };
-        Ok(Some(self.unit.alloc_redir(Redir { fd, kind }, op_tok.span)))
+        Ok(Some(self.unit.alloc_redir(Redir { fd, kind }, full_span)))
     }
 
     pub(crate) fn parse_trailing_redirs(&mut self) -> Result<SmallVec<[RedirId; 2]>, Diagnostic> {

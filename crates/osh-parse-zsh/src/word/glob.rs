@@ -6,7 +6,10 @@ use smallvec::SmallVec;
 use super::case_paren::CaseParenTracker;
 use super::{WordCtx, parse_word_expr};
 
-pub(super) fn try_parse_tilde(raw: &[u8]) -> Option<(TildePrefix, usize)> {
+pub(super) fn try_parse_tilde(
+    raw: &[u8],
+    interner: &mut osh_core::Interner,
+) -> Option<(TildePrefix, usize)> {
     let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
     let prefix = &raw[1..end];
     if prefix.is_empty() {
@@ -30,6 +33,9 @@ pub(super) fn try_parse_tilde(raw: &[u8]) -> Option<(TildePrefix, usize)> {
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
+        if prefix.contains(&b'-') {
+            return Some((TildePrefix::NamedDir(interner.intern(prefix)), end));
+        }
         return Some((TildePrefix::User(SmallBytes::from_slice(prefix)), end));
     }
     None
@@ -130,6 +136,9 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
         if raw[i] == b'\'' {
             i += 1;
             while i < raw.len() && raw[i] != b'\'' {
+                if matches!(raw[i], b' ' | b'\t' | b'\n') {
+                    return None;
+                }
                 items.push(CharClassItem::Byte(raw[i]));
                 i += 1;
             }
@@ -141,11 +150,14 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
         if raw[i] == b'"' {
             i += 1;
             while i < raw.len() && raw[i] != b'"' {
-                if raw[i] == b'$' || raw[i] == b'`' {
+                if raw[i] == b'$' || raw[i] == b'`' || matches!(raw[i], b' ' | b'\t' | b'\n') {
                     return None;
                 }
                 if raw[i] == b'\\' && i + 1 < raw.len() {
                     i += 1;
+                    if matches!(raw[i], b' ' | b'\t' | b'\n') {
+                        return None;
+                    }
                 }
                 items.push(CharClassItem::Byte(raw[i]));
                 i += 1;
@@ -158,13 +170,23 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
         if raw[i..].starts_with(b"[:")
             && let Some(rel) = raw[i + 2..].windows(2).position(|w| w == b":]")
         {
-            let name = SmallBytes::from_slice(&raw[i + 2..i + 2 + rel]);
+            let name_slice = &raw[i + 2..i + 2 + rel];
+            if name_slice
+                .iter()
+                .any(|&c| matches!(c, b'$' | b'`' | b'\'' | b'"' | b'\\'))
+            {
+                return None;
+            }
+            let name = SmallBytes::from_slice(name_slice);
             items.push(CharClassItem::Named(name));
             i += 4 + rel;
             continue;
         }
         let ch = if raw[i] == b'\\' && i + 1 < raw.len() {
             i += 1;
+            if matches!(raw[i], b' ' | b'\t' | b'\n') {
+                return None;
+            }
             raw[i]
         } else {
             raw[i]
@@ -653,76 +675,4 @@ fn split_top_level(bytes: &[u8], sep: u8) -> Vec<&[u8]> {
     }
     parts.push(&bytes[start..]);
     parts
-}
-
-/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
-#[must_use]
-pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut quoted = false;
-    let mut i = 0usize;
-    while i < raw.len() {
-        match raw[i] {
-            b'$' if raw.get(i + 1) == Some(&b'\'') => {
-                quoted = true;
-                if let Ok((decoded, next_i)) = crate::word::ansi_c::parse_ansi_c_quoted(
-                    raw,
-                    i,
-                    osh_core::Span::new(osh_core::SourceId(0), 0, 0),
-                ) {
-                    out.extend_from_slice(decoded.as_bytes());
-                    i = next_i;
-                } else {
-                    out.push(b'$');
-                    i += 1;
-                }
-            }
-            b'\'' => {
-                quoted = true;
-                i += 1;
-                while i < raw.len() {
-                    if raw[i] == b'\'' {
-                        if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
-                            out.push(b'\'');
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    out.push(raw[i]);
-                    i += 1;
-                }
-            }
-            b'"' => {
-                quoted = true;
-                i += 1;
-                while i < raw.len() && raw[i] != b'"' {
-                    if raw[i] == b'\\'
-                        && matches!(raw.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`' | b'\n'))
-                    {
-                        i += 1;
-                    }
-                    out.push(raw[i]);
-                    i += 1;
-                }
-                if i < raw.len() {
-                    i += 1;
-                }
-            }
-            b'\\' => {
-                quoted = true;
-                i += 1;
-                if i < raw.len() {
-                    out.push(raw[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    (SmallBytes::from(out), quoted)
 }

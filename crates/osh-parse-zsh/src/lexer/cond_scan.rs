@@ -5,6 +5,44 @@ use crate::word::case_paren::CaseParenTracker;
 
 use super::Lexer;
 
+pub(super) fn is_zsh_reserved_word(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"!" | b"[["
+            | b"{"
+            | b"}"
+            | b"always"
+            | b"case"
+            | b"coproc"
+            | b"declare"
+            | b"do"
+            | b"done"
+            | b"elif"
+            | b"else"
+            | b"end"
+            | b"esac"
+            | b"export"
+            | b"fi"
+            | b"float"
+            | b"for"
+            | b"foreach"
+            | b"function"
+            | b"if"
+            | b"integer"
+            | b"local"
+            | b"nocorrect"
+            | b"private"
+            | b"readonly"
+            | b"repeat"
+            | b"select"
+            | b"then"
+            | b"time"
+            | b"typeset"
+            | b"until"
+            | b"while"
+    )
+}
+
 pub(super) fn is_assign_prefix(out: &[u8]) -> bool {
     let base = out.strip_suffix(b"+=").or_else(|| out.strip_suffix(b"="));
     let Some(lhs) = base else { return false };
@@ -77,7 +115,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     /// Returns `true` if the upcoming unconsumed input starts a Zsh numeric range glob
     /// of the form `<[digits]-[digits]>` (e.g. `<->`, `<1->`, `<-12>`, `<1-10>`).
     pub(super) fn starts_numeric_range_glob(&self) -> bool {
-        if self.peek_raw() != Some(b'<') {
+        if self.view.options.sh_glob || self.peek_raw() != Some(b'<') {
             return false;
         }
         let mut i = 1usize;
@@ -200,6 +238,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         let mut quoted = false;
         let mut paren_depth: usize = 0;
         let mut last_non_ws_len: usize = 0;
+        let mut last_non_ws_span = self.finish_span(mark);
 
         while let Some(b) = self.peek_raw() {
             if paren_depth == 0
@@ -213,11 +252,13 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     quoted = true;
                     self.scan_single_quoted(&mut out, mark)?;
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'"' => {
                     quoted = true;
                     self.scan_double_quoted(&mut out, mark)?;
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'\\' => {
                     self.bump_raw();
@@ -231,29 +272,35 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         out.push(esc);
                     }
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'$' => {
                     self.scan_dollar(&mut out, &mut quoted, mark, false)?;
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'`' => {
                     self.scan_backtick(&mut out, mark)?;
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'[' => {
                     out.push(self.bump_raw().expect("checked"));
                     self.scan_cond_bracket_group(&mut out, mark)?;
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b'(' => {
                     paren_depth += 1;
                     out.push(self.bump_raw().expect("checked"));
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b')' if paren_depth > 0 => {
                     paren_depth -= 1;
                     out.push(self.bump_raw().expect("checked"));
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
                 b' ' | b'\t' => {
                     out.push(self.bump_raw().expect("checked"));
@@ -261,11 +308,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => {
                     out.push(self.bump_raw().expect("checked"));
                     last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
                 }
             }
         }
         out.truncate(last_non_ws_len);
-        Ok((SmallBytes::from(out), self.finish_span(mark), quoted))
+        Ok((SmallBytes::from(out), last_non_ws_span, quoted))
     }
 
     pub(super) fn scan_cond_word(
@@ -495,6 +543,104 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         Err(Diagnostic::new(
             self.finish_span(mark),
             "unterminated parenthesized substitution",
+        ))
+    }
+
+    pub(super) fn scan_single_quoted(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        out.push(self.bump_raw().expect("opening quote"));
+        while let Some(b) = self.bump_raw() {
+            if self.view.options.csh_junkie_quotes {
+                if b == b'\\' && self.peek_raw() == Some(b'\n') {
+                    self.bump_raw();
+                    out.push(b'\n');
+                    continue;
+                }
+                if b == b'\n' {
+                    return Err(Diagnostic::new(self.finish_span(mark), "unmatched '"));
+                }
+            }
+            out.push(b);
+            if b == b'\'' {
+                if self.view.options.rc_quotes && self.peek_raw() == Some(b'\'') {
+                    out.push(self.bump_raw().expect("rc quote"));
+                    continue;
+                }
+                return Ok(());
+            }
+        }
+        Err(Diagnostic::new(
+            self.finish_span(mark),
+            "unterminated single-quoted string",
+        ))
+    }
+
+    pub(super) fn scan_ansi_c_quoted(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        out.push(self.bump_raw().expect("$"));
+        out.push(self.bump_raw().expect("'"));
+        while let Some(b) = self.bump_raw() {
+            out.push(b);
+            if b == b'\\' {
+                if let Some(esc) = self.bump_raw() {
+                    out.push(esc);
+                }
+            } else if b == b'\'' {
+                return Ok(());
+            }
+        }
+        Err(Diagnostic::new(
+            self.finish_span(mark),
+            "unterminated ANSI-C quoted string",
+        ))
+    }
+
+    pub(super) fn scan_double_quoted(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        out.push(self.bump_raw().expect("opening dquote"));
+        while let Some(b) = self.peek_raw() {
+            match b {
+                b'"' => {
+                    out.push(self.bump_raw().expect("closing dquote"));
+                    return Ok(());
+                }
+                b'\n' if self.view.options.csh_junkie_quotes => {
+                    return Err(Diagnostic::new(self.finish_span(mark), "unmatched \""));
+                }
+                b'\\' => {
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        if self.view.options.csh_junkie_quotes {
+                            out.push(b'\n');
+                        }
+                        continue;
+                    }
+                    out.push(b'\\');
+                    if let Some(esc) = self.bump_raw() {
+                        out.push(esc);
+                    }
+                }
+                b'$' => {
+                    let mut dummy = false;
+                    self.scan_dollar(out, &mut dummy, mark, true)?;
+                }
+                b'`' => self.scan_backtick(out, mark)?,
+                _ => out.push(self.bump_raw().expect("checked")),
+            }
+        }
+        Err(Diagnostic::new(
+            self.finish_span(mark),
+            "unterminated double-quoted string",
         ))
     }
 }

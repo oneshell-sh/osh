@@ -23,7 +23,7 @@ pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
         }
         i += 1;
         match b {
-            b's' | b'j' | b'I' | b'g' => {
+            b's' | b'j' | b'I' | b'g' | b'Z' => {
                 skip_flag_delim_arg(body, &mut i)?;
             }
             b'l' | b'r' => {
@@ -71,7 +71,12 @@ fn matching_delim(open: u8) -> u8 {
     }
 }
 
-pub(crate) fn parse_zsh_flags(raw: &[u8], out: &mut SmallVec<[ZshParamFlag; 2]>) {
+pub(crate) fn parse_zsh_flags(
+    raw: &[u8],
+    full_body: &[u8],
+    raw_offset_in_body: usize,
+    out: &mut SmallVec<[ZshParamFlag; 2]>,
+) -> Result<(), SmallBytes> {
     let mut i = 0usize;
     while i < raw.len() {
         let flag_start = i;
@@ -86,6 +91,35 @@ pub(crate) fn parse_zsh_flags(raw: &[u8], out: &mut SmallVec<[ZshParamFlag; 2]>)
             b'j' => {
                 let arg = read_flag_arg(raw, &mut i);
                 out.push(ZshParamFlag::JoinWith(arg));
+            }
+            b'Z' => {
+                let Some(&open) = raw.get(i) else {
+                    let pos = 3 + raw_offset_in_body + flag_start;
+                    return Err(SmallBytes::from(format!(
+                        "error in flags near position {pos} in '${{{}}}'",
+                        String::from_utf8_lossy(full_body)
+                    )));
+                };
+                let arg_start = i + 1;
+                let arg = read_flag_arg(raw, &mut i);
+                let close = matching_delim(open);
+                if i == arg_start || raw.get(i.saturating_sub(1)) != Some(&close) {
+                    let pos = 3 + raw_offset_in_body + flag_start;
+                    return Err(SmallBytes::from(format!(
+                        "error in flags near position {pos} in '${{{}}}'",
+                        String::from_utf8_lossy(full_body)
+                    )));
+                }
+                for (offset, &ch) in arg.as_bytes().iter().enumerate() {
+                    if !matches!(ch, b'c' | b'C' | b'n') {
+                        let pos = 3 + raw_offset_in_body + arg_start + offset;
+                        return Err(SmallBytes::from(format!(
+                            "error in flags near position {pos} in '${{{}}}'",
+                            String::from_utf8_lossy(full_body)
+                        )));
+                    }
+                }
+                out.push(ZshParamFlag::SplitWordsZ(arg));
             }
             b'I' | b'g' => {
                 let _ = read_flag_arg(raw, &mut i);
@@ -140,6 +174,7 @@ pub(crate) fn parse_zsh_flags(raw: &[u8], out: &mut SmallVec<[ZshParamFlag; 2]>)
             other => out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&[other]))),
         }
     }
+    Ok(())
 }
 
 fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
@@ -404,7 +439,7 @@ pub(crate) fn parse_modifiers(
             ));
         }
         i += 1;
-        if let Some(m) = parse_single_modifier(rest, &mut i, span, ctx)? {
+        if let Some(m) = parse_single_modifier(rest, &mut i, true, span, ctx)? {
             out.push(m);
         }
     }
@@ -422,7 +457,7 @@ pub(crate) fn parse_unbraced_modifiers(
     while raw.get(pos) == Some(&b':') && is_history_modifier_start(&raw[pos..]) {
         let saved = pos;
         pos += 1;
-        match parse_single_modifier(raw, &mut pos, span, ctx) {
+        match parse_single_modifier(raw, &mut pos, false, span, ctx) {
             Ok(Some(m)) => out.push(m),
             Ok(None) => {}
             Err(_) => {
@@ -437,6 +472,7 @@ pub(crate) fn parse_unbraced_modifiers(
 fn parse_single_modifier(
     rest: &[u8],
     i: &mut usize,
+    allow_count: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<Option<ZshModifier>, Diagnostic> {
@@ -446,32 +482,36 @@ fn parse_single_modifier(
     *i += 1;
     match m {
         b'h' => {
-            let start = *i;
-            while rest.get(*i).is_some_and(u8::is_ascii_digit) {
-                *i += 1;
-            }
-            if *i > start
-                && let Ok(n) = std::str::from_utf8(&rest[start..*i])
-                    .unwrap_or("0")
-                    .parse::<u32>()
-                && n > 0
-            {
-                return Ok(Some(ZshModifier::HeadCount(n)));
+            if allow_count {
+                let start = *i;
+                while rest.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                if *i > start
+                    && let Ok(n) = std::str::from_utf8(&rest[start..*i])
+                        .unwrap_or("0")
+                        .parse::<u32>()
+                    && n > 0
+                {
+                    return Ok(Some(ZshModifier::HeadCount(n)));
+                }
             }
             Ok(Some(ZshModifier::Head))
         }
         b't' => {
-            let start = *i;
-            while rest.get(*i).is_some_and(u8::is_ascii_digit) {
-                *i += 1;
-            }
-            if *i > start
-                && let Ok(n) = std::str::from_utf8(&rest[start..*i])
-                    .unwrap_or("0")
-                    .parse::<u32>()
-                && n > 0
-            {
-                return Ok(Some(ZshModifier::TailCount(n)));
+            if allow_count {
+                let start = *i;
+                while rest.get(*i).is_some_and(u8::is_ascii_digit) {
+                    *i += 1;
+                }
+                if *i > start
+                    && let Ok(n) = std::str::from_utf8(&rest[start..*i])
+                        .unwrap_or("0")
+                        .parse::<u32>()
+                    && n > 0
+                {
+                    return Ok(Some(ZshModifier::TailCount(n)));
+                }
             }
             Ok(Some(ZshModifier::Tail))
         }
@@ -490,14 +530,14 @@ fn parse_single_modifier(
                 let _ = read_flag_arg(rest, i);
             }
             if *i < rest.len() && rest[*i] != b':' {
-                parse_single_modifier(rest, i, span, ctx)
+                parse_single_modifier(rest, i, allow_count, span, ctx)
             } else {
                 Ok(None)
             }
         }
         b'f' => {
             if *i < rest.len() && rest[*i] != b':' {
-                let inner = parse_single_modifier(rest, i, span, ctx)?;
+                let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
                 Ok(inner.map(|m| ZshModifier::Repeat {
                     max: None,
                     inner: Box::new(m),
@@ -513,7 +553,7 @@ fn parse_single_modifier(
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             if *i < rest.len() && rest[*i] != b':' {
-                let inner = parse_single_modifier(rest, i, span, ctx)?;
+                let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
                 Ok(inner.map(|m| ZshModifier::Repeat {
                     max: Some(max),
                     inner: Box::new(m),

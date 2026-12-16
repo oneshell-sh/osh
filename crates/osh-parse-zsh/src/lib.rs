@@ -32,6 +32,8 @@ pub mod word;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_w5a;
 
 use osh_core::{DialectId, Interner, SourceId};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};

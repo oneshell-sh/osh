@@ -13,10 +13,10 @@ pub(crate) use flags::{
     find_matching_bracket, parse_subscript, parse_subscript_word, parse_unbraced_modifiers,
 };
 pub(crate) use unbraced::{
-    attach_unbraced_subscripts, has_unbraced_zsh_prefixed_param, parse_unbraced_zsh_prefixed_param,
+    ColonSlice, attach_unbraced_subscripts, bad_subst_param, has_unbraced_zsh_prefixed_param,
+    parse_unbraced_zsh_prefixed_param, try_parse_colon_slice,
 };
 
-use crate::arith::parse_arith_expr;
 use crate::word::{
     WordCtx, find_arith_end, find_matching_param_brace, find_matching_paren,
     find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr, skip_ansi_c_quoted,
@@ -44,7 +44,10 @@ pub(crate) fn parse_braced_param_with_quote(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ParamExpand, Diagnostic> {
     if body.is_empty() {
-        return Err(Diagnostic::new(span, "empty '${}' parameter expansion"));
+        return Ok(bad_subst_param(
+            SmallBytes::from_slice(b"bad substitution"),
+            ctx.interner,
+        ));
     }
 
     let mut pos = 0usize;
@@ -55,7 +58,9 @@ pub(crate) fn parse_braced_param_with_quote(
             .ok_or_else(|| {
                 Diagnostic::new(span, "unterminated Zsh parameter flags '(...)' in '${...}'")
             })?;
-        parse_zsh_flags(&body[pos + 1..end], &mut zsh_flags);
+        if let Err(msg) = parse_zsh_flags(&body[pos + 1..end], body, pos + 1, &mut zsh_flags) {
+            return Ok(bad_subst_param(msg, ctx.interner));
+        }
         pos = end + 1;
     }
 
@@ -73,24 +78,30 @@ pub(crate) fn parse_braced_param_with_quote(
                 pos += 1;
             }
             b'=' if pos + 1 < body.len() => {
-                split_override = Some(true);
                 pos += 1;
                 if body.get(pos) == Some(&b'=') {
                     pos += 1;
+                    split_override = Some(false);
+                } else {
+                    split_override = Some(true);
                 }
             }
             b'~' if pos + 1 < body.len() => {
-                glob_override = Some(true);
                 pos += 1;
                 if body.get(pos) == Some(&b'~') {
                     pos += 1;
+                    glob_override = Some(false);
+                } else {
+                    glob_override = Some(true);
                 }
             }
             b'^' if pos + 1 < body.len() => {
-                rc_expand_override = Some(true);
                 pos += 1;
                 if body.get(pos) == Some(&b'^') {
                     pos += 1;
+                    rc_expand_override = Some(false);
+                } else {
+                    rc_expand_override = Some(true);
                 }
             }
             b'#' if pos + 1 < body.len()
@@ -159,26 +170,36 @@ pub(crate) fn parse_braced_param_with_quote(
                 op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
             }
         } else if is_history_modifier_start(rest) {
-            parse_modifiers(rest, span, ctx, &mut modifiers)?;
-        } else if let Some(slice_sub) = try_parse_colon_slice(rest, span, ctx)? {
-            if let Some(prev_sub) = subscript.take() {
-                let inner = ParamExpand {
-                    target,
-                    subscript: Some(prev_sub),
-                    op: ParamOp::None,
-                    zsh_flags: SmallVec::new(),
-                    modifiers: SmallVec::new(),
-                    split_override: None,
-                    glob_override: None,
-                    rc_expand_override: None,
-                    exists_test: false,
-                };
-                target = ParamTarget::Nested(Box::new(inner));
+            if let Err(diag) = parse_modifiers(rest, span, ctx, &mut modifiers) {
+                op = ParamOp::BadSubst(SmallBytes::from(diag.message));
             }
-            subscript = Some(slice_sub);
-            zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":slice")));
         } else {
-            op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
+            match try_parse_colon_slice(rest, span, ctx)? {
+                ColonSlice::Slice(slice_sub) => {
+                    if let Some(prev_sub) = subscript.take() {
+                        let inner = ParamExpand {
+                            target,
+                            subscript: Some(prev_sub),
+                            op: ParamOp::None,
+                            zsh_flags: SmallVec::new(),
+                            modifiers: SmallVec::new(),
+                            split_override: None,
+                            glob_override: None,
+                            rc_expand_override: None,
+                            exists_test: false,
+                        };
+                        target = ParamTarget::Nested(Box::new(inner));
+                    }
+                    subscript = Some(slice_sub);
+                    zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":slice")));
+                }
+                ColonSlice::BadSubst(msg) => {
+                    op = ParamOp::BadSubst(msg);
+                }
+                ColonSlice::NotSlice => {
+                    op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
+                }
+            }
         }
     }
 
@@ -351,66 +372,6 @@ fn parse_param_target(
     };
     *pos += 1;
     Ok((ParamTarget::Special(special), None))
-}
-
-fn try_parse_colon_slice(
-    rest: &[u8],
-    span: Span,
-    ctx: &mut WordCtx<'_, '_>,
-) -> Result<Option<Subscript>, Diagnostic> {
-    let Some(after) = rest.strip_prefix(b":") else {
-        return Ok(None);
-    };
-    let Some(&first) = after.first() else {
-        return Ok(None);
-    };
-    if !(first.is_ascii_digit() || matches!(first, b' ' | b'\t' | b'$' | b'(')) {
-        return Ok(None);
-    }
-    let (off_raw, len_raw) = split_top_level_colon(after);
-    if let Ok(start) = parse_arith_expr(off_raw, span, ctx) {
-        if let Some(len_bytes) = len_raw {
-            if let Ok(end) = parse_arith_expr(len_bytes, span, ctx) {
-                return Ok(Some(Subscript::Slice {
-                    start,
-                    end: Some(end),
-                    raw_key: None,
-                }));
-            }
-        } else {
-            return Ok(Some(Subscript::Slice {
-                start,
-                end: None,
-                raw_key: None,
-            }));
-        }
-    }
-    let word = parse_word_expr(after, span, ctx)?;
-    let wid = ctx.unit.alloc_word(word, span);
-    Ok(Some(Subscript::Key(wid)))
-}
-
-fn split_top_level_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'\'' => i = skip_single_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'"' => i = skip_double_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
-            _ => i += 1,
-        }
-    }
-    (bytes, None)
 }
 
 fn parse_param_op(
@@ -606,13 +567,9 @@ fn parse_param_op(
     if let Some(after) = rest.strip_prefix(b",") {
         return parse_case_op(CaseMode::LowerFirst, after, in_double, span, ctx);
     }
-    Err(Diagnostic::new(
-        span,
-        format!(
-            "unsupported parameter expansion operator '{}'",
-            String::from_utf8_lossy(&rest[..rest.len().min(8)])
-        ),
-    ))
+    Ok(ParamOp::BadSubst(SmallBytes::from_slice(
+        b"bad substitution",
+    )))
 }
 
 fn parse_replace_op(
