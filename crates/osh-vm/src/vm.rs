@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
-use osh_jit_forge::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier};
+use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -19,6 +19,7 @@ use rustc_hash::FxHashMap;
 
 use crate::bytecode::{BytecodeChunk, compile_hir, compile_hir_with_id};
 use crate::error::{ControlFlow, VmError};
+use crate::osr::OsrCacheEntry;
 use crate::redir::SavedFdFrame;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::resolve_command_path;
@@ -110,7 +111,7 @@ pub(super) enum IterState {
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(super) struct ActiveLoop {
+pub(crate) struct ActiveLoop {
     pub(super) break_pc: u32,
     pub(super) continue_pc: u32,
     pub(super) iter_depth: usize,
@@ -118,7 +119,7 @@ pub(super) struct ActiveLoop {
     pub(super) lexical_depth: usize,
     pub(super) case_depth: usize,
     pub(super) ran_body: bool,
-    pub(super) last_body_status: ExitStatus,
+    pub(crate) last_body_status: ExitStatus,
 }
 
 #[derive(Debug)]
@@ -137,15 +138,15 @@ pub(super) struct PendingAlways {
 
 /// Heap-allocated shell VM activation frame (enables 2,000+ deep shell recursion on 8 MB stacks).
 #[derive(Debug)]
-pub(super) struct CallFrame {
+pub(crate) struct CallFrame {
     pub(super) chunk: Arc<BytecodeChunk>,
-    pub(super) pc: usize,
+    pub(crate) pc: usize,
     pub(super) is_function: bool,
     pub(super) caller_redirs_on_return: Option<SavedFdFrame>,
     pub(super) caller_temp_env_on_return: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
     pub(super) lexical_scopes: usize,
-    pub(super) loop_stack: Vec<ActiveLoop>,
+    pub(crate) loop_stack: Vec<ActiveLoop>,
     pub(super) iter_stack: Vec<IterState>,
     pub(super) case_stack: Vec<ActiveCase>,
     pub(super) always_stack: Vec<PendingAlways>,
@@ -192,8 +193,10 @@ impl CallFrame {
 /// Tier-1 register/slot bytecode virtual machine with explicit heap frames and Tier-2 JIT hook.
 pub struct ShellVm {
     jit: Option<Box<dyn JitBackend>>,
+    pub(crate) jit_enabled: bool,
     chunk_cache: FxHashMap<u64, Arc<BytecodeChunk>>,
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
+    pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     rng_state: u64,
     start_instant: Instant,
@@ -203,8 +206,10 @@ impl fmt::Debug for ShellVm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShellVm")
             .field("has_jit", &self.jit.is_some())
+            .field("jit_enabled", &self.jit_enabled)
             .field("cached_chunks", &self.chunk_cache.len())
             .field("compiled_jit_entries", &self.compiled_jit.len())
+            .field("osr_cache_entries", &self.osr_cache.len())
             .finish()
     }
 }
@@ -216,24 +221,82 @@ impl Default for ShellVm {
 }
 
 impl ShellVm {
-    /// Creates a new `ShellVm` with an optional Tier-2 [`JitBackend`] (e.g. `ForgeJitBackend`).
+    /// Creates a new `ShellVm` with an optional pre-built Tier-2 [`JitBackend`].
     #[must_use]
     pub fn new(jit: Option<Box<dyn JitBackend>>) -> Self {
+        let jit_enabled = jit.is_some();
         Self {
             jit,
+            jit_enabled,
             chunk_cache: FxHashMap::default(),
             compiled_jit: FxHashMap::default(),
+            osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
     }
 
-    /// Returns `true` when a Tier-2 [`JitBackend`] is attached.
+    /// Creates a new `ShellVm` with lazy Forge JIT instantiation (zero startup overhead until
+    /// an OSR-eligible loop crosses [`crate::OSR_THRESHOLD`]).
+    #[must_use]
+    pub fn new_lazy_jit(jit_enabled: bool) -> Self {
+        Self {
+            jit: None,
+            jit_enabled,
+            chunk_cache: FxHashMap::default(),
+            compiled_jit: FxHashMap::default(),
+            osr_cache: FxHashMap::default(),
+            loop_hotness: FxHashMap::default(),
+            rng_state: 0x9e37_79b9_7f4a_7c15,
+            start_instant: Instant::now(),
+        }
+    }
+
+    /// Enables or disables lazy Tier-2 OSR compilation (`--no-jit`).
+    #[inline]
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.jit_enabled = enabled;
+    }
+
+    /// Returns `true` when lazy or pre-attached Tier-2 OSR JIT is permitted.
+    #[inline]
+    #[must_use]
+    pub const fn jit_enabled(&self) -> bool {
+        self.jit_enabled
+    }
+
+    /// Returns `true` when a Tier-2 [`JitBackend`] has been instantiated or attached.
     #[inline]
     #[must_use]
     pub fn has_jit(&self) -> bool {
         self.jit.is_some()
+    }
+
+    /// Returns the number of cached native OSR loop entries compiled in this VM.
+    #[must_use]
+    pub fn osr_compiled_count(&self) -> usize {
+        self.osr_cache
+            .values()
+            .filter(|e| matches!(e, OsrCacheEntry::Compiled(_)))
+            .count()
+    }
+
+    /// Lazily instantiates [`ForgeJitBackend::new_with_runtime`] on first eligible hot loop.
+    pub(crate) fn ensure_jit_backend(&mut self) -> Option<&mut (dyn JitBackend + 'static)> {
+        if !self.jit_enabled {
+            return None;
+        }
+        if self.jit.is_none() {
+            match ForgeJitBackend::new_with_runtime() {
+                Ok(backend) => self.jit = Some(Box::new(backend)),
+                Err(_) => {
+                    self.jit_enabled = false;
+                    return None;
+                }
+            }
+        }
+        self.jit.as_deref_mut()
     }
 
     /// Borrows the attached [`JitBackend`], if any.

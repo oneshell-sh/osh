@@ -1,6 +1,6 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
-mod parse;
+pub(crate) mod parse;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit};
@@ -89,13 +89,12 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let expr = unit
+    let expr = &unit
         .arith(id)
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?
-        .0
-        .clone();
+        .0;
 
-    match expr {
+    match *expr {
         ArithExpr::Int(n) => Ok(ArithVal::Int(n)),
         ArithExpr::Float(f) => Ok(ArithVal::Float(f)),
         ArithExpr::Var(sym) => read_var_arith(ctx, sym, 0),

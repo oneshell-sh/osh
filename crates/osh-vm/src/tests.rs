@@ -3,6 +3,7 @@
 mod eval_tests;
 mod extra_tests;
 mod flow_tests;
+mod osr_tests;
 #[cfg(unix)]
 mod unix_tests;
 

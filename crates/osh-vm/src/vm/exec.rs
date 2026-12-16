@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, SimpleCmd, Stmt,
-    StmtId,
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, Stmt, StmtId,
 };
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec};
@@ -42,14 +41,21 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stmt_id: StmtId,
 ) -> Result<SimpleOutcome, VmError> {
-    let cmd: SimpleCmd = match unit.stmt(stmt_id).map(|(s, _)| s) {
-        Some(Stmt::Simple(sc)) => sc.clone(),
+    let cmd = match unit.stmt(stmt_id).map(|(s, _)| s) {
+        Some(Stmt::Simple(sc)) => sc,
         _ => {
             return Err(VmError::Runtime(format!(
                 "expected simple cmd at {stmt_id}"
             )));
         }
     };
+
+    // Fast path: assignment-only simple command with no argv and no redirs.
+    if cmd.args.is_empty() && cmd.redirs.is_empty() {
+        apply_assignments(ctx, unit, &cmd.assigns, false)?;
+        ctx.state.last_status = ExitStatus::SUCCESS;
+        return Ok(SimpleOutcome::Done(ExitStatus::SUCCESS));
+    }
 
     // 1. Expand argv words left-to-right.
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());

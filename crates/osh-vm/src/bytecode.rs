@@ -3,6 +3,7 @@
 mod loops;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{ExitStatus, Symbol};
 use osh_hir::{
@@ -12,8 +13,18 @@ use smallvec::SmallVec;
 
 use crate::error::VmError;
 
+static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Default loop backedge count before a hot loop becomes eligible for Tier-2 OSR.
-pub const DEFAULT_HOTNESS_THRESHOLD: u32 = 128;
+pub const DEFAULT_HOTNESS_THRESHOLD: u32 = 32;
+
+/// Metadata locating a loop's HIR statement and Tier-1 condition/exit PCs for OSR.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct LoopMeta {
+    pub stmt_id: StmtId,
+    pub cond_pc: u32,
+    pub exit_pc: u32,
+}
 
 /// Static PC-range unwind action executed on `return`, `break`, `continue`, `exit`, or errors.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -137,10 +148,12 @@ pub enum Op {
 /// Compiled Tier-1 bytecode chunk paired with its arena-backed [`HirUnit`] and static unwind table.
 #[derive(Clone, Debug)]
 pub struct BytecodeChunk {
+    pub chunk_id: u64,
     pub unit: Arc<HirUnit>,
     pub ops: Vec<Op>,
     pub unwind: Vec<UnwindEntry>,
     pub redir_lists: Vec<SmallVec<[RedirId; 2]>>,
+    pub loop_meta: Vec<LoopMeta>,
     pub loop_count: u32,
     pub func_id: Option<u64>,
     pub hotness_threshold: u32,
@@ -170,6 +183,7 @@ pub fn compile_hir_with_id(
         ops: Vec::with_capacity(unit.stmts.len().saturating_mul(2).max(8)),
         unwind: Vec::new(),
         redir_lists: Vec::new(),
+        loop_meta: Vec::new(),
         loop_count: 0,
     };
     let root = unit.root;
@@ -180,15 +194,18 @@ pub fn compile_hir_with_id(
         ops,
         unwind,
         redir_lists,
+        loop_meta,
         loop_count,
         ..
     } = compiler;
 
     Ok(Arc::new(BytecodeChunk {
+        chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
         unit,
         ops,
         unwind,
         redir_lists,
+        loop_meta,
         loop_count,
         func_id,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
@@ -200,6 +217,7 @@ pub(super) struct Compiler<'a> {
     pub(super) ops: Vec<Op>,
     pub(super) unwind: Vec<UnwindEntry>,
     pub(super) redir_lists: Vec<SmallVec<[RedirId; 2]>>,
+    pub(super) loop_meta: Vec<LoopMeta>,
     pub(super) loop_count: u32,
 }
 
@@ -216,10 +234,22 @@ impl Compiler<'_> {
         idx
     }
 
-    pub(super) fn alloc_loop_id(&mut self) -> u32 {
+    pub(super) fn alloc_loop_id(&mut self, stmt_id: StmtId) -> u32 {
         let id = self.loop_count;
         self.loop_count = self.loop_count.saturating_add(1);
+        self.loop_meta.push(LoopMeta {
+            stmt_id,
+            cond_pc: 0,
+            exit_pc: 0,
+        });
         id
+    }
+
+    pub(super) fn set_loop_meta(&mut self, loop_id: u32, cond_pc: u32, exit_pc: u32) {
+        if let Some(meta) = self.loop_meta.get_mut(loop_id as usize) {
+            meta.cond_pc = cond_pc;
+            meta.exit_pc = exit_pc;
+        }
     }
 
     fn alloc_redirs(&mut self, redirs: &SmallVec<[RedirId; 2]>) -> u32 {

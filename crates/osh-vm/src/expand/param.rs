@@ -356,6 +356,19 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             longest,
             pattern,
         } => {
+            if !ctx.state.policy.glob_nocase
+                && let Some(lit) = try_literal_trim_pattern(
+                    unit,
+                    *pattern,
+                    ctx.state.syntax.extended_glob,
+                    ctx.state.syntax.ksh_glob,
+                )
+            {
+                return Ok(val.map_strings(|s| match side {
+                    TrimSide::Prefix => s.strip_prefix_bytes(lit).unwrap_or(s),
+                    TrimSide::Suffix => s.strip_suffix_bytes(lit).unwrap_or(s),
+                }));
+            }
             let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
             let pat = compile_pattern_bytes(
                 pat_bytes.as_bytes(),
@@ -389,6 +402,41 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamOp::CaseMod { mode, .. } => Ok(val.map_strings(|s| apply_case_mod(s, *mode))),
     }
+}
+
+fn try_literal_trim_pattern(
+    unit: &HirUnit,
+    pattern: osh_hir::WordId,
+    extended_glob: bool,
+    ksh_glob: bool,
+) -> Option<&[u8]> {
+    let word = &unit.word(pattern)?.0;
+    if word.parts.len() != 1 {
+        return None;
+    }
+    match &word.parts[0] {
+        osh_hir::WordPart::Literal { bytes, quoted } => {
+            let raw = bytes.as_bytes();
+            if *quoted || !has_trim_pattern_meta(raw, extended_glob, ksh_glob) {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+        osh_hir::WordPart::DoubleQuoted(inner) if inner.len() == 1 => match &inner[0] {
+            osh_hir::WordPart::Literal { bytes, .. } => Some(bytes.as_bytes()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn has_trim_pattern_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -> bool {
+    bytes.iter().any(|&b| {
+        matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'(' | b')' | b'|')
+            || (extended_glob && matches!(b, b'^' | b'~' | b'#' | b'<' | b'>'))
+            || (ksh_glob && matches!(b, b'@' | b'+' | b'!'))
+    })
 }
 
 fn is_missing(val: &ParamVal, colon_null: bool) -> bool {

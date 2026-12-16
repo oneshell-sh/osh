@@ -54,13 +54,12 @@ pub fn expand_word_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<Vec<SmallBytes>, VmError> {
-    let word = unit
+    let word = &unit
         .word(word_id)
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
-        .0
-        .clone();
+        .0;
 
-    if let Some(fast) = try_zsh_fast_path(ctx, unit, &word)? {
+    if let Some(fast) = try_zsh_fast_path(ctx, unit, word)? {
         return Ok(fast);
     }
 
@@ -94,11 +93,10 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    let word = unit
+    let word = &unit
         .word(word_id)
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
-        .0
-        .clone();
+        .0;
 
     if word.parts.len() == 1 {
         match &word.parts[0] {
@@ -128,11 +126,10 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<SmallBytes, VmError> {
-    let word = unit
+    let word = &unit
         .word(word_id)
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
-        .0
-        .clone();
+        .0;
 
     let mut qualifiers = Vec::new();
     let mut out = Vec::new();

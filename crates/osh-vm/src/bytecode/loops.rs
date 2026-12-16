@@ -76,7 +76,7 @@ impl Compiler<'_> {
                 let cond = *cond;
                 let body = *body;
                 self.with_redirs(redirs, |c| {
-                    let loop_id = c.alloc_loop_id();
+                    let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
                         break_pc: 0,
@@ -106,6 +106,7 @@ impl Compiler<'_> {
                         break_pc: exit_pc,
                         continue_pc: cond_pc,
                     };
+                    c.set_loop_meta(loop_id, cond_pc, exit_pc);
                     c.emit(Op::LoopExit);
                     Ok(())
                 })
@@ -119,7 +120,7 @@ impl Compiler<'_> {
                 let var = *var;
                 let body = *body;
                 self.with_redirs(redirs, |c| {
-                    let loop_id = c.alloc_loop_id();
+                    let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
                         break_pc: 0,
@@ -141,6 +142,7 @@ impl Compiler<'_> {
                         break_pc: exit_pc,
                         continue_pc: next_pc,
                     };
+                    c.set_loop_meta(loop_id, next_pc, exit_pc);
                     c.emit(Op::LoopExit);
                     Ok(())
                 })
@@ -160,7 +162,7 @@ impl Compiler<'_> {
                     if let Some(init_id) = init {
                         c.emit(Op::ExecArithEval(init_id));
                     }
-                    let loop_id = c.alloc_loop_id();
+                    let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
                         break_pc: 0,
@@ -192,6 +194,7 @@ impl Compiler<'_> {
                         break_pc: exit_pc,
                         continue_pc: step_pc,
                     };
+                    c.set_loop_meta(loop_id, cond_pc, exit_pc);
                     c.emit(Op::LoopExit);
                     Ok(())
                 })
@@ -204,7 +207,7 @@ impl Compiler<'_> {
                 let count = *count;
                 let body = *body;
                 self.with_redirs(redirs, |c| {
-                    let loop_id = c.alloc_loop_id();
+                    let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
                         break_pc: 0,
@@ -226,6 +229,7 @@ impl Compiler<'_> {
                         break_pc: exit_pc,
                         continue_pc: next_pc,
                     };
+                    c.set_loop_meta(loop_id, next_pc, exit_pc);
                     c.emit(Op::LoopExit);
                     Ok(())
                 })

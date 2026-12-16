@@ -277,26 +277,9 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::LoopBackedge { loop_id, target_pc } => {
-                if let Some(lp) = frames
-                    .last_mut()
-                    .expect("active frame")
-                    .loop_stack
-                    .last_mut()
-                {
-                    lp.last_body_status = state.last_status;
-                }
-                let key = (chunk.func_id.unwrap_or(0), loop_id);
-                let count = self.loop_hotness.entry(key).or_insert(0);
-                *count = count.saturating_add(1);
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
-                poll_signal_traps(&mut ctx)?;
-                frames.last_mut().expect("active frame").pc = target_pc as usize;
+                self.exec_loop_backedge(
+                    frames, chunk, loop_id, target_pc, state, world, builtins, host,
+                )?;
                 Ok(ControlFlow::Normal)
             }
             Op::LoopExit => {

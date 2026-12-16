@@ -3,8 +3,9 @@
 //! Differential conformance test suite comparing `osh` byte-for-byte against
 //! `/usr/bin/zsh 5.9.2` on stdout and exit status across 155+ test cases.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const ZSH_BIN: &str = "/usr/bin/zsh";
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
@@ -547,4 +548,140 @@ fn diff_builtins_eval_traps_system() {
             ),
         ],
     );
+}
+
+#[test]
+fn diff_phase2_runtime_parity_regressions() {
+    assert_zsh_parity(
+        "p2_regressions",
+        &[
+            (
+                "while_loop_exit_status_zero",
+                "i=0; while (( i < 3 )); do (( i++ )); done; print $?",
+            ),
+            (
+                "while_loop_exit_status_body_fail",
+                "i=0; while (( i < 3 )); do (( i++ )); false; done; print $?",
+            ),
+            (
+                "cfor_loop_exit_status_zero",
+                "for (( i=0; i<3; i++ )); do true; done; print $?",
+            ),
+            (
+                "cfor_loop_exit_status_fail",
+                "for (( i=0; i<3; i++ )); do false; done; print $?",
+            ),
+            (
+                "cfor_loop_zero_iters_status",
+                "false; for (( i=0; i<0; i++ )); do false; done; print $?",
+            ),
+            (
+                "bare_bracket_test_dir",
+                "[ -d /tmp ] && print dir || print no",
+            ),
+            (
+                "assoc_direct_key_lookup",
+                "typeset -A m; m[k1]=v1; m[k2]=v2; print ${m[k1]} ${m[k2]} ${+m[k1]} ${+m[k3]}",
+            ),
+            (
+                "assoc_compound_literal_assign",
+                "typeset -A m; m=(a 1 b 2); print ${m[a]} ${m[b]} ${#m}; m+=(c 3); print ${m[a]} ${m[c]} ${#m}",
+            ),
+            (
+                "dynamic_return_builtin",
+                "f() { c=return; $c 7; print nope; }; f; print $?",
+            ),
+            (
+                "dynamic_break_continue_builtin",
+                "i=0; out=''; while (( i < 6 )); do (( i++ )); cb=break; cc=continue; (( i == 2 )) && $cc; (( i == 5 )) && $cb; out+=$i; done; print \"$out:$?\"",
+            ),
+            (
+                "eval_return_from_func",
+                "f() { eval 'return 9'; print nope; }; f; print $?",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn jit_vs_no_jit_parity_and_deopt() {
+    let cases = [
+        (
+            "arith_10k",
+            "i=0; while (( i < 10000 )); do (( i += 1 )); done; print \"$i:$?\"",
+        ),
+        (
+            "cfor_10k",
+            "s=0; for (( i=1; i<=10000; i++ )); do (( s += i )); done; print \"$s:$i:$?\"",
+        ),
+        (
+            "trim_5k",
+            "s=foo_middle_payload_longer_than_22_bytes_baz; x=hello_world_baz; i=0; while (( i < 5000 )); do a=${s#foo_}; b=${x%_baz}; c=${a%_baz}; (( i += 1 )); done; print \"$a|$b|$c|$i:$?\"",
+        ),
+        (
+            "div_by_zero_deopt",
+            "i=0; sum=0; { while (( i < 100 )); do (( i += 1 )); (( d = 50 - i )); (( sum += 100 / d )); done; } always { print \"caught:$i:$d:$sum:$TRY_BLOCK_ERROR\"; TRY_BLOCK_ERROR=0; }",
+        ),
+        (
+            "div_by_zero_uncaught",
+            "i=0; while (( i < 100 )); do (( i += 1 )); (( d = 50 - i )); (( x = 100 / d )); done",
+        ),
+    ];
+
+    for (name, script) in cases {
+        let (j_out, j_err, j_code) = run_shell_c(OSH_BIN, script);
+        let n_res = Command::new(OSH_BIN)
+            .args(["--no-jit", "-fc", script])
+            .output()
+            .expect("run osh --no-jit");
+        let n_code = n_res.status.code().unwrap_or(-1);
+        assert_eq!(
+            (j_out.as_slice(), j_err.as_slice(), j_code),
+            (n_res.stdout.as_slice(), n_res.stderr.as_slice(), n_code),
+            "JIT vs --no-jit mismatch on {name}"
+        );
+        if name != "div_by_zero_uncaught" && name != "div_by_zero_deopt" {
+            let (z_out, _, z_code) = run_shell_c(ZSH_BIN, script);
+            assert_eq!(
+                (j_out.as_slice(), j_code),
+                (z_out.as_slice(), z_code),
+                "JIT vs zsh mismatch on {name}"
+            );
+        }
+    }
+
+    // Signal deopt mid-OSR loop: SIGUSR1 fires while running native code; trap mutates state cleanly.
+    let sig_script = "trap 'caught=1; stop=1; tag=from_trap' USR1; print ready; stop=0; i=0; while (( stop == 0 )); do (( i += 1 )); done; print \"done:$caught:$tag\"";
+    for extra_args in [&[][..], &["--no-jit"][..]] {
+        let mut child = Command::new(OSH_BIN)
+            .args(extra_args)
+            .args(["-fc", sig_script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn osh signal deopt child");
+        let pid = child.id();
+        let stdout = child.stdout.take().expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).expect("read ready line");
+        assert_eq!(first_line, "ready\n");
+
+        // Let the hot loop cross OSR_THRESHOLD and enter native Forge execution.
+        std::thread::sleep(Duration::from_millis(15));
+        let kill_st = Command::new("/bin/kill")
+            .args(["-USR1", &pid.to_string()])
+            .status()
+            .expect("send SIGUSR1");
+        assert!(kill_st.success());
+
+        let mut rest = String::new();
+        reader.read_line(&mut rest).expect("read done line");
+        let status = child.wait().expect("wait child");
+        assert!(
+            status.success(),
+            "extra_args={extra_args:?} status={status}"
+        );
+        assert_eq!(rest, "done:1:from_trap\n", "extra_args={extra_args:?}");
+    }
 }

@@ -182,7 +182,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         if prev_dialect != dialect {
             state.policy_mut().dialect = dialect;
         }
-        let mut nested_vm = ShellVm::new(None);
+        let mut nested_vm = ShellVm::new_lazy_jit(self.jit_enabled);
         let mut builtins = BuiltinRegistry::new();
         let res = self.eval_incremental(state, world, &mut nested_vm, &mut builtins, source);
         if state.policy.dialect != prev_dialect {
@@ -210,7 +210,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         world: &mut W,
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
-        let mut nested_vm = ShellVm::new(None);
+        let mut nested_vm = ShellVm::new_lazy_jit(self.jit_enabled);
         let mut builtins = BuiltinRegistry::new();
         nested_vm.exec_hir(state, world, &mut builtins, self, unit)
     }
@@ -237,7 +237,7 @@ impl<W: OsWorld> ShellSession<W> {
         Self {
             state: ShellState::new(dialect, interactive),
             world,
-            vm: ShellVm::new(None),
+            vm: ShellVm::new_lazy_jit(true),
             builtins: BuiltinRegistry::new(),
             host: SessionHost {
                 frontend: ZshFrontend::new(),
@@ -259,7 +259,7 @@ impl<W: OsWorld> ShellSession<W> {
         Self {
             state: ShellState::from_env_pairs_with(dialect, interactive, pairs),
             world,
-            vm: ShellVm::new(None),
+            vm: ShellVm::new_lazy_jit(true),
             builtins: BuiltinRegistry::new(),
             host: SessionHost {
                 frontend: ZshFrontend::new(),
@@ -274,6 +274,7 @@ impl<W: OsWorld> ShellSession<W> {
     #[inline]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.host.jit_enabled = enabled;
+        self.vm.set_jit_enabled(enabled);
     }
 
     /// Returns whether Tier-2 JIT compilation is permitted for hot loops/functions.

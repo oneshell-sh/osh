@@ -41,6 +41,7 @@ pub mod bytecode;
 pub mod cond;
 pub mod error;
 pub mod expand;
+pub mod osr;
 pub mod redir;
 pub mod traits;
 pub mod vm;
@@ -50,7 +51,7 @@ mod tests;
 
 pub use arith::{ArithVal, eval_arith};
 pub use bytecode::{
-    BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, Op, UnwindEntry, UnwindKind, compile_hir,
+    BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, LoopMeta, Op, UnwindEntry, UnwindKind, compile_hir,
     compile_hir_with_id,
 };
 pub use cond::eval_cond;
@@ -58,6 +59,7 @@ pub use error::{ControlFlow, VmError};
 pub use expand::{
     Segment, WordFragment, expand_word_fields, expand_word_pattern, expand_word_scalar,
 };
+pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};
 pub use traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
 pub use vm::{ExecCtx, ShellVm};
