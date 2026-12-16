@@ -6,6 +6,21 @@ use osh_core::{NulFreeBytes, SmallBytes};
 
 use crate::types::{DirEntry, FileMeta, OpenFlags, SysError};
 
+const DEFAULT_DEV: u64 = 1;
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct MockMeta {
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime_sec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum MockNode {
     File { data: Vec<u8>, mode: u32 },
@@ -14,18 +29,42 @@ pub(super) enum MockNode {
 }
 
 #[derive(Clone, Debug)]
+struct MockEntry {
+    node: MockNode,
+    meta: MockMeta,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct MockFs {
-    nodes: BTreeMap<Vec<u8>, MockNode>,
+    nodes: BTreeMap<Vec<u8>, MockEntry>,
     cwd: Vec<u8>,
+    next_ino: u64,
 }
 
 impl MockFs {
     pub(super) fn new() -> Self {
         let mut nodes = BTreeMap::new();
-        nodes.insert(b"/".to_vec(), MockNode::Dir { mode: 0o040755 });
+        nodes.insert(
+            b"/".to_vec(),
+            MockEntry {
+                node: MockNode::Dir { mode: 0o040755 },
+                meta: MockMeta {
+                    dev: DEFAULT_DEV,
+                    ino: 1,
+                    nlink: 2,
+                    uid: 0,
+                    gid: 0,
+                    atime_sec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                },
+            },
+        );
         Self {
             nodes,
             cwd: b"/".to_vec(),
+            next_ino: 2,
         }
     }
 
@@ -37,53 +76,137 @@ impl MockFs {
         self.nodes.len()
     }
 
-    pub(super) fn add_dir(&mut self, path: &[u8]) {
-        let norm = normalize_path(&self.cwd, path);
-        self.ensure_parent_dirs(&norm);
-        self.nodes.insert(norm, MockNode::Dir { mode: 0o040755 });
+    fn alloc_meta(&mut self, nlink: u64, uid: u32, gid: u32, now: (i64, u32)) -> MockMeta {
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        MockMeta {
+            dev: DEFAULT_DEV,
+            ino,
+            nlink,
+            uid,
+            gid,
+            atime_sec: now.0,
+            mtime_sec: now.0,
+            mtime_nsec: i64::from(now.1),
+            ctime_sec: now.0,
+        }
     }
 
-    pub(super) fn add_file(&mut self, path: &[u8], content: Vec<u8>) {
+    pub(super) fn add_dir(&mut self, path: &[u8], uid: u32, gid: u32, now: (i64, u32)) {
         let norm = normalize_path(&self.cwd, path);
-        self.ensure_parent_dirs(&norm);
+        self.ensure_parent_dirs(&norm, uid, gid, now);
+        let meta = self.alloc_meta(2, uid, gid, now);
         self.nodes.insert(
             norm,
-            MockNode::File {
-                data: content,
-                mode: 0o100644,
+            MockEntry {
+                node: MockNode::Dir { mode: 0o040755 },
+                meta,
             },
         );
     }
 
-    pub(super) fn add_symlink(&mut self, path: &[u8], target: &[u8]) {
+    pub(super) fn add_file(
+        &mut self,
+        path: &[u8],
+        content: Vec<u8>,
+        uid: u32,
+        gid: u32,
+        now: (i64, u32),
+    ) {
         let norm = normalize_path(&self.cwd, path);
-        self.ensure_parent_dirs(&norm);
+        self.ensure_parent_dirs(&norm, uid, gid, now);
+        let meta = self.alloc_meta(1, uid, gid, now);
         self.nodes.insert(
             norm,
-            MockNode::Symlink {
-                target: target.to_vec(),
-                mode: 0o120777,
+            MockEntry {
+                node: MockNode::File {
+                    data: content,
+                    mode: 0o100644,
+                },
+                meta,
             },
         );
+    }
+
+    pub(super) fn add_symlink(
+        &mut self,
+        path: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+        now: (i64, u32),
+    ) {
+        let norm = normalize_path(&self.cwd, path);
+        self.ensure_parent_dirs(&norm, uid, gid, now);
+        let meta = self.alloc_meta(1, uid, gid, now);
+        self.nodes.insert(
+            norm,
+            MockEntry {
+                node: MockNode::Symlink {
+                    target: target.to_vec(),
+                    mode: 0o120777,
+                },
+                meta,
+            },
+        );
+    }
+
+    pub(super) fn set_mtime(&mut self, path: &[u8], mtime_sec: i64, mtime_nsec: i64) -> bool {
+        let norm = normalize_path(&self.cwd, path);
+        let Some(entry) = self.nodes.get_mut(&norm) else {
+            return false;
+        };
+        entry.meta.mtime_sec = mtime_sec;
+        entry.meta.mtime_nsec = mtime_nsec;
+        true
+    }
+
+    pub(super) fn set_dev_ino(&mut self, path: &[u8], dev: u64, ino: u64) -> bool {
+        let norm = normalize_path(&self.cwd, path);
+        let Some(entry) = self.nodes.get_mut(&norm) else {
+            return false;
+        };
+        entry.meta.dev = dev;
+        entry.meta.ino = ino;
+        true
+    }
+
+    pub(super) fn set_owner(&mut self, path: &[u8], uid: u32, gid: u32) -> bool {
+        let norm = normalize_path(&self.cwd, path);
+        let Some(entry) = self.nodes.get_mut(&norm) else {
+            return false;
+        };
+        entry.meta.uid = uid;
+        entry.meta.gid = gid;
+        true
+    }
+
+    pub(super) fn set_nlink(&mut self, path: &[u8], nlink: u64) -> bool {
+        let norm = normalize_path(&self.cwd, path);
+        let Some(entry) = self.nodes.get_mut(&norm) else {
+            return false;
+        };
+        entry.meta.nlink = nlink;
+        true
     }
 
     pub(super) fn virtual_file(&self, path: &[u8]) -> Option<&[u8]> {
         let norm = normalize_path(&self.cwd, path);
-        match self.nodes.get(&norm) {
+        match self.nodes.get(&norm).map(|e| &e.node) {
             Some(MockNode::File { data, .. }) => Some(data.as_slice()),
             _ => None,
         }
     }
 
     pub(super) fn file_bytes(&self, resolved: &[u8]) -> Option<&[u8]> {
-        match self.nodes.get(resolved) {
+        match self.nodes.get(resolved).map(|e| &e.node) {
             Some(MockNode::File { data, .. }) => Some(data.as_slice()),
             _ => None,
         }
     }
 
     pub(super) fn file_bytes_mut(&mut self, resolved: &[u8]) -> Option<&mut Vec<u8>> {
-        match self.nodes.get_mut(resolved) {
+        match self.nodes.get_mut(resolved).map(|e| &mut e.node) {
             Some(MockNode::File { data, .. }) => Some(data),
             _ => None,
         }
@@ -95,11 +218,13 @@ impl MockFs {
         flags: OpenFlags,
         mode: u32,
         umask: u32,
+        owner: (u32, u32),
+        now: (i64, u32),
     ) -> Result<Vec<u8>, SysError> {
         let resolved = self.resolve_path(path.as_bytes(), true)?;
         let writable = flags.write;
 
-        match self.nodes.get_mut(&resolved) {
+        match self.nodes.get_mut(&resolved).map(|e| &mut e.node) {
             Some(MockNode::Dir { .. }) => {
                 if writable {
                     return Err(SysError::new(libc::EISDIR, "open"));
@@ -121,15 +246,22 @@ impl MockFs {
                     return Err(SysError::new(libc::ENOENT, "open"));
                 }
                 let parent = parent_dir(&resolved);
-                if !matches!(self.nodes.get(&parent), Some(MockNode::Dir { .. })) {
+                if !matches!(
+                    self.nodes.get(&parent).map(|e| &e.node),
+                    Some(MockNode::Dir { .. })
+                ) {
                     return Err(SysError::new(libc::ENOENT, "open"));
                 }
                 let effective_mode = 0o100000 | (mode & !umask & 0o777);
+                let meta = self.alloc_meta(1, owner.0, owner.1, now);
                 self.nodes.insert(
                     resolved.clone(),
-                    MockNode::File {
-                        data: Vec::new(),
-                        mode: effective_mode,
+                    MockEntry {
+                        node: MockNode::File {
+                            data: Vec::new(),
+                            mode: effective_mode,
+                        },
+                        meta,
                     },
                 );
             }
@@ -139,7 +271,7 @@ impl MockFs {
 
     pub(super) fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
         let resolved = self.resolve_path(path.as_bytes(), true)?;
-        match self.nodes.get(&resolved) {
+        match self.nodes.get(&resolved).map(|e| &e.node) {
             Some(MockNode::Dir { .. }) => {
                 self.cwd = resolved;
                 Ok(())
@@ -156,16 +288,16 @@ impl MockFs {
     ) -> Result<FileMeta, SysError> {
         let resolved = self.resolve_path(path.as_bytes(), follow_final)?;
         let label = if follow_final { "stat" } else { "lstat" };
-        let node = self
+        let entry = self
             .nodes
             .get(&resolved)
             .ok_or_else(|| SysError::new(libc::ENOENT, label))?;
-        Ok(node_to_meta(node))
+        Ok(entry_to_meta(entry))
     }
 
     pub(super) fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
         let resolved = self.resolve_path(path.as_bytes(), true)?;
-        match self.nodes.get(&resolved) {
+        match self.nodes.get(&resolved).map(|e| &e.node) {
             Some(MockNode::Dir { .. }) => {}
             Some(_) => return Err(SysError::new(libc::ENOTDIR, "opendir")),
             None => return Err(SysError::new(libc::ENOENT, "opendir")),
@@ -177,7 +309,7 @@ impl MockFs {
         }
 
         let mut entries = Vec::new();
-        for (key, node) in &self.nodes {
+        for (key, entry) in &self.nodes {
             let Some(rest) = key.strip_prefix(prefix.as_slice()) else {
                 continue;
             };
@@ -186,21 +318,26 @@ impl MockFs {
             }
             entries.push(DirEntry {
                 name: SmallBytes::from_slice(rest),
-                is_dir: matches!(node, MockNode::Dir { .. }),
+                is_dir: matches!(entry.node, MockNode::Dir { .. }),
             });
         }
         Ok(entries)
     }
 
-    fn ensure_parent_dirs(&mut self, norm_path: &[u8]) {
+    fn ensure_parent_dirs(&mut self, norm_path: &[u8], uid: u32, gid: u32, now: (i64, u32)) {
         let mut cur = Vec::new();
         for part in norm_path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
             cur.push(b'/');
             cur.extend_from_slice(part);
-            if cur.len() < norm_path.len() {
-                self.nodes
-                    .entry(cur.clone())
-                    .or_insert(MockNode::Dir { mode: 0o040755 });
+            if cur.len() < norm_path.len() && !self.nodes.contains_key(&cur) {
+                let meta = self.alloc_meta(2, uid, gid, now);
+                self.nodes.insert(
+                    cur.clone(),
+                    MockEntry {
+                        node: MockNode::Dir { mode: 0o040755 },
+                        meta,
+                    },
+                );
             }
         }
     }
@@ -211,7 +348,7 @@ impl MockFs {
             return Ok(current);
         }
         for _ in 0..16 {
-            match self.nodes.get(&current) {
+            match self.nodes.get(&current).map(|e| &e.node) {
                 Some(MockNode::Symlink { target, .. }) => {
                     let base = parent_dir(&current);
                     current = normalize_path(&base, target);
@@ -223,29 +360,28 @@ impl MockFs {
     }
 }
 
-fn node_to_meta(node: &MockNode) -> FileMeta {
-    match node {
-        MockNode::File { data, mode } => FileMeta {
-            size: data.len() as u64,
-            mode: *mode,
-            is_dir: false,
-            is_file: true,
-            is_symlink: false,
-        },
-        MockNode::Dir { mode } => FileMeta {
-            size: 0,
-            mode: *mode,
-            is_dir: true,
-            is_file: false,
-            is_symlink: false,
-        },
-        MockNode::Symlink { target, mode } => FileMeta {
-            size: target.len() as u64,
-            mode: *mode,
-            is_dir: false,
-            is_file: false,
-            is_symlink: true,
-        },
+fn entry_to_meta(entry: &MockEntry) -> FileMeta {
+    let m = entry.meta;
+    let (size, mode, is_dir, is_file, is_symlink) = match &entry.node {
+        MockNode::File { data, mode } => (data.len() as u64, *mode, false, true, false),
+        MockNode::Dir { mode } => (0, *mode, true, false, false),
+        MockNode::Symlink { target, mode } => (target.len() as u64, *mode, false, false, true),
+    };
+    FileMeta {
+        size,
+        mode,
+        is_dir,
+        is_file,
+        is_symlink,
+        dev: m.dev,
+        ino: m.ino,
+        nlink: m.nlink,
+        uid: m.uid,
+        gid: m.gid,
+        atime_sec: m.atime_sec,
+        mtime_sec: m.mtime_sec,
+        mtime_nsec: m.mtime_nsec,
+        ctime_sec: m.ctime_sec,
     }
 }
 

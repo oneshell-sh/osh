@@ -1,0 +1,260 @@
+//! Unit tests for Phase 3 `FileMeta` enrichment and `OsWorld` identity, time,
+//! job-control, and TTY/raw-mode operations.
+
+use std::path::PathBuf;
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid};
+
+#[cfg(unix)]
+use crate::UnixWorld;
+use crate::{ForkOutcome, MockWorld, OsWorld, WaitOpts, WaitStatus};
+
+fn nfb(s: &str) -> NulFreeBytes {
+    NulFreeBytes::new(s).expect("test literal has no interior NUL")
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_stat_populates_extended_metadata_on_bin_true() {
+    use std::os::unix::fs::MetadataExt;
+
+    let world = UnixWorld::new();
+    let path = if std::path::Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let std_meta = std::fs::metadata(path).expect("std::fs::metadata on true");
+    let meta = world.stat(&nfb(path)).expect("UnixWorld::stat on true");
+
+    assert!(meta.is_file);
+    assert!(!meta.is_dir);
+    assert!(!meta.is_symlink);
+    assert_eq!(meta.size, std_meta.size());
+    assert_eq!(meta.dev, std_meta.dev());
+    assert_eq!(meta.ino, std_meta.ino());
+    assert_eq!(meta.nlink, std_meta.nlink());
+    assert_eq!(meta.uid, std_meta.uid());
+    assert_eq!(meta.gid, std_meta.gid());
+    assert_eq!(meta.atime_sec, std_meta.atime());
+    assert_eq!(meta.mtime_sec, std_meta.mtime());
+    assert_eq!(meta.mtime_nsec, std_meta.mtime_nsec());
+    assert_eq!(meta.ctime_sec, std_meta.ctime());
+    assert!(meta.ino > 0);
+    assert!(meta.nlink >= 1);
+    assert!(meta.mtime_sec > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_lstat_vs_stat_symlink_inode_and_dev() {
+    let world = UnixWorld::new();
+    let dir = PathBuf::from(format!("/tmp/osh-sys-meta-test-{}", world.pid().0));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let target = dir.join("target.txt");
+    let link = dir.join("link.txt");
+    std::fs::write(&target, b"payload").expect("write target");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+    let target_meta = world
+        .stat(&nfb(target.to_str().expect("utf8")))
+        .expect("stat target");
+    let link_stat = world
+        .stat(&nfb(link.to_str().expect("utf8")))
+        .expect("stat link");
+    let link_lstat = world
+        .lstat(&nfb(link.to_str().expect("utf8")))
+        .expect("lstat link");
+
+    assert_eq!(link_stat.dev, target_meta.dev);
+    assert_eq!(link_stat.ino, target_meta.ino);
+    assert!(link_lstat.is_symlink);
+    assert_ne!(link_lstat.ino, target_meta.ino);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_identity_time_tty_and_job_control() {
+    let mut world = UnixWorld::new();
+
+    // Process identity
+    assert!(world.ppid().0 > 0);
+    // SAFETY: `getuid`/`geteuid`/`getgid`/`getegid` are always safe and infallible on POSIX.
+    unsafe {
+        assert_eq!(world.uid(), libc::getuid());
+        assert_eq!(world.euid(), libc::geteuid());
+        assert_eq!(world.gid(), libc::getgid());
+        assert_eq!(world.egid(), libc::getegid());
+    }
+
+    let host = world.hostname();
+    assert!(!host.is_empty());
+
+    // Wall-clock time
+    let (sec1, nsec1) = world.realtime_now();
+    assert!(sec1 > 1_700_000_000, "unexpected epoch seconds: {sec1}");
+    assert!(nsec1 < 1_000_000_000, "nanoseconds out of range: {nsec1}");
+    let (sec2, nsec2) = world.realtime_now();
+    assert!(sec2 > sec1 || (sec2 == sec1 && nsec2 >= nsec1));
+
+    // Pipe FD is never a TTY
+    let (rfd, wfd) = world.pipe_cloexec().expect("pipe_cloexec");
+    assert!(!world.isatty(rfd));
+    assert_eq!(world.ttyname(rfd), None);
+    assert_eq!(world.term_size(rfd), None);
+    assert_eq!(world.tcgetpgrp(rfd).unwrap_err().errno(), libc::ENOTTY);
+    assert_eq!(
+        world
+            .tcsetpgrp(rfd, Pgid(world.pid().0))
+            .unwrap_err()
+            .errno(),
+        libc::ENOTTY
+    );
+    assert_eq!(world.raw_mode_enter(rfd).unwrap_err().errno(), libc::ENOTTY);
+    world.close_fd(rfd).expect("close rfd");
+    world.close_fd(wfd).expect("close wfd");
+
+    // Exercise setpgid on a real forked child
+    let (sync_r, sync_w) = world.pipe_cloexec().expect("sync pipe");
+    match world.fork_subshell().expect("fork for setpgid") {
+        ForkOutcome::Child => {
+            let _ = world.close_fd(sync_w);
+            let mut b = [0u8; 1];
+            let _ = world.read_fd(sync_r, &mut b);
+            world.exit_subshell(ExitStatus::SUCCESS);
+        }
+        ForkOutcome::Parent { child } => {
+            world.close_fd(sync_r).expect("close parent sync_r");
+            world
+                .setpgid(child, Pgid(child.0))
+                .expect("setpgid on child");
+            world.close_fd(sync_w).expect("release child");
+            assert_eq!(
+                world
+                    .wait_pid(child, WaitOpts::default())
+                    .expect("wait child"),
+                WaitStatus::Exited(ExitStatus::SUCCESS)
+            );
+        }
+    }
+}
+
+#[test]
+fn mock_world_extended_file_meta_and_identity_and_tty() {
+    let mut world = MockWorld::new();
+
+    // Defaults
+    assert_eq!(world.ppid(), Pid(1));
+    assert_eq!(world.uid(), 1000);
+    assert_eq!(world.euid(), 1000);
+    assert_eq!(world.gid(), 1000);
+    assert_eq!(world.egid(), 1000);
+    assert_eq!(world.hostname(), "mockhost");
+    assert_eq!(world.realtime_now(), (1_700_000_000, 0));
+
+    // Custom identity & clock
+    world.set_ppid(Pid(42));
+    world.set_ids(500, 0, 500, 10);
+    world.set_hostname("osh-box");
+    world.set_realtime(1_750_000_123, 456_789_000);
+    assert_eq!(world.ppid(), Pid(42));
+    assert_eq!(world.uid(), 500);
+    assert_eq!(world.euid(), 0);
+    assert_eq!(world.gid(), 500);
+    assert_eq!(world.egid(), 10);
+    assert_eq!(world.hostname(), "osh-box");
+    assert_eq!(world.realtime_now(), (1_750_000_123, 456_789_000));
+
+    // Extended FileMeta preservation (dev, ino, nlink, uid, gid, mtime)
+    world.add_file("/a.txt", b"old".to_vec());
+    world.add_file("/b.txt", b"new".to_vec());
+    world.add_symlink("/a.link", "/a.txt");
+
+    assert!(world.set_file_mtime("/a.txt", 1_700_000_010, 111));
+    assert!(world.set_file_mtime("/b.txt", 1_700_000_020, 222));
+    assert!(world.set_file_dev_ino("/a.txt", 7, 999));
+    assert!(world.set_file_owner("/a.txt", 1001, 1002));
+    assert!(world.set_file_nlink("/a.txt", 3));
+    assert!(!world.set_file_mtime("/missing", 0, 0));
+
+    let meta_a = world.stat(&nfb("/a.txt")).expect("stat /a.txt");
+    let meta_b = world.stat(&nfb("/b.txt")).expect("stat /b.txt");
+    let meta_link_follow = world.stat(&nfb("/a.link")).expect("stat /a.link");
+    let meta_link_raw = world.lstat(&nfb("/a.link")).expect("lstat /a.link");
+
+    assert_eq!(meta_a.dev, 7);
+    assert_eq!(meta_a.ino, 999);
+    assert_eq!(meta_a.nlink, 3);
+    assert_eq!(meta_a.uid, 1001);
+    assert_eq!(meta_a.gid, 1002);
+    assert_eq!(meta_a.mtime_sec, 1_700_000_010);
+    assert_eq!(meta_a.mtime_nsec, 111);
+
+    assert_eq!(meta_b.mtime_sec, 1_700_000_020);
+    assert_eq!(meta_b.mtime_nsec, 222);
+    assert_ne!(meta_a.ino, meta_b.ino);
+
+    // Symlink stat matches target dev/ino; lstat has its own inode
+    assert_eq!(meta_link_follow.dev, meta_a.dev);
+    assert_eq!(meta_link_follow.ino, meta_a.ino);
+    assert!(meta_link_raw.is_symlink);
+    assert_ne!(meta_link_raw.ino, meta_a.ino);
+
+    // Virtual TTY, term_size, tcgetpgrp/tcsetpgrp, setpgid, raw mode
+    assert!(!world.isatty(Fd::STDIN));
+    assert_eq!(world.ttyname(Fd::STDIN), None);
+    assert_eq!(world.term_size(Fd::STDIN), None);
+    assert_eq!(
+        world.tcgetpgrp(Fd::STDIN).unwrap_err().errno(),
+        libc::ENOTTY
+    );
+    assert_eq!(
+        world.raw_mode_enter(Fd::STDIN).unwrap_err().errno(),
+        libc::ENOTTY
+    );
+
+    world.set_tty(Fd::STDIN, "/dev/pts/7");
+    world.set_term_size(Fd::STDIN, 120, 40);
+    assert!(world.isatty(Fd::STDIN));
+    assert_eq!(
+        world.ttyname(Fd::STDIN).as_ref().map(|b| b.as_bytes()),
+        Some(b"/dev/pts/7".as_slice())
+    );
+    assert_eq!(world.term_size(Fd::STDIN), Some((120, 40)));
+
+    // Default foreground pgrp is the shell's own pid
+    assert_eq!(world.tcgetpgrp(Fd::STDIN).expect("tcgetpgrp"), Pgid(1000));
+    world.tcsetpgrp(Fd::STDIN, Pgid(2050)).expect("tcsetpgrp");
+    assert_eq!(world.tcgetpgrp(Fd::STDIN).expect("tcgetpgrp"), Pgid(2050));
+
+    // setpgid with explicit and 0 shorthands
+    world.setpgid(Pid(0), Pgid(0)).expect("setpgid self");
+    assert_eq!(world.pgid_of(Pid(1000)), Some(Pgid(1000)));
+    world.setpgid(Pid(1050), Pgid(2050)).expect("setpgid child");
+    assert_eq!(world.pgid_of(Pid(1050)), Some(Pgid(2050)));
+
+    // Raw mode enter + restore
+    assert!(!world.is_raw_mode(Fd::STDIN));
+    let saved = world.raw_mode_enter(Fd::STDIN).expect("raw_mode_enter");
+    assert!(world.is_raw_mode(Fd::STDIN));
+    assert!(!format!("{saved:?}").is_empty());
+    world
+        .raw_mode_restore(Fd::STDIN, &saved)
+        .expect("raw_mode_restore");
+    assert!(!world.is_raw_mode(Fd::STDIN));
+
+    // Closing an FD clears its virtual TTY state
+    let (rfd, wfd) = world.pipe_cloexec().expect("pipe");
+    world.set_tty(rfd, "/dev/pts/9");
+    world.set_term_size(rfd, 80, 24);
+    assert!(world.isatty(rfd));
+    assert_eq!(world.term_size(rfd), Some((80, 24)));
+    world.close_fd(rfd).expect("close rfd");
+    world.close_fd(wfd).expect("close wfd");
+    assert!(!world.isatty(rfd));
+    assert_eq!(world.term_size(rfd), None);
+    assert_eq!(world.tcgetpgrp(rfd).unwrap_err().errno(), libc::EBADF);
+}

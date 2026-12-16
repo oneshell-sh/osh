@@ -386,6 +386,61 @@ pub struct FileMeta {
     pub is_dir: bool,
     pub is_file: bool,
     pub is_symlink: bool,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime_sec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+}
+
+/// Opaque saved terminal attributes returned by [`OsWorld::raw_mode_enter`]
+/// and restored via [`OsWorld::raw_mode_restore`].
+#[derive(Clone)]
+pub struct SavedTermios {
+    pub(crate) inner: SavedTermiosInner,
+}
+
+#[derive(Clone)]
+pub(crate) enum SavedTermiosInner {
+    #[cfg(unix)]
+    Unix(libc::termios),
+    Mock {
+        was_raw: bool,
+    },
+}
+
+impl SavedTermios {
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn from_unix(termios: libc::termios) -> Self {
+        Self {
+            inner: SavedTermiosInner::Unix(termios),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn from_mock(was_raw: bool) -> Self {
+        Self {
+            inner: SavedTermiosInner::Mock { was_raw },
+        }
+    }
+}
+
+impl fmt::Debug for SavedTermios {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            #[cfg(unix)]
+            SavedTermiosInner::Unix(_) => f.debug_struct("SavedTermios").finish_non_exhaustive(),
+            SavedTermiosInner::Mock { was_raw } => f
+                .debug_struct("SavedTermios")
+                .field("was_raw", was_raw)
+                .finish(),
+        }
+    }
 }
 
 /// Single directory entry returned by [`OsWorld::read_dir`] (excluding `.` and `..`).
@@ -476,4 +531,87 @@ pub trait OsWorld {
     /// When `mask` is `Some(m)`, installs `m` and returns the previous mask.
     /// When `mask` is `None`, returns the current mask without modifying it.
     fn umask(&mut self, mask: Option<u32>) -> u32;
+
+    /// Returns `true` if `fd` refers to a terminal device (`isatty`).
+    fn isatty(&self, fd: Fd) -> bool {
+        let _ = fd;
+        false
+    }
+
+    /// Returns the terminal device path for `fd` if it is a TTY (`ttyname_r`).
+    fn ttyname(&self, fd: Fd) -> Option<SmallBytes> {
+        let _ = fd;
+        None
+    }
+
+    /// Returns the parent process ID (`getppid`).
+    fn ppid(&self) -> Pid {
+        Pid(1)
+    }
+
+    /// Returns the real user ID (`getuid`).
+    fn uid(&self) -> u32 {
+        0
+    }
+
+    /// Returns the effective user ID (`geteuid`).
+    fn euid(&self) -> u32 {
+        0
+    }
+
+    /// Returns the real group ID (`getgid`).
+    fn gid(&self) -> u32 {
+        0
+    }
+
+    /// Returns the effective group ID (`getegid`).
+    fn egid(&self) -> u32 {
+        0
+    }
+
+    /// Returns the host name (`gethostname`).
+    fn hostname(&self) -> SmallBytes {
+        SmallBytes::from_slice(b"localhost")
+    }
+
+    /// Returns the current wall-clock time as `(seconds, nanoseconds)` since the Unix epoch.
+    fn realtime_now(&self) -> (i64, u32) {
+        (0, 0)
+    }
+
+    /// Sets the process group ID of `pid` to `pgid` (`setpgid`).
+    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
+        let _ = (pid, pgid);
+        Err(SysError::new(libc::ENOSYS, "setpgid"))
+    }
+
+    /// Returns the foreground process group ID associated with terminal `fd` (`tcgetpgrp`).
+    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
+        let _ = fd;
+        Err(SysError::new(libc::ENOTTY, "tcgetpgrp"))
+    }
+
+    /// Sets the foreground process group ID associated with terminal `fd` (`tcsetpgrp`).
+    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
+        let _ = (fd, pgid);
+        Err(SysError::new(libc::ENOTTY, "tcsetpgrp"))
+    }
+
+    /// Returns the terminal window dimensions `(cols, rows)` for `fd` via `TIOCGWINSZ`.
+    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
+        let _ = fd;
+        None
+    }
+
+    /// Switches terminal `fd` into raw input mode and returns its prior attributes.
+    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        let _ = fd;
+        Err(SysError::new(libc::ENOTTY, "tcgetattr"))
+    }
+
+    /// Restores terminal `fd` to the attributes previously captured by [`Self::raw_mode_enter`].
+    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
+        let _ = (fd, saved);
+        Err(SysError::new(libc::ENOTTY, "tcsetattr"))
+    }
 }

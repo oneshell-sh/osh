@@ -1,17 +1,18 @@
 //! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
 
 mod spawn;
+mod tty;
 
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
 use crate::signal::{SignalBridge, errno_ptr};
 use crate::types::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, SignalSet, SpawnSpec,
-    SysError, WaitOpts, WaitStatus,
+    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios, SigDisp,
+    SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
 const GETCWD_INIT_CAP: usize = 256;
@@ -360,6 +361,71 @@ impl OsWorld for UnixWorld {
             }
         }
     }
+
+    fn isatty(&self, fd: Fd) -> bool {
+        tty::isatty(fd)
+    }
+
+    fn ttyname(&self, fd: Fd) -> Option<SmallBytes> {
+        tty::ttyname(fd)
+    }
+
+    fn ppid(&self) -> Pid {
+        // SAFETY: `getppid` is always safe and infallible on POSIX.
+        Pid(unsafe { libc::getppid() })
+    }
+
+    fn uid(&self) -> u32 {
+        // SAFETY: `getuid` is always safe and infallible on POSIX.
+        unsafe { libc::getuid() }
+    }
+
+    fn euid(&self) -> u32 {
+        // SAFETY: `geteuid` is always safe and infallible on POSIX.
+        unsafe { libc::geteuid() }
+    }
+
+    fn gid(&self) -> u32 {
+        // SAFETY: `getgid` is always safe and infallible on POSIX.
+        unsafe { libc::getgid() }
+    }
+
+    fn egid(&self) -> u32 {
+        // SAFETY: `getegid` is always safe and infallible on POSIX.
+        unsafe { libc::getegid() }
+    }
+
+    fn hostname(&self) -> SmallBytes {
+        tty::hostname()
+    }
+
+    fn realtime_now(&self) -> (i64, u32) {
+        tty::realtime_now()
+    }
+
+    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
+        tty::setpgid(pid, pgid)
+    }
+
+    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
+        tty::tcgetpgrp(fd)
+    }
+
+    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
+        tty::tcsetpgrp(fd, pgid)
+    }
+
+    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
+        tty::term_size(fd)
+    }
+
+    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        tty::raw_mode_enter(fd)
+    }
+
+    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
+        tty::raw_mode_restore(fd, saved)
+    }
 }
 
 struct DirGuard(NonNull<libc::DIR>);
@@ -394,6 +460,15 @@ fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, Sys
         is_dir: ftype == libc::S_IFDIR,
         is_file: ftype == libc::S_IFREG,
         is_symlink: ftype == libc::S_IFLNK,
+        dev: dev_to_u64(st.st_dev),
+        ino: ino_to_u64(st.st_ino),
+        nlink: nlink_to_u64(st.st_nlink),
+        uid: st.st_uid,
+        gid: st.st_gid,
+        atime_sec: tty::time_to_i64(st.st_atime),
+        mtime_sec: tty::time_to_i64(st.st_mtime),
+        mtime_nsec: nsec_to_i64(st.st_mtime_nsec),
+        ctime_sec: tty::time_to_i64(st.st_ctime),
     })
 }
 
@@ -404,6 +479,42 @@ fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, Sys
 )]
 fn mode_to_u32(mode: libc::mode_t) -> u32 {
     u32::from(mode)
+}
+
+#[inline]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc::dev_t is i32 on macOS and u64 on Linux"
+)]
+fn dev_to_u64(dev: libc::dev_t) -> u64 {
+    dev as u64
+}
+
+#[inline]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc::ino_t width varies across Unix targets"
+)]
+fn ino_to_u64(ino: libc::ino_t) -> u64 {
+    ino as u64
+}
+
+#[inline]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc::nlink_t is u16 on macOS, u32 on Linux aarch64, and u64 on Linux x86_64"
+)]
+fn nlink_to_u64(nlink: libc::nlink_t) -> u64 {
+    nlink as u64
+}
+
+#[inline]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "libc::c_long width varies between 32-bit and 64-bit targets"
+)]
+fn nsec_to_i64(nsec: libc::c_long) -> i64 {
+    nsec as i64
 }
 
 #[inline]

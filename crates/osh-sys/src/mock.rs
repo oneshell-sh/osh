@@ -1,17 +1,19 @@
 //! Deterministic, 100% safe, in-memory [`OsWorld`] implementation for parallel tests.
 
 mod fs;
+mod proc_tty;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
 use crate::mock::fs::MockFs;
+use crate::mock::proc_tty::MockProcTty;
 use crate::types::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, SignalSet, SpawnSpec,
-    SysError, WaitOpts, WaitStatus,
+    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios, SigDisp,
+    SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
 /// Optional callback invoked on [`OsWorld::spawn_external`] inside [`MockWorld`].
@@ -63,6 +65,7 @@ struct FdSlot {
 /// injectable signals, and deterministic process metadata.
 pub struct MockWorld {
     fs: MockFs,
+    proc_tty: MockProcTty,
     fds: BTreeMap<Fd, FdSlot>,
     descs: Vec<DescEntry>,
     pipes: Vec<MockPipe>,
@@ -148,6 +151,7 @@ impl MockWorld {
 
         Self {
             fs: MockFs::new(),
+            proc_tty: MockProcTty::new(),
             fds,
             descs,
             pipes: Vec::new(),
@@ -165,32 +169,6 @@ impl MockWorld {
             queued_spawn_statuses: VecDeque::new(),
             spawn_hook: None,
         }
-    }
-
-    /// Sets the deterministic process ID reported by [`OsWorld::pid`].
-    pub fn set_pid(&mut self, pid: Pid) {
-        self.pid = pid;
-    }
-
-    /// Inserts or replaces a virtual directory (creating parent directories as needed).
-    pub fn add_dir(&mut self, path: impl AsRef<[u8]>) {
-        self.fs.add_dir(path.as_ref());
-    }
-
-    /// Inserts or replaces a virtual regular file (creating parent directories as needed).
-    pub fn add_file(&mut self, path: impl AsRef<[u8]>, content: impl Into<Vec<u8>>) {
-        self.fs.add_file(path.as_ref(), content.into());
-    }
-
-    /// Inserts or replaces a virtual symbolic link.
-    pub fn add_symlink(&mut self, path: impl AsRef<[u8]>, target: impl AsRef<[u8]>) {
-        self.fs.add_symlink(path.as_ref(), target.as_ref());
-    }
-
-    /// Reads the raw bytes of a virtual regular file if present.
-    #[must_use]
-    pub fn virtual_file(&self, path: impl AsRef<[u8]>) -> Option<&[u8]> {
-        self.fs.virtual_file(path.as_ref())
     }
 
     /// Replaces the buffered bytes available on virtual `STDIN` (FD 0).
@@ -220,49 +198,10 @@ impl MockWorld {
         }
     }
 
-    /// Injects a pending signal into the boxed `AtomicU64` bitmask visible via
-    /// [`OsWorld::pending_signals_ptr`] and [`OsWorld::take_pending_signals`].
-    pub fn inject_signal(&self, sig: Signal) {
-        if let Some(bit) = SignalSet::bit_for(sig) {
-            self.pending_signals.fetch_or(bit, Ordering::Release);
-        }
-    }
-
-    /// Returns the configured disposition for `sig` (defaulting to [`SigDisp::Default`]).
-    #[must_use]
-    pub fn signal_disposition(&self, sig: Signal) -> SigDisp {
-        self.signal_dispositions
-            .get(&sig)
-            .copied()
-            .unwrap_or(SigDisp::Default)
-    }
-
-    /// Returns all signals sent via [`OsWorld::send_signal`].
-    #[must_use]
-    pub fn sent_signals(&self) -> &[(KillTarget, Signal)] {
-        &self.sent_signals
-    }
-
     /// Returns whether `fd` is currently open with `FD_CLOEXEC`.
     #[must_use]
     pub fn is_fd_cloexec(&self, fd: Fd) -> Option<bool> {
         self.fds.get(&fd).map(|s| s.cloexec)
-    }
-
-    /// Returns all [`SpawnSpec`] requests recorded by [`OsWorld::spawn_external`].
-    #[must_use]
-    pub fn spawned(&self) -> &[SpawnSpec] {
-        &self.spawned
-    }
-
-    /// Queues a [`WaitStatus`] returned for the next [`OsWorld::spawn_external`] call.
-    pub fn queue_spawn_status(&mut self, status: WaitStatus) {
-        self.queued_spawn_statuses.push_back(status);
-    }
-
-    /// Installs a custom hook invoked on every [`OsWorld::spawn_external`] call.
-    pub fn set_spawn_hook(&mut self, hook: MockSpawnHook) {
-        self.spawn_hook = Some(hook);
     }
 
     fn alloc_fd(&self, min_fd: u32) -> Result<Fd, SysError> {
@@ -367,7 +306,14 @@ impl OsWorld for MockWorld {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Fd, SysError> {
-        let resolved = self.fs.prepare_open(path, flags, mode, self.umask)?;
+        let resolved = self.fs.prepare_open(
+            path,
+            flags,
+            mode,
+            self.umask,
+            (self.proc_tty.euid, self.proc_tty.egid),
+            self.proc_tty.now(),
+        )?;
         let desc_id = self.push_desc(MockDesc::File {
             path: resolved,
             offset: 0,
@@ -412,6 +358,7 @@ impl OsWorld for MockWorld {
             return Err(SysError::new(libc::EBADF, "close"));
         };
         self.release_desc(slot.desc_id);
+        self.proc_tty.on_close_fd(fd);
         Ok(())
     }
 
@@ -666,5 +613,68 @@ impl OsWorld for MockWorld {
             self.umask = m & 0o777;
         }
         prev
+    }
+
+    fn isatty(&self, fd: Fd) -> bool {
+        self.proc_tty.isatty(fd, self.fds.contains_key(&fd))
+    }
+
+    fn ttyname(&self, fd: Fd) -> Option<SmallBytes> {
+        self.proc_tty.ttyname(fd, self.fds.contains_key(&fd))
+    }
+
+    fn ppid(&self) -> Pid {
+        self.proc_tty.ppid
+    }
+
+    fn uid(&self) -> u32 {
+        self.proc_tty.uid
+    }
+
+    fn euid(&self) -> u32 {
+        self.proc_tty.euid
+    }
+
+    fn gid(&self) -> u32 {
+        self.proc_tty.gid
+    }
+
+    fn egid(&self) -> u32 {
+        self.proc_tty.egid
+    }
+
+    fn hostname(&self) -> SmallBytes {
+        self.proc_tty.hostname.clone()
+    }
+
+    fn realtime_now(&self) -> (i64, u32) {
+        self.proc_tty.now()
+    }
+
+    fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError> {
+        self.proc_tty.setpgid(self.pid, pid, pgid)
+    }
+
+    fn tcgetpgrp(&self, fd: Fd) -> Result<Pgid, SysError> {
+        self.proc_tty
+            .tcgetpgrp(self.pid, fd, self.fds.contains_key(&fd))
+    }
+
+    fn tcsetpgrp(&mut self, fd: Fd, pgid: Pgid) -> Result<(), SysError> {
+        self.proc_tty
+            .tcsetpgrp(fd, self.fds.contains_key(&fd), pgid)
+    }
+
+    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
+        self.proc_tty.term_size(fd, self.fds.contains_key(&fd))
+    }
+
+    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        self.proc_tty.raw_mode_enter(fd, self.fds.contains_key(&fd))
+    }
+
+    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
+        self.proc_tty
+            .raw_mode_restore(fd, self.fds.contains_key(&fd), saved)
     }
 }

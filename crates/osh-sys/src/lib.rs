@@ -12,11 +12,14 @@ pub mod unix;
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{
-    DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, SignalSet,
-    SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios,
+    SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 #[cfg(unix)]
 pub use unix::UnixWorld;
+
+#[cfg(test)]
+mod tests_ext;
 
 #[cfg(test)]
 mod tests {
