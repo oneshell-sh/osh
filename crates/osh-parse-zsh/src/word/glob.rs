@@ -698,7 +698,9 @@ pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBy
                 quoted = true;
                 i += 1;
                 while i < raw.len() && raw[i] != b'"' {
-                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                    if raw[i] == b'\\'
+                        && matches!(raw.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`' | b'\n'))
+                    {
                         i += 1;
                     }
                     out.push(raw[i]);

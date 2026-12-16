@@ -475,7 +475,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
                 if b == b'|' && self.peek_raw_n(1) == Some(b'|') {
@@ -486,7 +486,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
                 if b == b'(' {
@@ -496,7 +496,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
                 if b == b')' {
@@ -506,7 +506,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
                 if b == b';' {
@@ -516,7 +516,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
                 if (b == b'<' || b == b'>')
@@ -530,7 +530,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
-                    from_alias: false,
+                        from_alias: false,
                     });
                 }
             }
@@ -540,7 +540,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 span: self.finish_span(mark),
                 quoted,
                 alias_allows_next: false,
-                    from_alias: false,
+                from_alias: false,
             });
         }
     }

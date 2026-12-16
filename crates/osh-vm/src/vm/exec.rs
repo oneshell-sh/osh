@@ -90,6 +90,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
+    // Save and clear stage-level pipe MULTIO flags so nested word expansions (e.g. `>(...)`)
+    // do not inherit them; restore right before applying this command's own redirections.
+    let stage_pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
+    let stage_pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
+
     // Fast path: assignment-only simple command with no argv and no redirs.
     if cmd.args.is_empty() && cmd.redirs.is_empty() {
         ctx.vm.cmd_subst_ran = false;
@@ -145,6 +150,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 2. Assignment-only or redirection-only command (no argv).
     if argv.is_empty() {
+        ctx.vm.pipe_multio_in = stage_pipe_in;
+        ctx.vm.pipe_multio_out = stage_pipe_out;
         let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
             Ok(s) => s,
             Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
@@ -243,6 +250,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     crate::vm::xtrace::emit_xtrace_argv(ctx.state, ctx.world, &argv);
 
     // 3. Apply redirections before dispatch; restore on any failure.
+    ctx.vm.pipe_multio_in = stage_pipe_in;
+    ctx.vm.pipe_multio_out = stage_pipe_out;
     let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),

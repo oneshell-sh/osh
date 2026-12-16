@@ -122,9 +122,46 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     clear_numeric_flags(ctx, *sym);
                 }
                 let policy = ctx.state.policy.clone();
-                ctx.state.scopes.set_var(*sym, val, scope, &policy)?;
-                if ctx.state.interner.try_resolve(*sym) == Some(b"PATH") {
-                    ctx.state.path_cache.clear();
+                let resolved_name = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec);
+                ctx.state
+                    .scopes
+                    .set_var(*sym, val.clone(), scope, &policy)?;
+                if let Some(name_bytes) = resolved_name.as_deref() {
+                    if name_bytes == b"PATH" {
+                        ctx.state.path_cache.clear();
+                        if ctx.state.policy.dialect == osh_core::DialectId::Zsh && !env_prefix {
+                            let scalar = val.to_scalar_bytes(b':');
+                            let elems: Vec<SmallBytes> = if scalar.is_empty() {
+                                Vec::new()
+                            } else {
+                                scalar
+                                    .as_bytes()
+                                    .split(|&b| b == b':')
+                                    .map(SmallBytes::from_slice)
+                                    .collect()
+                            };
+                            let path_sym = ctx.state.intern_str("path");
+                            let _ = ctx.state.scopes.set_var(
+                                path_sym,
+                                Value::DenseArray(elems),
+                                scope,
+                                &policy,
+                            );
+                        }
+                    } else if name_bytes == b"path"
+                        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                        && !env_prefix
+                    {
+                        ctx.state.path_cache.clear();
+                        let joined = val.to_scalar_bytes(b':');
+                        let path_upper = ctx.state.intern_str("PATH");
+                        let _ = ctx.state.scopes.set_var(
+                            path_upper,
+                            Value::Scalar(joined),
+                            scope,
+                            &policy,
+                        );
+                    }
                 }
             }
             AssignTarget::Subscript { var, index } => {

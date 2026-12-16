@@ -16,7 +16,7 @@ impl ZshParser<'_, '_, '_, '_> {
         &mut self,
         cmd_pos: bool,
     ) -> Result<Option<RedirId>, Diagnostic> {
-        let fd = match self.peek(cmd_pos)?.kind {
+        let mut fd = match self.peek(cmd_pos)?.kind {
             TokenKind::IoNumber(n) => {
                 let _t = self.next_tok(cmd_pos)?;
                 RedirFd::Explicit(n)
@@ -33,6 +33,9 @@ impl ZshParser<'_, '_, '_, '_> {
         };
 
         let op_tok = self.next_tok(false)?;
+        if op_tok.kind == TokenKind::LessAmp && fd == RedirFd::Default {
+            fd = RedirFd::Explicit(osh_core::Fd::STDIN);
+        }
         let target_tok = self.next_tok(false)?;
         let TokenKind::Word(target_raw) = target_tok.kind else {
             return Err(Diagnostic::new(

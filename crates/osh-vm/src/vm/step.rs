@@ -163,6 +163,8 @@ impl ShellVm {
                         } else {
                             None
                         };
+                        self.pipe_multio_in = false;
+                        self.pipe_multio_out = false;
                         state.push_function_frame(func_name, func_dialect, args);
                         if func_dialect != state.policy.dialect {
                             let mut policy = osh_core::SemanticsPolicy::for_dialect(func_dialect);
@@ -243,7 +245,7 @@ impl ShellVm {
                         host,
                         vm: self,
                     };
-                    let _ = exec_async(&mut ctx, unit, *body, false)?;
+                    let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *body)?;
                 }
                 Ok(ControlFlow::Normal)
             }
@@ -286,6 +288,8 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::CallAnonFunc(stmt_id) => {
+                self.pipe_multio_in = false;
+                self.pipe_multio_out = false;
                 exec_call_anon(self, frames, unit, stmt_id, state, world, builtins, host)?;
                 Ok(ControlFlow::Normal)
             }

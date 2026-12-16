@@ -3,6 +3,7 @@
 mod assign;
 mod autoload;
 mod cmd_subst_fast;
+mod coproc;
 pub(crate) mod exec;
 pub(crate) mod pipeline;
 mod step;
@@ -111,9 +112,17 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
 
 #[derive(Debug)]
 pub(super) enum IterState {
-    ForIn { items: Vec<SmallBytes>, idx: usize },
-    Select { items: Vec<SmallBytes>, printed_menu: bool },
-    Repeat { remaining: u64 },
+    ForIn {
+        items: Vec<SmallBytes>,
+        idx: usize,
+    },
+    Select {
+        items: Vec<SmallBytes>,
+        printed_menu: bool,
+    },
+    Repeat {
+        remaining: u64,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -213,6 +222,9 @@ pub struct ShellVm {
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
+    pub(crate) coproc_fds: Option<(Fd, Fd)>,
+    pub(crate) pipe_multio_in: bool,
+    pub(crate) pipe_multio_out: bool,
     pub(crate) sym_underscore: Option<Symbol>,
     pub(crate) cmd_subst_ran: bool,
     rng_state: u64,
@@ -251,6 +263,9 @@ impl ShellVm {
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
+            coproc_fds: None,
+            pipe_multio_in: false,
+            pipe_multio_out: false,
             sym_underscore: None,
             cmd_subst_ran: false,
             rng_state: 0x9e37_79b9_7f4a_7c15,
@@ -271,6 +286,9 @@ impl ShellVm {
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
+            coproc_fds: None,
+            pipe_multio_in: false,
+            pipe_multio_out: false,
             sym_underscore: None,
             cmd_subst_ran: false,
             rng_state: 0x9e37_79b9_7f4a_7c15,

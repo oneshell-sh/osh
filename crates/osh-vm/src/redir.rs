@@ -176,11 +176,13 @@ pub fn apply_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     redirs: &[RedirId],
 ) -> Result<SavedFdFrame, VmError> {
     if redirs.is_empty() {
+        ctx.vm.pipe_multio_in = false;
+        ctx.vm.pipe_multio_out = false;
         return Ok(SavedFdFrame::new());
     }
 
     let mut frame = SavedFdFrame::new();
-    let res = if ctx.state.policy.multios && redirs.len() > 1 {
+    let res = if ctx.state.policy.multios {
         apply_redirs_multios(ctx, unit, redirs, &mut frame)
     } else {
         apply_redirs_sequential(ctx, unit, redirs, &mut frame)
@@ -261,14 +263,55 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Err(err) if is_ebadf(err) => Ok(()),
                     Err(err) => Err(VmError::Sys(err)),
                 }
+            } else if raw == b"p" || raw == b"p-" {
+                let close_coproc = *move_fd || raw == b"p-";
+                let Some((coproc_in, coproc_out)) = ctx.vm.coproc_fds else {
+                    return Err(VmError::Runtime(
+                        "coprocess: bad file descriptor".to_owned(),
+                    ));
+                };
+                let src_fd = if target_fd == Fd::STDIN {
+                    coproc_in
+                } else {
+                    coproc_out
+                };
+                let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
+                let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
+                    if is_ebadf(err) {
+                        VmError::Runtime("coprocess: bad file descriptor".to_owned())
+                    } else {
+                        VmError::Sys(err)
+                    }
+                })?;
+                frame.save_fd(ctx.world, target_fd)?;
+                let dup_res = ctx.world.dup2(dup_copy, target_fd);
+                let _ = ctx.world.close_fd(dup_copy);
+                dup_res?;
+                if close_coproc {
+                    let _ = ctx.world.close_fd(src_fd);
+                }
+                Ok(())
             } else {
                 let (num_bytes, trailing_close) = match raw.strip_suffix(b"-") {
                     Some(prefix) => (prefix, true),
                     None => (raw, false),
                 };
                 if let Some(src_fd) = parse_fd_bytes(num_bytes) {
+                    // Validate/copy `src_fd` BEFORE `frame.save_fd`, so saving `target_fd` onto
+                    // a free FD >= 10 cannot accidentally re-open a closed `src_fd`.
+                    let min_fd =
+                        Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
+                    let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
+                        if is_ebadf(err) {
+                            VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
+                        } else {
+                            VmError::Sys(err)
+                        }
+                    })?;
                     frame.save_fd(ctx.world, target_fd)?;
-                    ctx.world.dup2(src_fd, target_fd)?;
+                    let dup_res = ctx.world.dup2(dup_copy, target_fd);
+                    let _ = ctx.world.close_fd(dup_copy);
+                    dup_res?;
                     if (*move_fd || trailing_close) && src_fd != target_fd {
                         let _ = ctx.world.close_fd(src_fd);
                     }
@@ -355,10 +398,11 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
         && let Some(ref val) = slot.value
     {
-        let existing = val.to_int();
-        if existing >= 0 {
+        let scalar = val.to_scalar_bytes(b' ');
+        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes()) {
             return Err(VmError::Runtime(format!(
-                "can't clobber parameter {var_name} containing file descriptor {existing}"
+                "can't clobber parameter {var_name} containing file descriptor {}",
+                existing_fd.as_raw()
             )));
         }
     }
@@ -439,7 +483,7 @@ pub(super) fn open_redir_source_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw_path: &[u8],
     mode: OpenMode,

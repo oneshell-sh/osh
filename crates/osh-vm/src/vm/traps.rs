@@ -261,9 +261,10 @@ pub(super) fn run_debug_trap<W: OsWorld>(
     before_cmd: bool,
 ) -> Result<DebugTrapOutcome, VmError> {
     let saved_trap_cmd = state.traps.remove(TrapTrigger::Debug);
-    let trap_fn_sym = state.interner.lookup(b"TRAPDEBUG").filter(|sym| {
-        state.active_trap_fns.contains(sym) && state.functions.contains(*sym)
-    });
+    let trap_fn_sym = state
+        .interner
+        .lookup(b"TRAPDEBUG")
+        .filter(|sym| state.active_trap_fns.contains(sym) && state.functions.contains(*sym));
     if saved_trap_cmd.is_none() && trap_fn_sym.is_none() {
         return Ok(DebugTrapOutcome::Continue);
     }
@@ -312,9 +313,7 @@ pub(super) fn run_debug_trap<W: OsWorld>(
                     }
                     Ok(None)
                 }
-                Err(VmError::Control(ControlFlow::Return(r))) => {
-                    Ok(Some(ControlFlow::Return(r)))
-                }
+                Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
                 Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
                     Ok(Some(ControlFlow::Exit(e)))
                 }
@@ -356,7 +355,9 @@ pub(super) fn run_debug_trap<W: OsWorld>(
                 .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);
         }
         None => {
-            let _ = state.scopes.unset_var(debug_cmd_sym, state.policy.scope_mode);
+            let _ = state
+                .scopes
+                .unset_var(debug_cmd_sym, state.policy.scope_mode);
         }
     }
     state.noerrexit = prev_noerr;

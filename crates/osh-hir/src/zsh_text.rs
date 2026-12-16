@@ -27,13 +27,7 @@ fn fmt_word(unit: &HirUnit, word_id: crate::WordId, out: &mut Vec<u8>) {
     }
 }
 
-fn fmt_stmt(
-    unit: &HirUnit,
-    stmt_id: StmtId,
-    interner: &Interner,
-    depth: usize,
-    out: &mut Vec<u8>,
-) {
+fn fmt_stmt(unit: &HirUnit, stmt_id: StmtId, interner: &Interner, depth: usize, out: &mut Vec<u8>) {
     let Some((stmt, span)) = unit.stmt(stmt_id) else {
         return;
     };

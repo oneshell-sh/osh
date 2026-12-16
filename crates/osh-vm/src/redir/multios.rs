@@ -1,14 +1,17 @@
-//! Zsh `MULTIOS` tee/cat fan-out and fan-in redirection orchestration.
+//! Zsh `MULTIOS` tee/cat fan-out and fan-in redirection orchestration (including globbing and pipe+file multios).
 
-use osh_core::Fd;
+use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
-use crate::redir::{SavedFdFrame, apply_single_redir, open_redir_source_fd};
+use crate::expand::expand_word_fields;
+use crate::redir::{SavedFdFrame, apply_single_redir, open_file_for_mode, open_redir_source_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+
+const MIN_DUP_FD: i32 = 10;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum RedirDir {
@@ -49,15 +52,29 @@ fn fixed_target_fd(redir: &Redir) -> Option<Fd> {
     }
 }
 
+enum ExpandedRedir {
+    FileMulti {
+        fd: Fd,
+        dir: RedirDir,
+        mode: OpenMode,
+        paths: Vec<SmallBytes>,
+    },
+    Single(Redir),
+}
+
 pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     redirs: &[RedirId],
     frame: &mut SavedFdFrame,
 ) -> Result<(), VmError> {
+    let pipe_in = std::mem::replace(&mut ctx.vm.pipe_multio_in, false);
+    let pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
+    let glob_redirs = ctx.state.policy.dialect == DialectId::Zsh;
+
     let mut out_counts: FxHashMap<Fd, usize> = FxHashMap::default();
     let mut in_counts: FxHashMap<Fd, usize> = FxHashMap::default();
-    let mut nodes: Vec<Redir> = Vec::with_capacity(redirs.len());
+    let mut expanded: Vec<ExpandedRedir> = Vec::with_capacity(redirs.len());
 
     for &redir_id in redirs {
         let redir = unit
@@ -66,42 +83,142 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             .0
             .clone();
         if let Some(fd) = fixed_target_fd(&redir) {
-            match classify_redir_dir(&redir.kind) {
+            let dir = classify_redir_dir(&redir.kind);
+            if glob_redirs
+                && dir != RedirDir::Other
+                && let RedirKind::File { mode, target } = redir.kind
+            {
+                let paths = expand_word_fields(ctx, unit, target)?;
+                let count = paths.len().max(1);
+                match dir {
+                    RedirDir::Output => *out_counts.entry(fd).or_insert(0) += count,
+                    RedirDir::Input => *in_counts.entry(fd).or_insert(0) += count,
+                    RedirDir::Other => {}
+                }
+                expanded.push(ExpandedRedir::FileMulti {
+                    fd,
+                    dir,
+                    mode,
+                    paths,
+                });
+                continue;
+            }
+            match dir {
                 RedirDir::Output => *out_counts.entry(fd).or_insert(0) += 1,
                 RedirDir::Input => *in_counts.entry(fd).or_insert(0) += 1,
                 RedirDir::Other => {}
             }
         }
-        nodes.push(redir);
+        expanded.push(ExpandedRedir::Single(redir));
+    }
+
+    let add_pipe_in = pipe_in && in_counts.get(&Fd::STDIN).copied().unwrap_or(0) >= 1;
+    let add_pipe_out = pipe_out && out_counts.get(&Fd::STDOUT).copied().unwrap_or(0) >= 1;
+    if add_pipe_in {
+        *in_counts.entry(Fd::STDIN).or_insert(0) += 1;
+    }
+    if add_pipe_out {
+        *out_counts.entry(Fd::STDOUT).or_insert(0) += 1;
     }
 
     let has_multi_out = out_counts.values().any(|&c| c > 1);
     let has_multi_in = in_counts.values().any(|&c| c > 1);
     if !has_multi_out && !has_multi_in {
-        for redir in &nodes {
-            apply_single_redir(ctx, unit, redir, frame)?;
+        for item in &expanded {
+            match item {
+                ExpandedRedir::FileMulti {
+                    fd, mode, paths, ..
+                } => {
+                    let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
+                    let opened = open_file_for_mode(ctx, path, *mode)?;
+                    frame.save_fd(ctx.world, *fd)?;
+                    if opened != *fd {
+                        let dup_res = ctx.world.dup2(opened, *fd);
+                        let _ = ctx.world.close_fd(opened);
+                        dup_res?;
+                    }
+                }
+                ExpandedRedir::Single(redir) => apply_single_redir(ctx, unit, redir, frame)?,
+            }
         }
         return Ok(());
     }
 
     let mut out_groups: FxHashMap<Fd, Vec<Fd>> = FxHashMap::default();
     let mut in_groups: FxHashMap<Fd, Vec<Fd>> = FxHashMap::default();
+    let min_fd = Fd::new(MIN_DUP_FD).expect("MIN_DUP_FD is non-negative");
 
-    for redir in &nodes {
-        if let Some(fd) = fixed_target_fd(redir) {
-            let dir = classify_redir_dir(&redir.kind);
-            if dir == RedirDir::Output && out_counts.get(&fd).copied().unwrap_or(0) > 1 {
-                let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                out_groups.entry(fd).or_default().push(opened);
-                continue;
-            }
-            if dir == RedirDir::Input && in_counts.get(&fd).copied().unwrap_or(0) > 1 {
-                let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                in_groups.entry(fd).or_default().push(opened);
-                continue;
+    let open_res = (|| -> Result<(), VmError> {
+        if add_pipe_in {
+            let dup_in = ctx.world.dup_high_cloexec(Fd::STDIN, min_fd)?;
+            in_groups.entry(Fd::STDIN).or_default().push(dup_in);
+        }
+        if add_pipe_out {
+            let dup_out = ctx.world.dup_high_cloexec(Fd::STDOUT, min_fd)?;
+            out_groups.entry(Fd::STDOUT).or_default().push(dup_out);
+        }
+        for item in &expanded {
+            match item {
+                ExpandedRedir::FileMulti {
+                    fd,
+                    dir,
+                    mode,
+                    paths,
+                } => {
+                    let is_multi = match dir {
+                        RedirDir::Output => out_counts.get(fd).copied().unwrap_or(0) > 1,
+                        RedirDir::Input => in_counts.get(fd).copied().unwrap_or(0) > 1,
+                        RedirDir::Other => false,
+                    };
+                    if is_multi {
+                        for p in paths {
+                            let opened = open_file_for_mode(ctx, p.as_bytes(), *mode)?;
+                            if *dir == RedirDir::Output {
+                                out_groups.entry(*fd).or_default().push(opened);
+                            } else {
+                                in_groups.entry(*fd).or_default().push(opened);
+                            }
+                        }
+                    } else {
+                        let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
+                        let opened = open_file_for_mode(ctx, path, *mode)?;
+                        frame.save_fd(ctx.world, *fd)?;
+                        if opened != *fd {
+                            let dup_res = ctx.world.dup2(opened, *fd);
+                            let _ = ctx.world.close_fd(opened);
+                            dup_res?;
+                        }
+                    }
+                }
+                ExpandedRedir::Single(redir) => {
+                    if let Some(fd) = fixed_target_fd(redir) {
+                        let dir = classify_redir_dir(&redir.kind);
+                        if dir == RedirDir::Output && out_counts.get(&fd).copied().unwrap_or(0) > 1
+                        {
+                            let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
+                            out_groups.entry(fd).or_default().push(opened);
+                            continue;
+                        }
+                        if dir == RedirDir::Input && in_counts.get(&fd).copied().unwrap_or(0) > 1 {
+                            let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
+                            in_groups.entry(fd).or_default().push(opened);
+                            continue;
+                        }
+                    }
+                    apply_single_redir(ctx, unit, redir, frame)?;
+                }
             }
         }
-        apply_single_redir(ctx, unit, redir, frame)?;
+        Ok(())
+    })();
+
+    if let Err(err) = open_res {
+        for fds in out_groups.into_values().chain(in_groups.into_values()) {
+            for fd in fds {
+                let _ = ctx.world.close_fd(fd);
+            }
+        }
+        return Err(err);
     }
 
     for (target_fd, outputs) in out_groups {

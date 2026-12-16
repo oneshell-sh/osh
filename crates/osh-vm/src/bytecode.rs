@@ -183,10 +183,7 @@ impl BytecodeChunk {
     #[inline]
     #[must_use]
     pub fn debug_before_at(&self, pc: u32) -> Option<DebugHook> {
-        self.debug_hooks
-            .iter()
-            .copied()
-            .find(|h| h.start_pc == pc)
+        self.debug_hooks.iter().copied().find(|h| h.start_pc == pc)
     }
 
     /// Returns the innermost `DebugHook` whose sublist ends at `pc`, if any.

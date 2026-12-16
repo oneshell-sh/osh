@@ -240,26 +240,11 @@ pub(super) fn peek_arith_bin_op(
     } else if rest.starts_with(b">") && !rest.starts_with(b">>=") {
         Some((ArithBinOp::Gt, if c_precedences { 7 } else { 4 }, 1, false))
     } else if rest.starts_with(b"+") && !rest.starts_with(b"+=") && !rest.starts_with(b"++") {
-        Some((
-            ArithBinOp::Add,
-            if c_precedences { 9 } else { 5 },
-            1,
-            false,
-        ))
+        Some((ArithBinOp::Add, if c_precedences { 9 } else { 5 }, 1, false))
     } else if rest.starts_with(b"-") && !rest.starts_with(b"-=") && !rest.starts_with(b"--") {
-        Some((
-            ArithBinOp::Sub,
-            if c_precedences { 9 } else { 5 },
-            1,
-            false,
-        ))
+        Some((ArithBinOp::Sub, if c_precedences { 9 } else { 5 }, 1, false))
     } else if rest.starts_with(b"**") {
-        Some((
-            ArithBinOp::Pow,
-            if c_precedences { 11 } else { 7 },
-            2,
-            true,
-        ))
+        Some((ArithBinOp::Pow, if c_precedences { 11 } else { 7 }, 2, true))
     } else if rest.starts_with(b"*") && !rest.starts_with(b"*=") {
         Some((
             ArithBinOp::Mul,

@@ -117,7 +117,9 @@ fn emit_timefmt_report<W: OsWorld, B: BuiltinDispatcher<W>>(
         .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '));
-    let fmt = fmt_val.as_ref().map_or(DEFAULT_TIMEFMT, SmallBytes::as_bytes);
+    let fmt = fmt_val
+        .as_ref()
+        .map_or(DEFAULT_TIMEFMT, SmallBytes::as_bytes);
     let secs = elapsed.as_secs_f64();
     let ms = elapsed.as_millis();
     let us = elapsed.as_micros();
@@ -206,6 +208,8 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
                 close_all_pipes(ctx.world, pipes);
+                ctx.vm.pipe_multio_in = i > 0;
+                ctx.vm.pipe_multio_out = i + 1 < n;
                 let code = match ctx.exec_substatement_in_current_shell(unit, stages[i]) {
                     Ok(st) => st,
                     Err(
@@ -263,7 +267,13 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(PipelineForkFallback::Error(VmError::Sys(err)));
         }
 
+        let prev_in = ctx.vm.pipe_multio_in;
+        let prev_out = ctx.vm.pipe_multio_out;
+        ctx.vm.pipe_multio_in = true;
+        ctx.vm.pipe_multio_out = false;
         let last_res = ctx.exec_substatement_in_current_shell(unit, stages[n - 1]);
+        ctx.vm.pipe_multio_in = prev_in;
+        ctx.vm.pipe_multio_out = prev_out;
         let _ = saved.restore(ctx.world);
 
         for pid in child_pids {
@@ -485,6 +495,8 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
+            ctx.vm.pipe_multio_in = false;
+            ctx.vm.pipe_multio_out = false;
             let _ = ctx.world.close_fd(rfd);
             let _ = ctx.world.dup2(wfd, Fd::STDOUT);
             let _ = ctx.world.close_fd(wfd);
@@ -570,6 +582,8 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             match ctx.world.fork_subshell() {
                 Ok(ForkOutcome::Child) => {
                     ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                    ctx.vm.pipe_multio_in = false;
+                    ctx.vm.pipe_multio_out = false;
                     for scope in &ctx.vm.proc_sub_scopes {
                         for &(fd, _) in scope {
                             let _ = ctx.world.close_fd(fd);

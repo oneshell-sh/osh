@@ -24,6 +24,30 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         self.skip_comment_if_any();
     }
 
+    /// Returns `true` if a closing `]` appears before whitespace or command separator.
+    pub(super) fn has_bracket_close_before_ws(&self) -> bool {
+        let mut i = 0usize;
+        let mut first = true;
+        while let Some(b) = self.peek_raw_n(i) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|') {
+                return false;
+            }
+            if b == b'\\' {
+                i += 2;
+                first = false;
+                continue;
+            }
+            if b == b']' && !first {
+                return true;
+            }
+            if !(first && matches!(b, b'!' | b'^')) {
+                first = false;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Peeks the next raw unconsumed byte on the lexer stream.
     #[inline]
     pub(crate) fn peek_byte(&self) -> Option<u8> {

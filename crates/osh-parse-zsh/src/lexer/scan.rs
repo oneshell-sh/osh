@@ -164,7 +164,8 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     }
                     continue;
                 }
-                let is_assign_eq = out.last() == Some(&b'=') && super::cond_scan::is_assign_prefix(&out);
+                let is_assign_eq =
+                    out.last() == Some(&b'=') && super::cond_scan::is_assign_prefix(&out);
                 if b == b'('
                     && !is_assign_eq
                     && (has_glob
@@ -683,8 +684,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         mark: (usize, Option<Span>),
     ) -> Result<(), Diagnostic> {
         let mut first = true;
+        let has_close_before_ws = self.has_bracket_close_before_ws();
         while let Some(b) = self.peek_raw() {
-            if matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|') {
+            if matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|')
+                || (!has_close_before_ws && matches!(b, b'<' | b'>'))
+            {
                 break;
             }
             if b == b'\\' {

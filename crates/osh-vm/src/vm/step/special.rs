@@ -128,8 +128,17 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let rest = &argv[idx..];
     if rest.is_empty() {
-        if !cmd.assigns.is_empty() && ctx.state.extra_option("posixbuiltins", false) {
-            apply_assignments(ctx, unit, &cmd.assigns, false)?;
+        if !cmd.assigns.is_empty() {
+            if ctx.state.extra_option("posixbuiltins", false) {
+                apply_assignments(ctx, unit, &cmd.assigns, false)?;
+            } else {
+                ctx.state
+                    .scopes
+                    .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+                let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
+                let _ = ctx.state.scopes.pop_frame();
+                assign_res?;
+            }
         }
         saved.commit_permanent(ctx.world);
         ctx.state.last_status = ExitStatus::SUCCESS;
