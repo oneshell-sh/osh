@@ -233,8 +233,10 @@ def run_file_suite(
                 failures.append((case.index, case.desc, f"TIMEOUT ({timeout_s}s)"))
                 continue
 
+            z_out_norm = zr.stdout.replace(str(z_dir).encode(), b"<ZTST_TMP>")
+            o_out_norm = orr.stdout.replace(str(o_dir).encode(), b"<ZTST_TMP>")
             rc_ok = orr.returncode == zr.returncode
-            out_ok = ("d" in case.flags) or (orr.stdout == zr.stdout)
+            out_ok = ("d" in case.flags) or (o_out_norm == z_out_norm)
             err_ok = (
                 ("D" in case.flags)
                 or (not case.expected_err and not zr.stderr and not orr.stderr)
