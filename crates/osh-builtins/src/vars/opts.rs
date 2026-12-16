@@ -317,7 +317,10 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 b'x' => {
                     let _ = state.set_zsh_option("xtrace", enable);
                 }
-                b'v' | b'a' | b'h' | b'm' => {}
+                b'a' => {
+                    let _ = state.set_zsh_option("allexport", enable);
+                }
+                b'v' | b'h' | b'm' => {}
                 b'o' => {
                     let opt_name = if ci + 1 < b.len() {
                         Some(&b[ci + 1..])
@@ -456,9 +459,15 @@ fn run_setopt<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
+        let ksh_print = state.extra_option("kshoptionprint", false);
         let mut out = Vec::new();
         for (opt, on) in state.list_zsh_options() {
-            if on == enable {
+            if ksh_print {
+                let name = String::from_utf8_lossy(opt.as_bytes());
+                let shown = if on == enable { "on" } else { "off" };
+                let line = format!("{name:<22}{shown}\n");
+                out.extend_from_slice(line.as_bytes());
+            } else if on == enable {
                 out.extend_from_slice(opt.as_bytes());
                 out.push(b'\n');
             }

@@ -150,6 +150,14 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         None => None,
     };
 
+    for (opt, _) in &extra_opts {
+        let name = String::from_utf8_lossy(opt.as_bytes());
+        if ShellState::resolve_option(&name).is_none() {
+            write_stderr(world, "emulate", &format!("no such option: {name}"));
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+
     if let Some(code) = eval_code {
         let target = parsed_mode.unwrap_or_else(|| current_emulation_mode(state));
         let saved_policy = Arc::clone(&state.policy);
@@ -211,16 +219,67 @@ fn apply_emulation(
     state.syntax = syntax;
     if reset_all {
         state.extra_options.clear();
+        state.scopes.allexport = false;
         state.prompt_subst = false;
     }
-    if mode == EmulMode::Csh {
-        let _ = state.set_zsh_option("cshjunkiequotes", true);
-        let _ = state.set_zsh_option("cshjunkieloops", true);
-        let _ = state.set_zsh_option("cshnullglob", true);
-    } else {
-        let _ = state.set_zsh_option("cshjunkiequotes", false);
-        let _ = state.set_zsh_option("cshjunkieloops", false);
-        let _ = state.set_zsh_option("cshnullglob", false);
+    match mode {
+        EmulMode::Sh | EmulMode::Ksh => {
+            if mode == EmulMode::Sh {
+                let _ = state.set_zsh_option("ksharrays", true);
+            }
+            for opt in [
+                "posixbuiltins",
+                "posixaliases",
+                "posixcd",
+                "posixidentifiers",
+                "posixstrings",
+                "posixtraps",
+                "shglob",
+                "shoptionletters",
+            ] {
+                let _ = state.set_zsh_option(opt, true);
+            }
+            if reset_all {
+                let _ = state.set_zsh_option("banghist", false);
+            }
+            for opt in ["cshjunkiequotes", "cshjunkieloops", "cshnullglob"] {
+                let _ = state.set_zsh_option(opt, false);
+            }
+        }
+        EmulMode::Csh => {
+            for opt in [
+                "posixbuiltins",
+                "posixaliases",
+                "posixcd",
+                "posixidentifiers",
+                "posixstrings",
+                "posixtraps",
+                "shglob",
+                "shoptionletters",
+            ] {
+                let _ = state.set_zsh_option(opt, false);
+            }
+            let _ = state.set_zsh_option("cshjunkiequotes", true);
+            let _ = state.set_zsh_option("cshjunkieloops", true);
+            let _ = state.set_zsh_option("cshnullglob", true);
+        }
+        EmulMode::Zsh => {
+            for opt in [
+                "posixbuiltins",
+                "posixaliases",
+                "posixcd",
+                "posixidentifiers",
+                "posixstrings",
+                "posixtraps",
+                "shglob",
+                "shoptionletters",
+                "cshjunkiequotes",
+                "cshjunkieloops",
+                "cshnullglob",
+            ] {
+                let _ = state.set_zsh_option(opt, false);
+            }
+        }
     }
     for (opt, on) in extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());

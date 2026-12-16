@@ -1,0 +1,244 @@
+//! Zsh `typeset -T` tied scalar/array declarations and special tied parameter rules.
+
+use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes};
+use osh_hir::AssignScope;
+use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_sys::OsWorld;
+use osh_vm::VmError;
+
+use super::TypesetOpts;
+use super::apply::{GLOBAL_FRAME_IDX, local_frame_idx, split_name_val, update_slot_flags};
+use super::is_in_function;
+use crate::util::{is_valid_ident, write_stderr};
+
+/// Built-in Zsh special tied `(SCALAR, array)` pairs (always joined with `:`).
+pub(super) const SPECIAL_TIED_PAIRS: &[(&[u8], &[u8])] = &[
+    (b"PATH", b"path"),
+    (b"MANPATH", b"manpath"),
+    (b"FPATH", b"fpath"),
+    (b"CDPATH", b"cdpath"),
+    (b"MAILPATH", b"mailpath"),
+    (b"MODULE_PATH", b"module_path"),
+    (b"ZSH_EVAL_CONTEXT", b"zsh_eval_context"),
+];
+
+/// Looks up whether `name` is one side of a built-in special tied pair.
+/// Returns `(peer_name, is_scalar)`.
+pub(super) fn special_tied_peer(name: &[u8]) -> Option<(&'static [u8], bool)> {
+    for &(scalar, array) in SPECIAL_TIED_PAIRS {
+        if name == scalar {
+            return Some((array, true));
+        }
+        if name == array {
+            return Some((scalar, false));
+        }
+    }
+    None
+}
+
+/// Returns `true` if `name` is currently hidden from specialness via `typeset -h`.
+pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
+    let Some(sym) = state.interner.lookup(name) else {
+        return false;
+    };
+    state
+        .scopes
+        .get(sym, state.policy.scope_mode)
+        .is_some_and(|slot| slot.flags.contains(VarFlags::HIDE_SPECIAL))
+}
+
+/// Lazily initializes a special tied parameter pair in global scope if not hidden.
+pub(super) fn ensure_special_tied_initialized(state: &mut ShellState, name: &[u8]) -> bool {
+    let Some((peer_name, is_scalar)) = special_tied_peer(name) else {
+        return false;
+    };
+    if is_hidden_special(state, name) || is_hidden_special(state, peer_name) {
+        return false;
+    }
+    let (scalar_name, array_name) = if is_scalar {
+        (name, peer_name)
+    } else {
+        (peer_name, name)
+    };
+    if scalar_name == b"ZSH_EVAL_CONTEXT" {
+        return false;
+    }
+    let scalar_sym = state.intern(scalar_name);
+    let array_sym = state.intern(array_name);
+    let already_tied = state.scopes.frames[GLOBAL_FRAME_IDX]
+        .find_slot(scalar_sym)
+        .and_then(|i| match &state.scopes.frames[GLOBAL_FRAME_IDX].slots[i] {
+            ScopeCell::Slot(s) => s.tied_peer,
+            _ => None,
+        })
+        .is_some_and(|(p, _)| p == array_sym);
+    if !already_tied {
+        let _ = state.scopes.tie_vars(scalar_sym, array_sym, b':', false);
+        for sym in [scalar_sym, array_sym] {
+            if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+                && let ScopeCell::Slot(ref mut slot) =
+                    state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+            {
+                slot.flags |= VarFlags::SPECIAL;
+                if slot.value.is_none() {
+                    slot.value = Some(if sym == scalar_sym {
+                        Value::Scalar(SmallBytes::empty())
+                    } else {
+                        Value::DenseArray(Vec::new())
+                    });
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn handle_tied_typeset<W: OsWorld>(
+    cmd_name: &str,
+    rest: &[SmallBytes],
+    opts: &TypesetOpts,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if rest.len() < 2 {
+        write_stderr(world, cmd_name, "-T requires scalar and array names");
+        return Ok(ExitStatus::FAILURE);
+    }
+    if rest.len() > 3 {
+        write_stderr(world, cmd_name, "too many arguments for -T");
+        return Ok(ExitStatus::FAILURE);
+    }
+    let (scalar_name, init_val) = split_name_val(rest[0].as_bytes());
+    let (array_name, _) = split_name_val(rest[1].as_bytes());
+    if !is_valid_ident(scalar_name) || !is_valid_ident(array_name) {
+        write_stderr(world, cmd_name, "not valid in this context");
+        return Ok(ExitStatus::FAILURE);
+    }
+    let sep = match rest.get(2) {
+        Some(s) => s.as_bytes().first().copied().unwrap_or(0),
+        None => b':',
+    };
+
+    let mut is_special_pair = false;
+    if !opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
+        let scalar_special =
+            special_tied_peer(scalar_name).filter(|_| !is_hidden_special(state, scalar_name));
+        let array_special =
+            special_tied_peer(array_name).filter(|_| !is_hidden_special(state, array_name));
+        if let Some((expected_arr, true)) = scalar_special
+            && (array_name != expected_arr || is_hidden_special(state, array_name))
+        {
+            write_stderr(
+                world,
+                cmd_name,
+                &format!(
+                    "{} special parameter can only be tied to special parameter {}",
+                    String::from_utf8_lossy(scalar_name),
+                    String::from_utf8_lossy(expected_arr),
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        if let Some((expected_scalar, false)) = array_special
+            && (scalar_name != expected_scalar || is_hidden_special(state, scalar_name))
+        {
+            write_stderr(
+                world,
+                cmd_name,
+                &format!(
+                    "{} special parameter can only be tied to special parameter {}",
+                    String::from_utf8_lossy(array_name),
+                    String::from_utf8_lossy(expected_scalar),
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        if scalar_special.is_some() || array_special.is_some() {
+            if sep != b':' {
+                write_stderr(
+                    world,
+                    cmd_name,
+                    "cannot change the join character of special tied parameters",
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+            is_special_pair = true;
+            ensure_special_tied_initialized(state, scalar_name);
+        }
+    }
+
+    let is_global = match opts.global_flag {
+        Some(g) => g,
+        None => is_special_pair,
+    };
+    let local = opts.force_local || (!is_global && is_in_function(state));
+    let scalar_sym = state.intern(scalar_name);
+    let array_sym = state.intern(array_name);
+
+    state.scopes.tie_vars(scalar_sym, array_sym, sep, local)?;
+
+    if !opts.add_flags.is_empty() || !opts.remove_flags.is_empty() || opts.justify_width.is_some() {
+        let scalar_only = VarFlags::EXPORT
+            | VarFlags::UPPERCASE
+            | VarFlags::LOWERCASE
+            | VarFlags::LEFT_JUSTIFY
+            | VarFlags::RIGHT_JUSTIFY
+            | VarFlags::ZERO_FILL;
+        let array_add = opts.add_flags.difference(scalar_only);
+        let array_rem = opts.remove_flags.difference(scalar_only);
+        update_slot_flags(
+            state,
+            scalar_sym,
+            opts.add_flags,
+            opts.remove_flags,
+            opts.justify_width,
+            local,
+        )?;
+        if !array_add.is_empty() || !array_rem.is_empty() {
+            update_slot_flags(state, array_sym, array_add, array_rem, None, local)?;
+        }
+    }
+
+    if let Some(val) = init_val {
+        let scope = if local {
+            AssignScope::Local
+        } else {
+            AssignScope::Global
+        };
+        let policy = state.policy.clone();
+        state.scopes.set_var(
+            scalar_sym,
+            Value::Scalar(SmallBytes::from_slice(val)),
+            scope,
+            &policy,
+        )?;
+    } else if opts.add_flags.contains(VarFlags::UNIQUE) {
+        let frame_idx = if local {
+            local_frame_idx(state)
+        } else {
+            GLOBAL_FRAME_IDX
+        };
+        let existing = state.scopes.frames[frame_idx]
+            .find_slot(scalar_sym)
+            .and_then(|si| match &state.scopes.frames[frame_idx].slots[si] {
+                ScopeCell::Slot(s) => s.value.clone(),
+                _ => None,
+            })
+            .or_else(|| {
+                state
+                    .scopes
+                    .get(scalar_sym, ScopeLookupMode::Dynamic)
+                    .and_then(|s| s.value.clone())
+            });
+        if let Some(existing) = existing {
+            let scope = if local {
+                AssignScope::Local
+            } else {
+                AssignScope::Global
+            };
+            let policy = state.policy.clone();
+            state.scopes.set_var(scalar_sym, existing, scope, &policy)?;
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}

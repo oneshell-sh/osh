@@ -1,11 +1,14 @@
 //! Helpers for `typeset` option parsing, subscript assignment, and slot flag updates.
 
-use osh_core::{ArrayBase, SmallBytes, Symbol};
+use osh_core::{ArrayBase, ExitStatus, SmallBytes, Symbol};
 use osh_hir::AssignScope;
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
+use super::TypesetOpts;
+use super::format::collect_visible_slots;
 use crate::util::{parse_int_arg, write_stderr};
 
 /// Global frame index inside `ScopeStack::frames` (`Universal = 0`, `Global = 1`).
@@ -192,4 +195,85 @@ pub(super) fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
         Some(pos) => (&bytes[..pos], Some(&bytes[pos + 1..])),
         None => (bytes, None),
     }
+}
+
+/// Applies `typeset`/`local` attribute declarations to all currently visible variables matching
+/// the pattern(s) in `pats` (e.g. `typeset -h +g -m '*'`).
+pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
+    cmd_name: &str,
+    pats: &[SmallBytes],
+    opts: &TypesetOpts,
+    make_local: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let popts = PatternOpts {
+        extended_glob: state.syntax.extended_glob,
+        ksh_glob: state.syntax.ksh_glob,
+        nocase: state.policy.glob_nocase,
+    };
+    let visible = collect_visible_slots(state);
+    let mut matched: Vec<(Symbol, Option<Value>, VarFlags)> = Vec::new();
+    for pat_arg in pats {
+        let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
+        for (&sym, slot_opt) in &visible {
+            let Some(slot) = slot_opt else { continue };
+            let Some(name) = state.interner.try_resolve(sym) else {
+                continue;
+            };
+            if pat.is_match(name) && !matched.iter().any(|(s, _, _)| *s == sym) {
+                matched.push((sym, slot.value.clone(), slot.flags));
+            }
+        }
+    }
+    let mut status = ExitStatus::SUCCESS;
+    for (sym, existing_val, existing_flags) in matched {
+        if make_local {
+            let target_frame = local_frame_idx(state);
+            let exists_in_local = state.scopes.frames[target_frame].find_slot(sym).is_some();
+            if exists_in_local {
+                if let Err(err) = update_slot_flags(
+                    state,
+                    sym,
+                    opts.add_flags,
+                    opts.remove_flags,
+                    opts.justify_width,
+                    true,
+                ) {
+                    write_stderr(world, cmd_name, &err.to_string());
+                    status = ExitStatus::FAILURE;
+                }
+            } else {
+                let mut new_flags = existing_flags | opts.add_flags;
+                new_flags.remove(opts.remove_flags);
+                new_flags.remove(VarFlags::READONLY);
+                if opts.add_flags.contains(VarFlags::READONLY) {
+                    new_flags |= VarFlags::READONLY;
+                }
+                if opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
+                    new_flags.remove(VarFlags::SPECIAL);
+                }
+                let val_to_set = if opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
+                    Some(Value::Scalar(SmallBytes::empty()))
+                } else {
+                    existing_val
+                };
+                if let Err(err) = state.scopes.declare_local(sym, val_to_set, new_flags) {
+                    write_stderr(world, cmd_name, &err.to_string());
+                    status = ExitStatus::FAILURE;
+                }
+            }
+        } else if let Err(err) = update_slot_flags(
+            state,
+            sym,
+            opts.add_flags,
+            opts.remove_flags,
+            opts.justify_width,
+            false,
+        ) {
+            write_stderr(world, cmd_name, &err.to_string());
+            status = ExitStatus::FAILURE;
+        }
+    }
+    Ok(status)
 }
