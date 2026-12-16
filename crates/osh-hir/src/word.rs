@@ -1,0 +1,507 @@
+use std::fmt;
+
+use osh_core::{ConcatMode, SmallBytes, Symbol};
+use smallvec::SmallVec;
+
+use crate::ids::{ArithId, CondId, StmtId, WordId};
+
+/// Structured shell word expression with zero private-use sentinel bytes.
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub struct WordExpr {
+    pub parts: SmallVec<[WordPart; 4]>,
+    pub concat_override: Option<ConcatMode>,
+}
+
+impl WordExpr {
+    /// Creates an empty word expression with no concat override.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a word consisting of a single literal segment.
+    #[must_use]
+    pub fn literal(bytes: impl Into<SmallBytes>, quoted: bool) -> Self {
+        let mut parts = SmallVec::new();
+        parts.push(WordPart::Literal {
+            bytes: bytes.into(),
+            quoted,
+        });
+        Self {
+            parts,
+            concat_override: None,
+        }
+    }
+}
+
+/// Atomic part inside a [`WordExpr`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum WordPart {
+    Literal {
+        bytes: SmallBytes,
+        quoted: bool,
+    },
+    DoubleQuoted(Vec<WordPart>),
+    Tilde(TildePrefix),
+    Brace(BraceExpr),
+    Param(Box<ParamExpand>),
+    CmdSubst {
+        body: StmtId,
+        mode: CmdSubstMode,
+    },
+    Arith(ArithId),
+    /// Process substitution: `<(...)`, `>(...)`, or Zsh `=(...)`.
+    ProcSubst {
+        dir: ProcSubstDir,
+        body: StmtId,
+    },
+    Glob(GlobPart),
+}
+
+/// Tilde expansion prefix (`~`, `~user`, `~+`, `~-`, Zsh named dirs and dirstack).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum TildePrefix {
+    Home,
+    User(SmallBytes),
+    Pwd,
+    OldPwd,
+    DirStack { offset: i32 },
+    NamedDir(Symbol),
+}
+
+/// Brace expansion expression (`{a,b}`, `{1..10..2}`, `{a..z}`).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum BraceExpr {
+    Alternation(SmallVec<[WordId; 4]>),
+    IntSeq {
+        start: i64,
+        end: i64,
+        step: Option<i64>,
+        pad_width: u8,
+    },
+    CharSeq {
+        start: char,
+        end: char,
+        step: Option<i64>,
+    },
+}
+
+/// Syntax form of a command substitution.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CmdSubstMode {
+    /// `$(...)`
+    DollarParen,
+    /// `` `...` ``
+    Backtick,
+    /// No-fork current-shell capture (`${| ... }` in Zsh / `${ ...; }` in Bash).
+    NoFork,
+}
+
+/// Direction of a process substitution.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ProcSubstDir {
+    /// `<(...)` (FIFO / `/dev/fd` readable by parent).
+    ReadFrom,
+    /// `>(...)` (FIFO / `/dev/fd` writable by parent).
+    WriteTo,
+    /// Zsh `=(...)` (temporary file path readable by parent).
+    TempFile,
+}
+
+/// Structured filename/pattern glob operator.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum GlobPart {
+    Star,
+    GlobStar,
+    GlobStarFollow,
+    Question,
+    CharClass {
+        negated: bool,
+        items: SmallVec<[CharClassItem; 4]>,
+    },
+    ExtGlob {
+        kind: ExtGlobKind,
+        patterns: SmallVec<[WordId; 2]>,
+    },
+    ZshNumericRange {
+        start: Option<u64>,
+        end: Option<u64>,
+    },
+    ZshNegate(WordId),
+    ZshExclude {
+        include: WordId,
+        exclude: WordId,
+    },
+    ZshRepeat {
+        pattern: WordId,
+        one_or_more: bool,
+    },
+    ZshQualifiers(SmallVec<[ZshGlobQualifier; 2]>),
+}
+
+/// Ksh / Bash / Zsh `KSH_GLOB` extended glob prefix.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ExtGlobKind {
+    /// `?(pat|...)`
+    ZeroOrOne,
+    /// `*(pat|...)`
+    ZeroOrMore,
+    /// `+(pat|...)`
+    OneOrMore,
+    /// `@(pat|...)`
+    ExactlyOne,
+    /// `!(pat|...)`
+    Not,
+}
+
+/// Element inside a `[...]` bracket character class.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum CharClassItem {
+    Byte(u8),
+    Range(u8, u8),
+    Named(SmallBytes),
+}
+
+/// Zsh trailing glob qualifier inside `*(...)`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ZshGlobQualifier {
+    PlainFile,
+    Directory,
+    Symlink,
+    Executable,
+    NullGlob,
+    DotGlob,
+    SortBy { key: u8, reverse: bool },
+    Slice { start: i32, end: Option<i32> },
+    Raw(SmallBytes),
+}
+
+/// Full parameter expansion (`$x`, `${x}`, Zsh `${(f)${x}#foo}:t`, etc.).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ParamExpand {
+    pub target: ParamTarget,
+    pub subscript: Option<Subscript>,
+    pub op: ParamOp,
+    pub zsh_flags: SmallVec<[ZshParamFlag; 2]>,
+    pub modifiers: SmallVec<[ZshModifier; 2]>,
+    /// `${=var}` word-splitting override.
+    pub split_override: Option<bool>,
+    /// `${~var}` glob-substitution override.
+    pub glob_override: Option<bool>,
+    /// `${^var}` RC_EXPAND_PARAM override.
+    pub rc_expand_override: Option<bool>,
+    /// Zsh `${+var}` existence test.
+    pub exists_test: bool,
+}
+
+impl ParamExpand {
+    /// Constructs a plain named parameter expansion (`$name`) with default flags.
+    #[must_use]
+    pub fn named(name: Symbol) -> Self {
+        Self {
+            target: ParamTarget::Named(name),
+            subscript: None,
+            op: ParamOp::None,
+            zsh_flags: SmallVec::new(),
+            modifiers: SmallVec::new(),
+            split_override: None,
+            glob_override: None,
+            rc_expand_override: None,
+            exists_test: false,
+        }
+    }
+}
+
+/// Target of a parameter expansion.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ParamTarget {
+    Named(Symbol),
+    Positional(u32),
+    Special(SpecialParam),
+    /// Zsh nested parameter expansion (`${${(f)x}[1]}`).
+    Nested(Box<ParamExpand>),
+}
+
+/// Single-character POSIX/Zsh special shell parameters.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum SpecialParam {
+    /// `$@`
+    AllAt,
+    /// `$*`
+    AllStar,
+    /// `$#`
+    ArgCount,
+    /// `$?`
+    Status,
+    /// `$-`
+    Flags,
+    /// `$$`
+    Pid,
+    /// `$!`
+    LastBgPid,
+    /// `$0`
+    Arg0,
+    /// `$_`
+    LastArg,
+}
+
+/// Array or string subscript attached to a parameter expansion.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum Subscript {
+    At,
+    Star,
+    Index(ArithId),
+    Slice {
+        start: ArithId,
+        end: Option<ArithId>,
+    },
+    Key(WordId),
+    Fish(SmallVec<[FishIndex; 2]>),
+}
+
+/// Fish-style 1-based index or `start..end` range selector.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum FishIndex {
+    Single(ArithId),
+    Range {
+        start: Option<ArithId>,
+        end: Option<ArithId>,
+    },
+}
+
+/// Parameter expansion operator applied to the resolved value.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ParamOp {
+    None,
+    Length,
+    Keys {
+        splice: bool,
+    },
+    Indirect,
+    Default {
+        colon_null: bool,
+        word: WordId,
+    },
+    AssignDefault {
+        colon_null: bool,
+        word: WordId,
+    },
+    ErrorIfUnset {
+        colon_null: bool,
+        msg: Option<WordId>,
+    },
+    Alternate {
+        colon_null: bool,
+        word: WordId,
+    },
+    Trim {
+        side: TrimSide,
+        longest: bool,
+        pattern: WordId,
+    },
+    Replace {
+        mode: ReplaceMode,
+        pattern: WordId,
+        replacement: WordId,
+    },
+    CaseMod {
+        mode: CaseMode,
+        pattern: Option<WordId>,
+    },
+}
+
+/// Which end of a string a trim operation strips (`#`/`##` vs `%`/`%%`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum TrimSide {
+    Prefix,
+    Suffix,
+}
+
+impl fmt::Display for TrimSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prefix => f.write_str("prefix"),
+            Self::Suffix => f.write_str("suffix"),
+        }
+    }
+}
+
+/// Anchor and repetition mode of `${var/pat/rep}`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ReplaceMode {
+    First,
+    All,
+    Prefix,
+    Suffix,
+}
+
+/// Case-modification operator (`^`, `^^`, `,`, `,,`, `~`, `~~`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CaseMode {
+    UpperFirst,
+    UpperAll,
+    LowerFirst,
+    LowerAll,
+    ToggleFirst,
+    ToggleAll,
+}
+
+/// Zsh parameter expansion flags inside `${(...)var}`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ZshParamFlag {
+    SplitLines,
+    SplitOn(SmallBytes),
+    JoinWith(SmallBytes),
+    Upper,
+    Lower,
+    Capitalize,
+    Keys,
+    Values,
+    Unique,
+    SortAsc,
+    SortDesc,
+    Quote,
+    SplitWords,
+    EvalParam,
+    Raw(SmallBytes),
+}
+
+/// Zsh history-style trailing modifiers (`:h`, `:t`, `:r`, `:e`, `:s/.../.../`).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ZshModifier {
+    Head,
+    Tail,
+    Root,
+    Extension,
+    Absolute,
+    Realpath,
+    Upper,
+    Lower,
+    Quote,
+    Unquote,
+    Substitute {
+        pattern: WordId,
+        replacement: WordId,
+        global: bool,
+    },
+}
+
+/// Shell arithmetic expression (`$((...))`, `((...))`, array subscripts).
+#[derive(Clone, PartialEq, Debug)]
+pub enum ArithExpr {
+    Int(i64),
+    Float(f64),
+    Var(Symbol),
+    Subscript {
+        var: Symbol,
+        index: ArithId,
+    },
+    Word(WordId),
+    Unary {
+        op: ArithUnaryOp,
+        expr: ArithId,
+    },
+    Binary {
+        op: ArithBinOp,
+        lhs: ArithId,
+        rhs: ArithId,
+    },
+    Assign {
+        op: ArithAssignOp,
+        target: Symbol,
+        index: Option<ArithId>,
+        value: ArithId,
+    },
+    Ternary {
+        cond: ArithId,
+        then_expr: ArithId,
+        else_expr: ArithId,
+    },
+    Comma {
+        lhs: ArithId,
+        rhs: ArithId,
+    },
+    PreInc {
+        var: Symbol,
+        index: Option<ArithId>,
+    },
+    PreDec {
+        var: Symbol,
+        index: Option<ArithId>,
+    },
+    PostInc {
+        var: Symbol,
+        index: Option<ArithId>,
+    },
+    PostDec {
+        var: Symbol,
+        index: Option<ArithId>,
+    },
+}
+
+/// Unary arithmetic operator.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ArithUnaryOp {
+    Plus,
+    Neg,
+    BitNot,
+    LogNot,
+}
+
+/// Binary arithmetic operator.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ArithBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
+}
+
+/// Arithmetic assignment operator.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ArithAssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    ShlAssign,
+    ShrAssign,
+    BitAndAssign,
+    BitXorAssign,
+    BitOrAssign,
+}
+
+/// Conditional expression inside `[[ ... ]]`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum CondExpr {
+    WordNonEmpty(WordId),
+    Unary {
+        op: SmallBytes,
+        arg: WordId,
+    },
+    Binary {
+        op: SmallBytes,
+        lhs: WordId,
+        rhs: WordId,
+    },
+    Not(CondId),
+    And(CondId, CondId),
+    Or(CondId, CondId),
+}

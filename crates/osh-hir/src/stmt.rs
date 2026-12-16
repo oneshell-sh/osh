@@ -1,0 +1,400 @@
+use osh_core::{DialectId, Fd, SmallBytes, Span, Symbol};
+use smallvec::SmallVec;
+
+use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
+use crate::word::{ArithExpr, CondExpr, WordExpr};
+
+/// Arena-backed semantic IR unit produced by a shell frontend parser.
+#[derive(Clone, PartialEq, Debug)]
+pub struct HirUnit {
+    pub dialect: DialectId,
+    pub root: StmtId,
+    pub stmts: Vec<(Stmt, Span)>,
+    pub words: Vec<(WordExpr, Span)>,
+    pub redirs: Vec<(Redir, Span)>,
+    pub ariths: Vec<(ArithExpr, Span)>,
+    pub conds: Vec<(CondExpr, Span)>,
+}
+
+impl HirUnit {
+    /// Creates an empty HIR unit targeting `dialect`.
+    ///
+    /// Call [`Self::alloc_stmt`] and [`Self::set_root`] before verifying the unit.
+    #[must_use]
+    pub fn new(dialect: DialectId) -> Self {
+        Self {
+            dialect,
+            root: StmtId(0),
+            stmts: Vec::new(),
+            words: Vec::new(),
+            redirs: Vec::new(),
+            ariths: Vec::new(),
+            conds: Vec::new(),
+        }
+    }
+
+    /// Sets the root statement handle for this unit.
+    #[inline]
+    pub fn set_root(&mut self, root: StmtId) {
+        self.root = root;
+    }
+
+    /// Allocates a statement node and returns its branded [`StmtId`].
+    pub fn alloc_stmt(&mut self, stmt: Stmt, span: Span) -> StmtId {
+        let id = u32::try_from(self.stmts.len()).expect("HirUnit exceeded u32::MAX statements");
+        self.stmts.push((stmt, span));
+        StmtId(id)
+    }
+
+    /// Allocates a word expression and returns its branded [`WordId`].
+    pub fn alloc_word(&mut self, word: WordExpr, span: Span) -> WordId {
+        let id = u32::try_from(self.words.len()).expect("HirUnit exceeded u32::MAX words");
+        self.words.push((word, span));
+        WordId(id)
+    }
+
+    /// Allocates a redirection node and returns its branded [`RedirId`].
+    pub fn alloc_redir(&mut self, redir: Redir, span: Span) -> RedirId {
+        let id = u32::try_from(self.redirs.len()).expect("HirUnit exceeded u32::MAX redirs");
+        self.redirs.push((redir, span));
+        RedirId(id)
+    }
+
+    /// Allocates an arithmetic expression and returns its branded [`ArithId`].
+    pub fn alloc_arith(&mut self, arith: ArithExpr, span: Span) -> ArithId {
+        let id = u32::try_from(self.ariths.len()).expect("HirUnit exceeded u32::MAX ariths");
+        self.ariths.push((arith, span));
+        ArithId(id)
+    }
+
+    /// Allocates a conditional expression and returns its branded [`CondId`].
+    pub fn alloc_cond(&mut self, cond: CondExpr, span: Span) -> CondId {
+        let id = u32::try_from(self.conds.len()).expect("HirUnit exceeded u32::MAX conds");
+        self.conds.push((cond, span));
+        CondId(id)
+    }
+
+    /// Looks up a statement and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn stmt(&self, id: StmtId) -> Option<&(Stmt, Span)> {
+        self.stmts.get(id.index())
+    }
+
+    /// Looks up a mutable statement and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn stmt_mut(&mut self, id: StmtId) -> Option<&mut (Stmt, Span)> {
+        self.stmts.get_mut(id.index())
+    }
+
+    /// Looks up a word expression and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn word(&self, id: WordId) -> Option<&(WordExpr, Span)> {
+        self.words.get(id.index())
+    }
+
+    /// Looks up a redirection and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn redir(&self, id: RedirId) -> Option<&(Redir, Span)> {
+        self.redirs.get(id.index())
+    }
+
+    /// Looks up an arithmetic expression and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn arith(&self, id: ArithId) -> Option<&(ArithExpr, Span)> {
+        self.ariths.get(id.index())
+    }
+
+    /// Looks up a conditional expression and its span by handle.
+    #[inline]
+    #[must_use]
+    pub fn cond(&self, id: CondId) -> Option<&(CondExpr, Span)> {
+        self.conds.get(id.index())
+    }
+}
+
+/// Top-level or nested shell statement node.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum Stmt {
+    Empty,
+    Simple(SimpleCmd),
+    Pipeline {
+        stages: SmallVec<[StmtId; 4]>,
+        pipe_stderr: SmallVec<[bool; 4]>,
+        negated: bool,
+        timed: bool,
+    },
+    List {
+        first: StmtId,
+        op: ListOp,
+        second: StmtId,
+    },
+    Subshell {
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    Block {
+        body: StmtId,
+        scope: BlockScopeKind,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    If {
+        branches: SmallVec<[(StmtId, StmtId); 2]>,
+        else_body: Option<StmtId>,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    Loop(LoopStmt),
+    Case {
+        scrutinee: WordId,
+        arms: SmallVec<[CaseArm; 4]>,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    FuncDef {
+        /// Zsh allows defining multiple names with one body: `f g () { ... }`.
+        names: SmallVec<[WordId; 1]>,
+        body: StmtId,
+        attrs: FuncDefAttrs,
+    },
+    AnonFunc {
+        body: StmtId,
+        args: SmallVec<[WordId; 4]>,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    ArithCmd {
+        expr: ArithId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    CondCmd {
+        expr: CondId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    TryAlways {
+        try_body: StmtId,
+        always_body: StmtId,
+    },
+    Coproc {
+        name: Option<Symbol>,
+        body: StmtId,
+    },
+    Flow(FlowControl),
+}
+
+/// Simple command consisting of prefix assignments, argv words, and redirections.
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub struct SimpleCmd {
+    pub assigns: SmallVec<[Assignment; 2]>,
+    pub args: SmallVec<[WordId; 4]>,
+    pub redirs: SmallVec<[RedirId; 2]>,
+}
+
+/// Variable assignment inside a simple command or declaration builtin.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct Assignment {
+    pub scope: AssignScope,
+    pub target: AssignTarget,
+    pub append: bool,
+    pub rhs: AssignRhs,
+}
+
+/// Storage and visibility modifier for an assignment.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum AssignScope {
+    #[default]
+    Default,
+    EnvPrefix,
+    Local,
+    Global,
+    Export,
+    Readonly,
+    Integer,
+    Float,
+    Array,
+    Assoc,
+}
+
+/// Left-hand side of a variable assignment.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum AssignTarget {
+    Var(Symbol),
+    Subscript { var: Symbol, index: WordId },
+}
+
+/// Right-hand side of a variable assignment.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum AssignRhs {
+    Scalar(WordId),
+    Array(SmallVec<[ArrayInitItem; 4]>),
+}
+
+/// Element inside an array initializer `(...)`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ArrayInitItem {
+    Value(WordId),
+    Keyed { key: WordId, value: WordId },
+}
+
+/// I/O redirection attached to a command or compound statement.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct Redir {
+    pub fd: RedirFd,
+    pub kind: RedirKind,
+}
+
+/// Target file descriptor selector for a [`Redir`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum RedirFd {
+    /// Implicit descriptor (`0` for input redirections, `1` for output redirections).
+    #[default]
+    Default,
+    /// Explicit numeric descriptor (`2>`, `3<&0`).
+    Explicit(Fd),
+    /// Automatic FD allocation stored into a variable (`{fd}>file`).
+    VarAlloc(Symbol),
+}
+
+/// Redirection operation kind.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum RedirKind {
+    File {
+        mode: OpenMode,
+        target: WordId,
+    },
+    Dup {
+        target: WordId,
+        move_fd: bool,
+    },
+    Close,
+    BothOut {
+        append: bool,
+        clobber: bool,
+        target: WordId,
+    },
+    HereDoc {
+        strip_tabs: bool,
+        body: HereDocBody,
+    },
+    HereString(WordId),
+}
+
+/// File open mode for [`RedirKind::File`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum OpenMode {
+    Read,
+    Write,
+    WriteClobber,
+    Append,
+    AppendClobber,
+    ReadWrite,
+}
+
+/// Here-document payload, either verbatim or subject to word expansion.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum HereDocBody {
+    Literal(SmallBytes),
+    Expanded(WordId),
+}
+
+/// Scoping rule for brace/begin compound blocks.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum BlockScopeKind {
+    /// Shares the enclosing variable scope (`{ ...; }`).
+    #[default]
+    Shared,
+    /// Introduces a lexical scope (Fish `begin ... end`).
+    Lexical,
+}
+
+/// Operator joining two statements in a list.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ListOp {
+    /// `;` or newline
+    Seq,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `&`
+    Async,
+    /// Zsh `&!` / `&|`
+    Disown,
+}
+
+/// Shell loop statement variants.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum LoopStmt {
+    While {
+        cond: StmtId,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    Until {
+        cond: StmtId,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    ForIn {
+        var: Symbol,
+        /// `None` iterates over positional parameters (`"$@"`).
+        items: Option<SmallVec<[WordId; 4]>>,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    CFor {
+        init: Option<ArithId>,
+        cond: Option<ArithId>,
+        step: Option<ArithId>,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    Repeat {
+        count: WordId,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+    Select {
+        var: Symbol,
+        items: Option<SmallVec<[WordId; 4]>>,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+    },
+}
+
+/// Single arm inside a `case` statement.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct CaseArm {
+    pub patterns: SmallVec<[WordId; 2]>,
+    pub body: StmtId,
+    pub terminator: CaseTerminator,
+}
+
+/// Case-arm terminator controlling fallthrough behavior.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum CaseTerminator {
+    /// `;;` — terminate the `case` statement.
+    #[default]
+    Break,
+    /// `;&` — execute the next arm unconditionally.
+    Fallthrough,
+    /// `;;&` (Bash) / `;|` (Zsh) — continue testing subsequent arm patterns.
+    ContinueTest,
+}
+
+/// Function definition metadata (e.g. Zsh sticky emulation via `emulate <mode> -c`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+pub struct FuncDefAttrs {
+    pub sticky_emulation: Option<DialectId>,
+    pub has_trailing_redirs: bool,
+}
+
+/// Structured loop/function/process control transfer.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum FlowControl {
+    Return(Option<WordId>),
+    Break(Option<WordId>),
+    Continue(Option<WordId>),
+    Exit(Option<WordId>),
+}
