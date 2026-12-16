@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/osh-core",
+    "crates/osh-sys",
+    "crates/osh-hir",
+    "crates/osh-mir",
+    "crates/osh-jit-forge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "warn"
+
+[workspace.dependencies]
+osh-core = { path = "crates/osh-core" }
+osh-hir = { path = "crates/osh-hir" }
+osh-mir = { path = "crates/osh-mir" }
+
+libc = "0.2"
+rustc-hash = "2.1"
+smallvec = "1.15"
+
+forge-ir = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
+forge-opt = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
+forge-codegen = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
+forge-x86_64 = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
+forge-aarch64 = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42dde5c560ee73daf07a3cab49e8cc38" }
+
+[profile.release]
+opt-level = 3
+strip = "symbols"
