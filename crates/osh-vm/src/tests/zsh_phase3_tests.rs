@@ -250,8 +250,18 @@ fn arg0_assignment_and_prompt_expansion_flag() {
     state.current_lineno = 42;
     state.last_status = ExitStatus::SUCCESS;
 
+    let sym_term = state.intern_str("TERM");
+    state
+        .scopes
+        .set_var(
+            sym_term,
+            Value::Scalar(SmallBytes::from("dumb")),
+            AssignScope::Export,
+            &policy,
+        )
+        .unwrap();
     let plain = expand_prompt(
-        b"%n@%m (%M) %~ %1~ %d %x:%i %? %# %% %F{red}hi%f %(?.ok.bad)",
+        b"%n@%m (%M) %~ %1~ %d %x:%i %? %# %% %Bhi%b %(?.ok.bad)",
         &state,
         &world,
     );
@@ -261,13 +271,19 @@ fn arg0_assignment_and_prompt_expansion_flag() {
     );
 
     state.interactive = true;
+    state
+        .scopes
+        .set_var(
+            sym_term,
+            Value::Scalar(SmallBytes::from("xterm-256color")),
+            AssignScope::Export,
+            &policy,
+        )
+        .unwrap();
     state.last_status = ExitStatus(1);
     world.set_ids(0, 0, 0, 0);
     let ansi = expand_prompt(b"%B%F{red}err%f%b %# %(?.ok.fail)", &state, &world);
-    assert_eq!(
-        ansi.as_bytes(),
-        b"\x1b[1m\x1b[31merr\x1b[39m\x1b[22m # fail"
-    );
+    assert_eq!(ansi.as_bytes(), b"\x1b[1m\x1b[31merr\x1b[39m\x1b[0m # fail");
 }
 
 #[test]

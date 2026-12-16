@@ -261,7 +261,9 @@ impl Verifier<'_> {
                 self.words(names)?;
                 self.stmt(*body)?;
             }
-            Stmt::AnonFunc { body, args, redirs } => {
+            Stmt::AnonFunc {
+                body, args, redirs, ..
+            } => {
                 self.stmt(*body)?;
                 self.words(args)?;
                 self.redirs(redirs)?;

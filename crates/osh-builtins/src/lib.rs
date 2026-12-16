@@ -40,7 +40,6 @@ pub mod control;
 pub mod io;
 pub mod modules;
 mod printf;
-mod prompt;
 pub mod registry;
 pub mod system;
 mod test_expr;

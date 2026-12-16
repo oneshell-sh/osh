@@ -1,12 +1,13 @@
 //! Variable declaration builtins (`export`, `readonly`, `local`, `typeset`, `declare`,
 //! `integer`, `float`) plus option and emulation re-exports.
 
-mod format;
+mod emulate;
+pub(crate) mod format;
 mod opts;
 
+pub(crate) use emulate::builtin_emulate;
 pub(crate) use opts::{
-    builtin_emulate, builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset,
-    builtin_unsetopt,
+    builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset, builtin_unsetopt,
 };
 
 pub(super) use format::print_vars_matching;
@@ -42,6 +43,8 @@ struct TypesetOpts {
     print_mode: bool,
     functions: bool,
     functions_names_only: bool,
+    func_trace: Option<bool>,
+    func_trace_local: Option<bool>,
     pattern_mode: bool,
 }
 
@@ -266,7 +269,13 @@ fn run_typeset<W: OsWorld>(
                 b'l' => set_flag(&mut opts, VarFlags::LOWERCASE, adding),
                 b'u' => set_flag(&mut opts, VarFlags::UPPERCASE, adding),
                 b'H' => set_flag(&mut opts, VarFlags::HIDE, adding),
-                b'T' => opts.tied = adding,
+                b'T' => {
+                    if opts.functions {
+                        opts.func_trace_local = Some(adding);
+                    } else {
+                        opts.tied = adding;
+                    }
+                }
                 b'n' => opts.nameref = adding,
                 b'p' => opts.print_mode = adding,
                 b'f' => {
@@ -276,6 +285,9 @@ fn run_typeset<W: OsWorld>(
                     }
                 }
                 b'm' => opts.pattern_mode = true,
+                b't' if opts.functions => {
+                    opts.func_trace = Some(adding);
+                }
                 b'L' | b'R' | b'Z' | b'h' | b't' => {}
                 _ => {
                     write_stderr(
@@ -293,6 +305,17 @@ fn run_typeset<W: OsWorld>(
 
     let rest = &args[idx..];
     if opts.functions {
+        if (opts.func_trace.is_some() || opts.func_trace_local.is_some())
+            && !rest.is_empty()
+            && !opts.pattern_mode
+        {
+            return format::apply_function_trace_flags(
+                rest,
+                opts.func_trace,
+                opts.func_trace_local,
+                state,
+            );
+        }
         return list_functions(
             rest,
             opts.functions_names_only,

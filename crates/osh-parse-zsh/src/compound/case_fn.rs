@@ -146,6 +146,27 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_function_kw(&mut self) -> Result<StmtId, Diagnostic> {
         let kw = self.next_tok(true)?;
+        let mut traced = false;
+        while let TokenKind::Word(raw) = &self.peek(false)?.kind {
+            let b = raw.as_bytes();
+            if b == b"--" {
+                let _ = self.next_tok(false)?;
+                break;
+            }
+            if b.len() >= 2
+                && b[0] == b'-'
+                && b[1..]
+                    .iter()
+                    .all(|c| matches!(c, b'T' | b'k' | b'z' | b'u' | b'U' | b'M' | b's'))
+            {
+                if b[1..].contains(&b'T') {
+                    traced = true;
+                }
+                let _ = self.next_tok(false)?;
+                continue;
+            }
+            break;
+        }
         if self.peek(true)?.kind == TokenKind::LParen {
             let _lp = self.next_tok(true)?;
             let rp = self.next_tok(true)?;
@@ -163,6 +184,7 @@ impl ZshParser<'_, '_, '_, '_> {
                     body,
                     args: tail.args,
                     redirs: tail.redirs,
+                    traced,
                 },
                 kw.span,
             ));
@@ -175,6 +197,7 @@ impl ZshParser<'_, '_, '_, '_> {
                     body,
                     args: tail.args,
                     redirs: tail.redirs,
+                    traced,
                 },
                 kw.span,
             ));
@@ -232,6 +255,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 attrs: FuncDefAttrs {
                     sticky_emulation: None,
                     has_trailing_redirs,
+                    traced,
                     source_text,
                 },
             },
@@ -254,6 +278,9 @@ impl ZshParser<'_, '_, '_, '_> {
             if let Some(r) = self.try_parse_redir()? {
                 redirs.push(r);
             } else if let TokenKind::Word(_) = self.peek(false)?.kind {
+                if self.brace_depth > 0 && self.peek(false)?.is_keyword(b"}") {
+                    break;
+                }
                 let tok = self.next_tok(false)?;
                 if let TokenKind::Word(raw) = tok.kind {
                     args.push(self.alloc_word(raw.as_bytes(), tok.span)?);

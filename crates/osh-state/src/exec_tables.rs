@@ -189,6 +189,8 @@ pub struct FunctionEntry {
     pub source_text: Option<Arc<str>>,
     pub source_file: Option<SmallBytes>,
     pub source_line: u32,
+    pub traced: bool,
+    pub trace_local: bool,
 }
 
 /// Single authoritative function store with monotonic per-definition IDs.
@@ -226,6 +228,8 @@ impl FuncTable {
             source_text,
             source_file: None,
             source_line: 0,
+            traced: false,
+            trace_local: false,
         });
         self.entries.insert(name, Arc::clone(&entry));
         entry
@@ -280,6 +284,17 @@ impl FuncTable {
         let inner = Arc::make_mut(entry);
         inner.source_file = source_file;
         inner.source_line = source_line;
+        true
+    }
+
+    /// Updates function tracing flags (`functions -t`/`-T`/`+t`/`+T` and `function -T`).
+    pub fn set_trace(&mut self, name: Symbol, traced: bool, trace_local: bool) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        let inner = Arc::make_mut(entry);
+        inner.traced = traced;
+        inner.trace_local = trace_local;
         true
     }
 

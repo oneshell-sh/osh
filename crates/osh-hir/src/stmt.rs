@@ -177,6 +177,7 @@ pub enum Stmt {
         body: StmtId,
         args: SmallVec<[WordId; 4]>,
         redirs: SmallVec<[RedirId; 2]>,
+        traced: bool,
     },
     ArithCmd {
         expr: ArithId,
@@ -402,6 +403,7 @@ pub enum CaseTerminator {
 pub struct FuncDefAttrs {
     pub sticky_emulation: Option<DialectId>,
     pub has_trailing_redirs: bool,
+    pub traced: bool,
     pub source_text: Option<SmallBytes>,
 }
 

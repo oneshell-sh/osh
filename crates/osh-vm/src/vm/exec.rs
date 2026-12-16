@@ -25,6 +25,8 @@ pub(crate) enum SimpleOutcome {
         func_id: u64,
         func_name: osh_core::Symbol,
         func_dialect: DialectId,
+        func_traced: bool,
+        func_trace_local: bool,
         hir: Arc<HirUnit>,
         args: Vec<SmallBytes>,
         saved_redirs: SavedFdFrame,
@@ -47,6 +49,8 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             func_id,
             func_name,
             func_dialect,
+            func_traced,
+            func_trace_local,
             hir,
             args,
             mut saved_redirs,
@@ -57,6 +61,8 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 func_id,
                 func_name,
                 func_dialect,
+                func_traced,
+                func_trace_local,
                 hir,
                 args,
                 saved_redirs,
@@ -178,7 +184,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             .interner
             .lookup(argv[0].as_bytes())
             .and_then(|sym| ctx.state.functions.get(sym))
-            .map(|e| (e.id, e.name, e.dialect, Arc::clone(&e.hir)))
+            .map(|e| {
+                (
+                    e.id,
+                    e.name,
+                    e.dialect,
+                    e.traced,
+                    e.trace_local,
+                    Arc::clone(&e.hir),
+                )
+            })
     };
 
     // 2b. Lazy `$fpath` autoload dispatch (`autoload -Uz`).
@@ -190,7 +205,14 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let cmd_name = argv[0].clone();
         match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), spec)? {
             AutoloadOutcome::Loaded(entry) => {
-                func_target = Some((entry.id, entry.name, entry.dialect, Arc::clone(&entry.hir)));
+                func_target = Some((
+                    entry.id,
+                    entry.name,
+                    entry.dialect,
+                    entry.traced,
+                    entry.trace_local,
+                    Arc::clone(&entry.hir),
+                ));
             }
             AutoloadOutcome::Returned(st) => {
                 ctx.state.last_status = st;
@@ -210,6 +232,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
+    // 2c. Emit Zsh XTRACE line BEFORE applying simple-command redirections (Zsh semantics:
+    // `print foo 2>file` traces to enclosing stderr, whereas `{ print foo } 2>file` traces to file).
+    crate::vm::xtrace::emit_xtrace_argv(ctx.state, ctx.world, &argv);
+
     // 3. Apply redirections before dispatch; restore on any failure.
     let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
         Ok(s) => s,
@@ -222,7 +248,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
-    if let Some((func_id, func_name, func_dialect, hir)) = func_target {
+    if let Some((func_id, func_name, func_dialect, func_traced, func_trace_local, hir)) =
+        func_target
+    {
         let has_temp_env = !cmd.assigns.is_empty();
         if has_temp_env {
             ctx.state
@@ -240,6 +268,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             func_id,
             func_name,
             func_dialect,
+            func_traced,
+            func_trace_local,
             hir,
             args: argv,
             saved_redirs,

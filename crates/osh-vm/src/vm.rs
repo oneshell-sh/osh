@@ -7,6 +7,7 @@ pub(crate) mod exec;
 pub(crate) mod pipeline;
 mod step;
 mod unwind;
+pub(crate) mod xtrace;
 
 use std::fmt;
 use std::sync::Arc;
@@ -148,6 +149,7 @@ pub(crate) struct CallFrame {
     pub(super) is_function: bool,
     pub(super) caller_redirs_on_return: Option<SavedFdFrame>,
     pub(super) caller_temp_env_on_return: bool,
+    pub(super) saved_xtrace: Option<(bool, bool)>,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
@@ -164,6 +166,7 @@ impl CallFrame {
             is_function: false,
             caller_redirs_on_return: None,
             caller_temp_env_on_return: false,
+            saved_xtrace: None,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
@@ -184,6 +187,7 @@ impl CallFrame {
             is_function: true,
             caller_redirs_on_return: Some(caller_redirs),
             caller_temp_env_on_return: has_temp_env,
+            saved_xtrace: None,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),

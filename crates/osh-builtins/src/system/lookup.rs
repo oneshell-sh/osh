@@ -313,6 +313,8 @@ fn run_whence<W: OsWorld>(
     let mut pattern_mode = false;
     let mut idx = 0usize;
 
+    let mut tab_spaces: Option<usize> = None;
+
     while idx < args.len() {
         let b = args[idx].as_bytes();
         if b == b"--" {
@@ -322,8 +324,10 @@ fn run_whence<W: OsWorld>(
         if b.len() < 2 || b[0] != b'-' {
             break;
         }
-        for &c in &b[1..] {
-            match c {
+        let mut ci = 1usize;
+        let mut consumed_next = false;
+        while ci < b.len() {
+            match b[ci] {
                 b'v' => verbose = true,
                 b'w' => kind_only = true,
                 b'p' => path_only = true,
@@ -332,6 +336,20 @@ fn run_whence<W: OsWorld>(
                 b'm' => pattern_mode = true,
                 b'c' => csh = true,
                 b's' | b'S' => {}
+                b'x' => {
+                    let num_bytes = if ci + 1 < b.len() {
+                        &b[ci + 1..]
+                    } else if idx + 1 < args.len() {
+                        consumed_next = true;
+                        args[idx + 1].as_bytes()
+                    } else {
+                        b""
+                    };
+                    tab_spaces = std::str::from_utf8(num_bytes)
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok());
+                    break;
+                }
                 _ => {
                     write_stderr(
                         world,
@@ -341,8 +359,9 @@ fn run_whence<W: OsWorld>(
                     return Ok(ExitStatus::FAILURE);
                 }
             }
+            ci += 1;
         }
-        idx += 1;
+        idx += if consumed_next { 2 } else { 1 };
     }
 
     let mut status = ExitStatus::SUCCESS;
@@ -428,13 +447,13 @@ fn run_whence<W: OsWorld>(
             }
 
             if let Some(sym) = state.interner.lookup(raw)
-                && state.functions.contains(sym)
+                && let Some(entry) = state.functions.get(sym)
             {
                 found = true;
                 if kind_only {
                     out.extend_from_slice(format!("{name_s}: function\n").as_bytes());
                 } else if csh || show_func {
-                    out.extend_from_slice(format!("{name_s} () {{\n\t# function\n}}\n").as_bytes());
+                    crate::vars::format::format_function_entry(raw, entry, tab_spaces, &mut out);
                 } else if verbose {
                     out.extend_from_slice(format!("{name_s} is a shell function\n").as_bytes());
                 } else {

@@ -24,6 +24,7 @@ impl ZshParser<'_, '_, '_, '_> {
                     body,
                     args: tail.args,
                     redirs: tail.redirs,
+                    traced: false,
                 },
                 lp.span,
             ));

@@ -63,6 +63,7 @@ pub struct ShellState {
     pub disabled_builtins: FxHashSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub extra_options: FxHashMap<SmallBytes, bool>,
+    pub xtrace_local: bool,
 }
 
 impl Default for ShellState {
@@ -114,6 +115,7 @@ impl ShellState {
             disabled_builtins: FxHashSet::default(),
             disabled_reswords: FxHashSet::default(),
             extra_options: FxHashMap::default(),
+            xtrace_local: false,
         }
     }
 

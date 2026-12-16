@@ -4,10 +4,9 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, expand_prompt};
 
 use crate::printf::run_printf;
-use crate::prompt::expand_prompt;
 use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
 
 /// `echo [-neE] [args...]`
@@ -191,7 +190,13 @@ pub(crate) fn builtin_print<W: OsWorld>(
         }
         pf_args.push(SmallBytes::from("--"));
         pf_args.push(fmt_val);
-        pf_args.extend_from_slice(&args[idx..]);
+        for arg in &args[idx..] {
+            if prompt_expand {
+                pf_args.push(expand_prompt(arg.as_bytes(), state, world));
+            } else {
+                pf_args.push(arg.clone());
+            }
+        }
         return run_printf(&pf_args, state, world, out_fd);
     }
 
@@ -221,7 +226,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
             expanded.extend_from_slice(item.as_bytes());
         } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
             if prompt_expand {
-                expand_prompt(&expanded, state, world, &mut out);
+                let p = expand_prompt(&expanded, state, world);
+                out.extend_from_slice(p.as_bytes());
             } else {
                 out.extend_from_slice(&expanded);
             }
@@ -229,7 +235,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
             break;
         }
         if prompt_expand {
-            expand_prompt(&expanded, state, world, &mut out);
+            let p = expand_prompt(&expanded, state, world);
+            out.extend_from_slice(p.as_bytes());
         } else {
             out.extend_from_slice(&expanded);
         }

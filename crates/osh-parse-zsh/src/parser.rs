@@ -609,6 +609,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                             attrs: FuncDefAttrs {
                                 sticky_emulation: None,
                                 has_trailing_redirs,
+                                traced: false,
                                 source_text,
                             },
                         },

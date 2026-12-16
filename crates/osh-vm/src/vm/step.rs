@@ -11,17 +11,17 @@ use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
-use crate::bytecode::{BytecodeChunk, Op, compile_hir};
-use crate::cond::eval_cond;
+use crate::bytecode::{BytecodeChunk, Op};
+use crate::cond::eval_cond_status;
 use crate::error::{ControlFlow, VmError};
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
-use crate::redir::{SavedFdFrame, apply_redirs};
+use crate::redir::apply_redirs;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
-use crate::vm::pipeline::{
-    exec_async, exec_pipeline, exec_subshell, negate_status, sub_unit_for_stmt,
+use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
+use crate::vm::step::special::{
+    exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, try_exec_special_simple_cmd,
 };
-use crate::vm::step::special::{run_arith_op, step_for_in_next, try_exec_special_simple_cmd};
 use crate::vm::unwind::{cleanup_finished_frame, read_try_block_error, set_try_block_error};
 use crate::vm::{ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm};
 
@@ -122,6 +122,8 @@ impl ShellVm {
                         func_id,
                         func_name,
                         func_dialect,
+                        func_traced,
+                        func_trace_local,
                         hir,
                         args,
                         saved_redirs,
@@ -136,6 +138,19 @@ impl ShellVm {
                             return Err(VmError::MaxCallDepth);
                         }
                         let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
+                        let prev_xtrace = state.get_zsh_option("xtrace").unwrap_or(false);
+                        let prev_local = state.xtrace_local;
+                        let saved_xtrace = if func_traced {
+                            let _ = state.set_zsh_option("xtrace", true);
+                            state.xtrace_local = func_trace_local;
+                            Some((prev_xtrace, prev_local))
+                        } else if prev_local {
+                            let _ = state.set_zsh_option("xtrace", false);
+                            state.xtrace_local = false;
+                            Some((prev_xtrace, prev_local))
+                        } else {
+                            None
+                        };
                         state.push_function_frame(func_name, func_dialect, args);
                         if func_dialect == DialectId::Zsh
                             && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
@@ -146,11 +161,10 @@ impl ShellVm {
                                 VarFlags::INTEGER,
                             );
                         }
-                        frames.push(CallFrame::new_function(
-                            fn_chunk,
-                            saved_redirs,
-                            has_temp_env,
-                        ));
+                        let mut call_frame =
+                            CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
+                        call_frame.saved_xtrace = saved_xtrace;
+                        frames.push(call_frame);
                         Ok(ControlFlow::Normal)
                     }
                 }
@@ -235,20 +249,16 @@ impl ShellVm {
                     host,
                     vm: self,
                 };
-                let matched = eval_cond(&mut ctx, unit, cond_id)?;
-                state.last_status = if matched {
-                    ExitStatus::SUCCESS
-                } else {
-                    ExitStatus::FAILURE
-                };
+                crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
+                state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
                 Ok(ControlFlow::Normal)
             }
             Op::DefFunc(stmt_id) => {
-                self.op_def_func(unit, stmt_id, state, world, builtins, host)?;
+                exec_def_func(self, unit, stmt_id, state, world, builtins, host)?;
                 Ok(ControlFlow::Normal)
             }
             Op::CallAnonFunc(stmt_id) => {
-                self.op_call_anon(frames, unit, stmt_id, state, world, builtins, host)?;
+                exec_call_anon(self, frames, unit, stmt_id, state, world, builtins, host)?;
                 Ok(ControlFlow::Normal)
             }
             Op::Jump(target) => {
@@ -505,108 +515,6 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
         }
-    }
-
-    fn op_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
-        &mut self,
-        unit: &Arc<osh_hir::HirUnit>,
-        stmt_id: osh_hir::StmtId,
-        state: &mut ShellState,
-        world: &mut W,
-        builtins: &mut B,
-        host: &mut dyn EvalHost<W>,
-    ) -> Result<(), VmError> {
-        let Some((Stmt::FuncDef { names, body, attrs }, span)) = unit.stmt(stmt_id) else {
-            return Ok(());
-        };
-        let dialect = attrs.sticky_emulation.unwrap_or(unit.dialect);
-        let mut fn_unit = (**unit).clone();
-        fn_unit.dialect = dialect;
-        fn_unit.set_root(*body);
-        let fn_hir = Arc::new(fn_unit);
-
-        let mut expanded_names = Vec::with_capacity(names.len());
-        {
-            let mut ctx = ExecCtx {
-                state,
-                world,
-                builtins,
-                host,
-                vm: self,
-            };
-            for &w in names {
-                expanded_names.push(expand_word_scalar(&mut ctx, unit, w)?);
-            }
-        }
-        let source_text: Option<Arc<str>> = attrs
-            .source_text
-            .as_ref()
-            .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
-        for name in expanded_names {
-            let sym = state.intern(name.as_bytes());
-            let _ = state.functions_mut().define(
-                sym,
-                dialect,
-                Arc::clone(&fn_hir),
-                *span,
-                source_text.clone(),
-            );
-            if state.current_source_file.is_some() || state.current_lineno > 0 {
-                let source_file = state.current_source_file.clone();
-                let source_line = state.current_lineno;
-                let _ = state
-                    .functions_mut()
-                    .set_source(sym, source_file, source_line);
-            }
-        }
-        state.last_status = ExitStatus::SUCCESS;
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "anonymous function dispatch needs frame stack and execution context"
-    )]
-    fn op_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
-        &mut self,
-        frames: &mut Vec<CallFrame>,
-        unit: &Arc<osh_hir::HirUnit>,
-        stmt_id: osh_hir::StmtId,
-        state: &mut ShellState,
-        world: &mut W,
-        builtins: &mut B,
-        host: &mut dyn EvalHost<W>,
-    ) -> Result<(), VmError> {
-        let Some((Stmt::AnonFunc { body, args, .. }, _)) = unit.stmt(stmt_id) else {
-            return Ok(());
-        };
-        let depth = frames.iter().filter(|f| f.is_function).count();
-        if depth >= state.max_call_depth as usize {
-            return Err(VmError::MaxCallDepth);
-        }
-        let mut expanded_args = Vec::with_capacity(args.len());
-        {
-            let mut ctx = ExecCtx {
-                state,
-                world,
-                builtins,
-                host,
-                vm: self,
-            };
-            for &w in args {
-                expanded_args.extend(expand_word_fields(&mut ctx, unit, w)?);
-            }
-        }
-        let anon_unit = sub_unit_for_stmt(unit, *body);
-        let anon_chunk = compile_hir(anon_unit)?;
-        let anon_sym = state.intern_str("(anon)");
-        state.push_function_frame(anon_sym, unit.dialect, expanded_args);
-        frames.push(CallFrame::new_function(
-            anon_chunk,
-            SavedFdFrame::new(),
-            false,
-        ));
-        Ok(())
     }
 
     #[expect(

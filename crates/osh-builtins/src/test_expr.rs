@@ -34,35 +34,48 @@ pub(crate) fn run_test<W: OsWorld>(
                 return Ok(ExitStatus::MISUSE);
             }
         },
-        3 => {
-            if is_binary_op(expr[1].as_bytes()) {
-                match eval_binary(
-                    expr[0].as_bytes(),
-                    expr[1].as_bytes(),
-                    expr[2].as_bytes(),
-                    world,
-                ) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        write_stderr(world, if bracket { "[" } else { "test" }, &msg);
-                        return Ok(ExitStatus::MISUSE);
-                    }
+        3 => match eval_three(
+            expr[0].as_bytes(),
+            expr[1].as_bytes(),
+            expr[2].as_bytes(),
+            world,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                return Ok(ExitStatus::MISUSE);
+            }
+        },
+        4 if expr[0].as_bytes() == b"!" => {
+            match eval_three(
+                expr[1].as_bytes(),
+                expr[2].as_bytes(),
+                expr[3].as_bytes(),
+                world,
+            ) {
+                Ok(v) => !v,
+                Err(msg) => {
+                    write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                    return Ok(ExitStatus::MISUSE);
                 }
-            } else if expr[0].as_bytes() == b"!" {
-                match eval_two(expr[1].as_bytes(), expr[2].as_bytes(), world) {
-                    Ok(v) => !v,
-                    Err(msg) => {
-                        write_stderr(world, if bracket { "[" } else { "test" }, &msg);
-                        return Ok(ExitStatus::MISUSE);
-                    }
-                }
-            } else if expr[0].as_bytes() == b"(" && expr[2].as_bytes() == b")" {
-                !expr[1].is_empty()
-            } else {
-                parse_and_eval(expr, world, bracket)?
             }
         }
-        _ => parse_and_eval(expr, world, bracket)?,
+        4 if expr[0].as_bytes() == b"(" && expr[3].as_bytes() == b")" => {
+            match eval_two(expr[1].as_bytes(), expr[2].as_bytes(), world) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                    return Ok(ExitStatus::MISUSE);
+                }
+            }
+        }
+        _ => match parse_and_eval(expr, world) {
+            Ok(v) => v,
+            Err(msg) => {
+                write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                return Ok(ExitStatus::MISUSE);
+            }
+        },
     };
 
     Ok(if matched {
@@ -72,31 +85,36 @@ pub(crate) fn run_test<W: OsWorld>(
     })
 }
 
-fn parse_and_eval<W: OsWorld>(
-    expr: &[SmallBytes],
-    world: &mut W,
-    bracket: bool,
-) -> Result<bool, VmError> {
+fn eval_three<W: OsWorld>(a: &[u8], b: &[u8], c: &[u8], world: &W) -> Result<bool, String> {
+    if is_binary_op(b) {
+        return eval_binary(a, b, c, world);
+    }
+    if b == b"-a" {
+        return Ok(!a.is_empty() && !c.is_empty());
+    }
+    if b == b"-o" {
+        return Ok(!a.is_empty() || !c.is_empty());
+    }
+    if a == b"!" {
+        return Ok(!eval_two(b, c, world)?);
+    }
+    if a == b"(" && c == b")" {
+        return Ok(!b.is_empty());
+    }
+    Err("too many arguments".to_owned())
+}
+
+fn parse_and_eval<W: OsWorld>(expr: &[SmallBytes], world: &mut W) -> Result<bool, String> {
     let mut parser = TestParser {
         args: expr,
         pos: 0,
         world,
     };
-    match parser.parse_or() {
-        Ok(val) if parser.pos == expr.len() => Ok(val),
-        Ok(_) => {
-            write_stderr(
-                parser.world,
-                if bracket { "[" } else { "test" },
-                "too many arguments",
-            );
-            Ok(false)
-        }
-        Err(msg) => {
-            write_stderr(parser.world, if bracket { "[" } else { "test" }, &msg);
-            Ok(false)
-        }
+    let val = parser.parse_or()?;
+    if parser.pos != expr.len() {
+        return Err("too many arguments".to_owned());
     }
+    Ok(val)
 }
 
 struct TestParser<'a, W: OsWorld> {
@@ -136,8 +154,12 @@ impl<W: OsWorld> TestParser<'_, W> {
 
     fn parse_not(&mut self) -> Result<bool, String> {
         if self.peek() == Some(b"!") {
-            self.pos += 1;
-            return Ok(!self.parse_not()?);
+            let next = self.peek_at(1);
+            if !matches!(next, None | Some(b"-a" | b"-o" | b")")) && !next.is_some_and(is_binary_op)
+            {
+                self.pos += 1;
+                return Ok(!self.parse_not()?);
+            }
         }
         self.parse_primary()
     }

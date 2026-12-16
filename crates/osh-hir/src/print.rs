@@ -218,7 +218,9 @@ impl Printer<'_> {
                 self.stmt(*body);
                 self.out.push(')');
             }
-            Stmt::AnonFunc { body, args, redirs } => {
+            Stmt::AnonFunc {
+                body, args, redirs, ..
+            } => {
                 self.out.push_str("(anonfunc ");
                 self.stmt(*body);
                 for &arg in args {

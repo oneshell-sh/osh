@@ -21,6 +21,9 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     let mut spec = AutoloadSpec::default();
     let mut names_only = false;
     let mut pattern_mode = false;
+    let mut copy_mode = false;
+    let mut set_trace_t: Option<bool> = None;
+    let mut set_trace_cap_t: Option<bool> = None;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -38,7 +41,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
             break;
         }
         let is_plus = b[0] == b'+';
-        if is_plus {
+        if is_plus && !b[1..].iter().any(|c| matches!(c, b't' | b'T')) {
             names_only = true;
         }
         for &c in &b[1..] {
@@ -51,7 +54,10 @@ pub(crate) fn builtin_functions<W: OsWorld>(
                 b'z' => spec.zsh_style = !is_plus,
                 b'k' => spec.ksh_style = !is_plus,
                 b'm' => pattern_mode = true,
-                b't' | b'T' | b'w' | b'X' | b'x' | b'M' | b'c' | b's' | b'W' => {}
+                b'c' => copy_mode = !is_plus,
+                b't' => set_trace_t = Some(!is_plus),
+                b'T' => set_trace_cap_t = Some(!is_plus),
+                b'w' | b'X' | b'x' | b'M' | b's' | b'W' => {}
                 _ => {
                     write_stderr(
                         world,
@@ -66,6 +72,17 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     }
 
     let rest = &args[idx..];
+    if copy_mode {
+        return crate::vars::format::copy_function_entry(rest, state, world);
+    }
+    if (set_trace_t.is_some() || set_trace_cap_t.is_some()) && !rest.is_empty() && !pattern_mode {
+        return crate::vars::format::apply_function_trace_flags(
+            rest,
+            set_trace_t,
+            set_trace_cap_t,
+            state,
+        );
+    }
     if autoload_flag && !rest.is_empty() && !names_only && !pattern_mode {
         for name in rest {
             let sym = state.intern(name.as_bytes());
@@ -124,10 +141,15 @@ pub(crate) fn builtin_functions<W: OsWorld>(
             out.push(b'\n');
             continue;
         }
-        out.extend_from_slice(name);
         if is_auto {
+            out.extend_from_slice(name);
             out.extend_from_slice(b" () {\n\t# undefined\n\tbuiltin autoload -X\n}\n");
+        } else if let Some(sym) = state.interner.lookup(name)
+            && let Some(entry) = state.functions.get(sym)
+        {
+            crate::vars::format::format_function_entry(name, entry, None, &mut out);
         } else {
+            out.extend_from_slice(name);
             out.extend_from_slice(b" () {\n\t# function\n}\n");
         }
     }

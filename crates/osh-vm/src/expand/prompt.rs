@@ -79,26 +79,48 @@ fn expand_prompt_into(input: &[u8], state: &ShellState, world: &dyn OsWorld, out
             }
             b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
             b'#' => out.push(if world.euid() == 0 { b'#' } else { b'%' }),
+            b'h' | b'!' => out.extend_from_slice(state.history.len().to_string().as_bytes()),
+            b'_' => {}
             b'L' => out.extend_from_slice(resolve_shlvl(state).to_string().as_bytes()),
-            b'B' => emit_sgr(state.interactive, b"\x1b[1m", out),
-            b'b' => emit_sgr(state.interactive, b"\x1b[22m", out),
-            b'U' => emit_sgr(state.interactive, b"\x1b[4m", out),
-            b'u' => emit_sgr(state.interactive, b"\x1b[24m", out),
-            b'S' => emit_sgr(state.interactive, b"\x1b[7m", out),
-            b's' => emit_sgr(state.interactive, b"\x1b[27m", out),
-            b'f' => emit_sgr(state.interactive, b"\x1b[39m", out),
-            b'k' => emit_sgr(state.interactive, b"\x1b[49m", out),
+            b'B' => emit_sgr(term_supports_sgr(state), b"\x1b[1m", out),
+            b'b' => emit_sgr(term_supports_sgr(state), b"\x1b[0m", out),
+            b'U' => emit_sgr(term_supports_sgr(state), b"\x1b[4m", out),
+            b'u' => emit_sgr(term_supports_sgr(state), b"\x1b[24m", out),
+            b'S' => emit_sgr(term_supports_sgr(state), b"\x1b[7m", out),
+            b's' => emit_sgr(term_supports_sgr(state), b"\x1b[27m", out),
+            b'f' => out.extend_from_slice(b"\x1b[39m"),
+            b'k' => out.extend_from_slice(b"\x1b[49m"),
             b'F' | b'K' => {
                 let is_bg = code == b'K';
                 let color_arg = parse_braced_arg(input, &mut i);
-                if state.interactive {
-                    if let Some(arg) = color_arg {
-                        emit_color_sgr(arg, is_bg, out);
-                    } else if let Some(n) = num {
-                        let s = n.to_string();
-                        emit_color_sgr(s.as_bytes(), is_bg, out);
-                    }
+                if let Some(arg) = color_arg {
+                    emit_color_sgr(arg, is_bg, out);
+                } else if let Some(n) = num {
+                    let s = n.to_string();
+                    emit_color_sgr(s.as_bytes(), is_bg, out);
+                } else {
+                    emit_color_sgr(b"default", is_bg, out);
                 }
+            }
+            b'<' | b'>' => {
+                let trunc_left = code == b'<';
+                expand_truncation(
+                    input,
+                    &mut i,
+                    num.unwrap_or(0),
+                    trunc_left,
+                    state,
+                    world,
+                    out,
+                );
+            }
+            b'w' | b'W' | b'D' | b'T' | b't' | b'*' => {
+                let fmt_arg = if code == b'D' {
+                    parse_braced_arg(input, &mut i)
+                } else {
+                    None
+                };
+                emit_prompt_date(code, fmt_arg, out);
             }
             b'{' => {
                 // Literal escape sequence `% {... %}` terminated by `%} `.
@@ -148,8 +170,23 @@ fn parse_braced_arg<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(&input[start..start + rel_end])
 }
 
-fn emit_sgr(interactive: bool, seq: &[u8], out: &mut Vec<u8>) {
-    if interactive {
+fn term_supports_sgr(state: &ShellState) -> bool {
+    let Some(sym) = state.interner.lookup(b"TERM") else {
+        return false;
+    };
+    let Some(slot) = state.scopes.get(sym, state.policy.scope_mode) else {
+        return false;
+    };
+    let Some(ref val) = slot.value else {
+        return false;
+    };
+    let term = val.to_scalar_bytes(b' ');
+    let tb = term.as_bytes();
+    !tb.is_empty() && tb != b"dumb" && tb != b"unknown"
+}
+
+fn emit_sgr(enabled: bool, seq: &[u8], out: &mut Vec<u8>) {
+    if enabled {
         out.extend_from_slice(seq);
     }
 }
@@ -198,7 +235,193 @@ fn emit_color_sgr(arg: &[u8], is_bg: bool, out: &mut Vec<u8>) {
         } else {
             out.extend_from_slice(format!("\x1b[{ext_code};5;{n}m").as_bytes());
         }
+        return;
     }
+    // Unrecognized color strings emit the default color reset sequence (Zsh workers/44029).
+    out.extend_from_slice(format!("\x1b[{default_code}m").as_bytes());
+}
+
+fn expand_truncation(
+    input: &[u8],
+    pos: &mut usize,
+    width: i32,
+    trunc_left: bool,
+    state: &ShellState,
+    world: &dyn OsWorld,
+    out: &mut Vec<u8>,
+) {
+    let delim = if trunc_left { b'<' } else { b'>' };
+    let str_start = *pos;
+    let Some(rel_end) = input[str_start..].iter().position(|&b| b == delim) else {
+        return;
+    };
+    let trunc_str = &input[str_start..str_start + rel_end];
+    *pos = str_start + rel_end + 1;
+    if width <= 0 {
+        return;
+    }
+    let max_len = width as usize;
+    // Collect content until closing `%<<` / `%>>` or another `%N<` / `%N>` truncation or end.
+    let content_start = *pos;
+    let mut content_end = input.len();
+    let mut scan = *pos;
+    while scan < input.len() {
+        if input[scan] == b'%' {
+            let mut p = scan + 1;
+            let has_num = parse_optional_number(input, &mut p).is_some();
+            if let Some(&c) = input.get(p) {
+                if (c == b'<' || c == b'>') && !has_num && input.get(p + 1) == Some(&c) {
+                    content_end = scan;
+                    *pos = p + 2;
+                    break;
+                }
+                if (c == b'<' || c == b'>') && has_num {
+                    content_end = scan;
+                    *pos = scan;
+                    break;
+                }
+                scan = p + 1;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+    if content_end == input.len() {
+        *pos = input.len();
+    }
+    let mut expanded = Vec::new();
+    expand_prompt_into(
+        &input[content_start..content_end],
+        state,
+        world,
+        &mut expanded,
+    );
+    let mut tstr = Vec::new();
+    expand_prompt_into(trunc_str, state, world, &mut tstr);
+    if expanded.len() <= max_len {
+        out.extend_from_slice(&expanded);
+    } else if tstr.len() >= max_len {
+        out.extend_from_slice(&tstr);
+    } else {
+        let keep = max_len - tstr.len();
+        if trunc_left {
+            out.extend_from_slice(&tstr);
+            out.extend_from_slice(&expanded[expanded.len() - keep..]);
+        } else {
+            out.extend_from_slice(&expanded[..keep]);
+            out.extend_from_slice(&tstr);
+        }
+    }
+}
+
+fn emit_prompt_date(code: u8, fmt_arg: Option<&[u8]>, out: &mut Vec<u8>) {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let nsecs = dur.subsec_nanos();
+    let (year, month, day, wday, hour, min, sec) = civil_from_unix(secs);
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let wname = WDAYS[(wday % 7) as usize];
+    match code {
+        b'w' => out.extend_from_slice(format!("{wname} {day:2}").as_bytes()),
+        b'W' => out.extend_from_slice(format!("{month:02}/{day:02}/{:02}", year % 100).as_bytes()),
+        b'D' => {
+            if let Some(fmt) = fmt_arg {
+                format_strftime_prompt(fmt, year, month, day, wname, hour, min, sec, nsecs, out);
+            } else {
+                out.extend_from_slice(format!("{:02}-{month:02}-{day:02}", year % 100).as_bytes());
+            }
+        }
+        b'T' => out.extend_from_slice(format!("{hour:02}:{min:02}").as_bytes()),
+        b'*' => out.extend_from_slice(format!("{hour:02}:{min:02}:{sec:02}").as_bytes()),
+        b't' => {
+            let h12 = match hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            let ampm = if hour < 12 { "AM" } else { "PM" };
+            out.extend_from_slice(format!("{h12}:{min:02}{ampm}").as_bytes());
+        }
+        _ => {}
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "pure date/time field formatter")]
+fn format_strftime_prompt(
+    fmt: &[u8],
+    year: i64,
+    month: u32,
+    day: u32,
+    wname: &str,
+    hour: u32,
+    min: u32,
+    sec: u32,
+    nsecs: u32,
+    out: &mut Vec<u8>,
+) {
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' || i + 1 >= fmt.len() {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let width_start = i;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            i += 1;
+        }
+        let width: Option<usize> = (i > width_start)
+            .then(|| std::str::from_utf8(&fmt[width_start..i]).ok()?.parse().ok())
+            .flatten();
+        if i >= fmt.len() {
+            break;
+        }
+        match fmt[i] {
+            b'%' => out.push(b'%'),
+            b'Y' => out.extend_from_slice(format!("{year:04}").as_bytes()),
+            b'y' => out.extend_from_slice(format!("{:02}", year % 100).as_bytes()),
+            b'm' => out.extend_from_slice(format!("{month:02}").as_bytes()),
+            b'd' => out.extend_from_slice(format!("{day:02}").as_bytes()),
+            b'e' => out.extend_from_slice(format!("{day:2}").as_bytes()),
+            b'a' => out.extend_from_slice(wname.as_bytes()),
+            b'H' => out.extend_from_slice(format!("{hour:02}").as_bytes()),
+            b'M' => out.extend_from_slice(format!("{min:02}").as_bytes()),
+            b'S' => out.extend_from_slice(format!("{sec:02}").as_bytes()),
+            b'N' | b'.' => {
+                let full = format!("{nsecs:09}");
+                let take = width.unwrap_or(9).min(9);
+                out.extend_from_slice(&full.as_bytes()[..take]);
+            }
+            other => {
+                out.push(b'%');
+                out.push(other);
+            }
+        }
+        i += 1;
+    }
+}
+
+fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let wday = (days + 4).rem_euclid(7) as u32;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d, wday, hour, min, sec)
 }
 
 fn expand_ternary(
@@ -381,6 +604,29 @@ fn resolve_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
 fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     let cwd = resolve_cwd(state, world);
     let cwd_bytes = cwd.as_bytes();
+    // Check `hash -d` named directories (longest matching prefix wins).
+    let mut best_named: Option<(&[u8], usize)> = None;
+    for (name, dir) in &state.named_dirs {
+        let db = dir.as_bytes();
+        if db.is_empty() || db == b"/" {
+            continue;
+        }
+        let matches = cwd_bytes == db
+            || cwd_bytes
+                .strip_prefix(db)
+                .is_some_and(|rest| rest.starts_with(b"/"));
+        if matches && best_named.is_none_or(|(_, len)| db.len() > len) {
+            best_named = Some((name.as_bytes(), db.len()));
+        }
+    }
+    if let Some((name, prefix_len)) = best_named {
+        let rest = &cwd_bytes[prefix_len..];
+        let mut out = Vec::with_capacity(1 + name.len() + rest.len());
+        out.push(b'~');
+        out.extend_from_slice(name);
+        out.extend_from_slice(rest);
+        return SmallBytes::from(out);
+    }
     if let Some(sym) = state.interner.lookup(b"HOME")
         && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
         && let Some(ref val) = slot.value

@@ -151,6 +151,10 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
     if frame.is_function {
         let _ = state.pop_function_frame();
     }
+    if let Some((prev_xtrace, prev_local)) = frame.saved_xtrace {
+        let _ = state.set_zsh_option("xtrace", prev_xtrace);
+        state.xtrace_local = prev_local;
+    }
     if frame.caller_temp_env_on_return {
         let _ = state.scopes.pop_frame();
     }

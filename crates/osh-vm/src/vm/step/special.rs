@@ -1,19 +1,22 @@
 //! Special simple-command handling (`exec` permanent redirs/`-a`/`-c`/`-l`, Zsh `NULLCMD`/`READNULLCMD`, and `XTRACE`).
 
+use std::sync::Arc;
+
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt, StmtId, WordId, WordPart};
-use osh_state::{ScopeFrame, ScopeKind};
+use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec};
 use smallvec::SmallVec;
 
+use crate::bytecode::compile_hir;
 use crate::error::VmError;
-use crate::expand::expand_word_fields;
-use crate::redir::{apply_redirs, write_all_fd};
-use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
+use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
+use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
 use crate::vm::exec::resolve_command_path;
-use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::pipeline::{sub_unit_for_stmt, wait_for_exit_status};
+use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 fn is_literal_exec_word(unit: &HirUnit, wid: WordId) -> bool {
     let Some((word, _)) = unit.word(wid) else {
@@ -380,5 +383,142 @@ pub(crate) fn step_for_in_next(
         }
         None => frame.pc = exit_pc as usize,
     }
+    Ok(())
+}
+
+/// Executes `Op::DefFunc`, preserving per-function tracing flags on self-redefinition.
+pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
+    vm: &mut ShellVm,
+    unit: &Arc<HirUnit>,
+    stmt_id: StmtId,
+    state: &mut ShellState,
+    world: &mut W,
+    builtins: &mut B,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    let Some((Stmt::FuncDef { names, body, attrs }, span)) = unit.stmt(stmt_id) else {
+        return Ok(());
+    };
+    let dialect = attrs.sticky_emulation.unwrap_or(unit.dialect);
+    let mut fn_unit = (**unit).clone();
+    fn_unit.dialect = dialect;
+    fn_unit.set_root(*body);
+    let fn_hir = Arc::new(fn_unit);
+
+    let mut expanded_names = Vec::with_capacity(names.len());
+    {
+        let mut ctx = ExecCtx {
+            state,
+            world,
+            builtins,
+            host,
+            vm,
+        };
+        for &w in names {
+            expanded_names.push(expand_word_scalar(&mut ctx, unit, w)?);
+        }
+    }
+    let source_text: Option<Arc<str>> = attrs
+        .source_text
+        .as_ref()
+        .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
+    for name in expanded_names {
+        let sym = state.intern(name.as_bytes());
+        let prev_trace = state
+            .functions
+            .get(sym)
+            .filter(|_| {
+                state.scopes.frames.iter().any(
+                    |f| matches!(f.kind, ScopeKind::Function { name: active, .. } if active == sym),
+                )
+            })
+            .map(|e| (e.traced, e.trace_local));
+        let _ = state.functions_mut().define(
+            sym,
+            dialect,
+            Arc::clone(&fn_hir),
+            *span,
+            source_text.clone(),
+        );
+        if attrs.traced {
+            let _ = state.functions_mut().set_trace(sym, true, true);
+        } else if let Some((t, tl)) = prev_trace
+            && t
+        {
+            let _ = state.functions_mut().set_trace(sym, t, tl);
+        }
+        if state.current_source_file.is_some() || state.current_lineno > 0 {
+            let source_file = state.current_source_file.clone();
+            let source_line = state.current_lineno;
+            let _ = state
+                .functions_mut()
+                .set_source(sym, source_file, source_line);
+        }
+    }
+    state.last_status = ExitStatus::SUCCESS;
+    Ok(())
+}
+
+/// Executes `Op::CallAnonFunc`, pushing a heap call frame with optional `function -T` tracing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "anonymous function dispatch needs frame stack and execution context"
+)]
+pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
+    vm: &mut ShellVm,
+    frames: &mut Vec<CallFrame>,
+    unit: &Arc<HirUnit>,
+    stmt_id: StmtId,
+    state: &mut ShellState,
+    world: &mut W,
+    builtins: &mut B,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    let Some((
+        Stmt::AnonFunc {
+            body, args, traced, ..
+        },
+        _,
+    )) = unit.stmt(stmt_id)
+    else {
+        return Ok(());
+    };
+    let anon_traced = *traced;
+    let depth = frames.iter().filter(|f| f.is_function).count();
+    if depth >= state.max_call_depth as usize {
+        return Err(VmError::MaxCallDepth);
+    }
+    let mut expanded_args = Vec::with_capacity(args.len());
+    {
+        let mut ctx = ExecCtx {
+            state,
+            world,
+            builtins,
+            host,
+            vm,
+        };
+        for &w in args {
+            expanded_args.extend(expand_word_fields(&mut ctx, unit, w)?);
+        }
+    }
+    crate::vm::xtrace::emit_xtrace_line(state, world, b"'(anon)'");
+    let saved_xtrace = if anon_traced {
+        let prev = (
+            state.get_zsh_option("xtrace").unwrap_or(false),
+            state.xtrace_local,
+        );
+        let _ = state.set_zsh_option("xtrace", true);
+        state.xtrace_local = true;
+        Some(prev)
+    } else {
+        None
+    };
+    let anon_unit = sub_unit_for_stmt(unit, *body);
+    let anon_chunk = compile_hir(anon_unit)?;
+    let anon_sym = state.intern_str("(anon)");
+    state.push_function_frame(anon_sym, unit.dialect, expanded_args);
+    let mut call_frame = CallFrame::new_function(anon_chunk, SavedFdFrame::new(), false);
+    call_frame.saved_xtrace = saved_xtrace;
+    frames.push(call_frame);
     Ok(())
 }
