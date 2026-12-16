@@ -70,7 +70,9 @@ impl HirUnit {
         if self.source_line_base == 0 {
             return None;
         }
-        let src = self.source.as_deref()?;
+        let Some(src) = self.source.as_deref() else {
+            return Some(self.source_line_base);
+        };
         let rel = offset.saturating_sub(self.source_byte_base) as usize;
         let end = rel.min(src.len());
         let newlines = src[..end].iter().filter(|&&b| b == b'\n').count();
@@ -360,6 +362,7 @@ pub enum RedirKind {
     },
     HereDoc {
         strip_tabs: bool,
+        delimiter: SmallBytes,
         body: HereDocBody,
     },
     HereString(WordId),

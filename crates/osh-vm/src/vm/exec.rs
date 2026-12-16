@@ -145,7 +145,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         argv.extend(fields);
         if was_empty
             && !argv.is_empty()
-            && dialect == DialectId::Zsh
+            && (dialect == DialectId::Zsh || ctx.state.syntax.ksh_typeset)
             && is_zsh_decl_builtin(argv[0].as_bytes())
             && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
         {
@@ -330,9 +330,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::FAILURE;
         return Err(VmError::Exit(ExitStatus::FAILURE));
     }
+    let decl_resword_active = is_zsh_decl_builtin(argv[0].as_bytes())
+        && !ctx.state.disabled_reswords.contains(argv[0].as_bytes());
     if ctx.builtins.is_builtin(argv[0].as_bytes(), dialect)
         && ctx.state.modules.is_builtin_enabled(argv[0].as_bytes())
-        && !ctx.state.disabled_builtins.contains(argv[0].as_bytes())
+        && (decl_resword_active || !ctx.state.disabled_builtins.contains(argv[0].as_bytes()))
     {
         let temp_env = !cmd.assigns.is_empty() && !is_posix_special;
         if temp_env {
@@ -387,7 +389,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                         if let Some(sym) = ctx.state.interner.lookup(base)
                             && ctx.state.autoloads.contains(sym)
                         {
-                            ctx.vm.autoload_sticky.insert(sym, sticky_clone.clone());
+                            ctx.state
+                                .autoloads
+                                .set_sticky_emulation(sym, Some(Box::new(sticky_clone.clone())));
                         }
                     }
                 }

@@ -96,6 +96,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
             fd: RedirFd::Default,
             kind: RedirKind::HereDoc {
                 strip_tabs: true,
+                delimiter: SmallBytes::from("EOF"),
                 body: HereDocBody::Literal(SmallBytes::from("\thello\n\t\tworld\n")),
             },
         },

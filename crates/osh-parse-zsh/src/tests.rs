@@ -239,7 +239,8 @@ fn parses_heredocs_fifo_quoted_and_expanded() {
         r0.kind,
         RedirKind::HereDoc {
             strip_tabs: false,
-            body: HereDocBody::Expanded(_)
+            body: HereDocBody::Expanded(_),
+            ..
         }
     ));
     let r1 = &unit.redir(cmd.redirs[1]).unwrap().0;
@@ -247,6 +248,7 @@ fn parses_heredocs_fifo_quoted_and_expanded() {
         r1.kind,
         RedirKind::HereDoc {
             strip_tabs: true,
+            delimiter: SmallBytes::from("END"),
             body: HereDocBody::Literal(SmallBytes::from("literal $not_expanded\n")),
         }
     );

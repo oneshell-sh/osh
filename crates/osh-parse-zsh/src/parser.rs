@@ -179,6 +179,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             if let Some((redir, _)) = self.unit.redirs.get_mut(pending.redir_id.index()) {
                 redir.kind = RedirKind::HereDoc {
                     strip_tabs: pending.strip_tabs,
+                    delimiter: pending.delimiter.clone(),
                     body,
                 };
             }
@@ -522,7 +523,10 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 redirs.push(r);
                 continue;
             }
-            if self.brace_depth > 0 && self.peek(cmd_pos)?.is_keyword(b"}") {
+            if self.brace_depth > 0
+                && (!self.lexer.view().options.ignore_braces || cmd_pos)
+                && self.peek(cmd_pos)?.is_keyword(b"}")
+            {
                 break;
             }
             match self.peek(cmd_pos)?.kind {
@@ -542,13 +546,23 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         continue;
                     }
                     if args.is_empty() && !tok.quoted {
-                        decl_scope = decl_builtin_base_scope(raw.as_bytes());
-                        decl_is_local = matches!(
-                            raw.as_bytes(),
-                            b"local" | b"private" | b"typeset" | b"declare"
-                        );
-                        decl_is_readonly = raw.as_bytes() == b"readonly";
-                        if matches!(raw.as_bytes(), b"readonly" | b"export") {
+                        let resword_disabled = self
+                            .lexer
+                            .view()
+                            .aliases
+                            .is_resword_disabled(raw.as_bytes());
+                        decl_scope = if resword_disabled {
+                            None
+                        } else {
+                            decl_builtin_base_scope(raw.as_bytes())
+                        };
+                        decl_is_local = !resword_disabled
+                            && matches!(
+                                raw.as_bytes(),
+                                b"local" | b"private" | b"typeset" | b"declare"
+                            );
+                        decl_is_readonly = !resword_disabled && raw.as_bytes() == b"readonly";
+                        if !resword_disabled && matches!(raw.as_bytes(), b"readonly" | b"export") {
                             decl_needs_predeclare = true;
                         }
                     } else if let Some(scope) = decl_scope.as_mut() {

@@ -113,7 +113,12 @@ pub(crate) fn parse_int_arg(bytes: &[u8]) -> Option<i64> {
 /// Decodes Zsh/POSIX backslash escapes into `out`.
 ///
 /// Returns `true` if `\c` was encountered (meaning all further output must stop).
-pub(crate) fn unescape_bytes(input: &[u8], out: &mut Vec<u8>, allow_bare_octal: bool) -> bool {
+pub(crate) fn unescape_bytes(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    allow_bare_octal: bool,
+    strip_unknown_bs: bool,
+) -> bool {
     let mut i = 0;
     while i < input.len() {
         if input[i] != b'\\' || i + 1 >= input.len() {
@@ -234,7 +239,9 @@ pub(crate) fn unescape_bytes(input: &[u8], out: &mut Vec<u8>, allow_bare_octal: 
                 }
             }
             other => {
-                out.push(b'\\');
+                if !strip_unknown_bs {
+                    out.push(b'\\');
+                }
                 out.push(other);
                 i += 1;
             }

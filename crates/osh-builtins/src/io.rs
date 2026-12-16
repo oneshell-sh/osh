@@ -58,7 +58,7 @@ pub(crate) fn builtin_echo<W: OsWorld>(
             out.push(b' ');
         }
         if interpret_escapes {
-            if unescape_bytes(arg.as_bytes(), &mut out, true) {
+            if unescape_bytes(arg.as_bytes(), &mut out, true, false) {
                 stopped = true;
                 break;
             }
@@ -330,7 +330,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             let mut expanded = Vec::with_capacity(item.len());
             if raw {
                 expanded.extend_from_slice(item.as_bytes());
-            } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
+            } else if unescape_bytes(item.as_bytes(), &mut expanded, true, true) {
                 stopped = true;
             }
             if prompt_expand {
@@ -353,7 +353,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             let mut expanded = Vec::with_capacity(item.len());
             if raw {
                 expanded.extend_from_slice(item.as_bytes());
-            } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
+            } else if unescape_bytes(item.as_bytes(), &mut expanded, true, true) {
                 if prompt_expand {
                     let p = expand_print_prompt(&expanded, state, world, host)?;
                     out.extend_from_slice(p.as_bytes());

@@ -488,11 +488,25 @@ fn exec_cmd_subst_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(strip_trailing_newlines(raw));
     }
 
-    if let Some(fast) = crate::vm::cmd_subst_fast::try_exec_cmd_subst_fast(ctx, unit, body)? {
+    let reparse_src = if mode != CmdSubstMode::NoFork
+        && crate::vm::cmd_subst_fast::cmd_subst_needs_alias_reparse(unit, body, ctx.state)
+    {
+        Some(osh_hir::zsh_text::format_zsh_stmt_structural(
+            unit,
+            body,
+            &ctx.state.interner,
+        ))
+    } else {
+        None
+    };
+
+    if reparse_src.is_none()
+        && let Some(fast) = crate::vm::cmd_subst_fast::try_exec_cmd_subst_fast(ctx, unit, body)?
+    {
         return Ok(fast);
     }
 
-    let raw = exec_cmd_subst_raw(ctx, unit, body)?;
+    let raw = exec_cmd_subst_raw(ctx, unit, body, reparse_src.as_deref())?;
     Ok(strip_trailing_newlines(raw))
 }
 
@@ -501,6 +515,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     body: StmtId,
+    reparse_src: Option<&[u8]>,
 ) -> Result<Vec<u8>, VmError> {
     let (rfd, wfd) = ctx.world.pipe_cloexec()?;
     match ctx.world.fork_subshell() {
@@ -512,7 +527,13 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(rfd);
             let _ = ctx.world.dup2(wfd, Fd::STDOUT);
             let _ = ctx.world.close_fd(wfd);
-            let st = match ctx.exec_substatement_in_current_shell(unit, body) {
+            let run_res = if let Some(src) = reparse_src {
+                let dialect = ctx.state.policy.dialect;
+                ctx.host.eval_bytes(ctx.state, ctx.world, dialect, src)
+            } else {
+                ctx.exec_substatement_in_current_shell(unit, body)
+            };
+            let st = match run_res {
                 Ok(st) => st,
                 Err(
                     VmError::Exit(st)
@@ -542,7 +563,14 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             saved.save_fd(ctx.world, Fd::STDOUT)?;
             ctx.world.dup2(wfd, Fd::STDOUT)?;
             let _ = ctx.world.close_fd(wfd);
-            let run_res = ctx.exec_substatement_isolated(unit, body);
+            let run_res = if let Some(src) = reparse_src {
+                let mut child = ctx.state.fork_logical();
+                child.reset_subshell_exit_traps();
+                let dialect = child.policy.dialect;
+                ctx.host.eval_bytes(&mut child, ctx.world, dialect, src)
+            } else {
+                ctx.exec_substatement_isolated(unit, body)
+            };
             let _ = saved.restore(ctx.world);
             let raw = read_all_fd(ctx.world, rfd);
             let _ = ctx.world.close_fd(rfd);
@@ -575,7 +603,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<SmallBytes, VmError> {
     match dir {
         ProcSubstDir::TempFile => {
-            let data = exec_cmd_subst_raw(ctx, unit, body)?;
+            let data = exec_cmd_subst_raw(ctx, unit, body, None)?;
             let path_str = format!(
                 "/tmp/osh-psub-{}-{}",
                 ctx.world.pid().0,

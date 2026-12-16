@@ -17,6 +17,54 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     brace: &BraceExpr,
 ) -> Result<WordFragment, VmError> {
+    if ctx.state.syntax.ignore_braces {
+        let mut lit = Vec::new();
+        lit.push(b'{');
+        match brace {
+            BraceExpr::Alternation(words) => {
+                for (i, &wid) in words.iter().enumerate() {
+                    if i > 0 {
+                        lit.push(b',');
+                    }
+                    let s = expand_word_scalar(ctx, unit, wid)?;
+                    lit.extend_from_slice(s.as_bytes());
+                }
+            }
+            BraceExpr::IntSeq {
+                start,
+                end,
+                step,
+                pad_width,
+            } => {
+                let w = *pad_width as usize;
+                if w > 0 {
+                    lit.extend_from_slice(format!("{start:0w$}..{end:0w$}").as_bytes());
+                } else {
+                    lit.extend_from_slice(format!("{start}..{end}").as_bytes());
+                }
+                if let Some(st) = step {
+                    lit.extend_from_slice(format!("..{st}").as_bytes());
+                }
+            }
+            BraceExpr::CharSeq { start, end, step } => {
+                lit.extend_from_slice(format!("{start}..{end}").as_bytes());
+                if let Some(st) = step {
+                    lit.extend_from_slice(format!("..{st}").as_bytes());
+                }
+            }
+            BraceExpr::Ccl(wid) => {
+                let s = expand_word_scalar(ctx, unit, *wid)?;
+                lit.extend_from_slice(s.as_bytes());
+            }
+        }
+        lit.push(b'}');
+        return Ok(WordFragment::Single(vec![Segment {
+            bytes: SmallBytes::from(lit),
+            quoted: false,
+            split_eligible: false,
+            glob_eligible: false,
+        }]));
+    }
     let mut items: Vec<Vec<Segment>> = Vec::new();
     match brace {
         BraceExpr::Alternation(words) => {

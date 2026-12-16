@@ -504,10 +504,12 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .iter()
                 .filter_map(|(&k, entry)| {
                     let kname = ctx.state.interner.try_resolve(k)?;
-                    let body = entry
-                        .source_text
-                        .as_deref()
-                        .map_or_else(|| SmallBytes::from("builtin"), SmallBytes::from);
+                    let body = SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
+                        &entry.hir,
+                        entry.hir.root,
+                        &ctx.state.interner,
+                        b"\t",
+                    ));
                     Some((SmallBytes::from_slice(kname), body))
                 })
                 .collect();
@@ -653,12 +655,12 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             .lookup(k)
             .and_then(|s| {
                 if let Some(entry) = ctx.state.functions.get(s) {
-                    Some(
-                        entry
-                            .source_text
-                            .as_deref()
-                            .map_or_else(|| SmallBytes::from("builtin"), SmallBytes::from),
-                    )
+                    Some(SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
+                        &entry.hir,
+                        entry.hir.root,
+                        &ctx.state.interner,
+                        b"\t",
+                    )))
                 } else {
                     ctx.state.autoloads.get(s).map(format_autoload_body)
                 }

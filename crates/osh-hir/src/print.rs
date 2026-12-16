@@ -445,7 +445,9 @@ impl Printer<'_> {
                 let _ = write!(self.out, "both(append={append},clobber={clobber}) ");
                 self.word(*target);
             }
-            RedirKind::HereDoc { strip_tabs, body } => {
+            RedirKind::HereDoc {
+                strip_tabs, body, ..
+            } => {
                 let _ = write!(self.out, "heredoc(strip={strip_tabs}) ");
                 match body {
                     HereDocBody::Literal(b) => self.bytes(b.as_bytes()),

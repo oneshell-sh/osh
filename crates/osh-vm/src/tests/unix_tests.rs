@@ -265,6 +265,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
             fd: RedirFd::Default,
             kind: RedirKind::HereDoc {
                 strip_tabs: false,
+                delimiter: SmallBytes::from("EOF"),
                 body: HereDocBody::Literal(SmallBytes::from("unix-heredoc-ok\n")),
             },
         },

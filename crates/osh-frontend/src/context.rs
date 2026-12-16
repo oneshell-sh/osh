@@ -23,6 +23,12 @@ pub trait AliasLookup {
 
     /// Monotonic fingerprint invalidated whenever alias definitions change.
     fn fingerprint(&self) -> u64;
+
+    /// Returns `true` when reserved word `name` has been disabled via `disable -r`.
+    #[inline]
+    fn is_resword_disabled(&self, _name: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Empty [`AliasLookup`] implementation with zero aliases defined.

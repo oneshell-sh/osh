@@ -193,10 +193,16 @@ impl ShellVm {
                             );
                         }
                         let prev_lineno = state.current_lineno;
+                        let saved_source_file = state
+                            .functions
+                            .get(func_name)
+                            .and_then(|e| e.source_file.clone())
+                            .map(|sf| state.current_source_file.replace(sf));
                         let mut call_frame =
                             CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
                         call_frame.saved_xtrace = saved_xtrace;
                         call_frame.saved_lineno = Some(prev_lineno);
+                        call_frame.saved_source_file = saved_source_file;
                         call_frame.saved_underscore = fn_last_arg;
                         call_frame.saved_sticky = saved_sticky;
                         call_frame.pushed_eval_context = true;

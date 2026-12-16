@@ -15,6 +15,60 @@ use crate::vm::ExecCtx;
 use crate::vm::exec::resolve_command_path;
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
 
+/// Returns `true` when `body` contains a literal command or global-alias word matching a live
+/// entry in `state.aliases`, so `$(...)` re-parses with runtime aliases (`C01 #36`, `C04 #26`, `D06 #33`).
+pub(super) fn cmd_subst_needs_alias_reparse(
+    unit: &HirUnit,
+    body: StmtId,
+    state: &osh_state::ShellState,
+) -> bool {
+    if state.aliases.is_empty() || state.syntax.alias_mode == osh_core::AliasMode::Disabled {
+        return false;
+    }
+    stmt_matches_live_alias(unit, body, state)
+}
+
+fn stmt_matches_live_alias(unit: &HirUnit, stmt_id: StmtId, state: &osh_state::ShellState) -> bool {
+    let Some((stmt, _)) = unit.stmt(stmt_id) else {
+        return false;
+    };
+    match stmt {
+        Stmt::Simple(sc) => {
+            for (idx, &wid) in sc.args.iter().enumerate() {
+                let Some((word, _)) = unit.word(wid) else {
+                    continue;
+                };
+                if word.parts.len() == 1
+                    && let WordPart::Literal {
+                        bytes,
+                        quoted: false,
+                    } = &word.parts[0]
+                    && let Some(sym) = state.interner.lookup(bytes.as_bytes())
+                {
+                    if idx == 0 && state.aliases.get_normal(sym).is_some() {
+                        return true;
+                    }
+                    if state.aliases.get_global(sym).is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Stmt::List { first, second, .. } => {
+            stmt_matches_live_alias(unit, *first, state)
+                || stmt_matches_live_alias(unit, *second, state)
+        }
+        Stmt::Pipeline { stages, .. } => stages
+            .iter()
+            .any(|&s| stmt_matches_live_alias(unit, s, state)),
+        Stmt::Subshell { body, .. } | Stmt::Block { body, .. } => {
+            stmt_matches_live_alias(unit, *body, state)
+        }
+        _ => false,
+    }
+}
+
 /// Attempts to execute a `$(...)` body without calling `fork_subshell()`.
 ///
 /// Returns `Ok(Some(output))` when handled directly, or `Ok(None)` to fall back to the

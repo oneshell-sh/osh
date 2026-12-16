@@ -10,12 +10,25 @@ use crate::stmt::{
     CaseTerminator, FlowControl, HereDocBody, HirUnit, ListOp, LoopStmt, RedirFd, RedirKind,
     SimpleCmd, Stmt,
 };
-use crate::word::{ArithExpr, CmdSubstMode, CondExpr, ParamTarget, SpecialParam, WordPart};
+use crate::word::{ArithExpr, CmdSubstMode, CondExpr, ParamTarget, WordPart};
+use crate::zsh_text_helpers::{
+    assign_source_start, is_decl_kw, special_param_byte, strip_simple_quotes,
+};
 
 /// Formats a HIR statement into canonical Zsh command text using tab indentation starting at depth 0.
 #[must_use]
 pub fn format_zsh_stmt(unit: &HirUnit, stmt_id: StmtId, interner: &Interner) -> Vec<u8> {
     format_zsh_stmt_with_indent(unit, stmt_id, interner, b"\t", 0)
+}
+
+/// Formats a HIR statement structurally from HIR nodes without slicing `unit.source`.
+#[must_use]
+pub fn format_zsh_stmt_structural(unit: &HirUnit, stmt_id: StmtId, interner: &Interner) -> Vec<u8> {
+    let mut fmt = ZshFormatter::new(unit, interner, b"\t");
+    fmt.use_source = false;
+    fmt.fmt_stmt(stmt_id, 0);
+    fmt.flush_heredocs();
+    fmt.out
 }
 
 /// Formats a HIR statement into canonical Zsh text with configurable indentation unit and depth.
@@ -60,6 +73,7 @@ struct ZshFormatter<'a> {
     unit: &'a HirUnit,
     interner: &'a Interner,
     indent_unit: &'a [u8],
+    use_source: bool,
     heredocs: Vec<(Vec<u8>, Vec<u8>)>,
     out: Vec<u8>,
 }
@@ -70,6 +84,7 @@ impl<'a> ZshFormatter<'a> {
             unit,
             interner,
             indent_unit,
+            use_source: true,
             heredocs: Vec::new(),
             out: Vec::with_capacity(64),
         }
@@ -123,6 +138,9 @@ impl<'a> ZshFormatter<'a> {
     }
 
     fn word_slice(&self, id: WordId) -> Option<&'a [u8]> {
+        if !self.use_source {
+            return None;
+        }
         self.unit
             .word(id)
             .and_then(|(_, s)| self.unit.source_slice(*s))
@@ -227,7 +245,10 @@ impl<'a> ZshFormatter<'a> {
             if !self.out.is_empty() && !self.out.ends_with(b" ") {
                 self.out.push(b' ');
             }
-            if let RedirKind::HereDoc { body, .. } = &redir.kind {
+            if let RedirKind::HereDoc {
+                body, delimiter, ..
+            } = &redir.kind
+            {
                 match redir.fd {
                     RedirFd::Default => {}
                     RedirFd::Explicit(f) => self.put(f.as_raw().to_string().as_bytes()),
@@ -237,7 +258,11 @@ impl<'a> ZshFormatter<'a> {
                         self.out.push(b'}');
                     }
                 }
-                let raw_delim = extract_heredoc_delim(self.unit.source_slice(*rspan));
+                let raw_delim = if !delimiter.is_empty() {
+                    delimiter.as_bytes().to_vec()
+                } else {
+                    b"EOF".to_vec()
+                };
                 let unquoted = strip_simple_quotes(&raw_delim);
                 self.put(b"<<");
                 self.put(&raw_delim);
@@ -677,71 +702,4 @@ impl<'a> ZshFormatter<'a> {
             )
         )
     }
-}
-
-fn special_param_byte(sp: SpecialParam) -> u8 {
-    match sp {
-        SpecialParam::AllAt => b'@',
-        SpecialParam::AllStar => b'*',
-        SpecialParam::ArgCount => b'#',
-        SpecialParam::Status => b'?',
-        SpecialParam::Flags => b'-',
-        SpecialParam::Pid => b'$',
-        SpecialParam::LastBgPid => b'!',
-        SpecialParam::Arg0 => b'0',
-        SpecialParam::LastArg => b'_',
-    }
-}
-
-fn is_decl_kw(s: &[u8]) -> bool {
-    matches!(
-        s,
-        b"typeset"
-            | b"local"
-            | b"private"
-            | b"declare"
-            | b"export"
-            | b"readonly"
-            | b"integer"
-            | b"float"
-    )
-}
-
-fn assign_source_start(unit: &HirUnit, assign: &Assignment) -> u32 {
-    match &assign.rhs {
-        AssignRhs::Scalar(w) => unit.word(*w).map_or(u32::MAX, |(_, s)| s.start),
-        AssignRhs::Array(items) => items
-            .first()
-            .and_then(|it| {
-                unit.word(match it {
-                    ArrayInitItem::Value(w) | ArrayInitItem::Keyed { key: w, .. } => *w,
-                })
-            })
-            .map_or(u32::MAX, |(_, s)| s.start),
-    }
-}
-
-fn extract_heredoc_delim(raw_redir: Option<&[u8]>) -> Vec<u8> {
-    let rest = raw_redir
-        .and_then(|s| s.windows(2).position(|w| w == b"<<").map(|p| &s[p + 2..]))
-        .map(|r| r.strip_prefix(b"-").unwrap_or(r).trim_ascii())
-        .filter(|r| !r.is_empty());
-    rest.unwrap_or(b"EOF").to_vec()
-}
-
-fn strip_simple_quotes(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'\\' {
-            out.extend(raw.get(i + 1).copied());
-            i += 2;
-        } else {
-            if !matches!(raw[i], b'\'' | b'"') {
-                out.push(raw[i]);
-            }
-            i += 1;
-        }
-    }
-    out
 }

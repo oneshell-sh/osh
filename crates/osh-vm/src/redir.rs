@@ -450,7 +450,9 @@ pub(super) fn open_redir_source_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
             let expanded = expand_word_scalar(ctx, unit, *target)?;
             open_file_for_mode(ctx, expanded.as_bytes(), *mode)
         }
-        RedirKind::HereDoc { strip_tabs, body } => {
+        RedirKind::HereDoc {
+            strip_tabs, body, ..
+        } => {
             let raw = match body {
                 HereDocBody::Literal(bytes) => bytes.clone(),
                 HereDocBody::Expanded(word_id) => expand_word_scalar(ctx, unit, *word_id)?,

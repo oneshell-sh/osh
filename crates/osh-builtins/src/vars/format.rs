@@ -124,10 +124,49 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
     let mut entries: Vec<(&[u8], &VarSlot)> = Vec::new();
     let mut status = ExitStatus::SUCCESS;
 
+    let synth_eval_ctx_arr = VarSlot {
+        name: state
+            .interner
+            .lookup(b"zsh_eval_context")
+            .unwrap_or(osh_core::Symbol(0)),
+        value: Some(Value::DenseArray(state.eval_context.clone())),
+        flags: VarFlags::ARRAY | VarFlags::READONLY | VarFlags::SPECIAL,
+        tied_peer: state
+            .interner
+            .lookup(b"ZSH_EVAL_CONTEXT")
+            .map(|s| (s, b':')),
+        justify_width: 0,
+    };
+    let synth_eval_ctx_scalar = {
+        let mut joined = Vec::new();
+        for (idx, tok) in state.eval_context.iter().enumerate() {
+            if idx > 0 {
+                joined.push(b':');
+            }
+            joined.extend_from_slice(tok.as_bytes());
+        }
+        VarSlot {
+            name: state
+                .interner
+                .lookup(b"ZSH_EVAL_CONTEXT")
+                .unwrap_or(osh_core::Symbol(0)),
+            value: Some(Value::Scalar(SmallBytes::from(joined))),
+            flags: VarFlags::READONLY | VarFlags::SPECIAL,
+            tied_peer: state
+                .interner
+                .lookup(b"zsh_eval_context")
+                .map(|s| (s, b':')),
+            justify_width: 0,
+        }
+    };
+
     if let PrintVarMode::ExplicitPrintP { .. } = mode
         && let Some(names) = filter_names
     {
         for &want in names {
+            if matches!(want, b"zsh_eval_context" | b"ZSH_EVAL_CONTEXT") {
+                continue;
+            }
             if let Some(sym) = state.interner.lookup(want)
                 && let Some(Some(slot)) = visible.get(&sym)
             {
@@ -161,6 +200,16 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             if let Some(name) = state.interner.try_resolve(slot.name) {
                 all_slots.push((name, slot));
             }
+        }
+        if synth_eval_ctx_arr.flags.contains(required)
+            && !all_slots.iter().any(|&(n, _)| n == b"zsh_eval_context")
+        {
+            all_slots.push((b"zsh_eval_context", &synth_eval_ctx_arr));
+        }
+        if synth_eval_ctx_scalar.flags.contains(required)
+            && !all_slots.iter().any(|&(n, _)| n == b"ZSH_EVAL_CONTEXT")
+        {
+            all_slots.push((b"ZSH_EVAL_CONTEXT", &synth_eval_ctx_scalar));
         }
         all_slots.sort_unstable_by_key(|(name, _)| *name);
         for &pat_raw in pats {
@@ -432,9 +481,6 @@ fn format_var_type_words(
     if in_fn && slot.flags.contains(VarFlags::LOCAL) {
         words.push("local".to_owned());
     }
-    if slot.flags.contains(VarFlags::EXPORT) {
-        words.push("exported".to_owned());
-    }
     if slot.flags.contains(VarFlags::READONLY) {
         words.push("readonly".to_owned());
     }
@@ -466,6 +512,12 @@ fn format_var_type_words(
     {
         words.push("tied".to_owned());
         words.push(String::from_utf8_lossy(peer_name).into_owned());
+    } else if name == b"zsh_eval_context" {
+        words.push("tied".to_owned());
+        words.push("ZSH_EVAL_CONTEXT".to_owned());
+    } else if name == b"ZSH_EVAL_CONTEXT" {
+        words.push("tied".to_owned());
+        words.push("zsh_eval_context".to_owned());
     }
     for w in &words {
         out.extend_from_slice(w.as_bytes());

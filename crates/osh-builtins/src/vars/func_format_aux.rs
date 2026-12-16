@@ -206,8 +206,14 @@ impl ZshFormatter<'_> {
                     out.extend_from_slice(op);
                     self.fmt_word(*target, out);
                 }
-                RedirKind::HereDoc { body, .. } => {
-                    let delim = self.extract_heredoc_delim(*rspan);
+                RedirKind::HereDoc {
+                    body, delimiter, ..
+                } => {
+                    let delim = if !delimiter.is_empty() {
+                        delimiter.as_bytes().to_vec()
+                    } else {
+                        self.extract_heredoc_delim(*rspan)
+                    };
                     out.extend_from_slice(b"<<");
                     out.extend_from_slice(&delim);
                     let body_bytes = self.extract_heredoc_body(body);

@@ -78,7 +78,10 @@ fn expand_prompt_into(
             b'%' => out.push(b'%'),
             b')' => out.push(b')'),
             b'N' => out.extend_from_slice(resolve_prompt_n(state).as_bytes()),
-            b'x' => out.extend_from_slice(resolve_prompt_x(state).as_bytes()),
+            b'x' => {
+                let x = resolve_prompt_x(state);
+                append_path_components(x.as_bytes(), num, out);
+            }
             b'i' | b'I' => out.extend_from_slice(state.current_lineno.to_string().as_bytes()),
             b'v' => {
                 let idx = num.unwrap_or(1).max(1) as i64;

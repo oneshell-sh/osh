@@ -144,6 +144,7 @@ impl ZshParser<'_, '_, '_, '_> {
                         fd,
                         kind: RedirKind::HereDoc {
                             strip_tabs,
+                            delimiter: delimiter.clone(),
                             body: HereDocBody::Literal(SmallBytes::empty()),
                         },
                     },

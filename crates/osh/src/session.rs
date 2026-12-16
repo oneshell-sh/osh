@@ -64,6 +64,7 @@ struct AliasSnapshot {
     normal: HashMap<SmallBytes, SmallBytes>,
     global: HashMap<SmallBytes, SmallBytes>,
     suffix: HashMap<SmallBytes, SmallBytes>,
+    disabled_reswords: std::collections::HashSet<SmallBytes>,
 }
 
 impl AliasSnapshot {
@@ -168,6 +169,11 @@ impl AliasLookup for AliasSnapshot {
     fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
+
+    #[inline]
+    fn is_resword_disabled(&self, name: &[u8]) -> bool {
+        self.disabled_reswords.contains(name)
+    }
 }
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
@@ -223,12 +229,21 @@ impl SessionHost {
             if force_comments {
                 syntax_opts.interactive_comments = true;
             }
-            let parsed = if state.aliases.is_empty() {
+            let parsed = if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
                 let view = SyntaxView::with_options(&syntax_opts);
                 let interner = Arc::make_mut(&mut state.interner);
                 self.frontend.parse_next_unit(&mut cursor, &view, interner)
             } else {
                 self.aliases.sync(&state.aliases, &state.interner);
+                if self.aliases.disabled_reswords.len() != state.disabled_reswords.len()
+                    || !state
+                        .disabled_reswords
+                        .iter()
+                        .all(|k| self.aliases.disabled_reswords.contains(k))
+                {
+                    self.aliases.disabled_reswords =
+                        state.disabled_reswords.iter().cloned().collect();
+                }
                 let view = SyntaxView::new(&syntax_opts, &self.aliases);
                 let interner = Arc::make_mut(&mut state.interner);
                 self.frontend.parse_next_unit(&mut cursor, &view, interner)
@@ -240,6 +255,62 @@ impl SessionHost {
                 Err(diag) => return Err(VmError::SyntaxError(diag.to_string())),
             };
 
+            last_status = vm.exec_hir_arc(state, world, builtins, self, Arc::new(unit))?;
+            state.last_status = last_status;
+        }
+        Ok(last_status)
+    }
+
+    /// Parses all top-level statements in `source` up front using the current `SyntaxView`
+    /// before executing them (matching Zsh `execstring` for `-c` and `eval`).
+    pub(crate) fn eval_batch<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        vm: &mut ShellVm,
+        builtins: &mut BuiltinRegistry,
+        source: &[u8],
+        force_comments: bool,
+    ) -> Result<ExitStatus, VmError> {
+        let source_id = self.alloc_source_id();
+        let mut cursor = SourceCursor::new(source_id, source);
+        let mut syntax_opts = state.syntax;
+        if force_comments {
+            syntax_opts.interactive_comments = true;
+        }
+        let mut units = Vec::new();
+        if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
+            let view = SyntaxView::with_options(&syntax_opts);
+            let interner = Arc::make_mut(&mut state.interner);
+            while let Some(u) = self
+                .frontend
+                .parse_next_unit(&mut cursor, &view, interner)
+                .map_err(|d| VmError::SyntaxError(d.to_string()))?
+            {
+                units.push(u);
+            }
+        } else {
+            self.aliases.sync(&state.aliases, &state.interner);
+            if self.aliases.disabled_reswords.len() != state.disabled_reswords.len()
+                || !state
+                    .disabled_reswords
+                    .iter()
+                    .all(|k| self.aliases.disabled_reswords.contains(k))
+            {
+                self.aliases.disabled_reswords = state.disabled_reswords.iter().cloned().collect();
+            }
+            let view = SyntaxView::new(&syntax_opts, &self.aliases);
+            let interner = Arc::make_mut(&mut state.interner);
+            while let Some(u) = self
+                .frontend
+                .parse_next_unit(&mut cursor, &view, interner)
+                .map_err(|d| VmError::SyntaxError(d.to_string()))?
+            {
+                units.push(u);
+            }
+        }
+        let mut last_status = state.last_status;
+        for unit in units {
             last_status = vm.exec_hir_arc(state, world, builtins, self, Arc::new(unit))?;
             state.last_status = last_status;
         }
@@ -261,7 +332,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
-        let res = self.eval_incremental(state, world, &mut nested_vm, &mut builtins, source, false);
+        let res = self.eval_batch(state, world, &mut nested_vm, &mut builtins, source, false);
         self.return_vm(nested_vm);
         if state.policy.dialect != prev_dialect {
             state.policy_mut().dialect = prev_dialect;
@@ -428,6 +499,19 @@ impl<W: OsWorld> ShellSession<W> {
         self.state.arg0 = arg0.clone();
         self.state.zsh_argzero = arg0;
         self.state.scopes.set_positional_params(positional);
+    }
+
+    /// Evaluates a `-c` command string by parsing all top-level units up front (matching Zsh `-c`).
+    pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
+        let res = self.host.eval_batch(
+            &mut self.state,
+            &mut self.world,
+            &mut self.vm,
+            &mut self.builtins,
+            source,
+            false,
+        );
+        self.handle_eval_result(res)
     }
 
     /// Evaluates shell source bytes incrementally, updating `SyntaxView` between top-level commands.

@@ -39,6 +39,7 @@ pub mod stmt;
 pub mod verify;
 pub mod word;
 pub mod zsh_text;
+mod zsh_text_helpers;
 
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use print::format_hir;

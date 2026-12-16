@@ -335,7 +335,7 @@ fn format_arg<W: OsWorld>(
         }
         b'b' => {
             let mut expanded = Vec::with_capacity(raw.len());
-            let stop = unescape_bytes(raw, &mut expanded, false);
+            let stop = unescape_bytes(raw, &mut expanded, false, false);
             let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
             let utf8 = crate::util::is_utf8_locale(state);
             format_string_spec(&expanded, spec, multibyte, utf8, out);

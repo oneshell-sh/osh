@@ -130,7 +130,7 @@ fn main() {
     }
 
     let _ = match config.mode {
-        RunMode::Command(cmd) => session.eval_source(cmd.as_bytes()),
+        RunMode::Command(cmd) => session.eval_command_string(cmd.as_bytes()),
         RunMode::Script(path) => session.run_file(path.as_bytes()),
         RunMode::Stdin if interactive && session.world.isatty(Fd::STDIN) => {
             session.run_interactive_zle()

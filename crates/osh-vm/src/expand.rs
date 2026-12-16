@@ -143,11 +143,12 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let combined = combine_fragments(fragments);
     let ifs = read_ifs(ctx);
-    let magic_ksh_no_split =
-        ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST) && ctx.state.syntax.ksh_typeset;
+    let ksh_typeset_no_split = ctx.state.syntax.ksh_typeset
+        && (glob_mode == GlobMode::SuppressOnAssign
+            || ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST));
     let mut after_split: Vec<Vec<Segment>> = Vec::with_capacity(combined.len());
     for field in combined {
-        if magic_ksh_no_split && field_has_assign_eq(&field) {
+        if ksh_typeset_no_split && field_has_assign_eq(&field) {
             after_split.push(field);
         } else {
             split_field_by_ifs(field, &ifs, &mut after_split);
@@ -289,6 +290,11 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.syntax.ksh_glob,
                 ) && !has_bare_qual);
             if skip_glob {
+                if ctx.state.syntax.posix_strings
+                    && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
+                {
+                    return Ok(Some(vec![bytes.slice(..nul)]));
+                }
                 return Ok(Some(vec![bytes.clone()]));
             }
             Ok(None)
@@ -327,8 +333,15 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
     match part {
         WordPart::Literal { bytes, quoted } => {
             let is_quoted = *quoted || in_double_quotes;
+            let eff_bytes = if ctx.state.syntax.posix_strings
+                && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)
+            {
+                bytes.slice(..nul)
+            } else {
+                bytes.clone()
+            };
             Ok(WordFragment::Single(vec![Segment {
-                bytes: bytes.clone(),
+                bytes: eff_bytes,
                 quoted: is_quoted,
                 split_eligible: false,
                 glob_eligible: !is_quoted,
