@@ -123,6 +123,14 @@ pub(super) fn build_functions_source_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some((SmallBytes::from_slice(kname), src))
         })
         .collect();
+    for (&k, _) in ctx.state.autoloads.iter() {
+        if ctx.state.functions.contains(k) {
+            continue;
+        }
+        if let Some(kname) = ctx.state.interner.try_resolve(k) {
+            pairs.push((SmallBytes::from_slice(kname), SmallBytes::empty()));
+        }
+    }
     pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     ParamVal::Assoc(pairs)
 }

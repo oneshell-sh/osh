@@ -333,6 +333,45 @@ pub(crate) fn builtin_comp_noop_ok<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
+/// `zcompile [-UzkRMcat] file [name ...]` (compatibility builtin; tests `.zwc` on `-t`).
+pub(crate) fn builtin_zcompile<W: OsWorld>(
+    args: &[SmallBytes],
+    _state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut test_only = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        if b[1..].contains(&b't') {
+            test_only = true;
+        }
+        idx += 1;
+    }
+    if test_only {
+        let Some(file) = args.get(idx) else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        let Ok(nfb) = osh_core::NulFreeBytes::new(file.as_bytes()) else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        return Ok(if world.stat(&nfb).is_ok_and(|m| m.is_file) {
+            ExitStatus::SUCCESS
+        } else {
+            ExitStatus::FAILURE
+        });
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
 /// Context-sensitive completion query helpers (`compset`, `compdescribe`, `comptags`,
 /// `comptry`, `compvalues`, `comparguments`) return 1 outside an active completion widget.
 pub(crate) fn builtin_comp_context_check<W: OsWorld>(

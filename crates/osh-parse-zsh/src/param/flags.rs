@@ -175,27 +175,51 @@ pub(crate) fn parse_subscript(
     if let Some(comma) = find_top_level_comma(raw) {
         let lhs = &raw[..comma];
         let rhs = &raw[comma + 1..];
+        let word = parse_word_expr(raw, span, ctx)?;
+        let word_id = ctx.unit.alloc_word(word, span);
         if let Ok(start) = parse_arith_expr(lhs, span, ctx) {
             if rhs.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Subscript::Slice { start, end: None });
+                return Ok(Subscript::Slice {
+                    start,
+                    end: None,
+                    raw_key: Some(word_id),
+                });
             }
             if let Ok(end) = parse_arith_expr(rhs, span, ctx) {
                 return Ok(Subscript::Slice {
                     start,
                     end: Some(end),
+                    raw_key: Some(word_id),
                 });
             }
         }
-        let word = parse_word_expr(raw, span, ctx)?;
-        let word_id = ctx.unit.alloc_word(word, span);
         return Ok(Subscript::Key(word_id));
     }
-    if let Ok(arith_id) = parse_arith_expr(raw, span, ctx) {
+    if is_plain_decimal_or_ident(raw)
+        && let Ok(arith_id) = parse_arith_expr(raw, span, ctx)
+    {
         return Ok(Subscript::Index(arith_id));
     }
     let word = parse_word_expr(raw, span, ctx)?;
     let word_id = ctx.unit.alloc_word(word, span);
+    if let Ok(arith_id) = parse_arith_expr(raw, span, ctx) {
+        return Ok(Subscript::IndexOrKey {
+            arith: arith_id,
+            key: word_id,
+        });
+    }
     Ok(Subscript::Key(word_id))
+}
+
+fn is_plain_decimal_or_ident(raw: &[u8]) -> bool {
+    let Some(&first) = raw.first() else {
+        return false;
+    };
+    if first.is_ascii_digit() {
+        return (raw.len() == 1 || first != b'0') && raw.iter().all(u8::is_ascii_digit);
+    }
+    (first.is_ascii_alphabetic() || first == b'_')
+        && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub(crate) fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {

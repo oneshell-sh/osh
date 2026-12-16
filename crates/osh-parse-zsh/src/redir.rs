@@ -84,6 +84,8 @@ impl ZshParser<'_, '_, '_, '_> {
                 } else if op_tok.kind == TokenKind::GreatAmp
                     && matches!(fd, RedirFd::Default)
                     && !target_raw.as_bytes().iter().all(u8::is_ascii_digit)
+                    && !target_raw.as_bytes().contains(&b'$')
+                    && !target_raw.as_bytes().contains(&b'`')
                     && target_raw.as_bytes() != b"p"
                 {
                     RedirKind::BothOut {

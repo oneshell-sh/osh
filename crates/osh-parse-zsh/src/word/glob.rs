@@ -183,6 +183,20 @@ pub(super) fn parse_extglob_alts(
     Ok(out)
 }
 
+pub(super) fn try_parse_static_zsh_qualifiers(
+    raw: &[u8],
+) -> Option<SmallVec<[ZshGlobQualifier; 2]>> {
+    if raw.is_empty() || raw.contains(&b'$') || raw.contains(&b'`') {
+        return None;
+    }
+    let parsed = parse_zsh_qualifiers(raw);
+    if parsed.iter().any(|q| matches!(q, ZshGlobQualifier::Raw(_))) {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
 pub(super) fn parse_zsh_qualifiers(raw: &[u8]) -> SmallVec<[ZshGlobQualifier; 2]> {
     let mut out = SmallVec::new();
     let mut i = 0usize;

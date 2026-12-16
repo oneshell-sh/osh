@@ -251,9 +251,16 @@ pub enum Subscript {
     At,
     Star,
     Index(ArithId),
+    /// Subscript that is valid both as arithmetic (indexed arrays/scalars) and as a literal
+    /// word key (associative arrays), e.g. `a[foo-bar]`, `a[1+2]`, `arr[i-1]`.
+    IndexOrKey {
+        arith: ArithId,
+        key: WordId,
+    },
     Slice {
         start: ArithId,
         end: Option<ArithId>,
+        raw_key: Option<WordId>,
     },
     Key(WordId),
     Fish(SmallVec<[FishIndex; 2]>),

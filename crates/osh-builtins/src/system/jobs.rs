@@ -392,7 +392,11 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
                 def.extend_from_slice(&body);
                 def.extend_from_slice(b"\n}\n");
                 let dialect = state.policy.dialect;
-                let _ = host.eval_bytes(state, world, dialect, &def)?;
+                let saved_comments = state.syntax.interactive_comments;
+                state.syntax.interactive_comments = true;
+                let eval_res = host.eval_bytes(state, world, dialect, &def);
+                state.syntax.interactive_comments = saved_comments;
+                let _ = eval_res?;
                 state.autoloads.remove(sym);
                 if load_and_exec {
                     let _ = host.eval_bytes(state, world, dialect, name.as_bytes())?;

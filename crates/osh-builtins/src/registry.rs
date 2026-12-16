@@ -123,6 +123,7 @@ pub(crate) const ALL_BUILTIN_NAMES: &[&[u8]] = &[
     b"wait",
     b"whence",
     b"which",
+    b"zcompile",
     b"zf_chmod",
     b"zf_ln",
     b"zf_mkdir",
@@ -142,7 +143,7 @@ struct StaticTable<W: OsWorld>(PhantomData<W>);
 
 impl<W: OsWorld> StaticTable<W> {
     /// Sorted static dispatch table stored in `.rodata` (zero heap allocation at startup).
-    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 98] = [
+    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 99] = [
         (b".", control::builtin_dot),
         (b":", control::builtin_colon),
         (b"[", control::builtin_bracket),
@@ -228,6 +229,7 @@ impl<W: OsWorld> StaticTable<W> {
         (b"wait", system::builtin_wait),
         (b"whence", system::builtin_whence),
         (b"which", system::builtin_which),
+        (b"zcompile", zle_comp::builtin_zcompile),
         (b"zf_chmod", modules::builtin_zf_chmod),
         (b"zf_ln", modules::builtin_zf_ln),
         (b"zf_mkdir", modules::builtin_zf_mkdir),

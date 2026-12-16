@@ -369,10 +369,15 @@ fn try_parse_colon_slice(
                 return Ok(Some(Subscript::Slice {
                     start,
                     end: Some(end),
+                    raw_key: None,
                 }));
             }
         } else {
-            return Ok(Some(Subscript::Slice { start, end: None }));
+            return Ok(Some(Subscript::Slice {
+                start,
+                end: None,
+                raw_key: None,
+            }));
         }
     }
     let word = parse_word_expr(after, span, ctx)?;

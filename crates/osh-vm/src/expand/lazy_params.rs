@@ -3,7 +3,7 @@
 
 use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamTarget, SpecialParam, Subscript};
-use osh_state::{ModuleState, ScopeKind, Value, VarFlags};
+use osh_state::{AutoloadSpec, ModuleState, ScopeKind, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::{eval_arith, eval_assoc_key};
@@ -51,7 +51,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             b"commands" | b"functions" | b"functions_source" | b"builtins" | b"dis_builtins"
             | b"aliases" | b"galiases" | b"saliases" | b"dis_aliases" | b"dis_galiases"
             | b"dis_saliases" | b"options" | b"modules" | b"widgets" | b"parameters" | b"nameddirs"
-            | b"reswords" | b"dis_reswords" | b"dirstack" | b"funcstack" | b"functrace"
+            | b"reswords" | b"dis_reswords" | b"dirstack" | b"argv" | b"funcstack" | b"functrace"
             | b"funcfiletrace" | b"funcsourcetrace" | b"pipestatus" | b"path" | b"fpath" | b"FPATH"
             | b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"ZSH_VERSION" | b"ZSH_PATCHLEVEL"
             | b"ZSH_NAME" | b"ZSH_ARGZERO" | b"OSTYPE" | b"MACHTYPE" | b"VENDOR" | b"CPUTYPE"
@@ -61,11 +61,11 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
         ) => true,
         (b"PATH", None) => lookup_scope_scalar(ctx, b"path").is_some(),
         (b"commands", Some(cmd)) => ctx.resolve_command_path(cmd).is_some(),
-        (b"functions" | b"functions_source", Some(f)) => ctx
-            .state
-            .interner
-            .lookup(f)
-            .is_some_and(|sym| ctx.state.functions.contains(sym)),
+        (b"functions" | b"functions_source", Some(f)) => {
+            ctx.state.interner.lookup(f).is_some_and(|sym| {
+                ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym)
+            })
+        }
         (b"builtins", Some(b)) => {
             !ctx.state.disabled_builtins.contains(b)
                 && ctx.builtins.is_builtin(b, ctx.state.policy.dialect)
@@ -102,6 +102,9 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         (b"pipestatus", Some(k)) => check_indexed_exists(ctx.state.pipestatus.len(), k, base),
+        (b"argv", Some(k)) => {
+            check_indexed_exists(ctx.state.scopes.positional_params().len(), k, base)
+        }
         (b"dirstack", Some(k)) => check_indexed_exists(ctx.state.dir_stack.len(), k, base),
         (b"reswords", Some(k)) => {
             let len = ZSH_RESWORDS
@@ -173,8 +176,19 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                         Some(eval_arith(ctx, unit, *a)?.to_small_bytes())
                     }
                 }
-                Some(Subscript::Slice { start, .. }) => {
-                    Some(eval_arith(ctx, unit, *start)?.to_small_bytes())
+                Some(Subscript::IndexOrKey { arith, key }) => {
+                    if is_assoc_target {
+                        Some(expand_assoc_key_word(ctx, unit, *key)?)
+                    } else {
+                        Some(eval_arith(ctx, unit, *arith)?.to_small_bytes())
+                    }
+                }
+                Some(Subscript::Slice { start, raw_key, .. }) => {
+                    if is_assoc_target && let Some(kw) = raw_key {
+                        Some(expand_assoc_key_word(ctx, unit, *kw)?)
+                    } else {
+                        Some(eval_arith(ctx, unit, *start)?.to_small_bytes())
+                    }
                 }
                 Some(Subscript::Fish(_)) => None,
             };
@@ -353,6 +367,7 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"dis_builtins" => build_disabled_builtins_assoc(ctx),
         b"nameddirs" => build_nameddirs_assoc(ctx),
         b"dirstack" => ParamVal::Array(ctx.state.dir_stack.clone()),
+        b"argv" => ParamVal::Array(ctx.state.scopes.positional_params().to_vec()),
         b"path" => build_path_array(ctx),
         b"PATH" => build_path_scalar(ctx),
         b"fpath" => build_fpath_array(ctx),
@@ -371,6 +386,14 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Some((SmallBytes::from_slice(kname), body))
                 })
                 .collect();
+            for (&k, spec) in ctx.state.autoloads.iter() {
+                if ctx.state.functions.contains(k) {
+                    continue;
+                }
+                if let Some(kname) = ctx.state.interner.try_resolve(k) {
+                    pairs.push((SmallBytes::from_slice(kname), format_autoload_body(*spec)));
+                }
+            }
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             ParamVal::Assoc(pairs)
         }
@@ -422,6 +445,10 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let key = match sub {
         Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
+        Subscript::IndexOrKey { key, .. } => expand_assoc_key_word(ctx, unit, *key)?,
+        Subscript::Slice {
+            raw_key: Some(key), ..
+        } => expand_assoc_key_word(ctx, unit, *key)?,
         Subscript::Key(w) => {
             let (flags, k) = expand_subscript_key_word(ctx, unit, *w)?;
             if flags.is_some_and(crate::expand::subscript::ParsedSubFlags::has_mode) {
@@ -429,7 +456,10 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             k
         }
-        Subscript::At | Subscript::Star | Subscript::Slice { .. } | Subscript::Fish(_) => {
+        Subscript::At
+        | Subscript::Star
+        | Subscript::Slice { raw_key: None, .. }
+        | Subscript::Fish(_) => {
             return Ok(None);
         }
     };
@@ -458,23 +488,36 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .interner
             .lookup(k)
-            .and_then(|s| ctx.state.functions.get(s))
-            .map_or(ParamVal::Unset, |entry| {
-                ParamVal::Scalar(
-                    entry
-                        .source_text
-                        .as_deref()
-                        .map_or_else(|| SmallBytes::from("builtin"), SmallBytes::from),
-                )
-            }),
+            .and_then(|s| {
+                if let Some(entry) = ctx.state.functions.get(s) {
+                    Some(
+                        entry
+                            .source_text
+                            .as_deref()
+                            .map_or_else(|| SmallBytes::from("builtin"), SmallBytes::from),
+                    )
+                } else {
+                    ctx.state
+                        .autoloads
+                        .get(s)
+                        .map(|spec| format_autoload_body(*spec))
+                }
+            })
+            .map_or(ParamVal::Unset, ParamVal::Scalar),
         b"functions_source" => ctx
             .state
             .interner
             .lookup(k)
-            .and_then(|s| ctx.state.functions.get(s))
-            .map_or(ParamVal::Unset, |entry| {
-                ParamVal::Scalar(entry.source_file.clone().unwrap_or_default())
-            }),
+            .and_then(|s| {
+                if let Some(entry) = ctx.state.functions.get(s) {
+                    Some(entry.source_file.clone().unwrap_or_default())
+                } else if ctx.state.autoloads.contains(s) {
+                    Some(SmallBytes::empty())
+                } else {
+                    None
+                }
+            })
+            .map_or(ParamVal::Unset, ParamVal::Scalar),
         b"aliases" => ctx
             .state
             .interner
@@ -522,6 +565,14 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(Some(val))
 }
 
+fn format_autoload_body(spec: AutoloadSpec) -> SmallBytes {
+    if spec.unaliased {
+        SmallBytes::from("builtin autoload -XU")
+    } else {
+        SmallBytes::from("builtin autoload -X")
+    }
+}
+
 fn is_lazy_assoc_table(name: &[u8]) -> bool {
     matches!(
         name,
@@ -558,7 +609,7 @@ fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>(
         return ParamVal::Scalar(SmallBytes::from("association"));
     }
     match name {
-        b"reswords" | b"dis_reswords" | b"dirstack" | b"funcstack" | b"functrace"
+        b"reswords" | b"dis_reswords" | b"dirstack" | b"argv" | b"funcstack" | b"functrace"
         | b"funcfiletrace" | b"funcsourcetrace" | b"pipestatus" | b"path" | b"fpath" => {
             ParamVal::Scalar(SmallBytes::from("array"))
         }

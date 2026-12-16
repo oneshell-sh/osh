@@ -41,6 +41,25 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     continue;
                 }
                 if !env_prefix
+                    && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                    && ctx.state.interner.try_resolve(*sym) == Some(b"argv")
+                    && ctx
+                        .state
+                        .scopes
+                        .try_get(*sym, ctx.state.policy.scope_mode)?
+                        .is_none()
+                {
+                    let val = eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, false)?;
+                    let mut next = if assign.append {
+                        ctx.state.scopes.positional_params().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    next.extend(val.as_slice_elements());
+                    ctx.state.scopes.set_positional_params(next);
+                    continue;
+                }
+                if !env_prefix
                     && matches!(assign.rhs, AssignRhs::Array(_))
                     && ctx
                         .state

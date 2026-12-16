@@ -168,8 +168,46 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         if self.peek(true)?.kind == TokenKind::Eof {
             return Ok(None);
         }
-        let mut lhs = self.parse_and_or()?;
+        let (mut lhs, mut prev_async) = self.parse_list_item()?;
         loop {
+            if prev_async {
+                match self.peek(true)?.kind {
+                    TokenKind::Newline => {
+                        self.next_tok(true)?;
+                        self.drain_heredocs()?;
+                        break;
+                    }
+                    TokenKind::Eof => {
+                        self.drain_heredocs()?;
+                        break;
+                    }
+                    TokenKind::Semi => {
+                        self.next_tok(false)?;
+                        match self.peek(true)?.kind {
+                            TokenKind::Newline => {
+                                self.next_tok(true)?;
+                                self.drain_heredocs()?;
+                                break;
+                            }
+                            TokenKind::Eof => break,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                let span = self.lexer.current_span();
+                let (rhs, rhs_async) = self.parse_list_item()?;
+                lhs = self.unit.alloc_stmt(
+                    Stmt::List {
+                        first: lhs,
+                        op: ListOp::Seq,
+                        second: rhs,
+                    },
+                    span,
+                );
+                prev_async = rhs_async;
+                continue;
+            }
             match self.peek(false)?.kind {
                 TokenKind::Semi => {
                     let sep = self.next_tok(false)?;
@@ -181,7 +219,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         }
                         TokenKind::Eof => break,
                         _ => {
-                            let rhs = self.parse_and_or()?;
+                            let (rhs, rhs_async) = self.parse_list_item()?;
                             lhs = self.unit.alloc_stmt(
                                 Stmt::List {
                                     first: lhs,
@@ -190,53 +228,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                                 },
                                 sep.span,
                             );
-                        }
-                    }
-                }
-                TokenKind::Amp | TokenKind::AmpBang | TokenKind::AmpPipe => {
-                    let sep = self.next_tok(false)?;
-                    let op = if sep.kind == TokenKind::Amp {
-                        ListOp::Async
-                    } else {
-                        ListOp::Disown
-                    };
-                    match self.peek(true)?.kind {
-                        TokenKind::Newline => {
-                            self.next_tok(true)?;
-                            self.drain_heredocs()?;
-                            let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
-                            lhs = self.unit.alloc_stmt(
-                                Stmt::List {
-                                    first: lhs,
-                                    op,
-                                    second: empty,
-                                },
-                                sep.span,
-                            );
-                            break;
-                        }
-                        TokenKind::Eof => {
-                            let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
-                            lhs = self.unit.alloc_stmt(
-                                Stmt::List {
-                                    first: lhs,
-                                    op,
-                                    second: empty,
-                                },
-                                sep.span,
-                            );
-                            break;
-                        }
-                        _ => {
-                            let rhs = self.parse_and_or()?;
-                            lhs = self.unit.alloc_stmt(
-                                Stmt::List {
-                                    first: lhs,
-                                    op,
-                                    second: rhs,
-                                },
-                                sep.span,
-                            );
+                            prev_async = rhs_async;
                         }
                     }
                 }
@@ -275,8 +267,33 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             let span = self.lexer.current_span();
             return Ok(self.unit.alloc_stmt(Stmt::Empty, span));
         }
-        let mut lhs = self.parse_and_or()?;
+        let (mut lhs, mut prev_async) = self.parse_list_item()?;
         loop {
+            if prev_async {
+                loop {
+                    self.skip_newlines()?;
+                    if self.peek(true)?.kind == TokenKind::Semi {
+                        let _ = self.next_tok(true)?;
+                        continue;
+                    }
+                    break;
+                }
+                if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
+                    return Ok(lhs);
+                }
+                let span = self.lexer.current_span();
+                let (rhs, rhs_async) = self.parse_list_item()?;
+                lhs = self.unit.alloc_stmt(
+                    Stmt::List {
+                        first: lhs,
+                        op: ListOp::Seq,
+                        second: rhs,
+                    },
+                    span,
+                );
+                prev_async = rhs_async;
+                continue;
+            }
             match self.peek(false)?.kind {
                 TokenKind::Semi | TokenKind::Newline => {
                     let sep = self.next_tok(false)?;
@@ -294,7 +311,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
                         return Ok(lhs);
                     }
-                    let rhs = self.parse_and_or()?;
+                    let (rhs, rhs_async) = self.parse_list_item()?;
                     lhs = self.unit.alloc_stmt(
                         Stmt::List {
                             first: lhs,
@@ -303,45 +320,37 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         },
                         sep.span,
                     );
-                }
-                TokenKind::Amp | TokenKind::AmpBang | TokenKind::AmpPipe => {
-                    let sep = self.next_tok(false)?;
-                    let op = if sep.kind == TokenKind::Amp {
-                        ListOp::Async
-                    } else {
-                        ListOp::Disown
-                    };
-                    loop {
-                        self.skip_newlines()?;
-                        if self.peek(true)?.kind == TokenKind::Semi {
-                            let _ = self.next_tok(true)?;
-                            continue;
-                        }
-                        break;
-                    }
-                    if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
-                        let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
-                        return Ok(self.unit.alloc_stmt(
-                            Stmt::List {
-                                first: lhs,
-                                op,
-                                second: empty,
-                            },
-                            sep.span,
-                        ));
-                    }
-                    let rhs = self.parse_and_or()?;
-                    lhs = self.unit.alloc_stmt(
-                        Stmt::List {
-                            first: lhs,
-                            op,
-                            second: rhs,
-                        },
-                        sep.span,
-                    );
+                    prev_async = rhs_async;
                 }
                 _ => return Ok(lhs),
             }
+        }
+    }
+
+    fn parse_list_item(&mut self) -> Result<(StmtId, bool), Diagnostic> {
+        let item = self.parse_and_or()?;
+        match self.peek(false)?.kind {
+            TokenKind::Amp | TokenKind::AmpBang | TokenKind::AmpPipe => {
+                let sep = self.next_tok(false)?;
+                let op = if sep.kind == TokenKind::Amp {
+                    ListOp::Async
+                } else {
+                    ListOp::Disown
+                };
+                let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
+                Ok((
+                    self.unit.alloc_stmt(
+                        Stmt::List {
+                            first: item,
+                            op,
+                            second: empty,
+                        },
+                        sep.span,
+                    ),
+                    true,
+                ))
+            }
+            _ => Ok((item, false)),
         }
     }
 

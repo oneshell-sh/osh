@@ -70,6 +70,31 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_type_info: Option<(&Value, VarFlags)>,
     consumed: ConsumedZshFlags,
 ) -> Result<ParamVal, VmError> {
+    let has_keys_flag = !consumed.keys && flags.iter().any(|f| matches!(f, ZshParamFlag::Keys));
+    let has_values_flag = flags.iter().any(|f| matches!(f, ZshParamFlag::Values));
+    let mut assoc_kv_handled = false;
+
+    if matches!(val, ParamVal::Assoc(_)) && (has_keys_flag || has_values_flag) {
+        val = match val {
+            ParamVal::Assoc(pairs) => {
+                if has_keys_flag && has_values_flag {
+                    let mut interleaved = Vec::with_capacity(pairs.len() * 2);
+                    for (k, v) in pairs {
+                        interleaved.push(k);
+                        interleaved.push(v);
+                    }
+                    ParamVal::Array(interleaved)
+                } else if has_keys_flag {
+                    ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
+                } else {
+                    ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
+                }
+            }
+            other => other,
+        };
+        assoc_kv_handled = true;
+    }
+
     for flag in flags {
         val = match flag {
             ZshParamFlag::SplitLines => {
@@ -92,7 +117,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ParamVal::Array(shell_split_words(s.as_bytes()))
             }
             ZshParamFlag::Keys => {
-                if consumed.keys {
+                if consumed.keys || assoc_kv_handled {
                     val
                 } else {
                     match val {
@@ -108,12 +133,18 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
             }
-            ZshParamFlag::Values => match val {
-                ParamVal::Assoc(pairs) => {
-                    ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
+            ZshParamFlag::Values => {
+                if assoc_kv_handled {
+                    val
+                } else {
+                    match val {
+                        ParamVal::Assoc(pairs) => {
+                            ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
+                        }
+                        other => other,
+                    }
                 }
-                other => other,
-            },
+            }
             ZshParamFlag::Unique => {
                 let mut elems = val.into_elements();
                 let mut seen = FxHashSet::default();

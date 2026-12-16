@@ -1,5 +1,6 @@
 //! Filesystem pathname globbing via [`OsWorld`] with `**` globstar and Zsh glob qualifiers.
 
+mod qual_mode;
 mod qualifiers;
 
 use std::collections::BTreeSet;
@@ -10,7 +11,11 @@ use osh_hir::ZshGlobQualifier;
 use osh_sys::{OsWorld, SysError};
 
 use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
-use qualifiers::{EffectiveQualifiers, apply_slice, sort_and_dedup, strip_inline_qualifiers};
+use qualifiers::{
+    EffectiveQualifiers, apply_path_modifiers, apply_slice, sort_and_dedup, strip_inline_qualifiers,
+};
+
+pub use qualifiers::has_inline_qualifiers;
 
 /// Options controlling filesystem pathname expansion in [`expand_pathname_glob`].
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
@@ -78,7 +83,7 @@ pub fn expand_pathname_glob(
     }
 
     let (core_pattern, inline_quals) = strip_inline_qualifiers(pattern, opts.ksh_glob);
-    let qual = EffectiveQualifiers::from_opts_and_inline(&opts, &inline_quals);
+    let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
         return finish_empty(qual.nullglob);
@@ -118,7 +123,8 @@ pub fn expand_pathname_glob(
     }
 
     let sorted = sort_and_dedup(world, raw_matches, ctx.qual.sort);
-    let final_matches = apply_slice(sorted, ctx.qual.slice);
+    let sliced = apply_slice(sorted, ctx.qual.slice);
+    let final_matches = apply_path_modifiers(sliced, &ctx.qual.modifiers);
 
     if final_matches.is_empty() {
         return finish_empty(ctx.qual.nullglob);
@@ -350,7 +356,7 @@ fn try_emit_candidate(
     out: &mut Vec<SmallBytes>,
 ) {
     let needs_stat =
-        ctx.trailing_slash || ctx.qual.needs_lstat() || origin == CandidateOrigin::DirectPath;
+        ctx.trailing_slash || ctx.qual.needs_stat() || origin == CandidateOrigin::DirectPath;
     if needs_stat {
         let Ok(nfb) = NulFreeBytes::new(path) else {
             return;
@@ -363,20 +369,8 @@ fn try_emit_candidate(
                 return;
             }
         }
-        if ctx.qual.needs_lstat() {
-            let Ok(meta) = world.lstat(&nfb) else {
-                return;
-            };
-            if ctx.qual.plain_file && !meta.is_file {
-                return;
-            }
-            if ctx.qual.directory && !meta.is_dir {
-                return;
-            }
-            if ctx.qual.symlink && !meta.is_symlink {
-                return;
-            }
-            if ctx.qual.executable && !(meta.is_file && (meta.mode & 0o111) != 0) {
+        if ctx.qual.needs_stat() {
+            if !ctx.qual.matches_path(world, &nfb) {
                 return;
             }
         } else if origin == CandidateOrigin::DirectPath

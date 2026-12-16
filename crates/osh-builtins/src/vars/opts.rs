@@ -11,7 +11,7 @@ use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{eval_shift_count, is_valid_ident, write_all_fd, write_stderr};
 use crate::vars::print_vars_matching;
 
 /// `unset [-fvm] [name ...]`
@@ -163,7 +163,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut pop_end = false;
     let mut idx = 0usize;
@@ -192,7 +192,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     let rest = &args[idx..];
     let (count, targets): (usize, &[SmallBytes]) = if rest.is_empty() {
         (1, &[])
-    } else if let Some(n) = parse_int_arg(rest[0].as_bytes()) {
+    } else if let Some(n) = eval_shift_count(rest[0].as_bytes(), state, world, host)? {
         if n < 0 {
             write_stderr(world, "shift", "negative shift count");
             return Ok(ExitStatus::FAILURE);

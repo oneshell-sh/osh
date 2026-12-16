@@ -221,3 +221,40 @@ fn make_realpath(cwd: &[u8], path: &[u8]) -> SmallBytes {
     }
     abs
 }
+
+pub(super) fn apply_case_mod(s: SmallBytes, mode: osh_hir::CaseMode) -> SmallBytes {
+    let mut bytes = s.as_bytes().to_vec();
+    match mode {
+        osh_hir::CaseMode::UpperFirst => {
+            if let Some(first) = bytes.first_mut() {
+                first.make_ascii_uppercase();
+            }
+        }
+        osh_hir::CaseMode::UpperAll => bytes.make_ascii_uppercase(),
+        osh_hir::CaseMode::LowerFirst => {
+            if let Some(first) = bytes.first_mut() {
+                first.make_ascii_lowercase();
+            }
+        }
+        osh_hir::CaseMode::LowerAll => bytes.make_ascii_lowercase(),
+        osh_hir::CaseMode::ToggleFirst => {
+            if let Some(first) = bytes.first_mut() {
+                toggle_ascii_case(first);
+            }
+        }
+        osh_hir::CaseMode::ToggleAll => {
+            for b in &mut bytes {
+                toggle_ascii_case(b);
+            }
+        }
+    }
+    SmallBytes::from(bytes)
+}
+
+fn toggle_ascii_case(b: &mut u8) {
+    if b.is_ascii_lowercase() {
+        b.make_ascii_uppercase();
+    } else if b.is_ascii_uppercase() {
+        b.make_ascii_lowercase();
+    }
+}

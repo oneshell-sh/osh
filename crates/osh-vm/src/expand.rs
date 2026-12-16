@@ -11,8 +11,9 @@ mod zsh_flags;
 
 pub use prompt::expand_prompt;
 
-use osh_core::SmallBytes;
+use osh_core::{DialectId, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
+use osh_pattern::has_inline_qualifiers;
 use osh_sys::OsWorld;
 
 use crate::arith::eval_arith;
@@ -196,6 +197,9 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match &word.parts[0] {
         WordPart::Literal { bytes, quoted } => {
+            let has_bare_qual = ctx.state.policy.dialect == DialectId::Zsh
+                && bytes.as_bytes().ends_with(b")")
+                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob);
             let skip_glob = *quoted
                 || glob_mode == GlobMode::Disabled
                 || (glob_mode == GlobMode::SuppressOnAssign
@@ -204,11 +208,11 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .iter()
                         .position(|&b| b == b'=')
                         .is_some_and(|p| p > 0))
-                || !has_glob_meta(
+                || (!has_glob_meta(
                     bytes.as_bytes(),
                     ctx.state.syntax.extended_glob,
                     ctx.state.syntax.ksh_glob,
-                );
+                ) && !has_bare_qual);
             if skip_glob {
                 return Ok(Some(vec![bytes.clone()]));
             }

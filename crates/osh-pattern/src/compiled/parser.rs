@@ -42,13 +42,24 @@ impl PatternParser<'_> {
         }
     }
 
+    fn is_exclude_tilde(&self, in_group: bool) -> bool {
+        if !self.opts.extended_glob || self.peek() != Some(b'~') {
+            return false;
+        }
+        match self.src.get(self.pos + 1).copied() {
+            None | Some(b'~') => false,
+            Some(b')' | b'|') if in_group => false,
+            Some(_) => true,
+        }
+    }
+
     fn parse_exclude(&mut self, in_group: bool) -> GlobNode {
         let first = self.parse_seq(in_group);
         if !self.opts.extended_glob {
             return first;
         }
         let mut excludes = Vec::new();
-        while self.peek() == Some(b'~') {
+        while self.is_exclude_tilde(in_group) {
             self.pos += 1;
             excludes.push(self.parse_seq(in_group));
         }
@@ -68,7 +79,7 @@ impl PatternParser<'_> {
             if in_group && matches!(b, b')' | b'|') {
                 break;
             }
-            if self.opts.extended_glob && b == b'~' {
+            if self.is_exclude_tilde(in_group) {
                 break;
             }
             if self.opts.extended_glob && b == b'^' {

@@ -32,10 +32,12 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     let saved_alias_mode = ctx.state.syntax.alias_mode;
+    let saved_comments = ctx.state.syntax.interactive_comments;
     let saved_source_file = ctx.state.current_source_file.clone();
     if spec.unaliased {
         ctx.state.syntax.alias_mode = AliasMode::Disabled;
     }
+    ctx.state.syntax.interactive_comments = true;
     ctx.state.current_source_file = Some(found_path.clone());
 
     let ksh_style = spec.ksh_style || ctx.state.get_zsh_option("kshautoload").unwrap_or(false);
@@ -57,6 +59,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     ctx.state.syntax.alias_mode = saved_alias_mode;
+    ctx.state.syntax.interactive_comments = saved_comments;
     ctx.state.current_source_file = saved_source_file;
     match eval_res {
         Ok(_) => {}

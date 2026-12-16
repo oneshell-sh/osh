@@ -460,9 +460,20 @@ impl Verifier<'_> {
             match sub {
                 Subscript::At | Subscript::Star => {}
                 Subscript::Index(id) => self.arith(*id)?,
-                Subscript::Slice { start, end } => {
+                Subscript::IndexOrKey { arith, key } => {
+                    self.arith(*arith)?;
+                    self.word(*key)?;
+                }
+                Subscript::Slice {
+                    start,
+                    end,
+                    raw_key,
+                } => {
                     self.arith(*start)?;
                     self.opt_arith(*end)?;
+                    if let Some(w) = raw_key {
+                        self.word(*w)?;
+                    }
                 }
                 Subscript::Key(w) => self.word(*w)?,
                 Subscript::Fish(indices) => {

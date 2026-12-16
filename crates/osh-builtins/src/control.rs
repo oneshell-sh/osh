@@ -1,15 +1,18 @@
 //! Control-flow, evaluation, alias, trap, test, and `let` builtins.
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+mod alias;
+
+pub(crate) use alias::{builtin_alias, builtin_unalias};
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SigDisp};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::test_expr::run_test;
 use crate::util::{
-    get_var_scalar, parse_int_arg, parse_signal, signal_name, single_quote_bytes, write_all_fd,
-    write_stderr,
+    eval_arith_int_arg, get_var_scalar, parse_int_arg, parse_signal, signal_name,
+    single_quote_bytes, write_all_fd, write_stderr,
 };
 
 /// `:` (null utility)
@@ -68,11 +71,11 @@ pub(crate) fn builtin_return<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let code = match args.first() {
         None => state.last_status,
-        Some(arg) => match parse_int_arg(arg.as_bytes()) {
+        Some(arg) => match eval_arith_int_arg(arg.as_bytes(), state, world, host)? {
             Some(n) => ExitStatus((n & 0xff) as i32),
             None => {
                 write_stderr(world, "return", "numeric argument required");
@@ -261,253 +264,6 @@ fn resolve_source_path<W: OsWorld>(
         return Some(SmallBytes::from_slice(file));
     }
     None
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum AliasKind {
-    Normal,
-    Global,
-    Suffix,
-}
-
-/// `alias [-gsrLm] [name[=value] ...]`
-pub(crate) fn builtin_alias<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    let mut kind = AliasKind::Normal;
-    let mut reusable = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'g' => kind = AliasKind::Global,
-                b's' => kind = AliasKind::Suffix,
-                b'r' => kind = AliasKind::Normal,
-                b'L' => reusable = true,
-                b'm' => {}
-                _ => {
-                    write_stderr(
-                        world,
-                        "alias",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
-    }
-
-    let rest = &args[idx..];
-    if rest.is_empty() {
-        return print_aliases(state, world, kind, reusable);
-    }
-
-    let mut status = ExitStatus::SUCCESS;
-    for arg in rest {
-        let b = arg.as_bytes();
-        if let Some(eq) = b.iter().position(|&c| c == b'=') {
-            let name = &b[..eq];
-            let val = SmallBytes::from_slice(&b[eq + 1..]);
-            let sym = state.intern(name);
-            let tbl = state.aliases_mut();
-            match kind {
-                AliasKind::Normal => {
-                    tbl.set_normal(sym, val);
-                }
-                AliasKind::Global => {
-                    tbl.set_global(sym, val);
-                }
-                AliasKind::Suffix => {
-                    tbl.set_suffix(sym, val);
-                }
-            }
-        } else {
-            let found = state.interner.lookup(b).and_then(|sym| match kind {
-                AliasKind::Normal => state.aliases.get_normal(sym),
-                AliasKind::Global => state.aliases.get_global(sym),
-                AliasKind::Suffix => state.aliases.get_suffix(sym),
-            });
-            if let Some(val) = found {
-                let mut line = Vec::new();
-                format_alias_line(b, val.as_bytes(), kind, reusable, &mut line);
-                write_all_fd(world, Fd::STDOUT, &line)?;
-            } else {
-                status = ExitStatus::FAILURE;
-            }
-        }
-    }
-    Ok(status)
-}
-
-fn print_aliases<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    kind: AliasKind,
-    reusable: bool,
-) -> Result<ExitStatus, VmError> {
-    let map = match kind {
-        AliasKind::Normal => &state.aliases.normal,
-        AliasKind::Global => &state.aliases.global,
-        AliasKind::Suffix => &state.aliases.suffix,
-    };
-    let mut items: Vec<(&[u8], &[u8])> = map
-        .iter()
-        .filter_map(|(&sym, val)| {
-            let name = state.interner.try_resolve(sym)?;
-            Some((name, val.as_bytes()))
-        })
-        .collect();
-    items.sort_unstable_by_key(|(k, _)| *k);
-
-    let mut out = Vec::new();
-    for (k, v) in items {
-        format_alias_line(k, v, kind, reusable, &mut out);
-    }
-    write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
-}
-
-fn format_alias_line(name: &[u8], val: &[u8], kind: AliasKind, reusable: bool, out: &mut Vec<u8>) {
-    if reusable {
-        out.extend_from_slice(b"alias ");
-        match kind {
-            AliasKind::Global => out.extend_from_slice(b"-g "),
-            AliasKind::Suffix => out.extend_from_slice(b"-s "),
-            AliasKind::Normal => {}
-        }
-    }
-    out.extend_from_slice(name);
-    out.push(b'=');
-    out.extend_from_slice(&single_quote_bytes(val));
-    out.push(b'\n');
-}
-
-/// `unalias [-agsm] [name ...]`
-pub(crate) fn builtin_unalias<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    let mut all = false;
-    let mut pattern_mode = false;
-    let mut kind = AliasKind::Normal;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'a' => all = true,
-                b'm' => pattern_mode = true,
-                b'g' => kind = AliasKind::Global,
-                b's' => kind = AliasKind::Suffix,
-                _ => {
-                    write_stderr(
-                        world,
-                        "unalias",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
-    }
-
-    if all {
-        state.aliases_mut().clear();
-        return Ok(ExitStatus::SUCCESS);
-    }
-
-    let opts = PatternOpts {
-        extended_glob: state.syntax.extended_glob,
-        ksh_glob: state.syntax.ksh_glob,
-        nocase: state.policy.glob_nocase,
-    };
-
-    let mut status = ExitStatus::SUCCESS;
-    for arg in &args[idx..] {
-        let raw = arg.as_bytes();
-        if pattern_mode {
-            let pat = compile_pattern_bytes(raw, opts);
-            let syms: Vec<Symbol> = match kind {
-                AliasKind::Normal => &state.aliases.normal,
-                AliasKind::Global => &state.aliases.global,
-                AliasKind::Suffix => &state.aliases.suffix,
-            }
-            .keys()
-            .copied()
-            .filter(|&sym| {
-                state
-                    .interner
-                    .try_resolve(sym)
-                    .is_some_and(|n| pat.is_match(n))
-            })
-            .collect();
-            let tbl = state.aliases_mut();
-            for sym in syms {
-                match kind {
-                    AliasKind::Normal => {
-                        tbl.remove_normal(sym);
-                    }
-                    AliasKind::Global => {
-                        tbl.remove_global(sym);
-                    }
-                    AliasKind::Suffix => {
-                        tbl.remove_suffix(sym);
-                    }
-                }
-            }
-        } else if let Some(sym) = state.interner.lookup(raw) {
-            let tbl = state.aliases_mut();
-            let removed = tbl.remove_normal(sym).is_some()
-                || tbl.remove_global(sym).is_some()
-                || tbl.remove_suffix(sym).is_some();
-            if !removed {
-                write_stderr(
-                    world,
-                    "unalias",
-                    &format!(
-                        "no such hash table element: {}",
-                        String::from_utf8_lossy(raw)
-                    ),
-                );
-                status = ExitStatus::FAILURE;
-            }
-        } else {
-            write_stderr(
-                world,
-                "unalias",
-                &format!(
-                    "no such hash table element: {}",
-                    String::from_utf8_lossy(raw)
-                ),
-            );
-            status = ExitStatus::FAILURE;
-        }
-    }
-    Ok(status)
 }
 
 /// `trap [action] [signal ...]`

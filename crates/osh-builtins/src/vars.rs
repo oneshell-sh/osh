@@ -32,6 +32,8 @@ struct TypesetOpts {
     nameref: bool,
     print_mode: bool,
     functions: bool,
+    functions_names_only: bool,
+    pattern_mode: bool,
 }
 
 /// `export [-pn] [name[=value] ...]`
@@ -230,8 +232,14 @@ fn run_typeset<W: OsWorld>(
                 b'T' => opts.tied = adding,
                 b'n' => opts.nameref = adding,
                 b'p' => opts.print_mode = adding,
-                b'f' => opts.functions = adding,
-                b'L' | b'R' | b'Z' | b'h' | b't' | b'm' => {}
+                b'f' => {
+                    opts.functions = true;
+                    if !adding {
+                        opts.functions_names_only = true;
+                    }
+                }
+                b'm' => opts.pattern_mode = true,
+                b'L' | b'R' | b'Z' | b'h' | b't' => {}
                 _ => {
                     write_stderr(
                         world,
@@ -248,7 +256,13 @@ fn run_typeset<W: OsWorld>(
 
     let rest = &args[idx..];
     if opts.functions {
-        return list_functions(rest, state, world);
+        return list_functions(
+            rest,
+            opts.functions_names_only,
+            opts.pattern_mode,
+            state,
+            world,
+        );
     }
     if opts.tied {
         return handle_tied_typeset(cmd_name, rest, &opts, state, world);
@@ -592,21 +606,48 @@ pub(super) fn print_vars_matching<W: OsWorld>(
 
 fn list_functions<W: OsWorld>(
     names: &[SmallBytes],
+    names_only: bool,
+    pattern_mode: bool,
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut list: Vec<&[u8]> = Vec::new();
-    if names.is_empty() {
+    if names.is_empty() || pattern_mode {
+        let mut all_names: Vec<&[u8]> = Vec::new();
         for (&sym, _) in state.functions.iter() {
             if let Some(n) = state.interner.try_resolve(sym) {
-                list.push(n);
+                all_names.push(n);
             }
         }
-        list.sort_unstable();
+        for (&sym, _) in state.autoloads.iter() {
+            if !state.functions.contains(sym)
+                && let Some(n) = state.interner.try_resolve(sym)
+            {
+                all_names.push(n);
+            }
+        }
+        all_names.sort_unstable();
+        if pattern_mode && !names.is_empty() {
+            let pat_opts = osh_pattern::PatternOpts {
+                extended_glob: state.syntax.extended_glob,
+                ksh_glob: state.syntax.ksh_glob,
+                nocase: state.policy.glob_nocase,
+            };
+            for pat_arg in names {
+                let pat = osh_pattern::compile_pattern_bytes(pat_arg.as_bytes(), pat_opts);
+                for &n in &all_names {
+                    if pat.is_match(n) {
+                        list.push(n);
+                    }
+                }
+            }
+        } else {
+            list = all_names;
+        }
     } else {
         for n in names {
             if let Some(sym) = state.interner.lookup(n.as_bytes())
-                && state.functions.contains(sym)
+                && (state.functions.contains(sym) || state.autoloads.contains(sym))
             {
                 list.push(n.as_bytes());
             } else {
@@ -617,7 +658,11 @@ fn list_functions<W: OsWorld>(
     let mut out = Vec::new();
     for n in list {
         out.extend_from_slice(n);
-        out.extend_from_slice(b" () {\n\t# function\n}\n");
+        if names_only {
+            out.push(b'\n');
+        } else {
+            out.extend_from_slice(b" () {\n\t# function\n}\n");
+        }
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)

@@ -1,10 +1,10 @@
 //! Tilde expansion, brace expansion, IFS field splitting, and pathname globbing helpers.
 
-use osh_core::{NoMatchPolicy, SmallBytes};
+use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{
     BraceExpr, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier,
 };
-use osh_pattern::{GlobFsOpts, expand_pathname_glob};
+use osh_pattern::{GlobFsOpts, expand_pathname_glob, has_inline_qualifiers};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -266,12 +266,20 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
-    let has_glob = !qualifiers.is_empty()
+    let has_meta = !qualifiers.is_empty()
         || field
             .iter()
             .any(|s| s.glob_eligible && has_glob_meta(s.bytes.as_bytes(), ext, ksh));
 
-    if !has_glob {
+    let trailing_bare_qual = !has_meta
+        && ctx.state.policy.dialect == DialectId::Zsh
+        && field
+            .iter()
+            .rev()
+            .find(|s| !s.bytes.is_empty())
+            .is_some_and(|s| s.glob_eligible && s.bytes.as_bytes().ends_with(b")"));
+
+    if !has_meta && !trailing_bare_qual {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -283,6 +291,11 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             escape_pattern_bytes(seg.bytes.as_bytes(), &mut pat_buf);
         }
+    }
+
+    if trailing_bare_qual && !has_inline_qualifiers(&pat_buf, ksh) {
+        out.push(concat_segments_literal(field));
+        return Ok(());
     }
 
     let mut effective_quals = qualifiers.to_vec();

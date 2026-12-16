@@ -15,7 +15,7 @@ pub(crate) use glob::{
     skip_single_quoted, unquote_heredoc_delimiter,
 };
 use glob::{
-    parse_extglob_alts, parse_zsh_qualifiers, try_parse_brace, try_parse_char_class,
+    parse_extglob_alts, try_parse_brace, try_parse_char_class, try_parse_static_zsh_qualifiers,
     try_parse_tilde,
 };
 
@@ -226,10 +226,14 @@ fn parse_word_expr_mode(
                 && saw_glob
                 && find_matching_paren(raw, pos) == Some(raw.len() - 1) =>
             {
-                flush_lit(&mut lit_buf, false, &mut parts);
-                let quals = parse_zsh_qualifiers(&raw[pos + 1..raw.len() - 1]);
-                parts.push(WordPart::Glob(GlobPart::ZshQualifiers(quals)));
-                pos = raw.len();
+                if let Some(quals) = try_parse_static_zsh_qualifiers(&raw[pos + 1..raw.len() - 1]) {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    parts.push(WordPart::Glob(GlobPart::ZshQualifiers(quals)));
+                    pos = raw.len();
+                } else {
+                    lit_buf.push(b);
+                    pos += 1;
+                }
             }
             _ => {
                 lit_buf.push(b);

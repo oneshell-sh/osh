@@ -156,7 +156,8 @@ impl Printer<'_> {
                 Subscript::At => self.out.push('@'),
                 Subscript::Star => self.out.push('*'),
                 Subscript::Index(id) => self.arith(*id),
-                Subscript::Slice { start, end } => {
+                Subscript::IndexOrKey { arith, .. } => self.arith(*arith),
+                Subscript::Slice { start, end, .. } => {
                     self.arith(*start);
                     self.out.push(',');
                     self.opt_arith(*end);

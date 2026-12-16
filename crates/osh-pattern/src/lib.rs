@@ -40,7 +40,7 @@ pub use compiled::{
     CompiledPattern, GlobProgram, Pattern, PatternOpts, compile_glob_parts,
     compile_glob_parts_in_unit, compile_pattern_bytes, compile_word_expr_in_unit,
 };
-pub use glob_fs::{GlobFsOpts, expand_pathname_glob};
+pub use glob_fs::{GlobFsOpts, expand_pathname_glob, has_inline_qualifiers};
 
 #[cfg(test)]
 mod tests {
@@ -496,5 +496,57 @@ mod tests {
                 SmallBytes::from("/proj/src/sub/mod.rs"),
             ]
         );
+    }
+
+    #[test]
+    fn zsh_complex_glob_qualifiers_and_trailing_tilde() {
+        let mut world = MockWorld::new();
+        let _ = world.umask(Some(0));
+        world.add_dir("/comp");
+        let flags = osh_sys::OpenFlags::WRITE_TRUNC;
+        for (p, mode) in [
+            ("/comp/_git", 0o644),
+            ("/comp/_cargo", 0o664),
+            ("/comp/_bad", 0o666),
+            ("/comp/_bak~", 0o644),
+            ("/comp/_git.zwc", 0o644),
+            ("/comp/readme", 0o644),
+        ] {
+            let fd = world
+                .open_fd(&NulFreeBytes::new(p).unwrap(), flags, mode)
+                .unwrap();
+            let _ = world.close_fd(fd);
+        }
+
+        // Trailing `~` in EXTENDED_GLOB alt/end is a literal tilde, not exclude-empty.
+        let pat = compile_pattern_bytes(b"^([^_]*|*[\x3b|&]*|*~|*.zwc)", ext_opts());
+        assert!(pat.is_match(b"_git"));
+        assert!(pat.is_match(b"_cargo"));
+        assert!(!pat.is_match(b"_bak~"));
+        assert!(!pat.is_match(b"_git.zwc"));
+        assert!(!pat.is_match(b"readme"));
+
+        // Complex compaudit-style OR/negated/mode/uid qualifier list with (N).
+        let uid = world.uid();
+        let secure_q = format!("/comp/_git(N-f:g+w:,-f:o+w:,-^u0u{uid})");
+        assert!(has_inline_qualifiers(secure_q.as_bytes(), false));
+        let res = expand_pathname_glob(&world, secure_q.as_bytes(), GlobFsOpts::default()).unwrap();
+        assert!(res.is_empty());
+
+        let gw_q = format!("/comp/_*(N-f:g+w:,-f:o+w:,-^u0u{uid})");
+        let insecure =
+            expand_pathname_glob(&world, gw_q.as_bytes(), GlobFsOpts::default()).unwrap();
+        assert_eq!(
+            insecure,
+            vec![
+                SmallBytes::from("/comp/_bad"),
+                SmallBytes::from("/comp/_cargo")
+            ]
+        );
+
+        // History modifier :t inside inline glob qualifiers.
+        let tails = expand_pathname_glob(&world, b"/comp/_*(N:t)", GlobFsOpts::default()).unwrap();
+        assert!(tails.contains(&SmallBytes::from("_git")));
+        assert!(tails.contains(&SmallBytes::from("_cargo")));
     }
 }

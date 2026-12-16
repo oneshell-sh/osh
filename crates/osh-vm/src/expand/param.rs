@@ -2,8 +2,7 @@
 
 use osh_core::{ArrayBase, ConcatMode, SmallBytes, Symbol};
 use osh_hir::{
-    AssignScope, CaseMode, FishIndex, HirUnit, ParamExpand, ParamOp, Subscript, TrimSide,
-    ZshParamFlag,
+    AssignScope, FishIndex, HirUnit, ParamExpand, ParamOp, Subscript, TrimSide, ZshParamFlag,
 };
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::Value;
@@ -15,12 +14,15 @@ pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
 use crate::expand::lazy_params::{
     eval_target_exists, resolve_named, resolve_target, try_resolve_lazy_subscript,
 };
-use crate::expand::modifiers::apply_zsh_modifiers;
+use crate::expand::modifiers::{apply_case_mod, apply_zsh_modifiers};
 use crate::expand::subscript::{
     apply_array_filter, expand_assoc_key_word, param_val_len, try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, apply_zsh_flags, count_words_bytes};
-use crate::expand::{Segment, WordFragment, expand_word_pattern, expand_word_scalar};
+use crate::expand::{
+    GlobMode, Segment, WordFragment, expand_word_fields_with_glob, expand_word_pattern,
+    expand_word_scalar,
+};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -37,9 +39,13 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(v) => v && !in_double_quotes,
         None => !in_double_quotes && ctx.state.policy.word_split_default,
     };
+    let has_tilde_flag = param
+        .zsh_flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"~"));
     let glob_eligible = match param.glob_override {
         Some(v) => v && !in_double_quotes,
-        None => !in_double_quotes && ctx.state.policy.glob_on_expansion,
+        None => !in_double_quotes && (has_tilde_flag || ctx.state.policy.glob_on_expansion),
     };
     let make_seg = |bytes: SmallBytes| {
         vec![Segment {
@@ -233,6 +239,7 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         &param.op,
         &param.zsh_flags,
         target_sym,
+        in_double_quotes,
         &mut consumed,
     )?;
 
@@ -286,14 +293,7 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let key = expand_assoc_key_word(ctx, unit, *w)?;
             match val {
-                ParamVal::Assoc(pairs) => {
-                    for (k, v) in pairs {
-                        if k == key {
-                            return Ok(ParamVal::Scalar(v));
-                        }
-                    }
-                    Ok(ParamVal::Unset)
-                }
+                ParamVal::Assoc(pairs) => Ok(lookup_assoc_pairs(pairs, &key)),
                 other => {
                     let idx =
                         crate::arith::coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
@@ -304,19 +304,34 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         Subscript::Index(a) => match val {
             ParamVal::Assoc(pairs) => {
                 let key = eval_assoc_key(ctx, unit, *a)?;
-                for (k, v) in pairs {
-                    if k == key {
-                        return Ok(ParamVal::Scalar(v));
-                    }
-                }
-                Ok(ParamVal::Unset)
+                Ok(lookup_assoc_pairs(pairs, &key))
             }
             other => {
                 let idx = eval_arith(ctx, unit, *a)?.to_int();
                 Ok(index_param_val(other, idx, base))
             }
         },
-        Subscript::Slice { start, end } => {
+        Subscript::IndexOrKey { arith, key } => match val {
+            ParamVal::Assoc(pairs) => {
+                let k = expand_assoc_key_word(ctx, unit, *key)?;
+                Ok(lookup_assoc_pairs(pairs, &k))
+            }
+            other => {
+                let idx = eval_arith(ctx, unit, *arith)?.to_int();
+                Ok(index_param_val(other, idx, base))
+            }
+        },
+        Subscript::Slice {
+            start,
+            end,
+            raw_key,
+        } => {
+            if let Some(key_w) = raw_key
+                && let ParamVal::Assoc(pairs) = val
+            {
+                let k = expand_assoc_key_word(ctx, unit, *key_w)?;
+                return Ok(lookup_assoc_pairs(pairs, &k));
+            }
             let s_idx = eval_arith(ctx, unit, *start)?.to_int();
             let e_idx = match end {
                 Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
@@ -359,6 +374,19 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+fn lookup_assoc_pairs(pairs: Vec<(SmallBytes, SmallBytes)>, key: &SmallBytes) -> ParamVal {
+    for (k, v) in pairs {
+        if k == *key {
+            return ParamVal::Scalar(v);
+        }
+    }
+    ParamVal::Unset
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "operator evaluation threads quoting context alongside target metadata and consumed flags"
+)]
 fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -366,6 +394,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     op: &ParamOp,
     zsh_flags: &[ZshParamFlag],
     target_sym: Option<Symbol>,
+    in_double_quotes: bool,
     consumed: &mut ConsumedZshFlags,
 ) -> Result<ParamVal, VmError> {
     match op {
@@ -418,7 +447,17 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamOp::Default { colon_null, word } => {
             if is_missing(&val, *colon_null) {
-                Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
+                let is_unquoted_cmdsubst = !in_double_quotes
+                    && unit.word(*word).is_some_and(|(w, _)| {
+                        matches!(w.parts.as_slice(), [osh_hir::WordPart::CmdSubst { .. }])
+                    });
+                if is_unquoted_cmdsubst {
+                    let fields =
+                        expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
+                    Ok(ParamVal::Array(fields))
+                } else {
+                    Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
+                }
             } else {
                 Ok(val)
             }
@@ -666,43 +705,6 @@ fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
                 .min(len),
             ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0).min(len),
         }
-    }
-}
-
-fn apply_case_mod(s: SmallBytes, mode: CaseMode) -> SmallBytes {
-    let mut bytes = s.as_bytes().to_vec();
-    match mode {
-        CaseMode::UpperFirst => {
-            if let Some(first) = bytes.first_mut() {
-                first.make_ascii_uppercase();
-            }
-        }
-        CaseMode::UpperAll => bytes.make_ascii_uppercase(),
-        CaseMode::LowerFirst => {
-            if let Some(first) = bytes.first_mut() {
-                first.make_ascii_lowercase();
-            }
-        }
-        CaseMode::LowerAll => bytes.make_ascii_lowercase(),
-        CaseMode::ToggleFirst => {
-            if let Some(first) = bytes.first_mut() {
-                toggle_ascii_case(first);
-            }
-        }
-        CaseMode::ToggleAll => {
-            for b in &mut bytes {
-                toggle_ascii_case(b);
-            }
-        }
-    }
-    SmallBytes::from(bytes)
-}
-
-fn toggle_ascii_case(b: &mut u8) {
-    if b.is_ascii_lowercase() {
-        b.make_ascii_uppercase();
-    } else if b.is_ascii_uppercase() {
-        b.make_ascii_lowercase();
     }
 }
 

@@ -427,3 +427,68 @@ pub(crate) fn signal_name(sig: Signal) -> Option<&'static str> {
         .find(|&&(num, _)| num == sig.0)
         .map(|&(_, name)| name)
 }
+
+/// Evaluates `raw` as a Zsh integer or arithmetic expression (e.g., `return ret`, `shift OPTIND-1`).
+pub(crate) fn eval_arith_int_arg<W: OsWorld>(
+    raw: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn osh_vm::EvalHost<W>,
+) -> Result<Option<i64>, osh_vm::VmError> {
+    if let Some(n) = parse_int_arg(raw) {
+        return Ok(Some(n));
+    }
+    if state.policy.dialect != osh_core::DialectId::Zsh {
+        return Ok(None);
+    }
+    let tmp_sym = state.intern(b"__osh_arith_arg__");
+    let prev = state
+        .scopes
+        .get(tmp_sym, state.policy.scope_mode)
+        .and_then(|s| s.value.clone());
+    let mut snippet = Vec::with_capacity(raw.len() + 28);
+    snippet.extend_from_slice(b"(( __osh_arith_arg__ = (");
+    snippet.extend_from_slice(raw);
+    snippet.extend_from_slice(b") ))");
+    let res = host.eval_bytes(state, world, osh_core::DialectId::Zsh, &snippet);
+    let val = state
+        .scopes
+        .get(tmp_sym, state.policy.scope_mode)
+        .and_then(|s| s.value.as_ref())
+        .and_then(|v| parse_int_arg(v.to_scalar_bytes(b' ').as_bytes()));
+    let policy = state.policy.clone();
+    match prev {
+        Some(old) => {
+            let _ = state
+                .scopes
+                .set_var(tmp_sym, old, osh_hir::AssignScope::Default, &policy);
+        }
+        None => {
+            let _ = state.scopes.unset_var(tmp_sym, policy.scope_mode);
+        }
+    }
+    if res.is_ok() { Ok(val) } else { Ok(None) }
+}
+
+/// Parses an optional Zsh arithmetic shift count (`shift 2`, `shift OPTIND-1`, `shift n`).
+/// Returns `Ok(None)` when `raw` names an existing dense array (e.g., `shift _i_line`).
+pub(crate) fn eval_shift_count<W: OsWorld>(
+    raw: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn osh_vm::EvalHost<W>,
+) -> Result<Option<i64>, osh_vm::VmError> {
+    if let Some(n) = parse_int_arg(raw) {
+        return Ok(Some(n));
+    }
+    if is_valid_ident(raw)
+        && let Some(sym) = state.interner.lookup(raw)
+        && state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .is_some_and(|s| matches!(s.value, Some(osh_state::Value::DenseArray(_))))
+    {
+        return Ok(None);
+    }
+    eval_arith_int_arg(raw, state, world, host)
+}
