@@ -1,0 +1,25 @@
+[package]
+name = "osh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "osh"
+path = "src/main.rs"
+
+[dependencies]
+osh-core.workspace = true
+osh-sys.workspace = true
+osh-hir.workspace = true
+osh-mir.workspace = true
+osh-jit-forge.workspace = true
+osh-state.workspace = true
+osh-frontend.workspace = true
+osh-parse-zsh.workspace = true
+osh-vm.workspace = true
+osh-builtins.workspace = true

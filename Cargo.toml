@@ -11,6 +11,8 @@ members = [
     "crates/osh-frontend",
     "crates/osh-parse-zsh",
     "crates/osh-vm",
+    "crates/osh-builtins",
+    "crates/osh",
 ]
 
 [workspace.package]
@@ -37,6 +39,9 @@ osh-jit-forge = { path = "crates/osh-jit-forge" }
 osh-pattern = { path = "crates/osh-pattern" }
 osh-state = { path = "crates/osh-state" }
 osh-frontend = { path = "crates/osh-frontend" }
+osh-parse-zsh = { path = "crates/osh-parse-zsh" }
+osh-vm = { path = "crates/osh-vm" }
+osh-builtins = { path = "crates/osh-builtins" }
 
 bitflags = "2.9"
 libc = "0.2"
