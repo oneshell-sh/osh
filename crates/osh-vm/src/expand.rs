@@ -1,5 +1,6 @@
 //! Attributed 2-stage word expander with zero-sentinel quoting and Zsh fast path.
 
+mod dyn_dir;
 mod glob_ifs;
 mod lazy_params;
 mod lazy_tables;
@@ -7,11 +8,12 @@ mod modifiers;
 mod modifiers_path;
 pub mod param;
 pub mod prompt;
+mod prompt_date;
 pub(crate) mod subscript;
 mod var_format;
 mod zsh_flags;
 
-pub use prompt::expand_prompt;
+pub use prompt::{expand_prompt, expand_prompt_with_host};
 
 use osh_core::{DialectId, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
@@ -102,19 +104,60 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut qualifiers: Vec<ZshGlobQualifier> = Vec::new();
     let mut fragments: Vec<WordFragment> = Vec::with_capacity(word.parts.len());
-    for part in &word.parts {
+    let mut part_start = 0usize;
+    if let Some((dyn_name, tail, consumed)) = dyn_dir::extract_dyn_tilde_prefix(&word.parts) {
+        part_start = consumed;
+        if let Some(dir) = dyn_dir::expand_dynamic_named_dir(ctx, &dyn_name)? {
+            let mut segs = vec![Segment {
+                bytes: dir,
+                quoted: true,
+                split_eligible: false,
+                glob_eligible: false,
+            }];
+            if !tail.is_empty() {
+                segs.push(Segment {
+                    bytes: SmallBytes::from(tail),
+                    quoted: false,
+                    split_eligible: false,
+                    glob_eligible: true,
+                });
+            }
+            fragments.push(WordFragment::Single(segs));
+        } else {
+            let mut lit = Vec::with_capacity(dyn_name.len() + 3 + tail.len());
+            lit.extend_from_slice(b"~[");
+            lit.extend_from_slice(&dyn_name);
+            lit.push(b']');
+            lit.extend_from_slice(&tail);
+            fragments.push(WordFragment::Single(vec![Segment {
+                bytes: SmallBytes::from(lit),
+                quoted: true,
+                split_eligible: false,
+                glob_eligible: false,
+            }]));
+        }
+    }
+    for part in &word.parts[part_start..] {
         fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
     }
 
     let combined = combine_fragments(fragments);
     let ifs = read_ifs(ctx);
+    let magic_ksh_no_split =
+        ctx.state.extra_option("magicequalsubst", false) && ctx.state.syntax.ksh_typeset;
     let mut after_split: Vec<Vec<Segment>> = Vec::with_capacity(combined.len());
     for field in combined {
-        split_field_by_ifs(field, &ifs, &mut after_split);
+        if magic_ksh_no_split && field_has_assign_eq(&field) {
+            after_split.push(field);
+        } else {
+            split_field_by_ifs(field, &ifs, &mut after_split);
+        }
     }
 
     let mut out = Vec::with_capacity(after_split.len());
-    for field in after_split {
+    for mut field in after_split {
+        dyn_dir::try_apply_equals_subst(ctx, &mut field)?;
+        dyn_dir::try_apply_magic_equal_subst(ctx, &mut field);
         let suppress = effective_glob == GlobMode::Disabled
             || (effective_glob == GlobMode::SuppressOnAssign && field_has_assign_eq(&field));
         if suppress {
@@ -145,16 +188,24 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
         match &word.parts[0] {
             WordPart::Literal { bytes, .. } => return Ok(bytes.clone()),
             WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
-            WordPart::Arith(a) => return Ok(eval_arith(ctx, unit, *a)?.to_small_bytes()),
+            WordPart::Arith(a) => {
+                let v = eval_arith(ctx, unit, *a)?;
+                ctx.state.last_arith_val = match v {
+                    crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
+                    _ => (v.to_int(), false, v.to_float()),
+                };
+                return Ok(v.to_small_bytes());
+            }
             _ => {}
         }
     }
 
+    let sep = param::slice_ops::first_ifs_sep(ctx);
     let mut qualifiers = Vec::new();
     let mut buf = Vec::new();
     for part in &word.parts {
         let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-        append_fragment_scalar(&frag, &mut buf);
+        append_fragment_scalar(&frag, sep, &mut buf);
     }
     Ok(SmallBytes::from(buf))
 }
@@ -199,6 +250,25 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match &word.parts[0] {
         WordPart::Literal { bytes, quoted } => {
+            if !*quoted {
+                let raw = bytes.as_bytes();
+                if raw.starts_with(b"=")
+                    && raw.len() > 1
+                    && ctx.state.policy.dialect == DialectId::Zsh
+                    && ctx.state.extra_option("equals", true)
+                {
+                    return Ok(None);
+                }
+                if raw.contains(&b'=') && ctx.state.extra_option("magicequalsubst", false) {
+                    return Ok(None);
+                }
+                if raw.contains(&b'[')
+                    && glob_mode != GlobMode::Disabled
+                    && ctx.state.extra_option("badpattern", true)
+                {
+                    return Ok(None);
+                }
+            }
             let has_bare_qual = ctx.state.policy.dialect == DialectId::Zsh
                 && bytes.as_bytes().ends_with(b")")
                 && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob);
@@ -222,10 +292,24 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::DoubleQuoted(inner) if inner.len() == 1 => match &inner[0] {
             WordPart::Literal { bytes, .. } => Ok(Some(vec![bytes.clone()])),
-            WordPart::Arith(a) => Ok(Some(vec![eval_arith(ctx, unit, *a)?.to_small_bytes()])),
+            WordPart::Arith(a) => {
+                let v = eval_arith(ctx, unit, *a)?;
+                ctx.state.last_arith_val = match v {
+                    crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
+                    _ => (v.to_int(), false, v.to_float()),
+                };
+                Ok(Some(vec![v.to_small_bytes()]))
+            }
             _ => Ok(None),
         },
-        WordPart::Arith(a) => Ok(Some(vec![eval_arith(ctx, unit, *a)?.to_small_bytes()])),
+        WordPart::Arith(a) => {
+            let v = eval_arith(ctx, unit, *a)?;
+            ctx.state.last_arith_val = match v {
+                crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
+                _ => (v.to_int(), false, v.to_float()),
+            };
+            Ok(Some(vec![v.to_small_bytes()]))
+        }
         _ => Ok(None),
     }
 }
@@ -281,7 +365,12 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         WordPart::Brace(brace) => expand_brace(ctx, unit, brace),
         WordPart::Param(p) => expand_param(ctx, unit, p, in_double_quotes),
         WordPart::Arith(arith_id) => {
-            let s = eval_arith(ctx, unit, *arith_id)?.to_small_bytes();
+            let v = eval_arith(ctx, unit, *arith_id)?;
+            ctx.state.last_arith_val = match v {
+                crate::arith::ArithVal::Float(f) => (v.to_int(), true, f),
+                _ => (v.to_int(), false, v.to_float()),
+            };
+            let s = v.to_small_bytes();
             Ok(WordFragment::Single(vec![Segment {
                 bytes: s,
                 quoted: in_double_quotes,
@@ -397,7 +486,7 @@ pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment
     branches.into_iter().flatten().collect()
 }
 
-pub(super) fn append_fragment_scalar(frag: &WordFragment, buf: &mut Vec<u8>) {
+pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: Option<u8>, buf: &mut Vec<u8>) {
     match frag {
         WordFragment::Single(segs) => {
             for s in segs {
@@ -406,8 +495,10 @@ pub(super) fn append_fragment_scalar(frag: &WordFragment, buf: &mut Vec<u8>) {
         }
         WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
             for (idx, segs) in items.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(b' ');
+                if idx > 0
+                    && let Some(b) = sep
+                {
+                    buf.push(b);
                 }
                 for s in segs {
                     buf.extend_from_slice(s.bytes.as_bytes());

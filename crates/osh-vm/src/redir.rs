@@ -150,15 +150,7 @@ impl SavedFdFrame {
                 }
             }
         }
-        for pid in self.multio_children {
-            loop {
-                match world.wait_pid(pid, WaitOpts::default()) {
-                    Ok(_) => break,
-                    Err(err) if err.is_interrupted() => continue,
-                    Err(_) => break,
-                }
-            }
-        }
+        // Leave `self.multio_children` running until the permanent descriptor is closed.
     }
 }
 
@@ -488,6 +480,11 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_path: &[u8],
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
+    if mode != OpenMode::Read && ctx.state.extra_option("restricted", false) {
+        return Err(VmError::Runtime(
+            "writing redirection not allowed in restricted mode".to_owned(),
+        ));
+    }
     let path = NulFreeBytes::new(raw_path)
         .map_err(|_| VmError::Runtime("redirection path contains NUL byte".to_owned()))?;
     if ctx.state.policy.noclobber

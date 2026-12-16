@@ -522,17 +522,18 @@ fn osr_overflow_and_signal_deopt_match_tier1() {
     let mut builtins = NoopBuiltins;
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new_lazy_jit(true);
-    let err = vm
+    let st = vm
         .exec_hir(&mut state, &mut world, &mut builtins, &mut host, &u)
-        .expect_err("div by zero at i=40 must deopt and raise runtime error");
-    assert!(matches!(err, VmError::Runtime(msg) if msg.contains("division by zero")));
+        .expect("div by zero at i=40 deopts to tier1, prints error, and continues loop");
+    assert_eq!(st, ExitStatus::SUCCESS);
+    assert!(String::from_utf8_lossy(world.stderr_bytes()).contains("division by zero"));
     assert_eq!(vm.osr_compiled_count(), 1);
     assert_eq!(
         state
             .scopes
             .get(sym_i, state.policy.scope_mode)
             .and_then(|s| s.value.as_ref()),
-        Some(&Value::Integer(40))
+        Some(&Value::Integer(60))
     );
 
     // 2. Verify MockWorld signal trap works cleanly alongside OSR-enabled VM.

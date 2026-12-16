@@ -32,6 +32,7 @@ pub enum ArithVal {
         no_radix: bool,
         sep_group: u8,
         c_bases: bool,
+        octal_zeroes: bool,
     },
     FormattedFloat {
         value: f64,
@@ -99,7 +100,8 @@ impl ArithVal {
                 no_radix,
                 sep_group,
                 c_bases,
-            } => format_zsh_arith_int(value, base, no_radix, sep_group, c_bases),
+                octal_zeroes,
+            } => format_zsh_arith_int(value, base, no_radix, sep_group, c_bases, octal_zeroes),
             Self::FormattedFloat { value, sep_group } => format_zsh_arith_float(value, sep_group),
         }
     }
@@ -183,6 +185,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         } => {
             let v = eval_arith(ctx, unit, inner)?;
             let c_bases = ctx.state.extra_option("cbases", false);
+            let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
             let group = sep_group.unwrap_or(0);
             if v.is_float() {
                 Ok(ArithVal::FormattedFloat {
@@ -196,6 +199,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                     no_radix,
                     sep_group: group,
                     c_bases,
+                    octal_zeroes,
                 })
             }
         }

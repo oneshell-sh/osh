@@ -37,9 +37,10 @@ pub mod glob_fs;
 pub mod matcher;
 
 pub use compiled::{
-    CompiledPattern, GlobProgram, Pattern, PatternEnv, PatternOpts, compile_glob_parts,
-    compile_glob_parts_in_unit, compile_pattern_bytes, compile_pattern_bytes_with_env,
-    compile_word_expr_in_unit,
+    CompiledPattern, GlobProgram, Pattern, PatternCompileFlags, PatternEnv, PatternOpts,
+    compile_glob_parts, compile_glob_parts_in_unit, compile_pattern_bytes,
+    compile_pattern_bytes_full, compile_pattern_bytes_with_env, compile_word_expr_in_unit,
+    pattern_disable,
 };
 pub use glob_fs::{
     GlobFsOpts, expand_pathname_glob, expand_pathname_glob_with_eval, has_inline_qualifiers,
@@ -551,5 +552,56 @@ mod tests {
         let tails = expand_pathname_glob(&world, b"/comp/_*(N:t)", GlobFsOpts::default()).unwrap();
         assert!(tails.contains(&SmallBytes::from("_git")));
         assert!(tails.contains(&SmallBytes::from("_cargo")));
+    }
+
+    #[test]
+    fn sh_glob_and_disabled_pattern_operators() {
+        let sh = PatternCompileFlags {
+            sh_glob: true,
+            disabled_mask: 0,
+        };
+        let p_group = compile_pattern_bytes_full(
+            b"a(b|c)",
+            PatternOpts::default(),
+            PatternEnv::default(),
+            sh,
+        );
+        assert!(p_group.is_match(b"a(b|c)"));
+        assert!(!p_group.is_match(b"ab"));
+
+        let p_range = compile_pattern_bytes_full(
+            b"a<1-10>",
+            PatternOpts::default(),
+            PatternEnv::default(),
+            sh,
+        );
+        assert!(p_range.is_match(b"a<1-10>"));
+        assert!(!p_range.is_match(b"a9"));
+
+        let dis_star = PatternCompileFlags {
+            sh_glob: false,
+            disabled_mask: pattern_disable::mask_from_bytes([b"*".as_slice()]),
+        };
+        let p_star = compile_pattern_bytes_full(
+            b"f*g",
+            PatternOpts::default(),
+            PatternEnv::default(),
+            dis_star,
+        );
+        assert!(p_star.is_match(b"f*g"));
+        assert!(!p_star.is_match(b"forthcoming"));
+
+        let dis_ksh = PatternCompileFlags {
+            sh_glob: false,
+            disabled_mask: pattern_disable::mask_from_bytes([b"@(".as_slice()]),
+        };
+        let p_ksh = compile_pattern_bytes_full(
+            b"@(panic|scramble)",
+            ksh_opts(),
+            PatternEnv::default(),
+            dis_ksh,
+        );
+        assert!(p_ksh.is_match(b"@(panic|scramble)"));
+        assert!(!p_ksh.is_match(b"scramble"));
     }
 }

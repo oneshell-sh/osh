@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt, StmtId, WordId, WordPart};
+use osh_hir::{HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec};
 use smallvec::SmallVec;
@@ -55,7 +55,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && ctx.state.policy.dialect == DialectId::Zsh
         && !ctx.state.policy.sh_nullcmd
     {
-        return try_exec_nullcmd(ctx, unit, &cmd.redirs);
+        return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
 
     if !cmd
@@ -130,19 +130,60 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
             if ctx.state.extra_option("posixbuiltins", false) {
-                apply_assignments(ctx, unit, &cmd.assigns, false)?;
+                let _ = apply_assignments(ctx, unit, &cmd.assigns, false)?;
             } else {
                 ctx.state
                     .scopes
                     .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
                 let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
                 let _ = ctx.state.scopes.pop_frame();
-                assign_res?;
+                let _ = assign_res?;
             }
         }
         saved.commit_permanent(ctx.world);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
+    }
+
+    if ctx.state.extra_option("restricted", false) {
+        let _ = saved.restore(ctx.world);
+        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: exec: restricted\n");
+        ctx.state.last_status = ExitStatus::FAILURE;
+        return Ok(Some(ExitStatus::FAILURE));
+    }
+
+    if !clear_env
+        && !login_dash
+        && argv0_override.is_none()
+        && ctx.state.policy.dialect == DialectId::Zsh
+        && !ctx.state.extra_option("posixbuiltins", false)
+        && ctx
+            .state
+            .interner
+            .lookup(rest[0].as_bytes())
+            .is_some_and(|sym| ctx.state.functions.contains(sym))
+    {
+        let mut line = Vec::new();
+        for (i, a) in rest.iter().enumerate() {
+            if i > 0 {
+                line.push(b' ');
+            }
+            line.push(b'\'');
+            for &b in a.as_bytes() {
+                if b == b'\'' {
+                    line.extend_from_slice(b"'\\''");
+                } else {
+                    line.push(b);
+                }
+            }
+            line.push(b'\'');
+        }
+        let st = ctx
+            .host
+            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
+        let _ = saved.restore(ctx.world);
+        ctx.state.last_status = st;
+        return Err(VmError::Exit(st));
     }
 
     let envp = if clear_env {
@@ -216,94 +257,6 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     Err(VmError::Exit(status))
 }
 
-fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    redirs: &[osh_hir::RedirId],
-) -> Result<Option<ExitStatus>, VmError> {
-    let mut has_out = false;
-    let mut has_in = false;
-    for &rid in redirs {
-        if let Some((r, _)) = unit.redir(rid) {
-            match &r.kind {
-                RedirKind::File {
-                    mode:
-                        OpenMode::Write
-                        | OpenMode::WriteClobber
-                        | OpenMode::Append
-                        | OpenMode::AppendClobber,
-                    ..
-                }
-                | RedirKind::BothOut { .. } => has_out = true,
-                RedirKind::File {
-                    mode: OpenMode::Read | OpenMode::ReadWrite,
-                    ..
-                }
-                | RedirKind::HereDoc { .. }
-                | RedirKind::HereString(_) => has_in = true,
-                _ => {}
-            }
-        }
-    }
-    if !has_out && !has_in {
-        return Ok(None);
-    }
-    let var_name = if has_out {
-        b"NULLCMD".as_slice()
-    } else {
-        b"READNULLCMD".as_slice()
-    };
-    let looked_up = ctx
-        .state
-        .interner
-        .lookup(var_name)
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map(|v| v.to_scalar_bytes(b' '));
-    let explicitly_unset = ctx.state.interner.lookup(var_name).is_some() && looked_up.is_none();
-    let null_cmd =
-        looked_up.unwrap_or_else(|| SmallBytes::from_slice(if has_out { b"cat" } else { b"more" }));
-    if explicitly_unset || null_cmd.is_empty() {
-        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
-        ctx.state.last_status = ExitStatus::FAILURE;
-        return Ok(Some(ExitStatus::FAILURE));
-    }
-    if null_cmd.as_bytes() == b":" {
-        return Ok(None);
-    }
-    let saved = match apply_redirs(ctx, unit, redirs) {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format!("osh: {err}\n");
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
-            ctx.state.last_status = ExitStatus::FAILURE;
-            return Ok(Some(ExitStatus::FAILURE));
-        }
-    };
-    let status = if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
-        let argv0 = NulFreeBytes::new(null_cmd.as_bytes())
-            .map_err(|_| VmError::Runtime("nullcmd contains NUL".to_owned()))?;
-        let spec = SpawnSpec {
-            program: prog,
-            argv: vec![argv0],
-            envp: ctx.state.scopes.export_env_pairs(&ctx.state.interner),
-            cwd: None,
-            fd_actions: Vec::new(),
-            pgid: None,
-            reset_signals: SignalSet::EMPTY,
-        };
-        match ctx.world.spawn_external(&spec) {
-            Ok(pid) => wait_for_exit_status(ctx.world, pid),
-            Err(_) => ExitStatus::NOT_FOUND,
-        }
-    } else {
-        ExitStatus::NOT_FOUND
-    };
-    saved.restore(ctx.world)?;
-    ctx.state.last_status = status;
-    Ok(Some(status))
-}
-
 /// Evaluates `(( expr ))` or `for (( ... ))` arithmetic clause, printing runtime math errors
 /// to stderr and setting `$? = 1` without aborting the enclosing script (matching Zsh).
 pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -328,7 +281,8 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(())
         }
         Err(VmError::Runtime(msg))
-            if msg.starts_with("unknown function:")
+            if msg == "division by zero"
+                || msg.starts_with("unknown function:")
                 || msg.starts_with("bad math expression:")
                 || msg.ends_with(": assignment to invalid subscript range")
                 || msg.ends_with(": parameter not set") =>
@@ -602,6 +556,11 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             *span,
             source_text.clone(),
         );
+        if let Some(sticky) = state.active_sticky.as_deref().cloned() {
+            let _ = state
+                .functions_mut()
+                .set_sticky_emulation(sym, Some(sticky));
+        }
         if attrs.traced {
             let _ = state.functions_mut().set_trace(sym, true, true);
         } else if let Some((t, tl)) = prev_trace
@@ -674,10 +633,18 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let anon_unit = sub_unit_for_stmt(unit, *body);
     let anon_chunk = compile_hir(anon_unit)?;
+    let caller_label = crate::vm::sticky::current_caller_label(state);
+    let call_line = state.current_lineno;
+    let anon_last_arg = expanded_args.last().cloned().unwrap_or_default();
+    state.call_trace.push((caller_label, call_line));
+    state.eval_context.push(SmallBytes::from("shfunc"));
     let anon_sym = state.intern_str("(anon)");
     state.push_function_frame(anon_sym, unit.dialect, expanded_args);
     let mut call_frame = CallFrame::new_function(anon_chunk, SavedFdFrame::new(), false);
     call_frame.saved_xtrace = saved_xtrace;
+    call_frame.saved_underscore = Some(anon_last_arg);
+    call_frame.pushed_eval_context = true;
+    call_frame.pushed_call_trace = true;
     frames.push(call_frame);
     Ok(())
 }

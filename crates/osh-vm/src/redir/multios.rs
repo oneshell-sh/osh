@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
-use crate::expand::expand_word_fields;
+use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::{SavedFdFrame, apply_single_redir, open_file_for_mode, open_redir_source_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -59,7 +59,22 @@ enum ExpandedRedir {
         mode: OpenMode,
         paths: Vec<SmallBytes>,
     },
+    DupOutMulti {
+        fd: Fd,
+        src_fd: Fd,
+        redir: Redir,
+    },
     Single(Redir),
+}
+
+fn parse_dup_fd(raw: &[u8]) -> Option<Fd> {
+    if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .and_then(|n| Fd::new(n).ok())
 }
 
 pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -90,6 +105,19 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 let paths = expand_word_fields(ctx, unit, target)?;
                 let count = paths.len().max(1);
+                if fd != Fd::STDIN
+                    && let RedirKind::Dup {
+                        target,
+                        move_fd: false,
+                    } = redir.kind
+                {
+                    let target_bytes = expand_word_scalar(ctx, unit, target)?;
+                    if let Some(src_fd) = parse_dup_fd(target_bytes.as_bytes()) {
+                        *out_counts.entry(fd).or_insert(0) += 1;
+                        expanded.push(ExpandedRedir::DupOutMulti { fd, src_fd, redir });
+                        continue;
+                    }
+                }
                 match dir {
                     RedirDir::Output => *out_counts.entry(fd).or_insert(0) += count,
                     RedirDir::Input => *in_counts.entry(fd).or_insert(0) += count,
@@ -102,6 +130,19 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                     paths,
                 });
                 continue;
+            }
+            if fd != Fd::STDIN
+                && let RedirKind::Dup {
+                    target,
+                    move_fd: false,
+                } = redir.kind
+            {
+                let target_bytes = expand_word_scalar(ctx, unit, target)?;
+                if let Some(src_fd) = parse_dup_fd(target_bytes.as_bytes()) {
+                    *out_counts.entry(fd).or_insert(0) += 1;
+                    expanded.push(ExpandedRedir::DupOutMulti { fd, src_fd, redir });
+                    continue;
+                }
             }
             match dir {
                 RedirDir::Output => *out_counts.entry(fd).or_insert(0) += 1,
@@ -138,7 +179,9 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                         dup_res?;
                     }
                 }
-                ExpandedRedir::Single(redir) => apply_single_redir(ctx, unit, redir, frame)?,
+                ExpandedRedir::DupOutMulti { redir, .. } | ExpandedRedir::Single(redir) => {
+                    apply_single_redir(ctx, unit, redir, frame)?;
+                }
             }
         }
         return Ok(());
@@ -188,6 +231,14 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                             let _ = ctx.world.close_fd(opened);
                             dup_res?;
                         }
+                    }
+                }
+                ExpandedRedir::DupOutMulti { fd, src_fd, redir } => {
+                    if out_counts.get(fd).copied().unwrap_or(0) > 1 {
+                        let dup_copy = ctx.world.dup_high_cloexec(*src_fd, min_fd)?;
+                        out_groups.entry(*fd).or_default().push(dup_copy);
+                    } else {
+                        apply_single_redir(ctx, unit, redir, frame)?;
                     }
                 }
                 ExpandedRedir::Single(redir) => {

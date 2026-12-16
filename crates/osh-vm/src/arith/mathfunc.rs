@@ -387,6 +387,7 @@ pub(crate) fn format_zsh_arith_int(
     no_radix: bool,
     sep_group: u8,
     c_bases: bool,
+    octal_zeroes: bool,
 ) -> SmallBytes {
     const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let eff_base = if (2..=36).contains(&base) { base } else { 10 };
@@ -421,6 +422,10 @@ pub(crate) fn format_zsh_arith_int(
     if !no_radix && eff_base != 10 {
         if c_bases && eff_base == 16 {
             out.extend_from_slice(b"0x");
+        } else if c_bases && octal_zeroes && eff_base == 8 {
+            if digits.as_slice() != b"0" {
+                out.push(b'0');
+            }
         } else {
             out.extend_from_slice(eff_base.to_string().as_bytes());
             out.push(b'#');
@@ -483,17 +488,9 @@ pub(crate) fn format_var_int(
         return SmallBytes::from(n.to_string());
     }
     if c_bases && octal_zeroes && base == 8 {
-        let mut s = format_zsh_arith_int(n, 8, true, 0, false)
-            .as_bytes()
-            .to_vec();
-        if n < 0 {
-            s.insert(1, b'0');
-        } else if s != b"0" {
-            s.insert(0, b'0');
-        }
-        return SmallBytes::from(s);
+        return format_zsh_arith_int(n, 8, false, 0, true, true);
     }
-    format_zsh_arith_int(n, base, false, 0, c_bases)
+    format_zsh_arith_int(n, base, false, 0, c_bases, octal_zeroes)
 }
 
 /// Formats a `Value::Float` parameter according to Zsh `typeset -F` (fixed) or `typeset -E` (scientific).

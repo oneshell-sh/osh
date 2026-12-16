@@ -3,14 +3,22 @@
 use osh_core::SmallBytes;
 use osh_hir::ExtGlobKind;
 
-use super::{ByteSet, GlobNode, PatternEnv, PatternOpts, wrap_extglob};
+use super::{
+    ByteSet, GlobNode, PatternCompileFlags, PatternEnv, PatternOpts, pattern_disable, wrap_extglob,
+};
 
-pub(super) fn parse_pattern_bytes(pat: &[u8], opts: PatternOpts, env: PatternEnv<'_>) -> GlobNode {
+pub(super) fn parse_pattern_bytes(
+    pat: &[u8],
+    opts: PatternOpts,
+    env: PatternEnv<'_>,
+    flags: PatternCompileFlags,
+) -> GlobNode {
     let mut parser = PatternParser {
         src: pat,
         pos: 0,
         opts,
         env,
+        flags,
     };
     parser.parse_alt(false)
 }
@@ -20,9 +28,20 @@ struct PatternParser<'a> {
     pos: usize,
     opts: PatternOpts,
     env: PatternEnv<'a>,
+    flags: PatternCompileFlags,
 }
 
 impl PatternParser<'_> {
+    #[inline]
+    const fn is_disabled(&self, bit: u16) -> bool {
+        (self.flags.disabled_mask & bit) != 0
+    }
+
+    #[inline]
+    const fn allow_pipe(&self, in_group: bool) -> bool {
+        in_group
+    }
+
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
@@ -30,7 +49,7 @@ impl PatternParser<'_> {
     fn parse_alt(&mut self, in_group: bool) -> GlobNode {
         let first = self.parse_exclude(in_group);
         let mut branches = vec![first];
-        while self.peek() == Some(b'|') {
+        while self.allow_pipe(in_group) && self.peek() == Some(b'|') {
             self.pos += 1;
             branches.push(self.parse_exclude(in_group));
         }
@@ -42,7 +61,10 @@ impl PatternParser<'_> {
     }
 
     fn is_exclude_tilde(&self, in_group: bool) -> bool {
-        if !self.opts.extended_glob || self.peek() != Some(b'~') {
+        if !self.opts.extended_glob
+            || self.is_disabled(pattern_disable::TILDE)
+            || self.peek() != Some(b'~')
+        {
             return false;
         }
         match self.src.get(self.pos + 1).copied() {
@@ -54,7 +76,7 @@ impl PatternParser<'_> {
 
     fn parse_exclude(&mut self, in_group: bool) -> GlobNode {
         let first = self.parse_seq(in_group);
-        if !self.opts.extended_glob {
+        if !self.opts.extended_glob || self.is_disabled(pattern_disable::TILDE) {
             return first;
         }
         let mut excludes = Vec::new();
@@ -75,13 +97,13 @@ impl PatternParser<'_> {
     fn parse_seq(&mut self, in_group: bool) -> GlobNode {
         let mut nodes = Vec::new();
         while let Some(b) = self.peek() {
-            if b == b'|' || (in_group && b == b')') {
+            if (b == b'|' && self.allow_pipe(in_group)) || (in_group && b == b')') {
                 break;
             }
             if self.is_exclude_tilde(in_group) {
                 break;
             }
-            if self.opts.extended_glob && b == b'^' {
+            if self.opts.extended_glob && !self.is_disabled(pattern_disable::CARET) && b == b'^' {
                 self.pos += 1;
                 let rest = self.parse_seq(in_group);
                 nodes.push(GlobNode::Negate(Box::new(rest)));
@@ -95,7 +117,10 @@ impl PatternParser<'_> {
     }
 
     fn apply_postfix_repeat(&mut self, atom: GlobNode) -> GlobNode {
-        if !self.opts.extended_glob || self.peek() != Some(b'#') {
+        if !self.opts.extended_glob
+            || self.is_disabled(pattern_disable::HASH)
+            || self.peek() != Some(b'#')
+        {
             return atom;
         }
         self.pos += 1;
@@ -118,6 +143,17 @@ impl PatternParser<'_> {
             && matches!(b, b'?' | b'*' | b'+' | b'@' | b'!')
             && self.src.get(self.pos + 1) == Some(&b'(')
         {
+            let ksh_bit = match b {
+                b'?' => pattern_disable::KSH_QMARK,
+                b'*' => pattern_disable::KSH_STAR,
+                b'+' => pattern_disable::KSH_PLUS,
+                b'@' => pattern_disable::KSH_AT,
+                _ => pattern_disable::KSH_BANG,
+            };
+            if self.is_disabled(ksh_bit) {
+                self.pos += 2;
+                return GlobNode::Literal(SmallBytes::from_slice(&[b, b'(']));
+            }
             let saved = self.pos;
             self.pos += 2;
             if let Some(inner) = self.parse_group_until_close() {
@@ -144,15 +180,15 @@ impl PatternParser<'_> {
                 };
                 GlobNode::Literal(SmallBytes::from_slice(&[lit]))
             }
-            b'*' => {
+            b'*' if !self.is_disabled(pattern_disable::STAR) => {
                 self.pos += 1;
                 GlobNode::Star
             }
-            b'?' => {
+            b'?' if !self.is_disabled(pattern_disable::QMARK) => {
                 self.pos += 1;
                 GlobNode::AnyByte
             }
-            b'[' => {
+            b'[' if !self.is_disabled(pattern_disable::BRACKET) => {
                 if let Some((set, next_pos)) =
                     parse_bracket(self.src, self.pos + 1, self.opts, self.env)
                 {
@@ -163,7 +199,7 @@ impl PatternParser<'_> {
                     GlobNode::Literal(SmallBytes::from_slice(b"["))
                 }
             }
-            b'(' => {
+            b'(' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::PAREN) => {
                 if self.opts.extended_glob
                     && self.src.get(self.pos + 1) == Some(&b'#')
                     && let Some((node, next_pos)) = self.try_parse_glob_flags()
@@ -180,7 +216,7 @@ impl PatternParser<'_> {
                     GlobNode::Literal(SmallBytes::from_slice(b"("))
                 }
             }
-            b'<' => {
+            b'<' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::LT) => {
                 if let Some((start, end, next_pos)) = parse_numeric_range(self.src, self.pos + 1) {
                     self.pos = next_pos;
                     GlobNode::NumericRange { start, end }

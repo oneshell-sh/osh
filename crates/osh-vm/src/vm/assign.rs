@@ -1,8 +1,10 @@
 //! Variable, positional, subscript, and special alias-table assignment application.
 
+mod array_init;
 mod slice;
+pub(crate) mod special;
 
-use osh_core::{SmallBytes, Symbol};
+use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit};
 use osh_state::{ScopeCell, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -14,9 +16,15 @@ use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{
     GlobMode, expand_word_fields, expand_word_fields_with_glob, expand_word_scalar,
 };
+use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::slice::{apply_indexed_or_slice_assign, apply_scalar_subscript_assign};
+use crate::vm::assign::special::{
+    AssignOutcome, alias_table_kind, apply_alias_table_assign, apply_functions_table_assign,
+    check_uid_assign, define_function_from_body, get_alias_entry, is_restricted_param,
+    maybe_warn_nested_var, set_alias_entry,
+};
 
 /// Applies variable assignments, either permanently or into the active `TempEnv` frame.
 pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -24,7 +32,8 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     assigns: &[Assignment],
     env_prefix: bool,
-) -> Result<(), VmError> {
+) -> Result<AssignOutcome, VmError> {
+    let restricted = ctx.state.extra_option("restricted", false);
     for assign in assigns {
         let scope = if env_prefix {
             AssignScope::EnvPrefix
@@ -33,18 +42,31 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         match &assign.target {
             AssignTarget::Var(sym) => {
-                if let Some(name) = ctx.state.interner.try_resolve(*sym)
-                    && !name.is_empty()
-                    && name.iter().all(u8::is_ascii_digit)
-                {
-                    let name_owned = name.to_vec();
-                    let (val, _) =
-                        eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, false, false, false)?;
-                    let scalar = val.to_scalar_bytes(b' ');
-                    if !env_prefix {
-                        assign_numeric_param(ctx, &name_owned, scalar, assign.append);
+                if let Some(name) = ctx.state.interner.try_resolve(*sym) {
+                    if restricted && is_restricted_param(name) {
+                        let msg = format!("osh: {}: restricted\n", String::from_utf8_lossy(name));
+                        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                        return Ok(AssignOutcome::AbortCommand);
                     }
-                    continue;
+                    if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
+                        let name_owned = name.to_vec();
+                        let (val, _, _) = eval_assign_rhs(
+                            ctx,
+                            unit,
+                            &assign.rhs,
+                            assign.scope,
+                            false,
+                            false,
+                            false,
+                            false,
+                            None,
+                        )?;
+                        let scalar = val.to_scalar_bytes(b' ');
+                        if !env_prefix {
+                            assign_numeric_param(ctx, &name_owned, scalar, assign.append);
+                        }
+                        continue;
+                    }
                 }
                 if !env_prefix
                     && ctx.state.policy.dialect == osh_core::DialectId::Zsh
@@ -55,8 +77,17 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .try_get(*sym, ctx.state.policy.scope_mode)?
                         .is_none()
                 {
-                    let (val, _) =
-                        eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, false, false, false)?;
+                    let (val, _, _) = eval_assign_rhs(
+                        ctx,
+                        unit,
+                        &assign.rhs,
+                        assign.scope,
+                        false,
+                        false,
+                        false,
+                        false,
+                        None,
+                    )?;
                     let mut next = if assign.append {
                         ctx.state.scopes.positional_params().to_vec()
                     } else {
@@ -79,10 +110,45 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .try_resolve(*sym)
                         .and_then(alias_table_kind)
                 {
-                    let (val, _) =
-                        eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, true, false, false)?;
+                    let (val, _, _) = eval_assign_rhs(
+                        ctx,
+                        unit,
+                        &assign.rhs,
+                        AssignScope::Assoc,
+                        true,
+                        false,
+                        false,
+                        false,
+                        None,
+                    )?;
                     if let Value::AssocArray(pairs) = val {
                         apply_alias_table_assign(ctx, alias_kind, pairs, assign.append);
+                    }
+                    continue;
+                }
+                if !env_prefix
+                    && matches!(assign.rhs, AssignRhs::Array(_))
+                    && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                    && ctx
+                        .state
+                        .scopes
+                        .try_get(*sym, ctx.state.policy.scope_mode)?
+                        .is_none()
+                    && ctx.state.interner.try_resolve(*sym) == Some(b"functions")
+                {
+                    let (val, _, _) = eval_assign_rhs(
+                        ctx,
+                        unit,
+                        &assign.rhs,
+                        AssignScope::Assoc,
+                        true,
+                        false,
+                        false,
+                        false,
+                        None,
+                    )?;
+                    if let Value::AssocArray(pairs) = val {
+                        apply_functions_table_assign(ctx, pairs, assign.append);
                     }
                     continue;
                 }
@@ -91,6 +157,25 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .scopes
                     .try_get(*sym, ctx.state.policy.scope_mode)?
                     .cloned();
+                // Zsh `zsh/param/private`: a private scalar cannot be converted to an array by assignment.
+                if matches!(assign.rhs, AssignRhs::Array(_))
+                    && let Some(ref slot) = existing_slot_clone
+                    && slot.flags.contains(VarFlags::PRIVATE)
+                    && !matches!(
+                        slot.value,
+                        Some(Value::DenseArray(_) | Value::SparseArray(_) | Value::AssocArray(_))
+                    )
+                {
+                    let var_name = ctx
+                        .state
+                        .interner
+                        .try_resolve(*sym)
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    return Err(VmError::Runtime(format!(
+                        "{var_name}: attempt to assign array value to non-array"
+                    )));
+                }
                 let existing_is_assoc = matches!(assign.rhs, AssignRhs::Array(_))
                     && existing_slot_clone
                         .as_ref()
@@ -102,7 +187,8 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .as_ref()
                     .is_some_and(|slot| slot.flags.contains(VarFlags::FLOAT));
                 let existing_is_numeric = existing_is_int || existing_is_float;
-                let (mut val, mut clear_numeric) = eval_assign_rhs(
+                let existing_val_ref = existing_slot_clone.as_ref().and_then(|s| s.value.as_ref());
+                let (mut val, mut clear_numeric, already_appended) = eval_assign_rhs(
                     ctx,
                     unit,
                     &assign.rhs,
@@ -110,19 +196,32 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     existing_is_assoc,
                     existing_is_numeric,
                     existing_is_int,
+                    assign.append,
+                    existing_val_ref,
                 )?;
-                if assign.append {
+                if assign.append && !already_appended {
                     let (appended, demoted) = append_value(ctx, *sym, val)?;
                     val = appended;
                     clear_numeric |= demoted;
-                } else if matches!(val, Value::DenseArray(_)) && existing_is_numeric {
+                } else if !assign.append
+                    && matches!(val, Value::DenseArray(_))
+                    && existing_is_numeric
+                {
                     clear_numeric = true;
+                }
+                let resolved_name = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec);
+                if let Some(name_bytes) = resolved_name.as_deref()
+                    && !check_uid_assign(ctx.world, name_bytes, &val)
+                {
+                    return Ok(AssignOutcome::AbortCommand);
+                }
+                if !env_prefix && scope == AssignScope::Default {
+                    maybe_warn_nested_var(ctx.state, ctx.world, *sym, &val);
                 }
                 if clear_numeric {
                     clear_numeric_flags(ctx, *sym);
                 }
                 let policy = ctx.state.policy.clone();
-                let resolved_name = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec);
                 ctx.state
                     .scopes
                     .set_var(*sym, val.clone(), scope, &policy)?;
@@ -194,6 +293,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let mut params = ctx.state.scopes.positional_params().to_vec();
                     apply_indexed_or_slice_assign(
                         ctx,
+                        "argv",
                         &mut params,
                         key.as_bytes(),
                         &rhs_elems,
@@ -280,6 +380,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         let key = expand_word_scalar(ctx, unit, *index)?;
                         apply_indexed_or_slice_assign(
                             ctx,
+                            &var_name,
                             elems,
                             key.as_bytes(),
                             &rhs_elems,
@@ -303,6 +404,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         let as_str = container.to_scalar_bytes(b' ');
                         let updated = apply_scalar_subscript_assign(
                             ctx,
+                            &var_name,
                             &as_str,
                             key.as_bytes(),
                             &rhs,
@@ -319,6 +421,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         let key = expand_word_scalar(ctx, unit, *index)?;
                         *cur = apply_scalar_subscript_assign(
                             ctx,
+                            &var_name,
                             cur,
                             key.as_bytes(),
                             &rhs,
@@ -341,11 +444,14 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         container.set_indexed(idx, policy.array_base, next_val);
                     }
                 }
+                if !env_prefix && scope == AssignScope::Default {
+                    maybe_warn_nested_var(ctx.state, ctx.world, *var, &container);
+                }
                 ctx.state.scopes.set_var(*var, container, scope, &policy)?;
             }
         }
     }
-    Ok(())
+    Ok(AssignOutcome::Ok)
 }
 
 fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -387,6 +493,10 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state.scopes.set_positional_params(params);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assignment RHS evaluation needs scope, existing type, and append state"
+)]
 fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -395,7 +505,9 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     existing_is_assoc: bool,
     existing_is_numeric: bool,
     existing_is_int: bool,
-) -> Result<(Value, bool), VmError> {
+    is_append: bool,
+    existing_val: Option<&Value>,
+) -> Result<(Value, bool, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
             if ctx.state.extra_option("globassign", false) && !existing_is_assoc {
@@ -408,10 +520,10 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let fields =
                         expand_word_fields_with_glob(ctx, unit, *word_id, GlobMode::Normal)?;
                     if fields.len() > 1 {
-                        return Ok((Value::DenseArray(fields), existing_is_numeric));
+                        return Ok((Value::DenseArray(fields), existing_is_numeric, false));
                     }
                     if let Some(single) = fields.into_iter().next() {
-                        return Ok((Value::Scalar(single), existing_is_numeric));
+                        return Ok((Value::Scalar(single), existing_is_numeric, false));
                     }
                 }
                 if existing_is_numeric {
@@ -423,9 +535,10 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                             Value::Float(av.to_float())
                         },
                         false,
+                        false,
                     ));
                 }
-                return Ok((Value::Scalar(raw_word), false));
+                return Ok((Value::Scalar(raw_word), false, false));
             }
             let raw = expand_word_scalar(ctx, unit, *word_id)?;
             if existing_is_numeric {
@@ -437,79 +550,20 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                         Value::Float(av.to_float())
                     },
                     false,
+                    false,
                 ));
             }
-            Ok((Value::Scalar(raw), false))
+            Ok((Value::Scalar(raw), false, false))
         }
-        AssignRhs::Array(items) => {
-            let is_assoc =
-                scope == AssignScope::Assoc || (scope != AssignScope::Array && existing_is_assoc);
-            if is_assoc {
-                let mut map: FxHashMap<SmallBytes, SmallBytes> = FxHashMap::default();
-                let mut flat: Vec<SmallBytes> = Vec::new();
-                for item in items {
-                    match item {
-                        ArrayInitItem::Keyed { key, value, append } => {
-                            let k = expand_assoc_key_word(ctx, unit, *key)?;
-                            let v = expand_word_scalar(ctx, unit, *value)?;
-                            if *append {
-                                let mut buf = map
-                                    .get(&k)
-                                    .map(|old| old.as_bytes().to_vec())
-                                    .unwrap_or_default();
-                                buf.extend_from_slice(v.as_bytes());
-                                map.insert(k, SmallBytes::from(buf));
-                            } else {
-                                map.insert(k, v);
-                            }
-                        }
-                        ArrayInitItem::Value(w) => {
-                            flat.extend(expand_word_fields(ctx, unit, *w)?);
-                        }
-                    }
-                }
-                if !flat.len().is_multiple_of(2) {
-                    return Err(VmError::Runtime(
-                        "bad set of key/value pairs for associative array".to_owned(),
-                    ));
-                }
-                for [k, v] in flat.as_chunks::<2>().0 {
-                    map.insert(k.clone(), v.clone());
-                }
-                Ok((Value::AssocArray(map), false))
-            } else {
-                let mut elems = Vec::with_capacity(items.len());
-                let base = ctx.state.policy.array_base;
-                for item in items {
-                    match item {
-                        ArrayInitItem::Value(w) => {
-                            elems.extend(expand_word_fields(ctx, unit, *w)?);
-                        }
-                        ArrayInitItem::Keyed { key, value, append } => {
-                            let k_str = expand_word_scalar(ctx, unit, *key)?;
-                            let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
-                            let v = expand_word_scalar(ctx, unit, *value)?;
-                            let pos = if base == osh_core::ArrayBase::OneBased {
-                                idx.saturating_sub(1).max(0) as usize
-                            } else {
-                                idx.max(0) as usize
-                            };
-                            if pos >= elems.len() {
-                                elems.resize(pos + 1, SmallBytes::empty());
-                            }
-                            if *append {
-                                let mut buf = elems[pos].as_bytes().to_vec();
-                                buf.extend_from_slice(v.as_bytes());
-                                elems[pos] = SmallBytes::from(buf);
-                            } else {
-                                elems[pos] = v;
-                            }
-                        }
-                    }
-                }
-                Ok((Value::DenseArray(elems), false))
-            }
-        }
+        AssignRhs::Array(items) => array_init::eval_array_init(
+            ctx,
+            unit,
+            items,
+            scope,
+            existing_is_assoc,
+            is_append,
+            existing_val,
+        ),
     }
 }
 
@@ -602,94 +656,4 @@ fn append_value<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok((Value::Scalar(SmallBytes::from(out)), false))
         }
     }
-}
-
-#[derive(Copy, Clone)]
-enum SpecialAliasTable {
-    Normal,
-    Global,
-    Suffix,
-}
-
-fn alias_table_kind(name: &[u8]) -> Option<SpecialAliasTable> {
-    match name {
-        b"aliases" => Some(SpecialAliasTable::Normal),
-        b"galiases" => Some(SpecialAliasTable::Global),
-        b"saliases" => Some(SpecialAliasTable::Suffix),
-        _ => None,
-    }
-}
-
-fn get_alias_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    kind: SpecialAliasTable,
-    sym: Symbol,
-) -> Option<SmallBytes> {
-    match kind {
-        SpecialAliasTable::Normal => ctx.state.aliases.get_normal(sym).cloned(),
-        SpecialAliasTable::Global => ctx.state.aliases.get_global(sym).cloned(),
-        SpecialAliasTable::Suffix => ctx.state.aliases.get_suffix(sym).cloned(),
-    }
-}
-
-fn set_alias_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    kind: SpecialAliasTable,
-    sym: Symbol,
-    val: SmallBytes,
-) {
-    let tbl = ctx.state.aliases_mut();
-    match kind {
-        SpecialAliasTable::Normal => {
-            tbl.set_normal(sym, val);
-        }
-        SpecialAliasTable::Global => {
-            tbl.set_global(sym, val);
-        }
-        SpecialAliasTable::Suffix => {
-            tbl.set_suffix(sym, val);
-        }
-    }
-}
-
-fn apply_alias_table_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    kind: SpecialAliasTable,
-    pairs: FxHashMap<SmallBytes, SmallBytes>,
-    append: bool,
-) {
-    if !append {
-        let tbl = ctx.state.aliases_mut();
-        match kind {
-            SpecialAliasTable::Normal => tbl.normal.clear(),
-            SpecialAliasTable::Global => tbl.global.clear(),
-            SpecialAliasTable::Suffix => tbl.suffix.clear(),
-        }
-        tbl.recompute_fingerprint();
-    }
-    for (k, v) in pairs {
-        let sym = ctx.state.intern(k.as_bytes());
-        set_alias_entry(ctx, kind, sym, v);
-    }
-}
-
-fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    name: &[u8],
-    body: &[u8],
-) {
-    let mut script = Vec::with_capacity(name.len() + body.len() + 24);
-    script.extend_from_slice(b"function -- '");
-    for &b in name {
-        if b == b'\'' {
-            script.extend_from_slice(b"'\\''");
-        } else {
-            script.push(b);
-        }
-    }
-    script.extend_from_slice(b"' {\n");
-    script.extend_from_slice(body);
-    script.extend_from_slice(b"\n}");
-    let dialect = ctx.state.policy.dialect;
-    let _ = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &script);
 }

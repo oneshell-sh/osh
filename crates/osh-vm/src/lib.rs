@@ -39,6 +39,7 @@
 pub mod arith;
 pub mod bytecode;
 pub mod cond;
+mod cond_regex;
 pub mod error;
 pub mod expand;
 pub mod osr;
@@ -57,8 +58,8 @@ pub use bytecode::{
 pub use cond::eval_cond;
 pub use error::{ControlFlow, VmError};
 pub use expand::{
-    Segment, WordFragment, expand_prompt, expand_word_fields, expand_word_pattern,
-    expand_word_scalar,
+    Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,
+    expand_word_pattern, expand_word_scalar,
 };
 pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};

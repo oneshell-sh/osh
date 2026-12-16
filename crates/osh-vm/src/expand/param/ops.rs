@@ -1,16 +1,18 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(S)(B)(E)(N)`, `(w)/(W)`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{AssignScope, HirUnit, ReplaceMode, TrimSide, WordId, ZshParamFlag};
+use osh_hir::{AssignScope, HirUnit, ReplaceMode, Subscript, TrimSide, WordId, ZshParamFlag};
 use osh_pattern::CompiledPattern;
 use osh_state::Value;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
 
+use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::expand::lazy_params::resolve_named;
 use crate::expand::param::slice_ops::{expand_assign_array_elems, join_with_ifs};
+use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -29,6 +31,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     zsh_flags: &[ZshParamFlag],
     split_override: Option<bool>,
     target_sym: Option<Symbol>,
+    subscript: Option<&Subscript>,
 ) -> Result<ParamVal, VmError> {
     let always = has_raw_flag(zsh_flags, b"::=");
     let missing = match &val {
@@ -56,6 +59,48 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     let fallback = expand_word_scalar(ctx, unit, word)?;
     if let Some(sym) = target_sym {
         let policy = ctx.state.policy.clone();
+        if let Some(sub) = subscript
+            && let Some(mut container) = ctx
+                .state
+                .scopes
+                .try_get(sym, policy.scope_mode)?
+                .and_then(|s| s.value.clone())
+        {
+            match &mut container {
+                Value::AssocArray(_) => {
+                    let key = match sub {
+                        Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
+                        Subscript::IndexOrKey { key, .. } | Subscript::Key(key) => {
+                            expand_assoc_key_word(ctx, unit, *key)?
+                        }
+                        Subscript::Slice {
+                            raw_key: Some(key), ..
+                        } => expand_assoc_key_word(ctx, unit, *key)?,
+                        _ => SmallBytes::empty(),
+                    };
+                    container.set_assoc(key, fallback.clone());
+                    ctx.state
+                        .scopes
+                        .set_var(sym, container, AssignScope::Default, &policy)?;
+                    return Ok(ParamVal::Scalar(fallback));
+                }
+                Value::DenseArray(_) | Value::SparseArray(_) => {
+                    if let Some(idx) = match sub {
+                        Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
+                            Some(eval_arith(ctx, unit, *a)?.to_int())
+                        }
+                        _ => None,
+                    } {
+                        container.set_indexed(idx, policy.array_base, fallback.clone());
+                        ctx.state
+                            .scopes
+                            .set_var(sym, container, AssignScope::Default, &policy)?;
+                        return Ok(ParamVal::Scalar(fallback));
+                    }
+                }
+                _ => {}
+            }
+        }
         ctx.state.scopes.set_var(
             sym,
             Value::Scalar(fallback.clone()),
@@ -575,7 +620,7 @@ pub(super) fn replace_with_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-fn glob_to_capture_regex(pat: &[u8], mode: osh_hir::ReplaceMode) -> String {
+pub(crate) fn glob_to_capture_regex(pat: &[u8], mode: osh_hir::ReplaceMode) -> String {
     let mut out = String::with_capacity(pat.len() * 2 + 4);
     if matches!(
         mode,

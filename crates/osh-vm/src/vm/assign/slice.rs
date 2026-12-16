@@ -9,8 +9,13 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Applies `arr[key]=rhs`, `arr[key]=(rhs...)`, `arr[key]+=rhs`, or `arr[key]+=(rhs...)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "array slice assignment needs variable name, elements, subscript, RHS, and append flag"
+)]
 pub(super) fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
+    var_name: &str,
     elems: &mut Vec<SmallBytes>,
     key_bytes: &[u8],
     rhs_elems: &[SmallBytes],
@@ -36,14 +41,14 @@ pub(super) fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(());
     }
 
-    if let Some(comma) = key_bytes.iter().position(|&b| b == b',') {
+    if let Some(comma) = find_top_level_comma(key_bytes) {
         let lhs_s = &key_bytes[..comma];
         let rhs_s = &key_bytes[comma + 1..];
-        let start = coerce_scalar_to_arith(ctx, lhs_s, 0)?.to_int();
+        let start = resolve_array_sub_idx(ctx, elems, lhs_s, base)?;
         let end = if rhs_s.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
-            Some(coerce_scalar_to_arith(ctx, rhs_s, 0)?.to_int())
+            Some(resolve_array_sub_idx(ctx, elems, rhs_s, base)?)
         };
         let len = elems.len();
 
@@ -97,8 +102,17 @@ pub(super) fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(());
     }
 
-    let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
+    let idx = resolve_array_sub_idx(ctx, elems, key_bytes, base)?;
     let len = elems.len();
+    if !append
+        && base == ArrayBase::OneBased
+        && idx == 0
+        && !ctx.state.extra_option("kshzerosubscript", false)
+    {
+        return Err(VmError::Runtime(format!(
+            "{var_name}: assignment to invalid subscript range"
+        )));
+    }
 
     if append {
         if is_array_rhs {
@@ -189,6 +203,7 @@ pub(super) fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>
 /// Applies `s[idx]=val`, `s[i,j]=val`, `s[idx]+=val`, or `s[i,j]+=val` on a scalar string.
 pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
+    var_name: &str,
     scalar: &SmallBytes,
     key_bytes: &[u8],
     rhs: &SmallBytes,
@@ -198,7 +213,7 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     let raw = scalar.as_bytes();
     let len = raw.len();
 
-    if let Some(comma) = key_bytes.iter().position(|&b| b == b',') {
+    if let Some(comma) = find_top_level_comma(key_bytes) {
         let start = coerce_scalar_to_arith(ctx, &key_bytes[..comma], 0)?.to_int();
         let rhs_s = &key_bytes[comma + 1..];
         let end = if rhs_s.iter().all(u8::is_ascii_whitespace) {
@@ -243,6 +258,12 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     }
 
     // Non-append single char replacement.
+    if base == ArrayBase::OneBased && idx == 0 && !ctx.state.extra_option("kshzerosubscript", false)
+    {
+        return Err(VmError::Runtime(format!(
+            "{var_name}: assignment to invalid subscript range"
+        )));
+    }
     if (idx < 0 && usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX) > len)
         || (base == ArrayBase::OneBased && idx == 0)
     {
@@ -332,4 +353,81 @@ fn resolve_elem_pos_clamped(idx: i64, len: usize, base: ArrayBase) -> Option<usi
             }
         }
     }
+}
+
+fn find_top_level_comma(bytes: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_array_sub_idx<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    elems: &[SmallBytes],
+    raw: &[u8],
+    base: ArrayBase,
+) -> Result<i64, VmError> {
+    let trimmed = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(b"".as_slice(), |s| &raw[s..]);
+    if trimmed.starts_with(b"(")
+        && let Some(close) = trimmed[1..].iter().position(|&b| b == b')')
+    {
+        let flags = &trimmed[1..1 + close];
+        let is_forward = flags.contains(&b'r') || flags.contains(&b'i');
+        let is_reverse = flags.contains(&b'R') || flags.contains(&b'I');
+        if is_forward || is_reverse {
+            let exact = flags.contains(&b'e');
+            let pat_bytes = &trimmed[2 + close..];
+            let pat = (!exact).then(|| {
+                osh_pattern::compile_pattern_bytes(
+                    pat_bytes,
+                    osh_pattern::PatternOpts {
+                        extended_glob: ctx.state.syntax.extended_glob,
+                        ksh_glob: ctx.state.syntax.ksh_glob,
+                        nocase: ctx.state.policy.glob_nocase,
+                    },
+                )
+            });
+            let matches_elem = |e: &SmallBytes| -> bool {
+                if let Some(ref compiled) = pat {
+                    compiled.is_match(e.as_bytes())
+                } else {
+                    e.as_bytes() == pat_bytes
+                }
+            };
+            let found = if is_reverse {
+                elems.iter().rposition(matches_elem)
+            } else {
+                elems.iter().position(matches_elem)
+            };
+            return Ok(match found {
+                Some(pos) => {
+                    if base == ArrayBase::OneBased {
+                        (pos + 1) as i64
+                    } else {
+                        pos as i64
+                    }
+                }
+                None => {
+                    if is_reverse {
+                        if base == ArrayBase::OneBased { 0 } else { -1 }
+                    } else if base == ArrayBase::OneBased {
+                        (elems.len() + 1) as i64
+                    } else {
+                        elems.len() as i64
+                    }
+                }
+            });
+        }
+    }
+    Ok(coerce_scalar_to_arith(ctx, raw, 0)?.to_int())
 }

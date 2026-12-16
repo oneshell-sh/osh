@@ -1,5 +1,6 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
+mod nullcmd;
 mod special;
 
 use std::sync::Arc;
@@ -118,6 +119,7 @@ impl ShellVm {
                         func_dialect,
                         func_traced,
                         func_trace_local,
+                        sticky_emulation,
                         hir,
                         args,
                         saved_redirs,
@@ -165,21 +167,24 @@ impl ShellVm {
                         };
                         self.pipe_multio_in = false;
                         self.pipe_multio_out = false;
+                        let caller_label = crate::vm::sticky::current_caller_label(state);
+                        let call_line = state.current_lineno;
+                        let fn_last_arg = args.last().cloned().or_else(|| {
+                            state
+                                .interner
+                                .try_resolve(func_name)
+                                .map(osh_core::SmallBytes::from_slice)
+                        });
+                        state.call_trace.push((caller_label, call_line));
+                        state
+                            .eval_context
+                            .push(osh_core::SmallBytes::from("shfunc"));
                         state.push_function_frame(func_name, func_dialect, args);
-                        if func_dialect != state.policy.dialect {
-                            let mut policy = osh_core::SemanticsPolicy::for_dialect(func_dialect);
-                            policy.local_options = true;
-                            state.policy = Arc::new(policy);
-                            state.syntax = osh_core::SyntaxOptions::for_dialect(
-                                func_dialect,
-                                state.interactive,
-                            );
-                            if func_dialect == DialectId::Posix {
-                                let _ = state.set_zsh_option("posixtraps", true);
-                                let _ = state.set_zsh_option("posixbuiltins", true);
-                                let _ = state.set_zsh_option("shwordsplit", true);
-                            }
-                        }
+                        let saved_sticky = crate::vm::sticky::apply_func_emulation(
+                            state,
+                            func_dialect,
+                            sticky_emulation.as_deref(),
+                        );
                         if func_dialect == DialectId::Zsh
                             && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
                         {
@@ -194,6 +199,10 @@ impl ShellVm {
                             CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
                         call_frame.saved_xtrace = saved_xtrace;
                         call_frame.saved_lineno = Some(prev_lineno);
+                        call_frame.saved_underscore = fn_last_arg;
+                        call_frame.saved_sticky = saved_sticky;
+                        call_frame.pushed_eval_context = true;
+                        call_frame.pushed_call_trace = true;
                         frames.push(call_frame);
                         Ok(ControlFlow::Normal)
                     }

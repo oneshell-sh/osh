@@ -21,7 +21,7 @@ use crate::expand::param::quote_ops::{
     zsh_visible_bytes,
 };
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing, join_with_ifs};
-use crate::expand::prompt::expand_prompt;
+use crate::expand::prompt::expand_prompt_with_host;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use eval_flag::{eval_e_string, eval_zsh_e_flag};
@@ -98,7 +98,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     mut val: ParamVal,
     flags: &[ZshParamFlag],
-    raw_type_info: Option<(&Value, VarFlags)>,
+    raw_type_info: Option<(&Value, VarFlags, bool)>,
     consumed: ConsumedZshFlags,
     flag_ctx: ZshFlagContext,
 ) -> Result<ZshFlagsOutcome, VmError> {
@@ -399,7 +399,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     val: ParamVal,
     raw: &[u8],
-    raw_type_info: Option<(&Value, VarFlags)>,
+    raw_type_info: Option<(&Value, VarFlags, bool)>,
     consumed: ConsumedZshFlags,
     has_sort_dir: bool,
     has_x_flag: bool,
@@ -407,9 +407,13 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ParamVal, VmError> {
     match raw {
         b"F" => Ok(ParamVal::Scalar(val.to_scalar(b"\n"))),
-        b"%" => Ok(val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world))),
+        b"%" => Ok(val.map_strings(|s| {
+            expand_prompt_with_host(s.as_bytes(), ctx.state, ctx.world, ctx.host)
+        })),
         b"%%" => {
-            let expanded = val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world));
+            let expanded = val.map_strings(|s| {
+                expand_prompt_with_host(s.as_bytes(), ctx.state, ctx.world, ctx.host)
+            });
             if ctx.state.prompt_subst {
                 eval_zsh_e_flag(ctx, expanded)
             } else {
@@ -419,7 +423,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"e" => eval_zsh_e_flag(ctx, val),
         b"b" => Ok(val.map_strings(|s| zsh_quote_pattern(s.as_bytes()))),
         b"q+" => {
-            let rc_quotes = ctx.state.extra_option("rcquotes", false);
+            let rc_quotes = ctx.state.syntax.rc_quotes;
             Ok(val.map_strings(|s| zsh_quote_plus(s.as_bytes(), rc_quotes, indexing)))
         }
         b"q-" => Ok(val.map_strings(|s| zsh_quote_minus(s.as_bytes(), indexing))),
@@ -649,8 +653,8 @@ fn capitalize_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
     SmallBytes::from(out)
 }
 
-pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags)>) -> SmallBytes {
-    let Some((val, flags)) = info else {
+pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> SmallBytes {
+    let Some((val, flags, is_tied)) = info else {
         return SmallBytes::empty();
     };
     let mut parts: Vec<&str> = Vec::new();
@@ -664,17 +668,29 @@ pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags)>) -> SmallByte
     if flags.contains(VarFlags::LOCAL) {
         parts.push("local");
     }
-    if flags.contains(VarFlags::EXPORT) {
-        parts.push("export");
-    }
     if flags.contains(VarFlags::READONLY) {
         parts.push("readonly");
+    }
+    if is_tied {
+        parts.push("tied");
+    }
+    if flags.contains(VarFlags::EXPORT) {
+        parts.push("export");
     }
     if flags.contains(VarFlags::UNIQUE) {
         parts.push("unique");
     }
+    if flags.contains(VarFlags::HIDE_SPECIAL) {
+        parts.push("hide");
+    }
+    if flags.contains(VarFlags::HIDE) {
+        parts.push("hideval");
+    }
     if flags.contains(VarFlags::SPECIAL) {
         parts.push("special");
+    }
+    if flags.contains(VarFlags::TAGGED) {
+        parts.push("tag");
     }
     SmallBytes::from(parts.join("-"))
 }

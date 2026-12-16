@@ -1,12 +1,14 @@
 //! Explicit heap-stack Tier-1 bytecode VM with static unwinding and `JitBackend` integration hook.
 
-mod assign;
+pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
 mod coproc;
 pub(crate) mod exec;
+pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
 mod step;
+pub(crate) mod sticky;
 mod traps;
 mod unwind;
 pub(crate) mod xtrace;
@@ -162,6 +164,10 @@ pub(crate) struct CallFrame {
     pub(super) caller_temp_env_on_return: bool,
     pub(super) saved_xtrace: Option<(bool, bool)>,
     pub(super) saved_lineno: Option<u32>,
+    pub(super) saved_underscore: Option<SmallBytes>,
+    pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
+    pub(super) pushed_eval_context: bool,
+    pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
@@ -180,6 +186,10 @@ impl CallFrame {
             caller_temp_env_on_return: false,
             saved_xtrace: None,
             saved_lineno: None,
+            saved_underscore: None,
+            saved_sticky: None,
+            pushed_eval_context: false,
+            pushed_call_trace: false,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
@@ -202,6 +212,10 @@ impl CallFrame {
             caller_temp_env_on_return: has_temp_env,
             saved_xtrace: None,
             saved_lineno: None,
+            saved_underscore: None,
+            saved_sticky: None,
+            pushed_eval_context: false,
+            pushed_call_trace: false,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
@@ -226,6 +240,7 @@ pub struct ShellVm {
     pub(crate) pipe_multio_out: bool,
     pub(crate) sym_underscore: Option<Symbol>,
     pub(crate) cmd_subst_ran: bool,
+    pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
     rng_state: u64,
     start_instant: Instant,
 }
@@ -266,6 +281,7 @@ impl ShellVm {
             pipe_multio_out: false,
             sym_underscore: None,
             cmd_subst_ran: false,
+            autoload_sticky: FxHashMap::default(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -288,6 +304,7 @@ impl ShellVm {
             pipe_multio_out: false,
             sym_underscore: None,
             cmd_subst_ran: false,
+            autoload_sticky: FxHashMap::default(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -478,17 +495,41 @@ impl ShellVm {
         host: &mut dyn EvalHost<W>,
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
+        if state.no_exec {
+            return Ok(state.last_status);
+        }
+        let pushed_base_eval_ctx = state.eval_context.is_empty();
+        if pushed_base_eval_ctx {
+            let base = if state.interactive || state.script_name.is_some() {
+                "toplevel"
+            } else {
+                "cmdarg"
+            };
+            state.eval_context.push(SmallBytes::from(base));
+        }
         let mut frames: Vec<CallFrame> = Vec::with_capacity(16);
         let mut cur_chunk = Arc::clone(&root_chunk);
-        let preserve_root_lineno = state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
-            state
-                .scopes
-                .get(sym, state.policy.scope_mode)
-                .is_some_and(|slot| slot.value.is_some())
-        });
-        frames.push(CallFrame::new_root(root_chunk));
+        let in_eval_no_lineno = state
+            .eval_context
+            .last()
+            .is_some_and(|tok| tok.as_bytes() == b"eval")
+            && !state.extra_option("evallineno", true);
+        let preserve_root_lineno = in_eval_no_lineno
+            || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
+                state
+                    .scopes
+                    .get(sym, state.policy.scope_mode)
+                    .is_some_and(|slot| slot.value.is_some())
+            });
+        let mut root_frame = CallFrame::new_root(root_chunk);
+        root_frame.pushed_eval_context = pushed_base_eval_ctx;
+        frames.push(root_frame);
 
         loop {
+            if state.no_exec {
+                drain_all_frames(&mut frames, state, world, host);
+                return Ok(state.last_status);
+            }
             let Some(frame) = frames.last_mut() else {
                 return Ok(state.last_status);
             };

@@ -313,12 +313,14 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"t"));
         let resolved = resolve_target(ctx, unit, &param.target, resolve_dquotes, need_meta)?;
         let mut val = resolved.val;
-        let type_meta = resolved.type_meta;
+        let mut type_meta = resolved.type_meta;
         let target_sym = resolved.sym;
 
         // Zsh `(P)` flag: indirect variable lookup uses raw stored value (pre `-u`/`-l`).
         if has_indirect_p {
-            val = resolve_indirect_p(ctx, &val, type_meta.as_ref())?;
+            let (ind_val, ind_meta) = resolve_indirect_p(ctx, &val, type_meta.as_ref(), need_meta)?;
+            val = ind_val;
+            type_meta = ind_meta;
         }
 
         if is_colon_slice && let Some(ref sub) = param.subscript {
@@ -353,13 +355,14 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         &param.zsh_flags,
         param.split_override,
         target_sym,
+        param.subscript.as_ref(),
         in_double_quotes,
         &mut consumed,
     )?;
 
     let mut mixed_glob_segments = None;
     if !param.zsh_flags.is_empty() {
-        let meta_ref = type_meta.as_ref().map(|(v, f)| (v, *f));
+        let meta_ref = type_meta.as_ref().map(|(v, f, t)| (v, *f, *t));
         let outcome = apply_zsh_flags(
             ctx,
             val,
@@ -406,6 +409,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     zsh_flags: &[ZshParamFlag],
     split_override: Option<bool>,
     target_sym: Option<Symbol>,
+    subscript: Option<&Subscript>,
     in_double_quotes: bool,
     consumed: &mut ConsumedZshFlags,
 ) -> Result<ParamVal, VmError> {
@@ -487,6 +491,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             zsh_flags,
             split_override,
             target_sym,
+            subscript,
         ),
         ParamOp::ErrorIfUnset { colon_null, msg } => {
             if is_missing(&val, *colon_null) {
@@ -651,11 +656,19 @@ fn try_expand_fallback_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<Option<WordFragment>, VmError> {
-    let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
-    let mut val = resolved.val;
-    if let Some(ref sub) = param.subscript {
-        val = apply_subscript(ctx, unit, val, sub, in_double_quotes, false, false)?;
-    }
+    let val = if let (osh_hir::ParamTarget::Named(sym), Some(sub)) =
+        (&param.target, &param.subscript)
+        && let Some(direct) = try_resolve_lazy_subscript(ctx, unit, *sym, sub)?
+    {
+        direct
+    } else {
+        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
+        let mut v = resolved.val;
+        if let Some(ref sub) = param.subscript {
+            v = apply_subscript(ctx, unit, v, sub, in_double_quotes, false, false)?;
+        }
+        v
+    };
     let (take_word, word_id) = match &param.op {
         ParamOp::Default { colon_null, word } => (is_missing(&val, *colon_null), *word),
         ParamOp::Alternate { colon_null, word } => (!is_missing(&val, *colon_null), *word),

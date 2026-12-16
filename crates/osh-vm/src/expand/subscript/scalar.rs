@@ -243,7 +243,7 @@ pub(super) fn append_subscript_pattern_part<W: OsWorld, B: BuiltinDispatcher<W>>
     match part {
         WordPart::Param(_) | WordPart::CmdSubst { .. } | WordPart::Arith(_) => {
             let frag = expand_part(ctx, unit, part, false, quals)?;
-            append_fragment_scalar(&frag, out);
+            append_fragment_scalar(&frag, Some(b' '), out);
         }
         WordPart::Literal {
             bytes,
@@ -254,7 +254,7 @@ pub(super) fn append_subscript_pattern_part<W: OsWorld, B: BuiltinDispatcher<W>>
         WordPart::DoubleQuoted(_) => {
             let frag = expand_part(ctx, unit, part, false, quals)?;
             let mut raw = Vec::new();
-            append_fragment_scalar(&frag, &mut raw);
+            append_fragment_scalar(&frag, Some(b' '), &mut raw);
             escape_pattern_bytes(&raw, out);
         }
         other => {

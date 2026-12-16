@@ -167,6 +167,17 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
+    if field
+        .iter()
+        .any(|s| s.glob_eligible && has_unclosed_bracket(s.bytes.as_bytes()))
+        && ctx.state.extra_option("badpattern", true)
+    {
+        let lit = concat_segments_literal(field);
+        return Err(VmError::Runtime(format!(
+            "bad pattern: {}",
+            String::from_utf8_lossy(lit.as_bytes())
+        )));
+    }
     let has_meta = !qualifiers.is_empty()
         || field
             .iter()
@@ -308,7 +319,12 @@ pub(super) fn render_glob_part<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     CharClassItem::Named(name) => {
                         out.extend_from_slice(b"[:");
-                        out.extend_from_slice(name.as_bytes());
+                        let raw = name.as_bytes();
+                        if raw.contains(&b'$') {
+                            expand_dynamic_class_name(ctx, raw, &mut out);
+                        } else {
+                            out.extend_from_slice(raw);
+                        }
                         out.extend_from_slice(b":]");
                     }
                 }
@@ -430,6 +446,74 @@ pub(super) fn has_glob_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -
     false
 }
 
+fn has_unclosed_bracket(bytes: &[u8]) -> bool {
+    // A standalone `[` (the POSIX test command) is never a malformed glob pattern (`A04 #62`).
+    if bytes == b"[" {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            if !has_closing_bracket(bytes, i + 1) {
+                return true;
+            }
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn expand_dynamic_class_name<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    raw: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'$' {
+            if raw.get(i + 1) == Some(&b'{')
+                && let Some(rel) = raw[i + 2..].iter().position(|&b| b == b'}')
+            {
+                let vname = &raw[i + 2..i + 2 + rel];
+                if let Some(sym) = ctx.state.interner.lookup(vname)
+                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    && let Some(ref val) = slot.value
+                {
+                    out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
+                }
+                i += 3 + rel;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let vname = &raw[start..end];
+                if let Some(sym) = ctx.state.interner.lookup(vname)
+                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    && let Some(ref val) = slot.value
+                {
+                    out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+}
+
 fn has_closing_bracket(bytes: &[u8], start: usize) -> bool {
     let mut i = start;
     while i < bytes.len() {
@@ -476,6 +560,15 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     field: &[Segment],
 ) -> Option<Vec<Segment>> {
+    // Under SH_FILE_EXPANSION (default in sh/ksh emulation), tilde expansion runs BEFORE
+    // parameter expansion, so `~` produced by `$v` must not be tilde-expanded (`E01 #70`).
+    let sh_file_exp = ctx.state.extra_option(
+        "shfileexpansion",
+        ctx.state.policy.dialect == DialectId::Posix,
+    );
+    if sh_file_exp {
+        return None;
+    }
     let first = field.first()?;
     if !first.glob_eligible || !first.bytes.as_bytes().starts_with(b"~") {
         return None;

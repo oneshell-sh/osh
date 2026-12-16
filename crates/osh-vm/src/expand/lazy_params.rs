@@ -1,28 +1,33 @@
 //! Lazy Zsh special parameters (`$ZSH_VERSION`, `$EPOCHSECONDS`, `$modules`, `$widgets`,
 //! `$options`, `$parameters`, `$commands`, `$functions`, `$funcstack`, `$fpath`, etc.).
 
-use osh_core::{Fd, SmallBytes, Symbol};
-use osh_hir::{HirUnit, ParamTarget, SpecialParam, Subscript};
-use osh_state::{AutoloadSpec, ModuleState, ScopeKind, Value, VarFlags};
+use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
+use osh_hir::{HirUnit, ParamTarget, Subscript};
+use osh_state::zsh_ext::ModuleFeatureKind;
+use osh_state::{ModuleState, ScopeKind, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
+pub(super) use crate::expand::lazy_tables::resolve_arg0;
 use crate::expand::lazy_tables::{
     TraceMode, ZSH_RESWORDS, build_alias_assoc, build_disabled_builtins_assoc,
     build_disabled_reswords_array, build_fpath_array, build_fpath_scalar, build_funcstack,
     build_functions_source_assoc, build_functrace, build_modules_assoc, build_nameddirs_assoc,
     build_options_assoc, build_parameters_assoc, build_path_array, build_path_scalar,
     build_reswords_array, build_widgets_assoc, check_indexed_exists, default_arch, default_ostype,
-    default_vendor, format_shell_flags, format_widget_kind, lookup_scope_scalar,
+    default_vendor, format_autoload_body, format_widget_kind, is_lazy_assoc_table,
+    is_locally_shadowed, lazy_special_type_meta, lookup_scope_scalar,
+    resolve_single_parameter_type, resolve_special,
 };
 use crate::expand::param::slice_ops::{join_with_ifs, split_param_val_by_ifs};
 use crate::expand::param::{eval_param_value, preserves_array_in_dquotes};
 use crate::expand::subscript::{expand_assoc_key_word, expand_subscript_key_word};
-use crate::expand::zsh_flags::{ParamVal, describe_param_type};
+use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
 
 /// Evaluates `${+name}` or `${+table[key]}` including all lazy Zsh special parameters.
 pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -57,9 +62,13 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             | b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"ZSH_VERSION" | b"ZSH_PATCHLEVEL"
             | b"ZSH_NAME" | b"ZSH_ARGZERO" | b"OSTYPE" | b"MACHTYPE" | b"VENDOR" | b"CPUTYPE"
             | b"HOST" | b"USERNAME" | b"UID" | b"EUID" | b"GID" | b"EGID" | b"PPID" | b"TTY"
-            | b"LINENO" | b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"IFS" | b"PWD" | b"OPTIND" | b"0",
+            | b"LINENO" | b"IFS" | b"PWD" | b"OPTIND" | b"0" | b"ZSH_EVAL_CONTEXT"
+            | b"zsh_eval_context",
             None,
         ) => true,
+        (b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"epochtime", None) => {
+            ctx.state.modules.is_param_feature_enabled(name)
+        }
         (b"PATH", None) => lookup_scope_scalar(ctx, b"path").is_some(),
         (b"commands", Some(cmd)) => ctx.resolve_command_path(cmd).is_some(),
         (b"functions" | b"functions_source", Some(f)) => {
@@ -69,6 +78,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (b"builtins", Some(b)) => {
             !ctx.state.disabled_builtins.contains(b)
+                && ctx.state.modules.is_builtin_enabled(b)
                 && ctx.builtins.is_builtin(b, ctx.state.policy.dialect)
         }
         (b"dis_builtins", Some(b)) => ctx.state.disabled_builtins.contains(b),
@@ -140,6 +150,9 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => 0,
             };
             check_indexed_exists(len, k, base)
+        }
+        (b"zsh_eval_context", Some(k)) => {
+            check_indexed_exists(ctx.state.eval_context.len(), k, base)
         }
         _ => false,
     }
@@ -217,7 +230,7 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
 /// Resolved parameter target value paired with optional variable metadata and symbol.
 pub(super) struct ResolvedTarget {
     pub(super) val: ParamVal,
-    pub(super) type_meta: Option<(Value, VarFlags)>,
+    pub(super) type_meta: Option<(Value, VarFlags, bool)>,
     pub(super) sym: Option<Symbol>,
 }
 
@@ -285,7 +298,7 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     resolve_named_with_meta(ctx, sym, false)
 }
 
-fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
     need_meta: bool,
@@ -299,14 +312,38 @@ fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         .union(VarFlags::ZERO_FILL);
     let mode = ctx.state.policy.scope_mode;
     if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?.cloned() {
-        let Some(val) = slot.value else {
+        let Some(mut val) = slot.value else {
             return Ok(ResolvedTarget {
                 val: ParamVal::Unset,
                 type_meta: None,
                 sym: Some(sym),
             });
         };
-        let meta = need_meta.then(|| (val.clone(), slot.flags));
+        if ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
+            && !is_locally_shadowed(ctx.state, sym)
+            && let Value::AssocArray(ref mut map) = val
+        {
+            map.insert(
+                SmallBytes::from("pid"),
+                SmallBytes::from(ctx.world.pid().0.to_string()),
+            );
+            map.insert(
+                SmallBytes::from("ppid"),
+                SmallBytes::from(ctx.world.ppid().0.to_string()),
+            );
+        }
+        let meta = need_meta.then(|| {
+            let mut flags = slot.flags;
+            let mut is_tied = slot.tied_peer.is_some();
+            if !flags.contains(VarFlags::LOCAL)
+                && let Some(name) = ctx.state.interner.try_resolve(sym)
+                && let Some((_, sf, st)) = lazy_special_type_meta(ctx.state, name)
+            {
+                flags |= sf & VarFlags::SPECIAL;
+                is_tied |= st;
+            }
+            (val.clone(), flags, is_tied)
+        });
         let formatted = if !slot.flags.intersects(FORMAT_FLAGS) {
             match val {
                 Value::Scalar(s) => ParamVal::Scalar(s),
@@ -350,6 +387,24 @@ fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     };
 
+    match try_autoload_module_feature(ctx, ModuleFeatureKind::Param, &name)? {
+        ModAutoloadOutcome::Failed => return Err(VmError::Exit(ExitStatus::FAILURE)),
+        ModAutoloadOutcome::Loaded => {
+            if ctx.state.scopes.try_get(sym, mode)?.is_some() {
+                return resolve_named_with_meta(ctx, sym, need_meta);
+            }
+        }
+        ModAutoloadOutcome::NotRegistered => {}
+    }
+
+    if !ctx.state.modules.is_param_feature_enabled(&name) {
+        return Ok(ResolvedTarget {
+            val: ParamVal::Unset,
+            type_meta: None,
+            sym: Some(sym),
+        });
+    }
+
     let lazy = match name.as_slice() {
         // Lazy Zsh scalar special parameters (zero startup allocation).
         b"0" => ParamVal::Scalar(resolve_arg0(ctx)),
@@ -387,6 +442,15 @@ fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             let (sec, nsec) = ctx.world.realtime_now();
             ParamVal::Scalar(SmallBytes::from(format!("{sec}.{:06}", nsec / 1000)))
         }
+        b"epochtime" => {
+            let (sec, nsec) = ctx.world.realtime_now();
+            ParamVal::Array(vec![
+                SmallBytes::from(sec.to_string()),
+                SmallBytes::from(nsec.to_string()),
+            ])
+        }
+        b"ZSH_EVAL_CONTEXT" => ParamVal::Scalar(join_with_bytes(&ctx.state.eval_context, b":")),
+        b"zsh_eval_context" => ParamVal::Array(ctx.state.eval_context.clone()),
         b"IFS" => ParamVal::Scalar(SmallBytes::from_slice(b" \t\n\0")),
         b"SECONDS" => ParamVal::Scalar(SmallBytes::from(ctx.vm.elapsed_seconds().to_string())),
         b"RANDOM" => ParamVal::Scalar(SmallBytes::from(ctx.vm.next_random().to_string())),
@@ -474,15 +538,18 @@ fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"builtins" => ParamVal::Assoc(Vec::new()),
         _ => ParamVal::Unset,
     };
+    let lazy_meta = need_meta
+        .then(|| lazy_special_type_meta(ctx.state, &name))
+        .flatten();
     Ok(ResolvedTarget {
         val: lazy,
-        type_meta: None,
+        type_meta: lazy_meta,
         sym: Some(sym),
     })
 }
 
 /// Fast-path O(1) single-key lookup for lazy Zsh special associative tables (`$commands[ls]`,
-/// `$builtins[(e)cd]`, `$functions[(e)f]`, `$aliases[(e)ll]`, `$options[(e)aliases]`, etc.)
+/// `$builtins[(e)cd]`, `$functions[f]`, `$aliases[(e)ll]`, `$options[(e)aliases]`, etc.)
 /// without materializing the full table or scanning `$PATH`.
 pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -490,15 +557,46 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     sub: &Subscript,
 ) -> Result<Option<ParamVal>, VmError> {
+    let Some(name) = ctx.state.interner.try_resolve(sym).map(<[u8]>::to_vec) else {
+        return Ok(None);
+    };
+    if name == b"sysparams"
+        && !is_locally_shadowed(ctx.state, sym)
+        && ctx.state.modules.is_param_feature_enabled(b"sysparams")
+    {
+        let key = match sub {
+            Subscript::Index(a) => Some(eval_assoc_key(ctx, unit, *a)?),
+            Subscript::IndexOrKey { key, .. } => Some(expand_assoc_key_word(ctx, unit, *key)?),
+            Subscript::Key(w) => Some(expand_assoc_key_word(ctx, unit, *w)?),
+            _ => None,
+        };
+        if let Some(k) = key {
+            if k.as_bytes() == b"pid" {
+                return Ok(Some(ParamVal::Scalar(SmallBytes::from(
+                    ctx.world.pid().0.to_string(),
+                ))));
+            }
+            if k.as_bytes() == b"ppid" {
+                return Ok(Some(ParamVal::Scalar(SmallBytes::from(
+                    ctx.world.ppid().0.to_string(),
+                ))));
+            }
+        }
+    }
     let mode = ctx.state.policy.scope_mode;
     if ctx.state.scopes.try_get(sym, mode)?.is_some() {
         return Ok(None);
     }
-    let Some(name) = ctx.state.interner.try_resolve(sym).map(<[u8]>::to_vec) else {
-        return Ok(None);
-    };
     if !is_lazy_assoc_table(&name) {
         return Ok(None);
+    }
+    if try_autoload_module_feature(ctx, ModuleFeatureKind::Param, &name)?
+        == ModAutoloadOutcome::Failed
+    {
+        return Err(VmError::Exit(ExitStatus::FAILURE));
+    }
+    if !ctx.state.modules.is_param_feature_enabled(&name) {
+        return Ok(Some(ParamVal::Unset));
     }
 
     let key = match sub {
@@ -531,6 +629,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         }),
         b"builtins" => {
             if !ctx.state.disabled_builtins.contains(k)
+                && ctx.state.modules.is_builtin_enabled(k)
                 && ctx.builtins.is_builtin(k, ctx.state.policy.dialect)
             {
                 ParamVal::Scalar(SmallBytes::from("defined"))
@@ -569,10 +668,11 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             .and_then(|s| {
                 if let Some(entry) = ctx.state.functions.get(s) {
                     Some(entry.source_file.clone().unwrap_or_default())
-                } else if ctx.state.autoloads.contains(s) {
-                    Some(SmallBytes::empty())
                 } else {
-                    None
+                    ctx.state
+                        .autoloads
+                        .get(s)
+                        .map(|spec| spec.explicit_path.clone().unwrap_or_default())
                 }
             })
             .map_or(ParamVal::Unset, ParamVal::Scalar),
@@ -621,111 +721,4 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => return Ok(None),
     };
     Ok(Some(val))
-}
-
-fn format_autoload_body(spec: &AutoloadSpec) -> SmallBytes {
-    if spec.unaliased {
-        SmallBytes::from("builtin autoload -XU")
-    } else {
-        SmallBytes::from("builtin autoload -X")
-    }
-}
-
-fn is_lazy_assoc_table(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"commands"
-            | b"functions"
-            | b"functions_source"
-            | b"builtins"
-            | b"dis_builtins"
-            | b"aliases"
-            | b"galiases"
-            | b"saliases"
-            | b"dis_aliases"
-            | b"dis_galiases"
-            | b"dis_saliases"
-            | b"options"
-            | b"modules"
-            | b"widgets"
-            | b"parameters"
-            | b"nameddirs"
-    )
-}
-
-fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    name: &[u8],
-) -> ParamVal {
-    if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-        && let Some(ref val) = slot.value
-    {
-        return ParamVal::Scalar(describe_param_type(Some((val, slot.flags))));
-    }
-    if is_lazy_assoc_table(name) {
-        return ParamVal::Scalar(SmallBytes::from("association"));
-    }
-    match name {
-        b"reswords" | b"dis_reswords" | b"dirstack" | b"argv" | b"funcstack" | b"functrace"
-        | b"funcfiletrace" | b"funcsourcetrace" | b"pipestatus" | b"path" | b"fpath" => {
-            ParamVal::Scalar(SmallBytes::from("array"))
-        }
-        b"UID" | b"EUID" | b"GID" | b"EGID" | b"PPID" | b"LINENO" | b"SECONDS" | b"RANDOM"
-        | b"ZSH_SUBSHELL" | b"EPOCHSECONDS" | b"OPTIND" => {
-            ParamVal::Scalar(SmallBytes::from("integer"))
-        }
-        b"ZSH_VERSION" | b"ZSH_PATCHLEVEL" | b"ZSH_NAME" | b"ZSH_ARGZERO" | b"OSTYPE"
-        | b"MACHTYPE" | b"VENDOR" | b"CPUTYPE" | b"HOST" | b"USERNAME" | b"TTY"
-        | b"EPOCHREALTIME" | b"IFS" | b"PWD" | b"FPATH" | b"0" => {
-            ParamVal::Scalar(SmallBytes::from("scalar"))
-        }
-        b"PATH" if lookup_scope_scalar(ctx, b"path").is_some() => {
-            ParamVal::Scalar(SmallBytes::from("scalar"))
-        }
-        _ => ParamVal::Unset,
-    }
-}
-
-pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> SmallBytes {
-    if !ctx.state.arg0.is_empty() {
-        return ctx.state.arg0.clone();
-    }
-    SmallBytes::from("osh")
-}
-
-fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    sp: SpecialParam,
-) -> ParamVal {
-    match sp {
-        SpecialParam::AllAt | SpecialParam::AllStar => {
-            ParamVal::Array(ctx.state.scopes.positional_params().to_vec())
-        }
-        SpecialParam::ArgCount => ParamVal::Scalar(SmallBytes::from(
-            ctx.state.scopes.positional_params().len().to_string(),
-        )),
-        SpecialParam::Status => {
-            ParamVal::Scalar(SmallBytes::from(ctx.state.last_status.code().to_string()))
-        }
-        SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(ctx.world.pid().0.to_string())),
-        SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
-            Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None => ParamVal::Scalar(SmallBytes::empty()),
-        },
-        SpecialParam::Flags => ParamVal::Scalar(format_shell_flags(ctx.state)),
-        SpecialParam::Arg0 => ParamVal::Scalar(resolve_arg0(ctx)),
-        SpecialParam::LastArg => {
-            let last = ctx
-                .state
-                .interner
-                .lookup(b"_")
-                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-                .and_then(|slot| slot.value.as_ref())
-                .map_or_else(SmallBytes::empty, |v| v.to_scalar_bytes(b' '));
-            ParamVal::Scalar(last)
-        }
-    }
 }

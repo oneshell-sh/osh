@@ -461,6 +461,18 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(SmallBytes::empty());
     }
+    ctx.state.eval_context.push(SmallBytes::from("cmdsubst"));
+    let res = exec_cmd_subst_inner(ctx, unit, body, mode);
+    ctx.state.eval_context.pop();
+    res
+}
+
+fn exec_cmd_subst_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+    mode: CmdSubstMode,
+) -> Result<SmallBytes, VmError> {
     if mode == CmdSubstMode::NoFork {
         let (rfd, wfd) = ctx.world.pipe_cloexec()?;
         let mut saved = SavedFdFrame::new();

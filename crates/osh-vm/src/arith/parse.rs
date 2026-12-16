@@ -64,7 +64,12 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(val);
     }
-    if trimmed.contains(&b')') || trimmed.contains(&b'(') {
+    if trimmed.contains(&b')') {
+        return Err(VmError::Runtime(
+            "bad math expression: unexpected ')'".to_owned(),
+        ));
+    }
+    if trimmed.contains(&b'(') {
         return Err(VmError::Runtime(format!(
             "bad math expression: {}",
             String::from_utf8_lossy(trimmed)
@@ -353,7 +358,8 @@ pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     if bytes.is_empty() {
         return 0;
     }
-    if let Ok(s) = std::str::from_utf8(bytes)
+    if crate::expand::param::slice_ops::active_str_indexing(ctx).is_utf8()
+        && let Ok(s) = std::str::from_utf8(bytes)
         && let Some(ch) = s.chars().next()
     {
         return i64::from(ch as u32);
@@ -458,6 +464,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
                 container.set_indexed(idx, policy.array_base, coerced.to_small_bytes());
             }
         }
+        crate::vm::assign::special::maybe_warn_nested_var(ctx.state, ctx.world, target, &container);
         ctx.state
             .scopes
             .set_var(target, container, AssignScope::Default, &policy)?;
@@ -482,6 +489,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             final_val.to_value()
         };
+    crate::vm::assign::special::maybe_warn_nested_var(ctx.state, ctx.world, target, &store_val);
     ctx.state
         .scopes
         .set_var(target, store_val, AssignScope::Default, &policy)?;

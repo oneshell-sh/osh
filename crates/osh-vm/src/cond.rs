@@ -1,13 +1,13 @@
 //! Full `[[ ... ]]` conditional expression evaluator.
 
 use osh_core::{ArrayBase, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_hir::{AssignScope, CondExpr, CondId, HirUnit, WordId};
-use osh_pattern::{PatternEnv, PatternOpts, compile_pattern_bytes, compile_pattern_bytes_with_env};
+use osh_hir::{CondExpr, CondId, HirUnit, WordId};
+use osh_pattern::{PatternEnv, PatternOpts, compile_pattern_bytes};
 use osh_state::Value;
 use osh_sys::{FileMeta, OsWorld};
-use regex::bytes::RegexBuilder;
 
 use crate::arith::coerce_scalar_to_arith;
+use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
 use crate::expand::param::eval_lazy_exists;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
@@ -186,6 +186,15 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.world.isatty(fd)
         }
         other => {
+            if let Some(cname) = other.strip_prefix(b"-")
+                && crate::vm::mod_autoload::try_autoload_module_feature(
+                    ctx,
+                    osh_state::zsh_ext::ModuleFeatureKind::Condition,
+                    cname,
+                )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
+            {
+                return Err(VmError::Exit(osh_core::ExitStatus::FAILURE));
+            }
             return Err(VmError::Runtime(format!(
                 "unknown unary conditional operator: {}",
                 String::from_utf8_lossy(other)
@@ -210,10 +219,28 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     match op {
         b"==" | b"=" | b"!=" => {
             let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
+            if ctx.state.syntax.extended_glob
+                && pat_bytes.as_bytes().windows(4).any(|w| w == b"(#b)")
+                && let Some(matched) =
+                    try_match_glob_backrefs(ctx, lhs.as_bytes(), pat_bytes.as_bytes())?
+            {
+                return Ok(if op == b"!=" { !matched } else { matched });
+            }
             let opts = PatternOpts {
                 extended_glob: ctx.state.syntax.extended_glob,
                 ksh_glob: ctx.state.syntax.ksh_glob,
                 nocase: ctx.state.policy.glob_nocase,
+            };
+            let disabled_mask = if ctx.state.disabled_patterns.is_empty() {
+                0
+            } else {
+                osh_pattern::pattern_disable::mask_from_bytes(
+                    ctx.state.disabled_patterns.iter().map(SmallBytes::as_bytes),
+                )
+            };
+            let flags = osh_pattern::PatternCompileFlags {
+                sh_glob: ctx.state.syntax.sh_glob,
+                disabled_mask,
             };
             let env_ifs = ctx
                 .state
@@ -234,7 +261,8 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
             };
-            let pat = compile_pattern_bytes_with_env(pat_bytes.as_bytes(), opts, penv);
+            let pat =
+                osh_pattern::compile_pattern_bytes_full(pat_bytes.as_bytes(), opts, penv, flags);
             let matched = pat.is_match(lhs.as_bytes());
             Ok(if op == b"!=" { !matched } else { matched })
         }
@@ -312,116 +340,21 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => false,
             })
         }
-        other => Err(VmError::Runtime(format!(
-            "unknown binary conditional operator: {}",
-            String::from_utf8_lossy(other)
-        ))),
-    }
-}
-
-fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    haystack: &[u8],
-    pattern: &[u8],
-) -> Result<bool, VmError> {
-    let pat_str = std::str::from_utf8(pattern)
-        .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
-    let regex = RegexBuilder::new(pat_str)
-        .case_insensitive(ctx.state.policy.glob_nocase)
-        .build()
-        .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?;
-
-    let Some(caps) = regex.captures(haystack) else {
-        return Ok(false);
-    };
-
-    let whole = caps.get(0).expect("capture group 0 always exists");
-    let matched_bytes = SmallBytes::from_slice(whole.as_bytes());
-
-    let mut zsh_match: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mbegin: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mend: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut bash_rematch: Vec<SmallBytes> = Vec::with_capacity(caps.len());
-    bash_rematch.push(matched_bytes.clone());
-    for idx in 1..caps.len() {
-        if let Some(m) = caps.get(idx) {
-            let val = SmallBytes::from_slice(m.as_bytes());
-            let start_1 = byte_offset_to_char_1based(haystack, m.start());
-            let end_1 = byte_offset_to_char_1based(haystack, m.end()).saturating_sub(1);
-            zsh_match.push(val.clone());
-            zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
-            zsh_mend.push(SmallBytes::from(end_1.to_string()));
-            bash_rematch.push(val);
-        } else {
-            zsh_match.push(SmallBytes::empty());
-            zsh_mbegin.push(SmallBytes::from("-1"));
-            zsh_mend.push(SmallBytes::from("-1"));
-            bash_rematch.push(SmallBytes::empty());
+        other => {
+            if let Some(cname) = other.strip_prefix(b"-")
+                && crate::vm::mod_autoload::try_autoload_module_feature(
+                    ctx,
+                    osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
+                    cname,
+                )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
+            {
+                return Err(VmError::Exit(osh_core::ExitStatus::FAILURE));
+            }
+            Err(VmError::Runtime(format!(
+                "unknown binary conditional operator: {}",
+                String::from_utf8_lossy(other)
+            )))
         }
-    }
-
-    let policy = ctx.state.policy.clone();
-    let sym_match_upper = ctx.state.intern_str("MATCH");
-    let sym_match_lower = ctx.state.intern_str("match");
-    let sym_mbegin_lower = ctx.state.intern_str("mbegin");
-    let sym_mend_lower = ctx.state.intern_str("mend");
-    let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
-    let sym_mbegin = ctx.state.intern_str("MBEGIN");
-    let sym_mend = ctx.state.intern_str("MEND");
-
-    ctx.state.scopes.set_var(
-        sym_match_upper,
-        Value::Scalar(matched_bytes),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.scopes.set_var(
-        sym_match_lower,
-        Value::DenseArray(zsh_match),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.scopes.set_var(
-        sym_mbegin_lower,
-        Value::DenseArray(zsh_mbegin),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.scopes.set_var(
-        sym_mend_lower,
-        Value::DenseArray(zsh_mend),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.scopes.set_var(
-        sym_bash_rematch,
-        Value::DenseArray(bash_rematch),
-        AssignScope::Default,
-        &policy,
-    )?;
-    let whole_start = byte_offset_to_char_1based(haystack, whole.start()) as i64;
-    let whole_end = (byte_offset_to_char_1based(haystack, whole.end()).saturating_sub(1)) as i64;
-    ctx.state.scopes.set_var(
-        sym_mbegin,
-        Value::Integer(whole_start),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.scopes.set_var(
-        sym_mend,
-        Value::Integer(whole_end),
-        AssignScope::Default,
-        &policy,
-    )?;
-
-    Ok(true)
-}
-
-fn byte_offset_to_char_1based(haystack: &[u8], byte_offset: usize) -> usize {
-    let prefix = &haystack[..byte_offset.min(haystack.len())];
-    match std::str::from_utf8(prefix) {
-        Ok(s) => s.chars().count() + 1,
-        Err(_) => prefix.len() + 1,
     }
 }
 

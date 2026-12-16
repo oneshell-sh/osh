@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{AliasMode, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, FunctionEntry};
 use osh_sys::{OpenFlags, OsWorld};
 
@@ -43,6 +43,15 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let found_path = absolutize_path(ctx.world, raw_found_path.as_bytes());
 
+    let sticky_for_load = ctx
+        .vm
+        .autoload_sticky
+        .remove(&sym)
+        .or_else(|| ctx.state.active_sticky.as_deref().cloned());
+    let saved_sticky = sticky_for_load
+        .as_ref()
+        .and_then(|s| crate::vm::sticky::enter_sticky_emulation(ctx.state, Some(s)));
+
     let saved_alias_mode = ctx.state.syntax.alias_mode;
     let saved_comments = ctx.state.syntax.interactive_comments;
     let saved_source_file = ctx.state.current_source_file.clone();
@@ -51,32 +60,40 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state.syntax.interactive_comments = true;
     ctx.state.current_source_file = Some(found_path.clone());
+    ctx.state
+        .eval_context
+        .push(SmallBytes::from("loadautofunc"));
 
+    let load_dialect = ctx.state.policy.dialect;
     let ksh_style = spec.ksh_style || ctx.state.extra_option("kshautoload", false);
     let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
     let eval_res = if is_sole_fn_def {
         ctx.host
-            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &file_bytes)
+            .eval_bytes(ctx.state, ctx.world, load_dialect, &file_bytes)
     } else if !ksh_style {
         let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
         ctx.host
-            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &wrapped)
+            .eval_bytes(ctx.state, ctx.world, load_dialect, &wrapped)
     } else {
         let res = ctx
             .host
-            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &file_bytes);
+            .eval_bytes(ctx.state, ctx.world, load_dialect, &file_bytes);
         if res.is_ok() && !ctx.state.functions.contains(sym) {
             let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
             ctx.host
-                .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &wrapped)
+                .eval_bytes(ctx.state, ctx.world, load_dialect, &wrapped)
         } else {
             res
         }
     };
 
+    ctx.state.eval_context.pop();
     ctx.state.syntax.alias_mode = saved_alias_mode;
     ctx.state.syntax.interactive_comments = saved_comments;
     ctx.state.current_source_file = saved_source_file;
+    if let Some(saved) = saved_sticky {
+        crate::vm::sticky::leave_sticky_emulation(ctx.state, *saved);
+    }
     match eval_res {
         Ok(_) => {}
         Err(VmError::Control(ControlFlow::Return(st))) => {
@@ -90,6 +107,12 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .functions_mut()
         .set_source(sym, Some(found_path), 1);
+    if let Some(sticky) = sticky_for_load {
+        let _ = ctx
+            .state
+            .functions_mut()
+            .set_sticky_emulation(sym, Some(sticky));
+    }
     ctx.state.autoloads.remove(sym);
 
     Ok(match ctx.state.functions.get(sym).cloned() {

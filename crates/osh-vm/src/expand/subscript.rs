@@ -82,7 +82,7 @@ pub(super) fn expand_subscript_key_word<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut qualifiers = Vec::new();
             for part in &word.parts[1..] {
                 let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-                append_fragment_scalar(&frag, &mut buf);
+                append_fragment_scalar(&frag, Some(b' '), &mut buf);
             }
             return Ok((Some(flags), SmallBytes::from(buf)));
         }
@@ -149,7 +149,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut qualifiers = Vec::new();
             for part in &word.parts[1..] {
                 let frag = expand_part(ctx, unit, part, true, &mut qualifiers)?;
-                append_fragment_scalar(&frag, &mut scalar_buf);
+                append_fragment_scalar(&frag, Some(b' '), &mut scalar_buf);
             }
             let pat_buf = if flags.exact || flags.mode.is_none() {
                 scalar_buf.clone()

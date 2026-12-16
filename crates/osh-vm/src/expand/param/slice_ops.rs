@@ -168,7 +168,7 @@ fn adjust_fallback_fragment(
             seg.split_eligible = true;
         }
         if let Some(g) = glob_override
-            && !seg.quoted
+            && (g || !seg.quoted)
         {
             seg.glob_eligible = g;
         }
@@ -270,13 +270,17 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     slice_offset_len(val, offset, length, indexing)
 }
 
+pub(super) type ParamTypeMeta = (osh_state::Value, osh_state::VarFlags, bool);
+
 /// Resolves Zsh `(P)` indirect variable lookup, including internal `name[sub]` subscripts
 /// and rejecting multi-element array names (`parameter name reference used with array`).
+/// Returns `(resolved_val, optional_type_meta)`.
 pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     val: &ParamVal,
-    type_meta: Option<&(osh_state::Value, osh_state::VarFlags)>,
-) -> Result<ParamVal, VmError> {
+    type_meta: Option<&ParamTypeMeta>,
+    need_meta: bool,
+) -> Result<(ParamVal, Option<ParamTypeMeta>), VmError> {
     if let ParamVal::Array(elems) = val
         && elems.len() > 1
     {
@@ -285,7 +289,7 @@ pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
         ));
     }
     let name = match type_meta {
-        Some((raw_v, _)) => raw_v.to_scalar_bytes(b' '),
+        Some((raw_v, _, _)) => raw_v.to_scalar_bytes(b' '),
         None => val.to_scalar(b" "),
     };
     let raw = name.as_bytes();
@@ -295,10 +299,10 @@ pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
         let base_name = &raw[..open];
         let sub_raw = &raw[open + 1..raw.len() - 1];
         let Some(sym) = ctx.state.interner.lookup(base_name) else {
-            return Ok(ParamVal::Unset);
+            return Ok((ParamVal::Unset, None));
         };
         let target_val = resolve_named(ctx, sym)?.val;
-        return Ok(match target_val {
+        let indexed = match target_val {
             ParamVal::Assoc(pairs) => {
                 let key = SmallBytes::from_slice(sub_raw);
                 pairs
@@ -315,13 +319,15 @@ pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
                     active_str_indexing(ctx),
                 )
             }
-        });
+        };
+        return Ok((indexed, None));
     }
-    if let Some(sym) = ctx.state.interner.lookup(raw) {
-        Ok(resolve_named(ctx, sym)?.val)
-    } else {
-        Ok(ParamVal::Unset)
+    if raw.is_empty() {
+        return Ok((ParamVal::Unset, None));
     }
+    let sym = ctx.state.intern(raw);
+    let resolved = crate::expand::lazy_params::resolve_named_with_meta(ctx, sym, need_meta)?;
+    Ok((resolved.val, resolved.type_meta))
 }
 
 /// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.

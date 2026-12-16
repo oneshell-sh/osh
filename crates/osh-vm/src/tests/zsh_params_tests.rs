@@ -80,6 +80,7 @@ fn lazy_scalars_and_virtual_tables() {
         .aliases_mut()
         .set_suffix(sym_s, SmallBytes::from("nvim"));
 
+    state.modules.load(SmallBytes::from("zsh/datetime"));
     let policy = state.policy.clone();
     let sym_path_upper = state.intern_str("PATH");
     state
@@ -376,7 +377,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
 
     assert_eq!(
         run_echo(&mut state, &mut world, unit, words),
-        "zsh/parameter zsh/zle zle-line-finish zle-line-init 1 3 match_a a* bar baz 2 host=zenbook ver=5.9.2 3 array"
+        "zsh/main zsh/parameter zsh/zle zle-line-finish zle-line-init 1 3 match_a a* bar baz 2 host=zenbook ver=5.9.2 3 array"
     );
 }
 

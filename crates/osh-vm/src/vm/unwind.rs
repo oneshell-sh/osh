@@ -83,15 +83,35 @@ pub(super) fn unwind_frames<W: OsWorld>(
             }
             ControlFlow::Break(levels) => {
                 let finished = frames.pop().expect("active frame");
+                let was_fn = finished.is_function;
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
+                if was_fn && state.extra_option("localloops", false) {
+                    let _ = crate::redir::write_all_fd(
+                        world,
+                        osh_core::Fd::STDERR,
+                        b"osh: `break' active at end of function scope\n",
+                    );
+                    state.last_status = ExitStatus::SUCCESS;
+                    return Ok(());
+                }
                 flow = ControlFlow::Break(levels);
                 continue;
             }
             ControlFlow::Continue(levels) => {
                 let finished = frames.pop().expect("active frame");
+                let was_fn = finished.is_function;
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
+                if was_fn && state.extra_option("localloops", false) {
+                    let _ = crate::redir::write_all_fd(
+                        world,
+                        osh_core::Fd::STDERR,
+                        b"osh: `continue' active at end of function scope\n",
+                    );
+                    state.last_status = ExitStatus::SUCCESS;
+                    return Ok(());
+                }
                 flow = ControlFlow::Continue(levels);
                 continue;
             }
@@ -181,6 +201,25 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
                 Err(_) => {}
             }
         }
+    }
+    if let Some(saved_sticky) = frame.saved_sticky {
+        crate::vm::sticky::leave_sticky_emulation(state, *saved_sticky);
+    }
+    if frame.pushed_call_trace {
+        state.call_trace.pop();
+    }
+    if frame.pushed_eval_context {
+        state.eval_context.pop();
+    }
+    if let Some(underscore_val) = frame.saved_underscore
+        && let Some(sym) = state.interner.lookup(b"_")
+    {
+        let _ = state.scopes.set_var(
+            sym,
+            Value::Scalar(underscore_val),
+            AssignScope::Global,
+            &state.policy,
+        );
     }
     if let Some(prev_lineno) = frame.saved_lineno {
         state.current_lineno = prev_lineno;

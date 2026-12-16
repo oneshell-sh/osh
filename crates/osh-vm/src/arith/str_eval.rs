@@ -19,10 +19,18 @@ pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     match eval_arith_str(ctx, raw, depth)? {
         Some(v) => Ok(v),
-        None => Err(VmError::Runtime(format!(
-            "bad math expression: {}",
-            String::from_utf8_lossy(raw)
-        ))),
+        None => {
+            if raw.contains(&b')') {
+                Err(VmError::Runtime(
+                    "bad math expression: unexpected ')'".to_owned(),
+                ))
+            } else {
+                Err(VmError::Runtime(format!(
+                    "bad math expression: {}",
+                    String::from_utf8_lossy(raw)
+                )))
+            }
+        }
     }
 }
 

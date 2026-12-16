@@ -10,7 +10,6 @@ use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{MockWorld, OpenFlags, OsWorld};
 use smallvec::smallvec;
 
-use crate::error::VmError;
 use crate::tests::{TestBuiltins, lit_word, simple_words, span};
 use crate::traits::{NoopBuiltins, NoopEvalHost};
 use crate::vm::ShellVm;
@@ -234,10 +233,11 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
         span(),
     );
     div0.set_root(droot);
-    let err = vm
+    let st = vm
         .exec_hir(&mut state, &mut world, &mut builtins, &mut host, &div0)
-        .unwrap_err();
-    assert!(matches!(err, VmError::Runtime(ref msg) if msg.contains("division by zero")));
+        .unwrap();
+    assert_eq!(st, ExitStatus(2));
+    assert!(String::from_utf8_lossy(world.stderr_bytes()).contains("division by zero"));
 }
 
 #[test]

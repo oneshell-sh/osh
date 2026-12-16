@@ -16,6 +16,57 @@ pub struct PatternOpts {
     pub nocase: bool,
 }
 
+/// Bitmask constants for Zsh `disable -p` pattern operator suppression.
+pub mod pattern_disable {
+    pub const STAR: u16 = 1 << 0;
+    pub const QMARK: u16 = 1 << 1;
+    pub const BRACKET: u16 = 1 << 2;
+    pub const CARET: u16 = 1 << 3;
+    pub const TILDE: u16 = 1 << 4;
+    pub const HASH: u16 = 1 << 5;
+    pub const PAREN: u16 = 1 << 6;
+    pub const LT: u16 = 1 << 7;
+    pub const KSH_AT: u16 = 1 << 8;
+    pub const KSH_STAR: u16 = 1 << 9;
+    pub const KSH_PLUS: u16 = 1 << 10;
+    pub const KSH_QMARK: u16 = 1 << 11;
+    pub const KSH_BANG: u16 = 1 << 12;
+
+    /// Builds a [`PatternCompileFlags::disabled_mask`] from disabled pattern operator tokens.
+    #[must_use]
+    pub fn mask_from_bytes<'a>(iter: impl IntoIterator<Item = &'a [u8]>) -> u16 {
+        let mut mask = 0u16;
+        for tok in iter {
+            mask |= match tok {
+                b"*" => STAR,
+                b"?" => QMARK,
+                b"[" => BRACKET,
+                b"^" => CARET,
+                b"~" => TILDE,
+                b"#" => HASH,
+                b"(" => PAREN,
+                b"<" => LT,
+                b"@(" => KSH_AT,
+                b"*(" => KSH_STAR,
+                b"+(" => KSH_PLUS,
+                b"?(" => KSH_QMARK,
+                b"!(" => KSH_BANG,
+                _ => 0,
+            };
+        }
+        mask
+    }
+}
+
+/// Extended compilation flags for Zsh `SH_GLOB` and `disable -p` operator suppression.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+pub struct PatternCompileFlags {
+    /// Disable Zsh `(a|b)` grouping and `<m-n>` numeric range globbing (`SH_GLOB`).
+    pub sh_glob: bool,
+    /// Bitmask of pattern operators disabled via `disable -p` (see [`pattern_disable`]).
+    pub disabled_mask: u16,
+}
+
 /// Runtime shell environment variables referenced by Zsh named character classes
 /// (`[[:IFS:]]`, `[[:IFSSPACE:]]`, `[[:WORD:]]`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -234,7 +285,18 @@ pub fn compile_pattern_bytes_with_env(
     opts: PatternOpts,
     env: PatternEnv<'_>,
 ) -> Pattern {
-    let root = normalize_node(parser::parse_pattern_bytes(pat, opts, env));
+    compile_pattern_bytes_full(pat, opts, env, PatternCompileFlags::default())
+}
+
+/// Compiles raw pattern bytes with runtime `IFS`/`WORDCHARS` and `SH_GLOB`/`disable -p` flags.
+#[must_use]
+pub fn compile_pattern_bytes_full(
+    pat: &[u8],
+    opts: PatternOpts,
+    env: PatternEnv<'_>,
+    flags: PatternCompileFlags,
+) -> Pattern {
+    let root = normalize_node(parser::parse_pattern_bytes(pat, opts, env, flags));
     classify_node(root, opts.nocase)
 }
 
