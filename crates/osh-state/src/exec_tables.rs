@@ -226,6 +226,7 @@ pub struct FunctionEntry {
     pub source_line: u32,
     pub traced: bool,
     pub trace_local: bool,
+    pub warn_nested_var: bool,
     /// Optional sticky emulation profile inherited from an enclosing `emulate <mode> -c`.
     pub sticky_emulation: Option<Box<StickyEmulation>>,
 }
@@ -235,6 +236,7 @@ pub struct FunctionEntry {
 pub struct FuncTable {
     entries: FxHashMap<Symbol, Arc<FunctionEntry>>,
     next_id: u64,
+    has_warn_nested: bool,
 }
 
 impl FuncTable {
@@ -267,6 +269,7 @@ impl FuncTable {
             source_line: 0,
             traced: false,
             trace_local: false,
+            warn_nested_var: false,
             sticky_emulation: None,
         });
         self.entries.insert(name, Arc::clone(&entry));
@@ -344,6 +347,25 @@ impl FuncTable {
         let inner = Arc::make_mut(entry);
         inner.traced = traced;
         inner.trace_local = trace_local;
+        true
+    }
+
+    /// Returns `true` if any function has ever been marked with `functions -W`.
+    #[inline]
+    #[must_use]
+    pub const fn has_warn_nested(&self) -> bool {
+        self.has_warn_nested
+    }
+
+    /// Updates per-function `WARN_NESTED_VAR` attribute (`functions -W` / `+W`).
+    pub fn set_warn_nested_var(&mut self, name: Symbol, warn_nested_var: bool) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        if warn_nested_var {
+            self.has_warn_nested = true;
+        }
+        Arc::make_mut(entry).warn_nested_var = warn_nested_var;
         true
     }
 

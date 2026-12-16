@@ -39,7 +39,7 @@ impl PatternParser<'_> {
 
     #[inline]
     const fn allow_pipe(&self, in_group: bool) -> bool {
-        in_group
+        in_group || !self.flags.sh_glob
     }
 
     fn peek(&self) -> Option<u8> {

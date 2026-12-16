@@ -29,6 +29,13 @@ pub(super) fn unwind_frames<W: OsWorld>(
         {
             unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
             let saved_status = state.last_status;
+            if let Some(ref err) = pending_err
+                && !matches!(err, VmError::Exit(_) | VmError::Control(_))
+            {
+                let msg = format!("osh: {err}\n");
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
+            }
             let _ = set_try_block_error(state, i64::from(pending_err.is_some()));
             frame.always_stack.push(PendingAlways {
                 flow,

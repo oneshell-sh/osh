@@ -177,15 +177,51 @@ pub(crate) fn check_uid_assign<W: OsWorld>(world: &mut W, name: &[u8], val: &Val
 
 /// Emits a `WARN_NESTED_VAR` or `WARN_CREATE_GLOBAL` warning when assigning inside a function
 /// to a parameter not local to the current function frame.
+pub(crate) fn ensure_special_tied_on_assign(state: &mut ShellState, name: &[u8]) {
+    let pair: (&[u8], &[u8]) = match name {
+        b"PATH" | b"path" => (b"PATH", b"path"),
+        b"MANPATH" | b"manpath" => (b"MANPATH", b"manpath"),
+        b"FPATH" | b"fpath" => (b"FPATH", b"fpath"),
+        b"CDPATH" | b"cdpath" => (b"CDPATH", b"cdpath"),
+        b"MAILPATH" | b"mailpath" => (b"MAILPATH", b"mailpath"),
+        b"MODULE_PATH" | b"module_path" => (b"MODULE_PATH", b"module_path"),
+        _ => return,
+    };
+    let mode = state.policy.scope_mode;
+    for side in [pair.0, pair.1] {
+        if let Some(sym) = state.interner.lookup(side)
+            && let Some(slot) = state.scopes.get(sym, mode)
+            && slot.flags.contains(VarFlags::HIDE_SPECIAL)
+        {
+            return;
+        }
+    }
+    let scalar_sym = state.intern(pair.0);
+    let array_sym = state.intern(pair.1);
+    let already_tied = state
+        .scopes
+        .global_frame()
+        .find_slot(scalar_sym)
+        .is_some_and(|i| {
+            matches!(
+                &state.scopes.global_frame().slots[i],
+                ScopeCell::Slot(s) if s.tied_peer.is_some_and(|(p, _)| p == array_sym)
+            )
+        });
+    if !already_tied {
+        let _ = state.scopes.tie_vars(scalar_sym, array_sym, b':', false);
+    }
+}
+
 pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
     sym: Symbol,
     assigned_val: &Value,
 ) {
-    let warn_nested = state.hot_opt(osh_state::HotOptions::WARN_NESTED_VAR);
+    let warn_nested_opt = state.hot_opt(osh_state::HotOptions::WARN_NESTED_VAR);
     let warn_global = state.hot_opt(osh_state::HotOptions::WARN_CREATE_GLOBAL);
-    if !warn_nested && !warn_global {
+    if !warn_nested_opt && !warn_global && !state.functions.has_warn_nested() {
         return;
     }
     let Some((fn_frame_idx, fn_sym)) =
@@ -202,6 +238,14 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     else {
         return;
     };
+    let warn_nested = warn_nested_opt
+        || state
+            .functions
+            .get(fn_sym)
+            .is_some_and(|e| e.warn_nested_var);
+    if !warn_nested && !warn_global {
+        return;
+    }
     // If the current function frame has a slot OR UnsetShadow for `sym`, it's local.
     if state.scopes.frames[fn_frame_idx].find_slot(sym).is_some() {
         return;

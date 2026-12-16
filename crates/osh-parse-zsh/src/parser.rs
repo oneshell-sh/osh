@@ -543,7 +543,10 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     }
                     if args.is_empty() && !tok.quoted {
                         decl_scope = decl_builtin_base_scope(raw.as_bytes());
-                        decl_is_local = matches!(raw.as_bytes(), b"local" | b"private");
+                        decl_is_local = matches!(
+                            raw.as_bytes(),
+                            b"local" | b"private" | b"typeset" | b"declare"
+                        );
                         decl_is_readonly = raw.as_bytes() == b"readonly";
                         if matches!(raw.as_bytes(), b"readonly" | b"export") {
                             decl_needs_predeclare = true;
@@ -567,6 +570,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                                                 | b'H'
                                                 | b'g'
                                                 | b'T'
+                                                | b'P'
                                                 | b'L'
                                                 | b'R'
                                                 | b'Z'

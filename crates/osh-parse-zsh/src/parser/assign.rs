@@ -255,6 +255,91 @@ impl ZshParser<'_, '_, '_, '_> {
             for a in &mut assigns {
                 a.scope = AssignScope::EnvPrefix;
             }
+            if decl_is_readonly {
+                let mut pre_args: SmallVec<[WordId; 4]> = SmallVec::with_capacity(decl_args.len());
+                for (i, &wid) in decl_args.iter().enumerate() {
+                    if i == 0
+                        && let Some(w) = self.unit.word(wid)
+                        && w.0.parts.len() == 1
+                        && let osh_hir::WordPart::Literal { bytes, .. } = &w.0.parts[0]
+                        && bytes.as_bytes() == b"readonly"
+                    {
+                        pre_args.push(
+                            self.unit.alloc_word(
+                                WordExpr::literal(b"typeset".to_vec(), true),
+                                start_span,
+                            ),
+                        );
+                        continue;
+                    }
+                    if i > 0
+                        && let Some(w) = self.unit.word(wid)
+                        && w.0.parts.len() == 1
+                        && let osh_hir::WordPart::Literal {
+                            bytes,
+                            quoted: false,
+                        } = &w.0.parts[0]
+                        && bytes.as_bytes().starts_with(b"-")
+                        && bytes.as_bytes() != b"--"
+                        && bytes.as_bytes().contains(&b'r')
+                    {
+                        let stripped: Vec<u8> = bytes
+                            .as_bytes()
+                            .iter()
+                            .copied()
+                            .filter(|&b| b != b'r')
+                            .collect();
+                        if stripped.len() > 1 {
+                            pre_args.push(
+                                self.unit
+                                    .alloc_word(WordExpr::literal(stripped, false), start_span),
+                            );
+                        }
+                        continue;
+                    }
+                    pre_args.push(wid);
+                }
+                let pre_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns: assigns.clone(),
+                        args: pre_args,
+                        redirs: SmallVec::new(),
+                    }),
+                    start_span,
+                );
+                let array_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns: decl_array_assigns,
+                        args: SmallVec::new(),
+                        redirs: SmallVec::new(),
+                    }),
+                    start_span,
+                );
+                let ro_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns,
+                        args: decl_args,
+                        redirs,
+                    }),
+                    start_span,
+                );
+                let pre_and_arr = self.unit.alloc_stmt(
+                    Stmt::List {
+                        first: pre_stmt,
+                        op: ListOp::And,
+                        second: array_stmt,
+                    },
+                    start_span,
+                );
+                return self.unit.alloc_stmt(
+                    Stmt::List {
+                        first: pre_and_arr,
+                        op: ListOp::And,
+                        second: ro_stmt,
+                    },
+                    start_span,
+                );
+            }
             let decl_stmt = self.unit.alloc_stmt(
                 Stmt::Simple(SimpleCmd {
                     assigns,
@@ -271,16 +356,11 @@ impl ZshParser<'_, '_, '_, '_> {
                 }),
                 start_span,
             );
-            let (first, second) = if decl_is_readonly {
-                (array_stmt, decl_stmt)
-            } else {
-                (decl_stmt, array_stmt)
-            };
             return self.unit.alloc_stmt(
                 Stmt::List {
-                    first,
-                    op: ListOp::Seq,
-                    second,
+                    first: decl_stmt,
+                    op: ListOp::And,
+                    second: array_stmt,
                 },
                 start_span,
             );

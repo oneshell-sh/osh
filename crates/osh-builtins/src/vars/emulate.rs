@@ -225,6 +225,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
                     let policy = state.policy_mut();
                     policy.local_options = true;
                     policy.local_traps = true;
+                    let _ = state.set_zsh_option("localpatterns", true);
                 }
                 for (opt, on) in &extra_opts {
                     let name = String::from_utf8_lossy(opt.as_bytes());
@@ -321,6 +322,9 @@ fn apply_emulation(
                 let _ = state.set_zsh_option(opt, false);
             }
         }
+    }
+    if local_mode {
+        let _ = state.set_zsh_option("localpatterns", true);
     }
     for (opt, on) in extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());

@@ -48,6 +48,7 @@ fn main() {
         let env_count = os_environ_count();
         session.state.import_env_bulk(env_count, |insert| {
             let mut saw_pwd = false;
+            let mut saw_oldpwd = false;
             visit_os_environ(|kb, vb| {
                 if kb.is_empty() {
                     return;
@@ -68,10 +69,22 @@ fn main() {
                     }
                     return;
                 }
+                if kb == b"OLDPWD" {
+                    saw_oldpwd = true;
+                    if let Some(ref pwd) = verified_pwd {
+                        insert(kb, pwd);
+                    } else {
+                        insert(kb, vb);
+                    }
+                    return;
+                }
                 insert(kb, vb);
             });
             if !saw_pwd && let Some(ref pwd) = verified_pwd {
                 insert(b"PWD", pwd);
+            }
+            if !saw_oldpwd && let Some(ref pwd) = verified_pwd {
+                insert(b"OLDPWD", pwd);
             }
         });
         session.state.init_zsh_defaults();

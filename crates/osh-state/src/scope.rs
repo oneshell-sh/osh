@@ -7,7 +7,7 @@ use osh_core::{
     SyntaxOptions,
 };
 use osh_hir::AssignScope;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hot_options::HotOptions;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
@@ -133,6 +133,7 @@ pub enum ScopeKind {
         saved_no_exec: bool,
         saved_extra_options: Option<Arc<FxHashMap<SmallBytes, bool>>>,
         saved_hot_opts: HotOptions,
+        saved_disabled_patterns: Option<FxHashSet<SmallBytes>>,
         saved_arg0: Option<SmallBytes>,
         saved_script_name: Option<SmallBytes>,
         lexical_barrier: bool,

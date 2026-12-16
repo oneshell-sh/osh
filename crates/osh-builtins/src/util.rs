@@ -160,6 +160,14 @@ pub(crate) fn unescape_bytes(input: &[u8], out: &mut Vec<u8>, allow_bare_octal: 
                 out.push(b'\\');
                 i += 1;
             }
+            b'\'' if allow_bare_octal => {
+                out.push(b'\'');
+                i += 1;
+            }
+            b'"' if allow_bare_octal => {
+                out.push(b'"');
+                i += 1;
+            }
             b'0' => {
                 i += 1;
                 let mut val = 0u32;

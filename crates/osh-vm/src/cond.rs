@@ -193,12 +193,14 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cname,
                 )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
             {
-                return Err(VmError::Exit(osh_core::ExitStatus::FAILURE));
+                return Err(VmError::Exit(osh_core::ExitStatus(2)));
             }
-            return Err(VmError::Runtime(format!(
-                "unknown unary conditional operator: {}",
+            let msg = format!(
+                "osh: unknown condition: {}\n",
                 String::from_utf8_lossy(other)
-            )));
+            );
+            let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            return Err(VmError::Exit(osh_core::ExitStatus(2)));
         }
     };
     Ok(if matched {
@@ -348,12 +350,14 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cname,
                 )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
             {
-                return Err(VmError::Exit(osh_core::ExitStatus::FAILURE));
+                return Err(VmError::Exit(osh_core::ExitStatus(2)));
             }
-            Err(VmError::Runtime(format!(
-                "unknown binary conditional operator: {}",
+            let msg = format!(
+                "osh: unknown condition: {}\n",
                 String::from_utf8_lossy(other)
-            )))
+            );
+            let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            Err(VmError::Exit(osh_core::ExitStatus(2)))
         }
     }
 }

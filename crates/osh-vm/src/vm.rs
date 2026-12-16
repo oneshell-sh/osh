@@ -496,6 +496,13 @@ impl ShellVm {
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
         if state.no_exec {
+            if let Some(msg) = find_first_bad_subst(&root_chunk.unit) {
+                let err_line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
+                let _ =
+                    crate::redir::write_all_fd(world, osh_core::Fd::STDERR, err_line.as_bytes());
+                state.last_status = ExitStatus::FAILURE;
+                return Ok(ExitStatus::FAILURE);
+            }
             return Ok(state.last_status);
         }
         let pushed_base_eval_ctx = state.eval_context.is_empty();
@@ -527,6 +534,15 @@ impl ShellVm {
 
         loop {
             if state.no_exec {
+                if let Some(msg) = find_first_bad_subst(&cur_chunk.unit) {
+                    let err_line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
+                    let _ = crate::redir::write_all_fd(
+                        world,
+                        osh_core::Fd::STDERR,
+                        err_line.as_bytes(),
+                    );
+                    state.last_status = ExitStatus::FAILURE;
+                }
                 drain_all_frames(&mut frames, state, world, host);
                 return Ok(state.last_status);
             }
@@ -699,4 +715,17 @@ impl ShellVm {
             }
         }
     }
+}
+
+fn find_first_bad_subst(unit: &HirUnit) -> Option<&SmallBytes> {
+    for (word, _) in &unit.words {
+        for part in &word.parts {
+            if let osh_hir::WordPart::Param(p) = part
+                && let osh_hir::ParamOp::BadSubst(ref msg) = p.op
+            {
+                return Some(msg);
+            }
+        }
+    }
+    None
 }

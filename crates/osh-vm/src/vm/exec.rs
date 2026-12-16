@@ -360,9 +360,19 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } else {
                     None
                 };
+                let prev_closed_stdout = ctx.state.cmd_closed_stdout;
+                ctx.state.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
+                    unit.redir(rid).is_some_and(|(r, _)| {
+                        matches!(
+                            r.fd,
+                            osh_hir::RedirFd::Default | osh_hir::RedirFd::Explicit(Fd::STDOUT)
+                        ) && matches!(r.kind, osh_hir::RedirKind::Close)
+                    })
+                });
                 let res =
                     ctx.builtins
                         .run_builtin(cmd_name, &argv[1..], ctx.state, ctx.world, ctx.host);
+                ctx.state.cmd_closed_stdout = prev_closed_stdout;
                 if cmd_name == b"autoload"
                     && res.as_ref().is_ok_and(|st| st.is_success())
                     && let Some(ref sticky) = ctx.state.active_sticky

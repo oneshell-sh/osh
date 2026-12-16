@@ -10,7 +10,7 @@ use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, expand_prompt};
+use osh_vm::{EvalHost, VmError, expand_prompt_with_host};
 
 use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
@@ -69,7 +69,7 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     if !no_newline && !stopped {
         out.push(b'\n');
     }
-    write_print_output(world, Fd::STDOUT, &out, "echo")
+    write_print_output(world, Fd::STDOUT, &out, "echo", state.cmd_closed_stdout)
 }
 
 /// `print [-rRnNlPuofz] [args...]`
@@ -406,7 +406,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             &policy,
         )?;
     } else {
-        return write_print_output(world, out_fd, &out, "print");
+        return write_print_output(world, out_fd, &out, "print", state.cmd_closed_stdout);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -416,11 +416,14 @@ fn write_print_output<W: OsWorld>(
     fd: Fd,
     data: &[u8],
     cmd: &str,
+    cmd_closed_stdout: bool,
 ) -> Result<ExitStatus, VmError> {
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(e) if e.errno() == crate::util::ERRNO_EBADF => {
-            write_stderr(world, cmd, "write error: bad file descriptor");
+            if !(fd == Fd::STDOUT && cmd_closed_stdout) {
+                write_stderr(world, cmd, "write error: bad file descriptor");
+            }
             Ok(ExitStatus::SUCCESS)
         }
         Err(e) if e.errno() == crate::util::ERRNO_EPIPE => {
@@ -507,7 +510,7 @@ fn expand_print_prompt<W: OsWorld>(
         cur = out;
     }
     if state.hot_opt(osh_state::HotOptions::PROMPT_PERCENT) {
-        return Ok(expand_prompt(&cur, state, world));
+        return Ok(expand_prompt_with_host(&cur, state, world, host));
     }
     Ok(SmallBytes::from(cur))
 }

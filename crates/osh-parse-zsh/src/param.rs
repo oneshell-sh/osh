@@ -327,7 +327,7 @@ fn parse_param_target(
         let empty = ctx.interner.intern(b"");
         return Ok((ParamTarget::Named(empty), Some(word_id)));
     }
-    if rest.starts_with(b":") || rest.starts_with(b"-") {
+    if rest.starts_with(b":") || (rest.starts_with(b"-") && rest.len() > 1) {
         let empty = ctx.interner.intern(b"");
         return Ok((ParamTarget::Named(empty), None));
     }

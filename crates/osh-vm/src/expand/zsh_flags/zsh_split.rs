@@ -191,10 +191,7 @@ impl<'a> ZshWordLexer<'a> {
     }
 
     fn comments_enabled(&self) -> bool {
-        match self.opts.comments {
-            ZCommentMode::Default => self.opts.interactive_comments,
-            ZCommentMode::Keep | ZCommentMode::Strip => true,
-        }
+        self.opts.comments != ZCommentMode::Default
     }
 
     fn skip_hws(&mut self) {

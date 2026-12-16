@@ -221,6 +221,15 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if clear_numeric {
                     clear_numeric_flags(ctx, *sym);
                 }
+                if !env_prefix
+                    && scope == AssignScope::Default
+                    && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                    && let Some(name_bytes) = resolved_name.as_deref()
+                {
+                    crate::vm::assign::special::ensure_special_tied_on_assign(
+                        ctx.state, name_bytes,
+                    );
+                }
                 let policy = ctx.state.policy.clone();
                 ctx.state
                     .scopes

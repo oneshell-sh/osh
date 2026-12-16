@@ -281,6 +281,9 @@ fn run_typeset<W: OsWorld>(
                 b't' if opts.functions => {
                     opts.func_trace = Some(adding);
                 }
+                b'W' if opts.functions => {
+                    opts.func_warn_nested = Some(adding);
+                }
                 b't' => {
                     set_flag(&mut opts, VarFlags::TAGGED, adding);
                     opts.has_attr_flags = true;
@@ -308,10 +311,11 @@ fn run_typeset<W: OsWorld>(
                     }
                 }
                 _ => {
+                    let sign = if adding { '-' } else { '+' };
                     write_stderr(
                         world,
                         cmd_name,
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
+                        &format!("bad option: {sign}{}", b[ci] as char),
                     );
                     return Ok(ExitStatus::FAILURE);
                 }
@@ -323,7 +327,9 @@ fn run_typeset<W: OsWorld>(
 
     let rest = &args[idx..];
     if opts.functions {
-        if (opts.func_trace.is_some() || opts.func_trace_local.is_some())
+        if (opts.func_trace.is_some()
+            || opts.func_trace_local.is_some()
+            || opts.func_warn_nested.is_some())
             && !rest.is_empty()
             && !opts.pattern_mode
         {
@@ -331,6 +337,7 @@ fn run_typeset<W: OsWorld>(
                 rest,
                 opts.func_trace,
                 opts.func_trace_local,
+                opts.func_warn_nested,
                 state,
             );
         }

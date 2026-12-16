@@ -27,6 +27,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     let mut math_string_arg = false;
     let mut set_trace_t: Option<bool> = None;
     let mut set_trace_cap_t: Option<bool> = None;
+    let mut set_warn_nested: Option<bool> = None;
     let mut tab_spaces: Option<usize> = None;
     let mut idx = 0usize;
 
@@ -45,7 +46,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
             break;
         }
         let is_plus = b[0] == b'+';
-        if is_plus && !b[1..].iter().any(|c| matches!(c, b't' | b'T')) {
+        if is_plus && !b[1..].iter().any(|c| matches!(c, b't' | b'T' | b'W')) {
             names_only = true;
         }
         let mut ci = 1usize;
@@ -96,7 +97,8 @@ pub(crate) fn builtin_functions<W: OsWorld>(
                     tab_spaces = Some(n);
                     break;
                 }
-                b'w' | b'X' | b'W' => {}
+                b'w' | b'X' => {}
+                b'W' => set_warn_nested = Some(!is_plus),
                 _ => {
                     write_stderr(
                         world,
@@ -124,11 +126,15 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     if copy_mode {
         return crate::vars::format::copy_function_entry(rest, state, world, host);
     }
-    if (set_trace_t.is_some() || set_trace_cap_t.is_some()) && !rest.is_empty() && !pattern_mode {
+    if (set_trace_t.is_some() || set_trace_cap_t.is_some() || set_warn_nested.is_some())
+        && !rest.is_empty()
+        && !pattern_mode
+    {
         return crate::vars::format::apply_function_trace_flags(
             rest,
             set_trace_t,
             set_trace_cap_t,
+            set_warn_nested,
             state,
         );
     }
@@ -279,7 +285,7 @@ fn toggle_disabled<W: OsWorld>(
                     .iter()
                     .map(SmallBytes::as_bytes)
                     .collect();
-                pats.sort_unstable();
+                pats.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
                 let mut out = Vec::new();
                 for (i, p) in pats.iter().enumerate() {
                     if i > 0 {

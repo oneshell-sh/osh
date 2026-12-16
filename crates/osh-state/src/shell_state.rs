@@ -58,6 +58,7 @@ pub struct ShellState {
     pub zle_active: bool,
     pub zle_accept_line: bool,
     pub zle_send_break: bool,
+    pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
     pub zsh_argzero: SmallBytes,
     pub script_name: Option<SmallBytes>,
@@ -129,6 +130,7 @@ impl ShellState {
             zle_active: false,
             zle_accept_line: false,
             zle_send_break: false,
+            cmd_closed_stdout: false,
             arg0: SmallBytes::empty(),
             zsh_argzero: SmallBytes::empty(),
             script_name: None,
@@ -316,6 +318,8 @@ impl ShellState {
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_extra_options =
             (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
+        let saved_disabled_patterns =
+            (!self.disabled_patterns.is_empty()).then(|| self.disabled_patterns.clone());
         let fn_name = ((name.0 as usize) < self.interner.len())
             .then(|| self.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
@@ -354,6 +358,7 @@ impl ShellState {
             saved_no_exec: self.no_exec,
             saved_extra_options,
             saved_hot_opts: self.hot_opts,
+            saved_disabled_patterns,
             saved_arg0,
             saved_script_name,
             lexical_barrier,
@@ -376,6 +381,7 @@ impl ShellState {
             saved_no_exec,
             ref mut saved_extra_options,
             saved_hot_opts,
+            ref mut saved_disabled_patterns,
             ref mut saved_arg0,
             ref mut saved_script_name,
             ..
@@ -389,6 +395,13 @@ impl ShellState {
             self.noerrreturn = saved_noerrreturn;
             let restore_options = self.policy.local_options;
             let restore_traps = self.policy.local_traps;
+            let restore_patterns = self.extra_option("localpatterns", false);
+            if restore_patterns {
+                match saved_disabled_patterns.take() {
+                    Some(saved) => self.disabled_patterns = saved,
+                    None => self.disabled_patterns.clear(),
+                }
+            }
             if restore_options {
                 if let Some(policy) = saved_policy.take() {
                     self.policy = policy;

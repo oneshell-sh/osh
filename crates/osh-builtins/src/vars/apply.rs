@@ -38,6 +38,7 @@ pub(super) struct TypesetOpts {
     pub(super) func_tab_spaces: Option<usize>,
     pub(super) func_trace: Option<bool>,
     pub(super) func_trace_local: Option<bool>,
+    pub(super) func_warn_nested: Option<bool>,
     pub(super) pattern_mode: bool,
     pub(super) pattern_plus: bool,
     pub(super) unexport: bool,

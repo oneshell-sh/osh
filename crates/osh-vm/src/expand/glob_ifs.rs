@@ -570,16 +570,26 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         return None;
     }
     let b = first.bytes.as_bytes();
-    let (prefix, rest_offset) = if b == b"~" || b.starts_with(b"~/") {
-        (TildePrefix::Home, 1usize)
+    let (expanded, rest_offset) = if b == b"~" || b.starts_with(b"~/") {
+        (expand_tilde(ctx, &TildePrefix::Home), 1usize)
     } else if b == b"~+" || b.starts_with(b"~+/") {
-        (TildePrefix::Pwd, 2usize)
+        (expand_tilde(ctx, &TildePrefix::Pwd), 2usize)
     } else if b == b"~-" || b.starts_with(b"~-/") {
-        (TildePrefix::OldPwd, 2usize)
+        (expand_tilde(ctx, &TildePrefix::OldPwd), 2usize)
     } else {
-        return None;
+        let name_end = b[1..]
+            .iter()
+            .position(|&c| c == b'/')
+            .map_or(b.len(), |p| 1 + p);
+        let dir_name = &b[1..name_end];
+        if !dir_name.is_empty()
+            && let Some(dir) = ctx.state.named_dirs.get(dir_name)
+        {
+            (dir.clone(), name_end)
+        } else {
+            return None;
+        }
     };
-    let expanded = expand_tilde(ctx, &prefix);
     let mut new_field = Vec::with_capacity(field.len() + 1);
     new_field.push(Segment {
         bytes: expanded,

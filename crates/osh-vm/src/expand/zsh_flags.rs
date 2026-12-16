@@ -261,8 +261,8 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let mut newline_as_ws = false;
                 for &ch in raw_opts.as_bytes() {
                     match ch {
-                        b'c' => comments = ZCommentMode::Strip,
-                        b'C' => comments = ZCommentMode::Keep,
+                        b'c' => comments = ZCommentMode::Keep,
+                        b'C' => comments = ZCommentMode::Strip,
                         b'n' => newline_as_ws = true,
                         _ => {}
                     }
@@ -283,11 +283,6 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ParamVal::Assoc(pairs) => {
                             ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
                         }
-                        ParamVal::Array(v) => ParamVal::Array(
-                            (1..=v.len())
-                                .map(|i| SmallBytes::from(i.to_string()))
-                                .collect(),
-                        ),
                         other => other,
                     }
                 }

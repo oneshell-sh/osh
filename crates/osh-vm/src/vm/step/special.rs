@@ -531,6 +531,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 source_line: state.current_lineno,
                 traced: attrs.traced,
                 trace_local: attrs.traced,
+                warn_nested_var: false,
                 sticky_emulation: state.active_sticky.clone(),
             });
             state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(entry));

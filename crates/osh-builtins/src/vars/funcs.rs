@@ -92,6 +92,7 @@ pub(crate) fn apply_function_trace_flags(
     names: &[SmallBytes],
     trace_t: Option<bool>,
     trace_cap_t: Option<bool>,
+    warn_nested: Option<bool>,
     state: &mut ShellState,
 ) -> Result<ExitStatus, VmError> {
     let mut status = ExitStatus::SUCCESS;
@@ -101,26 +102,31 @@ pub(crate) fn apply_function_trace_flags(
             continue;
         };
         if let Some(entry) = state.functions.get(sym).cloned() {
-            let mut traced = entry.traced;
-            let mut trace_local = entry.trace_local;
-            if let Some(on) = trace_t {
-                if on {
-                    traced = true;
-                } else {
-                    traced = false;
-                    trace_local = false;
+            if trace_t.is_some() || trace_cap_t.is_some() {
+                let mut traced = entry.traced;
+                let mut trace_local = entry.trace_local;
+                if let Some(on) = trace_t {
+                    if on {
+                        traced = true;
+                    } else {
+                        traced = false;
+                        trace_local = false;
+                    }
                 }
-            }
-            if let Some(on) = trace_cap_t {
-                if on {
-                    traced = true;
-                    trace_local = true;
-                } else {
-                    traced = false;
-                    trace_local = false;
+                if let Some(on) = trace_cap_t {
+                    if on {
+                        traced = true;
+                        trace_local = true;
+                    } else {
+                        traced = false;
+                        trace_local = false;
+                    }
                 }
+                let _ = state.functions_mut().set_trace(sym, traced, trace_local);
             }
-            let _ = state.functions_mut().set_trace(sym, traced, trace_local);
+            if let Some(on) = warn_nested {
+                let _ = state.functions_mut().set_warn_nested_var(sym, on);
+            }
         } else {
             status = ExitStatus::FAILURE;
         }
