@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
-use osh_core::{ExitStatus, Fd};
+use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
 
 fn main() {
@@ -31,6 +31,7 @@ fn main() {
     }
 
     let world = UnixWorld::new();
+    let verified_pwd = resolve_startup_pwd(&world);
     let interactive = match config.interactive_explicit {
         Some(explicit) => explicit,
         None if matches!(config.mode, RunMode::Stdin) => {
@@ -46,6 +47,7 @@ fn main() {
         let need_rcs = !config.no_rcs;
         let env_count = os_environ_count();
         session.state.import_env_bulk(env_count, |insert| {
+            let mut saw_pwd = false;
             visit_os_environ(|kb, vb| {
                 if kb.is_empty() {
                     return;
@@ -57,8 +59,20 @@ fn main() {
                         rc_home = Some(vb.to_vec());
                     }
                 }
+                if kb == b"PWD" {
+                    saw_pwd = true;
+                    if let Some(ref pwd) = verified_pwd {
+                        insert(kb, pwd);
+                    } else {
+                        insert(kb, vb);
+                    }
+                    return;
+                }
                 insert(kb, vb);
             });
+            if !saw_pwd && let Some(ref pwd) = verified_pwd {
+                insert(b"PWD", pwd);
+            }
         });
         session.set_invocation_args(config.arg0, config.positional);
 
@@ -112,4 +126,24 @@ fn join_rc(dir: &[u8], name: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(name);
     out
+}
+
+fn resolve_startup_pwd(world: &UnixWorld) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    if let Some(env_pwd) = std::env::var_os("PWD") {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = env_pwd.as_bytes();
+        let clean = bytes.starts_with(b"/")
+            && !bytes.split(|&b| b == b'/').any(|c| c == b"." || c == b"..");
+        if clean
+            && let Ok(pwd_nfb) = NulFreeBytes::new(bytes)
+            && let Ok(dot_nfb) = NulFreeBytes::new(b".")
+            && let (Ok(pm), Ok(dm)) = (world.stat(&pwd_nfb), world.stat(&dot_nfb))
+            && pm.dev == dm.dev
+            && pm.ino == dm.ino
+        {
+            return Some(bytes.to_vec());
+        }
+    }
+    world.getcwd().ok().map(|c| c.as_bytes().to_vec())
 }

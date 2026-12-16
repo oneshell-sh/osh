@@ -4,6 +4,7 @@ mod glob_ifs;
 mod lazy_params;
 mod lazy_tables;
 mod modifiers;
+mod modifiers_path;
 pub mod param;
 pub mod prompt;
 pub(crate) mod subscript;

@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{AssignScope, CondExpr, CondId, HirUnit, WordId};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_pattern::{PatternEnv, PatternOpts, compile_pattern_bytes, compile_pattern_bytes_with_env};
 use osh_state::Value;
 use osh_sys::{FileMeta, OsWorld};
 use regex::bytes::RegexBuilder;
@@ -10,7 +10,7 @@ use regex::bytes::RegexBuilder;
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::param::eval_lazy_exists;
-use crate::expand::{expand_word_pattern, expand_word_scalar};
+use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -97,13 +97,41 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+fn expand_cond_word_maybe_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<SmallBytes, VmError> {
+    let has_forced_qual = ctx.state.syntax.extended_glob
+        && unit.word(word_id).is_some_and(|(w, _)| {
+            w.parts.iter().any(|p| match p {
+                osh_hir::WordPart::Literal { bytes, quoted } => {
+                    !*quoted && bytes.as_bytes().windows(3).any(|win| win == b"(#q")
+                }
+                osh_hir::WordPart::Glob(osh_hir::GlobPart::ZshQualifiers(_)) => true,
+                _ => false,
+            })
+        });
+    if has_forced_qual {
+        let fields = expand_word_fields(ctx, unit, word_id)?;
+        return Ok(SmallBytes::from(
+            fields
+                .iter()
+                .map(SmallBytes::as_bytes)
+                .collect::<Vec<_>>()
+                .join(&b' '),
+        ));
+    }
+    expand_word_scalar(ctx, unit, word_id)
+}
+
 fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     op: &[u8],
     arg_id: WordId,
 ) -> Result<CondOutcome, VmError> {
-    let arg = expand_word_scalar(ctx, unit, arg_id)?;
+    let arg = expand_cond_word_maybe_glob(ctx, unit, arg_id)?;
     let raw = arg.as_bytes();
     if op == b"-o" {
         let opt_val = std::str::from_utf8(raw)
@@ -187,7 +215,26 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ksh_glob: ctx.state.syntax.ksh_glob,
                 nocase: ctx.state.policy.glob_nocase,
             };
-            let pat = compile_pattern_bytes(pat_bytes.as_bytes(), opts);
+            let env_ifs = ctx
+                .state
+                .interner
+                .lookup(b"IFS")
+                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '));
+            let env_wc = ctx
+                .state
+                .interner
+                .lookup(b"WORDCHARS")
+                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '));
+            let def = PatternEnv::default();
+            let penv = PatternEnv {
+                ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
+                wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
+            };
+            let pat = compile_pattern_bytes_with_env(pat_bytes.as_bytes(), opts, penv);
             let matched = pat.is_match(lhs.as_bytes());
             Ok(if op == b"!=" { !matched } else { matched })
         }

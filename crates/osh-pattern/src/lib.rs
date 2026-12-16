@@ -37,10 +37,13 @@ pub mod glob_fs;
 pub mod matcher;
 
 pub use compiled::{
-    CompiledPattern, GlobProgram, Pattern, PatternOpts, compile_glob_parts,
-    compile_glob_parts_in_unit, compile_pattern_bytes, compile_word_expr_in_unit,
+    CompiledPattern, GlobProgram, Pattern, PatternEnv, PatternOpts, compile_glob_parts,
+    compile_glob_parts_in_unit, compile_pattern_bytes, compile_pattern_bytes_with_env,
+    compile_word_expr_in_unit,
 };
-pub use glob_fs::{GlobFsOpts, expand_pathname_glob, has_inline_qualifiers};
+pub use glob_fs::{
+    GlobFsOpts, expand_pathname_glob, expand_pathname_glob_with_eval, has_inline_qualifiers,
+};
 
 #[cfg(test)]
 mod tests {

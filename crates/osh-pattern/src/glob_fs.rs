@@ -3,7 +3,7 @@
 mod qual_mode;
 mod qualifiers;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 
 use osh_core::{NulFreeBytes, SmallBytes};
@@ -75,6 +75,19 @@ pub fn expand_pathname_glob(
     pattern: &[u8],
     opts: GlobFsOpts,
 ) -> Result<Vec<SmallBytes>, SysError> {
+    expand_pathname_glob_inner(world, pattern, opts, |_, p| Ok(Some(vec![p.clone()])))
+}
+
+/// Expands a pathname glob `pattern` against `world`, invoking `eval_qual` for any `e:cmd:` qualifiers.
+pub fn expand_pathname_glob_with_eval<W: OsWorld, F>(
+    world: &mut W,
+    pattern: &[u8],
+    opts: GlobFsOpts,
+    mut eval_qual: F,
+) -> Result<Vec<SmallBytes>, SysError>
+where
+    F: FnMut(&mut W, &[u8], &SmallBytes) -> Result<Option<Vec<SmallBytes>>, SysError>,
+{
     if pattern.contains(&0) {
         return Err(SysError::from_io(
             io::Error::from(io::ErrorKind::InvalidInput),
@@ -82,22 +95,35 @@ pub fn expand_pathname_glob(
         ));
     }
 
-    let (core_pattern, inline_quals) = strip_inline_qualifiers(pattern, opts.ksh_glob);
+    let (core_pattern, inline_quals) =
+        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(|()| {
+            SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "bad_qual")
+        })?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
         return finish_empty(qual.nullglob);
     }
 
-    let is_abs = core_pattern.starts_with(b"/");
-    let trailing_slash = core_pattern.len() > 1 && core_pattern.ends_with(b"/");
     let pat_opts = PatternOpts {
         extended_glob: opts.extended_glob,
         ksh_glob: opts.ksh_glob,
         nocase: opts.nocase,
     };
 
-    let segments = split_path_segments(core_pattern, opts.globstar, pat_opts);
+    let (include_pat, exclude_pats) = if opts.extended_glob {
+        split_top_level_excludes(core_pattern)
+    } else {
+        (core_pattern, Vec::new())
+    };
+    let compiled_excludes: Vec<Pattern> = exclude_pats
+        .iter()
+        .map(|exc| compile_pattern_bytes(exc, pat_opts))
+        .collect();
+
+    let is_abs = include_pat.starts_with(b"/");
+    let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
+    let segments = split_path_segments(include_pat, opts.globstar, pat_opts);
     let ctx = WalkCtx {
         trailing_slash,
         qual,
@@ -118,18 +144,214 @@ pub fn expand_pathname_glob(
         walk_segments(world, &root_prefix, &segments, 0, &ctx, &mut raw_matches);
     }
 
+    if !compiled_excludes.is_empty() {
+        raw_matches.retain(|m| !compiled_excludes.iter().any(|p| p.is_match(m.as_bytes())));
+    }
+
     if raw_matches.is_empty() {
         return finish_empty(ctx.qual.nullglob);
     }
 
-    let sorted = sort_and_dedup(world, raw_matches, ctx.qual.sort);
-    let sliced = apply_slice(sorted, ctx.qual.slice);
-    let final_matches = apply_path_modifiers(sliced, &ctx.qual.modifiers);
+    let mut seen = BTreeSet::new();
+    raw_matches.retain(|m| seen.insert(m.clone()));
 
-    if final_matches.is_empty() {
+    if !ctx.qual.eval_cmds.is_empty() {
+        let mut current = raw_matches;
+        for cmd in &ctx.qual.eval_cmds {
+            let mut next = Vec::with_capacity(current.len());
+            for cand in current {
+                if let Some(replacements) = eval_qual(world, cmd, &cand)? {
+                    next.extend(replacements);
+                }
+            }
+            current = next;
+        }
+        raw_matches = current;
+        if raw_matches.is_empty() {
+            return finish_empty(ctx.qual.nullglob);
+        }
+    }
+
+    finish_glob_matches(world, raw_matches, &ctx.qual)
+}
+
+fn expand_pathname_glob_inner<F>(
+    world: &dyn OsWorld,
+    pattern: &[u8],
+    opts: GlobFsOpts,
+    mut eval_qual: F,
+) -> Result<Vec<SmallBytes>, SysError>
+where
+    F: FnMut(&[u8], &SmallBytes) -> Result<Option<Vec<SmallBytes>>, SysError>,
+{
+    if pattern.contains(&0) {
+        return Err(SysError::from_io(
+            io::Error::from(io::ErrorKind::InvalidInput),
+            "glob",
+        ));
+    }
+
+    let (core_pattern, inline_quals) =
+        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(|()| {
+            SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "bad_qual")
+        })?;
+    let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
+
+    if core_pattern.is_empty() {
+        return finish_empty(qual.nullglob);
+    }
+
+    let pat_opts = PatternOpts {
+        extended_glob: opts.extended_glob,
+        ksh_glob: opts.ksh_glob,
+        nocase: opts.nocase,
+    };
+
+    let (include_pat, exclude_pats) = if opts.extended_glob {
+        split_top_level_excludes(core_pattern)
+    } else {
+        (core_pattern, Vec::new())
+    };
+    let compiled_excludes: Vec<Pattern> = exclude_pats
+        .iter()
+        .map(|exc| compile_pattern_bytes(exc, pat_opts))
+        .collect();
+
+    let is_abs = include_pat.starts_with(b"/");
+    let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
+    let segments = split_path_segments(include_pat, opts.globstar, pat_opts);
+    let ctx = WalkCtx {
+        trailing_slash,
+        qual,
+    };
+
+    let mut raw_matches: Vec<SmallBytes> = Vec::new();
+    let root_prefix = if is_abs { b"/".to_vec() } else { Vec::new() };
+
+    if segments.is_empty() {
+        try_emit_candidate(
+            world,
+            b"/",
+            CandidateOrigin::DirectPath,
+            &ctx,
+            &mut raw_matches,
+        );
+    } else {
+        walk_segments(world, &root_prefix, &segments, 0, &ctx, &mut raw_matches);
+    }
+
+    if !compiled_excludes.is_empty() {
+        raw_matches.retain(|m| !compiled_excludes.iter().any(|p| p.is_match(m.as_bytes())));
+    }
+
+    if raw_matches.is_empty() {
         return finish_empty(ctx.qual.nullglob);
     }
+
+    let mut seen = BTreeSet::new();
+    raw_matches.retain(|m| seen.insert(m.clone()));
+
+    if !ctx.qual.eval_cmds.is_empty() {
+        let mut current = raw_matches;
+        for cmd in &ctx.qual.eval_cmds {
+            let mut next = Vec::with_capacity(current.len());
+            for cand in current {
+                if let Some(replacements) = eval_qual(cmd, &cand)? {
+                    next.extend(replacements);
+                }
+            }
+            current = next;
+        }
+        raw_matches = current;
+        if raw_matches.is_empty() {
+            return finish_empty(ctx.qual.nullglob);
+        }
+    }
+
+    finish_glob_matches(world, raw_matches, &ctx.qual)
+}
+
+fn finish_glob_matches(
+    world: &dyn OsWorld,
+    raw_matches: Vec<SmallBytes>,
+    qual: &EffectiveQualifiers,
+) -> Result<Vec<SmallBytes>, SysError> {
+    let stat_sort = matches!(qual.sort, Some((b'L' | b'm' | b'a' | b'c', _)));
+    let mut final_matches = if stat_sort {
+        let sorted = sort_and_dedup(world, raw_matches, qual.sort);
+        let sliced = apply_slice(sorted, qual.slice);
+        apply_path_modifiers(sliced, &qual.modifiers)
+    } else {
+        let mut modified = apply_path_modifiers(raw_matches, &qual.modifiers);
+        match qual.sort {
+            Some((b'N', _)) => {}
+            Some((_, reverse)) => {
+                modified.sort();
+                if reverse {
+                    modified.reverse();
+                }
+            }
+            None => modified.sort(),
+        }
+        apply_slice(modified, qual.slice)
+    };
+
+    if !qual.prepends.is_empty() {
+        let mut expanded = Vec::with_capacity(final_matches.len() * (qual.prepends.len() + 1));
+        for m in final_matches {
+            for p in &qual.prepends {
+                expanded.push(p.clone());
+            }
+            expanded.push(m);
+        }
+        final_matches = expanded;
+    }
+
+    if final_matches.is_empty() {
+        return finish_empty(qual.nullglob);
+    }
     Ok(final_matches)
+}
+
+fn split_top_level_excludes(pattern: &[u8]) -> (&[u8], Vec<&[u8]>) {
+    let mut paren_depth = 0usize;
+    let mut in_bracket = false;
+    let mut splits: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < pattern.len() {
+        let b = pattern[i];
+        if b == b'\\' {
+            i = (i + 2).min(pattern.len());
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => in_bracket = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'~' if paren_depth == 0 && i > 0 && i + 1 < pattern.len() => {
+                splits.push(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if splits.is_empty() {
+        return (pattern, Vec::new());
+    }
+    let include = &pattern[..splits[0]];
+    let mut excludes = Vec::with_capacity(splits.len());
+    for w in splits.windows(2) {
+        excludes.push(&pattern[w[0] + 1..w[1]]);
+    }
+    excludes.push(&pattern[*splits.last().expect("non-empty") + 1..]);
+    (include, excludes)
 }
 
 fn finish_empty(nullglob: bool) -> Result<Vec<SmallBytes>, SysError> {
@@ -183,6 +405,10 @@ fn split_path_segments(core: &[u8], globstar: bool, pat_opts: PatternOpts) -> Ve
     segs
 }
 
+fn limit_reached(ctx: &WalkCtx, out: &[SmallBytes]) -> bool {
+    ctx.qual.limit.is_some_and(|lim| out.len() >= lim)
+}
+
 fn walk_segments(
     world: &dyn OsWorld,
     prefix: &[u8],
@@ -191,6 +417,9 @@ fn walk_segments(
     ctx: &WalkCtx,
     out: &mut Vec<SmallBytes>,
 ) {
+    if limit_reached(ctx, out) {
+        return;
+    }
     let is_last = seg_idx + 1 == segments.len();
     match &segments[seg_idx] {
         PathSeg::Dot => {
@@ -242,6 +471,9 @@ fn walk_segments(
                 return;
             };
             for entry in entries {
+                if limit_reached(ctx, out) {
+                    return;
+                }
                 let name = entry.name.as_bytes();
                 if name.starts_with(b".") && !ctx.qual.dotglob && !explicit_dot {
                     continue;
@@ -274,33 +506,33 @@ fn walk_globstar_mid(
     visited: &mut BTreeSet<Vec<u8>>,
     out: &mut Vec<SmallBytes>,
 ) {
-    walk_segments(world, prefix, segments, seg_idx + 1, ctx, out);
-
-    let Ok(entries) = read_dir_at(world, prefix) else {
-        return;
-    };
-    for entry in entries {
-        let name = entry.name.as_bytes();
-        if name.starts_with(b".") && !ctx.qual.dotglob {
-            continue;
+    let mut queue = VecDeque::new();
+    queue.push_back(prefix.to_vec());
+    while let Some(dir) = queue.pop_front() {
+        if limit_reached(ctx, out) {
+            return;
         }
-        let child = join_path(prefix, name);
-        let descend = if follow_symlinks {
-            entry.is_dir || is_traversable_dir(world, &child)
-        } else {
-            entry.is_dir
+        walk_segments(world, &dir, segments, seg_idx + 1, ctx, out);
+        if limit_reached(ctx, out) {
+            return;
+        }
+        let Ok(entries) = read_dir_at(world, &dir) else {
+            continue;
         };
-        if descend && visited.insert(child.clone()) {
-            walk_globstar_mid(
-                world,
-                &child,
-                segments,
-                seg_idx,
-                follow_symlinks,
-                ctx,
-                visited,
-                out,
-            );
+        for entry in entries {
+            let name = entry.name.as_bytes();
+            if name.starts_with(b".") && !ctx.qual.dotglob {
+                continue;
+            }
+            let child = join_path(&dir, name);
+            let descend = if follow_symlinks {
+                entry.is_dir || is_traversable_dir(world, &child)
+            } else {
+                entry.is_dir
+            };
+            if descend && visited.insert(child.clone()) {
+                queue.push_back(child);
+            }
         }
     }
 }
@@ -313,23 +545,36 @@ fn walk_globstar_trailing(
     visited: &mut BTreeSet<Vec<u8>>,
     out: &mut Vec<SmallBytes>,
 ) {
-    let Ok(entries) = read_dir_at(world, prefix) else {
-        return;
-    };
-    for entry in entries {
-        let name = entry.name.as_bytes();
-        if name.starts_with(b".") && !ctx.qual.dotglob {
-            continue;
+    if ctx.trailing_slash && !prefix.is_empty() {
+        try_emit_candidate(world, prefix, CandidateOrigin::DirectPath, ctx, out);
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back(prefix.to_vec());
+    while let Some(dir) = queue.pop_front() {
+        if limit_reached(ctx, out) {
+            return;
         }
-        let child = join_path(prefix, name);
-        try_emit_candidate(world, &child, CandidateOrigin::FromReadDir, ctx, out);
-        let descend = if follow_symlinks {
-            entry.is_dir || is_traversable_dir(world, &child)
-        } else {
-            entry.is_dir
+        let Ok(entries) = read_dir_at(world, &dir) else {
+            continue;
         };
-        if descend && visited.insert(child.clone()) {
-            walk_globstar_trailing(world, &child, follow_symlinks, ctx, visited, out);
+        for entry in entries {
+            if limit_reached(ctx, out) {
+                return;
+            }
+            let name = entry.name.as_bytes();
+            if name.starts_with(b".") && !ctx.qual.dotglob {
+                continue;
+            }
+            let child = join_path(&dir, name);
+            try_emit_candidate(world, &child, CandidateOrigin::FromReadDir, ctx, out);
+            let descend = if follow_symlinks {
+                entry.is_dir || is_traversable_dir(world, &child)
+            } else {
+                entry.is_dir
+            };
+            if descend && visited.insert(child.clone()) {
+                queue.push_back(child);
+            }
         }
     }
 }

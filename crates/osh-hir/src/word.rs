@@ -380,15 +380,22 @@ pub enum ZshParamFlag {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum ZshModifier {
     Head,
+    HeadCount(u32),
     Tail,
+    TailCount(u32),
     Root,
     Extension,
     Absolute,
     Realpath,
+    Physical,
     Upper,
     Lower,
     Quote,
     Unquote,
+    Repeat {
+        max: Option<u32>,
+        inner: Box<ZshModifier>,
+    },
     Substitute {
         pattern: WordId,
         replacement: WordId,

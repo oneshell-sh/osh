@@ -16,8 +16,8 @@ use crate::expand::lazy_params::{
 };
 use crate::expand::modifiers::{apply_case_mod, apply_zsh_modifiers};
 use crate::expand::subscript::{
-    apply_array_filter, expand_assoc_key_word, param_val_len, resolve_pos,
-    resolve_slice_end_inclusive, resolve_slice_start, try_apply_pattern_subscript,
+    apply_array_filter, expand_assoc_key_word, param_val_len, resolve_pos, slice_param_val,
+    try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, apply_zsh_flags};
 use crate::expand::{
@@ -636,12 +636,24 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             pattern,
             replacement,
         } => {
+            let ext_glob = ctx.state.syntax.extended_glob || ops::has_raw_flag(zsh_flags, b"*");
             let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
+            if ext_glob && pat_bytes.as_bytes().windows(4).any(|w| w == b"(#b)") {
+                return ops::replace_with_backrefs(
+                    ctx,
+                    unit,
+                    val,
+                    pat_bytes.as_bytes(),
+                    *replacement,
+                    *mode,
+                    ctx.state.policy.glob_nocase,
+                );
+            }
             let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
             let pat = compile_pattern_bytes(
                 pat_bytes.as_bytes(),
                 PatternOpts {
-                    extended_glob: ctx.state.syntax.extended_glob,
+                    extended_glob: ext_glob,
                     ksh_glob: ctx.state.syntax.ksh_glob,
                     nocase: ctx.state.policy.glob_nocase,
                 },
@@ -693,45 +705,6 @@ fn index_param_val(val: ParamVal, idx: i64, base: ArrayBase) -> ParamVal {
                 .find(|(k, _)| *k == key)
                 .map_or(ParamVal::Unset, |(_, v)| ParamVal::Scalar(v))
         }
-    }
-}
-
-fn slice_param_val(val: ParamVal, start: i64, end: Option<i64>, base: ArrayBase) -> ParamVal {
-    match val {
-        ParamVal::Unset => ParamVal::Unset,
-        ParamVal::Scalar(s) => {
-            let len = s.len();
-            if len == 0 {
-                return ParamVal::Scalar(SmallBytes::empty());
-            }
-            let sp = resolve_slice_start(start, len, base);
-            let ep = match end {
-                Some(e) => resolve_slice_end_inclusive(e, len, base),
-                None => len,
-            };
-            if sp < ep && ep <= len {
-                ParamVal::Scalar(s.slice(sp..ep))
-            } else {
-                ParamVal::Scalar(SmallBytes::empty())
-            }
-        }
-        ParamVal::Array(v) => {
-            let len = v.len();
-            if len == 0 {
-                return ParamVal::Array(Vec::new());
-            }
-            let sp = resolve_slice_start(start, len, base);
-            let ep = match end {
-                Some(e) => resolve_slice_end_inclusive(e, len, base),
-                None => len,
-            };
-            if sp < ep && ep <= len {
-                ParamVal::Array(v[sp..ep].to_vec())
-            } else {
-                ParamVal::Array(Vec::new())
-            }
-        }
-        ParamVal::Assoc(_) => ParamVal::Array(Vec::new()),
     }
 }
 

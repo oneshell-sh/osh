@@ -31,7 +31,7 @@ pub(crate) struct ConsumedZshFlags {
 }
 
 /// Intermediate parameter expansion value preserving scalar vs array shape.
-#[derive(Clone, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) enum ParamVal {
     Unset,
     Scalar(SmallBytes),

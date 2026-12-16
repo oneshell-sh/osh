@@ -239,6 +239,11 @@ fn run_chpwd_hooks<W: OsWorld>(
 fn current_logical_pwd<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
     if let Some(pwd) = get_var_scalar(state, b"PWD")
         && pwd.as_bytes().starts_with(b"/")
+        && let Ok(pwd_nfb) = NulFreeBytes::new(pwd.as_bytes())
+        && let Ok(dot_nfb) = NulFreeBytes::new(b".")
+        && let (Ok(pm), Ok(dm)) = (world.stat(&pwd_nfb), world.stat(&dot_nfb))
+        && pm.dev == dm.dev
+        && pm.ino == dm.ino
     {
         return pwd;
     }

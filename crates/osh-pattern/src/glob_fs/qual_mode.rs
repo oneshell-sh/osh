@@ -196,50 +196,247 @@ pub(super) fn parse_delimited_arg<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
     Some(arg)
 }
 
-pub(super) fn apply_path_modifiers(matches: Vec<SmallBytes>, modifiers: &[u8]) -> Vec<SmallBytes> {
+#[derive(Clone, Debug)]
+pub(super) enum GlobPathMod {
+    Head,
+    HeadN(u32),
+    Tail,
+    TailN(u32),
+    Root,
+    Ext,
+    Lower,
+    Upper,
+    Subst {
+        pat: Vec<u8>,
+        rep: Vec<u8>,
+        global: bool,
+    },
+}
+
+pub(super) fn unescape_glob_arg(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            out.push(raw[i + 1]);
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub(super) fn parse_glob_modifier(bytes: &[u8], pos: &mut usize) -> Option<GlobPathMod> {
+    let m = *bytes.get(*pos)?;
+    *pos += 1;
+    match m {
+        b'h' => {
+            let start = *pos;
+            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                *pos += 1;
+            }
+            if *pos > start
+                && let Ok(n) = std::str::from_utf8(&bytes[start..*pos])
+                    .unwrap_or("0")
+                    .parse::<u32>()
+                && n > 0
+            {
+                return Some(GlobPathMod::HeadN(n));
+            }
+            Some(GlobPathMod::Head)
+        }
+        b't' => {
+            let start = *pos;
+            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+                *pos += 1;
+            }
+            if *pos > start
+                && let Ok(n) = std::str::from_utf8(&bytes[start..*pos])
+                    .unwrap_or("0")
+                    .parse::<u32>()
+                && n > 0
+            {
+                return Some(GlobPathMod::TailN(n));
+            }
+            Some(GlobPathMod::Tail)
+        }
+        b'r' => Some(GlobPathMod::Root),
+        b'e' => Some(GlobPathMod::Ext),
+        b'l' => Some(GlobPathMod::Lower),
+        b'u' => Some(GlobPathMod::Upper),
+        b'A' | b'P' | b'a' | b'q' | b'Q' => Some(GlobPathMod::Subst {
+            pat: Vec::new(),
+            rep: Vec::new(),
+            global: false,
+        }),
+        b's' | b'g' => {
+            let global = if m == b'g' {
+                if bytes.get(*pos) != Some(&b's') {
+                    return None;
+                }
+                *pos += 1;
+                true
+            } else {
+                false
+            };
+            let delim = *bytes.get(*pos)?;
+            *pos += 1;
+            let p_start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != delim {
+                if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+                    *pos += 2;
+                } else {
+                    *pos += 1;
+                }
+            }
+            if *pos >= bytes.len() {
+                return None;
+            }
+            let pat = unescape_glob_arg(&bytes[p_start..*pos]);
+            *pos += 1;
+            let r_start = *pos;
+            while *pos < bytes.len() && bytes[*pos] != delim {
+                if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+                    *pos += 2;
+                } else {
+                    *pos += 1;
+                }
+            }
+            let rep = unescape_glob_arg(&bytes[r_start..*pos]);
+            if *pos < bytes.len() && bytes[*pos] == delim {
+                *pos += 1;
+            }
+            Some(GlobPathMod::Subst { pat, rep, global })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn apply_path_modifiers(
+    matches: Vec<SmallBytes>,
+    modifiers: &[GlobPathMod],
+) -> Vec<SmallBytes> {
     if modifiers.is_empty() {
         return matches;
     }
     matches
         .into_iter()
         .map(|mut path| {
-            for &m in modifiers {
-                let b = path.as_bytes();
-                let next = match m {
-                    b't' => {
-                        let trimmed = b.strip_suffix(b"/").unwrap_or(b);
-                        match trimmed.iter().rposition(|&c| c == b'/') {
-                            Some(pos) => &trimmed[pos + 1..],
-                            None => trimmed,
-                        }
-                    }
-                    b'h' => {
-                        let trimmed = b.strip_suffix(b"/").unwrap_or(b);
-                        match trimmed.iter().rposition(|&c| c == b'/') {
-                            Some(0) => b"/",
-                            Some(pos) => &trimmed[..pos],
-                            None => b".",
-                        }
-                    }
-                    b'r' => {
-                        let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
-                        match b[base_start..].iter().rposition(|&c| c == b'.') {
-                            Some(dot) if dot > 0 => &b[..base_start + dot],
-                            _ => b,
-                        }
-                    }
-                    b'e' => {
-                        let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
-                        match b[base_start..].iter().rposition(|&c| c == b'.') {
-                            Some(dot) if dot > 0 => &b[base_start + dot + 1..],
-                            _ => b"",
-                        }
-                    }
-                    _ => b,
-                };
-                path = SmallBytes::from_slice(next);
+            for m in modifiers {
+                path = apply_one_glob_mod(path, m);
             }
             path
         })
         .collect()
+}
+
+fn apply_one_glob_mod(path: SmallBytes, m: &GlobPathMod) -> SmallBytes {
+    let b = path.as_bytes();
+    match m {
+        GlobPathMod::Tail => {
+            let trimmed = trim_slashes(b);
+            match trimmed.iter().rposition(|&c| c == b'/') {
+                Some(pos) => SmallBytes::from_slice(&trimmed[pos + 1..]),
+                None => SmallBytes::from_slice(trimmed),
+            }
+        }
+        GlobPathMod::TailN(n) => {
+            let trimmed = trim_slashes(b);
+            if trimmed.is_empty() {
+                return path;
+            }
+            let is_abs = trimmed[0] == b'/';
+            let parts: Vec<&[u8]> = trimmed
+                .split(|&c| c == b'/')
+                .filter(|p| !p.is_empty())
+                .collect();
+            let keep = *n as usize;
+            if keep >= parts.len() + usize::from(is_abs) || (keep > parts.len() && is_abs) {
+                return SmallBytes::from_slice(trimmed);
+            }
+            let start = parts.len().saturating_sub(keep);
+            SmallBytes::from(parts[start..].join(&b'/'))
+        }
+        GlobPathMod::Head => {
+            let trimmed = trim_slashes(b);
+            match trimmed.iter().rposition(|&c| c == b'/') {
+                Some(0) => SmallBytes::from_slice(b"/"),
+                Some(pos) => SmallBytes::from_slice(&trimmed[..pos]),
+                None => SmallBytes::from_slice(b"."),
+            }
+        }
+        GlobPathMod::HeadN(n) => {
+            let trimmed = trim_slashes(b);
+            if trimmed.is_empty() {
+                return path;
+            }
+            let is_abs = trimmed[0] == b'/';
+            let mut parts: Vec<&[u8]> = trimmed
+                .split(|&c| c == b'/')
+                .filter(|p| !p.is_empty())
+                .collect();
+            let total = parts.len() + usize::from(is_abs);
+            let keep = (*n as usize).min(total);
+            if is_abs {
+                if keep <= 1 {
+                    return SmallBytes::from_slice(b"/");
+                }
+                parts.truncate(keep - 1);
+                let mut out = Vec::new();
+                for p in parts {
+                    out.push(b'/');
+                    out.extend_from_slice(p);
+                }
+                SmallBytes::from(out)
+            } else {
+                parts.truncate(keep);
+                SmallBytes::from(parts.join(&b'/'))
+            }
+        }
+        GlobPathMod::Root => {
+            let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
+            match b[base_start..].iter().rposition(|&c| c == b'.') {
+                Some(dot) if dot > 0 => SmallBytes::from_slice(&b[..base_start + dot]),
+                _ => path,
+            }
+        }
+        GlobPathMod::Ext => {
+            let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
+            match b[base_start..].iter().rposition(|&c| c == b'.') {
+                Some(dot) if dot > 0 => SmallBytes::from_slice(&b[base_start + dot + 1..]),
+                _ => SmallBytes::empty(),
+            }
+        }
+        GlobPathMod::Lower => SmallBytes::from(b.to_ascii_lowercase()),
+        GlobPathMod::Upper => SmallBytes::from(b.to_ascii_uppercase()),
+        GlobPathMod::Subst { pat, rep, global } => {
+            if pat.is_empty() {
+                return path;
+            }
+            let mut out = Vec::with_capacity(b.len());
+            let mut i = 0usize;
+            let mut done = false;
+            while i < b.len() {
+                if (!done || *global) && b[i..].starts_with(pat) {
+                    out.extend_from_slice(rep);
+                    i += pat.len();
+                    done = true;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            SmallBytes::from(out)
+        }
+    }
+}
+
+fn trim_slashes(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    &bytes[..end]
 }

@@ -2,9 +2,11 @@
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{
-    BraceExpr, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier,
+    AssignScope, BraceExpr, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix,
+    ZshGlobQualifier,
 };
-use osh_pattern::{GlobFsOpts, expand_pathname_glob, has_inline_qualifiers};
+use osh_pattern::{GlobFsOpts, expand_pathname_glob_with_eval, has_inline_qualifiers};
+use osh_state::Value;
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -313,7 +315,7 @@ pub(super) fn split_field_by_ifs(
 }
 
 pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+    ctx: &mut ExecCtx<'_, W, B>,
     field: &[Segment],
     qualifiers: &[ZshGlobQualifier],
     out: &mut Vec<SmallBytes>,
@@ -370,7 +372,43 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         qualifiers: effective_quals,
     };
 
-    match expand_pathname_glob(ctx.world, &pat_buf, opts) {
+    let state = &mut *ctx.state;
+    let host = &mut *ctx.host;
+    let res = expand_pathname_glob_with_eval(ctx.world, &pat_buf, opts, |world, cmd, cand| {
+        let dialect = state.policy.dialect;
+        let policy = state.policy.clone();
+        let sym_reply_upper = state.intern_str("REPLY");
+        let sym_reply_lower = state.intern_str("reply");
+        let _ = state.scopes.set_var(
+            sym_reply_upper,
+            Value::Scalar(cand.clone()),
+            AssignScope::Default,
+            &policy,
+        );
+        let _ = state
+            .scopes
+            .unset_var(sym_reply_lower, state.policy.scope_mode);
+        let status = match host.eval_bytes(state, world, dialect, cmd) {
+            Ok(st) => st,
+            Err(_) => return Ok(None),
+        };
+        if !status.is_success() {
+            return Ok(None);
+        }
+        if let Some(slot) = state.scopes.get(sym_reply_lower, state.policy.scope_mode)
+            && let Some(val) = slot.value.as_ref()
+        {
+            return Ok(Some(val.as_slice_elements()));
+        }
+        let next = state
+            .scopes
+            .get(sym_reply_upper, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map_or_else(|| cand.clone(), |v| v.to_scalar_bytes(b' '));
+        Ok(Some(vec![next]))
+    });
+
+    match res {
         Ok(matches) => {
             out.extend(matches);
             Ok(())
@@ -386,6 +424,10 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
                 String::from_utf8_lossy(&pat_buf)
             ))),
         },
+        Err(err) if err.context() == "bad_qual" => Err(VmError::Runtime(format!(
+            "invalid glob qualifier: {}",
+            String::from_utf8_lossy(&pat_buf)
+        ))),
         Err(err) => Err(VmError::Sys(err)),
     }
 }
@@ -407,7 +449,12 @@ pub(super) fn render_glob_part<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             for item in items {
                 match item {
-                    CharClassItem::Byte(b) => out.push(*b),
+                    CharClassItem::Byte(b) => {
+                        if matches!(*b, b'-' | b'^' | b'!' | b'\\' | b']' | b'[') {
+                            out.push(b'\\');
+                        }
+                        out.push(*b);
+                    }
                     CharClassItem::Range(lo, hi) => {
                         out.push(*lo);
                         out.push(b'-');
@@ -503,6 +550,8 @@ pub(super) fn escape_pattern_bytes(raw: &[u8], out: &mut Vec<u8>) {
                 | b'#'
                 | b'<'
                 | b'>'
+                | b'-'
+                | b'!'
         ) {
             out.push(b'\\');
         }

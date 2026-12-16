@@ -7,6 +7,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError, expand_prompt};
 
+use crate::io_columns::{format_print_columns, get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
 use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
@@ -85,6 +86,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut filter_match = false;
     let mut dir_replace = false;
     let mut tab_expand: Option<(usize, bool)> = None;
+    let mut columns: Option<usize> = None;
+    let mut across = false;
     let mut out_fd = Fd::STDOUT;
     let mut printf_fmt: Option<SmallBytes> = None;
     let mut target_var: Option<SmallBytes> = None;
@@ -169,15 +172,19 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     break;
                 }
                 b'C' => {
-                    if ci + 1 < bytes.len() {
-                        break;
-                    }
-                    if let Some(next) = args.get(idx + 1)
+                    let num_b = if ci + 1 < bytes.len() {
+                        &bytes[ci + 1..]
+                    } else if let Some(next) = args.get(idx + 1)
                         && !next.is_empty()
                         && next.as_bytes().iter().all(u8::is_ascii_digit)
                     {
                         consumed_next = true;
-                    }
+                        next.as_bytes()
+                    } else {
+                        b"1"
+                    };
+                    columns = parse_int_arg(num_b).map(|n| n.max(1) as usize);
+                    break;
                 }
                 b'x' | b'X' => {
                     let all_tabs = bytes[ci] == b'X';
@@ -194,7 +201,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     tab_expand = Some((tab, all_tabs));
                     break;
                 }
-                b'a' | b'c' | b'p' => {}
+                b'a' => across = true,
+                b'c' | b'p' => {}
                 _ => {
                     valid_cluster = false;
                     break;
@@ -303,33 +311,54 @@ pub(crate) fn builtin_print<W: OsWorld>(
 
     let mut out = Vec::new();
     let mut stopped = false;
-    for (pos, item) in items.iter().enumerate() {
-        if pos > 0 {
-            out.push(sep);
+    if let Some(cols) = columns {
+        let mut rendered = Vec::with_capacity(items.len());
+        for item in &items {
+            let mut expanded = Vec::with_capacity(item.len());
+            if raw {
+                expanded.extend_from_slice(item.as_bytes());
+            } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
+                stopped = true;
+            }
+            if prompt_expand {
+                expanded = expand_prompt(&expanded, state, world).as_bytes().to_vec();
+            }
+            rendered.push(expanded);
+            if stopped {
+                break;
+            }
         }
-        let mut expanded = Vec::with_capacity(item.len());
-        if raw {
-            expanded.extend_from_slice(item.as_bytes());
-        } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
+        format_print_columns(&rendered, cols, across, &mut out);
+        stopped = true;
+    } else {
+        for (pos, item) in items.iter().enumerate() {
+            if pos > 0 {
+                out.push(sep);
+            }
+            let mut expanded = Vec::with_capacity(item.len());
+            if raw {
+                expanded.extend_from_slice(item.as_bytes());
+            } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
+                if prompt_expand {
+                    let p = expand_prompt(&expanded, state, world);
+                    out.extend_from_slice(p.as_bytes());
+                } else {
+                    out.extend_from_slice(&expanded);
+                }
+                stopped = true;
+                break;
+            }
             if prompt_expand {
                 let p = expand_prompt(&expanded, state, world);
-                out.extend_from_slice(p.as_bytes());
+                expanded = p.as_bytes().to_vec();
+            }
+            if let Some((tab_stop, all_tabs)) = tab_expand
+                && tab_stop > 0
+            {
+                expand_tabs_into(&expanded, tab_stop, all_tabs, &mut out);
             } else {
                 out.extend_from_slice(&expanded);
             }
-            stopped = true;
-            break;
-        }
-        if prompt_expand {
-            let p = expand_prompt(&expanded, state, world);
-            expanded = p.as_bytes().to_vec();
-        }
-        if let Some((tab_stop, all_tabs)) = tab_expand
-            && tab_stop > 0
-        {
-            expand_tabs_into(&expanded, tab_stop, all_tabs, &mut out);
-        } else {
-            out.extend_from_slice(&expanded);
         }
     }
 
@@ -628,108 +657,4 @@ fn read_until_delim<W: OsWorld>(
             Err(e) => return Err(VmError::Sys(e)),
         }
     }
-}
-
-fn get_ifs(state: &ShellState) -> SmallBytes {
-    match state
-        .interner
-        .lookup(b"IFS")
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
-    {
-        Some(slot) => match slot.value.as_ref() {
-            Some(v) => v.to_scalar_bytes(b' '),
-            None => SmallBytes::from(" \t\n\0"),
-        },
-        None => SmallBytes::from(" \t\n\0"),
-    }
-}
-
-fn is_ifs_ws(b: u8, ifs: &[u8]) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n') && ifs.contains(&b)
-}
-
-fn trim_ifs_ws<'a>(mut s: &'a [u8], ifs: &[u8]) -> &'a [u8] {
-    while let Some(&first) = s.first() {
-        if is_ifs_ws(first, ifs) {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = s.last() {
-        if is_ifs_ws(last, ifs) {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn split_ifs_all(line: &[u8], ifs: &SmallBytes) -> Vec<SmallBytes> {
-    let ifs_b = ifs.as_bytes();
-    if ifs_b.is_empty() {
-        return if line.is_empty() {
-            Vec::new()
-        } else {
-            vec![SmallBytes::from_slice(line)]
-        };
-    }
-    let mut fields = Vec::new();
-    let mut i = 0;
-    while i < line.len() && is_ifs_ws(line[i], ifs_b) {
-        i += 1;
-    }
-    while i < line.len() {
-        let start = i;
-        while i < line.len() && !ifs_b.contains(&line[i]) {
-            i += 1;
-        }
-        fields.push(SmallBytes::from_slice(&line[start..i]));
-        let mut saw_non_ws = false;
-        while i < line.len() && ifs_b.contains(&line[i]) {
-            if !is_ifs_ws(line[i], ifs_b) {
-                if saw_non_ws {
-                    fields.push(SmallBytes::empty());
-                }
-                saw_non_ws = true;
-            }
-            i += 1;
-        }
-    }
-    fields
-}
-
-fn split_ifs_n(line: &[u8], ifs: &SmallBytes, n: usize) -> Vec<SmallBytes> {
-    let ifs_b = ifs.as_bytes();
-    if ifs_b.is_empty() {
-        return vec![SmallBytes::from_slice(line)];
-    }
-    let mut fields = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < line.len() && is_ifs_ws(line[i], ifs_b) {
-        i += 1;
-    }
-    while fields.len() + 1 < n && i < line.len() {
-        let start = i;
-        while i < line.len() && !ifs_b.contains(&line[i]) {
-            i += 1;
-        }
-        fields.push(SmallBytes::from_slice(&line[start..i]));
-        let mut consumed_non_ws = false;
-        while i < line.len() && ifs_b.contains(&line[i]) {
-            if !is_ifs_ws(line[i], ifs_b) {
-                if consumed_non_ws {
-                    break;
-                }
-                consumed_non_ws = true;
-            }
-            i += 1;
-        }
-    }
-    if i < line.len() {
-        let rest = trim_ifs_ws(&line[i..], ifs_b);
-        fields.push(SmallBytes::from_slice(rest));
-    }
-    fields
 }

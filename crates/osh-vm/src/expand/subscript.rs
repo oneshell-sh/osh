@@ -588,6 +588,50 @@ pub(super) fn resolve_pos(idx: i64, len: usize, base: ArrayBase) -> Option<usize
     }
 }
 
+pub(super) fn slice_param_val(
+    val: ParamVal,
+    start: i64,
+    end: Option<i64>,
+    base: ArrayBase,
+) -> ParamVal {
+    match val {
+        ParamVal::Unset => ParamVal::Unset,
+        ParamVal::Scalar(s) => {
+            let len = s.len();
+            if len == 0 {
+                return ParamVal::Scalar(SmallBytes::empty());
+            }
+            let sp = resolve_slice_start(start, len, base);
+            let ep = match end {
+                Some(e) => resolve_slice_end_inclusive(e, len, base),
+                None => len,
+            };
+            if sp < ep && ep <= len {
+                ParamVal::Scalar(s.slice(sp..ep))
+            } else {
+                ParamVal::Scalar(SmallBytes::empty())
+            }
+        }
+        ParamVal::Array(v) => {
+            let len = v.len();
+            if len == 0 {
+                return ParamVal::Array(Vec::new());
+            }
+            let sp = resolve_slice_start(start, len, base);
+            let ep = match end {
+                Some(e) => resolve_slice_end_inclusive(e, len, base),
+                None => len,
+            };
+            if sp < ep && ep <= len {
+                ParamVal::Array(v[sp..ep].to_vec())
+            } else {
+                ParamVal::Array(Vec::new())
+            }
+        }
+        ParamVal::Assoc(_) => ParamVal::Array(Vec::new()),
+    }
+}
+
 pub(super) fn resolve_slice_start(idx: i64, len: usize, base: ArrayBase) -> usize {
     if idx < 0 {
         let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len);

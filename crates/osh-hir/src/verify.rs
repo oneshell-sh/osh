@@ -511,15 +511,23 @@ impl Verifier<'_> {
             }
         }
         for modifier in &param.modifiers {
-            if let ZshModifier::Substitute {
+            self.verify_modifier(modifier)?;
+        }
+        Ok(())
+    }
+
+    fn verify_modifier(&mut self, modifier: &ZshModifier) -> Result<(), HirVerifyError> {
+        match modifier {
+            ZshModifier::Substitute {
                 pattern,
                 replacement,
                 ..
-            } = modifier
-            {
+            } => {
                 self.word(*pattern)?;
                 self.word(*replacement)?;
             }
+            ZshModifier::Repeat { inner, .. } => self.verify_modifier(inner)?,
+            _ => {}
         }
         Ok(())
     }

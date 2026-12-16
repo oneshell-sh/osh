@@ -3,13 +3,14 @@
 use osh_core::SmallBytes;
 use osh_hir::ExtGlobKind;
 
-use super::{ByteSet, GlobNode, PatternOpts, wrap_extglob};
+use super::{ByteSet, GlobNode, PatternEnv, PatternOpts, wrap_extglob};
 
-pub(super) fn parse_pattern_bytes(pat: &[u8], opts: PatternOpts) -> GlobNode {
+pub(super) fn parse_pattern_bytes(pat: &[u8], opts: PatternOpts, env: PatternEnv<'_>) -> GlobNode {
     let mut parser = PatternParser {
         src: pat,
         pos: 0,
         opts,
+        env,
     };
     parser.parse_alt(false)
 }
@@ -18,6 +19,7 @@ struct PatternParser<'a> {
     src: &'a [u8],
     pos: usize,
     opts: PatternOpts,
+    env: PatternEnv<'a>,
 }
 
 impl PatternParser<'_> {
@@ -154,7 +156,9 @@ impl PatternParser<'_> {
                 GlobNode::AnyByte
             }
             b'[' => {
-                if let Some((set, next_pos)) = parse_bracket(self.src, self.pos + 1, self.opts) {
+                if let Some((set, next_pos)) =
+                    parse_bracket(self.src, self.pos + 1, self.opts, self.env)
+                {
                     self.pos = next_pos;
                     GlobNode::CharClass(set)
                 } else {
@@ -163,6 +167,13 @@ impl PatternParser<'_> {
                 }
             }
             b'(' => {
+                if self.opts.extended_glob
+                    && self.src.get(self.pos + 1) == Some(&b'#')
+                    && let Some((node, next_pos)) = self.try_parse_glob_flags()
+                {
+                    self.pos = next_pos;
+                    return node;
+                }
                 let saved = self.pos;
                 self.pos += 1;
                 if let Some(inner) = self.parse_group_until_close() {
@@ -197,9 +208,74 @@ impl PatternParser<'_> {
             None
         }
     }
+
+    fn try_parse_glob_flags(&mut self) -> Option<(GlobNode, usize)> {
+        let mut i = self.pos + 2;
+        let mut depth = 1usize;
+        while i < self.src.len() && depth > 0 {
+            match self.src[i] {
+                b'\\' => i = (i + 2).min(self.src.len()),
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let body = &self.src[self.pos + 2..i - 1];
+        if body.is_empty() {
+            return None;
+        }
+        if body[0] == b'q' {
+            return Some((GlobNode::Seq(Vec::new()), i));
+        }
+        let mut anchor: Option<GlobNode> = None;
+        let mut j = 0usize;
+        while j < body.len() {
+            match body[j] {
+                b'i' => {
+                    self.opts.nocase = true;
+                    j += 1;
+                }
+                b'I' => {
+                    self.opts.nocase = false;
+                    j += 1;
+                }
+                b's' => {
+                    anchor = Some(GlobNode::StartAnchor);
+                    j += 1;
+                }
+                b'e' => {
+                    anchor = Some(GlobNode::EndAnchor);
+                    j += 1;
+                }
+                b'b' | b'B' | b'm' | b'M' | b'l' | b'L' | b'u' | b'U' | b'X' => j += 1,
+                b'a' | b'c' => {
+                    j += 1;
+                    while j < body.len() && body[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some((anchor.unwrap_or_else(|| GlobNode::Seq(Vec::new())), i))
+    }
 }
 
-fn parse_bracket(src: &[u8], start: usize, opts: PatternOpts) -> Option<(ByteSet, usize)> {
+fn parse_bracket(
+    src: &[u8],
+    start: usize,
+    opts: PatternOpts,
+    env: PatternEnv<'_>,
+) -> Option<(ByteSet, usize)> {
     let mut i = start;
     if i >= src.len() {
         return None;
@@ -226,7 +302,7 @@ fn parse_bracket(src: &[u8], start: usize, opts: PatternOpts) -> Option<(ByteSet
             && let Some(rel_end) = src[i + 2..].windows(2).position(|w| w == b":]")
         {
             let class_name = &src[i + 2..i + 2 + rel_end];
-            if set.insert_posix_class(class_name) {
+            if set.insert_posix_class_with_env(class_name, env) {
                 i += 2 + rel_end + 2;
                 continue;
             }

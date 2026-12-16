@@ -3,23 +3,27 @@ use osh_frontend::Diagnostic;
 use osh_hir::{ParamExpand, ParamOp, ParamTarget, SpecialParam, WordPart};
 use smallvec::SmallVec;
 
-use super::{find_matching_bracket, parse_subscript};
+use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
 use crate::word::WordCtx;
 
 pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize) -> bool {
     let mut i = start;
-    let mut saw_hash = false;
+    let mut saw_prefix = false;
     while let Some(&b) = raw.get(i) {
         match b {
-            b'+' => i += 1,
+            b'+' => {
+                saw_prefix = true;
+                i += 1;
+            }
             b'=' | b'~' | b'^' => {
+                saw_prefix = true;
                 i += 1;
                 if raw.get(i) == Some(&b) {
                     i += 1;
                 }
             }
             b'#' => {
-                saw_hash = true;
+                saw_prefix = true;
                 i += 1;
             }
             _ => break,
@@ -27,7 +31,7 @@ pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize) -> bool 
     }
     match raw.get(i).copied() {
         Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => true,
-        Some(b'*' | b'@') if saw_hash => true,
+        Some(b'*' | b'@') if saw_prefix => true,
         _ => false,
     }
 }
@@ -148,6 +152,7 @@ pub(crate) fn attach_unbraced_subscripts(
         param.subscript = Some(next_sub);
         pos = end + 1;
     }
+    pos = parse_unbraced_modifiers(raw, pos, span, ctx, &mut param.modifiers)?;
     Ok((param, pos))
 }
 

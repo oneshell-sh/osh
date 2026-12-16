@@ -38,6 +38,7 @@
 
 pub mod control;
 pub mod io;
+mod io_columns;
 pub mod modules;
 mod printf;
 pub mod registry;

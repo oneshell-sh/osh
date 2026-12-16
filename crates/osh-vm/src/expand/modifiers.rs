@@ -9,6 +9,10 @@ use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
+use crate::expand::modifiers_path::{
+    make_absolute, make_physical_realpath, make_realpath, path_ext, path_head, path_head_n,
+    path_root, path_tail, path_tail_n,
+};
 use crate::expand::zsh_flags::{ParamVal, to_lower_bytes, to_upper_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -21,49 +25,91 @@ pub(crate) fn apply_zsh_modifiers<W: OsWorld, B: BuiltinDispatcher<W>>(
     modifiers: &[ZshModifier],
 ) -> Result<ParamVal, VmError> {
     for modifier in modifiers {
-        val = match modifier {
-            ZshModifier::Head => val.map_strings(path_head),
-            ZshModifier::Tail => val.map_strings(path_tail),
-            ZshModifier::Root => val.map_strings(path_root),
-            ZshModifier::Extension => val.map_strings(path_ext),
-            ZshModifier::Lower => val.map_strings(to_lower_bytes),
-            ZshModifier::Upper => val.map_strings(to_upper_bytes),
-            ZshModifier::Quote => val.map_strings(|s| zsh_quote_backslash(s.as_bytes())),
-            ZshModifier::Unquote => val.map_strings(|s| zsh_unquote(s.as_bytes())),
-            ZshModifier::Absolute => {
-                let cwd = ctx
-                    .world
-                    .getcwd()
-                    .map(|c| c.as_bytes().to_vec())
-                    .unwrap_or_else(|_| b"/".to_vec());
-                val.map_strings(|s| make_absolute(&cwd, s.as_bytes()))
+        val = apply_single_modifier(ctx, unit, val, modifier)?;
+    }
+    Ok(val)
+}
+
+fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    val: ParamVal,
+    modifier: &ZshModifier,
+) -> Result<ParamVal, VmError> {
+    match modifier {
+        ZshModifier::Head => Ok(val.map_strings(path_head)),
+        ZshModifier::HeadCount(n) => Ok(val.map_strings(|s| path_head_n(s, *n))),
+        ZshModifier::Tail => Ok(val.map_strings(path_tail)),
+        ZshModifier::TailCount(n) => Ok(val.map_strings(|s| path_tail_n(s, *n))),
+        ZshModifier::Root => Ok(val.map_strings(path_root)),
+        ZshModifier::Extension => Ok(val.map_strings(path_ext)),
+        ZshModifier::Lower => Ok(val.map_strings(to_lower_bytes)),
+        ZshModifier::Upper => Ok(val.map_strings(to_upper_bytes)),
+        ZshModifier::Quote => Ok(val.map_strings(|s| zsh_quote_backslash(s.as_bytes()))),
+        ZshModifier::Unquote => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
+        ZshModifier::Absolute => {
+            let cwd = ctx
+                .world
+                .getcwd()
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_else(|_| b"/".to_vec());
+            Ok(val.map_strings(|s| make_absolute(&cwd, s.as_bytes())))
+        }
+        ZshModifier::Realpath => {
+            let cwd = ctx
+                .world
+                .getcwd()
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_else(|_| b"/".to_vec());
+            Ok(val.map_strings(|s| make_realpath(&cwd, s.as_bytes())))
+        }
+        ZshModifier::Physical => {
+            let cwd = ctx
+                .world
+                .getcwd()
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_else(|_| b"/".to_vec());
+            Ok(val.map_strings(|s| make_physical_realpath(&cwd, s.as_bytes())))
+        }
+        ZshModifier::Repeat { max, inner } => {
+            let mut cur = val;
+            let limit = max.unwrap_or(10_000);
+            for _ in 0..limit {
+                let next = apply_single_modifier(ctx, unit, cur.clone(), inner)?;
+                if max.is_none() && next == cur {
+                    return Ok(next);
+                }
+                cur = next;
             }
-            ZshModifier::Realpath => {
-                let cwd = ctx
-                    .world
-                    .getcwd()
-                    .map(|c| c.as_bytes().to_vec())
-                    .unwrap_or_else(|_| b"/".to_vec());
-                val.map_strings(|s| make_realpath(&cwd, s.as_bytes()))
-            }
-            ZshModifier::Substitute {
-                pattern,
-                replacement,
-                global,
-            } => {
-                let pat_bytes = expand_word_scalar(ctx, unit, *pattern)?;
-                let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
+            Ok(cur)
+        }
+        ZshModifier::Substitute {
+            pattern,
+            replacement,
+            global,
+        } => {
+            let pat_bytes = expand_word_scalar(ctx, unit, *pattern)?;
+            let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
+            if ctx.state.extra_option("histsubstpattern", false) {
                 let pat = compile_pattern_bytes(pat_bytes.as_bytes(), PatternOpts::default());
                 let mode = if *global {
                     ReplaceMode::All
                 } else {
                     ReplaceMode::First
                 };
-                val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), mode))
+                Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), mode)))
+            } else {
+                Ok(val.map_strings(|s| {
+                    subst_literal_bytes(
+                        s.as_bytes(),
+                        pat_bytes.as_bytes(),
+                        rep_bytes.as_bytes(),
+                        *global,
+                    )
+                }))
             }
-        };
+        }
     }
-    Ok(val)
 }
 
 pub(crate) fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
@@ -393,121 +439,52 @@ fn read_pad_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> &'a [u8] {
     arg
 }
 
-fn path_head(s: SmallBytes) -> SmallBytes {
-    let trimmed = trim_trailing_slashes(s.as_bytes());
-    match trimmed.iter().rposition(|&b| b == b'/') {
-        Some(0) => SmallBytes::from("/"),
-        Some(pos) => s.slice(0..pos),
-        None => SmallBytes::from("."),
+fn subst_literal_bytes(haystack: &[u8], pat: &[u8], rep: &[u8], global: bool) -> SmallBytes {
+    if pat.is_empty() {
+        return SmallBytes::from_slice(haystack);
     }
-}
-
-fn path_tail(s: SmallBytes) -> SmallBytes {
-    let trimmed = trim_trailing_slashes(s.as_bytes());
-    match trimmed.iter().rposition(|&b| b == b'/') {
-        Some(pos) => SmallBytes::from_slice(&trimmed[pos + 1..]),
-        None => SmallBytes::from_slice(trimmed),
-    }
-}
-
-fn path_root(s: SmallBytes) -> SmallBytes {
-    let bytes = s.as_bytes();
-    let slash_pos = bytes.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
-    if let Some(rel_dot) = bytes[slash_pos..].iter().rposition(|&b| b == b'.')
-        && rel_dot > 0
-    {
-        return s.slice(0..slash_pos + rel_dot);
-    }
-    s
-}
-
-fn path_ext(s: SmallBytes) -> SmallBytes {
-    let bytes = s.as_bytes();
-    let slash_pos = bytes.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
-    if let Some(rel_dot) = bytes[slash_pos..].iter().rposition(|&b| b == b'.')
-        && rel_dot > 0
-    {
-        return s.slice(slash_pos + rel_dot + 1..bytes.len());
-    }
-    SmallBytes::empty()
-}
-
-fn trim_trailing_slashes(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    &bytes[..end]
-}
-
-fn make_absolute(cwd: &[u8], path: &[u8]) -> SmallBytes {
-    if path.is_empty() {
-        return SmallBytes::empty();
-    }
-    let full = if path.starts_with(b"/") {
-        path.to_vec()
-    } else {
-        let mut v = cwd.to_vec();
-        if !v.ends_with(b"/") {
-            v.push(b'/');
-        }
-        v.extend_from_slice(path);
-        v
-    };
-    let mut comps: Vec<&[u8]> = Vec::new();
-    for seg in full.split(|&b| b == b'/') {
-        match seg {
-            b"" | b"." => {}
-            b".." => {
-                comps.pop();
-            }
-            other => comps.push(other),
-        }
-    }
-    let mut out = Vec::new();
-    if comps.is_empty() {
-        out.push(b'/');
-    } else {
-        for c in comps {
-            out.push(b'/');
-            out.extend_from_slice(c);
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0usize;
+    let mut replaced = false;
+    while i < haystack.len() {
+        if (!replaced || global) && haystack[i..].starts_with(pat) {
+            append_subst_rhs(&mut out, rep, pat);
+            i += pat.len();
+            replaced = true;
+        } else {
+            out.push(haystack[i]);
+            i += 1;
         }
     }
     SmallBytes::from(out)
 }
 
-fn make_realpath(cwd: &[u8], path: &[u8]) -> SmallBytes {
-    if path.is_empty() {
-        return SmallBytes::empty();
-    }
-    let abs = make_absolute(cwd, path);
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        use std::path::Path;
-
-        let abs_path = Path::new(OsStr::from_bytes(abs.as_bytes()));
-        if let Ok(canon) = std::fs::canonicalize(abs_path) {
-            return SmallBytes::from(canon.into_os_string().into_vec());
-        }
-        let mut tail = Vec::new();
-        let mut cur = abs_path;
-        while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-            tail.push(name);
-            cur = parent;
-            if cur == Path::new("/") {
-                break;
-            }
-            if let Ok(mut canon) = std::fs::canonicalize(cur) {
-                for seg in tail.into_iter().rev() {
-                    canon.push(seg);
+fn append_subst_rhs(out: &mut Vec<u8>, rep: &[u8], matched: &[u8]) {
+    let mut i = 0usize;
+    while i < rep.len() {
+        if rep[i] == b'\\' && i + 1 < rep.len() {
+            match rep[i + 1] {
+                b'&' => {
+                    out.push(b'&');
+                    i += 2;
                 }
-                return SmallBytes::from(canon.into_os_string().into_vec());
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                _ => {
+                    out.push(b'\\');
+                    i += 1;
+                }
             }
+        } else if rep[i] == b'&' {
+            out.extend_from_slice(matched);
+            i += 1;
+        } else {
+            out.push(rep[i]);
+            i += 1;
         }
     }
-    abs
 }
 
 pub(super) fn apply_case_mod(s: SmallBytes, mode: osh_hir::CaseMode) -> SmallBytes {

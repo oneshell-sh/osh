@@ -6,8 +6,7 @@ use smallvec::SmallVec;
 use crate::arith::parse_arith_expr;
 use crate::word::{
     WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_backtick_part,
-    parse_dollar_part, parse_word_expr, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
-    skip_single_quoted,
+    parse_dollar_part, skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 
 /// Finds the closing `)` of a Zsh parameter-expansion flag group `(...)`,
@@ -382,6 +381,9 @@ pub(crate) fn is_history_modifier_start(rest: &[u8]) -> bool {
                     | b'g'
                     | b'G'
                     | b'f'
+                    | b'F'
+                    | b'w'
+                    | b'W'
                     | b'&'
             )
         })
@@ -402,52 +404,138 @@ pub(crate) fn parse_modifiers(
             ));
         }
         i += 1;
-        let Some(&m) = rest.get(i) else {
-            return Err(Diagnostic::new(span, "incomplete Zsh ':' modifier"));
-        };
-        i += 1;
-        match m {
-            b'h' => {
-                while rest.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                }
-                out.push(ZshModifier::Head);
-            }
-            b't' => {
-                while rest.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
-                }
-                out.push(ZshModifier::Tail);
-            }
-            b'r' => out.push(ZshModifier::Root),
-            b'e' => out.push(ZshModifier::Extension),
-            b'a' => out.push(ZshModifier::Absolute),
-            b'A' | b'P' => out.push(ZshModifier::Realpath),
-            b'u' => out.push(ZshModifier::Upper),
-            b'l' => out.push(ZshModifier::Lower),
-            b'q' => out.push(ZshModifier::Quote),
-            b'Q' => out.push(ZshModifier::Unquote),
-            b'c' | b'p' | b'&' => {}
-            b'f' | b'g' | b'G' if rest.get(i) == Some(&b's') => {
-                i += 1;
-                out.push(parse_subst_modifier(rest, &mut i, true, span, ctx)?);
-            }
-            b'f' | b'g' | b'G' if rest.get(i) == Some(&b'&') => {
-                i += 1;
-            }
-            b'f' => {}
-            b's' => {
-                out.push(parse_subst_modifier(rest, &mut i, false, span, ctx)?);
-            }
-            _ => {
-                return Err(Diagnostic::new(
-                    span,
-                    format!("unknown Zsh modifier ':{}'", m as char),
-                ));
-            }
+        if let Some(m) = parse_single_modifier(rest, &mut i, span, ctx)? {
+            out.push(m);
         }
     }
     Ok(())
+}
+
+/// Greedily parses zero or more trailing unbraced Zsh history modifiers (`$1:P`, `$@:a`, `$foo:gs/a/b/`).
+pub(crate) fn parse_unbraced_modifiers(
+    raw: &[u8],
+    mut pos: usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+    out: &mut SmallVec<[ZshModifier; 2]>,
+) -> Result<usize, Diagnostic> {
+    while raw.get(pos) == Some(&b':') && is_history_modifier_start(&raw[pos..]) {
+        let saved = pos;
+        pos += 1;
+        match parse_single_modifier(raw, &mut pos, span, ctx) {
+            Ok(Some(m)) => out.push(m),
+            Ok(None) => {}
+            Err(_) => {
+                pos = saved;
+                break;
+            }
+        }
+    }
+    Ok(pos)
+}
+
+fn parse_single_modifier(
+    rest: &[u8],
+    i: &mut usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<Option<ZshModifier>, Diagnostic> {
+    let Some(&m) = rest.get(*i) else {
+        return Err(Diagnostic::new(span, "incomplete Zsh ':' modifier"));
+    };
+    *i += 1;
+    match m {
+        b'h' => {
+            let start = *i;
+            while rest.get(*i).is_some_and(u8::is_ascii_digit) {
+                *i += 1;
+            }
+            if *i > start
+                && let Ok(n) = std::str::from_utf8(&rest[start..*i])
+                    .unwrap_or("0")
+                    .parse::<u32>()
+                && n > 0
+            {
+                return Ok(Some(ZshModifier::HeadCount(n)));
+            }
+            Ok(Some(ZshModifier::Head))
+        }
+        b't' => {
+            let start = *i;
+            while rest.get(*i).is_some_and(u8::is_ascii_digit) {
+                *i += 1;
+            }
+            if *i > start
+                && let Ok(n) = std::str::from_utf8(&rest[start..*i])
+                    .unwrap_or("0")
+                    .parse::<u32>()
+                && n > 0
+            {
+                return Ok(Some(ZshModifier::TailCount(n)));
+            }
+            Ok(Some(ZshModifier::Tail))
+        }
+        b'r' => Ok(Some(ZshModifier::Root)),
+        b'e' => Ok(Some(ZshModifier::Extension)),
+        b'a' => Ok(Some(ZshModifier::Absolute)),
+        b'A' => Ok(Some(ZshModifier::Realpath)),
+        b'P' => Ok(Some(ZshModifier::Physical)),
+        b'u' => Ok(Some(ZshModifier::Upper)),
+        b'l' => Ok(Some(ZshModifier::Lower)),
+        b'q' => Ok(Some(ZshModifier::Quote)),
+        b'Q' => Ok(Some(ZshModifier::Unquote)),
+        b'c' | b'p' | b'&' => Ok(None),
+        b'w' | b'W' => {
+            if m == b'W' && *i < rest.len() {
+                let _ = read_flag_arg(rest, i);
+            }
+            if *i < rest.len() && rest[*i] != b':' {
+                parse_single_modifier(rest, i, span, ctx)
+            } else {
+                Ok(None)
+            }
+        }
+        b'f' => {
+            if *i < rest.len() && rest[*i] != b':' {
+                let inner = parse_single_modifier(rest, i, span, ctx)?;
+                Ok(inner.map(|m| ZshModifier::Repeat {
+                    max: None,
+                    inner: Box::new(m),
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        b'F' => {
+            let arg = read_flag_arg(rest, i);
+            let max = std::str::from_utf8(arg.as_bytes())
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if *i < rest.len() && rest[*i] != b':' {
+                let inner = parse_single_modifier(rest, i, span, ctx)?;
+                Ok(inner.map(|m| ZshModifier::Repeat {
+                    max: Some(max),
+                    inner: Box::new(m),
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        b'g' | b'G' if rest.get(*i) == Some(&b's') => {
+            *i += 1;
+            Ok(Some(parse_subst_modifier(rest, i, true, span, ctx)?))
+        }
+        b'g' | b'G' if rest.get(*i) == Some(&b'&') => {
+            *i += 1;
+            Ok(None)
+        }
+        b's' => Ok(Some(parse_subst_modifier(rest, i, false, span, ctx)?)),
+        _ => Err(Diagnostic::new(
+            span,
+            format!("unknown Zsh modifier ':{}'", m as char),
+        )),
+    }
 }
 
 fn parse_subst_modifier(
@@ -485,8 +573,10 @@ fn parse_subst_modifier(
     if *pos < rest.len() && rest[*pos] == delim {
         *pos += 1;
     }
-    let pattern = alloc_subword(pat_slice, span, ctx)?;
-    let replacement = alloc_subword(rep_slice, span, ctx)?;
+    let pat_unesc = unescape_subst_lhs(pat_slice, delim);
+    let rep_unesc = prepare_subst_rhs(rep_slice, delim);
+    let pattern = alloc_subst_word(&pat_unesc, span, ctx)?;
+    let replacement = alloc_subst_word(&rep_unesc, span, ctx)?;
     Ok(ZshModifier::Substitute {
         pattern,
         replacement,
@@ -494,9 +584,75 @@ fn parse_subst_modifier(
     })
 }
 
-fn alloc_subword(raw: &[u8], span: Span, ctx: &mut WordCtx<'_, '_>) -> Result<WordId, Diagnostic> {
-    let word = parse_word_expr(raw, span, ctx)?;
-    Ok(ctx.unit.alloc_word(word, span))
+fn unescape_subst_lhs(raw: &[u8], delim: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() && (raw[i + 1] == delim || raw[i + 1] == b'\\') {
+            out.push(raw[i + 1]);
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn prepare_subst_rhs(raw: &[u8], delim: u8) -> Vec<u8> {
+    // Preserve `\\` and `\&` for modifiers.rs RHS ampersand substitution, unescaping only `\<delim>`.
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == delim && delim != b'\\' {
+            out.push(delim);
+            i += 2;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn alloc_subst_word(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordId, Diagnostic> {
+    // Expand only `$` and backticks inside `:s` LHS/RHS while keeping backslashes literal.
+    let mut parts: SmallVec<[osh_hir::WordPart; 4]> = SmallVec::new();
+    let mut lit = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'$' {
+            if !lit.is_empty() {
+                parts.push(osh_hir::WordPart::Literal {
+                    bytes: SmallBytes::from(std::mem::take(&mut lit)),
+                    quoted: true,
+                });
+            }
+            let (part, next) = parse_dollar_part(raw, i, true, span, ctx)?;
+            parts.push(part);
+            i = next;
+        } else {
+            lit.push(raw[i]);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(osh_hir::WordPart::Literal {
+            bytes: SmallBytes::from(lit),
+            quoted: true,
+        });
+    }
+    Ok(ctx.unit.alloc_word(
+        osh_hir::WordExpr {
+            parts,
+            concat_override: None,
+        },
+        span,
+    ))
 }
 
 fn find_top_level_comma(bytes: &[u8]) -> Option<usize> {

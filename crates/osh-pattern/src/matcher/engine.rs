@@ -84,6 +84,7 @@ pub(super) fn match_node(node: &GlobNode, text: &[u8], nocase: bool) -> bool {
                 && !excludes.iter().any(|e| match_node(e, text, nocase))
         }
         GlobNode::NumericRange { start, end } => matches_numeric_range(text, *start, *end),
+        GlobNode::StartAnchor | GlobNode::EndAnchor => text.is_empty(),
         GlobNode::Repeat { inner, min, max } => match_repeat_exact(inner, *min, *max, text, nocase),
         GlobNode::Seq(nodes) => {
             let mut memo = FailMemo::new(nodes.len() + 1, text.len() + 1);
@@ -235,6 +236,10 @@ fn match_seq(
                 matches_numeric_range(&text[pos..e], *start, *end)
                     && match_seq(nodes, idx + 1, text, e, nocase, memo)
             })
+        }
+        GlobNode::StartAnchor => pos == 0 && match_seq(nodes, idx + 1, text, pos, nocase, memo),
+        GlobNode::EndAnchor => {
+            pos == text.len() && match_seq(nodes, idx + 1, text, pos, nocase, memo)
         }
         GlobNode::Repeat { inner, min, max } => {
             let valid = repeat_reachable_ends(inner, *min, *max, text, pos, nocase);

@@ -16,7 +16,22 @@ pub struct PatternOpts {
     pub nocase: bool,
 }
 
-/// Compact 256-bit byte set for O(1) character class matching.
+/// Runtime shell environment variables referenced by Zsh named character classes
+/// (`[[:IFS:]]`, `[[:IFSSPACE:]]`, `[[:WORD:]]`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PatternEnv<'a> {
+    pub ifs: &'a [u8],
+    pub wordchars: &'a [u8],
+}
+
+impl Default for PatternEnv<'static> {
+    fn default() -> Self {
+        Self {
+            ifs: b" \t\n\0",
+            wordchars: b"*?_-.[]~=/&;!#$%^(){}<>",
+        }
+    }
+}
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
 pub(crate) struct ByteSet([u64; 4]);
 
@@ -62,6 +77,43 @@ impl ByteSet {
     }
 
     pub(crate) fn insert_posix_class(&mut self, name: &[u8]) -> bool {
+        self.insert_posix_class_with_env(name, PatternEnv::default())
+    }
+
+    pub(crate) fn insert_posix_class_with_env(&mut self, name: &[u8], env: PatternEnv<'_>) -> bool {
+        match name {
+            b"IDENT" => {
+                for b in 0u8..=255 {
+                    if b.is_ascii_alphanumeric() || b == b'_' {
+                        self.insert(b);
+                    }
+                }
+                return true;
+            }
+            b"IFS" => {
+                for &b in env.ifs {
+                    self.insert(b);
+                }
+                return true;
+            }
+            b"IFSSPACE" => {
+                for &b in env.ifs {
+                    if matches!(b, b' ' | b'\t' | b'\n' | 0) {
+                        self.insert(b);
+                    }
+                }
+                return true;
+            }
+            b"WORD" => {
+                for b in 0u8..=255 {
+                    if b.is_ascii_alphanumeric() || env.wordchars.contains(&b) {
+                        self.insert(b);
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
         let pred: fn(u8) -> bool = match name {
             b"alpha" => |b| b.is_ascii_alphabetic(),
             b"digit" => |b| b.is_ascii_digit(),
@@ -120,6 +172,8 @@ pub(crate) enum GlobNode {
         start: Option<u64>,
         end: Option<u64>,
     },
+    StartAnchor,
+    EndAnchor,
 }
 
 /// Compiled general glob program supporting POSIX, Bash/Ksh extglob, and Zsh `EXTENDED_GLOB`.
@@ -170,7 +224,17 @@ pub type CompiledPattern = Pattern;
 /// suffix, and contains patterns into specialized fast-path variants.
 #[must_use]
 pub fn compile_pattern_bytes(pat: &[u8], opts: PatternOpts) -> Pattern {
-    let root = normalize_node(parser::parse_pattern_bytes(pat, opts));
+    compile_pattern_bytes_with_env(pat, opts, PatternEnv::default())
+}
+
+/// Compiles raw pattern bytes using runtime `IFS`/`WORDCHARS` for Zsh named classes.
+#[must_use]
+pub fn compile_pattern_bytes_with_env(
+    pat: &[u8],
+    opts: PatternOpts,
+    env: PatternEnv<'_>,
+) -> Pattern {
+    let root = normalize_node(parser::parse_pattern_bytes(pat, opts, env));
     classify_node(root, opts.nocase)
 }
 
@@ -477,6 +541,8 @@ fn collect_linear(node: &GlobNode, out: &mut Vec<LinearAtom>) -> Option<()> {
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
         | GlobNode::Exclude { .. }
-        | GlobNode::NumericRange { .. } => None,
+        | GlobNode::NumericRange { .. }
+        | GlobNode::StartAnchor
+        | GlobNode::EndAnchor => None,
     }
 }

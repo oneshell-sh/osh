@@ -7,13 +7,17 @@ use osh_hir::ZshGlobQualifier;
 use osh_sys::{FileMeta, OsWorld};
 
 use super::GlobFsOpts;
-pub(super) use super::qual_mode::apply_path_modifiers;
-use super::qual_mode::{ModeClause, eval_mode_clauses, parse_delimited_arg, parse_f_qualifier_arg};
+pub(super) use super::qual_mode::{GlobPathMod, apply_path_modifiers};
+use super::qual_mode::{
+    ModeClause, eval_mode_clauses, parse_delimited_arg, parse_f_qualifier_arg, parse_glob_modifier,
+    unescape_glob_arg,
+};
 
 #[derive(Clone, Debug)]
 enum QualTest {
     PlainFile,
     Directory,
+    FullDir,
     Symlink,
     Executable,
     ModeBit(u32),
@@ -40,7 +44,10 @@ pub(super) struct ParsedInlineQualifiers {
     dotglob: bool,
     sort: Option<(u8, bool)>,
     slice: Option<(i32, Option<i32>)>,
-    modifiers: Vec<u8>,
+    modifiers: Vec<GlobPathMod>,
+    prepends: Vec<SmallBytes>,
+    limit: Option<usize>,
+    eval_cmds: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -50,7 +57,10 @@ pub(super) struct EffectiveQualifiers {
     pub(super) dotglob: bool,
     pub(super) sort: Option<(u8, bool)>,
     pub(super) slice: Option<(i32, Option<i32>)>,
-    pub(super) modifiers: Vec<u8>,
+    pub(super) modifiers: Vec<GlobPathMod>,
+    pub(super) prepends: Vec<SmallBytes>,
+    pub(super) limit: Option<usize>,
+    pub(super) eval_cmds: Vec<Vec<u8>>,
 }
 
 impl EffectiveQualifiers {
@@ -79,6 +89,9 @@ impl EffectiveQualifiers {
                 eff.slice = parsed.slice;
             }
             eff.modifiers.extend(parsed.modifiers);
+            eff.prepends.extend(parsed.prepends);
+            eff.limit = parsed.limit;
+            eff.eval_cmds.extend(parsed.eval_cmds);
             eff.branches.extend(parsed.branches);
         }
         eff
@@ -137,7 +150,7 @@ impl EffectiveQualifiers {
                     branch_ok = false;
                     break;
                 };
-                let raw = eval_qual_test(world, &meta, &pred.test);
+                let raw = eval_qual_test(world, nfb, &meta, &pred.test);
                 let ok = if pred.negate { !raw } else { raw };
                 if !ok {
                     branch_ok = false;
@@ -152,10 +165,18 @@ impl EffectiveQualifiers {
     }
 }
 
-fn eval_qual_test(world: &dyn OsWorld, meta: &FileMeta, test: &QualTest) -> bool {
+fn eval_qual_test(
+    world: &dyn OsWorld,
+    nfb: &NulFreeBytes,
+    meta: &FileMeta,
+    test: &QualTest,
+) -> bool {
     match test {
         QualTest::PlainFile => meta.is_file,
         QualTest::Directory => meta.is_dir,
+        QualTest::FullDir => {
+            meta.is_dir && world.read_dir(nfb).is_ok_and(|entries| !entries.is_empty())
+        }
         QualTest::Symlink => meta.is_symlink,
         QualTest::Executable => meta.is_file && (meta.mode & 0o111) != 0,
         QualTest::ModeBit(bit) => (meta.mode & *bit) != 0,
@@ -278,33 +299,31 @@ pub(super) fn apply_slice(
 /// Returns `true` when `pattern` ends with a valid unescaped Zsh bare glob qualifier list `(...)`.
 #[must_use]
 pub fn has_inline_qualifiers(pattern: &[u8], ksh_glob: bool) -> bool {
-    strip_inline_qualifiers(pattern, ksh_glob).1.is_some()
+    matches!(strip_inline_qualifiers(pattern, ksh_glob), Ok((_, Some(_))))
 }
 
 /// Extracts trailing Zsh bare glob qualifiers `(...)` from `pattern` if valid.
+/// Returns `Err(())` for a syntactically invalid qualifier requiring an argument (e.g., `*(Y)`).
 pub(super) fn strip_inline_qualifiers(
     pattern: &[u8],
     ksh_glob: bool,
-) -> (&[u8], Option<ParsedInlineQualifiers>) {
+) -> Result<(&[u8], Option<ParsedInlineQualifiers>), ()> {
     if !pattern.ends_with(b")") || is_escaped(pattern, pattern.len() - 1) {
-        return (pattern, None);
+        return Ok((pattern, None));
     }
     let Some(open_idx) = find_matching_open_paren(pattern) else {
-        return (pattern, None);
+        return Ok((pattern, None));
     };
-    if open_idx == 0 || pattern[open_idx - 1] == b'/' {
-        return (pattern, None);
-    }
-    if ksh_glob && matches!(pattern[open_idx - 1], b'?' | b'+' | b'@' | b'!') {
-        return (pattern, None);
+    if open_idx > 0 && ksh_glob && matches!(pattern[open_idx - 1], b'?' | b'+' | b'@' | b'!') {
+        return Ok((pattern, None));
     }
     let inner = &pattern[open_idx + 1..pattern.len() - 1];
     if inner.is_empty() {
-        return (pattern, None);
+        return Ok((pattern, None));
     }
-    match parse_qualifier_list(inner) {
-        Some(quals) => (&pattern[..open_idx], Some(quals)),
-        None => (pattern, None),
+    match parse_qualifier_list(inner)? {
+        Some(quals) => Ok((&pattern[..open_idx], Some(quals))),
+        None => Ok((pattern, None)),
     }
 }
 
@@ -344,10 +363,10 @@ fn find_matching_open_paren(pattern: &[u8]) -> Option<usize> {
     None
 }
 
-fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
+fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, ()> {
     let bytes = bytes.strip_prefix(b"#q").unwrap_or(bytes);
     if bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut out = ParsedInlineQualifiers::default();
     let mut current: Vec<QualPred> = Vec::new();
@@ -382,12 +401,43 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
                 out.dotglob = true;
                 i += 1;
             }
-            b'M' | b'T' | b'n' | b'P' | b'C' | b'q' => i += 1,
+            b'M' | b'T' | b'n' | b'C' | b'q' => i += 1,
+            b'P' => {
+                i += 1;
+                let Some(arg) = parse_delimited_arg(bytes, &mut i) else {
+                    return Ok(None);
+                };
+                out.prepends.push(SmallBytes::from(unescape_glob_arg(arg)));
+            }
             b'Y' => {
                 i += 1;
-                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                    i += 1;
+                if negate {
+                    out.limit = None;
+                    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                } else {
+                    let start = i;
+                    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                    if i == start {
+                        return Err(());
+                    }
+                    let n = std::str::from_utf8(&bytes[start..i])
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or(())?;
+                    out.limit = Some(n);
                 }
+            }
+            b'F' => {
+                current.push(QualPred {
+                    follow_symlinks,
+                    negate,
+                    test: QualTest::FullDir,
+                });
+                i += 1;
             }
             b'.' => {
                 current.push(QualPred {
@@ -481,7 +531,9 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
             b'u' | b'g' => {
                 let is_uid = b == b'u';
                 i += 1;
-                let test = parse_uid_gid_arg(bytes, &mut i, is_uid)?;
+                let Some(test) = parse_uid_gid_arg(bytes, &mut i, is_uid) else {
+                    return Ok(None);
+                };
                 current.push(QualPred {
                     follow_symlinks,
                     negate,
@@ -490,7 +542,9 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
             }
             b'f' => {
                 i += 1;
-                let clauses = parse_f_qualifier_arg(bytes, &mut i)?;
+                let Some(clauses) = parse_f_qualifier_arg(bytes, &mut i) else {
+                    return Ok(None);
+                };
                 current.push(QualPred {
                     follow_symlinks,
                     negate,
@@ -499,28 +553,39 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
             }
             b'o' | b'O' => {
                 let reverse = b == b'O';
-                let key = *bytes.get(i + 1)?;
+                let Some(&key) = bytes.get(i + 1) else {
+                    return Ok(None);
+                };
                 i += 2;
                 if key == b'e' {
-                    let _ = parse_delimited_arg(bytes, &mut i)?;
+                    if parse_delimited_arg(bytes, &mut i).is_none() {
+                        return Ok(None);
+                    }
                 } else if key == b'+' {
                     while i < bytes.len() && !matches!(bytes[i], b',' | b')') {
                         i += 1;
                     }
                 } else if !matches!(key, b'n' | b'L' | b'l' | b'a' | b'm' | b'c' | b'd' | b'N') {
-                    return None;
+                    return Ok(None);
                 }
                 out.sort = Some((key, reverse));
             }
             b'[' => {
-                let rel = bytes[i + 1..].iter().position(|&c| c == b']')?;
-                let body = std::str::from_utf8(&bytes[i + 1..i + 1 + rel]).ok()?;
+                let Some(rel) = bytes[i + 1..].iter().position(|&c| c == b']') else {
+                    return Ok(None);
+                };
+                let Ok(body) = std::str::from_utf8(&bytes[i + 1..i + 1 + rel]) else {
+                    return Ok(None);
+                };
                 if let Some((a, b_str)) = body.split_once(',') {
-                    let start = a.parse::<i32>().ok()?;
-                    let end = b_str.parse::<i32>().ok()?;
+                    let (Ok(start), Ok(end)) = (a.parse::<i32>(), b_str.parse::<i32>()) else {
+                        return Ok(None);
+                    };
                     out.slice = Some((start, Some(end)));
                 } else {
-                    let start = body.parse::<i32>().ok()?;
+                    let Ok(start) = body.parse::<i32>() else {
+                        return Ok(None);
+                    };
                     out.slice = Some((start, None));
                 }
                 i += rel + 2;
@@ -542,7 +607,7 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
                     i += 1;
                 }
                 if i == start {
-                    return None;
+                    return Ok(None);
                 }
                 current.push(QualPred {
                     follow_symlinks,
@@ -550,9 +615,18 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
                     test: QualTest::AlwaysTrue,
                 });
             }
-            b'e' | b'd' => {
+            b'e' => {
                 i += 1;
-                let _ = parse_delimited_arg(bytes, &mut i)?;
+                let Some(arg) = parse_delimited_arg(bytes, &mut i) else {
+                    return Ok(None);
+                };
+                out.eval_cmds.push(unescape_glob_arg(arg));
+            }
+            b'd' => {
+                i += 1;
+                if parse_delimited_arg(bytes, &mut i).is_none() {
+                    return Ok(None);
+                }
                 current.push(QualPred {
                     follow_symlinks,
                     negate,
@@ -568,7 +642,7 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
                     i += 1;
                 }
                 if i == start {
-                    return None;
+                    return Ok(None);
                 }
                 current.push(QualPred {
                     follow_symlinks,
@@ -577,21 +651,20 @@ fn parse_qualifier_list(bytes: &[u8]) -> Option<ParsedInlineQualifiers> {
                 });
             }
             b':' => {
-                let mod_ch = *bytes.get(i + 1)?;
-                if !matches!(mod_ch, b't' | b'h' | b'r' | b'e' | b'A' | b'P') {
-                    return None;
-                }
-                out.modifiers.push(mod_ch);
-                i += 2;
+                i += 1;
+                let Some(gmod) = parse_glob_modifier(bytes, &mut i) else {
+                    return Ok(None);
+                };
+                out.modifiers.push(gmod);
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 
     if !current.is_empty() {
         out.branches.push(current);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn parse_uid_gid_arg(bytes: &[u8], pos: &mut usize, is_uid: bool) -> Option<QualTest> {

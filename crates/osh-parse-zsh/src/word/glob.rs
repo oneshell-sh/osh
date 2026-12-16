@@ -124,6 +124,9 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
             return Some((GlobPart::CharClass { negated, items }, i + 1));
         }
         first = false;
+        if raw[i] == b'$' || raw[i] == b'`' {
+            return None;
+        }
         if raw[i] == b'\'' {
             i += 1;
             while i < raw.len() && raw[i] != b'\'' {
@@ -138,6 +141,9 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
         if raw[i] == b'"' {
             i += 1;
             while i < raw.len() && raw[i] != b'"' {
+                if raw[i] == b'$' || raw[i] == b'`' {
+                    return None;
+                }
                 if raw[i] == b'\\' && i + 1 < raw.len() {
                     i += 1;
                 }
