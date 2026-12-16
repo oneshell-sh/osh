@@ -1,0 +1,131 @@
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use forge_codegen::{CodegenContext, TargetIsa, Triple};
+use forge_opt::OptLevel;
+use osh_mir::{MirFuncId, MirFunction};
+
+use crate::abi::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier, RuntimeHelpers};
+use crate::lower::lower_mir_to_forge;
+use crate::slab::JitSlab;
+
+/// Tier-2 native JIT backend built on `0xtlt/forge` (`forge-ir`, `forge-opt`,
+/// `forge-codegen`, and the host ISA backend).
+pub struct ForgeJitBackend {
+    helpers: RuntimeHelpers,
+    isa: Box<dyn TargetIsa>,
+    ctx: Mutex<CodegenContext>,
+}
+
+impl fmt::Debug for ForgeJitBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForgeJitBackend")
+            .field("isa", &self.isa.name())
+            .field("triple", self.isa.triple())
+            .field("helpers", &self.helpers)
+            .finish()
+    }
+}
+
+impl ForgeJitBackend {
+    /// Creates a new backend targeting the host ISA with an empty [`RuntimeHelpers`] table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCompileError::UnsupportedTarget`] on architectures other than
+    /// `x86_64` and `aarch64`.
+    pub fn new() -> Result<Self, JitCompileError> {
+        Self::with_helpers(RuntimeHelpers::new())
+    }
+
+    /// Creates a new backend targeting the host ISA with the given runtime helper symbols.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCompileError::UnsupportedTarget`] on architectures other than
+    /// `x86_64` and `aarch64`.
+    pub fn with_helpers(helpers: RuntimeHelpers) -> Result<Self, JitCompileError> {
+        let isa = host_isa()?;
+        Ok(Self {
+            helpers,
+            isa,
+            ctx: Mutex::new(CodegenContext::new()),
+        })
+    }
+
+    /// Returns the registered runtime helper symbol table.
+    #[must_use]
+    pub fn helpers(&self) -> &RuntimeHelpers {
+        &self.helpers
+    }
+
+    /// Returns a mutable reference to the registered runtime helper symbol table.
+    pub fn helpers_mut(&mut self) -> &mut RuntimeHelpers {
+        &mut self.helpers
+    }
+
+    /// Returns the host target triple configured for code generation.
+    #[must_use]
+    pub fn target_triple(&self) -> &Triple {
+        self.isa.triple()
+    }
+}
+
+impl JitBackend for ForgeJitBackend {
+    fn compile_function(
+        &mut self,
+        _id: MirFuncId,
+        mir: &MirFunction,
+        opt_tier: JitOptTier,
+    ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
+        let (mut module, func_id) = lower_mir_to_forge(mir, &self.helpers)?;
+
+        let (opt_level, fast_cg) = match opt_tier {
+            JitOptTier::FastOsr => (OptLevel::O0, true),
+            JitOptTier::Optimizing => (OptLevel::O2, false),
+        };
+
+        if !matches!(opt_level, OptLevel::O0) {
+            forge_opt::optimize_module(&mut module, opt_level);
+        }
+
+        let func = module
+            .bodies
+            .get(func_id.index())
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                JitCompileError::Codegen(format!(
+                    "compiled function body missing after optimization (func_id={})",
+                    func_id.index()
+                ))
+            })?;
+
+        let cg_ctx = self.ctx.get_mut().expect("codegen context lock poisoned");
+        cg_ctx.fast = fast_cg;
+
+        let compiled = self
+            .isa
+            .compile_function(&module.decls, func, cg_ctx)
+            .map_err(|err| JitCompileError::Codegen(err.to_string()))?;
+
+        let slab = JitSlab::load(&compiled, &module.decls, &self.helpers)?;
+        Ok(Arc::new(slab))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn host_isa() -> Result<Box<dyn TargetIsa>, JitCompileError> {
+    Ok(forge_x86_64::isa(Triple::host()))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_isa() -> Result<Box<dyn TargetIsa>, JitCompileError> {
+    Ok(forge_aarch64::isa(Triple::host()))
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn host_isa() -> Result<Box<dyn TargetIsa>, JitCompileError> {
+    Err(JitCompileError::UnsupportedTarget(
+        "osh-jit-forge supports only x86_64 and aarch64 hosts",
+    ))
+}
