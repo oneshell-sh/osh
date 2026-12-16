@@ -59,14 +59,11 @@ pub(super) fn parse_ansi_c_quoted(
                 }
             }
             b'M' if raw.get(i) == Some(&b'-') => {
-                if raw.get(i + 1) == Some(&b'\\')
-                    && raw.get(i + 2) == Some(&b'C')
-                    && raw.get(i + 3) == Some(&b'-')
-                    && let Some(&ctrl) = raw.get(i + 4)
-                {
-                    let c = if ctrl == b'?' { 0x7f } else { ctrl & 0x1f };
-                    out.push(c | 0x80);
-                    i += 5;
+                if raw.get(i + 1) == Some(&b'\\') {
+                    // `\M-\...` metafies the escaped character (e.g., `\M-\\`, `\M-\C-x`, `\M-\'`).
+                    i += 2;
+                    let ch = decode_meta_escaped_byte(raw, &mut i)?;
+                    out.push(ch | 0x80);
                 } else if let Some(&ch) = raw.get(i + 1) {
                     out.push(ch | 0x80);
                     i += 2;
@@ -100,6 +97,57 @@ pub(super) fn parse_ansi_c_quoted(
         }
     }
     Err(Diagnostic::new(span, "unterminated ANSI-C quoted string"))
+}
+
+fn decode_meta_escaped_byte(raw: &[u8], i: &mut usize) -> Result<u8, Diagnostic> {
+    let Some(&esc) = raw.get(*i) else {
+        return Ok(b'\\');
+    };
+    *i += 1;
+    Ok(match esc {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'a' => 0x07,
+        b'b' => 0x08,
+        b'e' | b'E' => 0x1b,
+        b'f' => 0x0c,
+        b'v' => 0x0b,
+        b'\\' => b'\\',
+        b'\'' => b'\'',
+        b'"' => b'"',
+        b'?' => b'?',
+        b'x' => read_hex_digits(raw, i, 2) as u8,
+        b'C' if raw.get(*i) == Some(&b'-') => {
+            if let Some(&ctrl) = raw.get(*i + 1) {
+                *i += 2;
+                if ctrl == b'?' { 0x7f } else { ctrl & 0x1f }
+            } else {
+                b'C'
+            }
+        }
+        b'c' => {
+            if let Some(&ctrl) = raw.get(*i) {
+                *i += 1;
+                ctrl & 0x1f
+            } else {
+                b'c'
+            }
+        }
+        b'0'..=b'7' => {
+            let mut val = u32::from(esc - b'0');
+            for _ in 0..2 {
+                if let Some(&d @ b'0'..=b'7') = raw.get(*i) {
+                    val = (val << 3) | u32::from(d - b'0');
+                    *i += 1;
+                } else {
+                    break;
+                }
+            }
+            (val & 0xff) as u8
+        }
+        other => other,
+    })
 }
 
 fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {

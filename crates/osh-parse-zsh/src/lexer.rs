@@ -53,6 +53,8 @@ pub struct Token {
     pub quoted: bool,
     /// `true` if this token originated from an alias ending in whitespace.
     pub alias_allows_next: bool,
+    /// `true` if this token was scanned from an expanded alias body.
+    pub from_alias: bool,
 }
 
 impl Token {
@@ -93,6 +95,7 @@ pub struct Lexer<'src, 'view, 'c> {
     cursor: &'c mut SourceCursor<'src>,
     view: SyntaxView<'view>,
     frames: Vec<AliasFrame>,
+    pub(crate) brace_depth: usize,
 }
 
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
@@ -103,6 +106,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             cursor,
             view,
             frames: Vec::new(),
+            brace_depth: 0,
         }
     }
 
@@ -255,10 +259,23 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     ///
     /// Returns [`Diagnostic`] on unterminated quotes or nested substitutions.
     pub fn next_token(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
+        self.next_token_with_alias(cmd_pos, true)
+    }
+
+    pub(crate) fn next_token_no_alias(&mut self) -> Result<Token, Diagnostic> {
+        self.next_token_with_alias(false, false)
+    }
+
+    fn next_token_with_alias(
+        &mut self,
+        cmd_pos: bool,
+        allow_aliases: bool,
+    ) -> Result<Token, Diagnostic> {
         self.pop_exhausted_frames();
         loop {
             self.skip_horizontal_ws();
             self.skip_comment_if_any();
+            let from_alias = self.active_frame_idx().is_some();
             let mark = self.mark_start();
             let Some(b) = self.peek_raw() else {
                 return Ok(Token {
@@ -266,6 +283,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     span: self.finish_span(mark),
                     quoted: false,
                     alias_allows_next: false,
+                    from_alias,
                 });
             };
             if b == b'\n' {
@@ -275,6 +293,31 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     span: self.finish_span(mark),
                     quoted: false,
                     alias_allows_next: false,
+                    from_alias,
+                });
+            }
+            if !self.view.options.ignore_braces
+                && cmd_pos
+                && b == b'{'
+                && !self.starts_io_var_brace()
+            {
+                self.bump_raw();
+                return Ok(Token {
+                    kind: TokenKind::Word(SmallBytes::from_slice(b"{")),
+                    span: self.finish_span(mark),
+                    quoted: false,
+                    alias_allows_next: false,
+                    from_alias,
+                });
+            }
+            if !self.view.options.ignore_braces && self.brace_depth > 0 && b == b'}' {
+                self.bump_raw();
+                return Ok(Token {
+                    kind: TokenKind::Word(SmallBytes::from_slice(b"}")),
+                    span: self.finish_span(mark),
+                    quoted: false,
+                    alias_allows_next: false,
+                    from_alias,
                 });
             }
             if self.starts_process_subst() || self.starts_numeric_range_glob() {
@@ -284,6 +327,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     span: self.finish_span(mark),
                     quoted,
                     alias_allows_next: false,
+                    from_alias,
                 });
             }
             if cmd_pos && self.is_arith_cmd_ahead() {
@@ -293,14 +337,34 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     span,
                     quoted: false,
                     alias_allows_next: false,
+                    from_alias,
                 });
             }
             if let Some(op) = self.try_scan_operator() {
+                let span = self.finish_span(mark);
+                if allow_aliases
+                    && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
+                    && self.view.aliases.fingerprint() != 0
+                    && let Some(op_bytes) = operator_token_bytes(&op)
+                    && !self.frames.iter().any(|f| f.name.as_bytes() == op_bytes)
+                    && let Some(expanded) = self.view.aliases.lookup_global(op_bytes)
+                {
+                    let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
+                    self.frames.push(AliasFrame {
+                        name: SmallBytes::from_slice(op_bytes),
+                        buf: expanded.to_vec(),
+                        pos: 0,
+                        origin: span,
+                        ends_with_space,
+                    });
+                    continue;
+                }
                 return Ok(Token {
                     kind: op,
-                    span: self.finish_span(mark),
+                    span,
                     quoted: false,
                     alias_allows_next: false,
+                    from_alias,
                 });
             }
             let (word, quoted) = self.scan_word(false)?;
@@ -312,6 +376,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span,
                         quoted: false,
                         alias_allows_next: false,
+                        from_alias,
                     });
                 }
                 if let Some(var) = self.try_io_var(&word) {
@@ -320,9 +385,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span,
                         quoted: false,
                         alias_allows_next: false,
+                        from_alias,
                     });
                 }
-                if let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos) {
+                if allow_aliases && let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos)
+                {
                     let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
                     self.frames.push(AliasFrame {
                         name: word,
@@ -330,6 +397,25 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         pos: 0,
                         origin: span,
                         ends_with_space,
+                    });
+                    continue;
+                }
+                if allow_aliases
+                    && cmd_pos
+                    && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
+                    && self.view.aliases.fingerprint() != 0
+                    && let Some(expanded) = self.lookup_suffix_alias(word.as_bytes())
+                {
+                    let mut buf = Vec::with_capacity(expanded.len() + 1 + word.len());
+                    buf.extend_from_slice(expanded);
+                    buf.push(b' ');
+                    buf.extend_from_slice(word.as_bytes());
+                    self.frames.push(AliasFrame {
+                        name: word,
+                        buf,
+                        pos: 0,
+                        origin: span,
+                        ends_with_space: false,
                     });
                     continue;
                 }
@@ -344,6 +430,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 span,
                 quoted,
                 alias_allows_next,
+                from_alias,
             });
         }
     }
@@ -376,6 +463,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     span: self.finish_span(mark),
                     quoted: false,
                     alias_allows_next: false,
+                    from_alias: false,
                 });
             };
             if !allow_regex_parens {
@@ -387,6 +475,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
                 if b == b'|' && self.peek_raw_n(1) == Some(b'|') {
@@ -397,6 +486,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
                 if b == b'(' {
@@ -406,6 +496,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
                 if b == b')' {
@@ -415,6 +506,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
                 if b == b';' {
@@ -424,6 +516,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
                 if (b == b'<' || b == b'>')
@@ -437,6 +530,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         span: self.finish_span(mark),
                         quoted: false,
                         alias_allows_next: false,
+                    from_alias: false,
                     });
                 }
             }
@@ -446,6 +540,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 span: self.finish_span(mark),
                 quoted,
                 alias_allows_next: false,
+                    from_alias: false,
             });
         }
     }
@@ -455,6 +550,41 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             return false;
         }
         matches!(self.peek_raw(), Some(b'<' | b'>' | b'=')) && self.peek_raw_n(1) == Some(b'(')
+    }
+
+    fn starts_io_var_brace(&self) -> bool {
+        if self.peek_raw() != Some(b'{') {
+            return false;
+        }
+        let mut i = 1usize;
+        let Some(first) = self.peek_raw_n(i) else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return false;
+        }
+        i += 1;
+        while let Some(c) = self.peek_raw_n(i) {
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                i += 1;
+            } else if c == b'}' {
+                return matches!(self.peek_raw_n(i + 1), Some(b'<' | b'>'));
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn lookup_suffix_alias(&self, word: &[u8]) -> Option<&'view [u8]> {
+        if word.contains(&b'/') || self.frames.iter().any(|f| f.name.as_bytes() == word) {
+            return None;
+        }
+        let dot = word.iter().rposition(|&b| b == b'.')?;
+        if dot == 0 || dot + 1 >= word.len() {
+            return None;
+        }
+        self.view.aliases.lookup_suffix(&word[dot + 1..])
     }
 
     fn lookup_alias(&self, word: &[u8], cmd_pos: bool) -> Option<&'view [u8]> {
@@ -579,4 +709,22 @@ pub(super) fn is_meta(b: u8) -> bool {
 #[inline]
 pub(super) fn is_extglob_prefix(out: &[u8]) -> bool {
     matches!(out.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'))
+}
+
+fn operator_token_bytes(op: &TokenKind) -> Option<&'static [u8]> {
+    match op {
+        TokenKind::Semi => Some(b";"),
+        TokenKind::DoubleSemi => Some(b";;"),
+        TokenKind::SemiAmp => Some(b";&"),
+        TokenKind::SemiPipe => Some(b";|"),
+        TokenKind::DoubleSemiAmp => Some(b";;&"),
+        TokenKind::Amp => Some(b"&"),
+        TokenKind::AmpBang => Some(b"&!"),
+        TokenKind::AmpPipe => Some(b"&|"),
+        TokenKind::AndIf => Some(b"&&"),
+        TokenKind::Pipe => Some(b"|"),
+        TokenKind::OrIf => Some(b"||"),
+        TokenKind::PipeAmp => Some(b"|&"),
+        _ => None,
+    }
 }

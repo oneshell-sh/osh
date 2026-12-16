@@ -18,15 +18,16 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stmt_id: StmtId,
 ) -> Result<ExitStatus, VmError> {
-    let (stages, pipe_stderr, negated) = match unit.stmt(stmt_id).map(|(s, _)| s) {
+    let (stages, pipe_stderr, negated, timed) = match unit.stmt(stmt_id).map(|(s, _)| s) {
         Some(Stmt::Pipeline {
             stages,
             pipe_stderr,
             negated,
-            ..
-        }) => (stages.clone(), pipe_stderr.clone(), *negated),
+            timed,
+        }) => (stages.clone(), pipe_stderr.clone(), *negated, *timed),
         _ => return Err(VmError::Runtime(format!("expected pipeline at {stmt_id}"))),
     };
+    let start_time = timed.then(std::time::Instant::now);
 
     if stages.is_empty() {
         ctx.state.pipestatus.clear();
@@ -36,6 +37,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExitStatus::SUCCESS
         };
         ctx.state.last_status = st;
+        if let Some(t0) = start_time {
+            emit_timefmt_report(ctx, unit, stmt_id, t0.elapsed());
+        }
         return Ok(st);
     }
 
@@ -44,6 +48,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.pipestatus = vec![st];
         let final_st = if negated { negate_status(st) } else { st };
         ctx.state.last_status = final_st;
+        if let Some(t0) = start_time {
+            emit_timefmt_report(ctx, unit, stages[0], t0.elapsed());
+        }
         return Ok(final_st);
     }
 
@@ -90,7 +97,81 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         final_st = negate_status(final_st);
     }
     ctx.state.last_status = final_st;
+    if let Some(t0) = start_time {
+        emit_timefmt_report(ctx, unit, stmt_id, t0.elapsed());
+    }
     Ok(final_st)
+}
+
+fn emit_timefmt_report<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stmt_id: StmtId,
+    elapsed: std::time::Duration,
+) {
+    const DEFAULT_TIMEFMT: &[u8] = b"%J  %U user %S system %P cpu %*E total";
+    let fmt_val = ctx
+        .state
+        .interner
+        .lookup(b"TIMEFMT")
+        .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '));
+    let fmt = fmt_val.as_ref().map_or(DEFAULT_TIMEFMT, SmallBytes::as_bytes);
+    let secs = elapsed.as_secs_f64();
+    let ms = elapsed.as_millis();
+    let us = elapsed.as_micros();
+    let mut out = Vec::with_capacity(fmt.len() + 32);
+    let mut i = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' || i + 1 >= fmt.len() {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mod_ch = match fmt[i] {
+            b'm' | b'u' | b'*' if i + 1 < fmt.len() => {
+                let m = fmt[i];
+                if matches!(fmt[i + 1], b'E' | b'U' | b'S') {
+                    i += 1;
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let spec = fmt[i];
+        i += 1;
+        match (mod_ch, spec) {
+            (None, b'%') => out.push(b'%'),
+            (None, b'E') => out.extend_from_slice(format!("{secs:.2}s").as_bytes()),
+            (Some(b'm'), b'E') => out.extend_from_slice(format!("{ms}ms").as_bytes()),
+            (Some(b'u'), b'E') => out.extend_from_slice(format!("{us}us").as_bytes()),
+            (Some(b'*'), b'E') => out.extend_from_slice(format!("{secs:.3}").as_bytes()),
+            (None, b'U' | b'S') => out.extend_from_slice(b"0.00s"),
+            (Some(b'm'), b'U' | b'S') => out.extend_from_slice(b"0ms"),
+            (Some(b'u'), b'U' | b'S') => out.extend_from_slice(b"0us"),
+            (Some(b'*'), b'U' | b'S') => out.extend_from_slice(b"0.000"),
+            (None, b'P') => out.extend_from_slice(b"0%"),
+            (None, b'J') => {
+                let text = osh_hir::format_zsh_stmt(unit, stmt_id, &ctx.state.interner);
+                out.extend_from_slice(&text);
+            }
+            (None, other) => {
+                out.push(b'%');
+                out.push(other);
+            }
+            (Some(m), other) => {
+                out.push(b'%');
+                out.push(m);
+                out.push(other);
+            }
+        }
+    }
+    out.push(b'\n');
+    let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, &out);
 }
 
 enum PipelineForkFallback {

@@ -133,6 +133,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         let mut out = Vec::new();
         let mut quoted = false;
         let mut has_glob = false;
+        let mut word_brace_depth: usize = 0;
         let mark = self.mark_start();
 
         if self.starts_process_subst() {
@@ -145,6 +146,14 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
 
         while let Some(b) = self.peek_raw() {
             if !in_cond && is_meta(b) {
+                if matches!(b, b'<' | b'>') && self.starts_process_subst() {
+                    let dir = self.bump_raw().expect("checked");
+                    let lp = self.bump_raw().expect("checked");
+                    out.push(dir);
+                    out.push(lp);
+                    self.scan_balanced_parens_shell(&mut out, mark)?;
+                    continue;
+                }
                 if b == b'<' && self.starts_numeric_range_glob() {
                     has_glob = true;
                     while let Some(rb) = self.bump_raw() {
@@ -155,8 +164,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     }
                     continue;
                 }
+                let is_assign_eq = out.last() == Some(&b'=') && super::cond_scan::is_assign_prefix(&out);
                 if b == b'('
-                    && out.last() != Some(&b'=')
+                    && !is_assign_eq
                     && (has_glob
                         || (self.view.options.ksh_glob && is_extglob_prefix(&out))
                         || (!out.is_empty() && self.peek_raw_n(1) != Some(b')')))
@@ -166,6 +176,16 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     continue;
                 }
                 break;
+            }
+            if !in_cond && !self.view.options.ignore_braces && self.brace_depth > 0 {
+                if b == b'{' {
+                    word_brace_depth += 1;
+                } else if b == b'}' {
+                    if word_brace_depth == 0 {
+                        break;
+                    }
+                    word_brace_depth -= 1;
+                }
             }
             if in_cond && matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 break;

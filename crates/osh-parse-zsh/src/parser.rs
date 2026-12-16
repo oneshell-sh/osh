@@ -73,6 +73,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
 
     pub(crate) fn peek(&mut self, cmd_pos: bool) -> Result<&Token, Diagnostic> {
         if self.peeked.is_none() {
+            self.lexer.brace_depth = self.brace_depth;
             self.peeked = Some(self.lexer.next_token(cmd_pos)?);
         }
         Ok(self.peeked.as_ref().expect("just filled"))
@@ -82,7 +83,20 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         if let Some(tok) = self.peeked.take() {
             return Ok(tok);
         }
+        self.lexer.brace_depth = self.brace_depth;
         self.lexer.next_token(cmd_pos)
+    }
+
+    pub(crate) fn next_tok_no_alias(&mut self) -> Result<Token, Diagnostic> {
+        if let Some(tok) = self.peeked.take() {
+            return Ok(tok);
+        }
+        self.lexer.brace_depth = self.brace_depth;
+        self.lexer.next_token_no_alias()
+    }
+
+    pub(crate) fn put_back(&mut self, tok: Token) {
+        self.peeked = Some(tok);
     }
 
     pub(crate) fn has_peeked(&self) -> bool {
@@ -493,6 +507,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         let mut decl_is_local = false;
         let mut decl_is_readonly = false;
         let mut decl_needs_predeclare = false;
+        let mut any_arg_from_alias = false;
         let mut decl_flags_done = false;
         let mut decl_has_non_flag_args = false;
         let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
@@ -509,6 +524,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             match self.peek(cmd_pos)?.kind {
                 TokenKind::Word(_) => {
                     let tok = self.next_tok(cmd_pos)?;
+                    if tok.from_alias {
+                        any_arg_from_alias = true;
+                    }
                     next_alias_cmd_pos = tok.alias_allows_next;
                     let TokenKind::Word(raw) = tok.kind else {
                         unreachable!();
@@ -579,12 +597,18 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         && !args.is_empty()
                         && decl_array_assigns.is_empty() =>
                 {
-                    let _lp = self.next_tok(false)?;
+                    let lp = self.next_tok(false)?;
                     let rp = self.next_tok(false)?;
                     if rp.kind != TokenKind::RParen {
                         return Err(Diagnostic::new(
                             rp.span,
                             "expected ')' after '(' in function definition",
+                        ));
+                    }
+                    if any_arg_from_alias && !lp.from_alias {
+                        return Err(Diagnostic::new(
+                            start_span,
+                            "defining function based on alias",
                         ));
                     }
                     self.skip_newlines()?;

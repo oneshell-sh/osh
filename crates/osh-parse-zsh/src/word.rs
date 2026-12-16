@@ -79,6 +79,28 @@ pub(crate) fn parse_word_no_glob(
     parse_word_expr_mode(raw, span, ctx, WordMode::NoGlob)
 }
 
+fn numeric_range_glob_len(s: &[u8]) -> Option<usize> {
+    if s.first() != Some(&b'<') {
+        return None;
+    }
+    let mut i = 1usize;
+    while s.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if s.get(i) != Some(&b'-') {
+        return None;
+    }
+    i += 1;
+    while s.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if s.get(i) == Some(&b'>') {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
 fn parse_word_expr_mode(
     raw: &[u8],
     span: Span,
@@ -124,6 +146,35 @@ fn parse_word_expr_mode(
     while pos < raw.len() {
         let b = raw[pos];
         match b {
+            b'<' if allow_glob && numeric_range_glob_len(&raw[pos..]).is_some() => {
+                let len = numeric_range_glob_len(&raw[pos..]).expect("checked");
+                lit_buf.extend_from_slice(&raw[pos..pos + len]);
+                saw_glob = true;
+                pos += len;
+            }
+            b'<' | b'>'
+                if allow_tilde_proc
+                    && ctx.view.options.process_subst
+                    && raw.get(pos + 1) == Some(&b'(') =>
+            {
+                flush_lit(&mut lit_buf, default_quoted, &mut parts);
+                let dir = if b == b'<' {
+                    ProcSubstDir::ReadFrom
+                } else {
+                    ProcSubstDir::WriteTo
+                };
+                let end = find_matching_paren_shell(raw, pos + 1)
+                    .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+                let body = parse_nested_stmt(
+                    &raw[pos + 2..end],
+                    ctx.source_id,
+                    ctx.view,
+                    ctx.interner,
+                    ctx.unit,
+                )?;
+                parts.push(WordPart::ProcSubst { dir, body });
+                pos = end + 1;
+            }
             b'\'' => {
                 flush_lit(&mut lit_buf, default_quoted, &mut parts);
                 let (bytes, next) =

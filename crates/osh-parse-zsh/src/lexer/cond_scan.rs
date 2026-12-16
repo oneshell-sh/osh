@@ -5,6 +5,17 @@ use crate::word::case_paren::CaseParenTracker;
 
 use super::Lexer;
 
+pub(super) fn is_assign_prefix(out: &[u8]) -> bool {
+    let base = out.strip_suffix(b"+=").or_else(|| out.strip_suffix(b"="));
+    let Some(lhs) = base else { return false };
+    let name = match lhs.iter().position(|&b| b == b'[') {
+        Some(pos) if lhs.ends_with(b"]") => &lhs[..pos],
+        Some(_) => return false,
+        None => lhs,
+    };
+    super::is_valid_ident(name)
+}
+
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     /// Skips horizontal whitespace and comments without pulling a token.
     pub(crate) fn skip_ws_and_comments(&mut self) {
@@ -164,6 +175,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         let mut out = Vec::new();
         let mut quoted = false;
         let mut paren_depth: usize = 0;
+        let mut last_non_ws_len: usize = 0;
 
         while let Some(b) = self.peek_raw() {
             if paren_depth == 0
@@ -176,10 +188,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'\'' => {
                     quoted = true;
                     self.scan_single_quoted(&mut out, mark)?;
+                    last_non_ws_len = out.len();
                 }
                 b'"' => {
                     quoted = true;
                     self.scan_double_quoted(&mut out, mark)?;
+                    last_non_ws_len = out.len();
                 }
                 b'\\' => {
                     self.bump_raw();
@@ -192,24 +206,41 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     if let Some(esc) = self.bump_raw() {
                         out.push(esc);
                     }
+                    last_non_ws_len = out.len();
                 }
-                b'$' => self.scan_dollar(&mut out, &mut quoted, mark, false)?,
-                b'`' => self.scan_backtick(&mut out, mark)?,
+                b'$' => {
+                    self.scan_dollar(&mut out, &mut quoted, mark, false)?;
+                    last_non_ws_len = out.len();
+                }
+                b'`' => {
+                    self.scan_backtick(&mut out, mark)?;
+                    last_non_ws_len = out.len();
+                }
                 b'[' => {
                     out.push(self.bump_raw().expect("checked"));
                     self.scan_cond_bracket_group(&mut out, mark)?;
+                    last_non_ws_len = out.len();
                 }
                 b'(' => {
                     paren_depth += 1;
                     out.push(self.bump_raw().expect("checked"));
+                    last_non_ws_len = out.len();
                 }
                 b')' if paren_depth > 0 => {
                     paren_depth -= 1;
                     out.push(self.bump_raw().expect("checked"));
+                    last_non_ws_len = out.len();
                 }
-                _ => out.push(self.bump_raw().expect("checked")),
+                b' ' | b'\t' => {
+                    out.push(self.bump_raw().expect("checked"));
+                }
+                _ => {
+                    out.push(self.bump_raw().expect("checked"));
+                    last_non_ws_len = out.len();
+                }
             }
         }
+        out.truncate(last_non_ws_len);
         Ok((SmallBytes::from(out), self.finish_span(mark), quoted))
     }
 

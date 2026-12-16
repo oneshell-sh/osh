@@ -20,7 +20,8 @@ use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
 use crate::vm::step::special::{
-    exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, try_exec_special_simple_cmd,
+    exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, step_select_next,
+    try_exec_special_simple_cmd,
 };
 use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{cleanup_finished_frame, read_try_block_error, set_try_block_error};
@@ -398,11 +399,22 @@ impl ShellVm {
                 if empty_body {
                     state.last_status = ExitStatus::SUCCESS;
                 }
+                let is_select = matches!(
+                    unit.stmt(stmt).map(|(s, _)| s),
+                    Some(Stmt::Loop(LoopStmt::Select { .. }))
+                );
                 let frame = frames.last_mut().expect("active frame");
-                frame.iter_stack.push(IterState::ForIn {
-                    items: expanded,
-                    idx: 0,
-                });
+                if is_select {
+                    frame.iter_stack.push(IterState::Select {
+                        items: expanded,
+                        printed_menu: false,
+                    });
+                } else {
+                    frame.iter_stack.push(IterState::ForIn {
+                        items: expanded,
+                        idx: 0,
+                    });
+                }
                 let new_depth = frame.iter_stack.len();
                 if let Some(lp) = frame.loop_stack.last_mut() {
                     lp.continue_iter_depth = new_depth;
@@ -412,6 +424,11 @@ impl ShellVm {
             Op::ForInNext { var, exit_pc } => {
                 let frame = frames.last_mut().expect("active frame");
                 step_for_in_next(frame, chunk, unit, state, var, exit_pc)?;
+                Ok(ControlFlow::Normal)
+            }
+            Op::SelectNext { var, exit_pc } => {
+                let frame = frames.last_mut().expect("active frame");
+                step_select_next(frame, state, world, var, exit_pc)?;
                 Ok(ControlFlow::Normal)
             }
             Op::RepeatInit { count_word } => {

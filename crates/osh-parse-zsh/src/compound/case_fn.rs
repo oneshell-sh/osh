@@ -203,14 +203,17 @@ impl ZshParser<'_, '_, '_, '_> {
             ));
         }
         let mut names: SmallVec<[WordId; 1]> = SmallVec::new();
-        while let TokenKind::Word(_) = self.peek(false)?.kind {
-            if self.peek(false)?.is_keyword(b"{") || self.peek(false)?.is_keyword(b"{}") {
+        loop {
+            let tok = self.next_tok_no_alias()?;
+            if tok.is_keyword(b"{") || tok.is_keyword(b"{}") {
+                self.put_back(tok);
                 break;
             }
-            let tok = self.next_tok(false)?;
-            if let TokenKind::Word(raw) = tok.kind {
-                names.push(self.alloc_word(raw.as_bytes(), tok.span)?);
-            }
+            let TokenKind::Word(raw) = tok.kind else {
+                self.put_back(tok);
+                break;
+            };
+            names.push(self.alloc_word(raw.as_bytes(), tok.span)?);
             if self.peek(false)?.kind == TokenKind::LParen {
                 let _lp = self.next_tok(false)?;
                 let rp = self.next_tok(false)?;
@@ -277,6 +280,10 @@ impl ZshParser<'_, '_, '_, '_> {
         loop {
             if let Some(r) = self.try_parse_redir()? {
                 redirs.push(r);
+            } else if self.peek(false)?.kind == TokenKind::LParen {
+                let _lp = self.next_tok(false)?;
+                let (raw, span) = self.lexer.scan_word_after_lparen()?;
+                args.push(self.alloc_word(raw.as_bytes(), span)?);
             } else if let TokenKind::Word(_) = self.peek(false)?.kind {
                 if self.brace_depth > 0 && self.peek(false)?.is_keyword(b"}") {
                     break;

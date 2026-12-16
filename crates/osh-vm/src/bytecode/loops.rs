@@ -117,6 +117,7 @@ impl Compiler<'_> {
             | LoopStmt::Select {
                 var, body, redirs, ..
             } => {
+                let is_select = matches!(loop_stmt, LoopStmt::Select { .. });
                 let var = *var;
                 let body = *body;
                 self.with_redirs(redirs, |c| {
@@ -128,7 +129,11 @@ impl Compiler<'_> {
                     });
                     c.emit(Op::ForInInit { var, stmt: stmt_id });
                     let next_pc = c.pc();
-                    let next_idx = c.emit(Op::ForInNext { var, exit_pc: 0 });
+                    let next_idx = if is_select {
+                        c.emit(Op::SelectNext { var, exit_pc: 0 })
+                    } else {
+                        c.emit(Op::ForInNext { var, exit_pc: 0 })
+                    };
                     c.emit(Op::LoopMarkBody);
                     c.compile_sublist(body)?;
                     c.emit(Op::LoopBackedge {
@@ -136,7 +141,11 @@ impl Compiler<'_> {
                         target_pc: next_pc,
                     });
                     let exit_pc = c.pc();
-                    c.ops[next_idx] = Op::ForInNext { var, exit_pc };
+                    c.ops[next_idx] = if is_select {
+                        Op::SelectNext { var, exit_pc }
+                    } else {
+                        Op::ForInNext { var, exit_pc }
+                    };
                     c.ops[enter_idx] = Op::LoopEnter {
                         loop_id,
                         break_pc: exit_pc,

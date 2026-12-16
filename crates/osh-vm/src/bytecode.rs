@@ -134,6 +134,8 @@ pub enum Op {
     ForInInit { var: Symbol, stmt: StmtId },
     /// Advances the top `ForIn` iterator into `var`, or jumps to `exit_pc` when exhausted.
     ForInNext { var: Symbol, exit_pc: u32 },
+    /// Prompts user and advances a `select var in items` iterator, or jumps to `exit_pc` on EOF.
+    SelectNext { var: Symbol, exit_pc: u32 },
     /// Evaluates Zsh `repeat count` and pushes a countdown iterator onto `frame.iter_stack`.
     RepeatInit { count_word: WordId },
     /// Decrements the top `Repeat` countdown, or jumps to `exit_pc` when zero.

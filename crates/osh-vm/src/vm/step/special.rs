@@ -333,6 +333,102 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+/// Prompts on stderr, reads `REPLY` from stdin, and assigns the selected menu item to `var`.
+pub(crate) fn step_select_next<W: OsWorld>(
+    frame: &mut crate::vm::CallFrame,
+    state: &mut ShellState,
+    world: &mut W,
+    var: osh_core::Symbol,
+    exit_pc: u32,
+) -> Result<(), VmError> {
+    let items = match frame.iter_stack.last() {
+        Some(crate::vm::IterState::Select { items, .. }) => items.clone(),
+        _ => {
+            frame.pc = exit_pc as usize;
+            return Ok(());
+        }
+    };
+    if items.is_empty() {
+        frame.pc = exit_pc as usize;
+        return Ok(());
+    }
+    let ps3 = state
+        .interner
+        .lookup(b"PS3")
+        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| val.to_scalar_bytes(b' '))
+        .unwrap_or_else(|| SmallBytes::from_slice(b"?# "));
+
+    loop {
+        let need_menu = match frame.iter_stack.last_mut() {
+            Some(crate::vm::IterState::Select { printed_menu, .. }) => {
+                let need = !*printed_menu;
+                *printed_menu = true;
+                need
+            }
+            _ => false,
+        };
+        if need_menu {
+            let mut menu = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let entry = format!("{}) {}", i + 1, String::from_utf8_lossy(item.as_bytes()));
+                menu.extend_from_slice(entry.as_bytes());
+                menu.push(b'\n');
+            }
+            let _ = write_all_fd(world, Fd::STDERR, &menu);
+        }
+        let _ = write_all_fd(world, Fd::STDERR, ps3.as_bytes());
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        let mut got_any = false;
+        loop {
+            match world.read_fd(Fd::STDIN, &mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    got_any = true;
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                Err(_) => break,
+            }
+        }
+        if !got_any {
+            let _ = write_all_fd(world, Fd::STDERR, b"\n");
+            frame.pc = exit_pc as usize;
+            return Ok(());
+        }
+        let reply_sym = state.intern_str("REPLY");
+        let policy = state.policy.clone();
+        let _ = state.scopes.set_var(
+            reply_sym,
+            osh_state::Value::Scalar(SmallBytes::from(line.clone())),
+            osh_hir::AssignScope::Default,
+            &policy,
+        );
+        let trimmed = std::str::from_utf8(&line).unwrap_or("").trim();
+        if trimmed.is_empty() {
+            if let Some(crate::vm::IterState::Select { printed_menu, .. }) =
+                frame.iter_stack.last_mut()
+            {
+                *printed_menu = false;
+            }
+            continue;
+        }
+        let chosen = trimmed
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|idx| items.get(idx))
+            .cloned()
+            .unwrap_or_default();
+        assign_for_var(state, var, chosen, &policy)?;
+        return Ok(());
+    }
+}
+
 /// Advances the top `ForIn` iterator into `var` (plus any extra Zsh multi-var loop variables).
 pub(crate) fn step_for_in_next(
     frame: &mut crate::vm::CallFrame,

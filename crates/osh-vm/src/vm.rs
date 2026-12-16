@@ -112,6 +112,7 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
 #[derive(Debug)]
 pub(super) enum IterState {
     ForIn { items: Vec<SmallBytes>, idx: usize },
+    Select { items: Vec<SmallBytes>, printed_menu: bool },
     Repeat { remaining: u64 },
 }
 
