@@ -36,6 +36,7 @@
 pub mod abi;
 pub mod backend;
 pub mod lower;
+pub mod osr_rt;
 pub mod slab;
 
 pub use abi::{
@@ -44,6 +45,9 @@ pub use abi::{
 };
 pub use backend::ForgeJitBackend;
 pub use lower::lower_mir_to_forge;
+pub use osr_rt::{
+    OsrOutcome, OsrPatternSlot, default_runtime_helpers, invoke_osr, is_fast_trim_pattern,
+};
 pub use slab::JitSlab;
 
 #[cfg(test)]

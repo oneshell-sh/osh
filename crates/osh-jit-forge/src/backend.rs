@@ -7,6 +7,7 @@ use osh_mir::{MirFuncId, MirFunction};
 
 use crate::abi::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier, RuntimeHelpers};
 use crate::lower::lower_mir_to_forge;
+use crate::osr_rt::default_runtime_helpers;
 use crate::slab::JitSlab;
 
 /// Tier-2 native JIT backend built on `0xtlt/forge` (`forge-ir`, `forge-opt`,
@@ -36,6 +37,17 @@ impl ForgeJitBackend {
     /// `x86_64` and `aarch64`.
     pub fn new() -> Result<Self, JitCompileError> {
         Self::with_helpers(RuntimeHelpers::new())
+    }
+
+    /// Creates a new backend pre-registered with the built-in OSR runtime helpers
+    /// (such as [`crate::RT_TRIM_FAST_SYMBOL`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JitCompileError::UnsupportedTarget`] on architectures other than
+    /// `x86_64` and `aarch64`.
+    pub fn new_with_runtime() -> Result<Self, JitCompileError> {
+        Self::with_helpers(default_runtime_helpers())
     }
 
     /// Creates a new backend targeting the host ISA with the given runtime helper symbols.
