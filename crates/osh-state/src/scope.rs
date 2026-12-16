@@ -206,6 +206,8 @@ enum LookupHit {
     Missing,
 }
 
+pub(crate) type RecycledFrameStorage = (Vec<ScopeCell>, Option<FxHashMap<Symbol, u32>>);
+
 /// Stack of variable scope frames plus a heap-pinned `scope_epoch` counter for JIT guards.
 ///
 /// Storing `scope_epoch` behind `Box<u64>` keeps [`Self::scope_epoch_ptr`] valid across
@@ -218,6 +220,7 @@ pub struct ScopeStack {
     global_positional: Vec<SmallBytes>,
     pub(crate) export_epoch: u64,
     pub(crate) cached_envp: Option<(u64, Arc<[NulFreeBytes]>)>,
+    pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
 }
 
 impl Default for ScopeStack {
@@ -239,6 +242,7 @@ impl ScopeStack {
             global_positional: Vec::new(),
             export_epoch: 0,
             cached_envp: None,
+            frame_storage_pool: Vec::new(),
         }
     }
 

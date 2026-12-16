@@ -230,26 +230,32 @@ impl ShellState {
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_extra_options =
             (!self.extra_options.is_empty()).then(|| self.extra_options.clone());
-        let fn_name = self.interner.try_resolve(name).map(SmallBytes::from_slice);
+        let fn_name = ((name.0 as usize) < self.interner.len())
+            .then(|| self.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
             self.script_name.replace(f.clone())
         } else {
             self.script_name.clone()
         };
-        let saved_arg0 = if self.get_zsh_option("function_argzero").unwrap_or(true)
-            && let Some(f) = fn_name
-        {
+        let function_argzero = self.extra_options.is_empty()
+            || self
+                .extra_options
+                .get(b"functionargzero".as_slice())
+                .copied()
+                .unwrap_or(true);
+        let saved_arg0 = if function_argzero && let Some(f) = fn_name {
             Some(std::mem::replace(&mut self.arg0, f))
         } else {
             None
         };
-        let frame = ScopeFrame::new(ScopeKind::Function {
+        let saved_traps = (!self.traps.is_empty()).then(|| self.traps.clone());
+        let frame = self.scopes.take_recycled_frame(ScopeKind::Function {
             name,
             dialect,
             positional,
             saved_policy: Some(Arc::clone(&self.policy)),
             saved_syntax: Some(self.syntax),
-            saved_traps: Some(self.traps.clone()),
+            saved_traps,
             saved_prompt_subst: self.prompt_subst,
             saved_extra_options,
             saved_arg0,
@@ -262,41 +268,47 @@ impl ShellState {
     /// Pops the current function scope frame and restores saved options/traps if
     /// `LOCAL_OPTIONS` / `LOCAL_TRAPS` is enabled.
     pub fn pop_function_frame(&mut self) -> Option<ScopeFrame> {
-        let popped = self.scopes.pop_frame()?;
+        let mut popped = self.scopes.pop_frame()?;
         if let ScopeKind::Function {
-            ref saved_policy,
+            ref mut saved_policy,
             saved_syntax,
-            ref saved_traps,
+            ref mut saved_traps,
             saved_prompt_subst,
-            ref saved_extra_options,
-            ref saved_arg0,
-            ref saved_script_name,
+            ref mut saved_extra_options,
+            ref mut saved_arg0,
+            ref mut saved_script_name,
             ..
         } = popped.kind
         {
-            self.script_name = saved_script_name.clone();
-            if let Some(prev_arg0) = saved_arg0 {
-                self.arg0 = prev_arg0.clone();
+            self.script_name = saved_script_name.take();
+            if let Some(prev_arg0) = saved_arg0.take() {
+                self.arg0 = prev_arg0;
             }
             let restore_options = self.policy.local_options;
             let restore_traps = self.policy.local_traps;
             if restore_options {
-                if let Some(policy) = saved_policy {
-                    self.policy = Arc::clone(policy);
+                if let Some(policy) = saved_policy.take() {
+                    self.policy = policy;
                 }
                 if let Some(syntax) = saved_syntax {
                     self.syntax = syntax;
                 }
                 self.prompt_subst = saved_prompt_subst;
-                match saved_extra_options {
-                    Some(saved) => self.extra_options = saved.clone(),
+                match saved_extra_options.take() {
+                    Some(saved) => self.extra_options = saved,
                     None => self.extra_options.clear(),
                 }
             }
-            if restore_traps && let Some(traps) = saved_traps {
-                self.traps = traps.clone();
+            if restore_traps {
+                match saved_traps.take() {
+                    Some(traps) => self.traps = traps,
+                    None => self.traps.clear(),
+                }
             }
         }
+        let slots = std::mem::take(&mut popped.slots);
+        let index = popped.index.take();
+        self.scopes.recycle_frame_storage(slots, index);
         Some(popped)
     }
 

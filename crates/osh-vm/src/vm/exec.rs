@@ -122,7 +122,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             && !argv.is_empty()
             && dialect == DialectId::Zsh
             && is_zsh_decl_builtin(argv[0].as_bytes())
-            && !ctx.state.get_zsh_option("globassign").unwrap_or(false)
+            && !ctx
+                .state
+                .extra_options
+                .get(b"globassign".as_slice())
+                .copied()
+                .unwrap_or(false)
         {
             decl_suppress_assign_glob = true;
         }
@@ -147,42 +152,45 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::Done(ExitStatus::SUCCESS));
     }
 
-    let cmd_name = argv[0].clone();
-    let args = &argv[1..];
-
-    // Track `$_` last argument.
-    let sym_underscore = ctx.state.intern_str("_");
+    // Track `$_` last argument without per-command interner lookup or Arc<Policy> clone.
+    let sym_underscore = match ctx.vm.sym_underscore {
+        Some(sym) => sym,
+        None => {
+            let sym = ctx.state.intern_str("_");
+            ctx.vm.sym_underscore = Some(sym);
+            sym
+        }
+    };
     let last_arg = argv.last().cloned().unwrap_or_default();
-    let policy = ctx.state.policy.clone();
     let _ = ctx.state.scopes.set_var(
         sym_underscore,
         Value::Scalar(last_arg),
         AssignScope::Default,
-        &policy,
+        &ctx.state.policy,
     );
 
-    let is_posix_special = dialect == DialectId::Posix
-        && ctx
-            .builtins
-            .is_special_builtin(cmd_name.as_bytes(), dialect);
-    let mut func_entry = if is_posix_special {
+    let is_posix_special =
+        dialect == DialectId::Posix && ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect);
+    let mut func_target = if is_posix_special {
         None
     } else {
         ctx.state
             .interner
-            .lookup(cmd_name.as_bytes())
-            .and_then(|sym| ctx.state.functions.get(sym).cloned())
+            .lookup(argv[0].as_bytes())
+            .and_then(|sym| ctx.state.functions.get(sym))
+            .map(|e| (e.id, e.name, e.dialect, Arc::clone(&e.hir)))
     };
 
     // 2b. Lazy `$fpath` autoload dispatch (`autoload -Uz`).
-    if func_entry.is_none()
+    if func_target.is_none()
         && !is_posix_special
-        && let Some(sym) = ctx.state.interner.lookup(cmd_name.as_bytes())
+        && let Some(sym) = ctx.state.interner.lookup(argv[0].as_bytes())
         && let Some(spec) = ctx.state.autoloads.get(sym).copied()
     {
+        let cmd_name = argv[0].clone();
         match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), spec)? {
             AutoloadOutcome::Loaded(entry) => {
-                func_entry = Some(entry);
+                func_target = Some((entry.id, entry.name, entry.dialect, Arc::clone(&entry.hir)));
             }
             AutoloadOutcome::Returned(st) => {
                 ctx.state.last_status = st;
@@ -214,7 +222,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
-    if let Some(entry) = func_entry {
+    if let Some((func_id, func_name, func_dialect, hir)) = func_target {
         let has_temp_env = !cmd.assigns.is_empty();
         if has_temp_env {
             ctx.state
@@ -226,21 +234,21 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(err);
             }
         }
-        let func_sym = entry.name;
-        let _ = ctx.state.functions_mut().record_call(func_sym);
+        let _ = ctx.state.functions_mut().record_call(func_name);
+        argv.remove(0);
         return Ok(SimpleOutcome::PushFunctionCall {
-            func_id: entry.id,
-            func_name: func_sym,
-            func_dialect: entry.dialect,
-            hir: Arc::clone(&entry.hir),
-            args: args.to_vec(),
+            func_id,
+            func_name,
+            func_dialect,
+            hir,
+            args: argv,
             saved_redirs,
             has_temp_env,
         });
     }
 
     // 5. Builtin dispatch.
-    if ctx.builtins.is_builtin(cmd_name.as_bytes(), dialect) {
+    if ctx.builtins.is_builtin(argv[0].as_bytes(), dialect) {
         let temp_env = !cmd.assigns.is_empty() && !is_posix_special;
         if temp_env {
             ctx.state
@@ -249,13 +257,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         let assign_res = apply_assignments(ctx, unit, &cmd.assigns, temp_env);
         let run_res = match assign_res {
-            Ok(()) => {
-                ctx.builtins
-                    .run_builtin(cmd_name.as_bytes(), args, ctx.state, ctx.world, ctx.host)
-            }
+            Ok(()) => ctx.builtins.run_builtin(
+                argv[0].as_bytes(),
+                &argv[1..],
+                ctx.state,
+                ctx.world,
+                ctx.host,
+            ),
             Err(err) => Err(err),
         };
-        if is_env_mutating_builtin(cmd_name.as_bytes()) {
+        if is_env_mutating_builtin(argv[0].as_bytes()) {
             ctx.state.scopes.invalidate_env_cache();
         }
         if temp_env {

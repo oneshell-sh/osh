@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use osh_core::{ExitStatus, Fd, Pid, SmallBytes};
+use osh_core::{ExitStatus, Fd, Pid, SmallBytes, Symbol};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
 use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
@@ -199,10 +199,12 @@ pub struct ShellVm {
     jit: Option<Box<dyn JitBackend>>,
     pub(crate) jit_enabled: bool,
     chunk_cache: FxHashMap<u64, Arc<BytecodeChunk>>,
+    last_func_chunk: Option<(u64, Arc<BytecodeChunk>)>,
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
+    pub(crate) sym_underscore: Option<Symbol>,
     rng_state: u64,
     start_instant: Instant,
 }
@@ -234,10 +236,12 @@ impl ShellVm {
             jit,
             jit_enabled,
             chunk_cache: FxHashMap::default(),
+            last_func_chunk: None,
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
+            sym_underscore: None,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -251,10 +255,12 @@ impl ShellVm {
             jit: None,
             jit_enabled,
             chunk_cache: FxHashMap::default(),
+            last_func_chunk: None,
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
+            sym_underscore: None,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -422,11 +428,18 @@ impl ShellVm {
         func_id: u64,
         hir: &Arc<HirUnit>,
     ) -> Result<Arc<BytecodeChunk>, VmError> {
+        if let Some((cached_id, ref chunk)) = self.last_func_chunk
+            && cached_id == func_id
+        {
+            return Ok(Arc::clone(chunk));
+        }
         if let Some(chunk) = self.chunk_cache.get(&func_id) {
+            self.last_func_chunk = Some((func_id, Arc::clone(chunk)));
             return Ok(Arc::clone(chunk));
         }
         let compiled = compile_hir_with_id(Arc::clone(hir), Some(func_id))?;
         self.chunk_cache.insert(func_id, Arc::clone(&compiled));
+        self.last_func_chunk = Some((func_id, Arc::clone(&compiled)));
         Ok(compiled)
     }
 
@@ -439,6 +452,7 @@ impl ShellVm {
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
         let mut frames: Vec<CallFrame> = Vec::with_capacity(16);
+        let mut cur_chunk = Arc::clone(&root_chunk);
         frames.push(CallFrame::new_root(root_chunk));
 
         loop {
@@ -452,10 +466,13 @@ impl ShellVm {
             }
 
             let op = frame.chunk.ops[frame.pc];
-            let chunk = Arc::clone(&frame.chunk);
+            if !Arc::ptr_eq(&cur_chunk, &frame.chunk) {
+                cur_chunk = Arc::clone(&frame.chunk);
+            }
             frame.pc += 1;
 
-            let step_res = self.execute_op(&mut frames, &chunk, op, state, world, builtins, host);
+            let step_res =
+                self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
 
             match step_res {
                 Ok(ControlFlow::Normal) => {}

@@ -4,12 +4,50 @@ use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SmallBytes, S
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
-use crate::scope::{GLOBAL_FRAME_IDX, ScopeCell, ScopeStack, StateError, VarSlot};
+use crate::scope::{
+    GLOBAL_FRAME_IDX, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError, VarSlot,
+};
 use crate::value::{
     Value, VarFlags, dedup_small_bytes_in_place, join_small_bytes, split_small_bytes,
 };
 
 impl ScopeStack {
+    /// Maximum number of recycled frame slot buffers retained in [`ScopeStack::frame_storage_pool`].
+    const MAX_FRAME_POOL: usize = 16;
+
+    /// Builds a [`ScopeFrame`] reusing a pooled slot buffer when available.
+    #[must_use]
+    pub(crate) fn take_recycled_frame(&mut self, kind: ScopeKind) -> ScopeFrame {
+        if let Some((slots, index)) = self.frame_storage_pool.pop() {
+            ScopeFrame {
+                kind,
+                slots,
+                index,
+                touched_export: false,
+            }
+        } else {
+            ScopeFrame::new(kind)
+        }
+    }
+
+    /// Returns a popped frame's slot buffers to the reuse pool, preserving heap capacities.
+    pub(crate) fn recycle_frame_storage(
+        &mut self,
+        mut slots: Vec<ScopeCell>,
+        mut index: Option<FxHashMap<Symbol, u32>>,
+    ) {
+        if self.frame_storage_pool.len() >= Self::MAX_FRAME_POOL
+            || (slots.capacity() == 0 && index.is_none())
+        {
+            return;
+        }
+        slots.clear();
+        if let Some(ref mut map) = index {
+            map.clear();
+        }
+        self.frame_storage_pool.push((slots, index));
+    }
+
     pub(crate) fn mark_export_change(&mut self, frame_idx: usize) {
         self.frames[frame_idx].touched_export = true;
         self.invalidate_env_cache();
