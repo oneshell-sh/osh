@@ -1,5 +1,10 @@
 //! I/O builtins: `echo`, `print`, `printf`, and `read`.
 
+#[path = "read.rs"]
+mod read;
+
+pub(crate) use read::builtin_read;
+
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
@@ -7,7 +12,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError, expand_prompt};
 
-use crate::io_columns::{format_print_columns, get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
+use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
 use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
@@ -73,7 +78,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut raw = false;
     let mut no_newline = false;
@@ -91,7 +96,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut out_fd = Fd::STDOUT;
     let mut printf_fmt: Option<SmallBytes> = None;
     let mut target_var: Option<SmallBytes> = None;
-    let mut to_buffer = false;
+    let mut to_buffer_stack = false;
+    let mut to_history = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -124,7 +130,8 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 b'i' => sort_ci = true,
                 b'm' => filter_match = true,
                 b'D' => dir_replace = true,
-                b'z' | b's' => to_buffer = true,
+                b'z' => to_buffer_stack = true,
+                b's' => to_history = true,
                 b'u' => {
                     let fd_bytes = if ci + 1 < bytes.len() {
                         &bytes[ci + 1..]
@@ -221,7 +228,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
         idx += if consumed_next { 2 } else { 1 };
     }
 
-    if to_buffer {
+    if to_history {
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -293,7 +300,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
         pf_args.push(fmt_val);
         for arg in items {
             if prompt_expand {
-                pf_args.push(expand_prompt(arg.as_bytes(), state, world));
+                pf_args.push(expand_print_prompt(arg.as_bytes(), state, world, host)?);
             } else {
                 pf_args.push(arg);
             }
@@ -321,7 +328,9 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 stopped = true;
             }
             if prompt_expand {
-                expanded = expand_prompt(&expanded, state, world).as_bytes().to_vec();
+                expanded = expand_print_prompt(&expanded, state, world, host)?
+                    .as_bytes()
+                    .to_vec();
             }
             rendered.push(expanded);
             if stopped {
@@ -340,7 +349,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 expanded.extend_from_slice(item.as_bytes());
             } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
                 if prompt_expand {
-                    let p = expand_prompt(&expanded, state, world);
+                    let p = expand_print_prompt(&expanded, state, world, host)?;
                     out.extend_from_slice(p.as_bytes());
                 } else {
                     out.extend_from_slice(&expanded);
@@ -349,7 +358,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 break;
             }
             if prompt_expand {
-                let p = expand_prompt(&expanded, state, world);
+                let p = expand_print_prompt(&expanded, state, world, host)?;
                 expanded = p.as_bytes().to_vec();
             }
             if let Some((tab_stop, all_tabs)) = tab_expand
@@ -360,6 +369,11 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 out.extend_from_slice(&expanded);
             }
         }
+    }
+
+    if to_buffer_stack {
+        state.buffer_stack.push(SmallBytes::from(out));
+        return Ok(ExitStatus::SUCCESS);
     }
 
     if !no_newline && !stopped {
@@ -401,260 +415,74 @@ pub(crate) fn builtin_printf<W: OsWorld>(
     run_printf(args, state, world, Fd::STDOUT)
 }
 
-/// `read [-r] [-p] [-k [n]] [-d delim] [-A arr] [-u fd] [names...]`
-pub(crate) fn builtin_read<W: OsWorld>(
-    args: &[SmallBytes],
+fn expand_print_prompt<W: OsWorld>(
+    input: &[u8],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    let mut raw = false;
-    let mut read_chars: Option<usize> = None;
-    let mut delim: u8 = b'\n';
-    let mut array_mode = false;
-    let mut in_fd = Fd::STDIN;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let bytes = args[idx].as_bytes();
-        if bytes == b"--" || bytes == b"-" {
-            idx += 1;
-            break;
-        }
-        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1].is_ascii_digit() {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < bytes.len() {
-            match bytes[ci] {
-                b'r' => raw = true,
-                b'A' => array_mode = true,
-                b'p' | b's' | b'e' | b'E' => {}
-                b'k' => {
-                    if ci + 1 < bytes.len() {
-                        read_chars = parse_int_arg(&bytes[ci + 1..]).map(|n| n.max(0) as usize);
-                        break;
-                    } else if let Some(next) = args.get(idx + 1)
-                        && let Some(n) = parse_int_arg(next.as_bytes())
-                    {
-                        read_chars = Some(n.max(0) as usize);
-                        consumed_next = true;
-                        break;
-                    } else {
-                        read_chars = Some(1);
-                    }
-                }
-                b'd' => {
-                    let dbytes = if ci + 1 < bytes.len() {
-                        &bytes[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        write_stderr(world, "read", "option requires an argument: -d");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    delim = dbytes.first().copied().unwrap_or(0);
-                    break;
-                }
-                b'u' => {
-                    let fd_bytes = if ci + 1 < bytes.len() {
-                        &bytes[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        write_stderr(world, "read", "option requires an argument: -u");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    let Some(fd_val) = parse_int_arg(fd_bytes)
-                        .and_then(|n| i32::try_from(n).ok())
-                        .and_then(|n| Fd::new(n).ok())
-                    else {
-                        write_stderr(world, "read", "bad file descriptor");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    in_fd = fd_val;
-                    break;
-                }
-                b't' => {
-                    if ci + 1 == bytes.len()
-                        && let Some(next) = args.get(idx + 1)
-                        && parse_int_arg(next.as_bytes()).is_some()
-                    {
-                        consumed_next = true;
-                    }
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "read",
-                        &format!("bad option: {}", String::from_utf8_lossy(bytes)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
+    host: &mut dyn EvalHost<W>,
+) -> Result<SmallBytes, VmError> {
+    let mut cur = input.to_vec();
+    if state.prompt_subst {
+        let mut script = Vec::with_capacity(cur.len() + 48);
+        script.extend_from_slice(b"builtin print -rn -v __osh_psubst_tmp -- \"");
+        for &b in &cur {
+            if b == b'"' {
+                script.push(b'\\');
             }
-            ci += 1;
+            script.push(b);
         }
-        idx += if consumed_next { 2 } else { 1 };
-    }
-
-    let var_specs = &args[idx..];
-    let mut var_names: Vec<&[u8]> = Vec::with_capacity(var_specs.len());
-    for (pos, spec) in var_specs.iter().enumerate() {
-        let b = spec.as_bytes();
-        if pos == 0
-            && let Some(qpos) = b.iter().position(|&c| c == b'?')
+        script.push(b'"');
+        let dialect = state.policy.dialect;
+        let sym = state.intern_str("__osh_psubst_tmp");
+        let saved = state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .and_then(|s| s.value.clone());
+        let eval_res = host.eval_bytes(state, world, dialect, &script);
+        let expanded = state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' ').as_bytes().to_vec());
+        match saved {
+            Some(prev) => {
+                let policy = state.policy.clone();
+                let _ = state
+                    .scopes
+                    .set_var(sym, prev, AssignScope::Default, &policy);
+            }
+            None => {
+                let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+            }
+        }
+        if eval_res.is_ok()
+            && let Some(val) = expanded
         {
-            if state.interactive {
-                let _ = write_all_fd(world, Fd::STDERR, &b[qpos + 1..]);
-            }
-            var_names.push(&b[..qpos]);
-        } else {
-            var_names.push(b);
+            cur = val;
         }
     }
-
-    let (line, hit_eof) = if let Some(count) = read_chars {
-        read_n_bytes(world, in_fd, count)?
-    } else {
-        read_until_delim(world, in_fd, delim, raw)?
-    };
-
-    let policy = state.policy.clone();
-
-    if array_mode {
-        let target = var_names.first().copied().unwrap_or(b"reply");
-        if !is_valid_ident(target) {
-            write_stderr(world, "read", "invalid identifier");
-            return Ok(ExitStatus::FAILURE);
-        }
-        let ifs = get_ifs(state);
-        let fields = split_ifs_all(&line, &ifs);
-        let sym = state.intern(target);
-        state.scopes.set_var(
-            sym,
-            Value::DenseArray(fields),
-            AssignScope::Default,
-            &policy,
-        )?;
-        return Ok(if hit_eof {
-            ExitStatus::FAILURE
-        } else {
-            ExitStatus::SUCCESS
-        });
-    }
-
-    if var_names.is_empty() {
-        let sym = state.intern_str("REPLY");
-        state.scopes.set_var(
-            sym,
-            Value::Scalar(SmallBytes::from(line)),
-            AssignScope::Default,
-            &policy,
-        )?;
-        return Ok(if hit_eof {
-            ExitStatus::FAILURE
-        } else {
-            ExitStatus::SUCCESS
-        });
-    }
-
-    if var_names.len() == 1 {
-        let name = var_names[0];
-        if !is_valid_ident(name) {
-            write_stderr(world, "read", "invalid identifier");
-            return Ok(ExitStatus::FAILURE);
-        }
-        let ifs = get_ifs(state);
-        let trimmed = trim_ifs_ws(&line, ifs.as_bytes());
-        let sym = state.intern(name);
-        state.scopes.set_var(
-            sym,
-            Value::Scalar(SmallBytes::from_slice(trimmed)),
-            AssignScope::Default,
-            &policy,
-        )?;
-    } else {
-        let ifs = get_ifs(state);
-        let parts = split_ifs_n(&line, &ifs, var_names.len());
-        for (idx_v, &name) in var_names.iter().enumerate() {
-            if !is_valid_ident(name) {
-                write_stderr(world, "read", "invalid identifier");
-                return Ok(ExitStatus::FAILURE);
-            }
-            let val = parts.get(idx_v).cloned().unwrap_or_default();
-            let sym = state.intern(name);
-            state
-                .scopes
-                .set_var(sym, Value::Scalar(val), AssignScope::Default, &policy)?;
-        }
-    }
-
-    Ok(if hit_eof {
-        ExitStatus::FAILURE
-    } else {
-        ExitStatus::SUCCESS
-    })
-}
-
-fn read_n_bytes<W: OsWorld>(
-    world: &mut W,
-    fd: Fd,
-    count: usize,
-) -> Result<(Vec<u8>, bool), VmError> {
-    let mut out = Vec::with_capacity(count);
-    let mut byte = [0u8; 1];
-    for _ in 0..count {
-        loop {
-            match world.read_fd(fd, &mut byte) {
-                Ok(0) => return Ok((out, true)),
-                Ok(_) => {
-                    out.push(byte[0]);
-                    break;
+    if state.extra_option("promptbang", false) {
+        let hist_num = state.history.len().to_string();
+        let mut out = Vec::with_capacity(cur.len());
+        let mut i = 0;
+        while i < cur.len() {
+            if cur[i] == b'!' {
+                if cur.get(i + 1) == Some(&b'!') {
+                    out.push(b'!');
+                    i += 2;
+                } else {
+                    out.extend_from_slice(hist_num.as_bytes());
+                    i += 1;
                 }
-                Err(e) if e.is_interrupted() => continue,
-                Err(e) => return Err(VmError::Sys(e)),
+            } else {
+                out.push(cur[i]);
+                i += 1;
             }
         }
+        cur = out;
     }
-    Ok((out, false))
-}
-
-fn read_until_delim<W: OsWorld>(
-    world: &mut W,
-    fd: Fd,
-    delim: u8,
-    raw: bool,
-) -> Result<(Vec<u8>, bool), VmError> {
-    let mut out = Vec::new();
-    let mut byte = [0u8; 1];
-    let mut escaped = false;
-    loop {
-        match world.read_fd(fd, &mut byte) {
-            Ok(0) => return Ok((out, true)),
-            Ok(_) => {
-                let b = byte[0];
-                if escaped {
-                    escaped = false;
-                    if b != b'\n' {
-                        out.push(b);
-                    }
-                    continue;
-                }
-                if !raw && b == b'\\' {
-                    escaped = true;
-                    continue;
-                }
-                if b == delim {
-                    return Ok((out, false));
-                }
-                out.push(b);
-            }
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => return Err(VmError::Sys(e)),
-        }
+    if state.extra_option("promptpercent", true) {
+        return Ok(expand_prompt(&cur, state, world));
     }
+    Ok(SmallBytes::from(cur))
 }

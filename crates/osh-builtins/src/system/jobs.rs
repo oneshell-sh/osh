@@ -1,7 +1,7 @@
 //! Job control, signal, `autoload`, and `zmodload` builtins.
 
 use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
-use osh_state::{JobState, ModuleState, ShellState};
+use osh_state::{JobState, ModuleState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
@@ -298,7 +298,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
         write_stderr(world, "kill", "not enough arguments");
@@ -356,7 +356,12 @@ pub(crate) fn builtin_kill<W: OsWorld>(
         }
     }
 
-    let mut status = ExitStatus::SUCCESS;
+    if idx >= args.len() {
+        write_stderr(world, "kill", "not enough arguments");
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let mut errors: u32 = 0;
     for arg in &args[idx..] {
         let s = String::from_utf8_lossy(arg.as_bytes());
         let target = if let Some(job_spec) = s.strip_prefix('%') {
@@ -369,7 +374,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
                 Some(entry) => KillTarget::Pgid(entry.pgid),
                 None => {
                     write_stderr(world, "kill", &format!("no such job: {s}"));
-                    status = ExitStatus::FAILURE;
+                    errors = errors.saturating_add(1);
                     continue;
                 }
             }
@@ -381,15 +386,30 @@ pub(crate) fn builtin_kill<W: OsWorld>(
             }
         } else {
             write_stderr(world, "kill", &format!("illegal pid: {s}"));
-            status = ExitStatus::FAILURE;
+            errors = errors.saturating_add(1);
             continue;
         };
         if let Err(err) = world.send_signal(target, sig) {
             write_stderr(world, "kill", &err.to_string());
-            status = ExitStatus::FAILURE;
+            errors = errors.saturating_add(1);
+            continue;
+        }
+        let pending = world.take_pending_signals();
+        if !pending.is_empty() {
+            for pending_sig in pending {
+                if let Some(TrapAction::Run { source, dialect }) =
+                    state.traps.get(TrapTrigger::Signal(pending_sig)).cloned()
+                {
+                    let _ = host.eval_bytes(state, world, dialect, source.as_bytes())?;
+                }
+            }
         }
     }
-    Ok(status)
+    Ok(if errors == 0 {
+        ExitStatus::SUCCESS
+    } else {
+        ExitStatus(errors.min(255) as i32)
+    })
 }
 
 /// `autoload [-UzkXqw] [+X] [func ...]`

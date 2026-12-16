@@ -167,7 +167,15 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     let dialect = state.policy.dialect;
-    host.eval_bytes(state, world, dialect, &joined)
+    match host.eval_bytes(state, world, dialect, &joined) {
+        Ok(status) => Ok(status),
+        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => Err(err),
+        Err(VmError::Runtime(msg) | VmError::SyntaxError(msg)) => {
+            write_stderr(world, "eval", &msg);
+            Ok(ExitStatus::FAILURE)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// `. file [args...]` (searches `$PATH` first unless path contains `/`, then current dir).

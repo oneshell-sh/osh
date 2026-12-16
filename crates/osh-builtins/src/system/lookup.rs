@@ -1,5 +1,7 @@
-//! Command lookup, dispatch, and PATH hash builtins:
-//! `command`, `builtin`, `exec`, `whence`, `type`, `which`, `hash`, `rehash`, `unhash`.
+//! Command lookup and dispatch builtins:
+//! `command`, `builtin`, `exec`, `whence`, `type`, `which`.
+
+use std::path::{Component, Path, PathBuf};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
@@ -8,7 +10,9 @@ use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::registry::{dispatch_builtin, is_known_builtin};
-use crate::util::{resolve_all_path_execs, resolve_path_exec, write_all_fd, write_stderr};
+use crate::util::{
+    quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd, write_stderr,
+};
 
 /// Sorted table of Zsh 5.9.2 reserved words for `whence` / `type`.
 const RESERVED_WORDS: &[&[u8]] = &[
@@ -96,7 +100,9 @@ pub(crate) fn builtin_command<W: OsWorld>(
     }
 
     let cmd = rest[0].as_bytes();
-    if state.policy.dialect != DialectId::Zsh && is_known_builtin(cmd) {
+    if (state.policy.dialect != DialectId::Zsh || state.extra_option("posixbuiltins", false))
+        && is_known_builtin(cmd)
+    {
         return dispatch_builtin(cmd, &rest[1..], state, world, host);
     }
     spawn_external_direct(rest, path_override, state, world)
@@ -209,12 +215,43 @@ pub(crate) fn builtin_exec<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let idx = usize::from(args.first().is_some_and(|a| a.as_bytes() == b"--"));
     let rest = &args[idx..];
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
+    }
+    if state.extra_option("restricted", false) {
+        write_stderr(
+            world,
+            "exec",
+            &format!(
+                "{}: restricted",
+                String::from_utf8_lossy(rest[0].as_bytes())
+            ),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
+    let cmd = rest[0].as_bytes();
+    if state.policy.dialect == DialectId::Zsh
+        && !state.extra_option("posixbuiltins", false)
+        && state
+            .interner
+            .lookup(cmd)
+            .is_some_and(|sym| state.functions.contains(sym))
+    {
+        let mut script = Vec::new();
+        for (pos, arg) in rest.iter().enumerate() {
+            if pos > 0 {
+                script.push(b' ');
+            }
+            script.extend_from_slice(&quote_zsh_minimal(arg.as_bytes()));
+        }
+        let dialect = state.policy.dialect;
+        let status = host.eval_bytes(state, world, dialect, &script)?;
+        state.last_status = status;
+        return Err(VmError::Exit(status));
     }
     let status = spawn_external_direct(rest, None, state, world)?;
     state.last_status = status;
@@ -311,6 +348,8 @@ fn run_whence<W: OsWorld>(
     let mut all = false;
     let mut show_func = false;
     let mut pattern_mode = false;
+    let mut resolve_symlink_final = false;
+    let mut resolve_symlink_chain = false;
     let mut idx = 0usize;
 
     let mut tab_spaces: Option<usize> = None;
@@ -335,7 +374,8 @@ fn run_whence<W: OsWorld>(
                 b'f' => show_func = true,
                 b'm' => pattern_mode = true,
                 b'c' => csh = true,
-                b's' | b'S' => {}
+                b's' => resolve_symlink_final = true,
+                b'S' => resolve_symlink_chain = true,
                 b'x' => {
                     let num_bytes = if ci + 1 < b.len() {
                         &b[ci + 1..]
@@ -501,15 +541,29 @@ fn run_whence<W: OsWorld>(
                 .collect()
         };
         for p in paths {
+            let symlink_suffix = if resolve_symlink_chain || resolve_symlink_final {
+                match format_symlink_chain(p.as_bytes(), resolve_symlink_chain) {
+                    Some(suffix) => suffix,
+                    None => {
+                        status = ExitStatus::FAILURE;
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             found = true;
             if kind_only {
                 out.extend_from_slice(format!("{name_s}: command\n").as_bytes());
             } else if verbose {
                 out.extend_from_slice(
-                    format!("{name_s} is {}\n", String::from_utf8_lossy(p.as_bytes())).as_bytes(),
+                    format!("{name_s} is {}", String::from_utf8_lossy(p.as_bytes())).as_bytes(),
                 );
+                out.extend_from_slice(&symlink_suffix);
+                out.push(b'\n');
             } else {
                 out.extend_from_slice(p.as_bytes());
+                out.extend_from_slice(&symlink_suffix);
                 out.push(b'\n');
             }
         }
@@ -528,90 +582,56 @@ fn run_whence<W: OsWorld>(
     Ok(status)
 }
 
-/// `hash [-rf] [name=path ...]`
-pub(crate) fn builtin_hash<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
-    let mut cleared = false;
-    while idx < args.len() {
-        match args[idx].as_bytes() {
-            b"-r" | b"-f" => {
-                state.path_cache.clear();
-                cleared = true;
-                idx += 1;
+fn format_symlink_chain(start: &[u8], full_chain: bool) -> Option<Vec<u8>> {
+    let start_str = std::str::from_utf8(start).ok()?;
+    let mut cur = PathBuf::from(start_str);
+    let mut hops: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<PathBuf> = vec![cur.clone()];
+    for _ in 0..40 {
+        match std::fs::read_link(&cur) {
+            Ok(target) => {
+                let next = if target.is_absolute() {
+                    normalize_fs_path(&target)
+                } else {
+                    let parent = cur.parent().unwrap_or_else(|| Path::new("/"));
+                    normalize_fs_path(&parent.join(target))
+                };
+                if seen.contains(&next) {
+                    return None;
+                }
+                seen.push(next.clone());
+                hops.push(next.clone());
+                cur = next;
             }
-            b"--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
+            Err(_) => break,
         }
     }
-    if idx >= args.len() {
-        if cleared {
-            return Ok(ExitStatus::SUCCESS);
-        }
-        let mut items: Vec<(&[u8], &[u8])> = state
-            .path_cache
-            .iter()
-            .filter_map(|(&sym, path)| {
-                let n = state.interner.try_resolve(sym)?;
-                Some((n, path.as_bytes()))
-            })
-            .collect();
-        items.sort_unstable_by_key(|(k, _)| *k);
-        let mut out = Vec::new();
-        for (k, v) in items {
-            out.extend_from_slice(k);
-            out.push(b'=');
-            out.extend_from_slice(v);
-            out.push(b'\n');
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
-        return Ok(ExitStatus::SUCCESS);
+    if hops.is_empty() {
+        return Some(Vec::new());
     }
-
-    for arg in &args[idx..] {
-        let b = arg.as_bytes();
-        if let Some(eq) = b.iter().position(|&c| c == b'=') {
-            let sym = state.intern(&b[..eq]);
-            if let Ok(nfb) = NulFreeBytes::new(&b[eq + 1..]) {
-                state.path_cache.insert(sym, nfb);
-            }
-        } else if let Some(path) = resolve_path_exec(state, world, b, None) {
-            let sym = state.intern(b);
-            state.path_cache.insert(sym, path);
+    let mut out = Vec::new();
+    if full_chain {
+        for hop in hops {
+            out.extend_from_slice(b" -> ");
+            out.extend_from_slice(hop.to_string_lossy().as_bytes());
         }
+    } else if let Some(last) = hops.last() {
+        out.extend_from_slice(b" -> ");
+        out.extend_from_slice(last.to_string_lossy().as_bytes());
     }
-    Ok(ExitStatus::SUCCESS)
+    Some(out)
 }
 
-/// `rehash`
-pub(crate) fn builtin_rehash<W: OsWorld>(
-    _args: &[SmallBytes],
-    state: &mut ShellState,
-    _world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    state.path_cache.clear();
-    Ok(ExitStatus::SUCCESS)
-}
-
-/// `unhash name ...`
-pub(crate) fn builtin_unhash<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    _world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    for arg in args {
-        if let Some(sym) = state.interner.lookup(arg.as_bytes()) {
-            state.path_cache.remove(&sym);
+fn normalize_fs_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
         }
     }
-    Ok(ExitStatus::SUCCESS)
+    out
 }

@@ -2,16 +2,17 @@
 //! plus re-exports for command lookup, jobs, signals, `autoload`, and `zmodload`.
 
 pub(crate) mod autoload_cmd;
+mod hash_cmd;
 mod jobs;
 mod lookup;
 
 pub(crate) use autoload_cmd::builtin_autoload;
+pub(crate) use hash_cmd::{builtin_hash, builtin_rehash, builtin_unhash};
 #[cfg(test)]
 pub(crate) use jobs::KNOWN_ZSH_MODULES;
 pub(crate) use jobs::{builtin_jobs, builtin_kill, builtin_wait, builtin_zmodload};
 pub(crate) use lookup::{
-    builtin_builtin, builtin_command, builtin_exec, builtin_hash, builtin_rehash, builtin_type,
-    builtin_unhash, builtin_whence, builtin_which,
+    builtin_builtin, builtin_command, builtin_exec, builtin_type, builtin_whence, builtin_which,
 };
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
@@ -20,7 +21,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{get_var_scalar, write_all_fd, write_stderr};
+use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_stderr};
 
 #[derive(Copy, Clone, Default)]
 struct CdOpts {
@@ -37,7 +38,14 @@ pub(crate) fn builtin_cd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut opts = CdOpts::default();
+    if state.extra_option("restricted", false) {
+        write_stderr(world, "cd", "restricted");
+        return Ok(ExitStatus::FAILURE);
+    }
+    let mut opts = CdOpts {
+        physical: state.extra_option("chaselinks", false),
+        ..CdOpts::default()
+    };
     let mut idx = 0usize;
     while idx < args.len() {
         let b = args[idx].as_bytes();
@@ -109,7 +117,18 @@ pub(crate) fn builtin_cd<W: OsWorld>(
         }
     };
 
-    change_directory(&target, opts, state, world, host)
+    let status = change_directory(&target, opts, state, world, host)?;
+    if status.is_success() && state.extra_option("autopushd", false) {
+        push_dir_stack(state, current_pwd);
+    }
+    Ok(status)
+}
+
+fn push_dir_stack(state: &mut ShellState, dir: SmallBytes) {
+    if state.extra_option("pushdignoredups", false) {
+        state.dir_stack.retain(|d| d != &dir);
+    }
+    state.dir_stack.push(dir);
 }
 
 fn change_directory<W: OsWorld>(
@@ -120,7 +139,11 @@ fn change_directory<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let old_pwd = current_logical_pwd(state, world);
-    let logical_candidate = normalize_logical_path(old_pwd.as_bytes(), target.as_bytes());
+    let mut resolved_target = target.clone();
+    let chase_dots = state.extra_option("chasedots", false)
+        && target.as_bytes().split(|&b| b == b'/').any(|c| c == b"..");
+    let physical = opts.physical || chase_dots;
+    let logical_candidate = normalize_logical_path(old_pwd.as_bytes(), resolved_target.as_bytes());
     if opts.no_symlinks && path_has_symlink(world, logical_candidate.as_bytes()) {
         write_stderr(
             world,
@@ -132,8 +155,8 @@ fn change_directory<W: OsWorld>(
         );
         return Ok(ExitStatus::FAILURE);
     }
-    let chdir_target = if opts.physical {
-        target.as_bytes()
+    let chdir_target = if physical {
+        resolved_target.as_bytes()
     } else {
         logical_candidate.as_bytes()
     };
@@ -142,21 +165,37 @@ fn change_directory<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     if let Err(err) = world.chdir(&nfb) {
-        write_stderr(
-            world,
-            "cd",
-            &format!("{}: {err}", String::from_utf8_lossy(target.as_bytes())),
-        );
-        return Ok(ExitStatus::FAILURE);
+        let mut cdable_ok = false;
+        if state.extra_option("cdablevars", false)
+            && !target.as_bytes().starts_with(b"/")
+            && !target.as_bytes().starts_with(b".")
+            && is_valid_ident(target.as_bytes())
+            && let Some(var_path) = get_var_scalar(state, target.as_bytes())
+            && var_path.as_bytes().starts_with(b"/")
+            && let Ok(var_nfb) = NulFreeBytes::new(var_path.as_bytes())
+            && world.chdir(&var_nfb).is_ok()
+        {
+            resolved_target = var_path;
+            cdable_ok = true;
+        }
+        if !cdable_ok {
+            write_stderr(
+                world,
+                "cd",
+                &format!("{}: {err}", String::from_utf8_lossy(target.as_bytes())),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
     }
 
-    let new_pwd = if opts.physical {
+    let final_logical = normalize_logical_path(old_pwd.as_bytes(), resolved_target.as_bytes());
+    let new_pwd = if physical {
         world
             .getcwd()
             .map(|c| SmallBytes::from_slice(c.as_bytes()))
-            .unwrap_or(logical_candidate)
+            .unwrap_or(final_logical)
     } else {
-        logical_candidate
+        final_logical
     };
 
     let policy = state.policy.clone();
@@ -325,28 +364,80 @@ pub(crate) fn builtin_pwd<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-/// `pushd [dir]`
+/// `pushd [dir | +n | -n]`
 pub(crate) fn builtin_pushd<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.extra_option("restricted", false) {
+        write_stderr(world, "pushd", "restricted");
+        return Ok(ExitStatus::FAILURE);
+    }
     let cur = current_logical_pwd(state, world);
+    let cd_opts = CdOpts {
+        physical: state.extra_option("chaselinks", false),
+        ..CdOpts::default()
+    };
     if args.is_empty() {
+        if state.extra_option("pushdtohome", false) {
+            let Some(home) = get_var_scalar(state, b"HOME").filter(|h| !h.is_empty()) else {
+                write_stderr(world, "pushd", "HOME not set");
+                return Ok(ExitStatus::FAILURE);
+            };
+            let status = change_directory(&home, cd_opts, state, world, host)?;
+            if status.is_success() {
+                push_dir_stack(state, cur);
+            }
+            return Ok(status);
+        }
         let Some(top) = state.dir_stack.pop() else {
             write_stderr(world, "pushd", "no other directory");
             return Ok(ExitStatus::FAILURE);
         };
-        let status = change_directory(&top, CdOpts::default(), state, world, host)?;
+        let status = change_directory(&top, cd_opts, state, world, host)?;
         if status.is_success() {
-            state.dir_stack.push(cur);
+            push_dir_stack(state, cur);
+        } else {
+            state.dir_stack.push(top);
         }
         return Ok(status);
     }
-    let status = change_directory(&args[0], CdOpts::default(), state, world, host)?;
+
+    let first = args[0].as_bytes();
+    if first.len() >= 2
+        && (first[0] == b'+' || first[0] == b'-')
+        && first[1..].iter().all(u8::is_ascii_digit)
+        && let Ok(n_str) = std::str::from_utf8(&first[1..])
+        && let Ok(n) = n_str.parse::<usize>()
+    {
+        let mut stack: Vec<SmallBytes> = Vec::with_capacity(1 + state.dir_stack.len());
+        stack.push(cur);
+        for d in state.dir_stack.iter().rev() {
+            stack.push(d.clone());
+        }
+        if n >= stack.len() {
+            write_stderr(world, "pushd", "no such entry in dir stack");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let from_left = (first[0] == b'+') ^ state.extra_option("pushdminus", false);
+        let pos = if from_left { n } else { stack.len() - 1 - n };
+        stack.rotate_left(pos);
+        let target = stack[0].clone();
+        let status = change_directory(&target, cd_opts, state, world, host)?;
+        if status.is_success() {
+            state.dir_stack.clear();
+            for d in stack.into_iter().skip(1).rev() {
+                state.dir_stack.push(d);
+            }
+        }
+        return Ok(status);
+    }
+
+    let status = change_directory(&args[0], cd_opts, state, world, host)?;
     if status.is_success() {
-        state.dir_stack.push(cur);
+        push_dir_stack(state, cur);
     }
     Ok(status)
 }
@@ -362,10 +453,14 @@ pub(crate) fn builtin_popd<W: OsWorld>(
         write_stderr(world, "popd", "directory stack empty");
         return Ok(ExitStatus::FAILURE);
     };
-    change_directory(&prev, CdOpts::default(), state, world, host)
+    let cd_opts = CdOpts {
+        physical: state.extra_option("chaselinks", false),
+        ..CdOpts::default()
+    };
+    change_directory(&prev, cd_opts, state, world, host)
 }
 
-/// `dirs [-vpl]`
+/// `dirs [-vplc]`
 pub(crate) fn builtin_dirs<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -374,6 +469,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut numbered = false;
     let mut per_line = false;
+    let mut long_paths = false;
     for arg in args {
         match arg.as_bytes() {
             b"-v" => {
@@ -381,6 +477,7 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
                 per_line = true;
             }
             b"-p" => per_line = true,
+            b"-l" => long_paths = true,
             b"-c" => {
                 state.dir_stack.clear();
                 return Ok(ExitStatus::SUCCESS);
@@ -389,6 +486,10 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
         }
     }
     let cur = current_logical_pwd(state, world);
+    let home = (!long_paths)
+        .then(|| get_var_scalar(state, b"HOME"))
+        .flatten()
+        .filter(|h| !h.is_empty() && h.as_bytes() != b"/");
     let mut all: Vec<&[u8]> = vec![cur.as_bytes()];
     for d in state.dir_stack.iter().rev() {
         all.push(d.as_bytes());
@@ -400,7 +501,15 @@ pub(crate) fn builtin_dirs<W: OsWorld>(
         } else if idx > 0 {
             out.push(if per_line { b'\n' } else { b' ' });
         }
-        out.extend_from_slice(d);
+        if let Some(ref h) = home
+            && let Some(rest) = d.strip_prefix(h.as_bytes())
+            && (rest.is_empty() || rest.starts_with(b"/"))
+        {
+            out.push(b'~');
+            out.extend_from_slice(rest);
+        } else {
+            out.extend_from_slice(d);
+        }
         if numbered {
             out.push(b'\n');
         }

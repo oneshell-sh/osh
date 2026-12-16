@@ -340,7 +340,8 @@ pub(crate) fn resolve_path_exec<W: OsWorld>(
     let path_bytes = match path_override {
         Some(p) => p,
         None => {
-            path_owned = get_var_scalar(state, b"PATH")
+            path_owned = get_var_scalar(state, b"path")
+                .or_else(|| get_var_scalar(state, b"PATH"))
                 .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
             path_owned.as_bytes()
         }
@@ -383,7 +384,8 @@ pub(crate) fn resolve_all_path_execs<W: OsWorld>(
         }
         return out;
     }
-    let path_val = get_var_scalar(state, b"PATH")
+    let path_val = get_var_scalar(state, b"path")
+        .or_else(|| get_var_scalar(state, b"PATH"))
         .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
     for dir in path_val.as_bytes().split(|&b| b == b':') {
         let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());

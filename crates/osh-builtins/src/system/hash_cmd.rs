@@ -1,0 +1,268 @@
+//! Command and named-directory hash table builtins (`hash`, `rehash`, `unhash`).
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::ShellState;
+use osh_sys::OsWorld;
+use osh_vm::{EvalHost, VmError};
+
+use crate::util::{quote_zsh_minimal, resolve_path_exec, write_all_fd, write_stderr};
+
+/// `hash [-drfLmv] [name[=value] ...]`
+pub(crate) fn builtin_hash<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut dir_mode = false;
+    let mut clear_table = false;
+    let mut list_cmd = false;
+    let mut pattern_mode = false;
+    let mut verbose = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" || b == b"-" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'd' => dir_mode = true,
+                b'r' | b'f' => clear_table = true,
+                b'L' => list_cmd = true,
+                b'm' => pattern_mode = true,
+                b'v' => verbose = true,
+                _ => {
+                    write_stderr(world, "hash", &format!("bad option: -{}", char::from(c)));
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    if clear_table {
+        if dir_mode {
+            state.named_dirs.clear();
+        } else {
+            state.path_cache.clear();
+        }
+    }
+
+    let rest = &args[idx..];
+    if rest.is_empty() {
+        if clear_table && !list_cmd {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        return print_hash_entries(state, world, dir_mode, list_cmd, None);
+    }
+
+    if pattern_mode {
+        let opts = PatternOpts {
+            extended_glob: state.syntax.extended_glob,
+            ksh_glob: state.syntax.ksh_glob,
+            nocase: state.policy.glob_nocase,
+        };
+        let mut status = ExitStatus::SUCCESS;
+        for pat_arg in rest {
+            let pat = compile_pattern_bytes(pat_arg.as_bytes(), opts);
+            let res = print_hash_entries(state, world, dir_mode, list_cmd, Some(&pat))?;
+            if !res.is_success() {
+                status = ExitStatus::FAILURE;
+            }
+        }
+        return Ok(status);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    let mut out = Vec::new();
+    for arg in rest {
+        let b = arg.as_bytes();
+        if let Some(eq) = b.iter().position(|&c| c == b'=') {
+            let key = &b[..eq];
+            let val = &b[eq + 1..];
+            if !dir_mode && state.extra_option("restricted", false) && val.contains(&b'/') {
+                write_stderr(
+                    world,
+                    "hash",
+                    &format!("restricted: {}", String::from_utf8_lossy(val)),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+            if dir_mode {
+                state
+                    .named_dirs
+                    .insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
+            } else {
+                let sym = state.intern(key);
+                if let Ok(nfb) = NulFreeBytes::new(val) {
+                    state.path_cache.insert(sym, nfb);
+                }
+            }
+            if verbose {
+                format_hash_line(key, val, dir_mode, list_cmd, &mut out);
+            }
+        } else if dir_mode {
+            if let Some(val) = state.named_dirs.get(b) {
+                if verbose || list_cmd {
+                    format_hash_line(b, val.as_bytes(), true, list_cmd, &mut out);
+                }
+            } else {
+                status = ExitStatus::FAILURE;
+            }
+        } else if let Some(path) = resolve_path_exec(state, world, b, None) {
+            let sym = state.intern(b);
+            if verbose || list_cmd {
+                format_hash_line(b, path.as_bytes(), false, list_cmd, &mut out);
+            }
+            state.path_cache.insert(sym, path);
+        } else {
+            status = ExitStatus::FAILURE;
+        }
+    }
+
+    if !out.is_empty() {
+        write_all_fd(world, Fd::STDOUT, &out)?;
+    }
+    Ok(status)
+}
+
+fn print_hash_entries<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    dir_mode: bool,
+    list_cmd: bool,
+    pat: Option<&osh_pattern::CompiledPattern>,
+) -> Result<ExitStatus, VmError> {
+    let mut items: Vec<(&[u8], &[u8])> = if dir_mode {
+        state
+            .named_dirs
+            .iter()
+            .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+            .collect()
+    } else {
+        state
+            .path_cache
+            .iter()
+            .filter_map(|(&sym, path)| {
+                let n = state.interner.try_resolve(sym)?;
+                Some((n, path.as_bytes()))
+            })
+            .collect()
+    };
+    if let Some(p) = pat {
+        items.retain(|(k, _)| p.is_match(k));
+    }
+    items.sort_unstable_by_key(|(k, _)| *k);
+    let mut out = Vec::new();
+    for (k, v) in &items {
+        format_hash_line(k, v, dir_mode, list_cmd, &mut out);
+    }
+    if !out.is_empty() {
+        write_all_fd(world, Fd::STDOUT, &out)?;
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn format_hash_line(k: &[u8], v: &[u8], dir_mode: bool, list_cmd: bool, out: &mut Vec<u8>) {
+    if list_cmd {
+        out.extend_from_slice(if dir_mode { b"hash -d " } else { b"hash " });
+        out.extend_from_slice(&quote_zsh_minimal(k));
+        out.push(b'=');
+        out.extend_from_slice(&quote_zsh_minimal(v));
+    } else {
+        out.extend_from_slice(k);
+        out.push(b'=');
+        out.extend_from_slice(v);
+    }
+    out.push(b'\n');
+}
+
+/// `rehash`
+pub(crate) fn builtin_rehash<W: OsWorld>(
+    _args: &[SmallBytes],
+    state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    state.path_cache.clear();
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `unhash [-dm] name ...`
+pub(crate) fn builtin_unhash<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut dir_mode = false;
+    let mut pattern_mode = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" || b == b"-" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'd' => dir_mode = true,
+                b'm' => pattern_mode = true,
+                b'a' | b'f' | b's' => {}
+                _ => {
+                    write_stderr(world, "unhash", &format!("bad option: -{}", char::from(c)));
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let opts = PatternOpts {
+        extended_glob: state.syntax.extended_glob,
+        ksh_glob: state.syntax.ksh_glob,
+        nocase: state.policy.glob_nocase,
+    };
+
+    for arg in &args[idx..] {
+        let raw = arg.as_bytes();
+        if dir_mode {
+            if pattern_mode {
+                let pat = compile_pattern_bytes(raw, opts);
+                state.named_dirs.retain(|k, _| !pat.is_match(k.as_bytes()));
+            } else {
+                state.named_dirs.remove(raw);
+            }
+        } else if pattern_mode {
+            let pat = compile_pattern_bytes(raw, opts);
+            let matching: Vec<_> = state
+                .path_cache
+                .keys()
+                .copied()
+                .filter(|&sym| {
+                    state
+                        .interner
+                        .try_resolve(sym)
+                        .is_some_and(|n| pat.is_match(n))
+                })
+                .collect();
+            for sym in matching {
+                state.path_cache.remove(&sym);
+            }
+        } else if let Some(sym) = state.interner.lookup(raw) {
+            state.path_cache.remove(&sym);
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}
