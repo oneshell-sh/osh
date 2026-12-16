@@ -85,8 +85,13 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                     elif nxt.startswith("?"):
                         err_lines.append(nxt[1:])
                         i += 1
-                    elif nxt.startswith("<") or nxt.startswith("*>") or nxt.startswith("*?"):
-                        # Stdin or pattern-matched expectations.
+                    elif (
+                        nxt.startswith("<")
+                        or nxt.startswith("*>")
+                        or nxt.startswith("*?")
+                        or nxt.startswith("F:")
+                    ):
+                        # Stdin, pattern-matched expectations, or ZTST failure explanation.
                         i += 1
                     else:
                         break
