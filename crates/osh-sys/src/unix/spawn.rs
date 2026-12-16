@@ -13,11 +13,16 @@ const MULTIO_BUF_SIZE: usize = 8192;
 
 /// Spawns an external process using `posix_spawn` when no `cwd`, `pgid`, or signal reset
 /// is requested, otherwise falling back to an async-signal-safe `fork` + `execve` sequence.
-pub(super) fn spawn_external(spec: &SpawnSpec) -> Result<Pid, SysError> {
+pub(super) fn spawn_external_with_envp(
+    spec: &SpawnSpec,
+    envp: &[NulFreeBytes],
+    argv_ptrs: &mut Vec<*mut libc::c_char>,
+    envp_ptrs: &mut Vec<*mut libc::c_char>,
+) -> Result<Pid, SysError> {
     if spec.cwd.is_none() && spec.reset_signals.is_empty() && spec.pgid.is_none() {
-        spawn_via_posix_spawn(spec)
+        spawn_via_posix_spawn(spec, envp, argv_ptrs, envp_ptrs)
     } else {
-        spawn_via_fork_exec(spec)
+        spawn_via_fork_exec(spec, envp, argv_ptrs, envp_ptrs)
     }
 }
 
@@ -260,33 +265,36 @@ enum PreparedFdAction {
     Close(libc::c_int),
 }
 
-fn build_cstr_ptrs(
+fn fill_cstr_ptrs_mut(
+    ptrs: &mut Vec<*mut libc::c_char>,
     items: &[NulFreeBytes],
     fallback: Option<&NulFreeBytes>,
-) -> Vec<*const libc::c_char> {
-    let mut ptrs = Vec::with_capacity(items.len().max(1) + 1);
+) {
+    ptrs.clear();
+    let needed = items.len().max(1) + 1;
+    if ptrs.capacity() < needed {
+        ptrs.reserve(needed - ptrs.capacity());
+    }
     if items.is_empty() {
         if let Some(first) = fallback {
-            ptrs.push(first.as_c_str().as_ptr());
+            ptrs.push(first.as_c_str().as_ptr().cast_mut());
         }
     } else {
         for item in items {
-            ptrs.push(item.as_c_str().as_ptr());
+            ptrs.push(item.as_c_str().as_ptr().cast_mut());
         }
     }
-    ptrs.push(ptr::null());
-    ptrs
+    ptrs.push(ptr::null_mut());
 }
 
-fn spawn_via_posix_spawn(spec: &SpawnSpec) -> Result<Pid, SysError> {
-    let argv_ptrs: Vec<*mut libc::c_char> = build_cstr_ptrs(&spec.argv, Some(&spec.program))
-        .into_iter()
-        .map(<*const libc::c_char>::cast_mut)
-        .collect();
-    let envp_ptrs: Vec<*mut libc::c_char> = build_cstr_ptrs(&spec.envp, None)
-        .into_iter()
-        .map(<*const libc::c_char>::cast_mut)
-        .collect();
+fn spawn_via_posix_spawn(
+    spec: &SpawnSpec,
+    envp: &[NulFreeBytes],
+    argv_ptrs: &mut Vec<*mut libc::c_char>,
+    envp_ptrs: &mut Vec<*mut libc::c_char>,
+) -> Result<Pid, SysError> {
+    fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(envp_ptrs, envp, None);
 
     let mut actions = if spec.fd_actions.is_empty() {
         None
@@ -320,12 +328,17 @@ fn spawn_via_posix_spawn(spec: &SpawnSpec) -> Result<Pid, SysError> {
     Ok(Pid(child_pid))
 }
 
-fn spawn_via_fork_exec(spec: &SpawnSpec) -> Result<Pid, SysError> {
+fn spawn_via_fork_exec(
+    spec: &SpawnSpec,
+    envp: &[NulFreeBytes],
+    argv_ptrs: &mut Vec<*mut libc::c_char>,
+    envp_ptrs: &mut Vec<*mut libc::c_char>,
+) -> Result<Pid, SysError> {
     // Pre-build all raw pointer arrays and POD action records BEFORE `fork` so the child
     // performs zero heap allocations, zero locks, and zero Rust drops between `fork` and `execve`.
     let program_ptr = spec.program.as_c_str().as_ptr();
-    let argv_ptrs = build_cstr_ptrs(&spec.argv, Some(&spec.program));
-    let envp_ptrs = build_cstr_ptrs(&spec.envp, None);
+    fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
+    fill_cstr_ptrs_mut(envp_ptrs, envp, None);
     let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
     let pgid = spec.pgid.map(|p| p.0);
     let reset_mask = spec.reset_signals.as_raw();
@@ -421,7 +434,11 @@ fn spawn_via_fork_exec(spec: &SpawnSpec) -> Result<Pid, SysError> {
             }
         }
 
-        libc::execve(program_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+        libc::execve(
+            program_ptr,
+            argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
+            envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+        );
         libc::_exit(127);
     }
 }

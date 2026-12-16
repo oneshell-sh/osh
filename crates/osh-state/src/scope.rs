@@ -3,7 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use osh_core::{
-    DialectId, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
+    DialectId, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
+    SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
@@ -124,6 +125,7 @@ pub struct ScopeFrame {
     pub kind: ScopeKind,
     pub slots: Vec<ScopeCell>,
     pub index: Option<FxHashMap<Symbol, u32>>,
+    pub(crate) touched_export: bool,
 }
 
 impl ScopeFrame {
@@ -134,6 +136,7 @@ impl ScopeFrame {
             kind,
             slots: Vec::new(),
             index: None,
+            touched_export: false,
         }
     }
 
@@ -213,6 +216,8 @@ pub struct ScopeStack {
     pub frames: Vec<ScopeFrame>,
     scope_epoch: Box<u64>,
     global_positional: Vec<SmallBytes>,
+    pub(crate) export_epoch: u64,
+    pub(crate) cached_envp: Option<(u64, Arc<[NulFreeBytes]>)>,
 }
 
 impl Default for ScopeStack {
@@ -232,7 +237,23 @@ impl ScopeStack {
             ],
             scope_epoch: Box::new(0),
             global_positional: Vec::new(),
+            export_epoch: 0,
+            cached_envp: None,
         }
+    }
+
+    /// Invalidates the cached `envp` snapshot after out-of-band flag mutations.
+    #[inline]
+    pub fn invalidate_env_cache(&mut self) {
+        self.export_epoch = self.export_epoch.wrapping_add(1);
+        self.cached_envp = None;
+    }
+
+    /// Returns the monotonic export epoch incremented whenever exported env bindings change.
+    #[inline]
+    #[must_use]
+    pub const fn export_epoch(&self) -> u64 {
+        self.export_epoch
     }
 
     /// Returns the current monotonic scope epoch.
@@ -268,8 +289,12 @@ impl ScopeStack {
 
     /// Pushes a new scope frame and increments `scope_epoch`.
     pub fn push_frame(&mut self, frame: ScopeFrame) {
+        let non_empty = !frame.slots.is_empty();
         self.frames.push(frame);
         self.bump_epoch();
+        if non_empty {
+            self.invalidate_env_cache();
+        }
     }
 
     /// Pops the topmost non-root scope frame and increments `scope_epoch`.
@@ -280,8 +305,11 @@ impl ScopeStack {
             return None;
         }
         let popped = self.frames.pop();
-        if popped.is_some() {
+        if let Some(ref frame) = popped {
             self.bump_epoch();
+            if frame.touched_export {
+                self.invalidate_env_cache();
+            }
         }
         popped
     }
@@ -452,6 +480,7 @@ impl ScopeStack {
         let frame_idx = self.local_target_frame_idx();
         self.frames[frame_idx].set_non_slot_cell(name, ScopeCell::Nameref { target, flags });
         self.bump_epoch();
+        self.mark_export_change(frame_idx);
     }
 
     /// Unsets `name` in the nearest visible scope, rejecting `readonly` variables.
@@ -486,6 +515,7 @@ impl ScopeStack {
             self.frames[frame].slots[peer_slot] = ScopeCell::UnsetShadow;
         }
         self.bump_epoch();
+        self.mark_export_change(frame);
         Ok(true)
     }
 
@@ -527,6 +557,7 @@ impl ScopeStack {
                 frame.push_slot(slot);
             }
         }
+        self.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
     pub(crate) fn local_target_frame_idx(&self) -> usize {
@@ -544,6 +575,15 @@ impl ScopeStack {
         existing: Option<usize>,
         slot: VarSlot,
     ) {
+        let sym = slot.name;
+        let new_is_export = slot.flags.contains(VarFlags::EXPORT);
+        let old_was_export = match existing {
+            Some(idx) => matches!(
+                self.frames[frame_idx].slots[idx],
+                ScopeCell::Slot(ref s) if s.flags.contains(VarFlags::EXPORT)
+            ),
+            None => false,
+        };
         match existing {
             Some(idx) => {
                 let was_slot = matches!(self.frames[frame_idx].slots[idx], ScopeCell::Slot(_));
@@ -556,6 +596,12 @@ impl ScopeStack {
                 self.frames[frame_idx].push_slot(slot);
                 self.bump_epoch();
             }
+        }
+        if new_is_export
+            || old_was_export
+            || (frame_idx > GLOBAL_FRAME_IDX && self.has_exported_ancestor(frame_idx, sym))
+        {
+            self.mark_export_change(frame_idx);
         }
     }
 

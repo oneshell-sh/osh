@@ -486,6 +486,18 @@ pub trait OsWorld {
     /// Spawns an external executable according to `spec`.
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
 
+    /// Spawns an external executable using a caller-borrowed `envp` slice (ignoring `spec.envp`),
+    /// avoiding per-spawn `Vec<NulFreeBytes>` cloning when the caller caches exported pairs.
+    fn spawn_external_with_envp(
+        &mut self,
+        spec: &SpawnSpec,
+        envp: &[NulFreeBytes],
+    ) -> Result<Pid, SysError> {
+        let mut owned = spec.clone();
+        owned.envp = envp.to_vec();
+        self.spawn_external(&owned)
+    }
+
     /// Forks a single-threaded subshell child.
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
 

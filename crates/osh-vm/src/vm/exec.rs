@@ -255,6 +255,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) => Err(err),
         };
+        if is_env_mutating_builtin(cmd_name.as_bytes()) {
+            ctx.state.scopes.invalidate_env_cache();
+        }
         if temp_env {
             let _ = ctx.state.scopes.pop_frame();
         }
@@ -386,18 +389,21 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         c_argv.push(nfb);
     }
 
-    let envp = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
+    let envp = ctx
+        .state
+        .scopes
+        .export_env_pairs_cached(&ctx.state.interner);
     let spec = SpawnSpec {
         program,
         argv: c_argv,
-        envp,
+        envp: Vec::new(),
         cwd: None,
         fd_actions: Vec::new(),
         pgid: None,
         reset_signals: SignalSet::EMPTY,
     };
 
-    match ctx.world.spawn_external(&spec) {
+    match ctx.world.spawn_external_with_envp(&spec, &envp) {
         Ok(pid) => Ok(wait_for_exit_status(ctx.world, pid)),
         Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
             let _ = write_stderr_msg(ctx.world, cmd, "command not found");
@@ -440,6 +446,10 @@ fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool
                 WordPart::Literal { bytes, quoted: false } if bytes.as_bytes() == expected
             )
     })
+}
+
+fn is_env_mutating_builtin(name: &[u8]) -> bool {
+    is_zsh_decl_builtin(name) || matches!(name, b"builtin" | b"unset")
 }
 
 fn is_zsh_decl_builtin(name: &[u8]) -> bool {

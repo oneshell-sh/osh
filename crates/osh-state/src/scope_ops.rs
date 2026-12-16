@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
@@ -8,6 +10,25 @@ use crate::value::{
 };
 
 impl ScopeStack {
+    pub(crate) fn mark_export_change(&mut self, frame_idx: usize) {
+        self.frames[frame_idx].touched_export = true;
+        self.invalidate_env_cache();
+    }
+
+    pub(crate) fn has_exported_ancestor(&self, frame_idx: usize, name: Symbol) -> bool {
+        for frame in &self.frames[..frame_idx] {
+            if let Some(idx) = frame.find_slot(name)
+                && matches!(
+                    frame.slots[idx],
+                    ScopeCell::Slot(ref s) if s.flags.contains(VarFlags::EXPORT)
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Ties a scalar variable and an array variable with separator `sep` (`typeset -T`).
     ///
     /// Synchronizes their initial values immediately if either side is already populated.
@@ -99,6 +120,20 @@ impl ScopeStack {
         Ok(())
     }
 
+    /// Returns a cached `Arc<[NulFreeBytes]>` snapshot of all visible exported variables,
+    /// rebuilding only when [`Self::export_epoch`] advances.
+    #[must_use]
+    pub fn export_env_pairs_cached(&mut self, interner: &Interner) -> Arc<[NulFreeBytes]> {
+        if let Some((epoch, ref cached)) = self.cached_envp
+            && epoch == self.export_epoch
+        {
+            return Arc::clone(cached);
+        }
+        let built: Arc<[NulFreeBytes]> = Arc::from(self.export_env_pairs(interner));
+        self.cached_envp = Some((self.export_epoch, Arc::clone(&built)));
+        built
+    }
+
     /// Formats all currently visible exported variables as `KEY=VALUE` [`NulFreeBytes`]
     /// pairs suitable for `SpawnSpec::envp`, sorted deterministically.
     ///
@@ -107,63 +142,54 @@ impl ScopeStack {
     /// to match POSIX `execve` C-string semantics.
     #[must_use]
     pub fn export_env_pairs(&self, interner: &Interner) -> Vec<NulFreeBytes> {
-        let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-        for frame in &self.frames {
-            if let Some(ref index) = frame.index {
-                for (&sym, &slot_idx) in index {
-                    match &frame.slots[slot_idx as usize] {
-                        ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
-                            visible.insert(sym, Some(slot));
-                        }
-                        ScopeCell::Slot(_) | ScopeCell::UnsetShadow => {
-                            visible.insert(sym, None);
-                        }
-                        ScopeCell::Nameref { .. } => {}
+        let mut envp =
+            if self.frames.len() == GLOBAL_FRAME_IDX + 1 && self.frames[0].slots.is_empty() {
+                let global_slots = &self.frames[GLOBAL_FRAME_IDX].slots;
+                let mut out = Vec::with_capacity(global_slots.len());
+                for cell in global_slots {
+                    if let ScopeCell::Slot(slot) = cell
+                        && slot.flags.contains(VarFlags::EXPORT)
+                        && let Some(entry) = format_exported_slot(slot, interner)
+                    {
+                        out.push(entry);
                     }
                 }
+                out
             } else {
-                for cell in &frame.slots {
-                    if let ScopeCell::Slot(slot) = cell {
-                        if slot.flags.contains(VarFlags::EXPORT) {
-                            visible.insert(slot.name, Some(slot));
-                        } else {
-                            visible.insert(slot.name, None);
+                let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
+                for frame in &self.frames {
+                    if let Some(ref index) = frame.index {
+                        for (&sym, &slot_idx) in index {
+                            match &frame.slots[slot_idx as usize] {
+                                ScopeCell::Slot(slot) if slot.flags.contains(VarFlags::EXPORT) => {
+                                    visible.insert(sym, Some(slot));
+                                }
+                                ScopeCell::Slot(_) | ScopeCell::UnsetShadow => {
+                                    visible.insert(sym, None);
+                                }
+                                ScopeCell::Nameref { .. } => {}
+                            }
+                        }
+                    } else {
+                        for cell in &frame.slots {
+                            if let ScopeCell::Slot(slot) = cell {
+                                if slot.flags.contains(VarFlags::EXPORT) {
+                                    visible.insert(slot.name, Some(slot));
+                                } else {
+                                    visible.insert(slot.name, None);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        let mut envp = Vec::with_capacity(visible.len());
-        for slot in visible.into_values().flatten() {
-            let Some(ref val) = slot.value else {
-                continue;
+                let mut out = Vec::with_capacity(visible.len());
+                for slot in visible.into_values().flatten() {
+                    if let Some(entry) = format_exported_slot(slot, interner) {
+                        out.push(entry);
+                    }
+                }
+                out
             };
-            let Some(key) = interner.try_resolve(slot.name) else {
-                continue;
-            };
-            if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
-                continue;
-            }
-            let sep = if slot.flags.contains(VarFlags::PATH_SPLIT) {
-                slot.tied_peer.map_or(b':', |(_, delim)| delim)
-            } else {
-                b' '
-            };
-            let scalar = val.to_scalar_bytes(sep);
-            let raw_val = scalar.as_bytes();
-            let val_end = raw_val
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(raw_val.len());
-            let mut pair = Vec::with_capacity(key.len() + 1 + val_end);
-            pair.extend_from_slice(key);
-            pair.push(b'=');
-            pair.extend_from_slice(&raw_val[..val_end]);
-            if let Ok(entry) = NulFreeBytes::new(pair) {
-                envp.push(entry);
-            }
-        }
         envp.sort_unstable();
         envp
     }
@@ -218,6 +244,30 @@ impl ScopeStack {
             }
         }
     }
+}
+
+fn format_exported_slot(slot: &VarSlot, interner: &Interner) -> Option<NulFreeBytes> {
+    let val = slot.value.as_ref()?;
+    let key = interner.try_resolve(slot.name)?;
+    if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
+        return None;
+    }
+    let sep = if slot.flags.contains(VarFlags::PATH_SPLIT) {
+        slot.tied_peer.map_or(b':', |(_, delim)| delim)
+    } else {
+        b' '
+    };
+    let scalar = val.to_scalar_bytes(sep);
+    let raw_val = scalar.as_bytes();
+    let val_end = raw_val
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_val.len());
+    let mut pair = Vec::with_capacity(key.len() + 1 + val_end);
+    pair.extend_from_slice(key);
+    pair.push(b'=');
+    pair.extend_from_slice(&raw_val[..val_end]);
+    NulFreeBytes::new(pair).ok()
 }
 
 /// Computes `(primary_val, peer_val)` for a tied scalar/array pair with separator `sep`.

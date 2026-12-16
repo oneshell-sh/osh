@@ -169,18 +169,21 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     fd_actions.push(FdAction::Close(rfd));
     fd_actions.push(FdAction::Close(wfd));
 
-    let envp = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
+    let envp = ctx
+        .state
+        .scopes
+        .export_env_pairs_cached(&ctx.state.interner);
     let spec = SpawnSpec {
         program,
         argv: c_argv,
-        envp,
+        envp: Vec::new(),
         cwd: None,
         fd_actions,
         pgid: None,
         reset_signals: SignalSet::EMPTY,
     };
 
-    match ctx.world.spawn_external(&spec) {
+    match ctx.world.spawn_external_with_envp(&spec, &envp) {
         Ok(pid) => {
             let _ = ctx.world.close_fd(wfd);
             let raw = read_all_fd(ctx.world, rfd);

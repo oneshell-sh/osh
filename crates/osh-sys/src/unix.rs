@@ -22,6 +22,8 @@ const GETCWD_MAX_CAP: usize = 1 << 20;
 #[derive(Debug, Default)]
 pub struct UnixWorld {
     signals: SignalBridge,
+    argv_ptrs: Vec<*mut libc::c_char>,
+    envp_ptrs: Vec<*mut libc::c_char>,
 }
 
 impl UnixWorld {
@@ -31,6 +33,8 @@ impl UnixWorld {
     pub const fn new() -> Self {
         Self {
             signals: SignalBridge::new(),
+            argv_ptrs: Vec::new(),
+            envp_ptrs: Vec::new(),
         }
     }
 
@@ -177,7 +181,15 @@ impl OsWorld for UnixWorld {
     }
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
-        spawn::spawn_external(spec)
+        spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+    }
+
+    fn spawn_external_with_envp(
+        &mut self,
+        spec: &SpawnSpec,
+        envp: &[NulFreeBytes],
+    ) -> Result<Pid, SysError> {
+        spawn::spawn_external_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {

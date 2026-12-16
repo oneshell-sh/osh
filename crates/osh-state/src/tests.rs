@@ -587,3 +587,61 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
     sh.modules.load("zsh/parameter");
     assert!(sh.modules.is_loaded(b"zsh/parameter"));
 }
+
+#[test]
+fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes() {
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    let policy = sh.policy.clone();
+    let foo = sh.intern_str("FOO");
+    let loc = sh.intern_str("LOC");
+
+    sh.scopes
+        .set_var(foo, Value::Scalar("1".into()), AssignScope::Export, &policy)
+        .unwrap();
+    let e1 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert_eq!(e1.len(), 1);
+    assert_eq!(e1[0].as_bytes(), b"FOO=1");
+
+    // Non-exported global mutation keeps the cached Arc identical (zero rebuild).
+    let epoch_before = sh.scopes.export_epoch();
+    sh.scopes
+        .set_var(
+            loc,
+            Value::Scalar("x".into()),
+            AssignScope::Default,
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(sh.scopes.export_epoch(), epoch_before);
+    let e2 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert!(Arc::ptr_eq(&e1, &e2));
+
+    // Exported mutation invalidates and rebuilds.
+    sh.scopes
+        .set_var(
+            foo,
+            Value::Scalar("2".into()),
+            AssignScope::Default,
+            &policy,
+        )
+        .unwrap();
+    let e3 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert!(!Arc::ptr_eq(&e1, &e3));
+    assert_eq!(e3[0].as_bytes(), b"FOO=2");
+
+    // TempEnv overlay and pop both invalidate cleanly.
+    sh.scopes.push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+    sh.scopes
+        .set_var(
+            foo,
+            Value::Scalar("tmp".into()),
+            AssignScope::EnvPrefix,
+            &policy,
+        )
+        .unwrap();
+    let e4 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert_eq!(e4[0].as_bytes(), b"FOO=tmp");
+    let _ = sh.scopes.pop_frame();
+    let e5 = sh.scopes.export_env_pairs_cached(&sh.interner);
+    assert_eq!(e5[0].as_bytes(), b"FOO=2");
+}
