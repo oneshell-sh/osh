@@ -9,8 +9,8 @@ use osh_sys::OsWorld;
 
 use crate::arith::{ArithVal, eval_arith, eval_math_func};
 use crate::error::VmError;
-use crate::expand::expand_word_scalar;
 use crate::expand::param::eval_lazy_exists;
+use crate::expand::subscript::{expand_assoc_key_word, strip_exact_subscript_flag_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -320,8 +320,16 @@ pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_resolve(sym)
             .map(SmallBytes::from_slice)
             .unwrap_or_default()),
-        ArithExpr::Word(word_id) => expand_word_scalar(ctx, unit, word_id),
-        _ => Ok(eval_arith(ctx, unit, index)?.to_small_bytes()),
+        ArithExpr::Word(word_id) => expand_assoc_key_word(ctx, unit, word_id),
+        _ => {
+            let raw = eval_arith(ctx, unit, index)?.to_small_bytes();
+            let stripped = strip_exact_subscript_flag_bytes(raw.as_bytes());
+            Ok(if stripped.len() == raw.len() {
+                raw
+            } else {
+                SmallBytes::from_slice(stripped)
+            })
+        }
     }
 }
 
@@ -333,7 +341,7 @@ fn eval_dollar_plus_text<W: OsWorld, B: BuiltinDispatcher<W>>(
         && rest.ends_with(b"]")
     {
         let table = &rest[..open];
-        let key = &rest[open + 1..rest.len() - 1];
+        let key = strip_exact_subscript_flag_bytes(&rest[open + 1..rest.len() - 1]);
         return eval_lazy_exists(ctx, table, Some(key));
     }
     eval_lazy_exists(ctx, rest, None)

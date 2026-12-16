@@ -19,22 +19,29 @@ pub(super) const ZSH_RESWORDS: &[&str] = &[
     "}",
     "case",
     "coproc",
+    "declare",
     "do",
     "done",
     "elif",
     "else",
     "end",
     "esac",
+    "export",
     "fi",
+    "float",
     "for",
     "foreach",
     "function",
     "if",
+    "integer",
+    "local",
     "nocorrect",
+    "readonly",
     "repeat",
     "select",
     "then",
     "time",
+    "typeset",
     "until",
     "while",
 ];
@@ -58,6 +65,26 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ParamVal::Assoc(pairs)
 }
 
+pub(super) fn format_widget_kind(kind: &WidgetKind) -> SmallBytes {
+    match kind {
+        WidgetKind::Builtin(_) => SmallBytes::from("builtin"),
+        WidgetKind::User(func) => {
+            let mut buf = Vec::with_capacity(5 + func.len());
+            buf.extend_from_slice(b"user:");
+            buf.extend_from_slice(func.as_bytes());
+            SmallBytes::from(buf)
+        }
+        WidgetKind::Completion { name, builtin } => {
+            let mut buf = Vec::with_capacity(12 + builtin.len() + name.len());
+            buf.extend_from_slice(b"completion:");
+            buf.extend_from_slice(builtin.as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(name.as_bytes());
+            SmallBytes::from(buf)
+        }
+    }
+}
+
 pub(super) fn build_widgets_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> ParamVal {
@@ -65,26 +92,7 @@ pub(super) fn build_widgets_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .widgets
         .iter()
-        .map(|(k, kind)| {
-            let v = match kind {
-                WidgetKind::Builtin(_) => SmallBytes::from("builtin"),
-                WidgetKind::User(func) => {
-                    let mut buf = Vec::with_capacity(5 + func.len());
-                    buf.extend_from_slice(b"user:");
-                    buf.extend_from_slice(func.as_bytes());
-                    SmallBytes::from(buf)
-                }
-                WidgetKind::Completion { name, builtin } => {
-                    let mut buf = Vec::with_capacity(12 + builtin.len() + name.len());
-                    buf.extend_from_slice(b"completion:");
-                    buf.extend_from_slice(builtin.as_bytes());
-                    buf.push(b':');
-                    buf.extend_from_slice(name.as_bytes());
-                    SmallBytes::from(buf)
-                }
-            };
-            (k.clone(), v)
-        })
+        .map(|(k, kind)| (k.clone(), format_widget_kind(kind)))
         .collect();
     pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     ParamVal::Assoc(pairs)
@@ -262,6 +270,27 @@ pub(super) fn build_reswords_array<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map(|&rw| SmallBytes::from(rw))
         .collect();
     ParamVal::Array(items)
+}
+
+pub(super) fn build_disabled_reswords_array<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> ParamVal {
+    let mut items: Vec<SmallBytes> = ctx.state.disabled_reswords.iter().cloned().collect();
+    items.sort_unstable();
+    ParamVal::Array(items)
+}
+
+pub(super) fn build_disabled_builtins_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> ParamVal {
+    let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
+        .state
+        .disabled_builtins
+        .iter()
+        .map(|k| (k.clone(), SmallBytes::from("defined")))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ParamVal::Assoc(pairs)
 }
 
 pub(super) fn build_nameddirs_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(

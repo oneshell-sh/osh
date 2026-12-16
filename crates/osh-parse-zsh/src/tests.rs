@@ -555,3 +555,102 @@ fn parses_rc_quotes_ksh_glob_nested_subshell_and_full_param_ops() {
         Stmt::Coproc { .. }
     ));
 }
+
+#[test]
+fn dquoted_param_pattern_operators_and_exact_arith_subscript() {
+    // 1. "${x##*: }" keeps unescaped `*` unquoted in the trim pattern.
+    let (u_trim, _) = parse_one(br#"print "${x##*: }""#);
+    let Stmt::Simple(cmd) = &u_trim.stmt(u_trim.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::DoubleQuoted(dq) = &u_trim.word(cmd.args[1]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted");
+    };
+    let WordPart::Param(p) = &dq[0] else {
+        panic!("expected Param");
+    };
+    let osh_hir::ParamOp::Trim {
+        side: osh_hir::TrimSide::Prefix,
+        longest: true,
+        pattern,
+    } = p.op
+    else {
+        panic!("expected longest prefix Trim");
+    };
+    assert!(matches!(
+        &u_trim.word(pattern).unwrap().0.parts[0],
+        WordPart::Literal { bytes, quoted: false } if bytes.as_bytes() == b"*: "
+    ));
+
+    // 2. "${x##\*}" and "${x##"*"}" and "${x##'*'}" mark `*` as quoted literal.
+    for src in [&br#"print "${x##\*}""#[..], &br#"print "${x##'*'}""#[..]] {
+        let (u, _) = parse_one(src);
+        let Stmt::Simple(c) = &u.stmt(u.root).unwrap().0 else {
+            panic!("expected Simple");
+        };
+        let WordPart::DoubleQuoted(dq) = &u.word(c.args[1]).unwrap().0.parts[0] else {
+            panic!("expected DoubleQuoted");
+        };
+        let WordPart::Param(p) = &dq[0] else {
+            panic!("expected Param");
+        };
+        let osh_hir::ParamOp::Trim { pattern, .. } = p.op else {
+            panic!("expected Trim");
+        };
+        assert!(matches!(
+            &u.word(pattern).unwrap().0.parts[0],
+            WordPart::Literal { bytes, quoted: true } if bytes.as_bytes() == b"*"
+        ));
+    }
+
+    let (u_dq_star, _) = parse_one(br#"print "${x##"*"}""#);
+    let Stmt::Simple(c) = &u_dq_star.stmt(u_dq_star.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::DoubleQuoted(dq) = &u_dq_star.word(c.args[1]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted");
+    };
+    let WordPart::Param(p) = &dq[0] else {
+        panic!("expected Param");
+    };
+    let osh_hir::ParamOp::Trim { pattern, .. } = p.op else {
+        panic!("expected Trim");
+    };
+    assert!(matches!(
+        &u_dq_star.word(pattern).unwrap().0.parts[0],
+        WordPart::DoubleQuoted(_)
+    ));
+
+    // 3. Default word "${u:-it's}" still keeps single quote literal and quoted.
+    let (u_def, _) = parse_one(br#"print "${u:-it's}""#);
+    let Stmt::Simple(c) = &u_def.stmt(u_def.root).unwrap().0 else {
+        panic!("expected Simple");
+    };
+    let WordPart::DoubleQuoted(dq) = &u_def.word(c.args[1]).unwrap().0.parts[0] else {
+        panic!("expected DoubleQuoted");
+    };
+    let WordPart::Param(p) = &dq[0] else {
+        panic!("expected Param");
+    };
+    let osh_hir::ParamOp::Default { word, .. } = p.op else {
+        panic!("expected Default");
+    };
+    assert!(matches!(
+        &u_def.word(word).unwrap().0.parts[0],
+        WordPart::Literal { bytes, quoted: true } if bytes.as_bytes() == b"it's"
+    ));
+
+    // 4. Arithmetic assignment with exact subscript flag `(( num[(e)k] += 5 ))` parses as Assign.
+    let (u_arith, _) = parse_one(b"(( num[(e)k] += 5 ))");
+    let Stmt::ArithCmd { expr: aid, .. } = &u_arith.stmt(u_arith.root).unwrap().0 else {
+        panic!("expected ArithCmd");
+    };
+    assert!(matches!(
+        u_arith.arith(*aid).unwrap().0,
+        osh_hir::ArithExpr::Assign {
+            op: osh_hir::ArithAssignOp::AddAssign,
+            index: Some(_),
+            ..
+        }
+    ));
+}

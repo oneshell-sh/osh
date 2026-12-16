@@ -304,12 +304,10 @@ fn eval_ternary_cond(
 }
 
 fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
-    for frame in state.scopes.frames.iter().rev() {
-        if let ScopeKind::Function { name, .. } = frame.kind
-            && let Some(bytes) = state.interner.try_resolve(name)
-        {
-            return SmallBytes::from_slice(bytes);
-        }
+    if let Some(ref name) = state.script_name
+        && !name.is_empty()
+    {
+        return name.clone();
     }
     if !state.arg0.is_empty() {
         return state.arg0.clone();

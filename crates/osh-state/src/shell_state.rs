@@ -47,6 +47,7 @@ pub struct ShellState {
     pub prompt_subst: bool,
     pub arg0: SmallBytes,
     pub zsh_argzero: SmallBytes,
+    pub script_name: Option<SmallBytes>,
     pub current_source_file: Option<SmallBytes>,
     pub current_lineno: u32,
     pub autoloads: AutoloadTable,
@@ -94,6 +95,7 @@ impl ShellState {
             prompt_subst: false,
             arg0: SmallBytes::empty(),
             zsh_argzero: SmallBytes::empty(),
+            script_name: None,
             current_source_file: None,
             current_lineno: 0,
             autoloads: AutoloadTable::new(),
@@ -187,6 +189,19 @@ impl ShellState {
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_extra_options =
             (!self.extra_options.is_empty()).then(|| self.extra_options.clone());
+        let fn_name = self.interner.try_resolve(name).map(SmallBytes::from_slice);
+        let saved_script_name = if let Some(ref f) = fn_name {
+            self.script_name.replace(f.clone())
+        } else {
+            self.script_name.clone()
+        };
+        let saved_arg0 = if self.get_zsh_option("function_argzero").unwrap_or(true)
+            && let Some(f) = fn_name
+        {
+            Some(std::mem::replace(&mut self.arg0, f))
+        } else {
+            None
+        };
         let frame = ScopeFrame::new(ScopeKind::Function {
             name,
             dialect,
@@ -196,6 +211,8 @@ impl ShellState {
             saved_traps: Some(self.traps.clone()),
             saved_prompt_subst: self.prompt_subst,
             saved_extra_options,
+            saved_arg0,
+            saved_script_name,
             lexical_barrier,
         });
         self.scopes.push_frame(frame);
@@ -211,9 +228,15 @@ impl ShellState {
             ref saved_traps,
             saved_prompt_subst,
             ref saved_extra_options,
+            ref saved_arg0,
+            ref saved_script_name,
             ..
         } = popped.kind
         {
+            self.script_name = saved_script_name.clone();
+            if let Some(prev_arg0) = saved_arg0 {
+                self.arg0 = prev_arg0.clone();
+            }
             let restore_options = self.policy.local_options;
             let restore_traps = self.policy.local_traps;
             if restore_options {

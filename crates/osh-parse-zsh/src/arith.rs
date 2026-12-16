@@ -454,6 +454,15 @@ impl<'a> ArithParser<'a> {
                             .unit
                             .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
                     }
+                    if has_exact_only_sub_flag_prefix(sub_slice) {
+                        let word = parse_word_expr(sub_slice, self.span, ctx)?;
+                        let word_id = ctx.unit.alloc_word(word, self.span);
+                        let index = ctx.unit.alloc_arith(ArithExpr::Word(word_id), self.span);
+                        self.pos = rb + 1;
+                        return Ok(ctx
+                            .unit
+                            .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
+                    }
                     // Zsh subscript flags or pattern subscript like `words[(ib.i.)-m|--match]`.
                     let param = parse_braced_param(&self.input[start..=rb], self.span, ctx)?;
                     let mut parts = SmallVec::new();
@@ -685,6 +694,20 @@ fn extract_lvalue(
             "arithmetic assignment or increment requires a variable lvalue",
         )),
     }
+}
+
+fn has_exact_only_sub_flag_prefix(raw: &[u8]) -> bool {
+    if raw.first() != Some(&b'(') {
+        return false;
+    }
+    let Some(close) = raw[1..].iter().position(|&b| b == b')').map(|i| i + 1) else {
+        return false;
+    };
+    let flags = &raw[1..close];
+    !flags.is_empty()
+        && flags
+            .iter()
+            .all(|&b| matches!(b, b'e' | b'w' | b'f' | b'p'))
 }
 
 fn strip_underscores(bytes: &[u8]) -> String {

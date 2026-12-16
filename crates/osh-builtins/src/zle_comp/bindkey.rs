@@ -14,6 +14,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    state.modules.load("zsh/zle");
     let mut keymap: SmallBytes = SmallBytes::from("main");
     let mut explicit_keymap = false;
     let mut list_keymaps = false;

@@ -6,7 +6,7 @@ mod lazy_tables;
 mod modifiers;
 pub mod param;
 pub mod prompt;
-mod subscript;
+pub(crate) mod subscript;
 mod zsh_flags;
 
 pub use prompt::expand_prompt;
@@ -391,7 +391,7 @@ pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment
     branches.into_iter().flatten().collect()
 }
 
-fn append_fragment_scalar(frag: &WordFragment, buf: &mut Vec<u8>) {
+pub(super) fn append_fragment_scalar(frag: &WordFragment, buf: &mut Vec<u8>) {
     match frag {
         WordFragment::Single(segs) => {
             for s in segs {
@@ -411,7 +411,7 @@ fn append_fragment_scalar(frag: &WordFragment, buf: &mut Vec<u8>) {
     }
 }
 
-fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
+pub(super) fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
     match frag {
         WordFragment::Single(segs) => {
             for s in segs {

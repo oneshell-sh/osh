@@ -12,9 +12,13 @@ use osh_sys::OsWorld;
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
-use crate::expand::lazy_params::{eval_target_exists, resolve_named, resolve_target};
+use crate::expand::lazy_params::{
+    eval_target_exists, resolve_named, resolve_target, try_resolve_lazy_subscript,
+};
 use crate::expand::modifiers::apply_zsh_modifiers;
-use crate::expand::subscript::{apply_array_filter, param_val_len, try_apply_pattern_subscript};
+use crate::expand::subscript::{
+    apply_array_filter, expand_assoc_key_word, param_val_len, try_apply_pattern_subscript,
+};
 use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, apply_zsh_flags, count_words_bytes};
 use crate::expand::{Segment, WordFragment, expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -74,6 +78,11 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamVal::Array(elems) => {
+            if in_double_quotes && !preserves_array_in_dquotes(param) {
+                let sep = first_ifs_byte(ctx);
+                let joined = ParamVal::Array(elems).to_scalar(&[sep]);
+                return Ok(WordFragment::Single(make_seg(joined)));
+            }
             let items: Vec<Vec<Segment>> = elems.into_iter().map(make_seg).collect();
             match concat_mode {
                 ConcatMode::Splice => Ok(WordFragment::Splice(items)),
@@ -84,6 +93,11 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamVal::Assoc(pairs) => {
+            if in_double_quotes && !preserves_array_in_dquotes(param) {
+                let sep = first_ifs_byte(ctx);
+                let joined = ParamVal::Assoc(pairs).to_scalar(&[sep]);
+                return Ok(WordFragment::Single(make_seg(joined)));
+            }
             let items: Vec<Vec<Segment>> = pairs.into_iter().map(|(_, v)| make_seg(v)).collect();
             match concat_mode {
                 ConcatMode::Splice => Ok(WordFragment::Splice(items)),
@@ -94,6 +108,24 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
+}
+
+fn preserves_array_in_dquotes(param: &ParamExpand) -> bool {
+    if matches!(
+        param.target,
+        osh_hir::ParamTarget::Special(osh_hir::SpecialParam::AllAt)
+    ) || matches!(param.subscript, Some(Subscript::At))
+        || param
+            .zsh_flags
+            .iter()
+            .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"@"))
+    {
+        return true;
+    }
+    if let osh_hir::ParamTarget::Nested(ref inner) = param.target {
+        return preserves_array_in_dquotes(inner);
+    }
+    false
 }
 
 /// Evaluates a [`ParamExpand`] directly into scalar bytes without building [`Segment`] vectors.
@@ -144,21 +176,6 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         })));
     }
 
-    let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
-    let mut val = resolved.val;
-    let type_meta = resolved.type_meta;
-    let target_sym = resolved.sym;
-
-    // Zsh `(P)` flag: indirect variable lookup.
-    if has_indirect_p {
-        let name = val.to_scalar(b" ");
-        if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
-            val = resolve_named(ctx, sym)?.val;
-        } else {
-            val = ParamVal::Unset;
-        }
-    }
-
     let wants_keys_flag = param
         .zsh_flags
         .iter()
@@ -168,17 +185,45 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         .iter()
         .any(|f| matches!(f, ZshParamFlag::Values));
     let skip_sub_for_op_keys = matches!(param.op, ParamOp::Keys { .. });
-    if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
-        val = apply_subscript(
-            ctx,
-            unit,
-            val,
-            sub,
-            in_double_quotes,
-            wants_keys_flag,
-            wants_values_flag,
-        )?;
-    }
+
+    // O(1) fast path for direct subscript reads on lazy Zsh special associative tables
+    // (`$commands[(e)ls]`, `$builtins[cd]`, `$functions[f]`, `$aliases[ll]`, `$options[x]`, ...).
+    let (mut val, type_meta, target_sym) = if !has_indirect_p
+        && !skip_sub_for_op_keys
+        && !wants_keys_flag
+        && let (osh_hir::ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
+        && let Some(direct) = try_resolve_lazy_subscript(ctx, unit, *sym, sub)?
+    {
+        (direct, None, Some(*sym))
+    } else {
+        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
+        let mut val = resolved.val;
+        let type_meta = resolved.type_meta;
+        let target_sym = resolved.sym;
+
+        // Zsh `(P)` flag: indirect variable lookup.
+        if has_indirect_p {
+            let name = val.to_scalar(b" ");
+            if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
+                val = resolve_named(ctx, sym)?.val;
+            } else {
+                val = ParamVal::Unset;
+            }
+        }
+
+        if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
+            val = apply_subscript(
+                ctx,
+                unit,
+                val,
+                sub,
+                in_double_quotes,
+                wants_keys_flag,
+                wants_values_flag,
+            )?;
+        }
+        (val, type_meta, target_sym)
+    };
 
     let mut consumed = ConsumedZshFlags::default();
     val = apply_param_op(
@@ -239,7 +284,7 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 return Ok(matched);
             }
-            let key = expand_word_scalar(ctx, unit, *w)?;
+            let key = expand_assoc_key_word(ctx, unit, *w)?;
             match val {
                 ParamVal::Assoc(pairs) => {
                     for (k, v) in pairs {

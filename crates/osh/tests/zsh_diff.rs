@@ -636,6 +636,36 @@ fn diff_phase2_runtime_parity_regressions() {
 }
 
 #[test]
+fn diff_phase3_hl_zshrc_parity() {
+    assert_zsh_parity(
+        "p3_hl_zshrc_parity",
+        &[
+            (
+                "dquoted_param_patterns",
+                r#"x="ls: command"; y="*foo*bar*"; a=(foo bar baz); unset u; print -r -- "${x##*: }|${y##*}|${y##"*"}|${y##\*}|${y##'*'}|${y//"*"/X}|${y//\*/X}|${y//*/X}|${(j:,:)${(@)a:#b*}}|${u:-it's}|${u:-\*}""#,
+            ),
+            (
+                "exact_subscript_e_and_lazy_tables",
+                r#"zmodload zsh/parameter; typeset -A m num; k='(e)foo'; m[(e)a*b]=star; m[(e)$k]=ek; m[(hello)]=p; num[(e)n]=10; (( num[(e)n] += 5 )); alias al1='echo 1'; alias -g G1='| cat'; alias -s myx='echo'; aliases[al2]='echo 2'; fn1() { :; }; print -r -- "${m[(e)a*b]}|${m[$k]}|${m[(e)$k]}|${m[(hello)]}|${+m[(e)a*b]}|$(( $+m[(e)a*b] ))|${num[(e)n]}|${+commands[(e)ls]}|$(( $+commands[(e)ls] ))|${commands[(e)ls]:+y}|${+builtins[(e)cd]}|${builtins[(e)cd]}|${+functions[(e)fn1]}|${+aliases[(e)al1]}|${+aliases[(e)al2]}|${+aliases[(e)G1]}|${+galiases[(e)G1]}|${+saliases[(e)myx]}|$(( $reswords[(Ie)if] > 0 ))|$(( $reswords[(Ie)*] ))|${options[(e)aliases]}|${parameters[(e)m]}""#,
+            ),
+            (
+                "dquoted_array_join_and_autoload_return",
+                r#"a=(one two three); f() { local s="pre $a suf"; print -r -- "$s|$(print -l "$a" | wc -l | tr -d ' ')|$(print -l "${a[@]}" | wc -l | tr -d ' ')"; }; f"#,
+            ),
+        ],
+    );
+    let tmp = std::env::temp_dir().join(format!("osh_diff_pct_n_{}.zsh", std::process::id()));
+    std::fs::write(&tmp, "print -r -- \"src:${(%):-%N}|$([[ $0 == $ZSH_ARGZERO ]] && print top || print -r -- $0)|$(print -P %N)\"\ninner() { print -r -- \"in:${(%):-%N}|$([[ $0 == $ZSH_ARGZERO ]] && print top || print -r -- $0)\"; return 0; }\ninner\nprint -r -- \"after:${(%):-%N}|$([[ $0 == $ZSH_ARGZERO ]] && print top || print -r -- $0)\"\n").expect("write tmp");
+    let script = format!(
+        "outer() {{ print -r -- \"o1:${{(%):-%N}}|$0\"; source '{}'; print -r -- \"o2:${{(%):-%N}}|$0\"; () {{ print -r -- \"an:${{(%):-%N}}|$0\"; }}; }}\nouter\nsetopt no_function_argzero\nouter2() {{ print -r -- \"nf:${{(%):-%N}}|$([[ $0 == $ZSH_ARGZERO ]] && print top || print -r -- $0)\"; source '{}'; print -r -- \"nf2:${{(%):-%N}}\"; }}\nouter2",
+        tmp.display(),
+        tmp.display()
+    );
+    assert_zsh_parity("p3_prompt_n_arg0", &[("fn_source_fn_prompt_n", &script)]);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 fn jit_vs_no_jit_parity_and_deopt() {
     let cases = [
         (

@@ -2,17 +2,18 @@
 
 use std::sync::Arc;
 
-use osh_core::{AliasMode, DialectId, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, FunctionEntry};
 use osh_sys::{OpenFlags, OsWorld};
 
-use crate::error::VmError;
+use crate::error::{ControlFlow, VmError};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Result of resolving an autoloaded function on `$fpath`.
 pub(super) enum AutoloadOutcome {
     Loaded(Arc<FunctionEntry>),
+    Returned(ExitStatus),
     NotFound,
 }
 
@@ -37,8 +38,8 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state.current_source_file = Some(found_path.clone());
 
-    let needs_wrap = !spec.ksh_style && !defines_self_function(&file_bytes, cmd_name);
-    let eval_res = if needs_wrap {
+    let ksh_style = spec.ksh_style || ctx.state.get_zsh_option("kshautoload").unwrap_or(false);
+    let eval_res = if !ksh_style {
         let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
         ctx.host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &wrapped)
@@ -57,7 +58,14 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     ctx.state.syntax.alias_mode = saved_alias_mode;
     ctx.state.current_source_file = saved_source_file;
-    eval_res?;
+    match eval_res {
+        Ok(_) => {}
+        Err(VmError::Control(ControlFlow::Return(st))) => {
+            ctx.state.last_status = st;
+            return Ok(AutoloadOutcome::Returned(st));
+        }
+        Err(err) => return Err(err),
+    }
 
     let _ = ctx
         .state
@@ -167,43 +175,4 @@ fn wrap_zsh_autoload_body(cmd_name: &[u8], body: &[u8]) -> Vec<u8> {
     }
     wrapped.extend_from_slice(b"}\n");
     wrapped
-}
-
-fn defines_self_function(body: &[u8], cmd_name: &[u8]) -> bool {
-    for line in body.split(|&b| b == b'\n') {
-        let trimmed = trim_leading_ws(line);
-        if trimmed.is_empty() || trimmed.starts_with(b"#") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix(cmd_name) {
-            let after = trim_leading_ws(rest);
-            if after.starts_with(b"()") {
-                return true;
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix(b"function")
-            && rest.first().is_some_and(|&b| b == b' ' || b == b'\t')
-        {
-            let after_kw = trim_leading_ws(rest);
-            if let Some(after_name) = after_kw.strip_prefix(cmd_name)
-                && after_name
-                    .first()
-                    .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'(' | b'{' | b'\r'))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn trim_leading_ws(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&first) = bytes.first() {
-        if first == b' ' || first == b'\t' {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
-    }
-    bytes
 }

@@ -203,7 +203,12 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
         let prev_comments = state.syntax.interactive_comments;
         let prev_source = state.current_source_file.replace(path.clone());
-        let prev_arg0 = state.arg0.clone();
+        let prev_script_name = state.script_name.replace(path.clone());
+        let prev_arg0 = if state.get_zsh_option("function_argzero").unwrap_or(true) {
+            Some(std::mem::replace(&mut state.arg0, path.clone()))
+        } else {
+            None
+        };
         let prev_positional = if args.is_empty() {
             None
         } else {
@@ -212,11 +217,13 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             Some(old)
         };
         state.syntax.interactive_comments = true;
-        state.arg0 = path.clone();
         let res = self.eval_bytes(state, world, target_dialect, &bytes);
         state.syntax.interactive_comments = prev_comments;
         state.current_source_file = prev_source;
-        state.arg0 = prev_arg0;
+        state.script_name = prev_script_name;
+        if let Some(prev) = prev_arg0 {
+            state.arg0 = prev;
+        }
         if let Some(old) = prev_positional {
             state.scopes.set_positional_params(old);
         }
@@ -377,13 +384,24 @@ impl<W: OsWorld> ShellSession<W> {
             let path_sb = SmallBytes::from_slice(path);
             let prev_comments = self.state.syntax.interactive_comments;
             let prev_source = self.state.current_source_file.replace(path_sb.clone());
-            let prev_arg0 = self.state.arg0.clone();
+            let prev_script_name = self.state.script_name.replace(path_sb.clone());
+            let prev_arg0 = if self
+                .state
+                .get_zsh_option("function_argzero")
+                .unwrap_or(true)
+            {
+                Some(std::mem::replace(&mut self.state.arg0, path_sb))
+            } else {
+                None
+            };
             self.state.syntax.interactive_comments = true;
-            self.state.arg0 = path_sb;
             let _ = self.eval_source(&bytes);
             self.state.syntax.interactive_comments = prev_comments;
             self.state.current_source_file = prev_source;
-            self.state.arg0 = prev_arg0;
+            self.state.script_name = prev_script_name;
+            if let Some(prev) = prev_arg0 {
+                self.state.arg0 = prev;
+            }
         }
     }
 

@@ -17,7 +17,7 @@ pub(crate) use unbraced::{
 use crate::arith::parse_arith_expr;
 use crate::word::{
     WordCtx, find_arith_end, find_matching_param_brace, find_matching_paren,
-    find_matching_paren_shell, parse_dquoted_param_word, parse_word_expr, skip_ansi_c_quoted,
+    find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr, skip_ansi_c_quoted,
     skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 use flags::{find_zsh_flag_end, is_history_modifier_start, parse_modifiers, parse_zsh_flags};
@@ -484,7 +484,7 @@ fn parse_param_op(
     }
     if let Some(after) = rest.strip_prefix(b":#") {
         zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":#")));
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Prefix,
             longest: false,
@@ -493,7 +493,7 @@ fn parse_param_op(
     }
     if let Some(after) = rest.strip_prefix(b":%") {
         zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":%")));
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Suffix,
             longest: false,
@@ -541,7 +541,7 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b"##") {
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Prefix,
             longest: true,
@@ -549,7 +549,7 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b"#") {
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Prefix,
             longest: false,
@@ -557,7 +557,7 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b"%%") {
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Suffix,
             longest: true,
@@ -565,7 +565,7 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b"%") {
-        let p = alloc_subword(after, in_double, span, ctx)?;
+        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Suffix,
             longest: false,
@@ -613,7 +613,7 @@ fn parse_replace_op(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ParamOp, Diagnostic> {
     let (pat_raw, rep_raw) = split_unescaped_slash(after, in_double);
-    let pattern = alloc_subword(pat_raw, in_double, span, ctx)?;
+    let pattern = alloc_pattern_subword(pat_raw, in_double, span, ctx)?;
     let replacement = alloc_subword(rep_raw, in_double, span, ctx)?;
     Ok(ParamOp::Replace {
         mode,
@@ -632,7 +632,7 @@ fn parse_case_op(
     let pattern = if after.is_empty() {
         None
     } else {
-        Some(alloc_subword(after, in_double, span, ctx)?)
+        Some(alloc_pattern_subword(after, in_double, span, ctx)?)
     };
     Ok(ParamOp::CaseMod { mode, pattern })
 }
@@ -644,7 +644,21 @@ fn alloc_subword(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordId, Diagnostic> {
     let word = if in_double {
-        parse_dquoted_param_word(raw, span, ctx)?
+        parse_dquoted_param_subword(raw, false, span, ctx)?
+    } else {
+        parse_word_expr(raw, span, ctx)?
+    };
+    Ok(ctx.unit.alloc_word(word, span))
+}
+
+fn alloc_pattern_subword(
+    raw: &[u8],
+    in_double: bool,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordId, Diagnostic> {
+    let word = if in_double {
+        parse_dquoted_param_subword(raw, true, span, ctx)?
     } else {
         parse_word_expr(raw, span, ctx)?
     };

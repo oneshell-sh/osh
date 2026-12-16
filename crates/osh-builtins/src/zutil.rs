@@ -31,6 +31,7 @@ pub(crate) fn builtin_zstyle<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    state.modules.load("zsh/zutil");
     let Some(first) = args.first() else {
         return list_zstyles_pretty(state, world);
     };

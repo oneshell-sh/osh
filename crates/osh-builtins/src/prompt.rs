@@ -52,14 +52,21 @@ pub(crate) fn expand_prompt<W: OsWorld>(
             }
             b'N' => {
                 let name = state
-                    .current_source_file
+                    .script_name
                     .as_ref()
                     .map(SmallBytes::as_bytes)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| (!state.arg0.is_empty()).then_some(state.arg0.as_bytes()))
+                    .or_else(|| {
+                        state
+                            .current_source_file
+                            .as_ref()
+                            .map(SmallBytes::as_bytes)
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| {
                         (!state.zsh_argzero.is_empty()).then_some(state.zsh_argzero.as_bytes())
                     })
-                    .or_else(|| (!state.arg0.is_empty()).then_some(state.arg0.as_bytes()))
                     .unwrap_or(b"osh");
                 out.extend_from_slice(name);
             }

@@ -22,6 +22,7 @@ pub(crate) fn builtin_zle<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    state.modules.load("zsh/zle");
     // `zle` with 0 arguments checks whether a ZLE widget is currently active (false outside ZLE).
     let Some(first) = args.first() else {
         return Ok(ExitStatus::FAILURE);

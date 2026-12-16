@@ -245,17 +245,18 @@ fn parse_word_expr_mode(
     })
 }
 
-/// Parses a subword inside a double-quoted parameter expansion (e.g., `"${1:-it's}"`),
-/// where single quotes `'` are literal while `"..."`, `$`, `` ` ``, and `\"`/`\$`/`\` `/`\\` apply.
+/// Parses a subword inside a double-quoted parameter expansion.
 ///
-/// # Errors
-///
-/// Returns [`Diagnostic`] if an embedded substitution or nested double-quoted string is malformed.
-pub(crate) fn parse_dquoted_param_word(
+/// When `is_pattern` is `false` (e.g., `"${1:-it's}"`), single quotes are literal and
+/// literals are marked quoted. When `is_pattern` is `true` (e.g., `"${x##*: }"`), unescaped
+/// glob metacharacters remain unquoted while `"..."`, matched `'...'`, and `\` escapes quote.
+pub(crate) fn parse_dquoted_param_subword(
     raw: &[u8],
+    is_pattern: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordExpr, Diagnostic> {
+    let lit_quoted = !is_pattern;
     let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
     let mut lit_buf = Vec::new();
     let mut pos = 0usize;
@@ -263,12 +264,36 @@ pub(crate) fn parse_dquoted_param_word(
     while pos < raw.len() {
         match raw[pos] {
             b'"' => {
-                flush_lit(&mut lit_buf, true, &mut parts);
+                flush_lit(&mut lit_buf, lit_quoted, &mut parts);
                 let (dq, next) = parse_double_quoted(raw, pos, span, ctx)?;
                 parts.push(WordPart::DoubleQuoted(dq));
                 pos = next;
             }
+            b'\'' if is_pattern && skip_single_quoted(raw, pos).is_some() => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let (bytes, next) =
+                    parse_single_quoted(raw, pos, ctx.view.options.rc_quotes, span)?;
+                parts.push(WordPart::Literal {
+                    bytes,
+                    quoted: true,
+                });
+                pos = next;
+            }
             b'\\' => {
+                if is_pattern {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    pos += 1;
+                    if let Some(&esc) = raw.get(pos) {
+                        parts.push(WordPart::Literal {
+                            bytes: SmallBytes::from_slice(&[esc]),
+                            quoted: true,
+                        });
+                        pos += 1;
+                    } else {
+                        lit_buf.push(b'\\');
+                    }
+                    continue;
+                }
                 if let Some(&next) = raw.get(pos + 1)
                     && matches!(next, b'"' | b'\\' | b'$' | b'`' | b'}')
                 {
@@ -280,13 +305,13 @@ pub(crate) fn parse_dquoted_param_word(
                 pos += 1;
             }
             b'$' => {
-                flush_lit(&mut lit_buf, true, &mut parts);
+                flush_lit(&mut lit_buf, lit_quoted, &mut parts);
                 let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
             b'`' => {
-                flush_lit(&mut lit_buf, true, &mut parts);
+                flush_lit(&mut lit_buf, lit_quoted, &mut parts);
                 let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
                 parts.push(part);
                 pos = next;
@@ -297,7 +322,7 @@ pub(crate) fn parse_dquoted_param_word(
             }
         }
     }
-    flush_lit(&mut lit_buf, true, &mut parts);
+    flush_lit(&mut lit_buf, lit_quoted, &mut parts);
     Ok(WordExpr {
         parts,
         concat_override: None,

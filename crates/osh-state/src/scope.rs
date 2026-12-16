@@ -110,6 +110,8 @@ pub enum ScopeKind {
         saved_traps: Option<TrapTable>,
         saved_prompt_subst: bool,
         saved_extra_options: Option<FxHashMap<SmallBytes, bool>>,
+        saved_arg0: Option<SmallBytes>,
+        saved_script_name: Option<SmallBytes>,
         lexical_barrier: bool,
     },
     LexicalBlock,

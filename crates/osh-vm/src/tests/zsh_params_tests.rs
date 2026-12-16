@@ -8,7 +8,7 @@ use osh_hir::{
     WordId, WordPart, ZshParamFlag,
 };
 use osh_state::{ShellState, Value};
-use osh_sys::MockWorld;
+use osh_sys::{MockWorld, OsWorld};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
@@ -377,5 +377,219 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
     assert_eq!(
         run_echo(&mut state, &mut world, unit, words),
         "zsh/parameter zsh/zle zle-line-finish zle-line-init 1 3 match_a a* bar baz 2 host=zenbook ver=5.9.2 3 array"
+    );
+}
+
+#[test]
+fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    state.arg0 = SmallBytes::from("osh");
+    let sym_m = state.intern_str("m");
+    let sym_k = state.intern_str("k");
+    let sym_cmds = state.intern_str("commands");
+    let sym_bi = state.intern_str("builtins");
+    let sym_al = state.intern_str("aliases");
+    let sym_gal = state.intern_str("galiases");
+    let sym_rw = state.intern_str("reswords");
+    let sym_opt = state.intern_str("options");
+    let sym_par = state.intern_str("parameters");
+
+    let policy = state.policy.clone();
+    let mut assoc = rustc_hash::FxHashMap::default();
+    assoc.insert(SmallBytes::from("a*b"), SmallBytes::from("star"));
+    assoc.insert(SmallBytes::from("(hello)"), SmallBytes::from("paren"));
+    assoc.insert(SmallBytes::from("(e)foo"), SmallBytes::from("lit_ek"));
+    state
+        .scopes
+        .set_var(
+            sym_m,
+            Value::AssocArray(assoc),
+            AssignScope::Global,
+            &policy,
+        )
+        .unwrap();
+    state
+        .scopes
+        .set_var(
+            sym_k,
+            Value::Scalar(SmallBytes::from("(e)foo")),
+            AssignScope::Global,
+            &policy,
+        )
+        .unwrap();
+    let sym_ll = state.intern_str("ll");
+    let sym_gg = state.intern_str("GG");
+    state
+        .aliases_mut()
+        .set_normal(sym_ll, SmallBytes::from("ls -l"));
+    state
+        .aliases_mut()
+        .set_global(sym_gg, SmallBytes::from("| grep"));
+
+    let mut world = MockWorld::new();
+    world.add_dir("/bin");
+    let fd = world
+        .open_fd(
+            &osh_core::NulFreeBytes::new("/bin/mytool").unwrap(),
+            osh_sys::OpenFlags::WRITE_TRUNC,
+            0o755,
+        )
+        .unwrap();
+    world.close_fd(fd).unwrap();
+    let sym_path = state.intern_str("PATH");
+    state
+        .scopes
+        .set_var(
+            sym_path,
+            Value::Scalar(SmallBytes::from("/bin")),
+            AssignScope::Global,
+            &policy,
+        )
+        .unwrap();
+
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let w_e_star = lit_word(&mut unit, "(e)a*b");
+    let w_hello = lit_word(&mut unit, "(hello)");
+    let w_var_k = param_word(&mut unit, ParamExpand::named(sym_k));
+    let w_e_tool = lit_word(&mut unit, "(e)mytool");
+    let w_e_echo = lit_word(&mut unit, "(e)echo");
+    let w_e_ll = lit_word(&mut unit, "(e)ll");
+    let w_e_gg = lit_word(&mut unit, "(e)GG");
+    let w_ie_if = lit_word(&mut unit, "(Ie)if");
+    let w_e_opt = lit_word(&mut unit, "(e)aliases");
+    let w_e_par = lit_word(&mut unit, "(e)m");
+
+    let words = vec![
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_star)),
+                ..ParamExpand::named(sym_m)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_hello)),
+                ..ParamExpand::named(sym_m)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_var_k)),
+                ..ParamExpand::named(sym_m)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_tool)),
+                ..ParamExpand::named(sym_cmds)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_echo)),
+                ..ParamExpand::named(sym_bi)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_ll)),
+                exists_test: true,
+                ..ParamExpand::named(sym_al)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_gg)),
+                exists_test: true,
+                ..ParamExpand::named(sym_al)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_gg)),
+                exists_test: true,
+                ..ParamExpand::named(sym_gal)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_ie_if)),
+                ..ParamExpand::named(sym_rw)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_opt)),
+                ..ParamExpand::named(sym_opt)
+            },
+        ),
+        param_word(
+            &mut unit,
+            ParamExpand {
+                subscript: Some(Subscript::Key(w_e_par)),
+                ..ParamExpand::named(sym_par)
+            },
+        ),
+    ];
+    let out = run_echo(&mut state, &mut world, unit, words);
+    let parts: Vec<&str> = out.split_whitespace().collect();
+    assert_eq!(parts[0], "star");
+    assert_eq!(parts[1], "paren");
+    assert_eq!(parts[2], "lit_ek");
+    assert_eq!(parts[3], "/bin/mytool");
+    assert_eq!(parts[4], "defined");
+    assert_eq!(parts[5], "1");
+    assert_eq!(parts[6], "0");
+    assert_eq!(parts[7], "1");
+    assert!(parts[8].parse::<usize>().unwrap() > 0);
+    assert_eq!(parts[9], "on");
+    assert_eq!(parts[10], "association");
+
+    // Verify `push_function_frame` / `pop_function_frame` update and restore `arg0` and `%N`.
+    let outer_sym = state.intern_str("outer");
+    let inner_sym = state.intern_str("inner");
+    state.push_function_frame(outer_sym, DialectId::Zsh, Vec::new());
+    assert_eq!(state.arg0.as_bytes(), b"outer");
+    assert_eq!(
+        crate::expand_prompt(b"%N", &state, &world).as_bytes(),
+        b"outer"
+    );
+    // Simulate `source /tmp/plug.zsh` inside `outer`.
+    let prev_sn = state.script_name.replace(SmallBytes::from("/tmp/plug.zsh"));
+    let prev_a0 = std::mem::replace(&mut state.arg0, SmallBytes::from("/tmp/plug.zsh"));
+    assert_eq!(
+        crate::expand_prompt(b"%N", &state, &world).as_bytes(),
+        b"/tmp/plug.zsh"
+    );
+    state.push_function_frame(inner_sym, DialectId::Zsh, Vec::new());
+    assert_eq!(state.arg0.as_bytes(), b"inner");
+    assert_eq!(
+        crate::expand_prompt(b"%N", &state, &world).as_bytes(),
+        b"inner"
+    );
+    state.pop_function_frame();
+    assert_eq!(state.arg0.as_bytes(), b"/tmp/plug.zsh");
+    assert_eq!(
+        crate::expand_prompt(b"%N", &state, &world).as_bytes(),
+        b"/tmp/plug.zsh"
+    );
+    state.script_name = prev_sn;
+    state.arg0 = prev_a0;
+    assert_eq!(state.arg0.as_bytes(), b"outer");
+    state.pop_function_frame();
+    assert_eq!(state.arg0.as_bytes(), b"osh");
+    assert_eq!(
+        crate::expand_prompt(b"%N", &state, &world).as_bytes(),
+        b"osh"
     );
 }

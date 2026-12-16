@@ -1,5 +1,6 @@
 //! Explicit heap-stack Tier-1 bytecode VM with static unwinding and `JitBackend` integration hook.
 
+mod assign;
 mod autoload;
 pub(crate) mod exec;
 pub(crate) mod pipeline;
