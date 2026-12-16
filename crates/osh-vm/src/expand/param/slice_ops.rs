@@ -205,7 +205,7 @@ pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> StrIndexing {
-    if !ctx.state.extra_option("multibyte", true) {
+    if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
         return StrIndexing::Bytes;
     }
     for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {

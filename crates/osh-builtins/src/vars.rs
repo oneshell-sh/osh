@@ -372,7 +372,7 @@ fn run_typeset<W: OsWorld>(
     }
     if rest.is_empty() {
         if cmd_name == "export" || cmd_name == "readonly" {
-            let posix = state.extra_option("posixbuiltins", false);
+            let posix = state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
             let req = if cmd_name == "export" {
                 VarFlags::EXPORT
             } else {
@@ -411,7 +411,7 @@ fn run_typeset<W: OsWorld>(
     }
     if opts.print_mode {
         if (cmd_name == "export" || cmd_name == "readonly")
-            && state.extra_option("posixbuiltins", false)
+            && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
         {
             return apply_typeset_args(cmd_name, rest, &opts, make_local, state, world, host);
         }
@@ -440,8 +440,9 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         None => {
             !opts.force_local
                 && ((opts.add_flags.contains(VarFlags::EXPORT)
-                    && state.extra_option("globalexport", true))
-                    || (cmd_name == "readonly" && state.extra_option("posixbuiltins", false)))
+                    && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
+                    || (cmd_name == "readonly"
+                        && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))
         }
     }
 }

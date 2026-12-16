@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, SyntaxOptions};
-use osh_state::{EmulationMode, ScopeKind, ShellState, StickyEmulation};
+use osh_state::{EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
 use rustc_hash::FxHashMap;
 
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
@@ -16,11 +16,13 @@ pub(crate) fn current_caller_label(state: &ShellState) -> SmallBytes {
     {
         return sf.clone();
     }
-    if let Some(fn_name) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-        ScopeKind::Function { name, .. } => state.interner.try_resolve(name),
+    if let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+        ScopeKind::Function { name, .. } => {
+            ((name.0 as usize) < state.interner.len()).then_some(name)
+        }
         _ => None,
     }) {
-        return SmallBytes::from_slice(fn_name);
+        return state.interner.resolve_small(fn_sym).clone();
     }
     state
         .current_source_file
@@ -35,7 +37,8 @@ pub(crate) struct SavedStickyState {
     pub(crate) restore_options: bool,
     pub(crate) policy: Arc<SemanticsPolicy>,
     pub(crate) syntax: SyntaxOptions,
-    pub(crate) extra_options: FxHashMap<SmallBytes, bool>,
+    pub(crate) extra_options: Arc<FxHashMap<SmallBytes, bool>>,
+    pub(crate) hot_opts: HotOptions,
     pub(crate) prompt_subst: bool,
     pub(crate) no_exec: bool,
     pub(crate) prev_sticky: Option<Box<StickyEmulation>>,
@@ -136,7 +139,7 @@ fn parse_mode(raw: &[u8]) -> Option<EmulationMode> {
 }
 
 fn current_emulation_mode(state: &ShellState) -> EmulationMode {
-    if state.extra_option("cshjunkiequotes", false) {
+    if state.syntax.csh_junkie_quotes {
         return EmulationMode::Csh;
     }
     if state.policy.dialect == DialectId::Posix {
@@ -180,7 +183,8 @@ pub(crate) fn enter_sticky_emulation(
                 restore_options: true,
                 policy: Arc::clone(&state.policy),
                 syntax: state.syntax,
-                extra_options: state.extra_options.clone(),
+                extra_options: Arc::clone(&state.extra_options),
+                hot_opts: state.hot_opts,
                 prompt_subst: state.prompt_subst,
                 no_exec: state.no_exec,
                 prev_sticky: state.active_sticky.take(),
@@ -196,7 +200,8 @@ pub(crate) fn enter_sticky_emulation(
                 restore_options: false,
                 policy: Arc::clone(&state.policy),
                 syntax: state.syntax,
-                extra_options: FxHashMap::default(),
+                extra_options: Arc::clone(&state.extra_options),
+                hot_opts: state.hot_opts,
                 prompt_subst: state.prompt_subst,
                 no_exec: state.no_exec,
                 prev_sticky: state.active_sticky.take(),
@@ -221,6 +226,7 @@ pub(crate) fn apply_func_emulation(
         policy.local_options = true;
         state.policy = Arc::new(policy);
         state.syntax = SyntaxOptions::for_dialect(func_dialect, state.interactive);
+        state.sync_hot_options();
         if func_dialect == DialectId::Posix {
             let _ = state.set_zsh_option("posixtraps", true);
             let _ = state.set_zsh_option("posixbuiltins", true);
@@ -236,9 +242,10 @@ pub(crate) fn leave_sticky_emulation(state: &mut ShellState, saved: SavedStickyS
         state.policy = saved.policy;
         state.syntax = saved.syntax;
         state.extra_options = saved.extra_options;
+        state.hot_opts = saved.hot_opts;
         state.prompt_subst = saved.prompt_subst;
         state.no_exec = saved.no_exec;
-        state.scopes.allexport = state.extra_option("allexport", false);
+        state.scopes.allexport = state.hot_opt(HotOptions::ALL_EXPORT);
     }
     state.active_sticky = saved.prev_sticky;
 }
@@ -257,9 +264,9 @@ pub(crate) fn apply_sticky_profile(state: &mut ShellState, sticky: &StickyEmulat
     state.policy = Arc::new(policy);
     state.syntax = syntax;
     if sticky.reset_all {
-        state.extra_options.clear();
-        state.scopes.allexport = false;
-        state.prompt_subst = false;
+        state.reset_extra_options();
+    } else {
+        state.sync_hot_options();
     }
     match sticky.mode {
         EmulationMode::Sh | EmulationMode::Ksh => {

@@ -9,6 +9,7 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
+use crate::hot_options::HotOptions;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
 use crate::tables::{FunctionEntry, TrapTable};
 use crate::value::{Value, VarFlags};
@@ -130,7 +131,8 @@ pub enum ScopeKind {
         saved_noerrreturn: u32,
         saved_prompt_subst: bool,
         saved_no_exec: bool,
-        saved_extra_options: Option<FxHashMap<SmallBytes, bool>>,
+        saved_extra_options: Option<Arc<FxHashMap<SmallBytes, bool>>>,
+        saved_hot_opts: HotOptions,
         saved_arg0: Option<SmallBytes>,
         saved_script_name: Option<SmallBytes>,
         lexical_barrier: bool,
@@ -243,6 +245,9 @@ pub struct ScopeStack {
     pub(crate) frame_storage_pool: Vec<RecycledFrameStorage>,
     /// Mirrors Zsh `ALL_EXPORT` (`set -a` / `setopt allexport`) for O(1) assignment checks.
     pub allexport: bool,
+    /// Sticky guard set once any `VarFlags::PRIVATE` variable is declared so variable lookup
+    /// skips active-local-frame scans in 1 predicted branch on scripts without private vars.
+    pub has_private_vars: bool,
 }
 
 impl Default for ScopeStack {
@@ -266,6 +271,7 @@ impl ScopeStack {
             cached_envp: None,
             frame_storage_pool: Vec::new(),
             allexport: false,
+            has_private_vars: false,
         }
     }
 
@@ -628,6 +634,9 @@ impl ScopeStack {
         slot: VarSlot,
     ) {
         let sym = slot.name;
+        if slot.flags.contains(VarFlags::PRIVATE) {
+            self.has_private_vars = true;
+        }
         let new_is_export = slot.flags.contains(VarFlags::EXPORT);
         let old_was_export = match existing {
             Some(idx) => matches!(

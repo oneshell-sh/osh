@@ -42,6 +42,7 @@
 //! ```
 
 mod exec_tables;
+pub mod hot_options;
 pub mod module_features;
 pub mod scope;
 mod scope_ops;
@@ -57,6 +58,7 @@ mod tests;
 #[cfg(test)]
 mod tests_zsh;
 
+pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,

@@ -199,7 +199,7 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         || !first.bytes.as_bytes().starts_with(b"=")
         || !field.iter().all(|s| !s.quoted)
         || ctx.state.policy.dialect != DialectId::Zsh
-        || !ctx.state.extra_option("equals", true)
+        || !ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
     {
         return Ok(());
     }
@@ -234,7 +234,7 @@ pub(crate) fn try_apply_magic_equal_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     field: &mut Vec<Segment>,
 ) {
-    if ctx.state.extra_options.is_empty() || !ctx.state.extra_option("magicequalsubst", false) {
+    if !ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST) {
         return;
     }
     let mut seen_eq = false;

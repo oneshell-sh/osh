@@ -324,7 +324,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             ZshParamFlag::Lower => val.map_strings(|s| to_lower_bytes(s, indexing)),
             ZshParamFlag::Capitalize => val.map_strings(|s| capitalize_bytes(s, indexing)),
             ZshParamFlag::Quote => {
-                let equals_opt = ctx.state.extra_option("equals", true);
+                let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
                 val.map_strings(|s| zsh_quote_backslash(s.as_bytes(), equals_opt, indexing))
             }
             ZshParamFlag::EvalParam => val,

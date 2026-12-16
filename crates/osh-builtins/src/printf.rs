@@ -329,14 +329,14 @@ fn format_arg<W: OsWorld>(
     };
     match spec.conv {
         b's' => {
-            let multibyte = state.extra_option("multibyte", true);
+            let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
             let utf8 = crate::util::is_utf8_locale(state);
             format_string_spec(raw, spec, multibyte, utf8, out);
         }
         b'b' => {
             let mut expanded = Vec::with_capacity(raw.len());
             let stop = unescape_bytes(raw, &mut expanded, false);
-            let multibyte = state.extra_option("multibyte", true);
+            let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
             let utf8 = crate::util::is_utf8_locale(state);
             format_string_spec(&expanded, spec, multibyte, utf8, out);
             return Ok(stop);

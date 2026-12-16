@@ -118,7 +118,9 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let id = if !unit.arith_c_prec.is_empty() && ctx.state.extra_option("cprecedences", false) {
+    let id = if !unit.arith_c_prec.is_empty()
+        && ctx.state.hot_opt(osh_state::HotOptions::C_PRECEDENCES)
+    {
         unit.c_prec_arith_for(id).unwrap_or(id)
     } else {
         id
@@ -128,7 +130,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?
         .0
         .clone();
-    let force_float = ctx.state.extra_option("forcefloat", false);
+    let force_float = ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT);
 
     match expr {
         ArithExpr::Int(n) => Ok(if force_float {
@@ -163,7 +165,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ArithExpr::LeadingZeroInt(raw) => {
             let s = std::str::from_utf8(raw.as_bytes()).unwrap_or("0");
-            let val = if ctx.state.extra_option("octalzeroes", false) {
+            let val = if ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES) {
                 i64::from_str_radix(&s[1..], 8)
                     .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
             } else {
@@ -184,8 +186,8 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             expr: inner,
         } => {
             let v = eval_arith(ctx, unit, inner)?;
-            let c_bases = ctx.state.extra_option("cbases", false);
-            let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
+            let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
+            let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
             let group = sep_group.unwrap_or(0);
             if v.is_float() {
                 Ok(ArithVal::FormattedFloat {
@@ -318,7 +320,7 @@ fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let prev_arith = ctx.state.last_arith_val;
     let prev_arg0 = std::mem::replace(&mut ctx.state.arg0, SmallBytes::from_slice(fn_name));
-    let prev_farg0 = ctx.state.extra_option("functionargzero", true);
+    let prev_farg0 = ctx.state.hot_opt(osh_state::HotOptions::FUNCTION_ARGZERO);
     let _ = ctx.state.set_zsh_option("functionargzero", false);
     ctx.state.last_arith_val = (0, false, 0.0);
     let dialect = ctx.state.policy.dialect;

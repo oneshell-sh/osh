@@ -352,18 +352,23 @@ impl ScopeStack {
         name: Symbol,
         mode: ScopeLookupMode,
     ) -> Option<(usize, usize)> {
-        let active_local_frame = self.local_target_frame_idx();
+        let active_local_frame = if self.has_private_vars {
+            self.local_target_frame_idx()
+        } else {
+            usize::MAX
+        };
         let mut idx = self.frames.len();
         while idx > 0 {
             idx -= 1;
             let frame = &self.frames[idx];
             if let Some(slot) = frame.find_slot(name) {
-                let hidden_private = idx != active_local_frame
-                    && matches!(
+                if !self.has_private_vars
+                    || idx == active_local_frame
+                    || !matches!(
                         &frame.slots[slot],
                         ScopeCell::Slot(s) if s.flags.contains(VarFlags::PRIVATE)
-                    );
-                if !hidden_private {
+                    )
+                {
                     return Some((idx, slot));
                 }
             }

@@ -147,12 +147,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             && !argv.is_empty()
             && dialect == DialectId::Zsh
             && is_zsh_decl_builtin(argv[0].as_bytes())
-            && !ctx
-                .state
-                .extra_options
-                .get(b"globassign".as_slice())
-                .copied()
-                .unwrap_or(false)
+            && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
         {
             decl_suppress_assign_glob = true;
         }
@@ -203,7 +198,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     );
 
     let is_posix_special = (dialect == DialectId::Posix
-        || ctx.state.extra_option("posixbuiltins", false))
+        || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
         && (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
             || argv[0].as_bytes() == b"times");
     let mut func_target = if is_posix_special {
@@ -467,7 +462,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         if cmd.starts_with(b"/")
             || cmd.starts_with(b"./")
             || cmd.starts_with(b"../")
-            || !ctx.state.extra_option("pathdirs", false)
+            || !ctx.state.hot_opt(osh_state::HotOptions::PATH_DIRS)
         {
             return None;
         }
@@ -525,7 +520,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     let has_slash = cmd.contains(&b'/');
-    if has_slash && ctx.state.extra_option("restricted", false) {
+    if has_slash && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = write_stderr_msg(ctx.world, cmd, "restricted");
         return Ok(ExitStatus::FAILURE);
     }
@@ -536,7 +531,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         let try_pathdirs = !cmd.starts_with(b"/")
             && !cmd.starts_with(b"./")
             && !cmd.starts_with(b"../")
-            && ctx.state.extra_option("pathdirs", false);
+            && ctx.state.hot_opt(osh_state::HotOptions::PATH_DIRS);
         if try_pathdirs {
             if let Some(found) = resolve_command_path(ctx, cmd) {
                 found

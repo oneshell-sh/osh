@@ -34,7 +34,7 @@ pub(super) fn check_err_action<W: OsWorld>(
     }
 
     // 3. Check `ERR_RETURN` (`noerrreturn == 0`, reset on function entry).
-    if state.extra_option("errreturn", false) && state.noerrreturn == 0 {
+    if state.hot_opt(osh_state::HotOptions::ERR_RETURN) && state.noerrreturn == 0 {
         return if state.in_function() {
             Ok(ControlFlow::Return(st))
         } else {
@@ -309,6 +309,7 @@ pub(super) fn run_debug_trap<W: OsWorld>(
                 Ok(_) => {
                     if before_cmd && !prev_errexit && state.policy.errexit {
                         state.policy_mut().errexit = false;
+                        state.hot_opts.remove(osh_state::HotOptions::ERR_EXIT);
                         skip_cmd = true;
                     }
                     Ok(None)

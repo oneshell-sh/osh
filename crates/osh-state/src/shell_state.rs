@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use osh_core::{
     DialectId, ExitStatus, Fd, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
@@ -8,6 +8,7 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::hot_options::HotOptions;
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
     AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
@@ -21,6 +22,11 @@ pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
+
+fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
+    static EMPTY: OnceLock<Arc<FxHashMap<SmallBytes, bool>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(FxHashMap::default())))
+}
 
 /// Complete, instantiable shell runtime state with zero process-global mutable state.
 ///
@@ -67,7 +73,8 @@ pub struct ShellState {
     pub disabled_builtins: FxHashSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: FxHashSet<SmallBytes>,
-    pub extra_options: FxHashMap<SmallBytes, bool>,
+    pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
+    pub hot_opts: HotOptions,
     pub xtrace_local: bool,
     pub no_exec: bool,
     pub noerrexit: u32,
@@ -137,7 +144,8 @@ impl ShellState {
             disabled_builtins: FxHashSet::default(),
             disabled_reswords: FxHashSet::default(),
             disabled_patterns: FxHashSet::default(),
-            extra_options: FxHashMap::default(),
+            extra_options: empty_extra_options(),
+            hot_opts: HotOptions::for_dialect(dialect, interactive),
             xtrace_local: false,
             no_exec: false,
             noerrexit: 0,
@@ -255,6 +263,47 @@ impl ShellState {
         Arc::make_mut(&mut self.policy)
     }
 
+    /// Fast single-cycle bitmask lookup for hot-path shell options.
+    #[inline(always)]
+    #[must_use]
+    pub const fn hot_opt(&self, flag: HotOptions) -> bool {
+        self.hot_opts.contains(flag)
+    }
+
+    /// Clears extended option overrides and resets `hot_opts` to active dialect defaults.
+    pub fn reset_extra_options(&mut self) {
+        if !self.extra_options.is_empty() {
+            Arc::make_mut(&mut self.extra_options).clear();
+        }
+        self.scopes.allexport = false;
+        self.prompt_subst = false;
+        self.sync_hot_options();
+    }
+
+    /// Recomputes `hot_opts` from `(policy, syntax, interactive, extra_options)` after a
+    /// bulk dialect or emulation mode transition.
+    pub fn sync_hot_options(&mut self) {
+        let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
+        opts.set(HotOptions::CLOBBER, !self.policy.noclobber);
+        opts.set(HotOptions::ERR_EXIT, self.policy.errexit);
+        opts.set(HotOptions::PIPE_FAIL, self.policy.pipefail);
+        opts.set(HotOptions::SHORT_LOOPS, self.syntax.short_loops);
+        opts.set(HotOptions::CSH_JUNKIE_QUOTES, self.syntax.csh_junkie_quotes);
+        opts.set(
+            HotOptions::NO_MATCH,
+            self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
+        );
+        for (k, &v) in self.extra_options.iter() {
+            if let Ok(s) = std::str::from_utf8(k.as_bytes())
+                && let Some(bit) = HotOptions::from_canonical(s)
+            {
+                opts.set(bit, v);
+            }
+        }
+        self.hot_opts = opts;
+        self.scopes.allexport = opts.contains(HotOptions::ALL_EXPORT);
+    }
+
     /// Pushes a function scope frame, snapshotting options and traps for `LOCAL_OPTIONS`
     /// and `LOCAL_TRAPS` restoration on exit.
     pub fn push_function_frame(
@@ -266,7 +315,7 @@ impl ShellState {
         let lexical_barrier =
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_extra_options =
-            (!self.extra_options.is_empty()).then(|| self.extra_options.clone());
+            (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
         let fn_name = ((name.0 as usize) < self.interner.len())
             .then(|| self.interner.resolve_small(name).clone());
         let saved_script_name = if let Some(ref f) = fn_name {
@@ -274,12 +323,7 @@ impl ShellState {
         } else {
             self.script_name.clone()
         };
-        let function_argzero = self.extra_options.is_empty()
-            || self
-                .extra_options
-                .get(b"functionargzero".as_slice())
-                .copied()
-                .unwrap_or(true);
+        let function_argzero = self.hot_opt(HotOptions::FUNCTION_ARGZERO);
         let saved_arg0 = if function_argzero && let Some(f) = fn_name {
             Some(std::mem::replace(&mut self.arg0, f))
         } else {
@@ -309,6 +353,7 @@ impl ShellState {
             saved_prompt_subst: self.prompt_subst,
             saved_no_exec: self.no_exec,
             saved_extra_options,
+            saved_hot_opts: self.hot_opts,
             saved_arg0,
             saved_script_name,
             lexical_barrier,
@@ -330,6 +375,7 @@ impl ShellState {
             saved_prompt_subst,
             saved_no_exec,
             ref mut saved_extra_options,
+            saved_hot_opts,
             ref mut saved_arg0,
             ref mut saved_script_name,
             ..
@@ -354,12 +400,16 @@ impl ShellState {
                 self.no_exec = saved_no_exec;
                 match saved_extra_options.take() {
                     Some(saved) => self.extra_options = saved,
-                    None => self.extra_options.clear(),
+                    None if !self.extra_options.is_empty() => {
+                        Arc::make_mut(&mut self.extra_options).clear();
+                    }
+                    None => {}
                 }
-                self.scopes.allexport = self.extra_option("allexport", false);
+                self.hot_opts = saved_hot_opts;
+                self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
             }
             if restore_traps {
-                let keep_posix_exit = self.extra_option("posixtraps", false);
+                let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);
                 let cur_exit_trap = if keep_posix_exit {
                     self.traps.get(TrapTrigger::Exit).cloned()
                 } else {

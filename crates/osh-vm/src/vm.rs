@@ -513,7 +513,7 @@ impl ShellVm {
             .eval_context
             .last()
             .is_some_and(|tok| tok.as_bytes() == b"eval")
-            && !state.extra_option("evallineno", true);
+            && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
         let preserve_root_lineno = in_eval_no_lineno
             || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
                 state
@@ -551,7 +551,9 @@ impl ShellVm {
                         drain_all_frames(&mut frames, state, world, host);
                         return Err(err);
                     }
-                    if traps::has_debug_trap(state) && !state.extra_option("debugbeforecmd", true) {
+                    if traps::has_debug_trap(state)
+                        && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
+                    {
                         let caller_pc = frames.last().expect("caller frame").pc as u32;
                         let caller_chunk = Arc::clone(&frames.last().expect("caller frame").chunk);
                         if let Some(hook) = caller_chunk.debug_after_at(caller_pc) {
@@ -597,7 +599,7 @@ impl ShellVm {
                 state.current_lineno = ln;
             }
             if traps::has_debug_trap(state)
-                && state.extra_option("debugbeforecmd", true)
+                && state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
                 && let Some(hook) = cur_chunk.debug_before_at(cur_pc as u32)
             {
                 match traps::run_debug_trap(
@@ -638,7 +640,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal) => {
                     if frames.len() == pre_depth
                         && traps::has_debug_trap(state)
-                        && !state.extra_option("debugbeforecmd", true)
+                        && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
                         && let Some(active) = frames.last()
                         && let Some(hook) = cur_chunk.debug_after_at(active.pc as u32)
                     {

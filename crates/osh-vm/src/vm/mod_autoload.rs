@@ -71,21 +71,7 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
 ) -> Result<ModAutoloadOutcome, VmError> {
     // Fast path: skip allocation when no autoloads exist at all.
-    if ctx
-        .state
-        .modules
-        .features
-        .all_autoload_features()
-        .next()
-        .is_none()
-        && ctx
-            .state
-            .modules
-            .features
-            .legacy_autoloads()
-            .next()
-            .is_none()
-    {
+    if !ctx.state.modules.features.has_any_autoloads() {
         return Ok(ModAutoloadOutcome::NotRegistered);
     }
     let target = ModuleFeature::new(kind, SmallBytes::from_slice(name));

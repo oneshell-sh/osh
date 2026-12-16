@@ -107,7 +107,7 @@ pub(super) fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     if !append
         && base == ArrayBase::OneBased
         && idx == 0
-        && !ctx.state.extra_option("kshzerosubscript", false)
+        && !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT)
     {
         return Err(VmError::Runtime(format!(
             "{var_name}: assignment to invalid subscript range"
@@ -258,7 +258,9 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     }
 
     // Non-append single char replacement.
-    if base == ArrayBase::OneBased && idx == 0 && !ctx.state.extra_option("kshzerosubscript", false)
+    if base == ArrayBase::OneBased
+        && idx == 0
+        && !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT)
     {
         return Err(VmError::Runtime(format!(
             "{var_name}: assignment to invalid subscript range"

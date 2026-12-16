@@ -64,8 +64,8 @@ fn run_unset<W: OsWorld>(
         ksh_glob: state.syntax.ksh_glob,
         nocase: state.policy.glob_nocase,
     };
-    let strict_unfunc =
-        state.policy.dialect == DialectId::Zsh && !state.extra_option("posixbuiltins", false);
+    let strict_unfunc = state.policy.dialect == DialectId::Zsh
+        && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
 
     for arg in &args[idx..] {
         let raw = arg.as_bytes();
@@ -100,7 +100,7 @@ fn run_unset<W: OsWorld>(
                 }
             } else if raw == b"TRAPEXIT"
                 && state.in_function()
-                && !state.extra_option("posixtraps", false)
+                && !state.hot_opt(osh_state::HotOptions::POSIX_TRAPS)
             {
                 state.func_exit_trap = None;
             } else {
@@ -359,10 +359,14 @@ pub(crate) fn builtin_set<W: OsWorld>(
                         world,
                     );
                 }
-                b'e' => state.policy_mut().errexit = enable,
+                b'e' => {
+                    let _ = state.set_zsh_option("errexit", enable);
+                }
                 b'u' => state.policy_mut().nounset = enable,
                 b'f' => state.policy_mut().glob_on_expansion = !enable,
-                b'C' => state.policy_mut().noclobber = enable,
+                b'C' => {
+                    let _ = state.set_zsh_option("clobber", !enable);
+                }
                 b'n' => state.no_exec = enable,
                 b'x' => {
                     let _ = state.set_zsh_option("xtrace", enable);
@@ -514,7 +518,7 @@ fn run_setopt<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
-        let ksh_print = state.extra_option("kshoptionprint", false);
+        let ksh_print = state.hot_opt(osh_state::HotOptions::KSH_OPTION_PRINT);
         let mut out = Vec::new();
         for (opt, on) in state.list_zsh_options() {
             if ksh_print {
@@ -608,7 +612,7 @@ fn set_option_checked(state: &mut ShellState, name: &str, enable: bool) -> Resul
     } else {
         (norm.as_str(), enable)
     };
-    if base == "restricted" && !target_on && state.extra_option("restricted", false) {
+    if base == "restricted" && !target_on && state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         return Err("can't change option: restricted".to_owned());
     }
     state

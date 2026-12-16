@@ -45,7 +45,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<bool, VmError> {
     let pat_str = std::str::from_utf8(pattern)
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
-    let rematch_pcre = ctx.state.extra_option("rematchpcre", false);
+    let rematch_pcre = ctx.state.hot_opt(osh_state::HotOptions::REMATCH_PCRE);
     if !rematch_pcre && pat_str.contains("[:ascii:]") {
         let _ = write_all_fd(
             ctx.world,

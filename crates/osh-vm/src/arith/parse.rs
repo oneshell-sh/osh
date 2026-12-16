@@ -32,7 +32,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Int(i64::from(ctx.state.last_status.0)));
     }
     if let Some(num) = parse_zsh_number(trimmed) {
-        return Ok(if ctx.state.extra_option("forcefloat", false) {
+        return Ok(if ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT) {
             ArithVal::Float(num.to_float())
         } else {
             num
@@ -483,12 +483,13 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         val
     };
-    let store_val =
-        if existing_flags.is_empty() && ctx.state.extra_option("posixidentifiers", false) {
-            Value::Scalar(final_val.to_small_bytes())
-        } else {
-            final_val.to_value()
-        };
+    let store_val = if existing_flags.is_empty()
+        && ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS)
+    {
+        Value::Scalar(final_val.to_small_bytes())
+    } else {
+        final_val.to_value()
+    };
     crate::vm::assign::special::maybe_warn_nested_var(ctx.state, ctx.world, target, &store_val);
     ctx.state
         .scopes

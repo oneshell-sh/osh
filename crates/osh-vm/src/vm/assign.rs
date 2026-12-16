@@ -33,7 +33,7 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
     assigns: &[Assignment],
     env_prefix: bool,
 ) -> Result<AssignOutcome, VmError> {
-    let restricted = ctx.state.extra_option("restricted", false);
+    let restricted = ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED);
     for assign in assigns {
         let scope = if env_prefix {
             AssignScope::EnvPrefix
@@ -510,7 +510,7 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Value, bool, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
-            if ctx.state.extra_option("globassign", false) && !existing_is_assoc {
+            if ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN) && !existing_is_assoc {
                 let raw_word = expand_word_scalar(ctx, unit, *word_id)?;
                 if raw_word
                     .as_bytes()

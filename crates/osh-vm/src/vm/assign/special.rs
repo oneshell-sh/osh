@@ -183,8 +183,8 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     sym: Symbol,
     assigned_val: &Value,
 ) {
-    let warn_nested = state.extra_option("warnnestedvar", false);
-    let warn_global = state.extra_option("warncreateglobal", false);
+    let warn_nested = state.hot_opt(osh_state::HotOptions::WARN_NESTED_VAR);
+    let warn_global = state.hot_opt(osh_state::HotOptions::WARN_CREATE_GLOBAL);
     if !warn_nested && !warn_global {
         return;
     }

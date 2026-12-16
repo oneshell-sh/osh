@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use osh_core::{AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, SmallBytes};
 
+use crate::hot_options::HotOptions;
 use crate::scope::StateError;
 use crate::shell_state::ShellState;
 
@@ -415,7 +418,8 @@ impl ShellState {
             ZshOption::ShWordSplit => self.policy_mut().word_split_default = effective,
             ZshOption::GlobSubst => self.policy_mut().glob_on_expansion = effective,
             ZshOption::NoMatch => {
-                self.extra_options
+                self.hot_opts.set(HotOptions::NO_MATCH, effective);
+                Arc::make_mut(&mut self.extra_options)
                     .insert(SmallBytes::from("nomatch"), effective);
                 let nullglob = self.policy.glob_nomatch == NoMatchPolicy::NullGlob;
                 if !nullglob {
@@ -427,10 +431,7 @@ impl ShellState {
                 }
             }
             ZshOption::NullGlob => {
-                let nomatch = self.extra_option(
-                    "nomatch",
-                    matches!(self.policy.dialect, DialectId::Zsh | DialectId::Fish),
-                );
+                let nomatch = self.hot_opt(HotOptions::NO_MATCH);
                 let policy = self.policy_mut();
                 if effective {
                     policy.glob_nomatch = NoMatchPolicy::NullGlob;
@@ -458,13 +459,25 @@ impl ShellState {
             ZshOption::Multios => self.policy_mut().multios = effective,
             ZshOption::ExtendedGlob => self.syntax.extended_glob = effective,
             ZshOption::RcQuotes => self.syntax.rc_quotes = effective,
-            ZshOption::ShortLoops => self.syntax.short_loops = effective,
+            ZshOption::ShortLoops => {
+                self.syntax.short_loops = effective;
+                self.hot_opts.set(HotOptions::SHORT_LOOPS, effective);
+            }
             ZshOption::InteractiveComments => self.syntax.interactive_comments = effective,
             ZshOption::IgnoreBraces => self.syntax.ignore_braces = effective,
-            ZshOption::ErrExit => self.policy_mut().errexit = effective,
+            ZshOption::ErrExit => {
+                self.policy_mut().errexit = effective;
+                self.hot_opts.set(HotOptions::ERR_EXIT, effective);
+            }
             ZshOption::Unset => self.policy_mut().nounset = !effective,
-            ZshOption::PipeFail => self.policy_mut().pipefail = effective,
-            ZshOption::Clobber => self.policy_mut().noclobber = !effective,
+            ZshOption::PipeFail => {
+                self.policy_mut().pipefail = effective;
+                self.hot_opts.set(HotOptions::PIPE_FAIL, effective);
+            }
+            ZshOption::Clobber => {
+                self.policy_mut().noclobber = !effective;
+                self.hot_opts.set(HotOptions::CLOBBER, effective);
+            }
             ZshOption::RcExpandParam => {
                 self.policy_mut().concat_mode = if effective {
                     ConcatMode::Cartesian {
@@ -493,27 +506,35 @@ impl ShellState {
             ZshOption::AliasFuncDef => self.syntax.alias_func_def = effective,
             ZshOption::IgnoreCloseBraces => self.syntax.ignore_close_braces = effective,
             ZshOption::CshJunkieLoops => self.syntax.csh_junkie_loops = effective,
-            ZshOption::CshJunkieQuotes => self.syntax.csh_junkie_quotes = effective,
+            ZshOption::CshJunkieQuotes => {
+                self.syntax.csh_junkie_quotes = effective;
+                self.hot_opts.set(HotOptions::CSH_JUNKIE_QUOTES, effective);
+            }
             ZshOption::ShortRepeat => self.syntax.short_repeat = effective,
             ZshOption::KshTypeset => self.syntax.ksh_typeset = effective,
             ZshOption::Exec => self.no_exec = !effective,
             ZshOption::Extended("interactive") => self.interactive = effective,
             ZshOption::Extended("allexport") => {
                 self.scopes.allexport = effective;
-                self.extra_options
+                self.hot_opts.set(HotOptions::ALL_EXPORT, effective);
+                Arc::make_mut(&mut self.extra_options)
                     .insert(SmallBytes::from("allexport"), effective);
             }
             ZshOption::Extended("restricted") => {
-                if !effective && self.extra_option("restricted", false) {
+                if !effective && self.hot_opt(HotOptions::RESTRICTED) {
                     return Err(StateError::UnknownOption {
                         name: "can't change option: restricted".to_owned(),
                     });
                 }
-                self.extra_options
+                self.hot_opts.set(HotOptions::RESTRICTED, effective);
+                Arc::make_mut(&mut self.extra_options)
                     .insert(SmallBytes::from("restricted"), effective);
             }
             ZshOption::Extended(key) => {
-                self.extra_options.insert(SmallBytes::from(key), effective);
+                if let Some(bit) = HotOptions::from_canonical(key) {
+                    self.hot_opts.set(bit, effective);
+                }
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(key), effective);
             }
         }
         Ok(())

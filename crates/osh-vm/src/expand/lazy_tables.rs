@@ -471,49 +471,50 @@ pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: osh_core::Array
     arr.get_indexed(idx, base).is_some()
 }
 
-/// Formats Zsh single-letter active option flags for `$-` using direct `policy` / `extra_option` reads.
+/// Formats Zsh single-letter active option flags for `$-` using direct `policy` / `HotOptions` reads.
 pub(super) fn format_shell_flags(state: &osh_state::ShellState) -> SmallBytes {
+    use osh_state::HotOptions;
     let mut flags = String::with_capacity(12);
-    if state.extra_option("notify", true) {
+    if state.hot_opt(HotOptions::NOTIFY) {
         flags.push('5');
     }
-    if state.extra_option("bgnice", true) {
+    if state.hot_opt(HotOptions::BG_NICE) {
         flags.push('6');
     }
-    if state.extra_option("globalrcs", true) {
+    if state.hot_opt(HotOptions::GLOBAL_RCS) {
         flags.push('9');
     }
-    if !state.extra_option("clobber", true) {
+    if state.policy.noclobber || !state.hot_opt(HotOptions::CLOBBER) {
         flags.push('C');
     }
-    if !state.extra_option("glob", true) {
+    if !state.hot_opt(HotOptions::GLOB) {
         flags.push('F');
     }
     if state.policy.glob_nomatch == osh_core::NoMatchPolicy::NullGlob {
         flags.push('G');
     }
-    if state.extra_option("allexport", false) {
+    if state.hot_opt(HotOptions::ALL_EXPORT) {
         flags.push('a');
     }
     if state.policy.errexit {
         flags.push('e');
     }
-    if !state.extra_option("rcs", true) {
+    if !state.hot_opt(HotOptions::RCS) {
         flags.push('f');
     }
     if state.interactive {
         flags.push('i');
     }
-    if state.extra_option("monitor", state.interactive) {
+    if state.hot_opt(HotOptions::MONITOR) {
         flags.push('m');
     }
     if state.policy.nounset {
         flags.push('u');
     }
-    if state.extra_option("verbose", false) {
+    if state.hot_opt(HotOptions::VERBOSE) {
         flags.push('v');
     }
-    if state.extra_option("xtrace", false) {
+    if state.hot_opt(HotOptions::XTRACE) {
         flags.push('x');
     }
     if state.policy.word_split_default {

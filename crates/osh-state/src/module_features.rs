@@ -176,6 +176,13 @@ impl ModuleFeatureRegistry {
         self.custom_autoload_mods.contains(module)
     }
 
+    /// Returns `true` when any module feature autoload rule is registered.
+    #[inline]
+    #[must_use]
+    pub fn has_any_autoloads(&self) -> bool {
+        !self.autoloads.is_empty() || !self.legacy_autoloads.is_empty()
+    }
+
     pub fn all_autoload_features(
         &self,
     ) -> impl Iterator<Item = (&SmallBytes, &[(ModuleFeature, bool)])> {

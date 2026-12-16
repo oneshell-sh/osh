@@ -480,7 +480,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_path: &[u8],
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
-    if mode != OpenMode::Read && ctx.state.extra_option("restricted", false) {
+    if mode != OpenMode::Read && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         return Err(VmError::Runtime(
             "writing redirection not allowed in restricted mode".to_owned(),
         ));
@@ -492,7 +492,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Ok(meta) = ctx.world.stat(&path)
         && meta.is_file
     {
-        let allow_empty = meta.size == 0 && ctx.state.extra_option("clobberempty", false);
+        let allow_empty = meta.size == 0 && ctx.state.hot_opt(osh_state::HotOptions::CLOBBER_EMPTY);
         if !allow_empty {
             return Err(VmError::Runtime(format!(
                 "file exists (noclobber): {}",

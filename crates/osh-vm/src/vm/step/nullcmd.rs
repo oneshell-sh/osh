@@ -43,7 +43,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !has_out && !has_in {
         return Ok(None);
     }
-    if ctx.state.extra_option("cshnullcmd", false) {
+    if ctx.state.hot_opt(osh_state::HotOptions::CSH_NULL_CMD) {
         let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));

@@ -152,7 +152,7 @@ impl ShellVm {
                         if is_empty_stmt(&hir, hir.root) {
                             state.last_status = ExitStatus::SUCCESS;
                         }
-                        let prev_xtrace = state.extra_option("xtrace", false);
+                        let prev_xtrace = state.hot_opt(osh_state::HotOptions::XTRACE);
                         let prev_local = state.xtrace_local;
                         let saved_xtrace = if func_traced {
                             let _ = state.set_zsh_option("xtrace", true);
@@ -170,10 +170,8 @@ impl ShellVm {
                         let caller_label = crate::vm::sticky::current_caller_label(state);
                         let call_line = state.current_lineno;
                         let fn_last_arg = args.last().cloned().or_else(|| {
-                            state
-                                .interner
-                                .try_resolve(func_name)
-                                .map(osh_core::SmallBytes::from_slice)
+                            ((func_name.0 as usize) < state.interner.len())
+                                .then(|| state.interner.resolve_small(func_name).clone())
                         });
                         state.call_trace.push((caller_label, call_line));
                         state

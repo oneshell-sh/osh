@@ -41,7 +41,7 @@ pub(crate) fn write_stderr<W: OsWorld>(world: &mut W, cmd: &str, msg: &str) {
 /// `LANG`) is UTF-8 rather than `C`/`POSIX`.
 #[must_use]
 pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
-    if !state.extra_option("multibyte", true) {
+    if !state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
         return false;
     }
     for var in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {

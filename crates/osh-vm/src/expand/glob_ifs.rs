@@ -167,10 +167,10 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
-    if field
-        .iter()
-        .any(|s| s.glob_eligible && has_unclosed_bracket(s.bytes.as_bytes()))
-        && ctx.state.extra_option("badpattern", true)
+    if ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN)
+        && field
+            .iter()
+            .any(|s| s.glob_eligible && has_unclosed_bracket(s.bytes.as_bytes()))
     {
         let lit = concat_segments_literal(field);
         return Err(VmError::Runtime(format!(
@@ -225,7 +225,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         nocase: ctx.state.policy.glob_nocase,
         extended_glob: ext,
         ksh_glob: ksh,
-        numeric_glob_sort: ctx.state.extra_option("numericglobsort", false),
+        numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
         qualifiers: effective_quals,
     };
 
@@ -562,11 +562,7 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Option<Vec<Segment>> {
     // Under SH_FILE_EXPANSION (default in sh/ksh emulation), tilde expansion runs BEFORE
     // parameter expansion, so `~` produced by `$v` must not be tilde-expanded (`E01 #70`).
-    let sh_file_exp = ctx.state.extra_option(
-        "shfileexpansion",
-        ctx.state.policy.dialect == DialectId::Posix,
-    );
-    if sh_file_exp {
+    if ctx.state.hot_opt(osh_state::HotOptions::SH_FILE_EXPANSION) {
         return None;
     }
     let first = field.first()?;

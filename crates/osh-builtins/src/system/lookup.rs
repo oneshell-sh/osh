@@ -100,7 +100,8 @@ pub(crate) fn builtin_command<W: OsWorld>(
     }
 
     let cmd = rest[0].as_bytes();
-    if (state.policy.dialect != DialectId::Zsh || state.extra_option("posixbuiltins", false))
+    if (state.policy.dialect != DialectId::Zsh
+        || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
         && is_known_builtin(cmd)
     {
         return dispatch_builtin(cmd, &rest[1..], state, world, host);
@@ -228,7 +229,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
     if rest.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
-    if state.extra_option("restricted", false) {
+    if state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         write_stderr(
             world,
             "exec",
@@ -241,7 +242,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
     }
     let cmd = rest[0].as_bytes();
     if state.policy.dialect == DialectId::Zsh
-        && !state.extra_option("posixbuiltins", false)
+        && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
         && state
             .interner
             .lookup(cmd)

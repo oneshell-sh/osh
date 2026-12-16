@@ -375,7 +375,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         (Some(args[0].as_bytes()), &args[1..])
     };
 
-    let posix_traps = state.extra_option("posixtraps", false);
+    let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
     let in_fn = state.in_function();
 
     for sig_arg in sig_args {

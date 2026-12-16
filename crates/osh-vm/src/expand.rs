@@ -91,12 +91,12 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
-    let effective_glob = if glob_mode == GlobMode::Disabled || !ctx.state.extra_option("glob", true)
-    {
-        GlobMode::Disabled
-    } else {
-        glob_mode
-    };
+    let effective_glob =
+        if glob_mode == GlobMode::Disabled || !ctx.state.hot_opt(osh_state::HotOptions::GLOB) {
+            GlobMode::Disabled
+        } else {
+            glob_mode
+        };
 
     if let Some(fast) = try_zsh_fast_path(ctx, unit, word, effective_glob)? {
         return Ok(fast);
@@ -144,7 +144,7 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let combined = combine_fragments(fragments);
     let ifs = read_ifs(ctx);
     let magic_ksh_no_split =
-        ctx.state.extra_option("magicequalsubst", false) && ctx.state.syntax.ksh_typeset;
+        ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST) && ctx.state.syntax.ksh_typeset;
     let mut after_split: Vec<Vec<Segment>> = Vec::with_capacity(combined.len());
     for field in combined {
         if magic_ksh_no_split && field_has_assign_eq(&field) {
@@ -255,16 +255,19 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if raw.starts_with(b"=")
                     && raw.len() > 1
                     && ctx.state.policy.dialect == DialectId::Zsh
-                    && ctx.state.extra_option("equals", true)
+                    && ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
                 {
                     return Ok(None);
                 }
-                if raw.contains(&b'=') && ctx.state.extra_option("magicequalsubst", false) {
+                if ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST)
+                    && raw.contains(&b'=')
+                {
                     return Ok(None);
                 }
-                if raw.contains(&b'[')
-                    && glob_mode != GlobMode::Disabled
-                    && ctx.state.extra_option("badpattern", true)
+                if glob_mode != GlobMode::Disabled
+                    && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN)
+                    && raw.len() > 1
+                    && raw.contains(&b'[')
                 {
                     return Ok(None);
                 }

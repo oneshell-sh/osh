@@ -79,9 +79,13 @@ fn main() {
 
         for (flag, enable) in config.short_opts {
             match flag {
-                b'e' => session.state.policy_mut().errexit = enable,
+                b'e' => {
+                    let _ = session.state.set_zsh_option("errexit", enable);
+                }
                 b'u' => session.state.policy_mut().nounset = enable,
-                b'C' => session.state.policy_mut().noclobber = enable,
+                b'C' => {
+                    let _ = session.state.set_zsh_option("clobber", !enable);
+                }
                 b'n' => session.state.no_exec = enable,
                 b'x' => {
                     let _ = session.state.set_zsh_option("xtrace", enable);

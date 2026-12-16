@@ -486,7 +486,7 @@ fn expand_print_prompt<W: OsWorld>(
             cur = val;
         }
     }
-    if state.extra_option("promptbang", false) {
+    if state.hot_opt(osh_state::HotOptions::PROMPT_BANG) {
         let hist_num = state.history.len().to_string();
         let mut out = Vec::with_capacity(cur.len());
         let mut i = 0;
@@ -506,7 +506,7 @@ fn expand_print_prompt<W: OsWorld>(
         }
         cur = out;
     }
-    if state.extra_option("promptpercent", true) {
+    if state.hot_opt(osh_state::HotOptions::PROMPT_PERCENT) {
         return Ok(expand_prompt(&cur, state, world));
     }
     Ok(SmallBytes::from(cur))

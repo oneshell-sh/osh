@@ -319,9 +319,9 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                 sym: Some(sym),
             });
         };
-        if ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
+        if let Value::AssocArray(ref mut map) = val
+            && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
             && !is_locally_shadowed(ctx.state, sym)
-            && let Value::AssocArray(ref mut map) = val
         {
             map.insert(
                 SmallBytes::from("pid"),
@@ -350,8 +350,8 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Value::DenseArray(v) => ParamVal::Array(v),
                 Value::AssocArray(m) => ParamVal::Assoc(m.into_iter().collect()),
                 other => {
-                    let c_bases = ctx.state.extra_option("cbases", false);
-                    let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
+                    let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
+                    let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
                     crate::expand::var_format::format_slot_value(
                         other,
                         slot.flags,
@@ -362,8 +362,8 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
         } else {
-            let c_bases = ctx.state.extra_option("cbases", false);
-            let octal_zeroes = ctx.state.extra_option("octalzeroes", false);
+            let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
+            let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
             crate::expand::var_format::format_slot_value(
                 val,
                 slot.flags,
@@ -379,7 +379,9 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
 
-    let Some(name) = ctx.state.interner.try_resolve(sym).map(<[u8]>::to_vec) else {
+    let name = if (sym.0 as usize) < ctx.state.interner.len() {
+        ctx.state.interner.resolve_small(sym).clone()
+    } else {
         return Ok(ResolvedTarget {
             val: ParamVal::Unset,
             type_meta: None,
@@ -387,7 +389,8 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     };
 
-    match try_autoload_module_feature(ctx, ModuleFeatureKind::Param, &name)? {
+    let name_bytes = name.as_bytes();
+    match try_autoload_module_feature(ctx, ModuleFeatureKind::Param, name_bytes)? {
         ModAutoloadOutcome::Failed => return Err(VmError::Exit(ExitStatus::FAILURE)),
         ModAutoloadOutcome::Loaded => {
             if ctx.state.scopes.try_get(sym, mode)?.is_some() {
@@ -397,7 +400,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         ModAutoloadOutcome::NotRegistered => {}
     }
 
-    if !ctx.state.modules.is_param_feature_enabled(&name) {
+    if !ctx.state.modules.is_param_feature_enabled(name_bytes) {
         return Ok(ResolvedTarget {
             val: ParamVal::Unset,
             type_meta: None,
@@ -405,7 +408,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
 
-    let lazy = match name.as_slice() {
+    let lazy = match name_bytes {
         // Lazy Zsh scalar special parameters (zero startup allocation).
         b"0" => ParamVal::Scalar(resolve_arg0(ctx)),
         b"OPTIND" => ParamVal::Scalar(SmallBytes::from("1")),
@@ -539,7 +542,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => ParamVal::Unset,
     };
     let lazy_meta = need_meta
-        .then(|| lazy_special_type_meta(ctx.state, &name))
+        .then(|| lazy_special_type_meta(ctx.state, name_bytes))
         .flatten();
     Ok(ResolvedTarget {
         val: lazy,

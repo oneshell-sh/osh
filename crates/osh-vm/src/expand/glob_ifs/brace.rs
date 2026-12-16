@@ -70,7 +70,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     empty_annihilates: false,
                 });
             }
-            if !ctx.state.extra_option("braceccl", false) {
+            if !ctx.state.hot_opt(osh_state::HotOptions::BRACE_CCL) {
                 let mut lit = Vec::with_capacity(expanded.len() + 2);
                 lit.push(b'{');
                 lit.extend_from_slice(expanded.as_bytes());

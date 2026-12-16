@@ -86,7 +86,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 let was_fn = finished.is_function;
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
-                if was_fn && state.extra_option("localloops", false) {
+                if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
                     let _ = crate::redir::write_all_fd(
                         world,
                         osh_core::Fd::STDERR,
@@ -103,7 +103,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 let was_fn = finished.is_function;
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
-                if was_fn && state.extra_option("localloops", false) {
+                if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
                     let _ = crate::redir::write_all_fd(
                         world,
                         osh_core::Fd::STDERR,

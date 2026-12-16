@@ -27,7 +27,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut in_fd = Fd::STDIN;
     let mut idx = 0usize;
     let utf8 = is_utf8_locale(state);
-    let multibyte = state.extra_option("multibyte", true);
+    let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
 
     while idx < args.len() {
         let bytes = args[idx].as_bytes();

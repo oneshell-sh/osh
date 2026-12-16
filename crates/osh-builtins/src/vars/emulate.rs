@@ -180,7 +180,8 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
             .collect();
         let saved_policy = Arc::clone(&state.policy);
         let saved_syntax = state.syntax;
-        let saved_extra = state.extra_options.clone();
+        let saved_extra = Arc::clone(&state.extra_options);
+        let saved_hot_opts = state.hot_opts;
         let saved_prompt_subst = state.prompt_subst;
         let saved_no_exec = state.no_exec;
         let saved_sticky = state.active_sticky.replace(Box::new(sticky.clone()));
@@ -190,6 +191,8 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         state.policy = saved_policy;
         state.syntax = saved_syntax;
         state.extra_options = saved_extra;
+        state.hot_opts = saved_hot_opts;
+        state.scopes.allexport = state.hot_opt(osh_state::HotOptions::ALL_EXPORT);
         state.prompt_subst = saved_prompt_subst;
         state.no_exec = saved_no_exec;
 
@@ -256,9 +259,9 @@ fn apply_emulation(
     state.policy = Arc::new(policy);
     state.syntax = syntax;
     if reset_all {
-        state.extra_options.clear();
-        state.scopes.allexport = false;
-        state.prompt_subst = false;
+        state.reset_extra_options();
+    } else {
+        state.sync_hot_options();
     }
     match mode {
         EmulMode::Sh | EmulMode::Ksh => {

@@ -129,7 +129,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            if ctx.state.extra_option("posixbuiltins", false) {
+            if ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS) {
                 let _ = apply_assignments(ctx, unit, &cmd.assigns, false)?;
             } else {
                 ctx.state
@@ -145,7 +145,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(ExitStatus::SUCCESS));
     }
 
-    if ctx.state.extra_option("restricted", false) {
+    if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
         let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: exec: restricted\n");
         ctx.state.last_status = ExitStatus::FAILURE;
@@ -156,7 +156,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && !login_dash
         && argv0_override.is_none()
         && ctx.state.policy.dialect == DialectId::Zsh
-        && !ctx.state.extra_option("posixbuiltins", false)
+        && !ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
         && ctx
             .state
             .interner
@@ -512,7 +512,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         .source_text
         .as_ref()
         .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
-    let posix_traps = state.extra_option("posixtraps", false);
+    let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
     let in_fn = state.in_function();
     for name in expanded_names {
         let sym = state.intern(name.as_bytes());
@@ -624,7 +624,10 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     crate::vm::xtrace::emit_xtrace_line(state, world, b"'(anon)'");
     let saved_xtrace = if anon_traced {
-        let prev = (state.extra_option("xtrace", false), state.xtrace_local);
+        let prev = (
+            state.hot_opt(osh_state::HotOptions::XTRACE),
+            state.xtrace_local,
+        );
         let _ = state.set_zsh_option("xtrace", true);
         state.xtrace_local = true;
         Some(prev)

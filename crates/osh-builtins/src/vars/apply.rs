@@ -193,6 +193,9 @@ pub(super) fn update_slot_flags(
         }
         slot.flags.remove(remove);
         slot.flags |= add;
+        if add.contains(VarFlags::PRIVATE) {
+            state.scopes.has_private_vars = true;
+        }
         if let Some(w) = justify_width {
             slot.justify_width = w;
         }
@@ -319,8 +322,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let typeset_to_unset = state.extra_option("typesettounset", false);
-    let typeset_silent = state.extra_option("typesetsilent", false);
+    let typeset_to_unset = state.hot_opt(osh_state::HotOptions::TYPESET_TO_UNSET);
+    let typeset_silent = state.hot_opt(osh_state::HotOptions::TYPESET_SILENT);
     let mut status = ExitStatus::SUCCESS;
 
     for arg in rest {
@@ -563,7 +566,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 } else if opts.add_flags.contains(VarFlags::FLOAT) {
                     Some(Value::Float(0.0))
                 } else if opts.add_flags.contains(VarFlags::READONLY)
-                    && state.extra_option("posixbuiltins", false)
+                    && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
                 {
                     None
                 } else {

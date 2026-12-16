@@ -65,7 +65,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         .push(SmallBytes::from("loadautofunc"));
 
     let load_dialect = ctx.state.policy.dialect;
-    let ksh_style = spec.ksh_style || ctx.state.extra_option("kshautoload", false);
+    let ksh_style = spec.ksh_style || ctx.state.hot_opt(osh_state::HotOptions::KSH_AUTOLOAD);
     let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
     let eval_res = if is_sole_fn_def {
         ctx.host
