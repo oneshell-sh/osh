@@ -9,7 +9,7 @@ use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, WordExpr};
 use osh_parse_zsh::ZshFrontend;
-use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError, expand_prompt as vm_expand_prompt};
 use osh_zle::{CompletionItem, ZleHost, default_complete_word};
@@ -149,16 +149,51 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         line: &[u8],
         cursor: usize,
     ) -> Vec<CompletionItem> {
-        let mut items = default_complete_word(state, world, line, cursor);
         let cursor = cursor.min(line.len());
         let (word_start, word_bytes) = extract_word_at_cursor(line, cursor);
-        if !is_command_position(line, word_start)
-            || word_bytes.starts_with(b"$")
-            || word_bytes.contains(&b'/')
+
+        if word_bytes.starts_with(b"$") {
+            return default_complete_word(state, world, line, cursor);
+        }
+
+        if is_command_position(line, word_start) && !word_bytes.contains(&b'/') {
+            return self.complete_command_with_builtins(state, world, line, cursor, word_bytes);
+        }
+
+        // Argument position: check `state.compdefs` before falling back to path completion.
+        if let Some(cmd_name) = extract_command_name(line, word_start)
+            && let Some(handler) = state.compdefs.get(cmd_name).cloned()
+            && let Some(items) = self.complete_via_compdef(
+                state,
+                world,
+                handler.as_bytes(),
+                line,
+                cursor,
+                word_bytes,
+            )
+            && !items.is_empty()
         {
             return items;
         }
 
+        default_complete_word(state, world, line, cursor)
+    }
+
+    fn is_line_complete(&self, line: &[u8]) -> bool {
+        is_zsh_line_complete(line)
+    }
+}
+
+impl SessionZleHost<'_> {
+    fn complete_command_with_builtins<W: OsWorld>(
+        &mut self,
+        state: &ShellState,
+        world: &W,
+        line: &[u8],
+        cursor: usize,
+        word_bytes: &[u8],
+    ) -> Vec<CompletionItem> {
+        let mut items = default_complete_word(state, world, line, cursor);
         let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
         for item in items.drain(..) {
             merged.entry(item.insertion.clone()).or_insert(item);
@@ -174,9 +209,123 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         merged.into_values().collect()
     }
 
-    fn is_line_complete(&self, line: &[u8]) -> bool {
-        is_zsh_line_complete(line)
+    fn complete_via_compdef<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        handler: &[u8],
+        line: &[u8],
+        cursor: usize,
+        word_bytes: &[u8],
+    ) -> Option<Vec<CompletionItem>> {
+        match handler {
+            b"_command_names" => {
+                return Some(self.complete_command_with_builtins(
+                    state,
+                    world,
+                    word_bytes,
+                    word_bytes.len(),
+                    word_bytes,
+                ));
+            }
+            b"_vars" | b"_parameters" => {
+                return Some(complete_bare_var_names(state, word_bytes));
+            }
+            b"_directories" => {
+                let dirs: Vec<CompletionItem> = default_complete_word(state, world, line, cursor)
+                    .into_iter()
+                    .filter(|item| item.is_dir)
+                    .collect();
+                return Some(dirs);
+            }
+            _ => {}
+        }
+
+        // Only invoke already-defined user functions (avoid triggering slow external compsys autoloads).
+        let fn_sym = state.interner.lookup(handler)?;
+        if !state.functions.contains(fn_sym) {
+            return None;
+        }
+
+        let saved_status = state.last_status;
+        let prefix_sym = state.intern(b"PREFIX");
+        let reply_sym = state.intern(b"reply");
+        let compreply_sym = state.intern(b"COMPREPLY");
+
+        state
+            .scopes
+            .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
+        let _ = state.scopes.declare_local(
+            prefix_sym,
+            Some(Value::Scalar(SmallBytes::from_slice(word_bytes))),
+            VarFlags::LOCAL,
+        );
+        let _ = state.scopes.declare_local(
+            reply_sym,
+            Some(Value::DenseArray(Vec::new())),
+            VarFlags::LOCAL,
+        );
+        let _ = state.scopes.declare_local(
+            compreply_sym,
+            Some(Value::DenseArray(Vec::new())),
+            VarFlags::LOCAL,
+        );
+
+        let _ = self.invoke_shell_function(state, world, handler, &[]);
+
+        let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
+        for sym in [reply_sym, compreply_sym] {
+            if let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                && let Some(val) = slot.value.as_ref()
+            {
+                for elem in val.as_slice_elements() {
+                    if !elem.is_empty() && elem.as_bytes().starts_with(word_bytes) {
+                        merged
+                            .entry(elem.clone())
+                            .or_insert_with(|| CompletionItem::new(elem));
+                    }
+                }
+            }
+        }
+        let _ = state.scopes.pop_frame();
+        state.last_status = saved_status;
+        Some(merged.into_values().collect())
     }
+}
+
+fn complete_bare_var_names(state: &ShellState, prefix: &[u8]) -> Vec<CompletionItem> {
+    let mut merged: BTreeMap<SmallBytes, CompletionItem> = BTreeMap::new();
+    for frame in &state.scopes.frames {
+        for cell in &frame.slots {
+            if let ScopeCell::Slot(slot) = cell
+                && slot.value.is_some()
+                && let Some(raw) = state.interner.try_resolve(slot.name)
+                && raw.starts_with(prefix)
+            {
+                let key = SmallBytes::from_slice(raw);
+                merged
+                    .entry(key.clone())
+                    .or_insert_with(|| CompletionItem::new(key));
+            }
+        }
+    }
+    merged.into_values().collect()
+}
+
+fn extract_command_name(line: &[u8], word_start: usize) -> Option<&[u8]> {
+    let before = &line[..word_start.min(line.len())];
+    let seg_start = before
+        .iter()
+        .rposition(|&b| matches!(b, b';' | b'|' | b'&' | b'(' | b'\n'))
+        .map_or(0, |idx| idx + 1);
+    let seg = &before[seg_start..];
+    let start = seg.iter().position(|b| !b.is_ascii_whitespace())?;
+    let rest = &seg[start..];
+    let end = rest
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    (end > 0).then_some(&rest[..end])
 }
 
 fn is_callable_function(state: &ShellState, name: &[u8]) -> bool {
@@ -250,10 +399,38 @@ fn build_prompt_subst_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
 
 fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {
     let head = &line[..cursor.min(line.len())];
-    let start = head
-        .iter()
-        .rposition(|&b| matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')'))
-        .map_or(0, |idx| idx + 1);
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < head.len() {
+        let b = head[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(head.len());
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double && matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')') {
+            start = i + 1;
+        }
+        i += 1;
+    }
     (start, &head[start..])
 }
 

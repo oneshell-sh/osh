@@ -52,7 +52,7 @@ pub(crate) const KNOWN_ZSH_MODULES: &[&[u8]] = &[
     b"zsh/zutil",
 ];
 
-/// `jobs [-lp]`
+/// `jobs [-lprs] [job ...]`
 pub(crate) fn builtin_jobs<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -61,15 +61,72 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut pids_only = false;
     let mut long_fmt = false;
-    for a in args {
-        match a.as_bytes() {
-            b"-p" => pids_only = true,
-            b"-l" => long_fmt = true,
-            _ => {}
+    let mut running_only = false;
+    let mut stopped_only = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
         }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'p' => pids_only = true,
+                b'l' => long_fmt = true,
+                b'r' => running_only = true,
+                b's' => stopped_only = true,
+                b'd' | b'Z' => {}
+                _ => {
+                    write_stderr(world, "jobs", &format!("bad option: -{}", char::from(c)));
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+        }
+        idx += 1;
     }
+
+    poll_job_states(state, world);
+
+    let filter_ids: Option<Vec<JobId>> = if idx < args.len() {
+        let mut ids = Vec::with_capacity(args.len() - idx);
+        for spec in &args[idx..] {
+            let Some(id) = resolve_jobs_spec(state, spec.as_bytes()) else {
+                write_stderr(
+                    world,
+                    "jobs",
+                    &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
+                );
+                return Ok(ExitStatus::FAILURE);
+            };
+            ids.push(id);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+
     let mut out = Vec::new();
+    let mut shown_done = Vec::new();
     for (&id, entry) in state.jobs.iter() {
+        if let Some(ref wanted) = filter_ids
+            && !wanted.contains(&id)
+        {
+            continue;
+        }
+        if running_only && !stopped_only && !matches!(entry.state, JobState::Running) {
+            continue;
+        }
+        if stopped_only && !running_only && !matches!(entry.state, JobState::Stopped(_)) {
+            continue;
+        }
+        if matches!(entry.state, JobState::Done(_)) {
+            shown_done.push(id);
+        }
         if pids_only {
             out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
             continue;
@@ -102,8 +159,64 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         };
         out.extend_from_slice(line.as_bytes());
     }
+    for id in shown_done {
+        let _ = state.jobs.remove(id);
+    }
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
+}
+
+fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    let active: Vec<(JobId, Vec<Pid>)> = state
+        .jobs
+        .iter()
+        .filter(|(_, e)| !matches!(e.state, JobState::Done(_)))
+        .map(|(&id, e)| (id, e.pids.clone()))
+        .collect();
+    let opts = WaitOpts {
+        nohang: true,
+        untraced: true,
+    };
+    for (id, pids) in active {
+        if pids.is_empty() {
+            continue;
+        }
+        let (mut stopped_sig, mut done_status, mut all_finished) = (None, None, true);
+        for pid in pids {
+            match world.wait_pid(pid, opts) {
+                Ok(WaitStatus::Running) | Err(_) => all_finished = false,
+                Ok(WaitStatus::Stopped(sig)) => {
+                    stopped_sig = Some(sig);
+                    all_finished = false;
+                }
+                Ok(WaitStatus::Exited(st)) => done_status = Some(st),
+                Ok(WaitStatus::Signaled(sig)) => done_status = Some(ExitStatus::from_signal(sig)),
+            }
+        }
+        if let Some(sig) = stopped_sig {
+            state.jobs.update_state(id, JobState::Stopped(sig));
+        } else if all_finished && let Some(st) = done_status {
+            state.jobs.update_state(id, JobState::Done(st));
+        }
+    }
+}
+
+fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
+    let s = String::from_utf8_lossy(raw);
+    if let Some(rest) = s.strip_prefix('%') {
+        return match rest {
+            "" | "+" | "%" => state.jobs.current(),
+            "-" => state.jobs.previous(),
+            _ => rest
+                .parse::<u32>()
+                .ok()
+                .map(JobId)
+                .filter(|&id| state.jobs.get(id).is_some()),
+        };
+    }
+    parse_int_arg(raw)
+        .and_then(|v| i32::try_from(v).ok())
+        .and_then(|n| state.jobs.find_by_pid(Pid(n)).map(|e| e.id))
 }
 
 /// `wait [pid | %job ...]`
@@ -121,10 +234,9 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .map(|(&id, e)| (id, e.pids.clone()))
             .collect();
         for (id, jpids) in pids {
-            let mut last = ExitStatus::SUCCESS;
-            for pid in jpids {
-                last = wait_one(world, pid);
-            }
+            let last = jpids
+                .into_iter()
+                .fold(ExitStatus::SUCCESS, |_, pid| wait_one(world, pid));
             state.jobs.update_state(id, JobState::Done(last));
         }
         let _ = state.jobs.reap_done();
@@ -133,24 +245,20 @@ pub(crate) fn builtin_wait<W: OsWorld>(
 
     let mut last_status = ExitStatus::SUCCESS;
     for arg in args {
-        let s = String::from_utf8_lossy(arg.as_bytes());
-        if let Some(job_spec) = s.strip_prefix('%') {
-            let jid = if job_spec.is_empty() || job_spec == "+" || job_spec == "%" {
-                state.jobs.current()
-            } else if job_spec == "-" {
-                state.jobs.previous()
-            } else {
-                job_spec.parse::<u32>().ok().map(JobId)
-            };
-            let Some(id) = jid else {
+        if arg.as_bytes().starts_with(b"%") {
+            let Some(id) = resolve_jobs_spec(state, arg.as_bytes()) else {
                 return Ok(ExitStatus::NOT_FOUND);
             };
             let Some(entry) = state.jobs.get(id).cloned() else {
                 return Ok(ExitStatus::NOT_FOUND);
             };
-            for pid in entry.pids {
-                last_status = wait_one(world, pid);
-            }
+            last_status = match entry.state {
+                JobState::Done(st) => st,
+                _ => entry
+                    .pids
+                    .into_iter()
+                    .fold(last_status, |_, pid| wait_one(world, pid)),
+            };
             state.jobs.update_state(id, JobState::Done(last_status));
             state.jobs.remove(id);
         } else if let Some(pid_num) =
@@ -163,7 +271,11 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
             }
         } else {
-            write_stderr(world, "wait", &format!("invalid pid: {s}"));
+            write_stderr(
+                world,
+                "wait",
+                &format!("invalid pid: {}", String::from_utf8_lossy(arg.as_bytes())),
+            );
             return Ok(ExitStatus::FAILURE);
         }
     }

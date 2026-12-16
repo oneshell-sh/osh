@@ -1,7 +1,7 @@
 //! Remaining Zsh 5.9.2 builtins: `functions`, `disable`, `enable`, `ulimit`, `times`,
 //! `disown`, `bg`, `fg`, and `vared`.
 
-use osh_core::{ExitStatus, Fd, JobId, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{AutoloadSpec, JobState, ShellState, Value};
@@ -365,6 +365,25 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     Ok(status)
 }
 
+#[cfg(target_os = "linux")]
+const SIG_CONT: Signal = Signal(18);
+#[cfg(not(target_os = "linux"))]
+const SIG_CONT: Signal = Signal(19);
+
+/// RAII guard restoring the shell's foreground process group on every exit path of `fg`.
+struct FgPgrpGuard<'w, W: OsWorld> {
+    world: &'w mut W,
+    shell_pgid: Option<Pgid>,
+}
+
+impl<W: OsWorld> Drop for FgPgrpGuard<'_, W> {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.shell_pgid {
+            let _ = self.world.tcsetpgrp(Fd::STDIN, pgid);
+        }
+    }
+}
+
 /// `bg [job ...]`
 pub(crate) fn builtin_bg<W: OsWorld>(
     args: &[SmallBytes],
@@ -372,20 +391,50 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let id = match args.first() {
-        Some(spec) => resolve_job_spec(state, spec.as_bytes()),
-        None => state.jobs.current(),
-    };
-    let Some(id) = id else {
-        write_stderr(world, "bg", "no current job");
-        return Ok(ExitStatus::FAILURE);
-    };
-    let Some(pgid) = state.jobs.get(id).map(|e| e.pgid) else {
+    if args.is_empty() {
+        let Some(id) = state.jobs.current() else {
+            write_stderr(world, "bg", "no current job");
+            return Ok(ExitStatus::FAILURE);
+        };
+        return resume_bg_job(id, state, world);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    for spec in args {
+        let Some(id) = resolve_job_spec(state, spec.as_bytes()) else {
+            write_stderr(
+                world,
+                "bg",
+                &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if resume_bg_job(id, state, world)? != ExitStatus::SUCCESS {
+            status = ExitStatus::FAILURE;
+        }
+    }
+    Ok(status)
+}
+
+fn resume_bg_job<W: OsWorld>(
+    id: JobId,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let Some(entry) = state.jobs.get(id).cloned() else {
         write_stderr(world, "bg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    let _ = world.send_signal(KillTarget::Pgid(pgid), Signal(18));
+    let _ = world.send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
     state.jobs.update_state(id, JobState::Running);
+    let marker = job_marker(state, id);
+    let msg = format!(
+        "[{}]  {marker} continued  {}\n",
+        id.0,
+        String::from_utf8_lossy(entry.command.as_bytes())
+    );
+    let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -397,39 +446,112 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let id = match args.first() {
-        Some(spec) => resolve_job_spec(state, spec.as_bytes()),
-        None => state.jobs.current(),
-    };
-    let Some(id) = id else {
-        write_stderr(world, "fg", "no current job");
-        return Ok(ExitStatus::FAILURE);
+        Some(spec) => {
+            let Some(found) = resolve_job_spec(state, spec.as_bytes()) else {
+                write_stderr(
+                    world,
+                    "fg",
+                    &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
+                );
+                return Ok(ExitStatus::FAILURE);
+            };
+            found
+        }
+        None => {
+            let Some(cur) = state.jobs.current() else {
+                write_stderr(world, "fg", "no current job");
+                return Ok(ExitStatus::FAILURE);
+            };
+            cur
+        }
     };
     let Some(entry) = state.jobs.get(id).cloned() else {
         write_stderr(world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
-    let _ = world.send_signal(KillTarget::Pgid(entry.pgid), Signal(18));
-    state.jobs.update_state(id, JobState::Running);
+
+    let marker = job_marker(state, id);
+    let notice = format!(
+        "[{}]  {marker} continued  {}\n",
+        id.0,
+        String::from_utf8_lossy(entry.command.as_bytes())
+    );
+    let _ = write_all_fd(world, Fd::STDERR, notice.as_bytes());
+
+    let shell_pgid = if world.isatty(Fd::STDIN) {
+        world
+            .tcgetpgrp(Fd::STDIN)
+            .ok()
+            .or_else(|| Some(Pgid(world.pid().0)))
+    } else {
+        None
+    };
+
     let mut last_status = ExitStatus::SUCCESS;
-    for pid in entry.pids {
-        loop {
-            match world.wait_pid(pid, WaitOpts::default()) {
-                Ok(WaitStatus::Exited(st)) => {
-                    last_status = st;
-                    break;
+    let mut stopped_sig: Option<Signal> = None;
+    {
+        let guard = FgPgrpGuard { world, shell_pgid };
+        if guard.shell_pgid.is_some() {
+            let _ = guard.world.tcsetpgrp(Fd::STDIN, entry.pgid);
+        }
+        let _ = guard
+            .world
+            .send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
+        state.jobs.update_state(id, JobState::Running);
+
+        let wait_opts = WaitOpts {
+            nohang: false,
+            untraced: true,
+        };
+        for pid in entry.pids {
+            loop {
+                match guard.world.wait_pid(pid, wait_opts) {
+                    Ok(WaitStatus::Exited(st)) => {
+                        last_status = st;
+                        break;
+                    }
+                    Ok(WaitStatus::Signaled(sig)) => {
+                        last_status = ExitStatus::from_signal(sig);
+                        break;
+                    }
+                    Ok(WaitStatus::Stopped(sig)) => {
+                        stopped_sig = Some(sig);
+                        last_status = ExitStatus::from_signal(sig);
+                        break;
+                    }
+                    Ok(WaitStatus::Running) => continue,
+                    Err(err) if err.is_interrupted() => continue,
+                    Err(_) => break,
                 }
-                Ok(WaitStatus::Signaled(sig)) | Ok(WaitStatus::Stopped(sig)) => {
-                    last_status = ExitStatus::from_signal(sig);
-                    break;
-                }
-                Ok(WaitStatus::Running) => continue,
-                Err(err) if err.is_interrupted() => continue,
-                Err(_) => break,
+            }
+            if stopped_sig.is_some() {
+                break;
             }
         }
     }
-    let _ = state.jobs.remove(id);
+
+    if let Some(sig) = stopped_sig {
+        state.jobs.update_state(id, JobState::Stopped(sig));
+        let stop_msg = format!(
+            "\n[{}]  + suspended  {}\n",
+            id.0,
+            String::from_utf8_lossy(entry.command.as_bytes())
+        );
+        let _ = write_all_fd(world, Fd::STDERR, stop_msg.as_bytes());
+    } else {
+        let _ = state.jobs.remove(id);
+    }
     Ok(last_status)
+}
+
+fn job_marker(state: &ShellState, id: JobId) -> char {
+    if state.jobs.current() == Some(id) {
+        '+'
+    } else if state.jobs.previous() == Some(id) {
+        '-'
+    } else {
+        ' '
+    }
 }
 
 fn resolve_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {

@@ -1,7 +1,8 @@
 //! Interactive ZLE session driver for [`ShellSession`].
 
-use osh_core::{ExitStatus, Signal};
-use osh_sys::{OsWorld, SigDisp};
+use osh_core::{ExitStatus, Fd, Pgid, Signal};
+use osh_state::{ShellState, Value, VarFlags};
+use osh_sys::{OsWorld, SavedTermios, SigDisp};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
 use crate::session::ShellSession;
@@ -14,6 +15,9 @@ const SIG_QUIT: Signal = Signal(3);
 const SIG_TSTP: Signal = Signal(20);
 #[cfg(not(target_os = "linux"))]
 const SIG_TSTP: Signal = Signal(18);
+const SIG_TTIN: Signal = Signal(21);
+const SIG_TTOU: Signal = Signal(22);
+const SIG_WINCH: Signal = Signal(28);
 
 /// Exit status recorded when the interactive line editor is interrupted by `Ctrl-C`/`SIGINT`.
 const EXIT_INTERRUPTED: ExitStatus = ExitStatus(130);
@@ -24,9 +28,12 @@ impl<W: OsWorld> ShellSession<W> {
     /// Lazily constructs [`ZleEditor`] only when called, keeping non-interactive startup
     /// (`osh -fc ':'`) completely free of ZLE allocations.
     pub fn run_interactive_zle(&mut self) -> ExitStatus {
-        let _ = self.world.set_signal_disposition(SIG_INT, SigDisp::Catch);
-        let _ = self.world.set_signal_disposition(SIG_QUIT, SigDisp::Ignore);
-        let _ = self.world.set_signal_disposition(SIG_TSTP, SigDisp::Ignore);
+        install_interactive_signals(&mut self.world);
+
+        let is_tty = self.world.isatty(Fd::STDIN);
+        let shell_pgid = capture_shell_pgid(&mut self.world, is_tty);
+        let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
+        sync_terminal_size(&mut self.state, &self.world);
 
         let mut editor = ZleEditor::new();
 
@@ -58,6 +65,17 @@ impl<W: OsWorld> ShellSession<W> {
                         );
 
                         let _ = self.eval_source(line.as_bytes());
+
+                        // Restore foreground TTY ownership, cooked termios, signal
+                        // dispositions, and current terminal dimensions after any
+                        // external command or full-screen TUI exits.
+                        restore_interactive_tty(
+                            &mut self.state,
+                            &mut self.world,
+                            shell_pgid,
+                            initial_termios.as_ref(),
+                        );
+
                         if self.should_exit() {
                             return self.state.last_status;
                         }
@@ -72,6 +90,74 @@ impl<W: OsWorld> ShellSession<W> {
             }
         }
     }
+}
+
+fn install_interactive_signals<W: OsWorld>(world: &mut W) {
+    let _ = world.set_signal_disposition(SIG_INT, SigDisp::Catch);
+    let _ = world.set_signal_disposition(SIG_QUIT, SigDisp::Ignore);
+    let _ = world.set_signal_disposition(SIG_TSTP, SigDisp::Ignore);
+    let _ = world.set_signal_disposition(SIG_TTIN, SigDisp::Ignore);
+    let _ = world.set_signal_disposition(SIG_TTOU, SigDisp::Ignore);
+    let _ = world.set_signal_disposition(SIG_WINCH, SigDisp::Catch);
+}
+
+fn capture_shell_pgid<W: OsWorld>(world: &mut W, is_tty: bool) -> Option<Pgid> {
+    if !is_tty {
+        return None;
+    }
+    let pid = world.pid();
+    let self_pgid = Pgid(pid.0);
+    if world.setpgid(pid, self_pgid).is_ok() {
+        let _ = world.tcsetpgrp(Fd::STDIN, self_pgid);
+    }
+    world.tcgetpgrp(Fd::STDIN).ok().or(Some(self_pgid))
+}
+
+fn capture_cooked_termios<W: OsWorld>(world: &mut W, is_tty: bool) -> Option<SavedTermios> {
+    if !is_tty {
+        return None;
+    }
+    let saved = world.raw_mode_enter(Fd::STDIN).ok()?;
+    let _ = world.raw_mode_restore(Fd::STDIN, &saved);
+    Some(saved)
+}
+
+fn restore_interactive_tty<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    shell_pgid: Option<Pgid>,
+    initial_termios: Option<&SavedTermios>,
+) {
+    install_interactive_signals(world);
+    if let Some(pgid) = shell_pgid {
+        let _ = world.tcsetpgrp(Fd::STDIN, pgid);
+    }
+    if let Some(saved) = initial_termios {
+        let _ = world.raw_mode_restore(Fd::STDIN, saved);
+    }
+    let _ = world.take_pending_signals();
+    sync_terminal_size(state, world);
+}
+
+fn sync_terminal_size<W: OsWorld>(state: &mut ShellState, world: &W) {
+    let Some((cols, rows)) = world
+        .term_size(Fd::STDIN)
+        .or_else(|| world.term_size(Fd::STDERR))
+    else {
+        return;
+    };
+    let col_sym = state.intern_str("COLUMNS");
+    let _ = state.scopes.declare_local(
+        col_sym,
+        Some(Value::Integer(i64::from(cols))),
+        VarFlags::empty(),
+    );
+    let row_sym = state.intern_str("LINES");
+    let _ = state.scopes.declare_local(
+        row_sym,
+        Some(Value::Integer(i64::from(rows))),
+        VarFlags::empty(),
+    );
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
@@ -94,8 +180,9 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
-    use osh_sys::MockWorld;
+    use osh_core::{DialectId, ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
+    use osh_state::JobState;
+    use osh_sys::{MockWorld, OsWorld};
     use osh_zle::ZleHost;
 
     use crate::ShellSession;
@@ -190,5 +277,109 @@ zle -N zle-line-pre-redraw my_redraw
         assert!(!is_zsh_line_complete(b"echo hi &&"));
         // Stray closing token is a real syntax error, not multiline continuation.
         assert!(is_zsh_line_complete(b"fi"));
+    }
+
+    #[test]
+    fn complete_word_queries_compdefs_and_builtins() {
+        let world = MockWorld::new();
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        sess.eval_source(
+            br#"
+_my_deploy() { reply=(staging production sandbox); }
+compdef _my_deploy deploy
+"#,
+        );
+
+        let mut host = SessionZleHost::new(&mut sess.vm, &mut sess.builtins, &mut sess.host);
+        let items = host.complete_word(&mut sess.state, &mut sess.world, b"deploy s", 8);
+        let names: Vec<&[u8]> = items.iter().map(|i| i.insertion.as_bytes()).collect();
+        assert_eq!(
+            names,
+            vec![b"sandbox".as_slice(), b"staging".as_slice()],
+            "compdef function should filter reply candidates"
+        );
+    }
+
+    #[test]
+    fn jobs_filtering_and_fg_tcsetpgrp_restore_over_mock_world() {
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_pid(Pid(100));
+        world.tcsetpgrp(Fd::STDIN, Pgid(100)).unwrap();
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        let j1 =
+            sess.state
+                .jobs
+                .insert(Pgid(201), vec![Pid(201)], SmallBytes::from("sleep 5"), true);
+        let j2 = sess.state.jobs.insert(
+            Pgid(202),
+            vec![Pid(202)],
+            SmallBytes::from("vim notes"),
+            true,
+        );
+        sess.state
+            .jobs
+            .update_state(j2, JobState::Stopped(Signal(20)));
+
+        // `jobs -r` lists only running job [1]; `jobs -s` lists only suspended job [2];
+        // `jobs -p` prints PGIDs only.
+        assert_eq!(sess.eval_source(b"jobs -r\n"), ExitStatus::SUCCESS);
+        let out_r = String::from_utf8_lossy(sess.world.stdout_bytes()).into_owned();
+        assert!(out_r.contains("[1]  - running  sleep 5"), "out_r={out_r:?}");
+        assert!(!out_r.contains("vim notes"), "out_r={out_r:?}");
+
+        assert_eq!(sess.eval_source(b"jobs -s\n"), ExitStatus::SUCCESS);
+        let out_s = String::from_utf8_lossy(sess.world.stdout_bytes()).into_owned();
+        assert!(
+            out_s.contains("[2]  + suspended  vim notes"),
+            "out_s={out_s:?}"
+        );
+
+        assert_eq!(sess.eval_source(b"jobs -p\n"), ExitStatus::SUCCESS);
+        let out_p = String::from_utf8_lossy(sess.world.stdout_bytes()).into_owned();
+        assert!(out_p.contains("201\n202\n"), "out_p={out_p:?}");
+
+        // `fg %2` hands off tty pgid, waits, and always restores shell pgid 100.
+        assert_eq!(sess.eval_source(b"fg %2\n"), ExitStatus::SUCCESS);
+        assert_eq!(sess.world.tcgetpgrp(Fd::STDIN).unwrap(), Pgid(100));
+        assert!(sess.state.jobs.get(j2).is_none());
+        assert!(sess.state.jobs.get(j1).is_some());
+    }
+
+    #[test]
+    fn interactive_bang_hist_expands_echoes_and_records_expanded_command() {
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        world.set_stdin(b"echo first second third\recho !$\r!!\recho '!!'\rexit 0\r");
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        let rc = sess.run_interactive_zle();
+        assert_eq!(rc, ExitStatus::SUCCESS);
+
+        let stdout = String::from_utf8_lossy(sess.world.stdout_bytes());
+        assert!(
+            stdout.contains("first second third\nthird\nthird\n!!\n"),
+            "stdout={stdout:?}"
+        );
+        // History records expanded commands rather than raw `!!` / `!$`.
+        let hist: Vec<&str> = sess
+            .state
+            .history
+            .entries()
+            .iter()
+            .filter_map(|e| e.command.as_str().ok())
+            .collect();
+        assert_eq!(
+            hist,
+            vec![
+                "echo first second third",
+                "echo third",
+                "echo third",
+                "echo '!!'",
+                "exit 0"
+            ]
+        );
     }
 }

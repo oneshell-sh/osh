@@ -8,7 +8,11 @@ use osh_state::{ScopeCell, ShellState};
 use osh_sys::OsWorld;
 
 use crate::buffer::{EditBuffer, clamp_char_boundary};
+use crate::render::visible_width;
 use crate::sync::read_scalar_bytes;
+
+/// Maximum completion menu rows displayed at once to prevent scrolling off small screens.
+const MAX_MENU_ROWS: usize = 12;
 
 /// Single completion candidate returned by [`crate::ZleHost::complete_word`] or
 /// [`default_complete_word`].
@@ -94,11 +98,14 @@ pub fn default_complete_word<W: OsWorld>(
     complete_path(state, world, &word)
 }
 
-/// Active Tab completion session supporting common-prefix insertion and cycling.
+/// Active Tab completion session supporting common-prefix insertion,
+/// multi-column `zsh/complist` menu selection, and cancel/restore.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct CompletionSession {
     word_start: usize,
     word_end: usize,
+    original_text: String,
+    original_cursor: usize,
     items: Vec<CompletionItem>,
     selected: Option<usize>,
     show_list: bool,
@@ -109,6 +116,8 @@ impl CompletionSession {
         self.items.clear();
         self.selected = None;
         self.show_list = false;
+        self.original_text.clear();
+        self.original_cursor = 0;
     }
 
     #[must_use]
@@ -116,7 +125,30 @@ impl CompletionSession {
         !self.items.is_empty()
     }
 
-    /// Applies one completion step (`forward = true` for Tab, `false` for Shift-Tab).
+    #[must_use]
+    pub(crate) fn is_selecting(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Accepts the currently highlighted menu candidate and closes the menu
+    /// without executing the command line.
+    pub(crate) fn accept(&mut self) {
+        self.clear();
+    }
+
+    /// Cancels menu selection and restores the buffer and cursor from before
+    /// completion started.
+    pub(crate) fn cancel(&mut self, buf: &mut EditBuffer) {
+        if !self.items.is_empty() {
+            let text = std::mem::take(&mut self.original_text);
+            let cursor = self.original_cursor;
+            buf.set_text_and_cursor_byte(text, cursor);
+        }
+        self.clear();
+    }
+
+    /// Applies the initial completion step: inserts a unique match, extends to
+    /// the longest common prefix, or enters menu selection immediately.
     pub(crate) fn trigger(&mut self, buf: &mut EditBuffer, candidates: Vec<CompletionItem>) {
         if candidates.is_empty() {
             self.clear();
@@ -138,6 +170,9 @@ impl CompletionSession {
             return;
         }
 
+        self.original_text = buf.text().to_owned();
+        self.original_cursor = cursor;
+
         let prefix = longest_common_prefix(&candidates);
         if prefix.len() > current_word.len() && prefix.starts_with(current_word) {
             buf.replace_byte_range(word_start, cursor, &prefix);
@@ -157,7 +192,7 @@ impl CompletionSession {
         self.apply_selected(buf);
     }
 
-    /// Cycles through active candidates (`delta = 1` for forward, `-1` for reverse).
+    /// Cycles horizontally through active candidates (`delta = 1` forward, `-1` reverse).
     pub(crate) fn cycle(&mut self, buf: &mut EditBuffer, delta: isize) -> bool {
         if self.items.is_empty() {
             return false;
@@ -186,41 +221,89 @@ impl CompletionSession {
         true
     }
 
-    /// Formats the completion candidate menu rows for display below the prompt.
+    /// Moves menu selection vertically by one row (`row_delta = 1` down, `-1` up)
+    /// across the multi-column layout for `term_cols`.
+    pub(crate) fn move_vertical(
+        &mut self,
+        buf: &mut EditBuffer,
+        row_delta: isize,
+        term_cols: usize,
+    ) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let len = self.items.len();
+        let (cols, _) = compute_menu_grid(&self.items, term_cols);
+        let next = match self.selected {
+            None => {
+                if row_delta >= 0 {
+                    0
+                } else {
+                    len - 1
+                }
+            }
+            Some(idx) => {
+                let col = idx % cols;
+                let row = idx / cols;
+                let col_rows = ((len - 1 - col) / cols) + 1;
+                let next_row = if row_delta >= 0 {
+                    (row + 1) % col_rows
+                } else {
+                    (row + col_rows - 1) % col_rows
+                };
+                next_row * cols + col
+            }
+        };
+        self.selected = Some(next);
+        self.show_list = true;
+        self.apply_selected(buf);
+        true
+    }
+
+    /// Formats the multi-column completion menu rows with reverse-video highlight
+    /// (`\x1b[7m...\x1b[0m`) on the active candidate.
     #[must_use]
     pub(crate) fn render_rows(&self, term_cols: usize) -> Vec<String> {
         if !self.show_list || self.items.is_empty() {
             return Vec::new();
         }
-        let max_width = self
-            .items
-            .iter()
-            .map(|item| {
-                String::from_utf8_lossy(item.display.as_bytes())
-                    .chars()
-                    .count()
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let col_width = max_width + 2;
-        let usable_cols = term_cols.max(20);
-        let cols = (usable_cols / col_width).max(1);
+        let (cols, col_width) = compute_menu_grid(&self.items, term_cols);
+        let total_rows = self.items.len().div_ceil(cols);
+        let (start_row, end_row) = visible_row_window(total_rows, self.selected.map(|i| i / cols));
 
-        let mut rows = Vec::new();
-        for chunk in self.items.chunks(cols) {
-            let mut row = String::new();
-            for (offset, item) in chunk.iter().enumerate() {
+        let mut rows = Vec::with_capacity(end_row - start_row + 1);
+        for r in start_row..end_row {
+            let row_start = r * cols;
+            let row_end = (row_start + cols).min(self.items.len());
+            let mut line = String::new();
+            for global_idx in row_start..row_end {
+                let item = &self.items[global_idx];
                 let label = String::from_utf8_lossy(item.display.as_bytes());
-                row.push_str(&label);
-                if offset + 1 < chunk.len() {
-                    let pad = col_width.saturating_sub(label.chars().count());
+                let label_width = visible_width(label.as_bytes());
+                if self.selected == Some(global_idx) {
+                    line.push_str("\x1b[7m");
+                    line.push_str(&label);
+                    line.push_str("\x1b[0m");
+                } else {
+                    line.push_str(&label);
+                }
+                if global_idx + 1 < row_end {
+                    let pad = col_width.saturating_sub(label_width).max(1);
                     for _ in 0..pad {
-                        row.push(' ');
+                        line.push(' ');
                     }
                 }
             }
-            rows.push(row);
+            rows.push(line);
+        }
+
+        if total_rows > MAX_MENU_ROWS {
+            let shown_start = start_row * cols + 1;
+            let shown_end = (end_row * cols).min(self.items.len());
+            rows.push(format!(
+                "\x1b[2m[{shown_start}-{shown_end} of {}]\x1b[0m",
+                self.items.len()
+            ));
         }
         rows
     }
@@ -239,13 +322,68 @@ impl CompletionSession {
     }
 }
 
-/// Extracts `(word_start_byte, word_slice)` immediately preceding `cursor`.
+fn compute_menu_grid(items: &[CompletionItem], term_cols: usize) -> (usize, usize) {
+    let max_width = items
+        .iter()
+        .map(|item| visible_width(item.display.as_bytes()))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let usable_cols = term_cols.max(20);
+    let col_width = (max_width + 2).min(usable_cols);
+    let cols = (usable_cols / col_width).max(1);
+    (cols, col_width)
+}
+
+fn visible_row_window(total_rows: usize, selected_row: Option<usize>) -> (usize, usize) {
+    if total_rows <= MAX_MENU_ROWS {
+        return (0, total_rows);
+    }
+    let focus = selected_row.unwrap_or(0);
+    let half = MAX_MENU_ROWS / 2;
+    let start = focus
+        .saturating_sub(half)
+        .min(total_rows.saturating_sub(MAX_MENU_ROWS));
+    (start, start + MAX_MENU_ROWS)
+}
+
+/// Extracts `(word_start_byte, word_slice)` immediately preceding `cursor`,
+/// respecting single/double quotes and backslash-escaped spaces.
 pub(crate) fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {
     let head = &line[..cursor.min(line.len())];
-    let start = head
-        .iter()
-        .rposition(|&b| matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')'))
-        .map_or(0, |idx| idx + 1);
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+
+    while i < head.len() {
+        let b = head[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = (i + 2).min(head.len());
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double && matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')') {
+            start = i + 1;
+        }
+        i += 1;
+    }
     (start, &head[start..])
 }
 
@@ -329,6 +467,24 @@ fn complete_command<W: OsWorld>(
         }
     }
 
+    for &autoload_sym in state.autoloads.iter().map(|(sym, _)| sym) {
+        if let Some(raw) = state.interner.try_resolve(autoload_sym)
+            && let Ok(s) = std::str::from_utf8(raw)
+            && s.starts_with(prefix)
+        {
+            names.insert(s.to_owned());
+        }
+    }
+
+    for (cmd, _) in state.compdefs.iter() {
+        if !cmd.as_bytes().starts_with(b"-")
+            && let Ok(s) = cmd.as_str()
+            && s.starts_with(prefix)
+        {
+            names.insert(s.to_owned());
+        }
+    }
+
     if let Some(path_val) = read_scalar_bytes(state, "PATH") {
         for dir in path_val.as_bytes().split(|&b| b == b':') {
             if dir.is_empty() {
@@ -356,10 +512,11 @@ fn complete_command<W: OsWorld>(
     names.into_iter().map(CompletionItem::new).collect()
 }
 
-fn complete_path<W: OsWorld>(state: &ShellState, world: &W, word: &str) -> Vec<CompletionItem> {
-    let (typed_dir, file_prefix) = match word.rfind('/') {
-        Some(idx) => (&word[..=idx], &word[idx + 1..]),
-        None => ("", word),
+fn complete_path<W: OsWorld>(state: &ShellState, world: &W, raw_word: &str) -> Vec<CompletionItem> {
+    let (quote_char, unescaped) = unescape_shell_word(raw_word);
+    let (typed_dir, file_prefix) = match unescaped.rfind('/') {
+        Some(idx) => (&unescaped[..=idx], &unescaped[idx + 1..]),
+        None => ("", unescaped.as_str()),
     };
 
     let search_dir = if typed_dir.is_empty() {
@@ -397,14 +554,93 @@ fn complete_path<W: OsWorld>(state: &ShellState, world: &W, word: &str) -> Vec<C
         if !name.starts_with(file_prefix) {
             continue;
         }
-        let full = format!("{typed_dir}{name}");
-        if entry.is_dir {
-            items.push(CompletionItem::dir(full));
-        } else {
-            items.push(CompletionItem::new(full));
+        let mut display = format!("{typed_dir}{name}");
+        if entry.is_dir && !display.ends_with('/') {
+            display.push('/');
         }
+        let insertion = match quote_char {
+            Some(q) => format!("{q}{display}"),
+            None => escape_shell_path(&display),
+        };
+        items.push(CompletionItem {
+            insertion: SmallBytes::from(insertion),
+            display: SmallBytes::from(display),
+            description: None,
+            is_dir: entry.is_dir,
+        });
     }
     items
+}
+
+fn unescape_shell_word(word: &str) -> (Option<char>, String) {
+    let mut chars = word.chars();
+    let quote = match chars.next() {
+        Some(q @ ('\'' | '"')) => Some(q),
+        Some(first) => {
+            let mut out = String::with_capacity(word.len());
+            let mut pending_bs = first == '\\';
+            if !pending_bs {
+                out.push(first);
+            }
+            for ch in chars {
+                if pending_bs {
+                    out.push(ch);
+                    pending_bs = false;
+                } else if ch == '\\' {
+                    pending_bs = true;
+                } else {
+                    out.push(ch);
+                }
+            }
+            return (None, out);
+        }
+        None => return (None, String::new()),
+    };
+
+    let mut out = String::with_capacity(word.len());
+    let mut pending_bs = false;
+    for ch in chars {
+        if quote == Some('"') && pending_bs {
+            out.push(ch);
+            pending_bs = false;
+        } else if quote == Some('"') && ch == '\\' {
+            pending_bs = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    (quote, out)
+}
+
+/// Escapes whitespace and shell metacharacters in an unquoted filesystem path.
+fn escape_shell_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 4);
+    for ch in path.chars() {
+        if matches!(
+            ch,
+            ' ' | '\t'
+                | '\\'
+                | '\''
+                | '"'
+                | ';'
+                | '&'
+                | '|'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '$'
+                | '`'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Computes the longest UTF-8-aligned common prefix across completion insertions.

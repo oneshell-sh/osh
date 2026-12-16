@@ -1,15 +1,16 @@
 //! Interactive Zsh Line Editor lifecycle, RAII terminal raw-mode guard, and
 //! built-in / user widget dispatch loop.
 
-use osh_core::{Fd, SmallBytes};
-use osh_state::{ShellState, WidgetKind};
+use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_state::{ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::{OsWorld, SavedTermios};
 
 use crate::ZleHost;
 use crate::buffer::EditBuffer;
 use crate::completion::CompletionSession;
+use crate::history_expand::expand_history_line;
 use crate::history_search::{HistoryNavigator, ISearchState};
-use crate::input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT};
+use crate::input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH};
 use crate::keymap::{keymap_uses_standalone_esc, resolve_widget_kind, resolve_widget_name};
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
 use crate::sync::{WidgetContext, pull_from_state, push_to_state, read_scalar_bytes};
@@ -169,15 +170,17 @@ impl ZleEditor {
 
         // 4. Main key-reading and widget-dispatch loop.
         loop {
-            if raw_guard
-                .world_mut()
-                .take_pending_signals()
-                .contains(SIGINT)
-            {
+            let pending = raw_guard.world_mut().take_pending_signals();
+            if pending.contains(SIGINT) {
                 return self.finish_interrupted(&mut raw_guard, out_fd);
             }
+            if pending.contains(SIGWINCH) {
+                sync_term_dimensions(state, raw_guard.world(), out_fd);
+                self.render_current(raw_guard.world_mut(), out_fd);
+            }
 
-            let esc_standalone = keymap_uses_standalone_esc(state, self.active_keymap.as_bytes());
+            let esc_standalone = self.completion.is_active()
+                || keymap_uses_standalone_esc(state, self.active_keymap.as_bytes());
             let active_km = self.active_keymap.clone();
             let literal_mode = std::mem::take(&mut self.quote_next);
             let outcome = if literal_mode {
@@ -192,6 +195,11 @@ impl ZleEditor {
             let event = match outcome {
                 ReadKeyOutcome::Interrupted => {
                     return self.finish_interrupted(&mut raw_guard, out_fd);
+                }
+                ReadKeyOutcome::Resize => {
+                    sync_term_dimensions(state, raw_guard.world(), out_fd);
+                    self.render_current(raw_guard.world_mut(), out_fd);
+                    continue;
                 }
                 ReadKeyOutcome::Eof => {
                     if self.buffer.is_completely_empty() {
@@ -216,6 +224,13 @@ impl ZleEditor {
                 self.handle_isearch_key(&event, state)
             } else if let Some(op) = self.pending_vi_op.take() {
                 self.handle_vi_operator(op, &event, state, raw_guard.world_mut(), host)
+            } else if self.completion.is_active() {
+                let term_cols = self.current_term_cols(raw_guard.world(), out_fd);
+                if let Some(menu_action) = self.handle_completion_menu_key(&event, term_cols) {
+                    menu_action
+                } else {
+                    self.dispatch_key(&event, state, raw_guard.world_mut(), host)
+                }
             } else {
                 self.dispatch_key(&event, state, raw_guard.world_mut(), host)
             };
@@ -248,8 +263,11 @@ impl ZleEditor {
                         self.render_current(raw_guard.world_mut(), out_fd);
                         continue;
                     }
-                    if !self.buffer.postdisplay().is_empty() {
+                    let needs_clean_redraw =
+                        !self.buffer.postdisplay().is_empty() || self.completion.is_active();
+                    if needs_clean_redraw {
                         self.buffer.clear_postdisplay();
+                        self.completion.clear();
                         self.render_current(raw_guard.world_mut(), out_fd);
                     }
                     self.invoke_lifecycle_widget(
@@ -258,9 +276,34 @@ impl ZleEditor {
                         raw_guard.world_mut(),
                         host,
                     );
-                    let final_line = self.buffer.full_line();
+                    let raw_line = self.buffer.full_line();
                     raw_guard.restore_now();
                     write_all_fd(raw_guard.world_mut(), out_fd, b"\r\n");
+
+                    let final_line = if state.get_zsh_option("bang_hist").unwrap_or(true) {
+                        match expand_history_line(raw_line.as_bytes(), &state.history) {
+                            Ok(outcome) => {
+                                if outcome.expanded {
+                                    write_all_fd(
+                                        raw_guard.world_mut(),
+                                        out_fd,
+                                        outcome.line.as_bytes(),
+                                    );
+                                    write_all_fd(raw_guard.world_mut(), out_fd, b"\n");
+                                }
+                                outcome.line
+                            }
+                            Err(err) => {
+                                let msg = format!("osh: {err}\n");
+                                write_all_fd(raw_guard.world_mut(), out_fd, msg.as_bytes());
+                                state.last_status = ExitStatus::FAILURE;
+                                return ReadLineResult::Line(SmallBytes::empty());
+                            }
+                        }
+                    } else {
+                        raw_line
+                    };
+
                     record_history(state, raw_guard.world(), &final_line);
                     return ReadLineResult::Line(final_line);
                 }
@@ -280,9 +323,15 @@ impl ZleEditor {
         raw_guard: &mut RawModeGuard<'_, W>,
         out_fd: Fd,
     ) -> ReadLineResult {
+        let had_overlay = !self.buffer.postdisplay().is_empty()
+            || self.isearch.is_some()
+            || self.completion.is_active();
         self.buffer.clear_postdisplay();
         self.isearch = None;
         self.completion.clear();
+        if had_overlay {
+            self.render_current(raw_guard.world_mut(), out_fd);
+        }
         raw_guard.restore_now();
         write_all_fd(raw_guard.world_mut(), out_fd, b"^C\r\n");
         ReadLineResult::Interrupted
@@ -441,11 +490,15 @@ impl ZleEditor {
         self.rprompt_expanded = SmallBytes::empty();
     }
 
-    fn render_current<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd) {
-        let term_cols = world
+    fn current_term_cols<W: OsWorld>(&self, world: &W, out_fd: Fd) -> usize {
+        world
             .term_size(out_fd)
             .or_else(|| world.term_size(Fd::STDIN))
-            .map_or(DEFAULT_TERM_COLS, |(cols, _)| usize::from(cols.max(1)));
+            .map_or(DEFAULT_TERM_COLS, |(cols, _)| usize::from(cols.max(1)))
+    }
+
+    fn render_current<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd) {
+        let term_cols = self.current_term_cols(world, out_fd);
         let status = self.isearch.as_ref().map(ISearchState::status_line);
         let menu_rows = self.completion.render_rows(term_cols);
         let clear_screen = std::mem::take(&mut self.clear_next_frame);
@@ -465,6 +518,27 @@ impl ZleEditor {
         };
         self.renderer.render(world, out_fd, &frame);
     }
+}
+
+fn sync_term_dimensions<W: OsWorld>(state: &mut ShellState, world: &W, out_fd: Fd) {
+    let Some((cols, rows)) = world
+        .term_size(out_fd)
+        .or_else(|| world.term_size(Fd::STDIN))
+    else {
+        return;
+    };
+    let col_sym = state.intern_str("COLUMNS");
+    let _ = state.scopes.declare_local(
+        col_sym,
+        Some(Value::Integer(i64::from(cols))),
+        VarFlags::empty(),
+    );
+    let row_sym = state.intern_str("LINES");
+    let _ = state.scopes.declare_local(
+        row_sym,
+        Some(Value::Integer(i64::from(rows))),
+        VarFlags::empty(),
+    );
 }
 
 fn select_output_fd<W: OsWorld>(world: &W) -> Fd {

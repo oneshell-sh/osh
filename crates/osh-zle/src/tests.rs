@@ -404,12 +404,17 @@ fn tab_completion_inserts_unique_match_and_common_prefix() {
     );
 
     // Multiple candidates with common prefix "foo_" -> first Tab inserts "foo_",
-    // second Tab selects "foo_alpha", third Tab cycles to "foo_beta".
+    // second Tab selects "foo_alpha", third Tab cycles to "foo_beta",
+    // first Enter accepts menu selection (clears menu), second Enter executes line.
     world.add_file("/work/foo_alpha", b"".to_vec());
     world.add_file("/work/foo_beta", b"".to_vec());
-    world.set_stdin(b"cat f\t\t\t\r");
+    world.set_stdin(b"cat f\t\t\t\r\r");
     let res2 = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res2, ReadLineResult::Line(SmallBytes::from("cat foo_beta")));
+    assert!(
+        String::from_utf8_lossy(world.stderr_bytes()).contains("\x1b[7mfoo_beta\x1b[0m"),
+        "expected reverse-video menu highlight"
+    );
 
     // Variable completion via default_complete_word
     set_scalar(&mut state, "OSH_TEST_VAR", "1");
@@ -421,6 +426,7 @@ fn tab_completion_inserts_unique_match_and_common_prefix() {
 #[test]
 fn vi_mode_switches_keymaps_edits_and_fires_zle_keymap_select() {
     let mut state = ShellState::new(DialectId::Zsh, true);
+    state.set_zsh_option("bang_hist", false).unwrap();
     assert!(state.keymaps.select_main("viins"));
     state
         .widgets
@@ -567,4 +573,74 @@ fn utf8_editing_clear_screen_quoted_insert_and_reset_prompt() {
         String::from_utf8_lossy(world.stderr_bytes()).contains("v2> "),
         "reset-prompt must render updated PROMPT"
     );
+}
+
+#[test]
+fn completion_menu_arrows_backtab_cancel_and_space_escaping() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut editor = ZleEditor::new();
+    let mut host = MockHost::default();
+
+    let mut world = mock_tty(b"echo a\t\x1b[C\x1b[D\x1b[Z\r\r");
+    world.set_term_size(Fd::STDERR, 80, 24);
+    world.add_dir("/menu");
+    world.add_file("/menu/a_one", b"".to_vec());
+    world.add_file("/menu/a_two", b"".to_vec());
+    world.add_file("/menu/a_three", b"".to_vec());
+    world.chdir(&NulFreeBytes::new("/menu").unwrap()).unwrap();
+
+    // First Tab extends LCP "a_" (no selection yet), Right selects a_one (0),
+    // Left wraps to a_two (2), Backtab moves to a_three (1), Enter accepts menu,
+    // second Enter executes.
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("echo a_three")));
+    let stderr = String::from_utf8_lossy(world.stderr_bytes());
+    assert!(
+        stderr.contains("\x1b[7ma_three\x1b[0m"),
+        "expected reverse-video highlight for active item: {stderr:?}"
+    );
+
+    // Esc cancels menu selection and restores original pre-completion buffer ("echo a_").
+    world.set_stdin(b"echo a_\t\t\x1b\r");
+    let res_cancel = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(
+        res_cancel,
+        ReadLineResult::Line(SmallBytes::from("echo a_"))
+    );
+
+    // Ctrl-G also cancels menu selection and restores pre-completion buffer.
+    world.set_stdin(b"echo a_\t\x07\r");
+    let res_cancel_g = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(
+        res_cancel_g,
+        ReadLineResult::Line(SmallBytes::from("echo a_"))
+    );
+
+    // Space escaping and trailing slash for directories.
+    world.add_dir("/menu/my dir");
+    world.add_file("/menu/my file.txt", b"".to_vec());
+    let items = default_complete_word(&state, &world, b"ls my", 5);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].insertion, SmallBytes::from("my\\ dir/"));
+    assert_eq!(items[0].display, SmallBytes::from("my dir/"));
+    assert!(items[0].is_dir);
+    assert_eq!(items[1].insertion, SmallBytes::from("my\\ file.txt"));
+    assert_eq!(items[1].display, SmallBytes::from("my file.txt"));
+    assert!(!items[1].is_dir);
+}
+
+#[test]
+fn sigwinch_updates_columns_lines_and_redraws_cleanly() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut editor = ZleEditor::new();
+    let mut host = MockHost::default();
+    let mut world = mock_tty(b"echo resized\r");
+    world.set_term_size(Fd::STDIN, 120, 30);
+    world.set_term_size(Fd::STDERR, 120, 30);
+    world.inject_signal(Signal(28)); // SIGWINCH
+
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("echo resized")));
+    assert_eq!(get_scalar(&state, "COLUMNS"), Some(SmallBytes::from("120")));
+    assert_eq!(get_scalar(&state, "LINES"), Some(SmallBytes::from("30")));
 }

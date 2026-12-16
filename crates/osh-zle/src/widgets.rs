@@ -217,6 +217,54 @@ impl ZleEditor {
         LoopAction::Continue
     }
 
+    pub(crate) fn handle_completion_menu_key(
+        &mut self,
+        event: &KeyEvent,
+        term_cols: usize,
+    ) -> Option<LoopAction> {
+        match &event.kind {
+            KeyKind::Ctrl(b'I') | KeyKind::Right => {
+                self.completion.cycle(&mut self.buffer, 1);
+                Some(LoopAction::Continue)
+            }
+            KeyKind::Backtab | KeyKind::Left => {
+                self.completion.cycle(&mut self.buffer, -1);
+                Some(LoopAction::Continue)
+            }
+            KeyKind::Down => {
+                self.completion
+                    .move_vertical(&mut self.buffer, 1, term_cols);
+                Some(LoopAction::Continue)
+            }
+            KeyKind::Up => {
+                self.completion
+                    .move_vertical(&mut self.buffer, -1, term_cols);
+                Some(LoopAction::Continue)
+            }
+            KeyKind::Ctrl(b'M' | b'J') => {
+                if self.completion.is_selecting() {
+                    self.completion.accept();
+                    Some(LoopAction::Continue)
+                } else {
+                    self.completion.clear();
+                    Some(LoopAction::Accept)
+                }
+            }
+            KeyKind::Escape | KeyKind::Ctrl(b'G') => {
+                self.completion.cancel(&mut self.buffer);
+                Some(LoopAction::Continue)
+            }
+            KeyKind::Ctrl(b'C') => {
+                self.completion.clear();
+                Some(LoopAction::Interrupt)
+            }
+            _ => {
+                self.completion.clear();
+                None
+            }
+        }
+    }
+
     pub(crate) fn handle_isearch_key(
         &mut self,
         event: &KeyEvent,

@@ -7,6 +7,9 @@ use osh_sys::OsWorld;
 /// POSIX `SIGINT` signal number across Unix targets.
 pub(crate) const SIGINT: Signal = Signal(2);
 
+/// POSIX `SIGWINCH` signal number across Linux/macOS targets.
+pub(crate) const SIGWINCH: Signal = Signal(28);
+
 /// Upper bound on a single bracketed-paste payload (1 MiB).
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
 
@@ -60,6 +63,7 @@ pub enum ReadKeyOutcome {
     Event(KeyEvent),
     Eof,
     Interrupted,
+    Resize,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -67,6 +71,7 @@ enum FillStatus {
     Ready,
     Eof,
     Interrupted,
+    Resized,
 }
 
 /// Incremental byte-stream decoder buffering excess bytes read from `OsWorld::read_fd`.
@@ -74,6 +79,7 @@ enum FillStatus {
 pub struct KeyDecoder {
     pending: Vec<u8>,
     pos: usize,
+    pending_resize: bool,
 }
 
 impl KeyDecoder {
@@ -87,6 +93,7 @@ impl KeyDecoder {
     pub fn clear(&mut self) {
         self.pending.clear();
         self.pos = 0;
+        self.pending_resize = false;
     }
 
     /// Reads and decodes the next [`KeyEvent`] from `fd`.
@@ -101,12 +108,21 @@ impl KeyDecoder {
         esc_standalone: bool,
         has_esc_binding: impl Fn(&[u8]) -> bool,
     ) -> ReadKeyOutcome {
-        if world.take_pending_signals().contains(SIGINT) {
+        let pending = world.take_pending_signals();
+        if pending.contains(SIGINT) {
             return ReadKeyOutcome::Interrupted;
+        }
+        if pending.contains(SIGWINCH) {
+            self.pending_resize = true;
+        }
+        if self.pending_resize && self.available() == 0 {
+            self.pending_resize = false;
+            return ReadKeyOutcome::Resize;
         }
         match self.ensure_bytes(world, fd, 1) {
             FillStatus::Ready => {}
             FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+            FillStatus::Resized => return ReadKeyOutcome::Resize,
             FillStatus::Eof => return ReadKeyOutcome::Eof,
         }
         let first = self.peek(0).expect("at least one byte buffered");
@@ -127,12 +143,21 @@ impl KeyDecoder {
 
     /// Reads one raw byte or UTF-8 character without keymap escape decoding (`quoted-insert`).
     pub fn next_literal<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
-        if world.take_pending_signals().contains(SIGINT) {
+        let pending = world.take_pending_signals();
+        if pending.contains(SIGINT) {
             return ReadKeyOutcome::Interrupted;
+        }
+        if pending.contains(SIGWINCH) {
+            self.pending_resize = true;
+        }
+        if self.pending_resize && self.available() == 0 {
+            self.pending_resize = false;
+            return ReadKeyOutcome::Resize;
         }
         match self.ensure_bytes(world, fd, 1) {
             FillStatus::Ready => {}
             FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+            FillStatus::Resized => return ReadKeyOutcome::Resize,
             FillStatus::Eof => return ReadKeyOutcome::Eof,
         }
         let first = self.peek(0).expect("at least one byte buffered");
@@ -204,6 +229,10 @@ impl KeyDecoder {
             match self.ensure_bytes(world, fd, idx + 1) {
                 FillStatus::Ready => {}
                 FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                FillStatus::Resized => {
+                    self.pending_resize = true;
+                    continue;
+                }
                 FillStatus::Eof => {
                     let raw = self.remaining().to_vec();
                     self.consume(raw.len());
@@ -228,13 +257,18 @@ impl KeyDecoder {
     }
 
     fn decode_ss3<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
-        match self.ensure_bytes(world, fd, 3) {
-            FillStatus::Ready => {}
-            FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
-            FillStatus::Eof => {
-                let raw = self.remaining().to_vec();
-                self.consume(raw.len());
-                return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::Sequence));
+        loop {
+            match self.ensure_bytes(world, fd, 3) {
+                FillStatus::Ready => break,
+                FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                FillStatus::Resized => {
+                    self.pending_resize = true;
+                }
+                FillStatus::Eof => {
+                    let raw = self.remaining().to_vec();
+                    self.consume(raw.len());
+                    return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::Sequence));
+                }
             }
         }
         let raw = self.slice(0, 3).to_vec();
@@ -272,6 +306,9 @@ impl KeyDecoder {
             match self.read_more(world, fd) {
                 FillStatus::Ready => {}
                 FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                FillStatus::Resized => {
+                    self.pending_resize = true;
+                }
                 FillStatus::Eof => {
                     let remaining_cap = MAX_PASTE_BYTES.saturating_sub(collected.len());
                     let take = self.available().min(remaining_cap);
@@ -355,8 +392,15 @@ impl KeyDecoder {
                     return FillStatus::Ready;
                 }
                 Err(e) if e.is_interrupted() => {
-                    if world.take_pending_signals().contains(SIGINT) {
+                    let pending = world.take_pending_signals();
+                    if pending.contains(SIGINT) {
                         return FillStatus::Interrupted;
+                    }
+                    if pending.contains(SIGWINCH) {
+                        if self.available() == 0 {
+                            return FillStatus::Resized;
+                        }
+                        self.pending_resize = true;
                     }
                 }
                 Err(_) => return FillStatus::Eof,

@@ -277,15 +277,19 @@ impl ScreenRenderer {
         if let Some(status) = frame.status_line {
             out.extend_from_slice(b"\r\n");
             out.extend_from_slice(status.as_bytes());
-            end_row += 1;
-            end_col = visible_width(status.as_bytes()) % cols;
+            let w = visible_width(status.as_bytes());
+            let extra_wraps = if w > 0 { (w - 1) / cols } else { 0 };
+            end_row += 1 + extra_wraps;
+            end_col = w % cols;
         }
 
         for row in frame.menu_rows {
             out.extend_from_slice(b"\r\n");
             out.extend_from_slice(row.as_bytes());
-            end_row += 1;
-            end_col = visible_width(row.as_bytes()) % cols;
+            let w = visible_width(row.as_bytes());
+            let extra_wraps = if w > 0 { (w - 1) / cols } else { 0 };
+            end_row += 1 + extra_wraps;
+            end_col = w % cols;
         }
 
         let (mut cursor_row, mut cursor_col) = (0usize, prompt_tail_cols);
