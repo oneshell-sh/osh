@@ -9,8 +9,13 @@ use rustc_hash::FxHashSet;
 use crate::error::VmError;
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
 use crate::expand::modifiers::{
-    apply_zsh_pad, natural_cmp, natural_cmp_ci, zsh_codepoint_to_utf8, zsh_quote_backslash,
-    zsh_quote_double, zsh_quote_plus, zsh_quote_single, zsh_unquote,
+    natural_cmp, natural_cmp_ci, zsh_codepoint_to_utf8, zsh_quote_backslash, zsh_quote_double,
+    zsh_quote_plus, zsh_quote_single, zsh_unquote,
+};
+use crate::expand::param::ops::has_raw_flag;
+use crate::expand::param::quote_ops::{
+    apply_pad_flags, zsh_decode_g_flag, zsh_quote_ansi_c, zsh_quote_minus, zsh_unquote_strict,
+    zsh_visible_bytes,
 };
 use crate::expand::prompt::expand_prompt;
 use crate::traits::BuiltinDispatcher;
@@ -102,12 +107,10 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     let has_sort_dir = flags
         .iter()
         .any(|f| matches!(f, ZshParamFlag::SortAsc | ZshParamFlag::SortDesc));
-    let sort_ci = flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"i"));
-    let sort_num = flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"n"));
+    let sort_ci = has_raw_flag(flags, b"i");
+    let sort_num = has_raw_flag(flags, b"n");
+    let has_x_flag = has_raw_flag(flags, b"X");
+    let mut pad_applied = false;
 
     for flag in flags {
         val = match flag {
@@ -122,8 +125,12 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ParamVal::Array(parts)
             }
             ZshParamFlag::SplitOn(sep) => {
-                let s = val.to_scalar(b" ");
-                ParamVal::Array(split_on_bytes(s.as_bytes(), sep.as_bytes()))
+                if consumed.word_count {
+                    val
+                } else {
+                    let s = val.to_scalar(b" ");
+                    ParamVal::Array(split_on_bytes(s.as_bytes(), sep.as_bytes()))
+                }
             }
             ZshParamFlag::JoinWith(sep) => ParamVal::Scalar(val.to_scalar(sep.as_bytes())),
             ZshParamFlag::SplitWords => {
@@ -180,14 +187,27 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             ZshParamFlag::Capitalize => val.map_strings(capitalize_bytes),
             ZshParamFlag::Quote => val.map_strings(|s| zsh_quote_backslash(s.as_bytes())),
             ZshParamFlag::EvalParam => val,
-            ZshParamFlag::Raw(raw) => apply_raw_zsh_flag(
-                ctx,
-                val,
-                raw.as_bytes(),
-                raw_type_info,
-                consumed,
-                has_sort_dir,
-            )?,
+            ZshParamFlag::Raw(raw) => {
+                let rb = raw.as_bytes();
+                if matches!(rb.first(), Some(b'l' | b'r')) && rb.len() >= 3 {
+                    if pad_applied {
+                        val
+                    } else {
+                        pad_applied = true;
+                        apply_pad_flags(val, flags)
+                    }
+                } else {
+                    apply_raw_zsh_flag(
+                        ctx,
+                        val,
+                        rb,
+                        raw_type_info,
+                        consumed,
+                        has_sort_dir,
+                        has_x_flag,
+                    )?
+                }
+            }
         };
     }
     Ok(val)
@@ -215,15 +235,53 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_type_info: Option<(&Value, VarFlags)>,
     consumed: ConsumedZshFlags,
     has_sort_dir: bool,
+    has_x_flag: bool,
 ) -> Result<ParamVal, VmError> {
     match raw {
         b"F" => Ok(ParamVal::Scalar(val.to_scalar(b"\n"))),
         b"%" => Ok(val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world))),
+        b"%%" => {
+            let expanded = val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world));
+            if ctx.state.get_zsh_option("promptsubst").unwrap_or(false) {
+                eval_zsh_e_flag(ctx, expanded)
+            } else {
+                Ok(expanded)
+            }
+        }
         b"e" => eval_zsh_e_flag(ctx, val),
         b"q+" => Ok(val.map_strings(|s| zsh_quote_plus(s.as_bytes()))),
+        b"q-" => Ok(val.map_strings(|s| zsh_quote_minus(s.as_bytes()))),
         b"qq" => Ok(val.map_strings(|s| zsh_quote_single(s.as_bytes()))),
         b"qqq" => Ok(val.map_strings(|s| zsh_quote_double(s.as_bytes()))),
-        b"Q" => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
+        b"qqqq" => Ok(val.map_strings(|s| zsh_quote_ansi_c(s.as_bytes()))),
+        b"V" => Ok(val.map_strings(|s| zsh_visible_bytes(s.as_bytes()))),
+        b"Q" => {
+            if has_x_flag {
+                match val {
+                    ParamVal::Unset => Ok(ParamVal::Unset),
+                    ParamVal::Scalar(s) => Ok(ParamVal::Scalar(zsh_unquote_strict(s.as_bytes())?)),
+                    ParamVal::Array(v) => {
+                        let mut out = Vec::with_capacity(v.len());
+                        for e in v {
+                            out.push(zsh_unquote_strict(e.as_bytes())?);
+                        }
+                        Ok(ParamVal::Array(out))
+                    }
+                    ParamVal::Assoc(pairs) => {
+                        let mut out = Vec::with_capacity(pairs.len());
+                        for (k, v) in pairs {
+                            out.push((k, zsh_unquote_strict(v.as_bytes())?));
+                        }
+                        Ok(ParamVal::Assoc(out))
+                    }
+                }
+            } else {
+                Ok(val.map_strings(|s| zsh_unquote(s.as_bytes())))
+            }
+        }
+        other if other.starts_with(b"g") && other.len() >= 3 => {
+            Ok(val.map_strings(|s| zsh_decode_g_flag(s.as_bytes(), other)))
+        }
         b"#" => {
             if consumed.hash_count {
                 Ok(val)
@@ -271,9 +329,6 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Err(_) => s.len(),
             };
             Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))
-        }
-        other if matches!(other.first(), Some(b'l' | b'r')) && other.len() >= 3 => {
-            Ok(val.map_strings(|s| apply_zsh_pad(s, other)))
         }
         _ => Ok(val),
     }

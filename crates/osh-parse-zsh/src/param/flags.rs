@@ -130,6 +130,14 @@ pub(crate) fn parse_zsh_flags(raw: &[u8], out: &mut SmallVec<[ZshParamFlag; 2]>)
                     out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&raw[start..i])));
                 }
             }
+            b'%' => {
+                if raw.get(i) == Some(&b'%') {
+                    i += 1;
+                    out.push(ZshParamFlag::Raw(SmallBytes::from_slice(b"%%")));
+                } else {
+                    out.push(ZshParamFlag::Raw(SmallBytes::from_slice(b"%")));
+                }
+            }
             other => out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&[other]))),
         }
     }

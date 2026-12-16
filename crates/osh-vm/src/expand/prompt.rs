@@ -44,6 +44,16 @@ fn expand_prompt_into(input: &[u8], state: &ShellState, world: &dyn OsWorld, out
             b'N' => out.extend_from_slice(resolve_prompt_n(state).as_bytes()),
             b'x' => out.extend_from_slice(resolve_prompt_x(state).as_bytes()),
             b'i' | b'I' => out.extend_from_slice(state.current_lineno.to_string().as_bytes()),
+            b'v' => {
+                let idx = num.unwrap_or(1).max(1) as i64;
+                if let Some(sym) = state.interner.lookup(b"psvar")
+                    && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                    && let Some(ref val) = slot.value
+                    && let Some(elem) = val.get_indexed(idx, osh_core::ArrayBase::OneBased)
+                {
+                    out.extend_from_slice(elem.as_bytes());
+                }
+            }
             b'n' => out.extend_from_slice(resolve_prompt_user(state, world).as_bytes()),
             b'M' => out.extend_from_slice(world.hostname().as_bytes()),
             b'm' => {

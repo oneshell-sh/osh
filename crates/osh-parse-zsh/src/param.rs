@@ -91,7 +91,10 @@ pub(crate) fn parse_braced_param_with_quote(
                     pos += 1;
                 }
             }
-            b'#' if pos + 1 < body.len() && is_len_param_start(body[pos + 1]) => {
+            b'#' if pos + 1 < body.len()
+                && is_len_param_start(body[pos + 1])
+                && !(body[pos + 1] == b'#' && pos + 2 < body.len()) =>
+            {
                 prefix_len = true;
                 pos += 1;
             }

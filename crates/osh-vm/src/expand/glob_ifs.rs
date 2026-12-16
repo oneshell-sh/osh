@@ -96,7 +96,12 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                 for p in &word.parts {
                     sub_frags.push(expand_part(ctx, unit, p, false, &mut quals)?);
                 }
-                items.extend(combine_fragments(sub_frags));
+                let combined = combine_fragments(sub_frags);
+                if combined.is_empty() {
+                    items.push(Vec::new());
+                } else {
+                    items.extend(combined);
+                }
             }
         }
         BraceExpr::IntSeq {
@@ -116,6 +121,7 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 -raw_step.abs()
             };
+            let reverse_order = step.is_some_and(|s| s < 0);
             let mut cur = *start;
             let width = usize::from(*pad_width);
             while (dir_step > 0 && cur <= *end) || (dir_step < 0 && cur >= *end) {
@@ -140,6 +146,9 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                 };
                 cur = next;
             }
+            if reverse_order {
+                items.reverse();
+            }
         }
         BraceExpr::CharSeq { start, end, step } => {
             let s = *start as i64;
@@ -155,6 +164,7 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 -raw_step.abs()
             };
+            let reverse_order = step.is_some_and(|st| st < 0);
             let mut cur = s;
             while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
                 if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
@@ -167,12 +177,56 @@ pub(super) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let encoded = ch.encode_utf8(&mut buf);
                     items.push(vec![Segment {
                         bytes: SmallBytes::from_slice(encoded.as_bytes()),
-                        quoted: false,
+                        quoted: true,
                         split_eligible: false,
                         glob_eligible: false,
                     }]);
                 }
                 cur += dir_step;
+            }
+            if reverse_order {
+                items.reverse();
+            }
+        }
+        BraceExpr::Ccl(word_id) => {
+            let expanded = crate::expand::expand_word_scalar(ctx, unit, *word_id)?;
+            if !ctx.state.get_zsh_option("braceccl").unwrap_or(false) {
+                let mut lit = Vec::with_capacity(expanded.len() + 2);
+                lit.push(b'{');
+                lit.extend_from_slice(expanded.as_bytes());
+                lit.push(b'}');
+                return Ok(WordFragment::Single(vec![Segment {
+                    bytes: SmallBytes::from(lit),
+                    quoted: false,
+                    split_eligible: false,
+                    glob_eligible: false,
+                }]));
+            }
+            let bytes = expanded.as_bytes();
+            let mut chars = [false; 256];
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'-' {
+                    let lo = bytes[i].min(bytes[i + 2]);
+                    let hi = bytes[i].max(bytes[i + 2]);
+                    for b in lo..=hi {
+                        chars[usize::from(b)] = true;
+                    }
+                    i += 3;
+                } else {
+                    chars[usize::from(bytes[i])] = true;
+                    i += 1;
+                }
+            }
+            for (b, present) in chars.iter().enumerate() {
+                if *present {
+                    items.push(vec![Segment {
+                        bytes: SmallBytes::from_slice(&[b as u8]),
+                        quoted: true,
+                        split_eligible: false,
+                        glob_eligible: false,
+                    }]);
+                }
             }
         }
     }

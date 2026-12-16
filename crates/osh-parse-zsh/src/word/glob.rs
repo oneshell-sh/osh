@@ -57,6 +57,15 @@ pub(super) fn try_parse_brace(
     if let Some(seq) = try_parse_brace_seq(inner) {
         return Ok(Some((seq, close + 1)));
     }
+    if inner.len() >= 2
+        && !inner.contains(&b'{')
+        && !inner.contains(&b'}')
+        && !inner.iter().any(u8::is_ascii_whitespace)
+    {
+        let w = parse_word_expr(inner, span, ctx)?;
+        let wid = ctx.unit.alloc_word(w, span);
+        return Ok(Some((BraceExpr::Ccl(wid), close + 1)));
+    }
     Ok(None)
 }
 
@@ -72,7 +81,9 @@ fn try_parse_brace_seq(inner: &[u8]) -> Option<BraceExpr> {
         None
     };
     if let (Ok(start), Ok(end)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
-        let pad_width = leading_zero_width(parts[0]).max(leading_zero_width(parts[1]));
+        let pad_width = leading_zero_width(parts[0])
+            .max(leading_zero_width(parts[1]))
+            .max(parts.get(2).map_or(0, |st| leading_zero_width(st)));
         return Some(BraceExpr::IntSeq {
             start,
             end,
@@ -83,8 +94,8 @@ fn try_parse_brace_seq(inner: &[u8]) -> Option<BraceExpr> {
     let mut c0 = parts[0].chars();
     let mut c1 = parts[1].chars();
     if let (Some(start), None, Some(end), None) = (c0.next(), c0.next(), c1.next(), c1.next())
-        && start.is_ascii_alphabetic()
-        && end.is_ascii_alphabetic()
+        && start.is_ascii()
+        && end.is_ascii()
     {
         return Some(BraceExpr::CharSeq { start, end, step });
     }
@@ -575,6 +586,7 @@ pub(crate) fn find_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
                 i += 1;
             }
             b')' if bytes.get(i + 1) == Some(&b')') => return Some(i),
+            b')' => return None,
             _ => i += 1,
         }
     }
@@ -645,6 +657,20 @@ pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBy
     let mut i = 0usize;
     while i < raw.len() {
         match raw[i] {
+            b'$' if raw.get(i + 1) == Some(&b'\'') => {
+                quoted = true;
+                if let Ok((decoded, next_i)) = crate::word::ansi_c::parse_ansi_c_quoted(
+                    raw,
+                    i,
+                    osh_core::Span::new(osh_core::SourceId(0), 0, 0),
+                ) {
+                    out.extend_from_slice(decoded.as_bytes());
+                    i = next_i;
+                } else {
+                    out.push(b'$');
+                    i += 1;
+                }
+            }
             b'\'' => {
                 quoted = true;
                 i += 1;

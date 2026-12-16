@@ -123,6 +123,9 @@ fn natural_cmp_inner(a: &[u8], b: &[u8], ci: bool) -> Ordering {
 
 /// Zsh `(q)` / `:q` backslash quoting.
 pub(crate) fn zsh_quote_backslash(input: &[u8]) -> SmallBytes {
+    if input.is_empty() {
+        return SmallBytes::from_slice(b"''");
+    }
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
         if matches!(
