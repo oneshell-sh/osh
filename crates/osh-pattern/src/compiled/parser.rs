@@ -150,23 +150,21 @@ impl PatternParser<'_> {
                 b'@' => pattern_disable::KSH_AT,
                 _ => pattern_disable::KSH_BANG,
             };
-            if self.is_disabled(ksh_bit) {
+            if !self.is_disabled(ksh_bit) {
+                let saved = self.pos;
                 self.pos += 2;
-                return GlobNode::Literal(SmallBytes::from_slice(&[b, b'(']));
+                if let Some(inner) = self.parse_group_until_close() {
+                    let kind = match b {
+                        b'?' => ExtGlobKind::ZeroOrOne,
+                        b'*' => ExtGlobKind::ZeroOrMore,
+                        b'+' => ExtGlobKind::OneOrMore,
+                        b'@' => ExtGlobKind::ExactlyOne,
+                        _ => ExtGlobKind::Not,
+                    };
+                    return wrap_extglob(kind, inner);
+                }
+                self.pos = saved;
             }
-            let saved = self.pos;
-            self.pos += 2;
-            if let Some(inner) = self.parse_group_until_close() {
-                let kind = match b {
-                    b'?' => ExtGlobKind::ZeroOrOne,
-                    b'*' => ExtGlobKind::ZeroOrMore,
-                    b'+' => ExtGlobKind::OneOrMore,
-                    b'@' => ExtGlobKind::ExactlyOne,
-                    _ => ExtGlobKind::Not,
-                };
-                return wrap_extglob(kind, inner);
-            }
-            self.pos = saved;
         }
 
         match b {

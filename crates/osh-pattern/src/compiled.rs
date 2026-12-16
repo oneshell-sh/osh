@@ -32,7 +32,7 @@ pub mod pattern_disable {
     pub const KSH_QMARK: u16 = 1 << 11;
     pub const KSH_BANG: u16 = 1 << 12;
 
-    /// Builds a [`PatternCompileFlags::disabled_mask`] from disabled pattern operator tokens.
+    /// Builds a [`super::PatternCompileFlags::disabled_mask`] from disabled pattern operator tokens.
     #[must_use]
     pub fn mask_from_bytes<'a>(iter: impl IntoIterator<Item = &'a [u8]>) -> u16 {
         let mut mask = 0u16;
