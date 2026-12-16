@@ -1,0 +1,645 @@
+mod glob;
+
+use osh_core::{Interner, SmallBytes, SourceId, Span};
+use osh_frontend::{Diagnostic, SyntaxView};
+use osh_hir::{
+    CmdSubstMode, ExtGlobKind, GlobPart, HirUnit, ParamExpand, ParamOp, ParamTarget, ProcSubstDir,
+    SpecialParam, WordExpr, WordPart,
+};
+use smallvec::SmallVec;
+
+use glob::{
+    find_arith_end, parse_extglob_alts, parse_zsh_qualifiers, try_parse_brace,
+    try_parse_char_class, try_parse_tilde,
+};
+pub(crate) use glob::{find_matching_brace, find_matching_paren};
+
+use crate::arith::parse_arith_expr;
+use crate::param::parse_braced_param;
+use crate::parser::parse_nested_stmt;
+
+/// Shared mutable parsing context threaded through word, parameter, arithmetic,
+/// and conditional parsers.
+pub(crate) struct WordCtx<'view, 'b> {
+    pub source_id: SourceId,
+    pub view: &'b SyntaxView<'view>,
+    pub interner: &'b mut Interner,
+    pub unit: &'b mut HirUnit,
+}
+
+/// Parses a raw Zsh shell word slice into a structured [`WordExpr`] with zero PUA bytes.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic`] if any nested quoting, parameter expansion, arithmetic
+/// expression, or command/process substitution is malformed.
+pub(crate) fn parse_word_expr(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
+    let mut pos = 0usize;
+    let mut saw_glob = false;
+
+    if raw.starts_with(b"~") {
+        if let Some((tilde, consumed)) = try_parse_tilde(raw) {
+            parts.push(WordPart::Tilde(tilde));
+            pos = consumed;
+        }
+    } else if ctx.view.options.process_subst
+        && matches!(raw.first(), Some(b'<' | b'>' | b'='))
+        && raw.get(1) == Some(&b'(')
+    {
+        let dir = match raw[0] {
+            b'<' => ProcSubstDir::ReadFrom,
+            b'>' => ProcSubstDir::WriteTo,
+            _ => ProcSubstDir::TempFile,
+        };
+        let end = find_matching_paren(raw, 1)
+            .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+        let body = parse_nested_stmt(
+            &raw[2..end],
+            ctx.source_id,
+            ctx.view,
+            ctx.interner,
+            ctx.unit,
+        )?;
+        parts.push(WordPart::ProcSubst { dir, body });
+        pos = end + 1;
+    }
+
+    let mut lit_buf: Vec<u8> = Vec::new();
+    while pos < raw.len() {
+        let b = raw[pos];
+        match b {
+            b'\'' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let (bytes, next) =
+                    parse_single_quoted(raw, pos, ctx.view.options.rc_quotes, span)?;
+                parts.push(WordPart::Literal {
+                    bytes,
+                    quoted: true,
+                });
+                pos = next;
+            }
+            b'"' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let (dq, next) = parse_double_quoted(raw, pos, span, ctx)?;
+                parts.push(WordPart::DoubleQuoted(dq));
+                pos = next;
+            }
+            b'\\' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                pos += 1;
+                if let Some(&esc) = raw.get(pos) {
+                    parts.push(WordPart::Literal {
+                        bytes: SmallBytes::from_slice(&[esc]),
+                        quoted: true,
+                    });
+                    pos += 1;
+                }
+            }
+            b'$' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let (part, next) = parse_dollar_part(raw, pos, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            b'`' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let (part, next) = parse_backtick_part(raw, pos, false, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            b'{' if !ctx.view.options.ignore_braces => {
+                if let Some((brace, next)) = try_parse_brace(raw, pos, span, ctx)? {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    parts.push(WordPart::Brace(brace));
+                    pos = next;
+                } else {
+                    lit_buf.push(b);
+                    pos += 1;
+                }
+            }
+            b'?' | b'*' | b'+' | b'@' | b'!'
+                if ctx.view.options.ksh_glob && raw.get(pos + 1) == Some(&b'(') =>
+            {
+                if let Some(end) = find_matching_paren(raw, pos + 1) {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    let kind = match b {
+                        b'?' => ExtGlobKind::ZeroOrOne,
+                        b'*' => ExtGlobKind::ZeroOrMore,
+                        b'+' => ExtGlobKind::OneOrMore,
+                        b'@' => ExtGlobKind::ExactlyOne,
+                        _ => ExtGlobKind::Not,
+                    };
+                    let patterns = parse_extglob_alts(&raw[pos + 2..end], span, ctx)?;
+                    parts.push(WordPart::Glob(GlobPart::ExtGlob { kind, patterns }));
+                    saw_glob = true;
+                    pos = end + 1;
+                    continue;
+                }
+                lit_buf.push(b);
+                pos += 1;
+            }
+            b'*' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                saw_glob = true;
+                if raw[pos..].starts_with(b"***") {
+                    parts.push(WordPart::Glob(GlobPart::GlobStarFollow));
+                    pos += 3;
+                } else if raw[pos..].starts_with(b"**") {
+                    parts.push(WordPart::Glob(GlobPart::GlobStar));
+                    pos += 2;
+                } else {
+                    parts.push(WordPart::Glob(GlobPart::Star));
+                    pos += 1;
+                }
+            }
+            b'?' => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                saw_glob = true;
+                parts.push(WordPart::Glob(GlobPart::Question));
+                pos += 1;
+            }
+            b'[' => {
+                if let Some((cc, next)) = try_parse_char_class(raw, pos) {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    saw_glob = true;
+                    parts.push(WordPart::Glob(cc));
+                    pos = next;
+                } else {
+                    lit_buf.push(b);
+                    pos += 1;
+                }
+            }
+            b'(' if saw_glob && find_matching_paren(raw, pos) == Some(raw.len() - 1) => {
+                flush_lit(&mut lit_buf, false, &mut parts);
+                let quals = parse_zsh_qualifiers(&raw[pos + 1..raw.len() - 1]);
+                parts.push(WordPart::Glob(GlobPart::ZshQualifiers(quals)));
+                pos = raw.len();
+            }
+            _ => {
+                lit_buf.push(b);
+                pos += 1;
+            }
+        }
+    }
+    flush_lit(&mut lit_buf, false, &mut parts);
+
+    Ok(WordExpr {
+        parts,
+        concat_override: None,
+    })
+}
+
+/// Parses an unquoted here-document body (expands `$`, `` ` ``, and `\$`, `` \` ``, `\\`,
+/// keeping `'` and `"` literal).
+///
+/// # Errors
+///
+/// Returns [`Diagnostic`] if an embedded parameter, arithmetic, or command substitution fails.
+pub(crate) fn parse_heredoc_word(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
+    let mut lit_buf = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < raw.len() {
+        match raw[pos] {
+            b'\\' => {
+                if let Some(&next) = raw.get(pos + 1) {
+                    if next == b'\n' {
+                        pos += 2;
+                        continue;
+                    }
+                    if matches!(next, b'$' | b'`' | b'\\') {
+                        lit_buf.push(next);
+                        pos += 2;
+                        continue;
+                    }
+                }
+                lit_buf.push(b'\\');
+                pos += 1;
+            }
+            b'$' => {
+                flush_lit(&mut lit_buf, true, &mut parts);
+                let (part, next) = parse_dollar_part(raw, pos, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            b'`' => {
+                flush_lit(&mut lit_buf, true, &mut parts);
+                let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            other => {
+                lit_buf.push(other);
+                pos += 1;
+            }
+        }
+    }
+    flush_lit(&mut lit_buf, true, &mut parts);
+
+    Ok(WordExpr {
+        parts,
+        concat_override: None,
+    })
+}
+
+/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
+#[must_use]
+pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\'' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() {
+                    if raw[i] == b'\'' {
+                        if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
+                            out.push(b'\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b'"' => {
+                quoted = true;
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    if raw[i] == b'\\' && i + 1 < raw.len() {
+                        i += 1;
+                    }
+                    out.push(raw[i]);
+                    i += 1;
+                }
+                if i < raw.len() {
+                    i += 1;
+                }
+            }
+            b'\\' => {
+                quoted = true;
+                i += 1;
+                if i < raw.len() {
+                    out.push(raw[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    (SmallBytes::from(out), quoted)
+}
+
+fn flush_lit(buf: &mut Vec<u8>, quoted: bool, out: &mut SmallVec<[WordPart; 4]>) {
+    if !buf.is_empty() {
+        out.push(WordPart::Literal {
+            bytes: SmallBytes::from(std::mem::take(buf)),
+            quoted,
+        });
+    }
+}
+
+fn flush_lit_vec(buf: &mut Vec<u8>, quoted: bool, out: &mut Vec<WordPart>) {
+    if !buf.is_empty() {
+        out.push(WordPart::Literal {
+            bytes: SmallBytes::from(std::mem::take(buf)),
+            quoted,
+        });
+    }
+}
+
+fn parse_single_quoted(
+    raw: &[u8],
+    start: usize,
+    rc_quotes: bool,
+    span: Span,
+) -> Result<(SmallBytes, usize), Diagnostic> {
+    let mut out = Vec::new();
+    let mut i = start + 1;
+    while i < raw.len() {
+        if raw[i] == b'\'' {
+            if rc_quotes && raw.get(i + 1) == Some(&b'\'') {
+                out.push(b'\'');
+                i += 2;
+                continue;
+            }
+            return Ok((SmallBytes::from(out), i + 1));
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    Err(Diagnostic::new(span, "unterminated single-quoted string"))
+}
+
+fn parse_ansi_c_quoted(
+    raw: &[u8],
+    start: usize,
+    span: Span,
+) -> Result<(SmallBytes, usize), Diagnostic> {
+    let mut out = Vec::new();
+    let mut i = start + 2;
+    while i < raw.len() {
+        let b = raw[i];
+        i += 1;
+        if b == b'\'' {
+            return Ok((SmallBytes::from(out), i));
+        }
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let Some(&esc) = raw.get(i) else {
+            return Err(Diagnostic::new(span, "unterminated ANSI-C escape"));
+        };
+        i += 1;
+        match esc {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'e' | b'E' => out.push(0x1b),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'\\' => out.push(b'\\'),
+            b'\'' => out.push(b'\''),
+            b'"' => out.push(b'"'),
+            b'?' => out.push(b'?'),
+            b'x' => {
+                let val = read_hex_digits(raw, &mut i, 2);
+                out.push(val as u8);
+            }
+            b'u' => {
+                let code = read_hex_digits(raw, &mut i, 4);
+                push_unicode(&mut out, code);
+            }
+            b'U' => {
+                let code = read_hex_digits(raw, &mut i, 8);
+                push_unicode(&mut out, code);
+            }
+            b'c' => {
+                if let Some(&ctrl) = raw.get(i) {
+                    out.push(ctrl & 0x1f);
+                    i += 1;
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = u32::from(esc - b'0');
+                let max_more = if esc == b'0' { 3 } else { 2 };
+                for _ in 0..max_more {
+                    if let Some(&d @ b'0'..=b'7') = raw.get(i) {
+                        val = (val << 3) | u32::from(d - b'0');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push((val & 0xff) as u8);
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+            }
+        }
+    }
+    Err(Diagnostic::new(span, "unterminated ANSI-C quoted string"))
+}
+
+fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {
+    let mut val = 0u32;
+    for _ in 0..max_digits {
+        let Some(&b) = raw.get(*pos) else {
+            break;
+        };
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a') + 10,
+            b'A'..=b'F' => u32::from(b - b'A') + 10,
+            _ => break,
+        };
+        val = (val << 4) | digit;
+        *pos += 1;
+    }
+    val
+}
+
+fn push_unicode(out: &mut Vec<u8>, code: u32) {
+    if let Some(ch) = char::from_u32(code) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+fn parse_double_quoted(
+    raw: &[u8],
+    start: usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<(Vec<WordPart>, usize), Diagnostic> {
+    let mut parts = Vec::new();
+    let mut lit = Vec::new();
+    let mut i = start + 1;
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => {
+                flush_lit_vec(&mut lit, true, &mut parts);
+                return Ok((parts, i + 1));
+            }
+            b'\\' => {
+                if let Some(&next) = raw.get(i + 1)
+                    && matches!(next, b'"' | b'\\' | b'$' | b'`')
+                {
+                    lit.push(next);
+                    i += 2;
+                    continue;
+                }
+                lit.push(b'\\');
+                i += 1;
+            }
+            b'$' => {
+                if matches!(raw.get(i + 1), Some(b'"' | b' ' | b'\t' | b'\n') | None) {
+                    lit.push(b'$');
+                    i += 1;
+                    continue;
+                }
+                flush_lit_vec(&mut lit, true, &mut parts);
+                let (part, next) = parse_dollar_part(raw, i, span, ctx)?;
+                parts.push(part);
+                i = next;
+            }
+            b'`' => {
+                flush_lit_vec(&mut lit, true, &mut parts);
+                let (part, next) = parse_backtick_part(raw, i, true, span, ctx)?;
+                parts.push(part);
+                i = next;
+            }
+            other => {
+                lit.push(other);
+                i += 1;
+            }
+        }
+    }
+    Err(Diagnostic::new(span, "unterminated double-quoted string"))
+}
+
+fn parse_dollar_part(
+    raw: &[u8],
+    pos: usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<(WordPart, usize), Diagnostic> {
+    match raw.get(pos + 1).copied() {
+        Some(b'\'') => {
+            let (bytes, next) = parse_ansi_c_quoted(raw, pos, span)?;
+            Ok((
+                WordPart::Literal {
+                    bytes,
+                    quoted: true,
+                },
+                next,
+            ))
+        }
+        Some(b'{') => {
+            let end = find_matching_brace(raw, pos + 1)
+                .ok_or_else(|| Diagnostic::new(span, "unterminated '${...}'"))?;
+            let param = parse_braced_param(&raw[pos + 2..end], span, ctx)?;
+            Ok((WordPart::Param(Box::new(param)), end + 1))
+        }
+        Some(b'(') if raw.get(pos + 2) == Some(&b'(') => {
+            let end = find_arith_end(raw, pos + 3)
+                .ok_or_else(|| Diagnostic::new(span, "unterminated '$((...))'"))?;
+            let arith_id = parse_arith_expr(&raw[pos + 3..end], span, ctx)?;
+            Ok((WordPart::Arith(arith_id), end + 2))
+        }
+        Some(b'(') => {
+            let end = find_matching_paren(raw, pos + 1)
+                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+            let body = parse_nested_stmt(
+                &raw[pos + 2..end],
+                ctx.source_id,
+                ctx.view,
+                ctx.interner,
+                ctx.unit,
+            )?;
+            Ok((
+                WordPart::CmdSubst {
+                    body,
+                    mode: CmdSubstMode::DollarParen,
+                },
+                end + 1,
+            ))
+        }
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+            let mut end = pos + 1;
+            while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
+                end += 1;
+            }
+            let sym = ctx.interner.intern(&raw[pos + 1..end]);
+            Ok((WordPart::Param(Box::new(ParamExpand::named(sym))), end))
+        }
+        Some(b'1'..=b'9') => {
+            let n = u32::from(raw[pos + 1] - b'0');
+            let param = ParamExpand {
+                target: ParamTarget::Positional(n),
+                ..empty_param()
+            };
+            Ok((WordPart::Param(Box::new(param)), pos + 2))
+        }
+        Some(b @ (b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0')) => {
+            let sp = match b {
+                b'@' => SpecialParam::AllAt,
+                b'*' => SpecialParam::AllStar,
+                b'#' => SpecialParam::ArgCount,
+                b'?' => SpecialParam::Status,
+                b'-' => SpecialParam::Flags,
+                b'$' => SpecialParam::Pid,
+                b'!' => SpecialParam::LastBgPid,
+                _ => SpecialParam::Arg0,
+            };
+            let param = ParamExpand {
+                target: ParamTarget::Special(sp),
+                ..empty_param()
+            };
+            Ok((WordPart::Param(Box::new(param)), pos + 2))
+        }
+        _ => Ok((
+            WordPart::Literal {
+                bytes: SmallBytes::from("$"),
+                quoted: false,
+            },
+            pos + 1,
+        )),
+    }
+}
+
+fn parse_backtick_part(
+    raw: &[u8],
+    pos: usize,
+    in_double_quotes: bool,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<(WordPart, usize), Diagnostic> {
+    let mut inner = Vec::new();
+    let mut i = pos + 1;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            if let Some(&next) = raw.get(i + 1)
+                && (matches!(next, b'$' | b'`' | b'\\') || (in_double_quotes && next == b'"'))
+            {
+                inner.push(next);
+                i += 2;
+                continue;
+            }
+            inner.push(b'\\');
+            i += 1;
+        } else if raw[i] == b'`' {
+            let body = parse_nested_stmt(&inner, ctx.source_id, ctx.view, ctx.interner, ctx.unit)?;
+            return Ok((
+                WordPart::CmdSubst {
+                    body,
+                    mode: CmdSubstMode::Backtick,
+                },
+                i + 1,
+            ));
+        } else {
+            inner.push(raw[i]);
+            i += 1;
+        }
+    }
+    Err(Diagnostic::new(
+        span,
+        "unterminated backtick command substitution",
+    ))
+}
+
+fn empty_param() -> ParamExpand {
+    ParamExpand {
+        target: ParamTarget::Special(SpecialParam::Status),
+        subscript: None,
+        op: ParamOp::None,
+        zsh_flags: SmallVec::new(),
+        modifiers: SmallVec::new(),
+        split_override: None,
+        glob_override: None,
+        rc_expand_override: None,
+        exists_test: false,
+    }
+}

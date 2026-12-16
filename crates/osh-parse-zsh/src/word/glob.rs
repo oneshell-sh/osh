@@ -1,0 +1,359 @@
+use osh_core::{SmallBytes, Span};
+use osh_frontend::Diagnostic;
+use osh_hir::{BraceExpr, CharClassItem, GlobPart, TildePrefix, WordId, ZshGlobQualifier};
+use smallvec::SmallVec;
+
+use super::{WordCtx, parse_word_expr};
+
+pub(super) fn try_parse_tilde(raw: &[u8]) -> Option<(TildePrefix, usize)> {
+    let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
+    let prefix = &raw[1..end];
+    if prefix.is_empty() {
+        return Some((TildePrefix::Home, 1));
+    }
+    if prefix == b"+" {
+        return Some((TildePrefix::Pwd, end));
+    }
+    if prefix == b"-" {
+        return Some((TildePrefix::OldPwd, end));
+    }
+    if (prefix[0] == b'+' || prefix[0] == b'-')
+        && prefix.len() > 1
+        && prefix[1..].iter().all(u8::is_ascii_digit)
+    {
+        let s = std::str::from_utf8(prefix).ok()?;
+        let offset: i32 = s.parse().ok()?;
+        return Some((TildePrefix::DirStack { offset }, end));
+    }
+    if prefix
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Some((TildePrefix::User(SmallBytes::from_slice(prefix)), end));
+    }
+    None
+}
+
+pub(super) fn try_parse_brace(
+    raw: &[u8],
+    open: usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<Option<(BraceExpr, usize)>, Diagnostic> {
+    let Some(close) = find_matching_brace(raw, open) else {
+        return Ok(None);
+    };
+    let inner = &raw[open + 1..close];
+    let alts = split_top_level(inner, b',');
+    if alts.len() >= 2 {
+        let mut words: SmallVec<[WordId; 4]> = SmallVec::new();
+        for alt in alts {
+            let w = parse_word_expr(alt, span, ctx)?;
+            words.push(ctx.unit.alloc_word(w, span));
+        }
+        return Ok(Some((BraceExpr::Alternation(words), close + 1)));
+    }
+    if let Some(seq) = try_parse_brace_seq(inner) {
+        return Ok(Some((seq, close + 1)));
+    }
+    Ok(None)
+}
+
+fn try_parse_brace_seq(inner: &[u8]) -> Option<BraceExpr> {
+    let s = std::str::from_utf8(inner).ok()?;
+    let parts: Vec<&str> = s.split("..").collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let step = if parts.len() == 3 {
+        Some(parts[2].parse::<i64>().ok()?)
+    } else {
+        None
+    };
+    if let (Ok(start), Ok(end)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+        let pad_width = leading_zero_width(parts[0]).max(leading_zero_width(parts[1]));
+        return Some(BraceExpr::IntSeq {
+            start,
+            end,
+            step,
+            pad_width,
+        });
+    }
+    let mut c0 = parts[0].chars();
+    let mut c1 = parts[1].chars();
+    if let (Some(start), None, Some(end), None) = (c0.next(), c0.next(), c1.next(), c1.next())
+        && start.is_ascii_alphabetic()
+        && end.is_ascii_alphabetic()
+    {
+        return Some(BraceExpr::CharSeq { start, end, step });
+    }
+    None
+}
+
+fn leading_zero_width(s: &str) -> u8 {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.len() > 1 && digits.starts_with('0') {
+        u8::try_from(digits.len()).unwrap_or(u8::MAX)
+    } else {
+        0
+    }
+}
+
+pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart, usize)> {
+    let mut i = start + 1;
+    let negated = matches!(raw.get(i), Some(b'!' | b'^'));
+    if negated {
+        i += 1;
+    }
+    let mut items: SmallVec<[CharClassItem; 4]> = SmallVec::new();
+    let mut first = true;
+    while i < raw.len() {
+        if raw[i] == b']' && !first {
+            return Some((GlobPart::CharClass { negated, items }, i + 1));
+        }
+        first = false;
+        if raw[i..].starts_with(b"[:")
+            && let Some(rel) = raw[i + 2..].windows(2).position(|w| w == b":]")
+        {
+            let name = SmallBytes::from_slice(&raw[i + 2..i + 2 + rel]);
+            items.push(CharClassItem::Named(name));
+            i += 4 + rel;
+            continue;
+        }
+        let ch = if raw[i] == b'\\' && i + 1 < raw.len() {
+            i += 1;
+            raw[i]
+        } else {
+            raw[i]
+        };
+        i += 1;
+        if raw.get(i) == Some(&b'-') && raw.get(i + 1).is_some_and(|&c| c != b']') {
+            i += 1;
+            let hi = if raw[i] == b'\\' && i + 1 < raw.len() {
+                i += 1;
+                raw[i]
+            } else {
+                raw[i]
+            };
+            i += 1;
+            items.push(CharClassItem::Range(ch, hi));
+        } else {
+            items.push(CharClassItem::Byte(ch));
+        }
+    }
+    None
+}
+
+pub(super) fn parse_extglob_alts(
+    inner: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<SmallVec<[WordId; 2]>, Diagnostic> {
+    let mut out = SmallVec::new();
+    for alt in split_top_level(inner, b'|') {
+        let w = parse_word_expr(alt, span, ctx)?;
+        out.push(ctx.unit.alloc_word(w, span));
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_zsh_qualifiers(raw: &[u8]) -> SmallVec<[ZshGlobQualifier; 2]> {
+    let mut out = SmallVec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'.' => {
+                out.push(ZshGlobQualifier::PlainFile);
+                i += 1;
+            }
+            b'/' => {
+                out.push(ZshGlobQualifier::Directory);
+                i += 1;
+            }
+            b'@' => {
+                out.push(ZshGlobQualifier::Symlink);
+                i += 1;
+            }
+            b'*' => {
+                out.push(ZshGlobQualifier::Executable);
+                i += 1;
+            }
+            b'N' => {
+                out.push(ZshGlobQualifier::NullGlob);
+                i += 1;
+            }
+            b'D' => {
+                out.push(ZshGlobQualifier::DotGlob);
+                i += 1;
+            }
+            b'o' | b'O' if i + 1 < raw.len() => {
+                let reverse = raw[i] == b'O';
+                let key = raw[i + 1];
+                out.push(ZshGlobQualifier::SortBy { key, reverse });
+                i += 2;
+            }
+            b'[' => {
+                if let Some(rel) = raw[i + 1..].iter().position(|&c| c == b']') {
+                    let body = &raw[i + 1..i + 1 + rel];
+                    if let Ok(s) = std::str::from_utf8(body) {
+                        if let Some((a, b)) = s.split_once(',') {
+                            if let (Ok(start), Ok(end)) = (a.parse::<i32>(), b.parse::<i32>()) {
+                                out.push(ZshGlobQualifier::Slice {
+                                    start,
+                                    end: Some(end),
+                                });
+                                i += rel + 2;
+                                continue;
+                            }
+                        } else if let Ok(start) = s.parse::<i32>() {
+                            out.push(ZshGlobQualifier::Slice { start, end: None });
+                            i += rel + 2;
+                            continue;
+                        }
+                    }
+                    out.push(ZshGlobQualifier::Raw(SmallBytes::from_slice(
+                        &raw[i..i + rel + 2],
+                    )));
+                    i += rel + 2;
+                } else {
+                    out.push(ZshGlobQualifier::Raw(SmallBytes::from_slice(&raw[i..])));
+                    break;
+                }
+            }
+            _ => {
+                out.push(ZshGlobQualifier::Raw(SmallBytes::from_slice(&raw[i..=i])));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn find_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' if bytes.get(i + 1) == Some(&b')') => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level(bytes: &[u8], sep: u8) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b if b == sep && brace_depth == 0 && paren_depth == 0 => {
+                parts.push(&bytes[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&bytes[start..]);
+    parts
+}
