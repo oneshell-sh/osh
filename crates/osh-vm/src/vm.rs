@@ -2,6 +2,7 @@
 
 mod assign;
 mod autoload;
+mod cmd_subst_fast;
 pub(crate) mod exec;
 pub(crate) mod pipeline;
 mod step;

@@ -59,4 +59,7 @@ forge-aarch64 = { git = "https://github.com/0xtlt/forge.git", rev = "a0458e3e42d
 
 [profile.release]
 opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"

@@ -367,6 +367,10 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(strip_trailing_newlines(raw));
     }
 
+    if let Some(fast) = crate::vm::cmd_subst_fast::try_exec_cmd_subst_fast(ctx, unit, body)? {
+        return Ok(fast);
+    }
+
     let (rfd, wfd) = ctx.world.pipe_cloexec()?;
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
@@ -530,9 +534,9 @@ fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
     }
 }
 
-fn read_all_fd<W: OsWorld>(world: &mut W, fd: Fd) -> Vec<u8> {
+pub(super) fn read_all_fd<W: OsWorld>(world: &mut W, fd: Fd) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
     loop {
         match world.read_fd(fd, &mut buf) {
             Ok(0) => break,
@@ -544,7 +548,7 @@ fn read_all_fd<W: OsWorld>(world: &mut W, fd: Fd) -> Vec<u8> {
     out
 }
 
-fn strip_trailing_newlines(mut bytes: Vec<u8>) -> SmallBytes {
+pub(super) fn strip_trailing_newlines(mut bytes: Vec<u8>) -> SmallBytes {
     while bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

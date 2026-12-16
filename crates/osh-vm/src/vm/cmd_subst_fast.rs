@@ -1,0 +1,283 @@
+//! Zero-fork fast paths for command substitution (`$(< file)` and direct `posix_spawn`
+//! of simple external commands without an intermediate `fork_subshell()`).
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_hir::{
+    HirUnit, OpenMode, ParamOp, Redir, RedirFd, RedirKind, SimpleCmd, Stmt, StmtId, WordId,
+    WordPart,
+};
+use osh_sys::{FdAction, OpenFlags, OsWorld, SignalSet, SpawnSpec};
+
+use crate::error::VmError;
+use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+use crate::vm::exec::resolve_command_path;
+use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
+
+/// Attempts to execute a `$(...)` body without calling `fork_subshell()`.
+///
+/// Returns `Ok(Some(output))` when handled directly, or `Ok(None)` to fall back to the
+/// general forked subshell path.
+pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+) -> Result<Option<SmallBytes>, VmError> {
+    let Some(simple) = unwrap_simple_cmd(unit, body) else {
+        return Ok(None);
+    };
+    if !simple.assigns.is_empty() {
+        return Ok(None);
+    }
+
+    // Fast Path A: Zsh `$(< file)` direct file read without fork or pipe.
+    if simple.args.is_empty() && simple.redirs.len() == 1 {
+        let Some((redir, _)) = unit.redir(simple.redirs[0]) else {
+            return Ok(None);
+        };
+        return try_read_file_subst(ctx, unit, redir);
+    }
+
+    // Fast Path B: direct `posix_spawn` for pure external `$(cmd args... [2>/dev/null])`.
+    if simple.args.is_empty() {
+        return Ok(None);
+    }
+    for &w in &simple.args {
+        if !word_is_pure_no_side_effect(unit, w) {
+            return Ok(None);
+        }
+    }
+
+    let mut stderr_actions: Vec<FdAction> = Vec::new();
+    for &rid in &simple.redirs {
+        let Some((redir, _)) = unit.redir(rid) else {
+            return Ok(None);
+        };
+        if redir.fd != RedirFd::Explicit(Fd::STDERR) {
+            return Ok(None);
+        }
+        let RedirKind::File { mode, target } = redir.kind else {
+            return Ok(None);
+        };
+        let flags = match mode {
+            OpenMode::Write => {
+                if ctx.state.policy.noclobber {
+                    return Ok(None);
+                }
+                OpenFlags::WRITE_TRUNC
+            }
+            OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
+            OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
+            _ => return Ok(None),
+        };
+        if !word_is_pure_no_side_effect(unit, target) {
+            return Ok(None);
+        }
+        let path_sb = expand_word_scalar(ctx, unit, target)?;
+        let Ok(nfb) = NulFreeBytes::new(path_sb.as_bytes()) else {
+            return Ok(None);
+        };
+        stderr_actions.push(FdAction::Open {
+            fd: Fd::STDERR,
+            path: nfb,
+            flags,
+            mode: 0o666,
+        });
+    }
+
+    let mut argv: Vec<SmallBytes> = Vec::with_capacity(simple.args.len());
+    for &w in &simple.args {
+        let Ok(fields) = expand_word_fields(ctx, unit, w) else {
+            return Ok(None);
+        };
+        argv.extend(fields);
+    }
+    if argv.is_empty() {
+        return Ok(None);
+    }
+
+    let mut slice = argv.as_slice();
+    let mut bypass_fn_builtin = false;
+    if slice[0].as_bytes() == b"command" {
+        let rest = &slice[1..];
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let rest = if rest[0].as_bytes() == b"--" {
+            &rest[1..]
+        } else if rest[0].as_bytes().starts_with(b"-") {
+            return Ok(None);
+        } else {
+            rest
+        };
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        slice = rest;
+        bypass_fn_builtin = true;
+    }
+
+    let cmd = slice[0].as_bytes();
+    if cmd.is_empty() || is_shell_prefix_or_special(cmd) {
+        return Ok(None);
+    }
+    if !bypass_fn_builtin {
+        if let Some(sym) = ctx.state.interner.lookup(cmd)
+            && (ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym))
+        {
+            return Ok(None);
+        }
+        if !ctx.state.disabled_builtins.contains(cmd)
+            && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        {
+            return Ok(None);
+        }
+    }
+
+    let program = if cmd.contains(&b'/') {
+        let Ok(nfb) = NulFreeBytes::new(cmd) else {
+            return Ok(None);
+        };
+        match ctx.world.stat(&nfb) {
+            Ok(meta) if !meta.is_dir && (meta.mode & 0o111) != 0 => nfb,
+            _ => return Ok(None),
+        }
+    } else if let Some(found) = resolve_command_path(ctx, cmd) {
+        found
+    } else {
+        return Ok(None);
+    };
+
+    let mut c_argv = Vec::with_capacity(slice.len());
+    for arg in slice {
+        let bytes = arg.as_bytes();
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let Ok(nfb) = NulFreeBytes::new(&bytes[..end]) else {
+            return Ok(None);
+        };
+        c_argv.push(nfb);
+    }
+
+    let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+    let mut fd_actions = Vec::with_capacity(stderr_actions.len() + 3);
+    fd_actions.extend(stderr_actions);
+    fd_actions.push(FdAction::Dup2 {
+        from: wfd,
+        to: Fd::STDOUT,
+    });
+    fd_actions.push(FdAction::Close(rfd));
+    fd_actions.push(FdAction::Close(wfd));
+
+    let envp = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
+    let spec = SpawnSpec {
+        program,
+        argv: c_argv,
+        envp,
+        cwd: None,
+        fd_actions,
+        pgid: None,
+        reset_signals: SignalSet::EMPTY,
+    };
+
+    match ctx.world.spawn_external(&spec) {
+        Ok(pid) => {
+            let _ = ctx.world.close_fd(wfd);
+            let raw = read_all_fd(ctx.world, rfd);
+            let _ = ctx.world.close_fd(rfd);
+            let st = wait_for_exit_status(ctx.world, pid);
+            ctx.state.last_status = st;
+            Ok(Some(strip_trailing_newlines(raw)))
+        }
+        Err(_) => {
+            let _ = ctx.world.close_fd(rfd);
+            let _ = ctx.world.close_fd(wfd);
+            Ok(None)
+        }
+    }
+}
+
+fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    redir: &Redir,
+) -> Result<Option<SmallBytes>, VmError> {
+    if !matches!(redir.fd, RedirFd::Default | RedirFd::Explicit(Fd::STDIN)) {
+        return Ok(None);
+    }
+    let RedirKind::File {
+        mode: OpenMode::Read,
+        target,
+    } = redir.kind
+    else {
+        return Ok(None);
+    };
+    if !word_is_pure_no_side_effect(unit, target) {
+        return Ok(None);
+    }
+    let path_sb = expand_word_scalar(ctx, unit, target)?;
+    let Ok(nfb) = NulFreeBytes::new(path_sb.as_bytes()) else {
+        return Ok(None);
+    };
+    let Ok(fd) = ctx.world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
+        return Ok(None);
+    };
+    let raw = read_all_fd(ctx.world, fd);
+    let _ = ctx.world.close_fd(fd);
+    ctx.state.last_status = ExitStatus::SUCCESS;
+    Ok(Some(strip_trailing_newlines(raw)))
+}
+
+fn unwrap_simple_cmd(unit: &HirUnit, mut id: StmtId) -> Option<&SimpleCmd> {
+    for _ in 0..8 {
+        match &unit.stmt(id)?.0 {
+            Stmt::Simple(simple) => return Some(simple),
+            Stmt::Pipeline {
+                stages,
+                negated: false,
+                timed: false,
+                ..
+            } if stages.len() == 1 => {
+                id = stages[0];
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bool {
+    let Some((word, _)) = unit.word(word_id) else {
+        return false;
+    };
+    word.parts
+        .iter()
+        .all(|part| part_is_pure_no_side_effect(unit, part))
+}
+
+fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
+    match part {
+        WordPart::Literal { .. } | WordPart::Tilde(_) | WordPart::Glob(_) => true,
+        WordPart::DoubleQuoted(inner) => inner.iter().all(|p| part_is_pure_no_side_effect(unit, p)),
+        WordPart::Param(p) => {
+            if !p.zsh_flags.is_empty() || !p.modifiers.is_empty() || p.subscript.is_some() {
+                return false;
+            }
+            match &p.op {
+                ParamOp::None | ParamOp::Length => true,
+                ParamOp::Default { word, .. }
+                | ParamOp::Alternate { word, .. }
+                | ParamOp::Trim { pattern: word, .. } => word_is_pure_no_side_effect(unit, *word),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"builtin" | b"noglob" | b"nocorrect" | b"exec" | b"eval" | b"source" | b"." | b"-"
+    )
+}
