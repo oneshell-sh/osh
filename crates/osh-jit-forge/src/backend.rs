@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use forge_codegen::{CodegenContext, TargetIsa, Triple};
+#[cfg(feature = "opt-o2")]
 use forge_opt::OptLevel;
 use osh_mir::{MirFuncId, MirFunction};
 
@@ -90,15 +91,16 @@ impl JitBackend for ForgeJitBackend {
         mir: &MirFunction,
         opt_tier: JitOptTier,
     ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
+        #[cfg(feature = "opt-o2")]
         let (mut module, func_id) = lower_mir_to_forge(mir, &self.helpers)?;
+        #[cfg(not(feature = "opt-o2"))]
+        let (module, func_id) = lower_mir_to_forge(mir, &self.helpers)?;
 
-        let (opt_level, fast_cg) = match opt_tier {
-            JitOptTier::FastOsr => (OptLevel::O0, true),
-            JitOptTier::Optimizing => (OptLevel::O2, false),
-        };
+        let fast_cg = matches!(opt_tier, JitOptTier::FastOsr);
 
-        if !matches!(opt_level, OptLevel::O0) {
-            forge_opt::optimize_module(&mut module, opt_level);
+        #[cfg(feature = "opt-o2")]
+        if matches!(opt_tier, JitOptTier::Optimizing) {
+            forge_opt::optimize_module(&mut module, OptLevel::O2);
         }
 
         let func = module

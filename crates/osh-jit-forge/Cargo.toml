@@ -8,13 +8,17 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+opt-o2 = ["dep:forge-opt"]
+
 [dependencies]
 osh-core.workspace = true
 osh-mir.workspace = true
 libc.workspace = true
 rustc-hash.workspace = true
 forge-ir.workspace = true
-forge-opt.workspace = true
+forge-opt = { workspace = true, optional = true }
 forge-codegen.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
