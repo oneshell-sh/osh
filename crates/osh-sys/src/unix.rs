@@ -1,0 +1,421 @@
+//! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
+
+mod spawn;
+
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
+
+use crate::signal::{SignalBridge, errno_ptr};
+use crate::types::{
+    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, SignalSet, SpawnSpec,
+    SysError, WaitOpts, WaitStatus,
+};
+
+const GETCWD_INIT_CAP: usize = 256;
+const GETCWD_MAX_CAP: usize = 1 << 20;
+
+/// Single-threaded Unix [`OsWorld`] implementation.
+#[derive(Debug, Default)]
+pub struct UnixWorld {
+    signals: SignalBridge,
+}
+
+impl UnixWorld {
+    /// Creates a new `UnixWorld` with zero startup syscalls.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            signals: SignalBridge::new(),
+        }
+    }
+
+    /// Borrows the underlying [`SignalBridge`].
+    #[inline]
+    #[must_use]
+    pub const fn signal_bridge(&self) -> &SignalBridge {
+        &self.signals
+    }
+
+    /// Mutably borrows the underlying [`SignalBridge`] (for example, to install the self-pipe).
+    #[inline]
+    pub fn signal_bridge_mut(&mut self) -> &mut SignalBridge {
+        &mut self.signals
+    }
+}
+
+impl OsWorld for UnixWorld {
+    fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
+        let mut fds = [0 as libc::c_int; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array.
+            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+            if rc != 0 {
+                return Err(SysError::last_os_error("pipe2"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(SysError::last_os_error("pipe"));
+            }
+            for &raw_fd in &fds {
+                // SAFETY: `raw_fd` was just returned by `pipe` and is open.
+                if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                    let err = SysError::last_os_error("fcntl(FD_CLOEXEC)");
+                    // SAFETY: Both descriptors were created by `pipe` above.
+                    unsafe {
+                        let _ = libc::close(fds[0]);
+                        let _ = libc::close(fds[1]);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let r = Fd::new(fds[0]).map_err(|_| SysError::new(libc::EBADF, "pipe"))?;
+        let w = Fd::new(fds[1]).map_err(|_| SysError::new(libc::EBADF, "pipe"))?;
+        Ok((r, w))
+    }
+
+    fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+        // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` takes a raw FD and a minimum target FD integer.
+        let new_raw = unsafe { libc::fcntl(fd.as_raw(), libc::F_DUPFD_CLOEXEC, min_fd.as_raw()) };
+        if new_raw < 0 {
+            return Err(SysError::last_os_error("fcntl(F_DUPFD_CLOEXEC)"));
+        }
+        Fd::new(new_raw).map_err(|_| SysError::new(libc::EBADF, "fcntl(F_DUPFD_CLOEXEC)"))
+    }
+
+    fn open_fd(
+        &mut self,
+        path: &NulFreeBytes,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Fd, SysError> {
+        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string; variadic `mode`
+        // is passed as `libc::c_uint` per C default argument promotions.
+        let raw = unsafe {
+            libc::open(
+                path.as_c_str().as_ptr(),
+                flags.to_libc_flags(),
+                mode as libc::c_uint,
+            )
+        };
+        if raw < 0 {
+            return Err(SysError::last_os_error("open"));
+        }
+        Fd::new(raw).map_err(|_| SysError::new(libc::EBADF, "open"))
+    }
+
+    fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+        // SAFETY: `dup2` operates only on integer file descriptor numbers.
+        let rc = unsafe { libc::dup2(from.as_raw(), to.as_raw()) };
+        if rc < 0 {
+            return Err(SysError::last_os_error("dup2"));
+        }
+        Ok(())
+    }
+
+    fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+        // SAFETY: `close` operates only on an integer file descriptor number.
+        let rc = unsafe { libc::close(fd.as_raw()) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("close"));
+        }
+        Ok(())
+    }
+
+    fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+        // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
+        let n = unsafe {
+            libc::read(
+                fd.as_raw(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(SysError::last_os_error("read"));
+        }
+        Ok(n as usize)
+    }
+
+    fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        // SAFETY: `buf` is a valid readable byte slice of length `buf.len()`.
+        let n = unsafe { libc::write(fd.as_raw(), buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n < 0 {
+            return Err(SysError::last_os_error("write"));
+        }
+        Ok(n as usize)
+    }
+
+    fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+        spawn::spawn_external(spec)
+    }
+
+    fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+        // SAFETY: `osh` maintains a strictly single-threaded process; `fork` is safe to invoke.
+        let rc = unsafe { libc::fork() };
+        if rc < 0 {
+            Err(SysError::last_os_error("fork"))
+        } else if rc == 0 {
+            Ok(ForkOutcome::Child)
+        } else {
+            Ok(ForkOutcome::Parent { child: Pid(rc) })
+        }
+    }
+
+    fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+        // SAFETY: `_exit` terminates the current process immediately without running
+        // parent `atexit` handlers or flushing stdio buffers.
+        unsafe { libc::_exit(status.code()) }
+    }
+
+    fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
+        let mut raw_status: libc::c_int = 0;
+        let mut flags: libc::c_int = 0;
+        if opts.nohang {
+            flags |= libc::WNOHANG;
+        }
+        if opts.untraced {
+            flags |= libc::WUNTRACED;
+        }
+        // SAFETY: `raw_status` is a valid writable `c_int`.
+        let rc = unsafe { libc::waitpid(pid.0, &raw mut raw_status, flags) };
+        if rc < 0 {
+            return Err(SysError::last_os_error("waitpid"));
+        }
+        if rc == 0 {
+            return Ok(WaitStatus::Running);
+        }
+        if libc::WIFEXITED(raw_status) {
+            Ok(WaitStatus::Exited(ExitStatus(libc::WEXITSTATUS(
+                raw_status,
+            ))))
+        } else if libc::WIFSIGNALED(raw_status) {
+            Ok(WaitStatus::Signaled(Signal(libc::WTERMSIG(raw_status))))
+        } else if libc::WIFSTOPPED(raw_status) {
+            Ok(WaitStatus::Stopped(Signal(libc::WSTOPSIG(raw_status))))
+        } else {
+            Ok(WaitStatus::Running)
+        }
+    }
+
+    fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
+        let raw_pid = match target {
+            KillTarget::Pid(p) => {
+                if p.0 <= 0 {
+                    return Err(SysError::new(libc::EINVAL, "kill"));
+                }
+                p.0
+            }
+            KillTarget::Pgid(pg) => {
+                if pg.0 <= 0 {
+                    return Err(SysError::new(libc::EINVAL, "kill"));
+                }
+                -pg.0
+            }
+        };
+        // SAFETY: `kill` operates only on integer PID/PGID and signal numbers.
+        let rc = unsafe { libc::kill(raw_pid, sig.0) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("kill"));
+        }
+        Ok(())
+    }
+
+    fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
+        self.signals.set_disposition(sig, disp)
+    }
+
+    fn take_pending_signals(&mut self) -> SignalSet {
+        self.signals.take_pending()
+    }
+
+    fn pending_signals_ptr(&self) -> *const u64 {
+        self.signals.pending_mask_ptr()
+    }
+
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        spawn::spawn_multio_tee(input, outputs)
+    }
+
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        spawn::spawn_multio_cat(inputs, output)
+    }
+
+    fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+        let mut cap = GETCWD_INIT_CAP;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `buf` has capacity `cap` writable bytes for `getcwd`.
+            let ptr = unsafe { libc::getcwd(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+            if !ptr.is_null() {
+                // SAFETY: On non-null return, `getcwd` wrote a NUL-terminated C string into `buf`.
+                let cstr = unsafe { CStr::from_ptr(ptr) };
+                return NulFreeBytes::new(cstr.to_bytes())
+                    .map_err(|_| SysError::new(libc::EINVAL, "getcwd"));
+            }
+            let err = SysError::last_os_error("getcwd");
+            if err.errno() == libc::ERANGE && cap < GETCWD_MAX_CAP {
+                cap *= 2;
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string.
+        let rc = unsafe { libc::chdir(path.as_c_str().as_ptr()) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("chdir"));
+        }
+        Ok(())
+    }
+
+    fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+        stat_impl(path, true)
+    }
+
+    fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+        stat_impl(path, false)
+    }
+
+    fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
+        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string.
+        let raw_dir = unsafe { libc::opendir(path.as_c_str().as_ptr()) };
+        let Some(dir_ptr) = NonNull::new(raw_dir) else {
+            return Err(SysError::last_os_error("opendir"));
+        };
+        let _guard = DirGuard(dir_ptr);
+
+        let mut entries = Vec::new();
+        loop {
+            set_raw_errno(0);
+            // SAFETY: `dir_ptr` is an open `DIR*` guarded by `_guard`.
+            let ent = unsafe { libc::readdir(dir_ptr.as_ptr()) };
+            if ent.is_null() {
+                let err = raw_errno();
+                if err != 0 {
+                    return Err(SysError::new(err, "readdir"));
+                }
+                break;
+            }
+            // SAFETY: `ent` is non-null and points to a valid `libc::dirent` with NUL-terminated `d_name`.
+            let (name_bytes, d_type) = unsafe {
+                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
+                (name, (*ent).d_type)
+            };
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let is_dir = match d_type {
+                libc::DT_DIR => true,
+                libc::DT_UNKNOWN => {
+                    let mut child_path = Vec::with_capacity(path.len() + 1 + name_bytes.len());
+                    child_path.extend_from_slice(path.as_bytes());
+                    if !child_path.ends_with(b"/") {
+                        child_path.push(b'/');
+                    }
+                    child_path.extend_from_slice(name_bytes);
+                    NulFreeBytes::new(child_path)
+                        .ok()
+                        .and_then(|p| stat_impl(&p, false).ok())
+                        .is_some_and(|m| m.is_dir)
+                }
+                _ => false,
+            };
+            entries.push(DirEntry {
+                name: SmallBytes::from_slice(name_bytes),
+                is_dir,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn pid(&self) -> Pid {
+        // SAFETY: `getpid` is always safe and infallible on POSIX.
+        Pid(unsafe { libc::getpid() })
+    }
+
+    fn umask(&mut self, mask: Option<u32>) -> u32 {
+        match mask {
+            Some(new_mask) => {
+                // SAFETY: `umask` is always safe and returns the previous mask.
+                unsafe { libc::umask(new_mask as libc::mode_t) as u32 }
+            }
+            None => {
+                // SAFETY: `osh` is single-threaded, so querying via two `umask` calls is race-free.
+                unsafe {
+                    let old = libc::umask(0);
+                    libc::umask(old);
+                    old as u32
+                }
+            }
+        }
+    }
+}
+
+struct DirGuard(NonNull<libc::DIR>);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened by `opendir` and has not been closed yet.
+        let _ = unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, SysError> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string and `st` is writable.
+    let rc = unsafe {
+        if follow_symlinks {
+            libc::stat(path.as_c_str().as_ptr(), st.as_mut_ptr())
+        } else {
+            libc::lstat(path.as_c_str().as_ptr(), st.as_mut_ptr())
+        }
+    };
+    if rc != 0 {
+        let label = if follow_symlinks { "stat" } else { "lstat" };
+        return Err(SysError::last_os_error(label));
+    }
+    // SAFETY: `stat`/`lstat` returned 0, initializing `st`.
+    let st = unsafe { st.assume_init() };
+    let ftype = st.st_mode & libc::S_IFMT;
+    Ok(FileMeta {
+        size: st.st_size.max(0) as u64,
+        mode: mode_to_u32(st.st_mode),
+        is_dir: ftype == libc::S_IFDIR,
+        is_file: ftype == libc::S_IFREG,
+        is_symlink: ftype == libc::S_IFLNK,
+    })
+}
+
+#[inline]
+#[allow(
+    clippy::useless_conversion,
+    reason = "libc::mode_t is u16 on macOS/BSD and u32 on Linux"
+)]
+fn mode_to_u32(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+#[inline]
+pub(super) fn raw_errno() -> libc::c_int {
+    // SAFETY: `errno_ptr` returns the current thread's valid `errno` pointer.
+    unsafe { *errno_ptr() }
+}
+
+#[inline]
+fn set_raw_errno(val: libc::c_int) {
+    // SAFETY: `errno_ptr` returns the current thread's valid writable `errno` pointer.
+    unsafe {
+        *errno_ptr() = val;
+    }
+}

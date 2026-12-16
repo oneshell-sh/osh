@@ -1,0 +1,448 @@
+//! Process spawning (`posix_spawn` fast path + async-signal-safe `fork`/`execve`) and
+//! single-threaded forked `multios` tee/cat helpers for [`crate::UnixWorld`].
+
+use std::mem::MaybeUninit;
+use std::ptr;
+
+use osh_core::{Fd, NulFreeBytes, Pid};
+
+use crate::types::{FdAction, SpawnSpec, SysError};
+use crate::unix::raw_errno;
+
+const MULTIO_BUF_SIZE: usize = 8192;
+
+/// Spawns an external process using `posix_spawn` when no `cwd`, `pgid`, or signal reset
+/// is requested, otherwise falling back to an async-signal-safe `fork` + `execve` sequence.
+pub(super) fn spawn_external(spec: &SpawnSpec) -> Result<Pid, SysError> {
+    if spec.cwd.is_none() && spec.reset_signals.is_empty() && spec.pgid.is_none() {
+        spawn_via_posix_spawn(spec)
+    } else {
+        spawn_via_fork_exec(spec)
+    }
+}
+
+/// Spawns a single-threaded forked child copying `input` to all `outputs`.
+pub(super) fn spawn_multio_tee(input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+    let keep = sorted_keep_fds(input, outputs);
+    // SAFETY: `osh` is single-threaded; forked child uses only stack memory and raw syscalls.
+    let rc = unsafe { libc::fork() };
+    if rc < 0 {
+        return Err(SysError::last_os_error("fork(multio_tee)"));
+    }
+    if rc > 0 {
+        return Ok(Pid(rc));
+    }
+
+    // Close every inherited descriptor except `input` and `outputs` so write ends
+    // held by the parent do not prevent EOF on `input`.
+    close_all_except(&keep);
+
+    let mut buf = [0u8; MULTIO_BUF_SIZE];
+    let mut exit_code: libc::c_int = 0;
+    loop {
+        // SAFETY: `buf` is valid stack storage; `read` is async-signal-safe.
+        let n = unsafe {
+            libc::read(
+                input.as_raw(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            if raw_errno() == libc::EINTR {
+                continue;
+            }
+            exit_code = 1;
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        for &out_fd in outputs {
+            if !write_all_raw(out_fd, chunk) {
+                exit_code = 1;
+            }
+        }
+    }
+    // SAFETY: Best-effort close of relay descriptors before immediate `_exit`.
+    unsafe {
+        let _ = libc::close(input.as_raw());
+        for &out_fd in outputs {
+            let _ = libc::close(out_fd.as_raw());
+        }
+        libc::_exit(exit_code);
+    }
+}
+
+/// Spawns a single-threaded forked child concatenating `inputs` sequentially to `output`.
+pub(super) fn spawn_multio_cat(inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+    let keep = sorted_keep_fds(output, inputs);
+    // SAFETY: `osh` is single-threaded; forked child uses only stack memory and raw syscalls.
+    let rc = unsafe { libc::fork() };
+    if rc < 0 {
+        return Err(SysError::last_os_error("fork(multio_cat)"));
+    }
+    if rc > 0 {
+        return Ok(Pid(rc));
+    }
+
+    // Close every inherited descriptor except `inputs` and `output` so writer ends
+    // do not block EOF on any input pipe.
+    close_all_except(&keep);
+
+    let mut buf = [0u8; MULTIO_BUF_SIZE];
+    let mut exit_code: libc::c_int = 0;
+    for &in_fd in inputs {
+        loop {
+            // SAFETY: `buf` is valid stack storage; `read` is async-signal-safe.
+            let n = unsafe {
+                libc::read(
+                    in_fd.as_raw(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                if raw_errno() == libc::EINTR {
+                    continue;
+                }
+                exit_code = 1;
+                break;
+            }
+            if !write_all_raw(output, &buf[..n as usize]) {
+                exit_code = 1;
+                break;
+            }
+        }
+        // SAFETY: Close finished input descriptor in child before moving to next input.
+        let _ = unsafe { libc::close(in_fd.as_raw()) };
+    }
+    // SAFETY: Close output descriptor and terminate child via `_exit`.
+    unsafe {
+        let _ = libc::close(output.as_raw());
+        libc::_exit(exit_code);
+    }
+}
+
+fn sorted_keep_fds(single: Fd, slice: &[Fd]) -> Vec<u32> {
+    let mut keep = Vec::with_capacity(1 + slice.len());
+    keep.push(single.as_u32());
+    for &fd in slice {
+        keep.push(fd.as_u32());
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    keep
+}
+
+/// Closes every file descriptor not present in sorted slice `keep`.
+///
+/// Async-signal-safe and allocation-free; intended solely for forked relay children.
+fn close_all_except(keep: &[u32]) {
+    let mut next_lo: u32 = 0;
+    for &fd in keep {
+        if next_lo < fd {
+            close_fd_range(next_lo, fd - 1);
+        }
+        next_lo = fd.saturating_add(1);
+    }
+    if next_lo < u32::MAX {
+        close_fd_range(next_lo, u32::MAX);
+    }
+}
+
+fn close_fd_range(lo: u32, hi: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `SYS_close_range` closes file descriptors in `[lo, hi]` with flags `0`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                lo as libc::c_uint,
+                hi as libc::c_uint,
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+
+    let capped_hi = hi.min(4096);
+    for fd in lo..=capped_hi {
+        // SAFETY: Best-effort close of unused descriptor in forked child.
+        let _ = unsafe { libc::close(fd as libc::c_int) };
+    }
+}
+
+struct SpawnFileActions(libc::posix_spawn_file_actions_t);
+
+impl SpawnFileActions {
+    fn new() -> Result<Self, SysError> {
+        let mut raw = MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
+        // SAFETY: `raw` is valid uninitialized storage for `posix_spawn_file_actions_init`.
+        let rc = unsafe { libc::posix_spawn_file_actions_init(raw.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(SysError::new(rc, "posix_spawn_file_actions_init"));
+        }
+        // SAFETY: `posix_spawn_file_actions_init` returned 0 so `raw` is initialized.
+        Ok(Self(unsafe { raw.assume_init() }))
+    }
+
+    fn add_action(&mut self, action: &FdAction) -> Result<(), SysError> {
+        let rc = match action {
+            FdAction::Open {
+                fd,
+                path,
+                flags,
+                mode,
+            } => {
+                // SAFETY: `self.0` is initialized and `path.as_c_str()` is NUL-terminated.
+                unsafe {
+                    libc::posix_spawn_file_actions_addopen(
+                        &raw mut self.0,
+                        fd.as_raw(),
+                        path.as_c_str().as_ptr(),
+                        flags.to_libc_flags(),
+                        *mode as libc::mode_t,
+                    )
+                }
+            }
+            FdAction::Dup2 { from, to } => {
+                // SAFETY: `self.0` is initialized and descriptors are non-negative integers.
+                unsafe {
+                    libc::posix_spawn_file_actions_adddup2(
+                        &raw mut self.0,
+                        from.as_raw(),
+                        to.as_raw(),
+                    )
+                }
+            }
+            FdAction::Close(fd) => {
+                // SAFETY: `self.0` is initialized and `fd` is a non-negative integer.
+                unsafe { libc::posix_spawn_file_actions_addclose(&raw mut self.0, fd.as_raw()) }
+            }
+        };
+        if rc != 0 {
+            return Err(SysError::new(rc, "posix_spawn_file_actions"));
+        }
+        Ok(())
+    }
+
+    fn as_ptr(&self) -> *const libc::posix_spawn_file_actions_t {
+        &raw const self.0
+    }
+}
+
+impl Drop for SpawnFileActions {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `posix_spawn_file_actions_init`.
+        let _ = unsafe { libc::posix_spawn_file_actions_destroy(&raw mut self.0) };
+    }
+}
+
+/// Pre-validated POD FD action allocated before `fork` so the child performs zero allocations.
+enum PreparedFdAction {
+    Open {
+        fd: libc::c_int,
+        path: *const libc::c_char,
+        oflags: libc::c_int,
+        mode: libc::c_uint,
+    },
+    Dup2 {
+        from: libc::c_int,
+        to: libc::c_int,
+    },
+    Close(libc::c_int),
+}
+
+fn build_cstr_ptrs(
+    items: &[NulFreeBytes],
+    fallback: Option<&NulFreeBytes>,
+) -> Vec<*const libc::c_char> {
+    let mut ptrs = Vec::with_capacity(items.len().max(1) + 1);
+    if items.is_empty() {
+        if let Some(first) = fallback {
+            ptrs.push(first.as_c_str().as_ptr());
+        }
+    } else {
+        for item in items {
+            ptrs.push(item.as_c_str().as_ptr());
+        }
+    }
+    ptrs.push(ptr::null());
+    ptrs
+}
+
+fn spawn_via_posix_spawn(spec: &SpawnSpec) -> Result<Pid, SysError> {
+    let argv_ptrs: Vec<*mut libc::c_char> = build_cstr_ptrs(&spec.argv, Some(&spec.program))
+        .into_iter()
+        .map(<*const libc::c_char>::cast_mut)
+        .collect();
+    let envp_ptrs: Vec<*mut libc::c_char> = build_cstr_ptrs(&spec.envp, None)
+        .into_iter()
+        .map(<*const libc::c_char>::cast_mut)
+        .collect();
+
+    let mut actions = if spec.fd_actions.is_empty() {
+        None
+    } else {
+        let mut fa = SpawnFileActions::new()?;
+        for action in &spec.fd_actions {
+            fa.add_action(action)?;
+        }
+        Some(fa)
+    };
+
+    let actions_ptr = actions.as_mut().map_or(ptr::null(), |fa| fa.as_ptr());
+    let mut child_pid: libc::pid_t = 0;
+
+    // SAFETY: `spec.program`, `argv_ptrs`, and `envp_ptrs` hold valid NUL-terminated C strings
+    // kept alive across the call, terminated by null pointers. POSIX guarantees `posix_spawn`
+    // does not mutate `argv` or `envp` string contents.
+    let rc = unsafe {
+        libc::posix_spawn(
+            &raw mut child_pid,
+            spec.program.as_c_str().as_ptr(),
+            actions_ptr,
+            ptr::null(),
+            argv_ptrs.as_ptr(),
+            envp_ptrs.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(SysError::new(rc, "posix_spawn"));
+    }
+    Ok(Pid(child_pid))
+}
+
+fn spawn_via_fork_exec(spec: &SpawnSpec) -> Result<Pid, SysError> {
+    // Pre-build all raw pointer arrays and POD action records BEFORE `fork` so the child
+    // performs zero heap allocations, zero locks, and zero Rust drops between `fork` and `execve`.
+    let program_ptr = spec.program.as_c_str().as_ptr();
+    let argv_ptrs = build_cstr_ptrs(&spec.argv, Some(&spec.program));
+    let envp_ptrs = build_cstr_ptrs(&spec.envp, None);
+    let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
+    let pgid = spec.pgid.map(|p| p.0);
+    let reset_mask = spec.reset_signals.as_raw();
+    let actions: Vec<PreparedFdAction> = spec
+        .fd_actions
+        .iter()
+        .map(|a| match a {
+            FdAction::Open {
+                fd,
+                path,
+                flags,
+                mode,
+            } => PreparedFdAction::Open {
+                fd: fd.as_raw(),
+                path: path.as_c_str().as_ptr(),
+                oflags: flags.to_libc_flags(),
+                mode: *mode as libc::c_uint,
+            },
+            FdAction::Dup2 { from, to } => PreparedFdAction::Dup2 {
+                from: from.as_raw(),
+                to: to.as_raw(),
+            },
+            FdAction::Close(fd) => PreparedFdAction::Close(fd.as_raw()),
+        })
+        .collect();
+
+    // SAFETY: `osh` is single-threaded; child path executes only async-signal-safe syscalls.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(SysError::last_os_error("fork"));
+    }
+    if pid > 0 {
+        return Ok(Pid(pid));
+    }
+
+    // Child process: strictly async-signal-safe syscalls, zero heap allocations.
+    // SAFETY: Every pointer in `program_ptr`, `argv_ptrs`, `envp_ptrs`, `cwd_ptr`, and
+    // `actions` refers to live memory inherited across `fork` and remains valid until `execve`.
+    unsafe {
+        if let Some(pg) = pgid
+            && libc::setpgid(0, pg) != 0
+        {
+            libc::_exit(127);
+        }
+
+        let mut remaining = reset_mask;
+        while remaining != 0 {
+            let sig = remaining.trailing_zeros() as libc::c_int;
+            remaining &= remaining - 1;
+            let mut sa = MaybeUninit::<libc::sigaction>::zeroed();
+            let ptr = sa.as_mut_ptr();
+            if libc::sigemptyset(&raw mut (*ptr).sa_mask) == 0 {
+                let mut sa = sa.assume_init();
+                sa.sa_flags = 0;
+                sa.sa_sigaction = libc::SIG_DFL;
+                let _ = libc::sigaction(sig, &raw const sa, ptr::null_mut());
+            }
+        }
+
+        if let Some(cwd) = cwd_ptr
+            && libc::chdir(cwd) != 0
+        {
+            libc::_exit(127);
+        }
+
+        for action in &actions {
+            match *action {
+                PreparedFdAction::Open {
+                    fd,
+                    path,
+                    oflags,
+                    mode,
+                } => {
+                    let opened = libc::open(path, oflags, mode);
+                    if opened < 0 {
+                        libc::_exit(127);
+                    }
+                    if opened != fd {
+                        if libc::dup2(opened, fd) < 0 {
+                            libc::_exit(127);
+                        }
+                        let _ = libc::close(opened);
+                    }
+                }
+                PreparedFdAction::Dup2 { from, to } => {
+                    if libc::dup2(from, to) < 0 {
+                        libc::_exit(127);
+                    }
+                }
+                PreparedFdAction::Close(fd) => {
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+
+        libc::execve(program_ptr, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+        libc::_exit(127);
+    }
+}
+
+fn write_all_raw(fd: Fd, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        // SAFETY: `data` is a valid readable slice; `libc::write` is async-signal-safe.
+        let n = unsafe {
+            libc::write(
+                fd.as_raw(),
+                data.as_ptr().cast::<libc::c_void>(),
+                data.len(),
+            )
+        };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else if n < 0 && raw_errno() == libc::EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
