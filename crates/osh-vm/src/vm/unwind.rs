@@ -1,5 +1,6 @@
 //! Static PC-range unwind engine for `osh-vm` (`return`, `break`, `continue`, `exit`, `always`).
 
+use osh_core::ExitStatus;
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
@@ -51,7 +52,10 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     world,
                 )?;
                 frame.loop_stack.truncate(target_idx + 1);
+                frame.loop_stack[target_idx].last_body_status = ExitStatus::SUCCESS;
+                frame.loop_stack[target_idx].ran_body = true;
                 frame.iter_stack.truncate(target_loop.iter_depth);
+                state.last_status = ExitStatus::SUCCESS;
                 frame.pc = target_loop.break_pc as usize;
                 return Ok(());
             }
@@ -68,6 +72,8 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     world,
                 )?;
                 frame.loop_stack.truncate(target_idx + 1);
+                frame.loop_stack[target_idx].last_body_status = ExitStatus::SUCCESS;
+                state.last_status = ExitStatus::SUCCESS;
                 frame.pc = target_loop.continue_pc as usize;
                 return Ok(());
             }
@@ -117,10 +123,11 @@ pub(super) fn unwind_frames<W: OsWorld>(
     if let Some(err) = pending_err {
         return Err(err);
     }
-    if let ControlFlow::Exit(st) = flow {
-        return Err(VmError::Exit(st));
+    match flow {
+        ControlFlow::Normal => Ok(()),
+        ControlFlow::Exit(st) => Err(VmError::Exit(st)),
+        other => Err(VmError::Control(other)),
     }
-    Ok(())
 }
 
 pub(super) fn cleanup_finished_frame<W: OsWorld>(

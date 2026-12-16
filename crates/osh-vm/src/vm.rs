@@ -118,6 +118,7 @@ pub(super) struct ActiveLoop {
     pub(super) lexical_depth: usize,
     pub(super) case_depth: usize,
     pub(super) ran_body: bool,
+    pub(super) last_body_status: ExitStatus,
 }
 
 #[derive(Debug)]
@@ -363,7 +364,7 @@ impl ShellVm {
 
             match step_res {
                 Ok(ControlFlow::Normal) => {}
-                Ok(flow) => {
+                Ok(flow) | Err(VmError::Control(flow)) => {
                     if let Err(err) = unwind_frames(&mut frames, flow, None, state, world) {
                         drain_all_frames(&mut frames, state, world);
                         return Err(err);

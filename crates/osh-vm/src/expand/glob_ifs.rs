@@ -445,13 +445,32 @@ pub(super) fn has_glob_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -
             i += 2;
             continue;
         }
-        if matches!(b, b'*' | b'?' | b'[') {
+        if matches!(b, b'*' | b'?') {
+            return true;
+        }
+        if b == b'[' && has_closing_bracket(bytes, i + 1) {
             return true;
         }
         if extended_glob && matches!(b, b'^' | b'~' | b'#') {
             return true;
         }
         if ksh_glob && matches!(b, b'@' | b'+' | b'!') && bytes.get(i + 1) == Some(&b'(') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_closing_bracket(bytes: &[u8], start: usize) -> bool {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b']' {
             return true;
         }
         i += 1;

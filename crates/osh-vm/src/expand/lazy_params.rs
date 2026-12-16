@@ -5,7 +5,7 @@ use osh_hir::{HirUnit, ParamTarget, SpecialParam, Subscript};
 use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::eval_arith;
+use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::expand::param::{eval_param_value, first_ifs_byte};
@@ -88,10 +88,26 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             let Some(name_bytes) = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec) else {
                 return Ok(false);
             };
+            let is_assoc_target = ctx
+                .state
+                .scopes
+                .get(*sym, ctx.state.policy.scope_mode)
+                .and_then(|s| s.value.as_ref())
+                .is_some_and(|v| matches!(v, Value::AssocArray(_)))
+                || matches!(
+                    name_bytes.as_slice(),
+                    b"commands" | b"functions" | b"builtins" | b"aliases" | b"options"
+                );
             let key = match subscript {
                 None | Some(Subscript::At | Subscript::Star) => None,
                 Some(Subscript::Key(w)) => Some(expand_word_scalar(ctx, unit, *w)?),
-                Some(Subscript::Index(a)) => Some(eval_arith(ctx, unit, *a)?.to_small_bytes()),
+                Some(Subscript::Index(a)) => {
+                    if is_assoc_target {
+                        Some(eval_assoc_key(ctx, unit, *a)?)
+                    } else {
+                        Some(eval_arith(ctx, unit, *a)?.to_small_bytes())
+                    }
+                }
                 Some(Subscript::Slice { start, .. }) => {
                     Some(eval_arith(ctx, unit, *start)?.to_small_bytes())
                 }

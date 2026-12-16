@@ -276,7 +276,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(final_val)
 }
 
-fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     index: ArithId,

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_frontend::{AliasLookup, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{AssignScope, FlowControl, HirUnit, Stmt, WordPart};
+use osh_hir::{AssignScope, HirUnit};
 use osh_parse_zsh::ZshFrontend;
 use osh_state::{AliasTable, ShellState, TrapAction, TrapTrigger, Value};
 use osh_sys::{OpenFlags, OsWorld};
-use osh_vm::{EvalHost, ShellVm, VmError};
+use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 /// Read-only adapter exposing [`AliasTable`] through [`AliasLookup`] for `osh-frontend`.
 #[derive(Debug)]
@@ -157,13 +157,12 @@ impl SessionHost {
                 self.frontend.parse_next_unit(&mut cursor, &view, interner)
             };
 
-            let mut unit = match parsed {
+            let unit = match parsed {
                 Ok(Some(u)) => u,
                 Ok(None) => break,
                 Err(diag) => return Err(VmError::SyntaxError(diag.to_string())),
             };
 
-            lower_flow_builtins(&mut unit);
             last_status = vm.exec_hir_arc(state, world, builtins, self, Arc::new(unit))?;
             state.last_status = last_status;
         }
@@ -357,7 +356,9 @@ impl<W: OsWorld> ShellSession<W> {
             let res =
                 self.host
                     .eval_bytes(&mut self.state, &mut self.world, dialect, source.as_bytes());
-            if let Err(VmError::Exit(explicit)) = res {
+            if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
+                res
+            {
                 self.state.last_status = explicit;
                 return explicit;
             }
@@ -393,9 +394,18 @@ impl<W: OsWorld> ShellSession<W> {
                 self.state.last_status = status;
                 status
             }
-            Err(VmError::Exit(status)) => {
+            Err(
+                VmError::Exit(status)
+                | VmError::Control(ControlFlow::Exit(status) | ControlFlow::Return(status)),
+            ) => {
                 self.state.last_status = status;
                 status
+            }
+            Err(VmError::Control(
+                ControlFlow::Break(_) | ControlFlow::Continue(_) | ControlFlow::Normal,
+            )) => {
+                self.state.last_status = ExitStatus::SUCCESS;
+                ExitStatus::SUCCESS
             }
             Err(VmError::SyntaxError(msg)) => {
                 write_session_stderr(&mut self.world, &msg);
@@ -407,48 +417,6 @@ impl<W: OsWorld> ShellSession<W> {
                 self.state.last_status = ExitStatus::FAILURE;
                 ExitStatus::FAILURE
             }
-        }
-    }
-}
-
-/// Lowers literal unquoted `return`, `break`, `continue`, and `exit` simple commands into
-/// [`Stmt::Flow`] so `osh-vm`'s static PC-range unwind engine executes them directly.
-fn lower_flow_builtins(unit: &mut HirUnit) {
-    let stmt_count = unit.stmts.len();
-    for idx in 0..stmt_count {
-        let replacement = match &unit.stmts[idx].0 {
-            Stmt::Simple(cmd)
-                if cmd.assigns.is_empty()
-                    && cmd.redirs.is_empty()
-                    && !cmd.args.is_empty()
-                    && cmd.args.len() <= 2 =>
-            {
-                let first_word = unit.word(cmd.args[0]).map(|(w, _)| w);
-                let arg_opt = cmd.args.get(1).copied();
-                match first_word.and_then(|w| {
-                    if w.parts.len() == 1 {
-                        match &w.parts[0] {
-                            WordPart::Literal {
-                                bytes,
-                                quoted: false,
-                            } => Some(bytes.as_bytes()),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                }) {
-                    Some(b"return") => Some(Stmt::Flow(FlowControl::Return(arg_opt))),
-                    Some(b"break") => Some(Stmt::Flow(FlowControl::Break(arg_opt))),
-                    Some(b"continue") => Some(Stmt::Flow(FlowControl::Continue(arg_opt))),
-                    Some(b"exit") => Some(Stmt::Flow(FlowControl::Exit(arg_opt))),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(flow_stmt) = replacement {
-            unit.stmts[idx].0 = flow_stmt;
         }
     }
 }

@@ -191,7 +191,13 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         match &assign.target {
             AssignTarget::Var(sym) => {
-                let val = eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope)?;
+                let existing_is_assoc = matches!(assign.rhs, AssignRhs::Array(_))
+                    && ctx
+                        .state
+                        .scopes
+                        .try_get(*sym, ctx.state.policy.scope_mode)?
+                        .is_some_and(|slot| matches!(slot.value, Some(Value::AssocArray(_))));
+                let val = eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, existing_is_assoc)?;
                 let final_val = if assign.append {
                     append_value(ctx, *sym, val)?
                 } else {
@@ -271,11 +277,13 @@ fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     rhs: &AssignRhs,
     scope: AssignScope,
+    existing_is_assoc: bool,
 ) -> Result<Value, VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => Ok(Value::Scalar(expand_word_scalar(ctx, unit, *word_id)?)),
         AssignRhs::Array(items) => {
             let is_assoc = scope == AssignScope::Assoc
+                || (scope != AssignScope::Array && existing_is_assoc)
                 || items
                     .iter()
                     .any(|i| matches!(i, ArrayInitItem::Keyed { .. }));

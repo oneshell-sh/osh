@@ -9,7 +9,7 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::Value;
 use osh_sys::OsWorld;
 
-use crate::arith::eval_arith;
+use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
 use crate::expand::lazy_params::{eval_target_exists, resolve_named, resolve_target};
@@ -208,10 +208,21 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
         }
-        Subscript::Index(a) => {
-            let idx = eval_arith(ctx, unit, *a)?.to_int();
-            Ok(index_param_val(val, idx, base))
-        }
+        Subscript::Index(a) => match val {
+            ParamVal::Assoc(pairs) => {
+                let key = eval_assoc_key(ctx, unit, *a)?;
+                for (k, v) in pairs {
+                    if k == key {
+                        return Ok(ParamVal::Scalar(v));
+                    }
+                }
+                Ok(ParamVal::Unset)
+            }
+            other => {
+                let idx = eval_arith(ctx, unit, *a)?.to_int();
+                Ok(index_param_val(other, idx, base))
+            }
+        },
         Subscript::Slice { start, end } => {
             let s_idx = eval_arith(ctx, unit, *start)?.to_int();
             let e_idx = match end {

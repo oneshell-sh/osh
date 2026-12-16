@@ -260,6 +260,7 @@ impl ShellVm {
                     lexical_depth: frame.lexical_scopes,
                     case_depth: frame.case_stack.len(),
                     ran_body: false,
+                    last_body_status: ExitStatus::SUCCESS,
                 };
                 frame.loop_stack.push(active);
                 Ok(ControlFlow::Normal)
@@ -276,6 +277,14 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::LoopBackedge { loop_id, target_pc } => {
+                if let Some(lp) = frames
+                    .last_mut()
+                    .expect("active frame")
+                    .loop_stack
+                    .last_mut()
+                {
+                    lp.last_body_status = state.last_status;
+                }
                 let key = (chunk.func_id.unwrap_or(0), loop_id);
                 let count = self.loop_hotness.entry(key).or_insert(0);
                 *count = count.saturating_add(1);
@@ -294,9 +303,11 @@ impl ShellVm {
                 let frame = frames.last_mut().expect("active frame");
                 if let Some(lp) = frame.loop_stack.pop() {
                     frame.iter_stack.truncate(lp.iter_depth);
-                    if !lp.ran_body {
-                        state.last_status = ExitStatus::SUCCESS;
-                    }
+                    state.last_status = if lp.ran_body {
+                        lp.last_body_status
+                    } else {
+                        ExitStatus::SUCCESS
+                    };
                 }
                 Ok(ControlFlow::Normal)
             }

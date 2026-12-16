@@ -4,7 +4,7 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SigDisp};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::test_expr::run_test;
 use crate::util::{
@@ -63,7 +63,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     Err(VmError::Exit(code))
 }
 
-/// `return [n]` (fallback when dispatched dynamically rather than via `Stmt::Flow`).
+/// `return [n]`
 pub(crate) fn builtin_return<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -81,39 +81,49 @@ pub(crate) fn builtin_return<W: OsWorld>(
         },
     };
     state.last_status = code;
-    Ok(code)
+    Err(VmError::Control(ControlFlow::Return(code)))
 }
 
-/// `break [n]` (fallback when dispatched dynamically rather than via `Stmt::Flow`).
+/// `break [n]`
 pub(crate) fn builtin_break<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if let Some(arg) = args.first()
-        && parse_int_arg(arg.as_bytes()).is_none_or(|n| n < 1)
-    {
-        write_stderr(world, "break", "invalid loop count");
-        return Ok(ExitStatus::FAILURE);
-    }
-    Ok(ExitStatus::SUCCESS)
+    let levels = match args.first() {
+        None => 1u32,
+        Some(arg) => match parse_int_arg(arg.as_bytes()) {
+            Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
+            _ => {
+                write_stderr(world, "break", "invalid loop count");
+                return Ok(ExitStatus::FAILURE);
+            }
+        },
+    };
+    state.last_status = ExitStatus::SUCCESS;
+    Err(VmError::Control(ControlFlow::Break(levels)))
 }
 
-/// `continue [n]` (fallback when dispatched dynamically rather than via `Stmt::Flow`).
+/// `continue [n]`
 pub(crate) fn builtin_continue<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if let Some(arg) = args.first()
-        && parse_int_arg(arg.as_bytes()).is_none_or(|n| n < 1)
-    {
-        write_stderr(world, "continue", "invalid loop count");
-        return Ok(ExitStatus::FAILURE);
-    }
-    Ok(ExitStatus::SUCCESS)
+    let levels = match args.first() {
+        None => 1u32,
+        Some(arg) => match parse_int_arg(arg.as_bytes()) {
+            Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
+            _ => {
+                write_stderr(world, "continue", "invalid loop count");
+                return Ok(ExitStatus::FAILURE);
+            }
+        },
+    };
+    state.last_status = ExitStatus::SUCCESS;
+    Err(VmError::Control(ControlFlow::Continue(levels)))
 }
 
 /// `eval [arg ...]`
@@ -197,7 +207,13 @@ fn run_source<W: OsWorld>(
     if let Some(prev) = saved_pos {
         state.scopes.set_positional_params(prev);
     }
-    res
+    match res {
+        Err(VmError::Control(ControlFlow::Return(st))) => {
+            state.last_status = st;
+            Ok(st)
+        }
+        other => other,
+    }
 }
 
 fn resolve_source_path<W: OsWorld>(

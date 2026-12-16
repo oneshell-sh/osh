@@ -26,6 +26,8 @@ pub enum VmError {
     SyntaxError(String),
     /// Explicit shell termination (`exit [status]`).
     Exit(ExitStatus),
+    /// Structured non-local control flow (`break`, `continue`, `return`, `exit`) raised by builtins.
+    Control(ControlFlow),
 }
 
 impl From<StateError> for VmError {
@@ -59,6 +61,7 @@ impl fmt::Display for VmError {
             Self::MaxCallDepth => f.write_str("maximum nested function level reached"),
             Self::SyntaxError(msg) => write!(f, "syntax error: {msg}"),
             Self::Exit(status) => write!(f, "shell exited with status {}", status.code()),
+            Self::Control(flow) => write!(f, "control flow transfer: {flow:?}"),
         }
     }
 }
@@ -69,7 +72,11 @@ impl Error for VmError {
             Self::State(err) => Some(err),
             Self::Sys(err) => Some(err),
             Self::HirVerify(err) => Some(err),
-            Self::Runtime(_) | Self::MaxCallDepth | Self::SyntaxError(_) | Self::Exit(_) => None,
+            Self::Runtime(_)
+            | Self::MaxCallDepth
+            | Self::SyntaxError(_)
+            | Self::Exit(_)
+            | Self::Control(_) => None,
         }
     }
 }

@@ -6,7 +6,7 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId};
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, WaitOpts, WaitStatus};
 
-use crate::error::VmError;
+use crate::error::{ControlFlow, VmError};
 use crate::redir::{SavedFdFrame, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -126,7 +126,11 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 close_all_pipes(ctx.world, pipes);
                 let code = match ctx.exec_substatement_in_current_shell(unit, stages[i]) {
                     Ok(st) => st,
-                    Err(VmError::Exit(st)) => st,
+                    Err(
+                        VmError::Exit(st)
+                        | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                    ) => st,
+                    Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                     Err(_) => ExitStatus::FAILURE,
                 };
                 ctx.world.exit_subshell(code);
@@ -239,7 +243,11 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
 
         let st = match stage_res {
             Ok(st) => st,
-            Err(VmError::Exit(st)) if !is_last_parent => st,
+            Err(
+                VmError::Exit(st)
+                | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+            ) if !is_last_parent => st,
+            Err(VmError::Control(_)) if !is_last_parent => ExitStatus::SUCCESS,
             Err(err) => {
                 // Close any remaining pipe descriptors before propagating error.
                 for &(r, w) in &pipes[i..] {
@@ -266,7 +274,11 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             let st = match ctx.exec_substatement_in_current_shell(unit, body) {
                 Ok(st) => st,
-                Err(VmError::Exit(st)) => st,
+                Err(
+                    VmError::Exit(st)
+                    | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                ) => st,
+                Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                 Err(_) => ExitStatus::FAILURE,
             };
             ctx.world.exit_subshell(st);
@@ -279,7 +291,11 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) if is_enosys(err) => {
             let st = match ctx.exec_substatement_isolated(unit, body) {
                 Ok(st) => st,
-                Err(VmError::Exit(st)) => st,
+                Err(
+                    VmError::Exit(st)
+                    | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                ) => st,
+                Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                 Err(other) => return Err(other),
             };
             ctx.state.last_status = st;
@@ -301,7 +317,11 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             let st = match ctx.exec_substatement_in_current_shell(unit, stmt) {
                 Ok(st) => st,
-                Err(VmError::Exit(st)) => st,
+                Err(
+                    VmError::Exit(st)
+                    | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                ) => st,
+                Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                 Err(_) => ExitStatus::FAILURE,
             };
             ctx.world.exit_subshell(st);
@@ -356,7 +376,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(wfd);
             let st = match ctx.exec_substatement_in_current_shell(unit, body) {
                 Ok(st) => st,
-                Err(VmError::Exit(st)) => st,
+                Err(
+                    VmError::Exit(st)
+                    | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                ) => st,
+                Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                 Err(_) => ExitStatus::FAILURE,
             };
             ctx.world.exit_subshell(st);
@@ -381,7 +405,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(rfd);
             let st = match run_res {
                 Ok(st) => st,
-                Err(VmError::Exit(st)) => st,
+                Err(
+                    VmError::Exit(st)
+                    | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                ) => st,
+                Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                 Err(other) => return Err(other),
             };
             ctx.state.last_status = st;
@@ -434,7 +462,11 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     let st = match ctx.exec_substatement_in_current_shell(unit, body) {
                         Ok(st) => st,
-                        Err(VmError::Exit(st)) => st,
+                        Err(
+                            VmError::Exit(st)
+                            | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+                        ) => st,
+                        Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                         Err(_) => ExitStatus::FAILURE,
                     };
                     ctx.world.exit_subshell(st);

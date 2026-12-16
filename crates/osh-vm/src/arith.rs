@@ -7,7 +7,7 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUn
 use osh_state::Value;
 use osh_sys::OsWorld;
 
-pub(crate) use crate::arith::parse::coerce_scalar_to_arith;
+pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
 use crate::arith::parse::{read_subscript_arith, read_var_arith, write_arith_target};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
