@@ -1,0 +1,21 @@
+[package]
+name = "osh-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+osh-core.workspace = true
+osh-sys.workspace = true
+osh-hir.workspace = true
+osh-mir.workspace = true
+osh-pattern.workspace = true
+osh-state.workspace = true
+osh-jit-forge.workspace = true
+regex.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true

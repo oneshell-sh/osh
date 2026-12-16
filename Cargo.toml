@@ -10,6 +10,7 @@ members = [
     "crates/osh-state",
     "crates/osh-frontend",
     "crates/osh-parse-zsh",
+    "crates/osh-vm",
 ]
 
 [workspace.package]
@@ -32,10 +33,14 @@ osh-core = { path = "crates/osh-core" }
 osh-sys = { path = "crates/osh-sys" }
 osh-hir = { path = "crates/osh-hir" }
 osh-mir = { path = "crates/osh-mir" }
+osh-jit-forge = { path = "crates/osh-jit-forge" }
+osh-pattern = { path = "crates/osh-pattern" }
+osh-state = { path = "crates/osh-state" }
 osh-frontend = { path = "crates/osh-frontend" }
 
 bitflags = "2.9"
 libc = "0.2"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rustc-hash = "2.1"
 smallvec = "1.15"
 
