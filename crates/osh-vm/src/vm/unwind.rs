@@ -7,6 +7,8 @@ use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, UnwindKind};
 use crate::error::{ControlFlow, VmError};
+use crate::traits::EvalHost;
+use crate::vm::traps::{check_err_action, run_func_exit_trap};
 use crate::vm::{CallFrame, PendingAlways};
 
 /// Unwinds active frames using the static PC-range unwind table, running any enclosing Zsh
@@ -17,6 +19,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
     mut pending_err: Option<VmError>,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
     while let Some(frame) = frames.last_mut() {
         let cur_pc = frame.pc.saturating_sub(1) as u32;
@@ -80,37 +83,55 @@ pub(super) fn unwind_frames<W: OsWorld>(
             }
             ControlFlow::Break(levels) => {
                 let finished = frames.pop().expect("active frame");
-                cleanup_finished_frame(finished, state, world)?;
+                unwind_inner_entries_before_drop(&finished, cur_pc, state);
+                let _ = cleanup_finished_frame(finished, state, world, host)?;
                 flow = ControlFlow::Break(levels);
                 continue;
             }
             ControlFlow::Continue(levels) => {
                 let finished = frames.pop().expect("active frame");
-                cleanup_finished_frame(finished, state, world)?;
+                unwind_inner_entries_before_drop(&finished, cur_pc, state);
+                let _ = cleanup_finished_frame(finished, state, world, host)?;
                 flow = ControlFlow::Continue(levels);
                 continue;
             }
             ControlFlow::Return(st) => {
                 let finished = frames.pop().expect("active frame");
+                unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let was_fn = finished.is_function;
-                cleanup_finished_frame(finished, state, world)?;
+                state.last_status = st;
+                let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                if let Some(tf) = trap_flow {
+                    flow = tf;
+                    continue;
+                }
                 state.last_status = st;
                 if was_fn {
+                    if !frames.is_empty() {
+                        let err_flow = check_err_action(state, world, host)?;
+                        if !matches!(err_flow, ControlFlow::Normal) {
+                            flow = err_flow;
+                            continue;
+                        }
+                    }
                     return Ok(());
                 }
                 continue;
             }
             ControlFlow::Exit(st) => {
                 let finished = frames.pop().expect("active frame");
-                cleanup_finished_frame(finished, state, world)?;
+                unwind_inner_entries_before_drop(&finished, cur_pc, state);
+                state.last_status = st;
+                let _ = cleanup_finished_frame(finished, state, world, host)?;
                 if frames.is_empty() {
-                    return Err(VmError::Exit(st));
+                    return Err(VmError::Exit(state.last_status));
                 }
                 continue;
             }
             ControlFlow::Normal => {
                 let finished = frames.pop().expect("active frame");
-                cleanup_finished_frame(finished, state, world)?;
+                unwind_inner_entries_before_drop(&finished, cur_pc, state);
+                let _ = cleanup_finished_frame(finished, state, world, host)?;
                 if frames.is_empty() {
                     return match pending_err.take() {
                         Some(err) => Err(err),
@@ -135,8 +156,10 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
     mut frame: CallFrame,
     state: &mut ShellState,
     world: &mut W,
-) -> Result<(), VmError> {
+    host: &mut dyn EvalHost<W>,
+) -> Result<Option<ControlFlow>, VmError> {
     let mut first_err: Option<VmError> = None;
+    let mut trap_flow: Option<ControlFlow> = None;
     while let Some(saved) = frame.saved_redirs.pop() {
         if let Err(err) = saved.restore(world)
             && first_err.is_none()
@@ -149,6 +172,11 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
         let _ = state.scopes.pop_frame();
     }
     if frame.is_function {
+        match run_func_exit_trap(state, world, host) {
+            Ok(tf) => trap_flow = tf,
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
         let _ = state.pop_function_frame();
     }
     if let Some((prev_xtrace, prev_local)) = frame.saved_xtrace {
@@ -166,7 +194,7 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
     }
     match first_err {
         Some(err) => Err(err),
-        None => Ok(()),
+        None => Ok(trap_flow),
     }
 }
 
@@ -174,9 +202,19 @@ pub(super) fn drain_all_frames<W: OsWorld>(
     frames: &mut Vec<CallFrame>,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) {
     while let Some(frame) = frames.pop() {
-        let _ = cleanup_finished_frame(frame, state, world);
+        let _ = cleanup_finished_frame(frame, state, world, host);
+    }
+}
+
+fn unwind_inner_entries_before_drop(frame: &CallFrame, pc: u32, state: &mut ShellState) {
+    for entry in &frame.chunk.unwind {
+        if entry.contains(pc) && matches!(entry.kind, UnwindKind::LeaveSuppressErr) {
+            state.noerrexit = state.noerrexit.saturating_sub(1);
+            state.noerrreturn = state.noerrreturn.saturating_sub(1);
+        }
     }
 }
 
@@ -235,6 +273,10 @@ fn unwind_inner_entries_before<W: OsWorld>(
             }
             UnwindKind::PopCase => {
                 let _ = frame.case_stack.pop();
+            }
+            UnwindKind::LeaveSuppressErr => {
+                state.noerrexit = state.noerrexit.saturating_sub(1);
+                state.noerrreturn = state.noerrreturn.saturating_sub(1);
             }
             UnwindKind::RunAlways { .. } => {}
         }

@@ -533,7 +533,7 @@ impl<W: OsWorld> ShellSession<W> {
         }
         let dialect = self.state.policy.dialect;
         if let Some(sym) = self.state.interner.lookup(b"TRAPEXIT")
-            && self.state.functions.contains(sym)
+            && (self.state.functions.contains(sym) || self.state.autoloads.contains(sym))
         {
             let res = self
                 .host

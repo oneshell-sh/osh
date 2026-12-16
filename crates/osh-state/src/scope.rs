@@ -10,7 +10,7 @@ use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
-use crate::tables::TrapTable;
+use crate::tables::{FunctionEntry, TrapTable};
 use crate::value::{Value, VarFlags};
 
 /// Maximum nameref redirection depth before rejecting as a cycle.
@@ -100,6 +100,19 @@ pub enum ScopeCell {
     UnsetShadow,
 }
 
+/// Snapshot of `TRAP*` function entries saved across a `LOCAL_TRAPS` function call.
+pub type SavedTrapFnSnapshot = Vec<(Symbol, Option<Arc<FunctionEntry>>)>;
+
+/// Function-local Zsh `EXIT` trap entry (native Zsh mode when `POSIX_TRAPS` is off).
+#[derive(Clone, Debug)]
+pub enum FuncExitTrap {
+    Cmd {
+        source: SmallBytes,
+        dialect: DialectId,
+    },
+    Fn(Arc<FunctionEntry>),
+}
+
 /// Kind of lexical or dynamic scope frame on [`ScopeStack`].
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
@@ -112,6 +125,9 @@ pub enum ScopeKind {
         saved_policy: Option<Arc<SemanticsPolicy>>,
         saved_syntax: Option<SyntaxOptions>,
         saved_traps: Option<TrapTable>,
+        saved_trap_fns: Option<Box<SavedTrapFnSnapshot>>,
+        saved_func_exit_trap: Option<Box<FuncExitTrap>>,
+        saved_noerrreturn: u32,
         saved_prompt_subst: bool,
         saved_extra_options: Option<FxHashMap<SmallBytes, bool>>,
         saved_arg0: Option<SmallBytes>,

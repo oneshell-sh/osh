@@ -22,6 +22,7 @@ use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_statu
 use crate::vm::step::special::{
     exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, try_exec_special_simple_cmd,
 };
+use crate::vm::traps::check_err_action;
 use crate::vm::unwind::{cleanup_finished_frame, read_try_block_error, set_try_block_error};
 use crate::vm::{ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm};
 
@@ -105,19 +106,11 @@ impl ShellVm {
                     host,
                     vm: self,
                 };
-                if let Some(st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
-                    if state.policy.errexit && !st.is_success() {
-                        return Ok(ControlFlow::Exit(st));
-                    }
-                    return Ok(ControlFlow::Normal);
+                if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
+                    return check_err_action(state, world, host);
                 }
                 match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
-                    SimpleOutcome::Done(st) => {
-                        if state.policy.errexit && !st.is_success() {
-                            return Ok(ControlFlow::Exit(st));
-                        }
-                        Ok(ControlFlow::Normal)
-                    }
+                    SimpleOutcome::Done(_st) => check_err_action(state, world, host),
                     SimpleOutcome::PushFunctionCall {
                         func_id,
                         func_name,
@@ -138,6 +131,9 @@ impl ShellVm {
                             return Err(VmError::MaxCallDepth);
                         }
                         let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
+                        if is_empty_stmt(&hir, hir.root) {
+                            state.last_status = ExitStatus::SUCCESS;
+                        }
                         let prev_xtrace = state.extra_option("xtrace", false);
                         let prev_local = state.xtrace_local;
                         let saved_xtrace = if func_traced {
@@ -178,7 +174,7 @@ impl ShellVm {
                     vm: self,
                 };
                 let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
-                Ok(ControlFlow::Normal)
+                check_err_action(state, world, host)
             }
             Op::RecordSinglePipeStatus => {
                 state.pipestatus = vec![state.last_status];
@@ -193,7 +189,7 @@ impl ShellVm {
                     vm: self,
                 };
                 let _ = exec_subshell(&mut ctx, unit, body)?;
-                Ok(ControlFlow::Normal)
+                check_err_action(state, world, host)
             }
             Op::ExecAsync { stmt, disown } => {
                 let mut ctx = ExecCtx {
@@ -228,7 +224,7 @@ impl ShellVm {
                     vm: self,
                 };
                 run_arith_op(&mut ctx, unit, arith_id, true)?;
-                Ok(ControlFlow::Normal)
+                check_err_action(state, world, host)
             }
             Op::ExecArithEval(arith_id) => {
                 let mut ctx = ExecCtx {
@@ -251,7 +247,7 @@ impl ShellVm {
                 };
                 crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
                 state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
-                Ok(ControlFlow::Normal)
+                check_err_action(state, world, host)
             }
             Op::DefFunc(stmt_id) => {
                 exec_def_func(self, unit, stmt_id, state, world, builtins, host)?;
@@ -279,6 +275,16 @@ impl ShellVm {
             }
             Op::NegateStatus => {
                 state.last_status = negate_status(state.last_status);
+                Ok(ControlFlow::Normal)
+            }
+            Op::SuppressErrEnter => {
+                state.noerrexit = state.noerrexit.saturating_add(1);
+                state.noerrreturn = state.noerrreturn.saturating_add(1);
+                Ok(ControlFlow::Normal)
+            }
+            Op::SuppressErrLeave => {
+                state.noerrexit = state.noerrexit.saturating_sub(1);
+                state.noerrreturn = state.noerrreturn.saturating_sub(1);
                 Ok(ControlFlow::Normal)
             }
             Op::LoopEnter {
@@ -511,7 +517,14 @@ impl ShellVm {
             }
             Op::ReturnFrame => {
                 let finished = frames.pop().expect("active frame");
-                cleanup_finished_frame(finished, state, world)?;
+                let was_fn = finished.is_function;
+                let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                if let Some(tf) = trap_flow {
+                    return Ok(tf);
+                }
+                if was_fn && !frames.is_empty() {
+                    return check_err_action(state, world, host);
+                }
                 Ok(ControlFlow::Normal)
             }
         }
@@ -630,5 +643,13 @@ impl ShellVm {
                 Ok(ControlFlow::Continue(levels))
             }
         }
+    }
+}
+
+fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
+    match unit.stmt(id).map(|(s, _)| s) {
+        Some(Stmt::Empty) => true,
+        Some(Stmt::Block { body, redirs, .. }) if redirs.is_empty() => is_empty_stmt(unit, *body),
+        _ => false,
     }
 }

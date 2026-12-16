@@ -70,9 +70,16 @@ pub(crate) fn builtin_unset<W: OsWorld>(
                     .collect();
                 for sym in matching {
                     state.functions_mut().remove(sym);
+                    state.unrecord_trap_fn(sym);
                 }
+            } else if raw == b"TRAPEXIT"
+                && state.in_function()
+                && !state.extra_option("posixtraps", false)
+            {
+                state.func_exit_trap = None;
             } else if let Some(sym) = state.interner.lookup(raw) {
                 state.functions_mut().remove(sym);
+                state.unrecord_trap_fn(sym);
             }
             continue;
         }

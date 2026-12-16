@@ -313,14 +313,49 @@ pub(crate) fn builtin_trap<W: OsWorld>(
                 TrapAction::Default => out.push(b'-'),
                 TrapAction::Ignore => out.extend_from_slice(b"''"),
                 TrapAction::Run { source, .. } => {
-                    out.extend_from_slice(&single_quote_bytes(source.as_bytes()));
+                    out.extend_from_slice(&format_trap_code(source.as_bytes()));
                 }
             }
             out.push(b' ');
             out.extend_from_slice(format_trigger(trigger).as_bytes());
             out.push(b'\n');
         }
+        if let Some(ref func_exit) = state.func_exit_trap {
+            match func_exit {
+                osh_state::FuncExitTrap::Cmd { source, .. } => {
+                    out.extend_from_slice(b"trap -- ");
+                    out.extend_from_slice(&format_trap_code(source.as_bytes()));
+                    out.extend_from_slice(b" EXIT\n");
+                }
+                osh_state::FuncExitTrap::Fn(entry) => {
+                    format_trap_fn_body(b"TRAPEXIT", entry, &mut out);
+                }
+            }
+        }
+        for &sym in &state.active_trap_fns {
+            if let Some(entry) = state.functions.get(sym)
+                && let Some(name) = state.interner.try_resolve(sym)
+            {
+                format_trap_fn_body(name, entry, &mut out);
+            }
+        }
         write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if args.len() == 1 && args[0].as_bytes() == b"-" {
+        let triggers: Vec<TrapTrigger> = state.traps.iter().map(|(&t, _)| t).collect();
+        for trigger in triggers {
+            if let TrapTrigger::Signal(sig) = trigger {
+                let _ = world.set_signal_disposition(sig, SigDisp::Default);
+            }
+        }
+        state.traps.clear();
+        state.func_exit_trap = None;
+        let trap_syms = std::mem::take(&mut state.active_trap_fns);
+        for sym in trap_syms {
+            state.functions_mut().remove(sym);
+        }
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -332,12 +367,38 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         (Some(args[0].as_bytes()), &args[1..])
     };
 
+    let posix_traps = state.extra_option("posixtraps", false);
+    let in_fn = state.in_function();
+
     for sig_arg in sig_args {
         let spec = String::from_utf8_lossy(sig_arg.as_bytes());
         let Some(trigger) = parse_trigger(&spec) else {
             write_stderr(world, "trap", &format!("undefined signal: {spec}"));
             return Ok(ExitStatus::FAILURE);
         };
+        if trigger == TrapTrigger::Exit && in_fn && !posix_traps {
+            match action_opt {
+                None => state.func_exit_trap = None,
+                Some(b"") => {
+                    state.func_exit_trap = Some(osh_state::FuncExitTrap::Cmd {
+                        source: SmallBytes::empty(),
+                        dialect: state.policy.dialect,
+                    });
+                }
+                Some(code) => {
+                    state.func_exit_trap = Some(osh_state::FuncExitTrap::Cmd {
+                        source: SmallBytes::from_slice(code),
+                        dialect: state.policy.dialect,
+                    });
+                }
+            }
+            continue;
+        }
+        let trap_fn_name = format!("TRAP{}", format_trigger(trigger));
+        if let Some(sym) = state.interner.lookup(trap_fn_name.as_bytes()) {
+            state.functions_mut().remove(sym);
+            state.unrecord_trap_fn(sym);
+        }
         match action_opt {
             None => {
                 state.traps.remove(trigger);
@@ -366,6 +427,41 @@ pub(crate) fn builtin_trap<W: OsWorld>(
         }
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn format_trap_code(code: &[u8]) -> Vec<u8> {
+    let simple = !code.is_empty()
+        && code
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+    if simple {
+        code.to_vec()
+    } else {
+        single_quote_bytes(code)
+    }
+}
+
+fn format_trap_fn_body(name: &[u8], entry: &osh_state::FunctionEntry, out: &mut Vec<u8>) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b" () {\n");
+    if let Some(ref src) = entry.source_text {
+        let trimmed = src.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(trimmed);
+        for line in inner.lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let l = l.strip_suffix(';').map(str::trim_end).unwrap_or(l);
+            out.push(b'\t');
+            out.extend_from_slice(l.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"}\n");
 }
 
 fn parse_trigger(spec: &str) -> Option<TrapTrigger> {

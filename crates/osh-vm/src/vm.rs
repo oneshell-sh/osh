@@ -6,6 +6,7 @@ mod cmd_subst_fast;
 pub(crate) mod exec;
 pub(crate) mod pipeline;
 mod step;
+mod traps;
 mod unwind;
 pub(crate) mod xtrace;
 
@@ -465,7 +466,23 @@ impl ShellVm {
             };
             if frame.pc >= frame.chunk.ops.len() {
                 let finished = frames.pop().expect("checked non-empty");
-                cleanup_finished_frame(finished, state, world)?;
+                let was_fn = finished.is_function;
+                let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                if let Some(flow) = trap_flow {
+                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host) {
+                        drain_all_frames(&mut frames, state, world, host);
+                        return Err(err);
+                    }
+                } else if was_fn && !frames.is_empty() {
+                    let err_flow = traps::check_err_action(state, world, host)?;
+                    if !matches!(err_flow, ControlFlow::Normal)
+                        && let Err(err) =
+                            unwind_frames(&mut frames, err_flow, None, state, world, host)
+                    {
+                        drain_all_frames(&mut frames, state, world, host);
+                        return Err(err);
+                    }
+                }
                 continue;
             }
 
@@ -481,24 +498,29 @@ impl ShellVm {
             match step_res {
                 Ok(ControlFlow::Normal) => {}
                 Ok(flow) | Err(VmError::Control(flow)) => {
-                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world) {
-                        drain_all_frames(&mut frames, state, world);
+                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host) {
+                        drain_all_frames(&mut frames, state, world, host);
                         return Err(err);
                     }
                 }
                 Err(VmError::Exit(st)) => {
                     if let Err(err) =
-                        unwind_frames(&mut frames, ControlFlow::Exit(st), None, state, world)
+                        unwind_frames(&mut frames, ControlFlow::Exit(st), None, state, world, host)
                     {
-                        drain_all_frames(&mut frames, state, world);
+                        drain_all_frames(&mut frames, state, world, host);
                         return Err(err);
                     }
                 }
                 Err(err) => {
-                    if let Err(unhandled) =
-                        unwind_frames(&mut frames, ControlFlow::Normal, Some(err), state, world)
-                    {
-                        drain_all_frames(&mut frames, state, world);
+                    if let Err(unhandled) = unwind_frames(
+                        &mut frames,
+                        ControlFlow::Normal,
+                        Some(err),
+                        state,
+                        world,
+                        host,
+                    ) {
+                        drain_all_frames(&mut frames, state, world, host);
                         return Err(unhandled);
                     }
                 }

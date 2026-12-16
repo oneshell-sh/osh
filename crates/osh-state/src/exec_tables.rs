@@ -242,6 +242,17 @@ impl FuncTable {
         self.entries.get(&name)
     }
 
+    /// Allocates a fresh monotonic function ID (used for function-local `TRAPEXIT` closures).
+    pub fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.checked_add(1).expect("function id overflow");
+        self.next_id
+    }
+
+    /// Inserts a pre-built function entry (used for `LOCAL_TRAPS` and `functions -c`).
+    pub fn insert_entry(&mut self, name: Symbol, entry: Arc<FunctionEntry>) {
+        self.entries.insert(name, entry);
+    }
+
     /// Removes a function definition (`unfunction` / `unset -f`).
     pub fn remove(&mut self, name: Symbol) -> Option<Arc<FunctionEntry>> {
         self.entries.remove(&name)

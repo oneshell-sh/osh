@@ -8,8 +8,11 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::scope::{ScopeFrame, ScopeKind, ScopeStack};
-use crate::tables::{AliasTable, FuncTable, JobTable, ModuleRegistry, TrapTable, ZshHookTable};
+use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
+use crate::tables::{
+    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
+    ZshHookTable,
+};
 use crate::value::Value;
 use crate::zsh_ext::{
     AutoloadTable, CompDefTable, HistoryStore, KeymapTable, WidgetTable, ZStyleTable,
@@ -64,6 +67,11 @@ pub struct ShellState {
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub extra_options: FxHashMap<SmallBytes, bool>,
     pub xtrace_local: bool,
+    pub noerrexit: u32,
+    pub noerrreturn: u32,
+    pub zerr_already_fired: bool,
+    pub func_exit_trap: Option<FuncExitTrap>,
+    pub active_trap_fns: Vec<Symbol>,
 }
 
 impl Default for ShellState {
@@ -116,6 +124,11 @@ impl ShellState {
             disabled_reswords: FxHashSet::default(),
             extra_options: FxHashMap::default(),
             xtrace_local: false,
+            noerrexit: 0,
+            noerrreturn: 0,
+            zerr_already_fired: false,
+            func_exit_trap: None,
+            active_trap_fns: Vec::new(),
         }
     }
 
@@ -251,6 +264,16 @@ impl ShellState {
             None
         };
         let saved_traps = (!self.traps.is_empty()).then(|| self.traps.clone());
+        let saved_trap_fns = (!self.active_trap_fns.is_empty()).then(|| {
+            Box::new(
+                self.active_trap_fns
+                    .iter()
+                    .map(|&sym| (sym, self.functions.get(sym).cloned()))
+                    .collect::<Vec<(Symbol, Option<Arc<FunctionEntry>>)>>(),
+            )
+        });
+        let saved_func_exit_trap = self.func_exit_trap.take().map(Box::new);
+        let saved_noerrreturn = std::mem::replace(&mut self.noerrreturn, 0);
         let frame = self.scopes.take_recycled_frame(ScopeKind::Function {
             name,
             dialect,
@@ -258,6 +281,9 @@ impl ShellState {
             saved_policy: Some(Arc::clone(&self.policy)),
             saved_syntax: Some(self.syntax),
             saved_traps,
+            saved_trap_fns,
+            saved_func_exit_trap,
+            saved_noerrreturn,
             saved_prompt_subst: self.prompt_subst,
             saved_extra_options,
             saved_arg0,
@@ -275,6 +301,9 @@ impl ShellState {
             ref mut saved_policy,
             saved_syntax,
             ref mut saved_traps,
+            ref mut saved_trap_fns,
+            ref mut saved_func_exit_trap,
+            saved_noerrreturn,
             saved_prompt_subst,
             ref mut saved_extra_options,
             ref mut saved_arg0,
@@ -286,6 +315,8 @@ impl ShellState {
             if let Some(prev_arg0) = saved_arg0.take() {
                 self.arg0 = prev_arg0;
             }
+            self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
+            self.noerrreturn = saved_noerrreturn;
             let restore_options = self.policy.local_options;
             let restore_traps = self.policy.local_traps;
             if restore_options {
@@ -302,9 +333,49 @@ impl ShellState {
                 }
             }
             if restore_traps {
+                let keep_posix_exit = self.extra_option("posixtraps", false);
+                let cur_exit_trap = if keep_posix_exit {
+                    self.traps.get(TrapTrigger::Exit).cloned()
+                } else {
+                    None
+                };
+                let cur_trapexit_fn = if keep_posix_exit {
+                    self.interner
+                        .lookup(b"TRAPEXIT")
+                        .and_then(|s| self.functions.get(s).cloned().map(|e| (s, e)))
+                } else {
+                    None
+                };
                 match saved_traps.take() {
                     Some(traps) => self.traps = traps,
                     None => self.traps.clear(),
+                }
+                let prev_active = std::mem::take(&mut self.active_trap_fns);
+                let saved_list = saved_trap_fns.take().map(|b| *b).unwrap_or_default();
+                for sym in prev_active {
+                    if !saved_list.iter().any(|(s, _)| *s == sym) {
+                        self.functions_mut().remove(sym);
+                    }
+                }
+                for (sym, entry_opt) in saved_list {
+                    match entry_opt {
+                        Some(entry) => {
+                            self.functions_mut().insert_entry(sym, entry);
+                            self.record_trap_fn(sym);
+                        }
+                        None => {
+                            self.functions_mut().remove(sym);
+                        }
+                    }
+                }
+                if keep_posix_exit {
+                    if let Some(action) = cur_exit_trap {
+                        self.traps.set(TrapTrigger::Exit, action);
+                    }
+                    if let Some((sym, entry)) = cur_trapexit_fn {
+                        self.functions_mut().insert_entry(sym, entry);
+                        self.record_trap_fn(sym);
+                    }
                 }
             }
         }
@@ -312,6 +383,39 @@ impl ShellState {
         let index = popped.index.take();
         self.scopes.recycle_frame_storage(slots, index);
         Some(popped)
+    }
+
+    /// Returns `true` when executing inside any active shell function frame.
+    #[inline]
+    #[must_use]
+    pub fn in_function(&self) -> bool {
+        self.scopes
+            .frames
+            .iter()
+            .rev()
+            .any(|f| matches!(f.kind, ScopeKind::Function { .. }))
+    }
+
+    /// Records `sym` as an active `TRAP*` function so `LOCAL_TRAPS` restores it in O(1) common case.
+    pub fn record_trap_fn(&mut self, sym: Symbol) {
+        if !self.active_trap_fns.contains(&sym) {
+            self.active_trap_fns.push(sym);
+        }
+    }
+
+    /// Unrecords `sym` from active `TRAP*` functions.
+    pub fn unrecord_trap_fn(&mut self, sym: Symbol) {
+        self.active_trap_fns.retain(|&s| s != sym);
+    }
+
+    /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
+    pub fn reset_subshell_exit_traps(&mut self) {
+        self.traps.remove(TrapTrigger::Exit);
+        self.func_exit_trap = None;
+        if let Some(sym) = self.interner.lookup(b"TRAPEXIT") {
+            self.functions_mut().remove(sym);
+            self.unrecord_trap_fn(sym);
+        }
     }
 
     /// Lazily ties `PATH`/`path` and `FPATH`/`fpath` and populates `fpath` from standard

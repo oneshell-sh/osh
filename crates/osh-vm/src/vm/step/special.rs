@@ -445,8 +445,33 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         .source_text
         .as_ref()
         .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
+    let posix_traps = state.extra_option("posixtraps", false);
+    let in_fn = state.in_function();
     for name in expanded_names {
         let sym = state.intern(name.as_bytes());
+        if name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps {
+            let entry_id = state.functions_mut().alloc_id();
+            let entry = Arc::new(osh_state::FunctionEntry {
+                id: entry_id,
+                name: sym,
+                dialect,
+                hir: Arc::clone(&fn_hir),
+                mir: None,
+                call_count: 0,
+                defined_at: *span,
+                source_text: source_text.clone(),
+                source_file: state.current_source_file.clone(),
+                source_line: state.current_lineno,
+                traced: attrs.traced,
+                trace_local: attrs.traced,
+            });
+            state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(entry));
+            continue;
+        }
+        if let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes()) {
+            state.traps.remove(trigger);
+            state.record_trap_fn(sym);
+        }
         let prev_trace = state
             .functions
             .get(sym)

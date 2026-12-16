@@ -114,6 +114,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
         match ctx.world.fork_subshell() {
             Ok(ForkOutcome::Child) => {
                 ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                ctx.state.reset_subshell_exit_traps();
                 if i > 0 {
                     let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
                 }
@@ -133,6 +134,8 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Err(VmError::Control(_)) => ExitStatus::SUCCESS,
                     Err(_) => ExitStatus::FAILURE,
                 };
+                let code =
+                    crate::vm::traps::run_subshell_exit_traps(ctx.state, ctx.world, ctx.host, code);
                 ctx.world.exit_subshell(code);
             }
             Ok(ForkOutcome::Parent { child }) => {
@@ -272,6 +275,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.state.reset_subshell_exit_traps();
             let st = match ctx.exec_substatement_in_current_shell(unit, body) {
                 Ok(st) => st,
                 Err(
@@ -285,6 +289,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ExitStatus::FAILURE
                 }
             };
+            let st = crate::vm::traps::run_subshell_exit_traps(ctx.state, ctx.world, ctx.host, st);
             ctx.world.exit_subshell(st);
         }
         Ok(ForkOutcome::Parent { child }) => {
@@ -379,10 +384,21 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(fast);
     }
 
+    let raw = exec_cmd_subst_raw(ctx, unit, body)?;
+    Ok(strip_trailing_newlines(raw))
+}
+
+/// Captures raw stdout bytes of a subshell command (preserving trailing `\n`, used by `=(...)`).
+fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+) -> Result<Vec<u8>, VmError> {
     let (rfd, wfd) = ctx.world.pipe_cloexec()?;
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.state.reset_subshell_exit_traps();
             let _ = ctx.world.close_fd(rfd);
             let _ = ctx.world.dup2(wfd, Fd::STDOUT);
             let _ = ctx.world.close_fd(wfd);
@@ -399,6 +415,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ExitStatus::FAILURE
                 }
             };
+            let st = crate::vm::traps::run_subshell_exit_traps(ctx.state, ctx.world, ctx.host, st);
             ctx.world.exit_subshell(st);
         }
         Ok(ForkOutcome::Parent { child }) => {
@@ -407,7 +424,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(rfd);
             let st = wait_for_exit_status(ctx.world, child);
             ctx.state.last_status = st;
-            Ok(strip_trailing_newlines(raw))
+            Ok(raw)
         }
         Err(err) if is_enosys(err) => {
             // In-process logical subshell capture on MockWorld.
@@ -429,7 +446,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Err(other) => return Err(other),
             };
             ctx.state.last_status = st;
-            Ok(strip_trailing_newlines(raw))
+            Ok(raw)
         }
         Err(err) => {
             let _ = ctx.world.close_fd(rfd);
@@ -448,7 +465,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<SmallBytes, VmError> {
     match dir {
         ProcSubstDir::TempFile => {
-            let data = exec_cmd_subst(ctx, unit, body, CmdSubstMode::DollarParen)?;
+            let data = exec_cmd_subst_raw(ctx, unit, body)?;
             let path_str = format!(
                 "/tmp/osh-psub-{}-{}",
                 ctx.world.pid().0,
@@ -457,7 +474,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let nfb = NulFreeBytes::new(path_str.as_bytes())
                 .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
             let fd = ctx.world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o600)?;
-            let write_res = crate::redir::write_all_fd(ctx.world, fd, data.as_bytes());
+            let write_res = crate::redir::write_all_fd(ctx.world, fd, &data);
             let _ = ctx.world.close_fd(fd);
             write_res?;
             Ok(SmallBytes::from(path_str))

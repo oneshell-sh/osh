@@ -37,6 +37,8 @@ pub enum UnwindKind {
     PopCase,
     /// Execute a Zsh `always` block before resuming unwinding.
     RunAlways { always_pc: u32, after_pc: u32 },
+    /// Leave a `noerrexit`/`noerrreturn`-suppressed condition/LHS region.
+    LeaveSuppressErr,
 }
 
 /// Half-open PC range `[start_pc, end_pc)` associated with an [`UnwindKind`].
@@ -103,6 +105,10 @@ pub enum Op {
     JumpIfNonZero(u32),
     /// Logical negation of `state.last_status` (`0 -> 1`, `non-zero -> 0`).
     NegateStatus,
+    /// Enters a suppressed region (`if`/`while` condition, `&&`/`||` LHS, `!` negation).
+    SuppressErrEnter,
+    /// Leaves a suppressed region.
+    SuppressErrLeave,
     /// Pushes an active loop descriptor onto the current frame.
     LoopEnter {
         loop_id: u32,
@@ -280,6 +286,23 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    pub(super) fn with_suppressed_err(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<(), VmError>,
+    ) -> Result<(), VmError> {
+        self.emit(Op::SuppressErrEnter);
+        let start_pc = self.pc();
+        body(self)?;
+        let end_pc = self.pc();
+        self.unwind.push(UnwindEntry {
+            start_pc,
+            end_pc,
+            kind: UnwindKind::LeaveSuppressErr,
+        });
+        self.emit(Op::SuppressErrLeave);
+        Ok(())
+    }
+
     pub(super) fn compile_stmt(&mut self, id: StmtId) -> Result<(), VmError> {
         let stmt = &self
             .unit
@@ -301,11 +324,20 @@ impl Compiler<'_> {
                 ..
             } => {
                 if stages.len() == 1 && !*timed {
-                    self.compile_stmt(stages[0])?;
-                    self.emit(Op::RecordSinglePipeStatus);
+                    let stage0 = stages[0];
                     if *negated {
+                        self.with_suppressed_err(|c| c.compile_stmt(stage0))?;
+                        self.emit(Op::RecordSinglePipeStatus);
                         self.emit(Op::NegateStatus);
+                    } else {
+                        self.compile_stmt(stage0)?;
+                        self.emit(Op::RecordSinglePipeStatus);
                     }
+                } else if *negated {
+                    self.with_suppressed_err(|c| {
+                        c.emit(Op::ExecPipeline(id));
+                        Ok(())
+                    })?;
                 } else {
                     self.emit(Op::ExecPipeline(id));
                 }
@@ -317,7 +349,8 @@ impl Compiler<'_> {
                     self.compile_stmt(*second)?;
                 }
                 ListOp::And => {
-                    self.compile_stmt(*first)?;
+                    let first_id = *first;
+                    self.with_suppressed_err(|c| c.compile_stmt(first_id))?;
                     let skip = self.emit(Op::JumpIfNonZero(0));
                     self.emit(Op::Safepoint);
                     self.compile_stmt(*second)?;
@@ -325,7 +358,8 @@ impl Compiler<'_> {
                     self.ops[skip] = Op::JumpIfNonZero(end);
                 }
                 ListOp::Or => {
-                    self.compile_stmt(*first)?;
+                    let first_id = *first;
+                    self.with_suppressed_err(|c| c.compile_stmt(first_id))?;
                     let skip = self.emit(Op::JumpIfZero(0));
                     self.emit(Op::Safepoint);
                     self.compile_stmt(*second)?;
@@ -380,7 +414,7 @@ impl Compiler<'_> {
                 self.with_redirs(redirs, |c| {
                     let mut end_jumps = Vec::with_capacity(branches.len());
                     for &(cond, then_body) in branches {
-                        c.compile_stmt(cond)?;
+                        c.with_suppressed_err(|c2| c2.compile_stmt(cond))?;
                         let j_false = c.emit(Op::JumpIfNonZero(0));
                         c.compile_stmt(then_body)?;
                         end_jumps.push(c.emit(Op::Jump(0)));

@@ -57,7 +57,8 @@ mod tests;
 mod tests_zsh;
 
 pub use scope::{
-    MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError, VarSlot,
+    FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
+    VarSlot,
 };
 pub use shell_state::{
     DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,

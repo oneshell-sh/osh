@@ -83,7 +83,7 @@ impl Compiler<'_> {
                         continue_pc: 0,
                     });
                     let cond_pc = c.pc();
-                    c.compile_stmt(cond)?;
+                    c.with_suppressed_err(|c2| c2.compile_stmt(cond))?;
                     let j_exit = if is_while {
                         c.emit(Op::JumpIfNonZero(0))
                     } else {

@@ -92,9 +92,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // Fast path: assignment-only simple command with no argv and no redirs.
     if cmd.args.is_empty() && cmd.redirs.is_empty() {
-        apply_assignments(ctx, unit, &cmd.assigns, false)?;
         ctx.state.last_status = ExitStatus::SUCCESS;
-        return Ok(SimpleOutcome::Done(ExitStatus::SUCCESS));
+        apply_assignments(ctx, unit, &cmd.assigns, false)?;
+        return Ok(SimpleOutcome::Done(ctx.state.last_status));
     }
 
     // 1. Expand argv words left-to-right, honoring Zsh `noglob`/`nocorrect` precommand modifiers
