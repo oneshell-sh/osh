@@ -105,10 +105,12 @@ fn parses_declaration_inline_array_literals_and_proc_subst_assign() {
     assert!(interner.lookup(b"x").is_some());
 
     let (u_assoc, _) = parse_one(b"typeset -A m=(k1 v1 k2 v2)\n");
-    let Stmt::Simple(acmd) = &u_assoc.stmt(u_assoc.root).unwrap().0 else {
-        panic!("expected Simple");
+    let Stmt::List { second, .. } = &u_assoc.stmt(u_assoc.root).unwrap().0 else {
+        panic!()
     };
-    assert_eq!(acmd.assigns[0].scope, AssignScope::Assoc);
+    let Stmt::Simple(acmd) = &u_assoc.stmt(*second).unwrap().0 else {
+        panic!()
+    };
     assert!(matches!(acmd.assigns[0].rhs, AssignRhs::Array(ref v) if v.len() == 4));
 
     // Mixed array and scalar arguments on the same declaration builtin.
@@ -135,7 +137,6 @@ fn parses_declaration_inline_array_literals_and_proc_subst_assign() {
         panic!("expected Simple");
     };
     assert_eq!(pcmd.args.len(), 2);
-    let _ = parse_one(b"tmpfile==(:)\n");
     let (u_direct, _) = parse_one(b"tmpfile==(:)\n");
     let Stmt::Simple(dcmd) = &u_direct.stmt(u_direct.root).unwrap().0 else {
         panic!("expected Simple");

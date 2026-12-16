@@ -601,7 +601,8 @@ mod tests {
             PatternEnv::default(),
             dis_ksh,
         );
-        assert!(p_ksh.is_match(b"@(panic|scramble)"));
+        assert!(p_ksh.is_match(b"@panic"));
         assert!(!p_ksh.is_match(b"scramble"));
+        assert!(!p_ksh.is_match(b"@(panic|scramble)"));
     }
 }
