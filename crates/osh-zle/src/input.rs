@@ -1,0 +1,416 @@
+//! Raw terminal byte stream decoder for printable UTF-8, Ctrl/Alt keys,
+//! CSI/SS3 sequences, and bracketed paste.
+
+use osh_core::{Fd, Signal, SmallBytes};
+use osh_sys::OsWorld;
+
+/// POSIX `SIGINT` signal number across Unix targets.
+pub(crate) const SIGINT: Signal = Signal(2);
+
+/// Upper bound on a single bracketed-paste payload (1 MiB).
+const MAX_PASTE_BYTES: usize = 1024 * 1024;
+
+/// End marker for XTerm bracketed paste mode (`ESC [ 2 0 1 ~`).
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Decoded terminal key classification.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum KeyKind {
+    Char(char),
+    Ctrl(u8),
+    Backspace,
+    Escape,
+    Alt(char),
+    AltBackspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    CtrlLeft,
+    CtrlRight,
+    Home,
+    End,
+    Delete,
+    Backtab,
+    Paste(String),
+    Sequence,
+}
+
+/// One decoded key event preserving the exact raw byte sequence for `$KEYS` and
+/// keymap lookup.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct KeyEvent {
+    pub raw: SmallBytes,
+    pub kind: KeyKind,
+}
+
+impl KeyEvent {
+    #[inline]
+    fn new(raw: &[u8], kind: KeyKind) -> Self {
+        Self {
+            raw: SmallBytes::from_slice(raw),
+            kind,
+        }
+    }
+}
+
+/// Result of attempting to read the next key event from `Fd::STDIN`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ReadKeyOutcome {
+    Event(KeyEvent),
+    Eof,
+    Interrupted,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum FillStatus {
+    Ready,
+    Eof,
+    Interrupted,
+}
+
+/// Incremental byte-stream decoder buffering excess bytes read from `OsWorld::read_fd`.
+#[derive(Clone, Default, Debug)]
+pub struct KeyDecoder {
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+impl KeyDecoder {
+    /// Creates an empty key decoder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears any buffered unread input bytes.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.pos = 0;
+    }
+
+    /// Reads and decodes the next [`KeyEvent`] from `fd`.
+    ///
+    /// When `esc_standalone` is `true` (for example in `viins`), a buffered `ESC` followed
+    /// by a non-CSI/non-SS3 byte is emitted as a standalone [`KeyKind::Escape`] unless
+    /// `has_esc_binding` reports an explicit multi-byte binding for that sequence.
+    pub fn next_event<W: OsWorld>(
+        &mut self,
+        world: &mut W,
+        fd: Fd,
+        esc_standalone: bool,
+        has_esc_binding: impl Fn(&[u8]) -> bool,
+    ) -> ReadKeyOutcome {
+        if world.take_pending_signals().contains(SIGINT) {
+            return ReadKeyOutcome::Interrupted;
+        }
+        match self.ensure_bytes(world, fd, 1) {
+            FillStatus::Ready => {}
+            FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+            FillStatus::Eof => return ReadKeyOutcome::Eof,
+        }
+        let first = self.peek(0).expect("at least one byte buffered");
+        match first {
+            0x1b => self.decode_escape(world, fd, esc_standalone, has_esc_binding),
+            0x7f => {
+                self.consume(1);
+                ReadKeyOutcome::Event(KeyEvent::new(b"\x7f", KeyKind::Backspace))
+            }
+            0x00..=0x1f => {
+                self.consume(1);
+                let ctrl = control_byte_name(first);
+                ReadKeyOutcome::Event(KeyEvent::new(&[first], KeyKind::Ctrl(ctrl)))
+            }
+            _ => self.decode_utf8_char(world, fd),
+        }
+    }
+
+    /// Reads one raw byte or UTF-8 character without keymap escape decoding (`quoted-insert`).
+    pub fn next_literal<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
+        if world.take_pending_signals().contains(SIGINT) {
+            return ReadKeyOutcome::Interrupted;
+        }
+        match self.ensure_bytes(world, fd, 1) {
+            FillStatus::Ready => {}
+            FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+            FillStatus::Eof => return ReadKeyOutcome::Eof,
+        }
+        let first = self.peek(0).expect("at least one byte buffered");
+        if first < 0x80 {
+            self.consume(1);
+            let ch = char::from(first);
+            ReadKeyOutcome::Event(KeyEvent::new(&[first], KeyKind::Char(ch)))
+        } else {
+            self.decode_utf8_char(world, fd)
+        }
+    }
+
+    fn decode_escape<W: OsWorld>(
+        &mut self,
+        world: &mut W,
+        fd: Fd,
+        esc_standalone: bool,
+        has_esc_binding: impl Fn(&[u8]) -> bool,
+    ) -> ReadKeyOutcome {
+        if self.available() < 2 {
+            self.consume(1);
+            return ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape));
+        }
+
+        let second = self.peek(1).expect("at least two bytes buffered");
+        if second == b'[' {
+            return self.decode_csi(world, fd);
+        }
+        if second == b'O' {
+            return self.decode_ss3(world, fd);
+        }
+
+        if esc_standalone && !has_esc_binding(&[0x1b, second]) {
+            self.consume(1);
+            return ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape));
+        }
+
+        if second == 0x7f || second == 0x08 {
+            let raw = [0x1b, second];
+            self.consume(2);
+            return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::AltBackspace));
+        }
+
+        let char_len = utf8_char_width(second);
+        if char_len > 1 && self.ensure_bytes(world, fd, 1 + char_len) == FillStatus::Ready {
+            let slice = self.slice(1, 1 + char_len);
+            if let Ok(text) = std::str::from_utf8(slice)
+                && let Some(ch) = text.chars().next()
+            {
+                let raw = self.slice(0, 1 + char_len).to_vec();
+                self.consume(1 + char_len);
+                return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::Alt(ch)));
+            }
+        }
+
+        let raw = [0x1b, second];
+        self.consume(2);
+        let kind = if second.is_ascii_graphic() || second == b' ' {
+            KeyKind::Alt(char::from(second))
+        } else {
+            KeyKind::Sequence
+        };
+        ReadKeyOutcome::Event(KeyEvent::new(&raw, kind))
+    }
+
+    fn decode_csi<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
+        let mut idx = 2usize;
+        loop {
+            match self.ensure_bytes(world, fd, idx + 1) {
+                FillStatus::Ready => {}
+                FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                FillStatus::Eof => {
+                    let raw = self.remaining().to_vec();
+                    self.consume(raw.len());
+                    return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::Sequence));
+                }
+            }
+            let b = self.peek(idx).expect("byte available");
+            idx += 1;
+            if (0x40..=0x7e).contains(&b) || idx >= 32 {
+                break;
+            }
+        }
+        let raw = self.slice(0, idx).to_vec();
+        self.consume(idx);
+
+        if raw.as_slice() == b"\x1b[200~" {
+            return self.decode_bracketed_paste(world, fd);
+        }
+
+        let kind = classify_csi(&raw);
+        ReadKeyOutcome::Event(KeyEvent::new(&raw, kind))
+    }
+
+    fn decode_ss3<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
+        match self.ensure_bytes(world, fd, 3) {
+            FillStatus::Ready => {}
+            FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+            FillStatus::Eof => {
+                let raw = self.remaining().to_vec();
+                self.consume(raw.len());
+                return ReadKeyOutcome::Event(KeyEvent::new(&raw, KeyKind::Sequence));
+            }
+        }
+        let raw = self.slice(0, 3).to_vec();
+        self.consume(3);
+        let kind = match raw[2] {
+            b'A' => KeyKind::Up,
+            b'B' => KeyKind::Down,
+            b'C' => KeyKind::Right,
+            b'D' => KeyKind::Left,
+            b'H' => KeyKind::Home,
+            b'F' => KeyKind::End,
+            _ => KeyKind::Sequence,
+        };
+        ReadKeyOutcome::Event(KeyEvent::new(&raw, kind))
+    }
+
+    fn decode_bracketed_paste<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
+        let mut collected = Vec::new();
+        loop {
+            if let Some(end_idx) = find_subslice(self.remaining(), BRACKETED_PASTE_END) {
+                let remaining_cap = MAX_PASTE_BYTES.saturating_sub(collected.len());
+                let take = end_idx.min(remaining_cap);
+                collected.extend_from_slice(&self.remaining()[..take]);
+                self.consume(end_idx + BRACKETED_PASTE_END.len());
+                break;
+            }
+            let avail = self.available();
+            if avail > BRACKETED_PASTE_END.len() {
+                let flush = avail - (BRACKETED_PASTE_END.len() - 1);
+                let remaining_cap = MAX_PASTE_BYTES.saturating_sub(collected.len());
+                let take = flush.min(remaining_cap);
+                collected.extend_from_slice(&self.remaining()[..take]);
+                self.consume(flush);
+            }
+            match self.read_more(world, fd) {
+                FillStatus::Ready => {}
+                FillStatus::Interrupted => return ReadKeyOutcome::Interrupted,
+                FillStatus::Eof => {
+                    let remaining_cap = MAX_PASTE_BYTES.saturating_sub(collected.len());
+                    let take = self.available().min(remaining_cap);
+                    collected.extend_from_slice(&self.remaining()[..take]);
+                    self.consume(self.available());
+                    break;
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&collected).into_owned();
+        ReadKeyOutcome::Event(KeyEvent::new(&collected, KeyKind::Paste(text)))
+    }
+
+    fn decode_utf8_char<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
+        let first = self.peek(0).expect("at least one byte buffered");
+        let width = utf8_char_width(first);
+        if width == 1 {
+            self.consume(1);
+            return ReadKeyOutcome::Event(KeyEvent::new(
+                &[first],
+                KeyKind::Char(char::from(first)),
+            ));
+        }
+        if self.ensure_bytes(world, fd, width) == FillStatus::Ready {
+            let bytes = self.slice(0, width).to_vec();
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && let Some(ch) = text.chars().next()
+            {
+                self.consume(width);
+                return ReadKeyOutcome::Event(KeyEvent::new(&bytes, KeyKind::Char(ch)));
+            }
+        }
+        self.consume(1);
+        ReadKeyOutcome::Event(KeyEvent::new(&[first], KeyKind::Char('\u{FFFD}')))
+    }
+
+    fn available(&self) -> usize {
+        self.pending.len().saturating_sub(self.pos)
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.pending[self.pos..]
+    }
+
+    fn peek(&self, offset: usize) -> Option<u8> {
+        self.pending.get(self.pos + offset).copied()
+    }
+
+    fn slice(&self, start: usize, end: usize) -> &[u8] {
+        &self.pending[self.pos + start..self.pos + end]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.pending.len());
+        if self.pos == self.pending.len() {
+            self.pending.clear();
+            self.pos = 0;
+        } else if self.pos >= 64 {
+            self.pending.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
+    fn ensure_bytes<W: OsWorld>(&mut self, world: &mut W, fd: Fd, needed: usize) -> FillStatus {
+        while self.available() < needed {
+            match self.read_more(world, fd) {
+                FillStatus::Ready => {}
+                status => return status,
+            }
+        }
+        FillStatus::Ready
+    }
+
+    fn read_more<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> FillStatus {
+        let mut buf = [0u8; 64];
+        loop {
+            match world.read_fd(fd, &mut buf) {
+                Ok(0) => return FillStatus::Eof,
+                Ok(n) => {
+                    self.pending.extend_from_slice(&buf[..n]);
+                    return FillStatus::Ready;
+                }
+                Err(e) if e.is_interrupted() => {
+                    if world.take_pending_signals().contains(SIGINT) {
+                        return FillStatus::Interrupted;
+                    }
+                }
+                Err(_) => return FillStatus::Eof,
+            }
+        }
+    }
+}
+
+fn control_byte_name(byte: u8) -> u8 {
+    match byte {
+        0x00 => b'@',
+        0x01..=0x1a => byte + 0x40,
+        0x1b => b'[',
+        0x1c => b'\\',
+        0x1d => b']',
+        0x1e => b'^',
+        0x1f => b'_',
+        other => other,
+    }
+}
+
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first & 0xe0 == 0xc0 {
+        2
+    } else if first & 0xf0 == 0xe0 {
+        3
+    } else if first & 0xf8 == 0xf0 {
+        4
+    } else {
+        1
+    }
+}
+
+fn classify_csi(raw: &[u8]) -> KeyKind {
+    match raw {
+        b"\x1b[A" => KeyKind::Up,
+        b"\x1b[B" => KeyKind::Down,
+        b"\x1b[C" => KeyKind::Right,
+        b"\x1b[D" => KeyKind::Left,
+        b"\x1b[H" | b"\x1b[1~" | b"\x1b[7~" => KeyKind::Home,
+        b"\x1b[F" | b"\x1b[4~" | b"\x1b[8~" => KeyKind::End,
+        b"\x1b[3~" => KeyKind::Delete,
+        b"\x1b[Z" => KeyKind::Backtab,
+        b"\x1b[1;5C" | b"\x1b[5C" => KeyKind::CtrlRight,
+        b"\x1b[1;5D" | b"\x1b[5D" => KeyKind::CtrlLeft,
+        _ => KeyKind::Sequence,
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}

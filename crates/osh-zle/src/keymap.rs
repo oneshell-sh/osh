@@ -1,0 +1,153 @@
+//! Keymap resolution and widget lookup bridging [`osh_state::KeymapTable`] and
+//! [`osh_state::WidgetTable`] with complete Zsh emacs/vi default bindings.
+
+use osh_core::SmallBytes;
+use osh_state::{ShellState, WidgetKind};
+
+use crate::input::{KeyEvent, KeyKind};
+
+/// Resolves the widget name bound to `event` in `active_keymap`, checking user
+/// `bindkey` definitions in `state.keymaps` first and falling back to Zsh defaults.
+#[must_use]
+pub(crate) fn resolve_widget_name(
+    state: &ShellState,
+    active_keymap: &[u8],
+    event: &KeyEvent,
+) -> Option<SmallBytes> {
+    if matches!(event.kind, KeyKind::Paste(_)) {
+        return Some(SmallBytes::from("bracketed-paste"));
+    }
+
+    if let Some(bound) = state.keymaps.lookup(active_keymap, event.raw.as_bytes()) {
+        return Some(bound.clone());
+    }
+
+    let fallback = match active_keymap {
+        b"viins" => default_viins_widget(&event.kind),
+        b"vicmd" => default_vicmd_widget(&event.kind),
+        _ => default_emacs_widget(&event.kind),
+    };
+    fallback.map(SmallBytes::from)
+}
+
+/// Resolves `widget_name` into a [`WidgetKind`] via `state.widgets`, supporting
+/// dot-prefixed built-in widgets (such as `.self-insert`) and built-ins not seeded
+/// in the lazy default table.
+#[must_use]
+pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> WidgetKind {
+    if let Some(kind) = state.widgets.get(widget_name) {
+        return kind.clone();
+    }
+    let stripped = widget_name.strip_prefix(b".").unwrap_or(widget_name);
+    WidgetKind::Builtin(SmallBytes::from_slice(stripped))
+}
+
+/// Returns `true` when `active_keymap` treats bare `ESC` (`\x1b`) as a standalone
+/// widget trigger (such as `vi-cmd-mode` in `viins`).
+#[must_use]
+pub(crate) fn keymap_uses_standalone_esc(state: &ShellState, active_keymap: &[u8]) -> bool {
+    if let Some(bound) = state.keymaps.lookup(active_keymap, b"\x1b") {
+        return bound.as_bytes() == b"vi-cmd-mode";
+    }
+    active_keymap == b"viins"
+}
+
+fn default_emacs_widget(kind: &KeyKind) -> Option<&'static str> {
+    Some(match kind {
+        KeyKind::Char(_) => "self-insert",
+        KeyKind::Ctrl(b'A') | KeyKind::Home => "beginning-of-line",
+        KeyKind::Ctrl(b'E') | KeyKind::End => "end-of-line",
+        KeyKind::Ctrl(b'F') | KeyKind::Right => "forward-char",
+        KeyKind::Ctrl(b'B') | KeyKind::Left => "backward-char",
+        KeyKind::Ctrl(b'P') | KeyKind::Up => "up-line-or-history",
+        KeyKind::Ctrl(b'N') | KeyKind::Down => "down-line-or-history",
+        KeyKind::Ctrl(b'H') | KeyKind::Backspace => "backward-delete-char",
+        KeyKind::Ctrl(b'D') => "delete-char-or-list",
+        KeyKind::Delete => "delete-char",
+        KeyKind::Ctrl(b'W') | KeyKind::AltBackspace => "backward-kill-word",
+        KeyKind::Alt('d' | 'D') => "kill-word",
+        KeyKind::Alt('f' | 'F') | KeyKind::CtrlRight => "forward-word",
+        KeyKind::Alt('b' | 'B') | KeyKind::CtrlLeft => "backward-word",
+        KeyKind::Alt('<') => "beginning-of-history",
+        KeyKind::Alt('>') => "end-of-history",
+        KeyKind::Ctrl(b'K') => "kill-line",
+        KeyKind::Ctrl(b'U') => "backward-kill-line",
+        KeyKind::Ctrl(b'Y') => "yank",
+        KeyKind::Ctrl(b'T') => "transpose-chars",
+        KeyKind::Ctrl(b'_') => "undo",
+        KeyKind::Ctrl(b'L') => "clear-screen",
+        KeyKind::Ctrl(b'R') => "history-incremental-search-backward",
+        KeyKind::Ctrl(b'S') => "history-incremental-search-forward",
+        KeyKind::Ctrl(b'C' | b'G') => "send-break",
+        KeyKind::Ctrl(b'V') => "quoted-insert",
+        KeyKind::Ctrl(b'I') => "expand-or-complete",
+        KeyKind::Backtab => "reverse-menu-complete",
+        KeyKind::Ctrl(b'M' | b'J') => "accept-line",
+        KeyKind::Escape | KeyKind::Alt(_) | KeyKind::Ctrl(_) | KeyKind::Sequence => {
+            return None;
+        }
+        KeyKind::Paste(_) => "bracketed-paste",
+    })
+}
+
+fn default_viins_widget(kind: &KeyKind) -> Option<&'static str> {
+    Some(match kind {
+        KeyKind::Escape => "vi-cmd-mode",
+        KeyKind::Char(_) => "self-insert",
+        KeyKind::Ctrl(b'M' | b'J') => "accept-line",
+        KeyKind::Backspace | KeyKind::Ctrl(b'H') => "backward-delete-char",
+        KeyKind::Delete => "delete-char",
+        KeyKind::Ctrl(b'D') => "delete-char-or-list",
+        KeyKind::Ctrl(b'W') | KeyKind::AltBackspace => "backward-kill-word",
+        KeyKind::Ctrl(b'U') => "backward-kill-line",
+        KeyKind::Ctrl(b'C' | b'G') => "send-break",
+        KeyKind::Ctrl(b'L') => "clear-screen",
+        KeyKind::Ctrl(b'R') => "history-incremental-search-backward",
+        KeyKind::Ctrl(b'S') => "history-incremental-search-forward",
+        KeyKind::Ctrl(b'V') => "quoted-insert",
+        KeyKind::Ctrl(b'I') => "expand-or-complete",
+        KeyKind::Backtab => "reverse-menu-complete",
+        KeyKind::Up => "up-line-or-history",
+        KeyKind::Down => "down-line-or-history",
+        KeyKind::Left => "backward-char",
+        KeyKind::Right => "forward-char",
+        KeyKind::Home => "beginning-of-line",
+        KeyKind::End => "end-of-line",
+        KeyKind::CtrlLeft => "backward-word",
+        KeyKind::CtrlRight => "forward-word",
+        KeyKind::Alt(_) | KeyKind::Ctrl(_) | KeyKind::Sequence => return None,
+        KeyKind::Paste(_) => "bracketed-paste",
+    })
+}
+
+fn default_vicmd_widget(kind: &KeyKind) -> Option<&'static str> {
+    Some(match kind {
+        KeyKind::Char('i') => "vi-insert",
+        KeyKind::Char('a') => "vi-add-next",
+        KeyKind::Char('A') => "vi-add-eol",
+        KeyKind::Char('I') => "vi-insert-bol",
+        KeyKind::Char('h') | KeyKind::Left | KeyKind::Backspace => "vi-backward-char",
+        KeyKind::Char('l' | ' ') | KeyKind::Right => "vi-forward-char",
+        KeyKind::Char('k') | KeyKind::Up => "up-line-or-history",
+        KeyKind::Char('j') | KeyKind::Down => "down-line-or-history",
+        KeyKind::Char('w') => "vi-forward-word",
+        KeyKind::Char('b') => "vi-backward-word",
+        KeyKind::Char('0' | '^') | KeyKind::Home => "beginning-of-line",
+        KeyKind::Char('$') | KeyKind::End => "end-of-line",
+        KeyKind::Char('x') | KeyKind::Delete => "delete-char",
+        KeyKind::Char('X') => "backward-delete-char",
+        KeyKind::Char('D') => "kill-line",
+        KeyKind::Char('C') => "vi-change-eol",
+        KeyKind::Char('d') => "vi-delete",
+        KeyKind::Char('c') => "vi-change",
+        KeyKind::Char('u') => "undo",
+        KeyKind::Char('p') => "yank",
+        KeyKind::Char('/') => "history-incremental-search-backward",
+        KeyKind::Ctrl(b'R') => "redo",
+        KeyKind::Ctrl(b'M' | b'J') => "accept-line",
+        KeyKind::Ctrl(b'C' | b'G') => "send-break",
+        KeyKind::Ctrl(b'L') => "clear-screen",
+        KeyKind::Ctrl(b'D') => "delete-char-or-list",
+        _ => return None,
+    })
+}

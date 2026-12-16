@@ -1,0 +1,482 @@
+//! Interactive Zsh Line Editor lifecycle, RAII terminal raw-mode guard, and
+//! built-in / user widget dispatch loop.
+
+use osh_core::{Fd, SmallBytes};
+use osh_state::{ShellState, WidgetKind};
+use osh_sys::{OsWorld, SavedTermios};
+
+use crate::ZleHost;
+use crate::buffer::EditBuffer;
+use crate::completion::CompletionSession;
+use crate::history_search::{HistoryNavigator, ISearchState};
+use crate::input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT};
+use crate::keymap::{keymap_uses_standalone_esc, resolve_widget_kind, resolve_widget_name};
+use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
+use crate::sync::{WidgetContext, pull_from_state, push_to_state, read_scalar_bytes};
+
+/// Default fallback prompt when neither `$PROMPT` nor `$PS1` is set.
+const DEFAULT_PROMPT_SPEC: &[u8] = b"%m%# ";
+
+/// Default fallback continuation prompt when neither `$PROMPT2` nor `$PS2` is set.
+const DEFAULT_PS2_SPEC: &[u8] = b"> ";
+
+/// Default fallback terminal width when `term_size` is unavailable.
+const DEFAULT_TERM_COLS: usize = 80;
+
+/// Outcome of one interactive [`ZleEditor::read_line`] invocation.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ReadLineResult {
+    /// User accepted a complete command line (which may be empty on bare Enter).
+    Line(SmallBytes),
+    /// End-of-file (`^D` on an empty line or closed `STDIN`).
+    Eof,
+    /// Interrupted by `^C` or pending `SIGINT`.
+    Interrupted,
+}
+
+/// RAII guard restoring terminal attributes on every exit path (normal return, EOF,
+/// `Ctrl-C`, error, or unwind).
+struct RawModeGuard<'w, W: OsWorld> {
+    world: &'w mut W,
+    fd: Fd,
+    saved: Option<SavedTermios>,
+}
+
+impl<'w, W: OsWorld> RawModeGuard<'w, W> {
+    fn enter(world: &'w mut W, fd: Fd) -> Self {
+        let saved = if world.isatty(fd) {
+            world.raw_mode_enter(fd).ok()
+        } else {
+            None
+        };
+        Self { world, fd, saved }
+    }
+
+    fn restore_now(&mut self) {
+        if let Some(saved) = self.saved.take() {
+            let _ = self.world.raw_mode_restore(self.fd, &saved);
+        }
+    }
+
+    #[inline]
+    fn world(&self) -> &W {
+        self.world
+    }
+
+    #[inline]
+    fn world_mut(&mut self) -> &mut W {
+        self.world
+    }
+}
+
+impl<W: OsWorld> Drop for RawModeGuard<'_, W> {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
+pub(crate) enum LoopAction {
+    Continue,
+    Accept,
+    Eof,
+    Interrupt,
+}
+
+/// Stateful Zsh Line Editor instance with zero global mutable state and zero threads.
+#[derive(Clone, Default, Debug)]
+pub struct ZleEditor {
+    pub(crate) buffer: EditBuffer,
+    decoder: KeyDecoder,
+    renderer: ScreenRenderer,
+    pub(crate) history_nav: HistoryNavigator,
+    pub(crate) isearch: Option<ISearchState>,
+    pub(crate) completion: CompletionSession,
+    active_keymap: SmallBytes,
+    last_widget: SmallBytes,
+    pub(crate) quote_next: bool,
+    pub(crate) pending_vi_op: Option<u8>,
+    output_fd_override: Option<Fd>,
+    prompt_expanded: SmallBytes,
+    rprompt_expanded: SmallBytes,
+    pub(crate) clear_next_frame: bool,
+}
+
+impl ZleEditor {
+    /// Creates a fresh ZLE editor instance.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a ZLE editor writing rendered terminal frames to `fd`.
+    #[must_use]
+    pub fn with_output_fd(fd: Fd) -> Self {
+        Self {
+            output_fd_override: Some(fd),
+            ..Self::default()
+        }
+    }
+
+    /// Overrides the output descriptor used for terminal rendering.
+    pub fn set_output_fd(&mut self, fd: Fd) {
+        self.output_fd_override = Some(fd);
+    }
+
+    /// Borrows the current editing buffer.
+    #[inline]
+    #[must_use]
+    pub fn buffer(&self) -> &EditBuffer {
+        &self.buffer
+    }
+
+    /// Runs one complete interactive line-editing lifecycle until line acceptance,
+    /// EOF (`^D` on empty line), or interruption (`^C` / `SIGINT`).
+    pub fn read_line<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) -> ReadLineResult {
+        self.buffer.reset_for_new_line();
+        self.history_nav.reset();
+        self.isearch = None;
+        self.completion.clear();
+        self.renderer.reset();
+        self.quote_next = false;
+        self.pending_vi_op = None;
+        self.clear_next_frame = false;
+        self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
+        self.last_widget = SmallBytes::empty();
+
+        let out_fd = self
+            .output_fd_override
+            .unwrap_or_else(|| select_output_fd(world));
+
+        // 1. Run `zle-line-init` user hook if registered.
+        self.invoke_lifecycle_widget(b"zle-line-init", state, world, host);
+
+        // 2. Enter raw terminal mode under a strict RAII restore guard.
+        let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN);
+
+        // 3. Expand primary prompt and right prompt.
+        self.expand_primary_prompts(state, raw_guard.world_mut(), host);
+
+        // Run initial `zle-line-pre-redraw` hook and paint initial prompt.
+        self.invoke_lifecycle_widget(b"zle-line-pre-redraw", state, raw_guard.world_mut(), host);
+        self.render_current(raw_guard.world_mut(), out_fd);
+
+        // 4. Main key-reading and widget-dispatch loop.
+        loop {
+            if raw_guard
+                .world_mut()
+                .take_pending_signals()
+                .contains(SIGINT)
+            {
+                return self.finish_interrupted(&mut raw_guard, out_fd);
+            }
+
+            let esc_standalone = keymap_uses_standalone_esc(state, self.active_keymap.as_bytes());
+            let active_km = self.active_keymap.clone();
+            let literal_mode = std::mem::take(&mut self.quote_next);
+            let outcome = if literal_mode {
+                self.decoder.next_literal(raw_guard.world_mut(), Fd::STDIN)
+            } else {
+                self.decoder
+                    .next_event(raw_guard.world_mut(), Fd::STDIN, esc_standalone, |seq| {
+                        state.keymaps.lookup(active_km.as_bytes(), seq).is_some()
+                    })
+            };
+
+            let event = match outcome {
+                ReadKeyOutcome::Interrupted => {
+                    return self.finish_interrupted(&mut raw_guard, out_fd);
+                }
+                ReadKeyOutcome::Eof => {
+                    if self.buffer.is_completely_empty() {
+                        raw_guard.restore_now();
+                        return ReadLineResult::Eof;
+                    }
+                    let line = self.buffer.full_line();
+                    raw_guard.restore_now();
+                    return ReadLineResult::Line(line);
+                }
+                ReadKeyOutcome::Event(ev) => ev,
+            };
+
+            let action = if literal_mode {
+                if let KeyKind::Char(ch) = event.kind {
+                    self.buffer.insert_char(ch);
+                    self.history_nav.reset();
+                }
+                self.last_widget = SmallBytes::from("quoted-insert");
+                LoopAction::Continue
+            } else if self.isearch.is_some() {
+                self.handle_isearch_key(&event, state)
+            } else if let Some(op) = self.pending_vi_op.take() {
+                self.handle_vi_operator(op, &event, state, raw_guard.world_mut(), host)
+            } else {
+                self.dispatch_key(&event, state, raw_guard.world_mut(), host)
+            };
+
+            match action {
+                LoopAction::Continue => {
+                    self.invoke_lifecycle_widget(
+                        b"zle-line-pre-redraw",
+                        state,
+                        raw_guard.world_mut(),
+                        host,
+                    );
+                    self.render_current(raw_guard.world_mut(), out_fd);
+                }
+                LoopAction::Accept => {
+                    let full = self.buffer.full_line();
+                    if !host.is_line_complete(full.as_bytes()) {
+                        self.buffer.commit_line_to_prebuffer();
+                        self.completion.clear();
+                        self.isearch = None;
+                        write_all_fd(raw_guard.world_mut(), out_fd, b"\r\n");
+                        self.renderer.reset();
+                        self.expand_continuation_prompt(state, raw_guard.world_mut(), host);
+                        self.invoke_lifecycle_widget(
+                            b"zle-line-pre-redraw",
+                            state,
+                            raw_guard.world_mut(),
+                            host,
+                        );
+                        self.render_current(raw_guard.world_mut(), out_fd);
+                        continue;
+                    }
+                    if !self.buffer.postdisplay().is_empty() {
+                        self.buffer.clear_postdisplay();
+                        self.render_current(raw_guard.world_mut(), out_fd);
+                    }
+                    self.invoke_lifecycle_widget(
+                        b"zle-line-finish",
+                        state,
+                        raw_guard.world_mut(),
+                        host,
+                    );
+                    let final_line = self.buffer.full_line();
+                    raw_guard.restore_now();
+                    write_all_fd(raw_guard.world_mut(), out_fd, b"\r\n");
+                    record_history(state, raw_guard.world(), &final_line);
+                    return ReadLineResult::Line(final_line);
+                }
+                LoopAction::Eof => {
+                    raw_guard.restore_now();
+                    return ReadLineResult::Eof;
+                }
+                LoopAction::Interrupt => {
+                    return self.finish_interrupted(&mut raw_guard, out_fd);
+                }
+            }
+        }
+    }
+
+    fn finish_interrupted<W: OsWorld>(
+        &mut self,
+        raw_guard: &mut RawModeGuard<'_, W>,
+        out_fd: Fd,
+    ) -> ReadLineResult {
+        self.buffer.clear_postdisplay();
+        self.isearch = None;
+        self.completion.clear();
+        raw_guard.restore_now();
+        write_all_fd(raw_guard.world_mut(), out_fd, b"^C\r\n");
+        ReadLineResult::Interrupted
+    }
+
+    fn dispatch_key<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        event: &KeyEvent,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) -> LoopAction {
+        let Some(widget_name) = resolve_widget_name(state, self.active_keymap.as_bytes(), event)
+        else {
+            return LoopAction::Continue;
+        };
+
+        let is_completion_widget = matches!(
+            widget_name.as_bytes(),
+            b"expand-or-complete"
+                | b"complete-word"
+                | b"menu-complete"
+                | b"reverse-menu-complete"
+                | b"list-choices"
+        );
+        if !is_completion_widget {
+            self.completion.clear();
+        }
+
+        let kind = resolve_widget_kind(state, widget_name.as_bytes());
+        let action = match kind {
+            WidgetKind::User(func_name) => {
+                self.invoke_user_widget(
+                    widget_name.as_bytes(),
+                    func_name.as_bytes(),
+                    event.raw.as_bytes(),
+                    state,
+                    world,
+                    host,
+                );
+                LoopAction::Continue
+            }
+            WidgetKind::Completion { name, .. } => {
+                self.invoke_user_widget(
+                    widget_name.as_bytes(),
+                    name.as_bytes(),
+                    event.raw.as_bytes(),
+                    state,
+                    world,
+                    host,
+                );
+                LoopAction::Continue
+            }
+            WidgetKind::Builtin(builtin_name) => {
+                self.run_builtin_widget(builtin_name.as_bytes(), event, state, world, host)
+            }
+        };
+
+        self.last_widget = widget_name;
+        action
+    }
+
+    pub(crate) fn switch_keymap<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        target: &[u8],
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        if self.active_keymap.as_bytes() == target {
+            return;
+        }
+        self.active_keymap = SmallBytes::from_slice(target);
+        self.invoke_lifecycle_widget(b"zle-keymap-select", state, world, host);
+    }
+
+    fn invoke_lifecycle_widget<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        widget_name: &[u8],
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let Some(WidgetKind::User(func_name)) = state.widgets.get(widget_name).cloned() else {
+            return;
+        };
+        self.invoke_user_widget(widget_name, func_name.as_bytes(), b"", state, world, host);
+    }
+
+    fn invoke_user_widget<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        widget_name: &[u8],
+        func_name: &[u8],
+        keys: &[u8],
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let ctx = WidgetContext {
+            widget: widget_name,
+            last_widget: self.last_widget.as_bytes(),
+            keys,
+            keymap: self.active_keymap.as_bytes(),
+        };
+        let snap = push_to_state(&self.buffer, &ctx, state);
+        let _ = host.invoke_widget_fn(state, world, func_name, &[]);
+        pull_from_state(&mut self.buffer, &snap, state);
+    }
+
+    pub(crate) fn expand_primary_prompts<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let prompt_spec = read_scalar_bytes(state, "PROMPT")
+            .or_else(|| read_scalar_bytes(state, "PS1"))
+            .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PROMPT_SPEC));
+        self.prompt_expanded = host.expand_prompt(state, world, prompt_spec.as_bytes());
+
+        let rprompt_spec = read_scalar_bytes(state, "RPROMPT")
+            .or_else(|| read_scalar_bytes(state, "RPS1"))
+            .unwrap_or_else(SmallBytes::empty);
+        self.rprompt_expanded = if rprompt_spec.is_empty() {
+            SmallBytes::empty()
+        } else {
+            host.expand_prompt(state, world, rprompt_spec.as_bytes())
+        };
+    }
+
+    fn expand_continuation_prompt<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let ps2_spec = read_scalar_bytes(state, "PROMPT2")
+            .or_else(|| read_scalar_bytes(state, "PS2"))
+            .unwrap_or_else(|| SmallBytes::from_slice(DEFAULT_PS2_SPEC));
+        self.prompt_expanded = host.expand_prompt(state, world, ps2_spec.as_bytes());
+        self.rprompt_expanded = SmallBytes::empty();
+    }
+
+    fn render_current<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd) {
+        let term_cols = world
+            .term_size(out_fd)
+            .or_else(|| world.term_size(Fd::STDIN))
+            .map_or(DEFAULT_TERM_COLS, |(cols, _)| usize::from(cols.max(1)));
+        let status = self.isearch.as_ref().map(ISearchState::status_line);
+        let menu_rows = self.completion.render_rows(term_cols);
+        let clear_screen = std::mem::take(&mut self.clear_next_frame);
+
+        let frame = RenderFrame {
+            prompt: self.prompt_expanded.as_bytes(),
+            rprompt: self.rprompt_expanded.as_bytes(),
+            predisplay: self.buffer.predisplay(),
+            buffer: self.buffer.text(),
+            cursor_byte: self.buffer.cursor_byte(),
+            postdisplay: self.buffer.postdisplay(),
+            region_highlight: self.buffer.region_highlight(),
+            status_line: status.as_deref(),
+            menu_rows: &menu_rows,
+            term_cols,
+            clear_screen,
+        };
+        self.renderer.render(world, out_fd, &frame);
+    }
+}
+
+fn select_output_fd<W: OsWorld>(world: &W) -> Fd {
+    if world.isatty(Fd::STDERR) {
+        Fd::STDERR
+    } else if world.isatty(Fd::STDOUT) {
+        Fd::STDOUT
+    } else {
+        Fd::STDERR
+    }
+}
+
+fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line: &SmallBytes) {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
+        return;
+    }
+    if state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
+        && state
+            .history
+            .entries()
+            .last()
+            .is_some_and(|last| last.command == *line)
+    {
+        return;
+    }
+    let timestamp = world.realtime_now().0;
+    state.history.push(timestamp, line.clone());
+}

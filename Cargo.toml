@@ -12,6 +12,7 @@ members = [
     "crates/osh-parse-zsh",
     "crates/osh-vm",
     "crates/osh-builtins",
+    "crates/osh-zle",
     "crates/osh",
 ]
 

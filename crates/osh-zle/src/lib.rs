@@ -1,0 +1,110 @@
+#![forbid(unsafe_code)]
+
+//! Clean, modular Zsh Line Editor (ZLE) crate for `osh`.
+//!
+//! Interacts with the terminal strictly through [`osh_sys::OsWorld`] and decouples
+//! prompt expansion, hooks, user widgets, completion, and line-completeness checks
+//! via [`ZleHost`] so `osh-zle` stays free of circular crate dependencies and
+//! runs deterministically against [`osh_sys::MockWorld`].
+//!
+//! # Examples
+//!
+//! ```
+//! use osh_core::{DialectId, Fd, SmallBytes};
+//! use osh_state::ShellState;
+//! use osh_sys::MockWorld;
+//! use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
+//!
+//! struct SimpleHost;
+//! impl ZleHost<MockWorld> for SimpleHost {
+//!     fn expand_prompt(&mut self, _: &mut ShellState, _: &mut MockWorld, _: &[u8]) -> SmallBytes {
+//!         SmallBytes::from("$ ")
+//!     }
+//!     fn run_hook_list(&mut self, _: &mut ShellState, _: &mut MockWorld, _: &[u8], _: &[SmallBytes]) {}
+//!     fn invoke_widget_fn(&mut self, _: &mut ShellState, _: &mut MockWorld, _: &[u8], _: &[SmallBytes]) -> i32 {
+//!         0
+//!     }
+//! }
+//!
+//! let mut state = ShellState::new(DialectId::Zsh, true);
+//! let mut world = MockWorld::new();
+//! world.set_tty(Fd::STDIN, "/dev/pts/0");
+//! world.set_stdin(b"echo hello\r");
+//! let mut editor = ZleEditor::new();
+//! let mut host = SimpleHost;
+//! assert_eq!(
+//!     editor.read_line(&mut state, &mut world, &mut host),
+//!     ReadLineResult::Line(SmallBytes::from("echo hello"))
+//! );
+//! assert!(!world.is_raw_mode(Fd::STDIN));
+//! ```
+
+pub mod buffer;
+pub mod completion;
+pub mod editor;
+pub mod history_search;
+pub mod input;
+pub mod keymap;
+pub mod render;
+mod sync;
+mod widgets;
+
+#[cfg(test)]
+mod tests;
+
+use osh_core::SmallBytes;
+use osh_state::ShellState;
+use osh_sys::OsWorld;
+
+pub use buffer::{DEFAULT_WORDCHARS, EditBuffer};
+pub use completion::{CompletionItem, default_complete_word};
+pub use editor::{ReadLineResult, ZleEditor};
+pub use history_search::SearchDirection;
+pub use input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome};
+pub use render::{Color, HighlightSpan, HighlightStyle, parse_region_highlight, visible_width};
+
+/// Host seam implemented by the shell driver (`osh::ShellSession`) to connect
+/// [`ZleEditor`] to prompt expansion, shell hooks, user widgets, completion, and
+/// multiline syntax checks.
+pub trait ZleHost<W: OsWorld> {
+    /// Expands a Zsh prompt specification (`PROMPT`, `PS1`, `RPROMPT`, `PS2`).
+    fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes;
+
+    /// Runs a Zsh hook list (`precmd`, `preexec`, `chpwd`) with optional arguments.
+    fn run_hook_list(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        hook_name: &[u8],
+        args: &[SmallBytes],
+    );
+
+    /// Invokes a user-defined ZLE widget shell function (for example
+    /// `_zsh_highlight_zle_line_pre_redraw` or `_zsh_autosuggest_fetch`) and returns
+    /// its integer exit status.
+    fn invoke_widget_fn(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        fn_name: &[u8],
+        args: &[SmallBytes],
+    ) -> i32;
+
+    /// Computes word completions at byte offset `cursor` in `line`.
+    fn complete_word(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        line: &[u8],
+        cursor: usize,
+    ) -> Vec<CompletionItem> {
+        default_complete_word(state, world, line, cursor)
+    }
+
+    /// Returns `true` when `line` is syntactically complete and ready to execute, or
+    /// `false` when multiline continuation (`PS2` / `PREBUFFER`) is required.
+    fn is_line_complete(&self, line: &[u8]) -> bool {
+        let _ = line;
+        true
+    }
+}
