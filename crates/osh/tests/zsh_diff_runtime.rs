@@ -555,10 +555,13 @@ fn diff_runtime_15_builtins_and_noclobber() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: TRAPEXIT function hook in crates/osh/src/session.rs (deferred until p4-wire merge)"]
-fn known_gap_trapexit() {
+fn gap_trapexit_and_whole_replace() {
     assert_single_parity(
         "gap_trapexit_fn",
         "TRAPEXIT() { print from_trapexit; }; print main",
+    );
+    assert_single_parity(
+        "gap_colon_slash_whole_replace",
+        r#"a=(. /home/xus/.oh-my-zsh /usr/share); b=(${a:/.}); c=("${(@)a:/.}"); d=(${a:/./Z}); print -r -- "${#b}:${(j:|:)b}|${#c}:${(j:|:)c}|${#d}:${(j:|:)d}""#,
     );
 }

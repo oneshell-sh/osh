@@ -16,7 +16,8 @@ use crate::expand::lazy_params::{
 };
 use crate::expand::modifiers::{apply_case_mod, apply_zsh_modifiers};
 use crate::expand::subscript::{
-    apply_array_filter, expand_assoc_key_word, param_val_len, try_apply_pattern_subscript,
+    apply_array_filter, expand_assoc_key_word, param_val_len, resolve_pos,
+    resolve_slice_end_inclusive, resolve_slice_start, try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, apply_zsh_flags, count_words_bytes};
 use crate::expand::{
@@ -577,6 +578,17 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     nocase: ctx.state.policy.glob_nocase,
                 },
             );
+            if matches!(mode, osh_hir::ReplaceMode::Whole)
+                && rep_bytes.is_empty()
+                && let ParamVal::Array(elems) = val
+            {
+                return Ok(ParamVal::Array(
+                    elems
+                        .into_iter()
+                        .filter(|s| !pat.is_match(s.as_bytes()))
+                        .collect(),
+                ));
+            }
             Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), *mode)))
         }
         ParamOp::CaseMod { mode, .. } => Ok(val.map_strings(|s| apply_case_mod(s, *mode))),
@@ -682,53 +694,6 @@ fn slice_param_val(val: ParamVal, start: i64, end: Option<i64>, base: ArrayBase)
             }
         }
         ParamVal::Assoc(_) => ParamVal::Array(Vec::new()),
-    }
-}
-
-fn resolve_pos(idx: i64, len: usize, base: ArrayBase) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).ok()?;
-        len.checked_sub(dist)
-    } else {
-        let pos = match base {
-            ArrayBase::ZeroBased => usize::try_from(idx).ok()?,
-            ArrayBase::OneBased => {
-                if idx == 0 {
-                    return None;
-                }
-                usize::try_from(idx - 1).ok()?
-            }
-        };
-        (pos < len).then_some(pos)
-    }
-}
-
-fn resolve_slice_start(idx: i64, len: usize, base: ArrayBase) -> usize {
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len);
-        len.saturating_sub(dist)
-    } else {
-        match base {
-            ArrayBase::ZeroBased => usize::try_from(idx).unwrap_or(len).min(len),
-            ArrayBase::OneBased => usize::try_from(idx.saturating_sub(1)).unwrap_or(0).min(len),
-        }
-    }
-}
-
-fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
-        len.saturating_add(1).saturating_sub(dist).min(len)
-    } else {
-        match base {
-            ArrayBase::ZeroBased => usize::try_from(idx.saturating_add(1))
-                .unwrap_or(len)
-                .min(len),
-            ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0).min(len),
-        }
     }
 }
 

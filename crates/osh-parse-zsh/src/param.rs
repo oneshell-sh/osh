@@ -507,11 +507,11 @@ fn parse_param_op(
     }
     if let Some(after) = rest.strip_prefix(b"://") {
         zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from("://")));
-        return parse_replace_op(ReplaceMode::All, after, in_double, span, ctx);
+        return parse_replace_op(ReplaceMode::Whole, after, in_double, span, ctx);
     }
     if let Some(after) = rest.strip_prefix(b":/") {
         zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":/")));
-        return parse_replace_op(ReplaceMode::First, after, in_double, span, ctx);
+        return parse_replace_op(ReplaceMode::Whole, after, in_double, span, ctx);
     }
     if let Some(after) = rest.strip_prefix(b":|") {
         zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":|")));

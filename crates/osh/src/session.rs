@@ -532,6 +532,19 @@ impl<W: OsWorld> ShellSession<W> {
             }
         }
         let dialect = self.state.policy.dialect;
+        if let Some(sym) = self.state.interner.lookup(b"TRAPEXIT")
+            && self.state.functions.contains(sym)
+        {
+            let res = self
+                .host
+                .eval_bytes(&mut self.state, &mut self.world, dialect, b"TRAPEXIT");
+            if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
+                res
+            {
+                self.state.last_status = explicit;
+                return explicit;
+            }
+        }
         if let Some(sym) = self.state.interner.lookup(b"zshexit")
             && self.state.functions.contains(sym)
         {

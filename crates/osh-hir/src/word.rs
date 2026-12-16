@@ -340,6 +340,7 @@ pub enum ReplaceMode {
     All,
     Prefix,
     Suffix,
+    Whole,
 }
 
 /// Case-modification operator (`^`, `^^`, `,`, `,,`, `~`, `~~`).

@@ -156,6 +156,13 @@ impl Pattern {
     /// Performs shell parameter substitution (`${var/pat/rep}`, `//`, `/#`, `/%`).
     #[must_use]
     pub fn replace(&self, text: &[u8], replacement: &[u8], mode: ReplaceMode) -> SmallBytes {
+        if matches!(mode, ReplaceMode::Whole) {
+            return if self.is_match(text) {
+                SmallBytes::from_slice(replacement)
+            } else {
+                SmallBytes::from_slice(text)
+            };
+        }
         match self {
             Self::Literal(lit) => replace_literal(text, lit.as_bytes(), replacement, mode),
             Self::PrefixWildcard { suffix } => {
@@ -214,6 +221,13 @@ impl GlobProgram {
 
     fn replace(&self, text: &[u8], replacement: &[u8], mode: ReplaceMode) -> SmallBytes {
         match mode {
+            ReplaceMode::Whole => {
+                if self.is_match(text) {
+                    SmallBytes::from_slice(replacement)
+                } else {
+                    SmallBytes::from_slice(text)
+                }
+            }
             ReplaceMode::Prefix => match self.find_prefix_end(text, true) {
                 Some(end) => splice_once(b"", replacement, &text[end..]),
                 None => SmallBytes::from_slice(text),
@@ -268,6 +282,13 @@ impl GlobProgram {
 
 fn replace_literal(text: &[u8], lit: &[u8], rep: &[u8], mode: ReplaceMode) -> SmallBytes {
     match mode {
+        ReplaceMode::Whole => {
+            if text == lit {
+                SmallBytes::from_slice(rep)
+            } else {
+                SmallBytes::from_slice(text)
+            }
+        }
         ReplaceMode::Prefix => match text.strip_prefix(lit) {
             Some(rest) => splice_once(b"", rep, rest),
             None => SmallBytes::from_slice(text),
@@ -329,7 +350,7 @@ fn replace_prefix_wildcard(
         return SmallBytes::from_slice(rep);
     }
     match mode {
-        ReplaceMode::Suffix => {
+        ReplaceMode::Suffix | ReplaceMode::Whole => {
             if text.ends_with(suffix) {
                 SmallBytes::from_slice(rep)
             } else {
@@ -355,7 +376,7 @@ fn replace_suffix_wildcard(
         return SmallBytes::from_slice(rep);
     }
     match mode {
-        ReplaceMode::Prefix => {
+        ReplaceMode::Prefix | ReplaceMode::Whole => {
             if text.starts_with(prefix) {
                 SmallBytes::from_slice(rep)
             } else {

@@ -566,3 +566,50 @@ pub(super) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(filtered)
     }
 }
+
+pub(super) fn resolve_pos(idx: i64, len: usize, base: ArrayBase) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).ok()?;
+        len.checked_sub(dist)
+    } else {
+        let pos = match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).ok()?,
+            ArrayBase::OneBased => {
+                if idx == 0 {
+                    return None;
+                }
+                usize::try_from(idx - 1).ok()?
+            }
+        };
+        (pos < len).then_some(pos)
+    }
+}
+
+pub(super) fn resolve_slice_start(idx: i64, len: usize, base: ArrayBase) -> usize {
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len);
+        len.saturating_sub(dist)
+    } else {
+        match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).unwrap_or(len).min(len),
+            ArrayBase::OneBased => usize::try_from(idx.saturating_sub(1)).unwrap_or(0).min(len),
+        }
+    }
+}
+
+pub(super) fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
+        len.saturating_add(1).saturating_sub(dist).min(len)
+    } else {
+        match base {
+            ArrayBase::ZeroBased => usize::try_from(idx.saturating_add(1))
+                .unwrap_or(len)
+                .min(len),
+            ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0).min(len),
+        }
+    }
+}
