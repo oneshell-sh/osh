@@ -1,0 +1,530 @@
+//! Job control, signal, `autoload`, and `zmodload` builtins.
+
+use osh_core::{ExitStatus, Fd, JobId, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_state::{JobState, ModuleState, ShellState};
+use osh_sys::{KillTarget, OpenFlags, OsWorld, WaitOpts, WaitStatus};
+use osh_vm::{EvalHost, VmError};
+
+use crate::util::{
+    SIGNALS, get_var_scalar, parse_int_arg, parse_signal, signal_name, write_all_fd, write_stderr,
+};
+
+/// Sorted table of all standard Zsh 5.9.2 modules recognized by `zmodload`.
+pub(crate) const KNOWN_ZSH_MODULES: &[&[u8]] = &[
+    b"zsh/attr",
+    b"zsh/cap",
+    b"zsh/clone",
+    b"zsh/compctl",
+    b"zsh/complete",
+    b"zsh/complist",
+    b"zsh/computil",
+    b"zsh/curses",
+    b"zsh/datetime",
+    b"zsh/db/gdbm",
+    b"zsh/deltochar",
+    b"zsh/example",
+    b"zsh/files",
+    b"zsh/langinfo",
+    b"zsh/main",
+    b"zsh/mapfile",
+    b"zsh/mathfunc",
+    b"zsh/nearcolor",
+    b"zsh/net/socket",
+    b"zsh/net/tcp",
+    b"zsh/newuser",
+    b"zsh/param/private",
+    b"zsh/parameter",
+    b"zsh/pcre",
+    b"zsh/regex",
+    b"zsh/rlimits",
+    b"zsh/sched",
+    b"zsh/stat",
+    b"zsh/system",
+    b"zsh/termcap",
+    b"zsh/terminfo",
+    b"zsh/watch",
+    b"zsh/zftp",
+    b"zsh/zle",
+    b"zsh/zleparameter",
+    b"zsh/zprof",
+    b"zsh/zpty",
+    b"zsh/zselect",
+    b"zsh/zutil",
+];
+
+/// `jobs [-lp]`
+pub(crate) fn builtin_jobs<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut pids_only = false;
+    let mut long_fmt = false;
+    for a in args {
+        match a.as_bytes() {
+            b"-p" => pids_only = true,
+            b"-l" => long_fmt = true,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (&id, entry) in state.jobs.iter() {
+        if pids_only {
+            out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
+            continue;
+        }
+        let marker = if state.jobs.current() == Some(id) {
+            '+'
+        } else if state.jobs.previous() == Some(id) {
+            '-'
+        } else {
+            ' '
+        };
+        let state_str = match entry.state {
+            JobState::Running => "running",
+            JobState::Stopped(_) => "suspended",
+            JobState::Done(_) => "done",
+        };
+        let line = if long_fmt {
+            format!(
+                "[{}]  {marker} {} {state_str}  {}\n",
+                id.0,
+                entry.pgid.0,
+                String::from_utf8_lossy(entry.command.as_bytes())
+            )
+        } else {
+            format!(
+                "[{}]  {marker} {state_str}  {}\n",
+                id.0,
+                String::from_utf8_lossy(entry.command.as_bytes())
+            )
+        };
+        out.extend_from_slice(line.as_bytes());
+    }
+    write_all_fd(world, Fd::STDOUT, &out)?;
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `wait [pid | %job ...]`
+pub(crate) fn builtin_wait<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    if args.is_empty() {
+        let pids: Vec<(JobId, Vec<Pid>)> = state
+            .jobs
+            .iter()
+            .filter(|(_, e)| matches!(e.state, JobState::Running))
+            .map(|(&id, e)| (id, e.pids.clone()))
+            .collect();
+        for (id, jpids) in pids {
+            let mut last = ExitStatus::SUCCESS;
+            for pid in jpids {
+                last = wait_one(world, pid);
+            }
+            state.jobs.update_state(id, JobState::Done(last));
+        }
+        let _ = state.jobs.reap_done();
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut last_status = ExitStatus::SUCCESS;
+    for arg in args {
+        let s = String::from_utf8_lossy(arg.as_bytes());
+        if let Some(job_spec) = s.strip_prefix('%') {
+            let jid = if job_spec.is_empty() || job_spec == "+" || job_spec == "%" {
+                state.jobs.current()
+            } else if job_spec == "-" {
+                state.jobs.previous()
+            } else {
+                job_spec.parse::<u32>().ok().map(JobId)
+            };
+            let Some(id) = jid else {
+                return Ok(ExitStatus::NOT_FOUND);
+            };
+            let Some(entry) = state.jobs.get(id).cloned() else {
+                return Ok(ExitStatus::NOT_FOUND);
+            };
+            for pid in entry.pids {
+                last_status = wait_one(world, pid);
+            }
+            state.jobs.update_state(id, JobState::Done(last_status));
+            state.jobs.remove(id);
+        } else if let Some(pid_num) =
+            parse_int_arg(arg.as_bytes()).and_then(|n| i32::try_from(n).ok())
+        {
+            let pid = Pid(pid_num);
+            last_status = wait_one(world, pid);
+            if let Some(id) = state.jobs.find_by_pid(pid).map(|e| e.id) {
+                state.jobs.update_state(id, JobState::Done(last_status));
+                state.jobs.remove(id);
+            }
+        } else {
+            write_stderr(world, "wait", &format!("invalid pid: {s}"));
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+    Ok(last_status)
+}
+
+fn wait_one<W: OsWorld>(world: &mut W, pid: Pid) -> ExitStatus {
+    loop {
+        match world.wait_pid(pid, WaitOpts::default()) {
+            Ok(WaitStatus::Exited(st)) => return st,
+            Ok(WaitStatus::Signaled(sig)) => return ExitStatus::from_signal(sig),
+            Ok(WaitStatus::Stopped(sig)) => return ExitStatus::from_signal(sig),
+            Ok(WaitStatus::Running) => continue,
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => return ExitStatus::NOT_FOUND,
+        }
+    }
+}
+
+/// `kill [-s sig | -SIG | -l [sig]] pid ...`
+pub(crate) fn builtin_kill<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    if args.is_empty() {
+        write_stderr(world, "kill", "not enough arguments");
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    if args[0].as_bytes() == b"-l" {
+        if let Some(spec) = args.get(1) {
+            let s = String::from_utf8_lossy(spec.as_bytes());
+            if let Ok(num) = s.parse::<i32>() {
+                let sig_num = if num > 128 { num - 128 } else { num };
+                if let Some(name) = signal_name(Signal(sig_num)) {
+                    write_all_fd(world, Fd::STDOUT, format!("{name}\n").as_bytes())?;
+                    return Ok(ExitStatus::SUCCESS);
+                }
+                return Ok(ExitStatus::FAILURE);
+            }
+            if let Some(sig) = parse_signal(&s) {
+                write_all_fd(world, Fd::STDOUT, format!("{}\n", sig.0).as_bytes())?;
+                return Ok(ExitStatus::SUCCESS);
+            }
+            return Ok(ExitStatus::FAILURE);
+        }
+        let line: Vec<&str> = SIGNALS.iter().map(|&(_, n)| n).collect();
+        let mut out = line.join(" ");
+        out.push('\n');
+        write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut sig = Signal(15); // SIGTERM
+    let mut idx = 0usize;
+    if let Some(first) = args.first() {
+        let b = first.as_bytes();
+        if b == b"-s" {
+            idx += 1;
+            let Some(spec) = args.get(idx) else {
+                write_stderr(world, "kill", "option requires an argument: -s");
+                return Ok(ExitStatus::FAILURE);
+            };
+            let Some(parsed) = parse_signal(&String::from_utf8_lossy(spec.as_bytes())) else {
+                write_stderr(world, "kill", "unknown signal");
+                return Ok(ExitStatus::FAILURE);
+            };
+            sig = parsed;
+            idx += 1;
+        } else if b == b"--" {
+            idx += 1;
+        } else if b.len() >= 2
+            && b[0] == b'-'
+            && let Some(parsed) = parse_signal(&String::from_utf8_lossy(&b[1..]))
+        {
+            sig = parsed;
+            idx += 1;
+        }
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    for arg in &args[idx..] {
+        let s = String::from_utf8_lossy(arg.as_bytes());
+        let target = if let Some(job_spec) = s.strip_prefix('%') {
+            let jid = if job_spec.is_empty() || job_spec == "+" {
+                state.jobs.current()
+            } else {
+                job_spec.parse::<u32>().ok().map(JobId)
+            };
+            match jid.and_then(|id| state.jobs.get(id)) {
+                Some(entry) => KillTarget::Pgid(entry.pgid),
+                None => {
+                    write_stderr(world, "kill", &format!("no such job: {s}"));
+                    status = ExitStatus::FAILURE;
+                    continue;
+                }
+            }
+        } else if let Some(n) = parse_int_arg(arg.as_bytes()).and_then(|v| i32::try_from(v).ok()) {
+            if n < 0 {
+                KillTarget::Pgid(Pgid(-n))
+            } else {
+                KillTarget::Pid(Pid(n))
+            }
+        } else {
+            write_stderr(world, "kill", &format!("illegal pid: {s}"));
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if let Err(err) = world.send_signal(target, sig) {
+            write_stderr(world, "kill", &err.to_string());
+            status = ExitStatus::FAILURE;
+        }
+    }
+    Ok(status)
+}
+
+/// `autoload [-UzXk] [func ...]`
+pub(crate) fn builtin_autoload<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut load_now = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
+            break;
+        }
+        for &c in &b[1..] {
+            if c == b'X' {
+                load_now = true;
+            }
+        }
+        idx += 1;
+    }
+
+    let search_dirs = collect_fpath(state);
+    for name in &args[idx..] {
+        if let Some(body) = find_fpath_file(world, &search_dirs, name.as_bytes()) {
+            let mut def = Vec::with_capacity(name.len() + body.len() + 16);
+            def.extend_from_slice(name.as_bytes());
+            def.extend_from_slice(b" () {\n");
+            def.extend_from_slice(&body);
+            def.extend_from_slice(b"\n}\n");
+            let dialect = state.policy.dialect;
+            let _ = host.eval_bytes(state, world, dialect, &def)?;
+            if load_now {
+                let _ = host.eval_bytes(state, world, dialect, name.as_bytes())?;
+            }
+        } else if load_now {
+            write_stderr(
+                world,
+                "autoload",
+                &format!(
+                    "function definition file not found: {}",
+                    String::from_utf8_lossy(name.as_bytes())
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn collect_fpath(state: &ShellState) -> Vec<SmallBytes> {
+    if !state.fpath.is_empty() {
+        return state.fpath.clone();
+    }
+    if let Some(sym) = state.interner.lookup(b"fpath")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        return val.as_slice_elements();
+    }
+    if let Some(fp) = get_var_scalar(state, b"FPATH") {
+        return fp
+            .as_bytes()
+            .split(|&b| b == b':')
+            .filter(|d| !d.is_empty())
+            .map(SmallBytes::from_slice)
+            .collect();
+    }
+    Vec::new()
+}
+
+fn find_fpath_file<W: OsWorld>(world: &mut W, dirs: &[SmallBytes], name: &[u8]) -> Option<Vec<u8>> {
+    for dir in dirs {
+        let mut path = dir.as_bytes().to_vec();
+        if !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        let Ok(nfb) = NulFreeBytes::new(path) else {
+            continue;
+        };
+        let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
+            continue;
+        };
+        let mut content = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match world.read_fd(fd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => content.extend_from_slice(&buf[..n]),
+                Err(e) if e.is_interrupted() => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = world.close_fd(fd);
+        return Some(content);
+    }
+    None
+}
+
+/// `zmodload [-eiuFaL] [module [feature ...]]`
+pub(crate) fn builtin_zmodload<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut query_loaded = false;
+    let mut ignore_loaded = false;
+    let mut unload = false;
+    let mut feature_mode = false;
+    let mut autoload_mode = false;
+    let mut list_commands = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'e' => query_loaded = true,
+                b'i' => ignore_loaded = true,
+                b'u' => unload = true,
+                b'F' => feature_mode = true,
+                b'a' => autoload_mode = true,
+                b'L' => list_commands = true,
+                b'b' | b'c' | b'p' | b'f' | b'd' | b'l' | b'A' => {}
+                _ => {
+                    write_stderr(
+                        world,
+                        "zmodload",
+                        &format!("bad option: {}", String::from_utf8_lossy(b)),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let rest = &args[idx..];
+    if rest.is_empty() {
+        let mut loaded: Vec<&[u8]> = state
+            .modules
+            .iter()
+            .filter_map(|(name, &st)| (st == ModuleState::Loaded).then_some(name.as_bytes()))
+            .collect();
+        loaded.sort_unstable();
+        let mut out = Vec::new();
+        for m in loaded {
+            if list_commands {
+                out.extend_from_slice(b"zmodload ");
+            }
+            out.extend_from_slice(m);
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if query_loaded {
+        for m in rest {
+            let canon = canonicalize_module_name(m.as_bytes());
+            if !state.modules.is_loaded(canon.as_bytes()) {
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if unload {
+        let mut status = ExitStatus::SUCCESS;
+        for m in rest {
+            let canon = canonicalize_module_name(m.as_bytes());
+            if state.modules.unload(canon.as_bytes()).is_none() && !ignore_loaded {
+                status = ExitStatus::FAILURE;
+            }
+        }
+        return Ok(status);
+    }
+
+    if feature_mode {
+        let mod_name = canonicalize_module_name(rest[0].as_bytes());
+        if !is_known_zsh_module(mod_name.as_bytes()) {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!(
+                    "no such module: {}",
+                    String::from_utf8_lossy(rest[0].as_bytes())
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        state.modules.load(mod_name);
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    for m in rest {
+        let canon = canonicalize_module_name(m.as_bytes());
+        if !is_known_zsh_module(canon.as_bytes()) {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+        if autoload_mode {
+            state.modules.autoload(canon);
+        } else {
+            let _ = ignore_loaded;
+            state.modules.load(canon);
+        }
+    }
+    Ok(status)
+}
+
+fn canonicalize_module_name(raw: &[u8]) -> SmallBytes {
+    if raw.contains(&b'/') {
+        SmallBytes::from_slice(raw)
+    } else {
+        let mut full = Vec::with_capacity(4 + raw.len());
+        full.extend_from_slice(b"zsh/");
+        full.extend_from_slice(raw);
+        SmallBytes::from(full)
+    }
+}
+
+/// Returns `true` when `name` is a recognized Zsh 5.9.2 module.
+#[must_use]
+pub(crate) fn is_known_zsh_module(name: &[u8]) -> bool {
+    KNOWN_ZSH_MODULES.binary_search(&name).is_ok()
+}

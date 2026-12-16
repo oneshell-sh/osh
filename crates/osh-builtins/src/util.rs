@@ -1,0 +1,429 @@
+//! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
+
+use osh_core::{Fd, NulFreeBytes, Signal, SmallBytes};
+use osh_state::ShellState;
+use osh_sys::{OsWorld, SysError};
+
+/// Writes every byte in `buf` to `fd`, retrying on `EINTR`.
+pub(crate) fn write_all_fd<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
+    mut buf: &[u8],
+) -> Result<(), SysError> {
+    while !buf.is_empty() {
+        match world.write_fd(fd, buf) {
+            Ok(0) => return Err(SysError::new(32, "write_fd")),
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.is_interrupted() => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Writes a formatted diagnostic line `osh: <cmd>: <msg>\n` to stderr (best-effort).
+pub(crate) fn write_stderr<W: OsWorld>(world: &mut W, cmd: &str, msg: &str) {
+    let mut buf = Vec::with_capacity(cmd.len() + msg.len() + 8);
+    buf.extend_from_slice(b"osh: ");
+    buf.extend_from_slice(cmd.as_bytes());
+    buf.extend_from_slice(b": ");
+    buf.extend_from_slice(msg.as_bytes());
+    buf.push(b'\n');
+    let _ = write_all_fd(world, Fd::STDERR, &buf);
+}
+
+/// Returns `true` when `bytes` is a valid ASCII shell identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+#[must_use]
+pub(crate) fn is_valid_ident(bytes: &[u8]) -> bool {
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parses a signed decimal or prefixed (`0x`, `0`, `base#num`) integer from bytes.
+#[must_use]
+pub(crate) fn parse_int_arg(bytes: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = text.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = text.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, text)
+    };
+    let mag = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else if let Some((base_s, digits)) = rest.split_once('#') {
+        let base: u32 = base_s.parse().ok()?;
+        if !(2..=36).contains(&base) {
+            return None;
+        }
+        u64::from_str_radix(digits, base).ok()?
+    } else if rest.len() > 1
+        && rest.starts_with('0')
+        && rest.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        u64::from_str_radix(&rest[1..], 8).ok()?
+    } else {
+        rest.parse::<u64>().ok()?
+    };
+    let val = if neg {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    };
+    Some(val)
+}
+
+/// Decodes Zsh/POSIX backslash escapes into `out`.
+///
+/// Returns `true` if `\c` was encountered (meaning all further output must stop).
+pub(crate) fn unescape_bytes(input: &[u8], out: &mut Vec<u8>, allow_bare_octal: bool) -> bool {
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != b'\\' || i + 1 >= input.len() {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match input[i] {
+            b'a' => {
+                out.push(0x07);
+                i += 1;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 1;
+            }
+            b'c' => return true,
+            b'e' | b'E' => {
+                out.push(0x1b);
+                i += 1;
+            }
+            b'f' => {
+                out.push(0x0c);
+                i += 1;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 1;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 1;
+            }
+            b'v' => {
+                out.push(0x0b);
+                i += 1;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 1;
+            }
+            b'0' => {
+                i += 1;
+                let mut val = 0u32;
+                let mut digits = 0;
+                while i < input.len() && digits < 3 && (b'0'..=b'7').contains(&input[i]) {
+                    val = (val << 3) | u32::from(input[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                out.push((val & 0xff) as u8);
+            }
+            b'1'..=b'7' if allow_bare_octal => {
+                let mut val = 0u32;
+                let mut digits = 0;
+                while i < input.len() && digits < 3 && (b'0'..=b'7').contains(&input[i]) {
+                    val = (val << 3) | u32::from(input[i] - b'0');
+                    i += 1;
+                    digits += 1;
+                }
+                out.push((val & 0xff) as u8);
+            }
+            b'x' => {
+                i += 1;
+                let mut val = 0u32;
+                let mut digits = 0;
+                while i < input.len() && digits < 2 {
+                    if let Some(d) = hex_val(input[i]) {
+                        val = (val << 4) | d;
+                        i += 1;
+                        digits += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits > 0 {
+                    out.push((val & 0xff) as u8);
+                } else {
+                    out.extend_from_slice(b"\\x");
+                }
+            }
+            b'u' | b'U' => {
+                let max_digits = if input[i] == b'u' { 4 } else { 8 };
+                let esc = input[i];
+                i += 1;
+                let mut val = 0u32;
+                let mut digits = 0;
+                while i < input.len() && digits < max_digits {
+                    if let Some(d) = hex_val(input[i]) {
+                        val = (val << 4) | d;
+                        i += 1;
+                        digits += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits > 0
+                    && let Some(ch) = char::from_u32(val)
+                {
+                    let mut enc = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                } else {
+                    out.push(b'\\');
+                    out.push(esc);
+                }
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+/// Shell-quotes `bytes` using Zsh backslash-quoting style (matches `printf '%q'`).
+#[must_use]
+pub(crate) fn shell_quote_zsh(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return b"''".to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    for &b in bytes {
+        match b {
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | b'0'..=b'9'
+            | b'_'
+            | b'-'
+            | b'.'
+            | b'/'
+            | b'+'
+            | b','
+            | b':'
+            | b'@'
+            | b'%' => out.push(b),
+            b'\n' => out.extend_from_slice(b"$'\\n'"),
+            b'\t' => out.extend_from_slice(b"$'\\t'"),
+            b'\r' => out.extend_from_slice(b"$'\\r'"),
+            0..=0x1f | 0x7f => {
+                out.extend_from_slice(format!("$'\\x{b:02x}'").as_bytes());
+            }
+            _ => {
+                out.push(b'\\');
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// Single-quotes `bytes` for re-executable output (`alias`, `trap`, `typeset -p`).
+#[must_use]
+pub(crate) fn single_quote_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    out.push(b'\'');
+    for &b in bytes {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
+/// Looks up a scalar variable in `state` by ASCII name.
+#[must_use]
+pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
+    let sym = state.interner.lookup(name)?;
+    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    slot.value.as_ref().map(|v| v.to_scalar_bytes(b':'))
+}
+
+/// Resolves an external executable on `path_override` or `$PATH`.
+pub(crate) fn resolve_path_exec<W: OsWorld>(
+    state: &ShellState,
+    world: &W,
+    cmd: &[u8],
+    path_override: Option<&[u8]>,
+) -> Option<NulFreeBytes> {
+    if cmd.is_empty() || cmd.contains(&0) {
+        return None;
+    }
+    if cmd.contains(&b'/') {
+        let nfb = NulFreeBytes::new(cmd).ok()?;
+        let meta = world.stat(&nfb).ok()?;
+        return (meta.is_file && (meta.mode & 0o111) != 0).then_some(nfb);
+    }
+    let path_owned;
+    let path_bytes = match path_override {
+        Some(p) => p,
+        None => {
+            path_owned = get_var_scalar(state, b"PATH")
+                .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
+            path_owned.as_bytes()
+        }
+    };
+    for dir in path_bytes.split(|&b| b == b':') {
+        let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());
+        if dir.is_empty() {
+            cand.push(b'.');
+        } else {
+            cand.extend_from_slice(dir);
+        }
+        if !cand.ends_with(b"/") {
+            cand.push(b'/');
+        }
+        cand.extend_from_slice(cmd);
+        if let Ok(nfb) = NulFreeBytes::new(cand)
+            && world
+                .stat(&nfb)
+                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+        {
+            return Some(nfb);
+        }
+    }
+    None
+}
+
+/// Resolves every matching executable on `$PATH` (for `whence -a`).
+pub(crate) fn resolve_all_path_execs<W: OsWorld>(
+    state: &ShellState,
+    world: &W,
+    cmd: &[u8],
+) -> Vec<NulFreeBytes> {
+    let mut out = Vec::new();
+    if cmd.is_empty() || cmd.contains(&0) {
+        return out;
+    }
+    if cmd.contains(&b'/') {
+        if let Some(p) = resolve_path_exec(state, world, cmd, None) {
+            out.push(p);
+        }
+        return out;
+    }
+    let path_val = get_var_scalar(state, b"PATH")
+        .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
+    for dir in path_val.as_bytes().split(|&b| b == b':') {
+        let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());
+        if dir.is_empty() {
+            cand.push(b'.');
+        } else {
+            cand.extend_from_slice(dir);
+        }
+        if !cand.ends_with(b"/") {
+            cand.push(b'/');
+        }
+        cand.extend_from_slice(cmd);
+        if let Ok(nfb) = NulFreeBytes::new(cand)
+            && world
+                .stat(&nfb)
+                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+            && !out.contains(&nfb)
+        {
+            out.push(nfb);
+        }
+    }
+    out
+}
+
+/// Static Linux POSIX signal table `(number, short_name)`.
+pub(crate) const SIGNALS: &[(i32, &str)] = &[
+    (1, "HUP"),
+    (2, "INT"),
+    (3, "QUIT"),
+    (4, "ILL"),
+    (5, "TRAP"),
+    (6, "ABRT"),
+    (7, "BUS"),
+    (8, "FPE"),
+    (9, "KILL"),
+    (10, "USR1"),
+    (11, "SEGV"),
+    (12, "USR2"),
+    (13, "PIPE"),
+    (14, "ALRM"),
+    (15, "TERM"),
+    (17, "CHLD"),
+    (18, "CONT"),
+    (19, "STOP"),
+    (20, "TSTP"),
+    (21, "TTIN"),
+    (22, "TTOU"),
+    (23, "URG"),
+    (24, "XCPU"),
+    (25, "XFSZ"),
+    (26, "VTALRM"),
+    (27, "PROF"),
+    (28, "WINCH"),
+    (29, "IO"),
+    (30, "PWR"),
+    (31, "SYS"),
+];
+
+/// Parses a POSIX signal specification (number or name with optional `SIG` prefix).
+#[must_use]
+pub(crate) fn parse_signal(spec: &str) -> Option<Signal> {
+    if let Ok(num) = spec.parse::<i32>() {
+        return (0..=63).contains(&num).then_some(Signal(num));
+    }
+    let upper = spec.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if stripped == "IOT" {
+        return Some(Signal(6));
+    }
+    if stripped == "CLD" {
+        return Some(Signal(17));
+    }
+    SIGNALS
+        .iter()
+        .find(|(_, name)| *name == stripped)
+        .map(|&(num, _)| Signal(num))
+}
+
+/// Returns the short canonical signal name (`INT`, `TERM`, ...) for `sig`.
+#[must_use]
+pub(crate) fn signal_name(sig: Signal) -> Option<&'static str> {
+    SIGNALS
+        .iter()
+        .find(|&&(num, _)| num == sig.0)
+        .map(|&(_, name)| name)
+}
