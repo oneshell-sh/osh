@@ -1,0 +1,344 @@
+//! `zsh/zle`, `zsh/complete`, `zsh/computil`, and `zsh/compctl` builtins:
+//! `zle`, `bindkey`, `compdef`, `compinit`, `compadd`, `compset`, `compdescribe`,
+//! `compquote`, `comptags`, `comptry`, `compvalues`, `comparguments`, `compfiles`,
+//! `compgroups`, and `compctl`.
+
+mod bindkey;
+
+pub(crate) use bindkey::builtin_bindkey;
+
+use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_hir::AssignScope;
+use osh_state::{ShellState, Value, WidgetKind};
+use osh_sys::OsWorld;
+use osh_vm::{EvalHost, VmError};
+
+use crate::util::{shell_quote_zsh, write_all_fd, write_stderr};
+
+/// `zle [-N widget [func] | -C widget builtin func | -A old new | -D widget... | -l[aL] | ...]`
+pub(crate) fn builtin_zle<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    // `zle` with 0 arguments checks whether a ZLE widget is currently active (false outside ZLE).
+    let Some(first) = args.first() else {
+        return Ok(ExitStatus::FAILURE);
+    };
+    let flag = first.as_bytes();
+    if !flag.starts_with(b"-") || flag == b"-" {
+        // Invoking a widget outside an active ZLE session returns 1 in Zsh 5.9.2.
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    match flag {
+        b"-N" => zle_define_user(&args[1..], state, world),
+        b"-C" => zle_define_completion(&args[1..], state, world),
+        b"-A" => zle_alias_widget(&args[1..], state, world),
+        b"-D" => {
+            for w in &args[1..] {
+                state.widgets.delete(w.as_bytes());
+            }
+            Ok(ExitStatus::SUCCESS)
+        }
+        b"-l" | b"-la" | b"-al" | b"-lL" | b"-Ll" | b"-laL" | b"-alL" | b"-Lla" | b"-Lal" => {
+            let include_all = flag.contains(&b'a');
+            let as_commands = flag.contains(&b'L');
+            zle_list_widgets(&args[1..], include_all, as_commands, state, world)
+        }
+        b"-K" => {
+            let Some(km) = args.get(1) else {
+                write_stderr(world, "zle", "not enough arguments for -K");
+                return Ok(ExitStatus::FAILURE);
+            };
+            if state.keymaps.select_main(km.clone()) {
+                Ok(ExitStatus::SUCCESS)
+            } else {
+                write_stderr(
+                    world,
+                    "zle",
+                    &format!("no such keymap: {}", String::from_utf8_lossy(km.as_bytes())),
+                );
+                Ok(ExitStatus::FAILURE)
+            }
+        }
+        b"-F" | b"-I" | b"-R" | b"-M" | b"-U" | b"-f" | b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
+        _ => Ok(ExitStatus::FAILURE),
+    }
+}
+
+fn zle_define_user<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let Some(widget) = args.first() else {
+        write_stderr(world, "zle", "not enough arguments for -N");
+        return Ok(ExitStatus::FAILURE);
+    };
+    let func = args.get(1).unwrap_or(widget);
+    state.widgets.define_user(widget.clone(), func.clone());
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn zle_define_completion<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if args.len() < 3 {
+        write_stderr(world, "zle", "not enough arguments for -C");
+        return Ok(ExitStatus::FAILURE);
+    }
+    state
+        .widgets
+        .define_completion(args[0].clone(), args[1].clone(), args[2].clone());
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn zle_alias_widget<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if args.len() < 2 {
+        write_stderr(world, "zle", "not enough arguments for -A");
+        return Ok(ExitStatus::FAILURE);
+    }
+    let old_widget = args[0].as_bytes();
+    let new_widget = args[1].clone();
+    if state.widgets.alias_widget(new_widget, old_widget) {
+        Ok(ExitStatus::SUCCESS)
+    } else {
+        write_stderr(
+            world,
+            "zle",
+            &format!("no such widget: {}", String::from_utf8_lossy(old_widget)),
+        );
+        Ok(ExitStatus::FAILURE)
+    }
+}
+
+fn zle_list_widgets<W: OsWorld>(
+    filter: &[SmallBytes],
+    include_all: bool,
+    as_commands: bool,
+    state: &ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut items: Vec<(&[u8], &WidgetKind)> = state
+        .widgets
+        .iter()
+        .filter_map(|(name, kind)| {
+            if !include_all && matches!(kind, WidgetKind::Builtin(_)) {
+                return None;
+            }
+            if !filter.is_empty() && !filter.iter().any(|f| f.as_bytes() == name.as_bytes()) {
+                return None;
+            }
+            Some((name.as_bytes(), kind))
+        })
+        .collect();
+    items.sort_unstable_by_key(|(name, _)| *name);
+
+    let mut out = Vec::new();
+    for (name, kind) in items {
+        if as_commands {
+            match kind {
+                WidgetKind::User(func) => {
+                    out.extend_from_slice(b"zle -N ");
+                    out.extend_from_slice(&shell_quote_zsh(name));
+                    if func.as_bytes() != name {
+                        out.push(b' ');
+                        out.extend_from_slice(&shell_quote_zsh(func.as_bytes()));
+                    }
+                    out.push(b'\n');
+                }
+                WidgetKind::Completion {
+                    name: func,
+                    builtin,
+                } => {
+                    out.extend_from_slice(b"zle -C ");
+                    out.extend_from_slice(&shell_quote_zsh(name));
+                    out.push(b' ');
+                    out.extend_from_slice(&shell_quote_zsh(builtin.as_bytes()));
+                    out.push(b' ');
+                    out.extend_from_slice(&shell_quote_zsh(func.as_bytes()));
+                    out.push(b'\n');
+                }
+                WidgetKind::Builtin(orig) => {
+                    if orig.as_bytes() != name {
+                        out.extend_from_slice(b"zle -A ");
+                        out.extend_from_slice(&shell_quote_zsh(orig.as_bytes()));
+                        out.push(b' ');
+                        out.extend_from_slice(&shell_quote_zsh(name));
+                        out.push(b'\n');
+                    }
+                }
+            }
+        } else {
+            out.extend_from_slice(name);
+            out.push(b'\n');
+        }
+    }
+    write_all_fd(world, Fd::STDOUT, &out)?;
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `compdef [-anpPKdeqv] func cmd... | -d cmd... | cmd=service...`
+pub(crate) fn builtin_compdef<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut delete_mode = false;
+    let mut no_overwrite = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'd' => delete_mode = true,
+                b'n' => no_overwrite = true,
+                b'a' | b'p' | b'P' | b'k' | b'K' | b'v' | b'e' | b'q' => {}
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+
+    let rest = &args[idx..];
+    if delete_mode {
+        for cmd in rest {
+            let _ = state.compdefs.remove(cmd.as_bytes());
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+    if rest.is_empty() {
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if rest[0].as_bytes().contains(&b'=') {
+        for item in rest {
+            let raw = item.as_bytes();
+            if let Some(eq) = raw.iter().position(|&b| b == b'=') {
+                let cmd = &raw[..eq];
+                let svc = &raw[eq + 1..];
+                if no_overwrite && state.compdefs.contains(cmd) {
+                    continue;
+                }
+                let target = state
+                    .compdefs
+                    .get(svc)
+                    .cloned()
+                    .unwrap_or_else(|| SmallBytes::from_slice(svc));
+                state.compdefs.set(SmallBytes::from_slice(cmd), target);
+            }
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let func = rest[0].clone();
+    for cmd_arg in &rest[1..] {
+        let raw = cmd_arg.as_bytes();
+        let cmd = match raw.iter().position(|&b| b == b'=') {
+            Some(eq) => &raw[..eq],
+            None => raw,
+        };
+        if no_overwrite && state.compdefs.contains(cmd) {
+            continue;
+        }
+        state
+            .compdefs
+            .set(SmallBytes::from_slice(cmd), func.clone());
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `compinit [-u] [-i] [-C] [-D] [-d dumpfile] ...`
+pub(crate) fn builtin_compinit<W: OsWorld>(
+    _args: &[SmallBytes],
+    state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    state.modules.load("zsh/complete");
+    state.modules.load("zsh/computil");
+    state.modules.load("zsh/zutil");
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `compquote [-p] name...`
+pub(crate) fn builtin_compquote<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut idx = 0usize;
+    while idx < args.len() && args[idx].as_bytes().starts_with(b"-") {
+        if args[idx].as_bytes() == b"--" {
+            idx += 1;
+            break;
+        }
+        idx += 1;
+    }
+    let policy = state.policy.clone();
+    for name in &args[idx..] {
+        let Some(sym) = state.interner.lookup(name.as_bytes()) else {
+            continue;
+        };
+        let Some(val) = state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .and_then(|s| s.value.clone())
+        else {
+            continue;
+        };
+        let quoted = match val {
+            Value::Scalar(s) => Value::Scalar(SmallBytes::from(shell_quote_zsh(s.as_bytes()))),
+            Value::DenseArray(elems) => Value::DenseArray(
+                elems
+                    .iter()
+                    .map(|e| SmallBytes::from(shell_quote_zsh(e.as_bytes())))
+                    .collect(),
+            ),
+            other => other,
+        };
+        let _ = state
+            .scopes
+            .set_var(sym, quoted, AssignScope::Default, &policy);
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// Completion registration helpers (`compadd`, `compctl`, `compgroups`, `compfiles`).
+pub(crate) fn builtin_comp_noop_ok<W: OsWorld>(
+    _args: &[SmallBytes],
+    _state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// Context-sensitive completion query helpers (`compset`, `compdescribe`, `comptags`,
+/// `comptry`, `compvalues`, `comparguments`) return 1 outside an active completion widget.
+pub(crate) fn builtin_comp_context_check<W: OsWorld>(
+    _args: &[SmallBytes],
+    _state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    Ok(ExitStatus::FAILURE)
+}

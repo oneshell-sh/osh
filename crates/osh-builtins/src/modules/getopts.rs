@@ -1,0 +1,287 @@
+//! POSIX/Zsh `getopts` builtin.
+
+use osh_core::{ExitStatus, SmallBytes};
+use osh_hir::AssignScope;
+use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_sys::OsWorld;
+use osh_vm::{EvalHost, VmError};
+
+use crate::util::{get_var_scalar, is_valid_ident, parse_int_arg, write_stderr};
+
+const GETOPTS_OFF_VAR: &str = "__osh_getopts_off";
+
+/// `getopts optstring name [args...]`
+pub(crate) fn builtin_getopts<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    if args.len() < 2 {
+        write_stderr(world, "getopts", "not enough arguments");
+        return Ok(ExitStatus::FAILURE);
+    }
+    let optstring = args[0].as_bytes();
+    let var_name = args[1].as_bytes();
+    if !is_valid_ident(var_name) {
+        write_stderr(world, "getopts", "invalid identifier");
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let (silent, spec_bytes) = if let Some(rest) = optstring.strip_prefix(b":") {
+        (true, rest)
+    } else {
+        (false, optstring)
+    };
+
+    let input_args: Vec<SmallBytes> = if args.len() > 2 {
+        args[2..].to_vec()
+    } else {
+        state.scopes.positional_params().to_vec()
+    };
+
+    let optind: usize = get_var_scalar(state, b"OPTIND")
+        .and_then(|s| parse_int_arg(s.as_bytes()))
+        .filter(|&n| n >= 1)
+        .map_or(1, |n| n as usize);
+
+    let char_off = read_getopts_offset(state, optind);
+    let policy = state.policy.clone();
+    let var_sym = state.intern(var_name);
+    let optind_sym = state.intern_str("OPTIND");
+    let optarg_sym = state.intern_str("OPTARG");
+
+    let Some(cur_arg) = input_args.get(optind - 1) else {
+        set_getopts_offset(state, optind, 0);
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from("?")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        return Ok(ExitStatus::FAILURE);
+    };
+
+    let arg_b = cur_arg.as_bytes();
+    if arg_b == b"--" {
+        let next_ind = optind + 1;
+        state.scopes.set_var(
+            optind_sym,
+            Value::Integer(next_ind as i64),
+            AssignScope::Default,
+            &policy,
+        )?;
+        set_getopts_offset(state, next_ind, 0);
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from("?")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    if arg_b.len() < 2 || arg_b[0] != b'-' {
+        set_getopts_offset(state, optind, 0);
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from("?")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let pos = if char_off == 0 { 1 } else { char_off };
+    let opt_char = arg_b[pos];
+    let spec_pos = spec_bytes.iter().position(|&b| b == opt_char && b != b':');
+
+    let Some(sp) = spec_pos else {
+        advance_getopts_cursor(state, optind, pos, arg_b.len())?;
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from("?")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        if silent {
+            state.scopes.set_var(
+                optarg_sym,
+                Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+                AssignScope::Default,
+                &policy,
+            )?;
+        } else {
+            let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+            write_stderr(
+                world,
+                "getopts",
+                &format!("bad option: -{}", opt_char as char),
+            );
+        }
+        return Ok(ExitStatus::SUCCESS);
+    };
+
+    let needs_arg = spec_bytes.get(sp + 1) == Some(&b':');
+    if !needs_arg {
+        advance_getopts_cursor(state, optind, pos, arg_b.len())?;
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            AssignScope::Default,
+            &policy,
+        )?;
+        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if pos + 1 < arg_b.len() {
+        let val = SmallBytes::from_slice(&arg_b[pos + 1..]);
+        let next_ind = optind + 1;
+        state.scopes.set_var(
+            optind_sym,
+            Value::Integer(next_ind as i64),
+            AssignScope::Default,
+            &policy,
+        )?;
+        set_getopts_offset(state, next_ind, 0);
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            AssignScope::Default,
+            &policy,
+        )?;
+        state.scopes.set_var(
+            optarg_sym,
+            Value::Scalar(val),
+            AssignScope::Default,
+            &policy,
+        )?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    if let Some(next_val) = input_args.get(optind) {
+        let next_ind = optind + 2;
+        state.scopes.set_var(
+            optind_sym,
+            Value::Integer(next_ind as i64),
+            AssignScope::Default,
+            &policy,
+        )?;
+        set_getopts_offset(state, next_ind, 0);
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            AssignScope::Default,
+            &policy,
+        )?;
+        state.scopes.set_var(
+            optarg_sym,
+            Value::Scalar(next_val.clone()),
+            AssignScope::Default,
+            &policy,
+        )?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let next_ind = optind + 1;
+    state.scopes.set_var(
+        optind_sym,
+        Value::Integer(next_ind as i64),
+        AssignScope::Default,
+        &policy,
+    )?;
+    set_getopts_offset(state, next_ind, 0);
+    if silent {
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from(":")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        state.scopes.set_var(
+            optarg_sym,
+            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            AssignScope::Default,
+            &policy,
+        )?;
+    } else {
+        state.scopes.set_var(
+            var_sym,
+            Value::Scalar(SmallBytes::from("?")),
+            AssignScope::Default,
+            &policy,
+        )?;
+        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        write_stderr(
+            world,
+            "getopts",
+            &format!("argument expected after -{} option", opt_char as char),
+        );
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {
+    let Some(raw) = get_var_scalar(state, GETOPTS_OFF_VAR.as_bytes()) else {
+        return 0;
+    };
+    let Ok(text) = raw.as_str() else {
+        return 0;
+    };
+    let Some((ind_s, off_s)) = text.split_once(':') else {
+        return 0;
+    };
+    if ind_s.parse::<usize>().ok() == Some(current_optind) {
+        off_s.parse::<usize>().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
+    let sym = state.intern_str(GETOPTS_OFF_VAR);
+    let policy = state.policy.clone();
+    let encoded = SmallBytes::from(format!("{optind}:{off}"));
+    let _ = state
+        .scopes
+        .set_var(sym, Value::Scalar(encoded), AssignScope::Global, &policy);
+    if let Some(fi) = state.scopes.frames.get_mut(1)
+        && let Some(si) = fi.find_slot(sym)
+        && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
+    {
+        slot.flags |= VarFlags::HIDE;
+    }
+}
+
+fn advance_getopts_cursor(
+    state: &mut ShellState,
+    optind: usize,
+    pos: usize,
+    arg_len: usize,
+) -> Result<(), VmError> {
+    let policy = state.policy.clone();
+    let optind_sym = state.intern_str("OPTIND");
+    if pos + 1 < arg_len {
+        state.scopes.set_var(
+            optind_sym,
+            Value::Integer(optind as i64),
+            AssignScope::Default,
+            &policy,
+        )?;
+        set_getopts_offset(state, optind, pos + 1);
+    } else {
+        let next_ind = optind + 1;
+        state.scopes.set_var(
+            optind_sym,
+            Value::Integer(next_ind as i64),
+            AssignScope::Default,
+            &policy,
+        )?;
+        set_getopts_offset(state, next_ind, 0);
+    }
+    Ok(())
+}

@@ -38,12 +38,21 @@
 
 pub mod control;
 pub mod io;
+pub mod modules;
 mod printf;
+mod prompt;
 pub mod registry;
 pub mod system;
 mod test_expr;
 mod util;
 pub mod vars;
+pub mod zle_comp;
+pub mod zutil;
+
+#[cfg(test)]
+mod tests_modules;
+#[cfg(test)]
+mod tests_zsh;
 
 pub use registry::{BuiltinFn, BuiltinRegistry};
 

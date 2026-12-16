@@ -7,9 +7,8 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::printf::run_printf;
-use crate::util::{
-    get_var_scalar, is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr,
-};
+use crate::prompt::expand_prompt;
+use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
 
 /// `echo [-neE] [args...]`
 ///
@@ -203,7 +202,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             expanded.extend_from_slice(item.as_bytes());
         } else if unescape_bytes(item.as_bytes(), &mut expanded, true) {
             if prompt_expand {
-                expand_basic_prompt(&expanded, state, world, &mut out);
+                expand_prompt(&expanded, state, world, &mut out);
             } else {
                 out.extend_from_slice(&expanded);
             }
@@ -211,7 +210,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             break;
         }
         if prompt_expand {
-            expand_basic_prompt(&expanded, state, world, &mut out);
+            expand_prompt(&expanded, state, world, &mut out);
         } else {
             out.extend_from_slice(&expanded);
         }
@@ -229,52 +228,6 @@ pub(crate) fn builtin_print<W: OsWorld>(
 
     write_all_fd(world, out_fd, &out)?;
     Ok(ExitStatus::SUCCESS)
-}
-
-fn expand_basic_prompt<W: OsWorld>(input: &[u8], state: &ShellState, world: &W, out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] != b'%' || i + 1 >= input.len() {
-            out.push(input[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        match input[i] {
-            b'%' => out.push(b'%'),
-            b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
-            b'n' => {
-                let user = get_var_scalar(state, b"USER").unwrap_or_else(|| SmallBytes::from(""));
-                out.extend_from_slice(user.as_bytes());
-            }
-            b'/' | b'd' => {
-                if let Ok(cwd) = world.getcwd() {
-                    out.extend_from_slice(cwd.as_bytes());
-                }
-            }
-            b'~' => {
-                if let Ok(cwd) = world.getcwd() {
-                    let cwd_b = cwd.as_bytes();
-                    if let Some(home) = get_var_scalar(state, b"HOME")
-                        && !home.is_empty()
-                        && let Some(rest) = cwd_b.strip_prefix(home.as_bytes())
-                        && (rest.is_empty() || rest.starts_with(b"/"))
-                    {
-                        out.push(b'~');
-                        out.extend_from_slice(rest);
-                    } else {
-                        out.extend_from_slice(cwd_b);
-                    }
-                }
-            }
-            b'#' => out.push(b'%'),
-            other => {
-                out.push(b'%');
-                out.push(other);
-            }
-        }
-        i += 1;
-    }
 }
 
 /// `printf [-v var] format [args...]`

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions};
+use osh_core::{
+    ArrayBase, DialectId, ExitStatus, Fd, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
+};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeCell, ShellState, Value, VarFlags};
@@ -11,35 +13,6 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
 use crate::vars::print_vars_matching;
-
-/// Known Zsh options supported by `osh-state` for listing in `setopt` / `set -o`.
-const KNOWN_OPTIONS: &[&str] = &[
-    "aliases",
-    "caseglob",
-    "clobber",
-    "errexit",
-    "extendedglob",
-    "globdots",
-    "globstar",
-    "globsubst",
-    "ignorebraces",
-    "interactivecomments",
-    "ksharrays",
-    "kshglob",
-    "localoptions",
-    "localtraps",
-    "multios",
-    "nomatch",
-    "nullglob",
-    "pipefail",
-    "promptsubst",
-    "rcexpandparam",
-    "rcquotes",
-    "shnullcmd",
-    "shwordsplit",
-    "shortloops",
-    "unset",
-];
 
 /// `unset [-fvm] [name ...]`
 pub(crate) fn builtin_unset<W: OsWorld>(
@@ -298,9 +271,9 @@ pub(crate) fn builtin_set<W: OsWorld>(
                     match opt_name {
                         None => {
                             let mut out = Vec::new();
-                            for &opt in KNOWN_OPTIONS {
-                                let on = state.get_zsh_option(opt).unwrap_or(false);
-                                let line = format!("{opt:<22}{}\n", if on { "on" } else { "off" });
+                            for (opt, on) in state.list_zsh_options() {
+                                let name = String::from_utf8_lossy(opt.as_bytes());
+                                let line = format!("{name:<22}{}\n", if on { "on" } else { "off" });
                                 out.extend_from_slice(line.as_bytes());
                             }
                             write_all_fd(world, Fd::STDOUT, &out)?;
@@ -360,8 +333,7 @@ fn run_setopt<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
         let mut out = Vec::new();
-        for &opt in KNOWN_OPTIONS {
-            let on = state.get_zsh_option(opt).unwrap_or(false);
+        for (opt, on) in state.list_zsh_options() {
             if on == enable {
                 out.extend_from_slice(opt.as_bytes());
                 out.push(b'\n');
@@ -371,19 +343,119 @@ fn run_setopt<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
+    let mut pattern_mode = false;
+    let mut idx = 0usize;
     let mut status = ExitStatus::SUCCESS;
-    for arg in args {
-        let b = arg.as_bytes();
-        if b == b"--" || b == b"-o" {
-            continue;
+    let mut end_flags = false;
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if !end_flags {
+            if b == b"--" {
+                end_flags = true;
+                idx += 1;
+                continue;
+            }
+            if b == b"-m" {
+                pattern_mode = true;
+                idx += 1;
+                continue;
+            }
+            if b == b"-o" || b == b"+o" {
+                let effective = if b == b"-o" { enable } else { !enable };
+                idx += 1;
+                if let Some(opt_arg) = args.get(idx) {
+                    let name = String::from_utf8_lossy(opt_arg.as_bytes());
+                    if let Err(err) = state.set_zsh_option(&name, effective) {
+                        write_stderr(world, cmd_name, &err.to_string());
+                        status = ExitStatus::FAILURE;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
         }
-        let name = String::from_utf8_lossy(b);
-        if let Err(err) = state.set_zsh_option(&name, enable) {
-            write_stderr(world, cmd_name, &err.to_string());
-            status = ExitStatus::FAILURE;
+
+        if pattern_mode {
+            let pat = compile_pattern_bytes(
+                b,
+                PatternOpts {
+                    extended_glob: state.syntax.extended_glob,
+                    ksh_glob: state.syntax.ksh_glob,
+                    nocase: true,
+                },
+            );
+            let matching: Vec<SmallBytes> = state
+                .list_zsh_options()
+                .into_iter()
+                .filter_map(|(opt, _)| pat.is_match(opt.as_bytes()).then_some(opt))
+                .collect();
+            if matching.is_empty() {
+                status = ExitStatus::FAILURE;
+            } else {
+                for opt in matching {
+                    let name = String::from_utf8_lossy(opt.as_bytes());
+                    let _ = state.set_zsh_option(&name, enable);
+                }
+            }
+        } else {
+            let name = String::from_utf8_lossy(b);
+            if let Err(err) = state.set_zsh_option(&name, enable) {
+                write_stderr(world, cmd_name, &err.to_string());
+                status = ExitStatus::FAILURE;
+            }
         }
+        idx += 1;
     }
     Ok(status)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum EmulMode {
+    Zsh,
+    Sh,
+    Ksh,
+    Csh,
+}
+
+impl EmulMode {
+    fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Zsh => b"zsh",
+            Self::Sh => b"sh",
+            Self::Ksh => b"ksh",
+            Self::Csh => b"csh",
+        }
+    }
+
+    fn dialect(self) -> DialectId {
+        match self {
+            Self::Zsh | Self::Csh => DialectId::Zsh,
+            Self::Sh | Self::Ksh => DialectId::Posix,
+        }
+    }
+
+    fn parse(raw: &[u8]) -> Option<Self> {
+        match raw {
+            b"zsh" => Some(Self::Zsh),
+            b"sh" => Some(Self::Sh),
+            b"ksh" => Some(Self::Ksh),
+            b"csh" => Some(Self::Csh),
+            _ => None,
+        }
+    }
+}
+
+fn current_emulation_mode(state: &ShellState) -> EmulMode {
+    if state.get_zsh_option("cshjunkiequotes") == Some(true) {
+        return EmulMode::Csh;
+    }
+    if state.policy.dialect == DialectId::Posix {
+        if state.syntax.ksh_glob {
+            return EmulMode::Ksh;
+        }
+        return EmulMode::Sh;
+    }
+    EmulMode::Zsh
 }
 
 /// `emulate [-LR] [-o opt] [zsh|sh|ksh|csh] [-c 'code']`
@@ -393,7 +465,15 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if args.is_empty() {
+        let mut line = current_emulation_mode(state).as_bytes().to_vec();
+        line.push(b'\n');
+        write_all_fd(world, Fd::STDOUT, &line)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
     let mut local_mode = false;
+    let mut reset_all = false;
     let mut mode: Option<&[u8]> = None;
     let mut eval_code: Option<SmallBytes> = None;
     let mut extra_opts: Vec<(SmallBytes, bool)> = Vec::new();
@@ -402,6 +482,10 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     while idx < args.len() {
         let b = args[idx].as_bytes();
         if b == b"--" {
+            idx += 1;
+            if mode.is_none() && idx < args.len() {
+                mode = Some(args[idx].as_bytes());
+            }
             break;
         }
         if b.len() >= 2 && (b[0] == b'-' || b[0] == b'+') {
@@ -411,7 +495,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
             while ci < b.len() {
                 match b[ci] {
                     b'L' => local_mode = true,
-                    b'R' => {}
+                    b'R' => reset_all = true,
                     b'o' => {
                         let opt = if ci + 1 < b.len() {
                             SmallBytes::from_slice(&b[ci + 1..])
@@ -451,56 +535,95 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         }
     }
 
-    let target_mode = mode.unwrap_or(b"zsh");
-    let (target_dialect, ksh_glob) = match target_mode {
-        b"zsh" => (DialectId::Zsh, false),
-        b"sh" => (DialectId::Posix, false),
-        b"ksh" => (DialectId::Posix, true),
-        b"csh" => (DialectId::Zsh, false),
-        other => {
-            write_stderr(
-                world,
-                "emulate",
-                &format!("unknown emulation mode: {}", String::from_utf8_lossy(other)),
-            );
-            return Ok(ExitStatus::FAILURE);
-        }
+    let parsed_mode = match mode {
+        Some(raw) => match EmulMode::parse(raw) {
+            Some(m) => Some(m),
+            None => {
+                write_stderr(
+                    world,
+                    "emulate",
+                    &format!("unknown emulation mode: {}", String::from_utf8_lossy(raw)),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+        },
+        None => None,
     };
 
     if let Some(code) = eval_code {
+        let target = parsed_mode.unwrap_or_else(|| current_emulation_mode(state));
         let saved_policy = Arc::clone(&state.policy);
         let saved_syntax = state.syntax;
         let saved_traps = state.traps.clone();
-        apply_emulation(state, target_dialect, ksh_glob, false, &extra_opts);
-        let res = host.eval_bytes(state, world, target_dialect, code.as_bytes());
+        let saved_extra = state.extra_options.clone();
+        let saved_prompt_subst = state.prompt_subst;
+        apply_emulation(state, target, false, reset_all, &extra_opts);
+        let res = host.eval_bytes(state, world, target.dialect(), code.as_bytes());
         state.policy = saved_policy;
         state.syntax = saved_syntax;
         state.traps = saved_traps;
+        state.extra_options = saved_extra;
+        state.prompt_subst = saved_prompt_subst;
         return res;
     }
 
-    apply_emulation(state, target_dialect, ksh_glob, local_mode, &extra_opts);
+    match parsed_mode {
+        Some(target) => apply_emulation(state, target, local_mode, reset_all, &extra_opts),
+        None => {
+            if reset_all {
+                let target = current_emulation_mode(state);
+                apply_emulation(state, target, local_mode, true, &extra_opts);
+            } else {
+                if local_mode {
+                    let policy = state.policy_mut();
+                    policy.local_options = true;
+                    policy.local_traps = true;
+                }
+                for (opt, on) in &extra_opts {
+                    let name = String::from_utf8_lossy(opt.as_bytes());
+                    let _ = state.set_zsh_option(&name, *on);
+                }
+            }
+        }
+    }
     Ok(ExitStatus::SUCCESS)
 }
 
 fn apply_emulation(
     state: &mut ShellState,
-    dialect: DialectId,
-    ksh_glob: bool,
+    mode: EmulMode,
     local_mode: bool,
+    reset_all: bool,
     extra_opts: &[(SmallBytes, bool)],
 ) {
+    let dialect = mode.dialect();
     let mut policy = SemanticsPolicy::for_dialect(dialect);
+    if mode == EmulMode::Ksh {
+        policy.array_base = ArrayBase::ZeroBased;
+    }
     if local_mode {
         policy.local_options = true;
         policy.local_traps = true;
     }
     let mut syntax = SyntaxOptions::for_dialect(dialect, state.interactive);
-    if ksh_glob {
+    if mode == EmulMode::Ksh {
         syntax.ksh_glob = true;
     }
     state.policy = Arc::new(policy);
     state.syntax = syntax;
+    if reset_all {
+        state.extra_options.clear();
+        state.prompt_subst = false;
+    }
+    if mode == EmulMode::Csh {
+        let _ = state.set_zsh_option("cshjunkiequotes", true);
+        let _ = state.set_zsh_option("cshjunkieloops", true);
+        let _ = state.set_zsh_option("cshnullglob", true);
+    } else {
+        let _ = state.set_zsh_option("cshjunkiequotes", false);
+        let _ = state.set_zsh_option("cshjunkieloops", false);
+        let _ = state.set_zsh_option("cshnullglob", false);
+    }
     for (opt, on) in extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());
         let _ = state.set_zsh_option(&name, *on);

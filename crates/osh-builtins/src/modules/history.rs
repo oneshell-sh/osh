@@ -1,0 +1,301 @@
+//! `fc` and `history` builtins backed by [`osh_state::HistoryStore`].
+
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::{HistoryEntry, ShellState};
+use osh_sys::{OpenFlags, OsWorld};
+use osh_vm::{EvalHost, VmError};
+
+use crate::modules::datetime::format_epoch_utc;
+use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
+
+/// `history [-nrdfEi] [first [last]]` (Zsh alias for `fc -l`)
+pub(crate) fn builtin_history<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    run_fc(args, true, state, world)
+}
+
+/// `fc [-lnrRWApP] [-m pat] [first [last]]`
+pub(crate) fn builtin_fc<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    run_fc(args, false, state, world)
+}
+
+fn run_fc<W: OsWorld>(
+    args: &[SmallBytes],
+    default_list: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut list_mode = default_list;
+    let mut no_numbers = false;
+    let mut reverse = false;
+    let mut show_time: Option<&'static [u8]> = None;
+    let mut read_file = false;
+    let mut write_file = false;
+    let mut append_file = false;
+    let mut push_local = false;
+    let mut pop_local = false;
+    let mut match_pat: Option<SmallBytes> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        // Negative numbers like `-5` are history offsets, not flags.
+        if b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
+            break;
+        }
+        let mut ci = 1usize;
+        let mut consumed_next = false;
+        while ci < b.len() {
+            match b[ci] {
+                b'l' => list_mode = true,
+                b'n' => no_numbers = true,
+                b'r' => reverse = true,
+                b'd' => show_time = Some(b"%H:%M"),
+                b'f' => show_time = Some(b"%m/%d/%Y %H:%M"),
+                b'E' => show_time = Some(b"%d.%m.%Y %H:%M"),
+                b'i' => show_time = Some(b"%Y-%m-%d %H:%M"),
+                b'R' => read_file = true,
+                b'W' => write_file = true,
+                b'A' => append_file = true,
+                b'p' => push_local = true,
+                b'P' => pop_local = true,
+                b'D' | b'I' | b'L' | b'a' | b's' => {}
+                b'm' => {
+                    match_pat = take_opt_val(args, idx, b, ci, &mut consumed_next);
+                    break;
+                }
+                b'e' | b't' => {
+                    let _ = take_opt_val(args, idx, b, ci, &mut consumed_next);
+                    break;
+                }
+                _ => {
+                    write_stderr(
+                        world,
+                        "fc",
+                        &format!("bad option: {}", String::from_utf8_lossy(b)),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+            ci += 1;
+        }
+        idx += if consumed_next { 2 } else { 1 };
+    }
+
+    let rest = &args[idx..];
+    if pop_local {
+        return Ok(ExitStatus::SUCCESS);
+    }
+    if push_local {
+        state.history.clear();
+        if let Some(file) = rest.first() {
+            let _ = load_history_file(file.as_bytes(), state, world);
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+    if read_file {
+        let path = resolve_histfile(rest.first(), state);
+        return load_history_file(path.as_bytes(), state, world);
+    }
+    if write_file || append_file {
+        let path = resolve_histfile(rest.first(), state);
+        return save_history_file(path.as_bytes(), append_file, state, world);
+    }
+
+    if !list_mode && rest.is_empty() {
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let entries = state.history.entries();
+    if entries.is_empty() {
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let (start_idx, end_idx) = resolve_history_range(entries, rest.first(), rest.get(1));
+    let compiled_pat = match_pat.as_ref().map(|p| {
+        compile_pattern_bytes(
+            p.as_bytes(),
+            PatternOpts {
+                extended_glob: state.syntax.extended_glob,
+                ksh_glob: state.syntax.ksh_glob,
+                nocase: false,
+            },
+        )
+    });
+
+    let mut slice: Vec<&HistoryEntry> = entries[start_idx..=end_idx].iter().collect();
+    if reverse {
+        slice.reverse();
+    }
+
+    let mut out = Vec::new();
+    for entry in slice {
+        if let Some(ref pat) = compiled_pat
+            && !pat.is_match(entry.command.as_bytes())
+        {
+            continue;
+        }
+        if !no_numbers {
+            out.extend_from_slice(format!("{:>5}  ", entry.id).as_bytes());
+        }
+        if let Some(fmt) = show_time {
+            let ts = format_epoch_utc(fmt, entry.timestamp);
+            out.extend_from_slice(ts.as_bytes());
+            out.extend_from_slice(b"  ");
+        }
+        out.extend_from_slice(entry.command.as_bytes());
+        out.push(b'\n');
+    }
+    write_all_fd(world, Fd::STDOUT, &out)?;
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn resolve_histfile(arg: Option<&SmallBytes>, state: &ShellState) -> SmallBytes {
+    arg.cloned()
+        .or_else(|| get_var_scalar(state, b"HISTFILE"))
+        .unwrap_or_else(|| SmallBytes::from(".zsh_history"))
+}
+
+fn load_history_file<W: OsWorld>(
+    path: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let Ok(nfb) = NulFreeBytes::new(path) else {
+        write_stderr(world, "fc", "invalid history file path");
+        return Ok(ExitStatus::FAILURE);
+    };
+    let fd = match world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) {
+        Ok(fd) => fd,
+        Err(err) => {
+            write_stderr(world, "fc", &err.to_string());
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = world.close_fd(fd);
+    let _ = state.history.load_from_bytes(&data);
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn save_history_file<W: OsWorld>(
+    path: &[u8],
+    append: bool,
+    state: &ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let Ok(nfb) = NulFreeBytes::new(path) else {
+        write_stderr(world, "fc", "invalid history file path");
+        return Ok(ExitStatus::FAILURE);
+    };
+    let flags = if append {
+        OpenFlags::WRITE_APPEND
+    } else {
+        OpenFlags::WRITE_TRUNC
+    };
+    let fd = match world.open_fd(&nfb, flags, 0o600) {
+        Ok(fd) => fd,
+        Err(err) => {
+            write_stderr(world, "fc", &err.to_string());
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    let extended = state.get_zsh_option("extendedhistory") == Some(true);
+    let mut data = Vec::new();
+    for entry in state.history.entries() {
+        if extended {
+            data.extend_from_slice(format!(": {}:0;", entry.timestamp).as_bytes());
+        }
+        data.extend_from_slice(entry.command.as_bytes());
+        data.push(b'\n');
+    }
+    let res = write_all_fd(world, fd, &data);
+    let _ = world.close_fd(fd);
+    if let Err(err) = res {
+        write_stderr(world, "fc", &err.to_string());
+        return Ok(ExitStatus::FAILURE);
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn resolve_history_range(
+    entries: &[HistoryEntry],
+    first: Option<&SmallBytes>,
+    last: Option<&SmallBytes>,
+) -> (usize, usize) {
+    let len = entries.len();
+    let resolve_one = |arg: &SmallBytes| -> usize {
+        if let Some(n) = parse_int_arg(arg.as_bytes()) {
+            if n < 0 {
+                let back = n.unsigned_abs() as usize;
+                return len.saturating_sub(back);
+            }
+            if n == 0 {
+                return 0;
+            }
+            let target_id = n as u64;
+            match entries.binary_search_by_key(&target_id, |e| e.id) {
+                Ok(i) | Err(i) => i.min(len - 1),
+            }
+        } else {
+            entries
+                .iter()
+                .rposition(|e| e.command.as_bytes().starts_with(arg.as_bytes()))
+                .unwrap_or(0)
+        }
+    };
+
+    let start = match first {
+        Some(f) => resolve_one(f),
+        None => len.saturating_sub(16),
+    };
+    let end = match last {
+        Some(l) => resolve_one(l),
+        None => len - 1,
+    };
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+fn take_opt_val(
+    args: &[SmallBytes],
+    idx: usize,
+    b: &[u8],
+    ci: usize,
+    consumed_next: &mut bool,
+) -> Option<SmallBytes> {
+    if ci + 1 < b.len() {
+        Some(SmallBytes::from_slice(&b[ci + 1..]))
+    } else if let Some(next) = args.get(idx + 1) {
+        *consumed_next = true;
+        Some(next.clone())
+    } else {
+        None
+    }
+}
