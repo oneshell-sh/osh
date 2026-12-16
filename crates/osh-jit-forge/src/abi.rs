@@ -9,6 +9,12 @@ use rustc_hash::FxHashMap;
 /// Imported symbol name emitted by the Forge lowerer for [`osh_mir::MirInst::TrimFast`].
 pub const RT_TRIM_FAST_SYMBOL: &str = "osh_rt_trim_fast";
 
+/// Specialized 3-arg helper for literal prefix trims (`${s#lit}`).
+pub const RT_TRIM_LIT_PREFIX_SYMBOL: &str = "osh_rt_trim_lit_prefix";
+
+/// Specialized 3-arg helper for literal suffix trims (`${s%lit}`).
+pub const RT_TRIM_LIT_SUFFIX_SYMBOL: &str = "osh_rt_trim_lit_suffix";
+
 /// Explicit reason a Tier-2 Forge JIT function returned control to the Tier-1 VM.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]

@@ -74,8 +74,10 @@ pub(super) fn build_osr_mir(
         }
     }
 
+    let has_fallible = plan_has_fallible_arith(unit, plan);
     let entry = b.create_block();
     let header = b.create_loop_header();
+    let inner_header = (!has_fallible).then(|| b.create_loop_header());
     let body_bb = b.create_block();
     let exit_bb = b.create_block();
 
@@ -86,6 +88,20 @@ pub(super) fn build_osr_mir(
         .map(|_| b.add_block_param(header, MirTy::Bytes))
         .collect();
     let header_truth = b.add_block_param(header, MirTy::Int64);
+
+    let (inner_ints, inner_bytes, inner_truth, inner_rem) = if let Some(ih) = inner_header {
+        let ii: Vec<MirVal> = (0..int_vars.len())
+            .map(|_| b.add_block_param(ih, MirTy::Int64))
+            .collect();
+        let ib: Vec<MirVal> = (0..bytes_vars.len())
+            .map(|_| b.add_block_param(ih, MirTy::Bytes))
+            .collect();
+        let it = b.add_block_param(ih, MirTy::Int64);
+        let ir = b.add_block_param(ih, MirTy::Int64);
+        (ii, ib, it, Some(ir))
+    } else {
+        (Vec::new(), Vec::new(), header_truth, None)
+    };
 
     let exit_ints: Vec<MirVal> = (0..int_vars.len())
         .map(|_| b.add_block_param(exit_bb, MirTy::Int64))
@@ -100,10 +116,15 @@ pub(super) fn build_osr_mir(
         live_mappings: SmallVec::new(),
     });
 
-    // Entry: load initial slot values and jump into loop header.
+    // Entry: guard scope_epoch once at OSR entry, load initial slots, jump to loop header.
     b.switch_to_block(entry);
     let expected_epoch = b.load_local_int(epoch_slot, span);
+    b.guard_epoch(expected_epoch, deopt_header, span);
     let init_truth = b.load_local_int(status_slot, span);
+    let chunk_size = if bytes_vars.is_empty() { 1024 } else { 256 };
+    let chunk_const = (!has_fallible).then(|| b.const_int(chunk_size, span));
+    let one_const = (!has_fallible).then(|| b.const_int(1, span));
+    let zero_const = (!has_fallible).then(|| b.const_int(0, span));
     let mut entry_args = Vec::with_capacity(int_vars.len() + bytes_vars.len() + 1);
     for var in &int_vars {
         entry_args.push(b.load_local_int(var.slot, span));
@@ -114,13 +135,39 @@ pub(super) fn build_osr_mir(
     entry_args.push(init_truth);
     b.jump(header, entry_args);
 
-    // Header: epoch guard (hoisted to entry by optimize_mir), signal safepoint, condition.
-    b.switch_to_block(header);
-    b.guard_epoch(expected_epoch, deopt_header, span);
-    b.safepoint(deopt_header, span);
+    let (mut cur_ints, mut cur_bytes, active_truth) = if let Some(ih) = inner_header {
+        // Outer header: flush live state once per chunk before polling pending signals.
+        b.switch_to_block(header);
+        for (idx, var) in int_vars.iter().enumerate() {
+            if var.written {
+                b.store_local_int(var.slot, header_ints[idx], span);
+            }
+        }
+        for (idx, var) in bytes_vars.iter().enumerate() {
+            if var.written {
+                b.store_local_bytes(var.slot, header_bytes[idx], span);
+            }
+        }
+        b.store_local_int(status_slot, header_truth, span);
+        b.safepoint(deopt_header, span);
 
-    let mut cur_ints = header_ints;
-    let mut cur_bytes = header_bytes;
+        let mut ih_args = Vec::with_capacity(int_vars.len() + bytes_vars.len() + 2);
+        ih_args.extend_from_slice(&header_ints);
+        ih_args.extend_from_slice(&header_bytes);
+        ih_args.push(header_truth);
+        ih_args.push(chunk_const.expect("chunk const"));
+        b.jump(ih, ih_args);
+
+        // Inner hot header: pure-register condition check, zero memory stores or signal polls.
+        b.switch_to_block(ih);
+        (inner_ints, inner_bytes, inner_truth)
+    } else {
+        // Fallible loop (contains div/rem): poll safepoint & commit every iteration.
+        b.switch_to_block(header);
+        b.safepoint(deopt_header, span);
+        (header_ints, header_bytes, header_truth)
+    };
+
     let cond_bool = lower_arith_cond(
         &mut b,
         unit,
@@ -133,12 +180,12 @@ pub(super) fn build_osr_mir(
     let mut exit_args = Vec::with_capacity(cur_ints.len() + cur_bytes.len() + 1);
     exit_args.extend_from_slice(&cur_ints);
     exit_args.extend_from_slice(&cur_bytes);
-    exit_args.push(header_truth);
+    exit_args.push(active_truth);
     b.branch(cond_bool, body_bb, vec![], exit_bb, exit_args);
 
-    // Body: evaluate statements in registers; commit to local_slots only after all fallible ops.
+    // Body: evaluate statements strictly in registers.
     b.switch_to_block(body_bb);
-    let mut cur_truth = header_truth;
+    let mut cur_truth = active_truth;
     for (stmt, pat_idx) in plan.stmts.iter().zip(pattern_indices.iter()) {
         match stmt {
             OsrStmt::Arith(arith_id) => {
@@ -174,24 +221,41 @@ pub(super) fn build_osr_mir(
         let _ = lower_arith_val(&mut b, unit, step, &int_index, &mut cur_ints, span)?;
     }
 
-    // End-of-iteration transactional commit to local_slots.
-    for (idx, var) in int_vars.iter().enumerate() {
-        if var.written {
-            b.store_local_int(var.slot, cur_ints[idx], span);
+    if let Some(ih) = inner_header {
+        let next_rem = b.isub(
+            inner_rem.expect("inner_rem"),
+            one_const.expect("one_const"),
+            span,
+        );
+        let stay_inner = b.icmp(CmpOp::Gt, next_rem, zero_const.expect("zero_const"), span);
+        let mut outer_args = Vec::with_capacity(cur_ints.len() + cur_bytes.len() + 1);
+        outer_args.extend_from_slice(&cur_ints);
+        outer_args.extend_from_slice(&cur_bytes);
+        outer_args.push(cur_truth);
+        let mut inner_args = Vec::with_capacity(outer_args.len() + 1);
+        inner_args.extend_from_slice(&outer_args);
+        inner_args.push(next_rem);
+        b.branch(stay_inner, ih, inner_args, header, outer_args);
+    } else {
+        // End-of-iteration transactional commit to local_slots for fallible loops.
+        for (idx, var) in int_vars.iter().enumerate() {
+            if var.written {
+                b.store_local_int(var.slot, cur_ints[idx], span);
+            }
         }
-    }
-    for (idx, var) in bytes_vars.iter().enumerate() {
-        if var.written {
-            b.store_local_bytes(var.slot, cur_bytes[idx], span);
+        for (idx, var) in bytes_vars.iter().enumerate() {
+            if var.written {
+                b.store_local_bytes(var.slot, cur_bytes[idx], span);
+            }
         }
-    }
-    b.store_local_int(status_slot, cur_truth, span);
+        b.store_local_int(status_slot, cur_truth, span);
 
-    let mut back_args = Vec::with_capacity(cur_ints.len() + cur_bytes.len() + 1);
-    back_args.extend_from_slice(&cur_ints);
-    back_args.extend_from_slice(&cur_bytes);
-    back_args.push(cur_truth);
-    b.jump(header, back_args);
+        let mut back_args = Vec::with_capacity(cur_ints.len() + cur_bytes.len() + 1);
+        back_args.extend_from_slice(&cur_ints);
+        back_args.extend_from_slice(&cur_bytes);
+        back_args.push(cur_truth);
+        b.jump(header, back_args);
+    }
 
     // Exit: store final post-condition values and return exact Zsh loop exit status.
     b.switch_to_block(exit_bb);
@@ -362,6 +426,53 @@ const fn binop_to_cmp(op: ArithBinOp) -> Option<CmpOp> {
         ArithBinOp::Gt => Some(CmpOp::Gt),
         ArithBinOp::Ge => Some(CmpOp::Ge),
         _ => None,
+    }
+}
+
+fn plan_has_fallible_arith(unit: &HirUnit, plan: &OsrLoopPlan) -> bool {
+    if arith_has_div(unit, plan.cond_expr) {
+        return true;
+    }
+    if let Some(step) = plan.step_expr
+        && arith_has_div(unit, step)
+    {
+        return true;
+    }
+    for stmt in &plan.stmts {
+        match stmt {
+            OsrStmt::Arith(id) | OsrStmt::ArithAssign { expr: id, .. } => {
+                if arith_has_div(unit, *id) {
+                    return true;
+                }
+            }
+            OsrStmt::TrimAssign { .. } => {}
+        }
+    }
+    false
+}
+
+fn arith_has_div(unit: &HirUnit, id: ArithId) -> bool {
+    let Some((expr, _)) = unit.arith(id) else {
+        return true;
+    };
+    match expr {
+        ArithExpr::Int(_) | ArithExpr::Var(_) => false,
+        ArithExpr::Unary { expr, .. } => arith_has_div(unit, *expr),
+        ArithExpr::Binary { op, lhs, rhs } => {
+            matches!(op, ArithBinOp::Div | ArithBinOp::Rem)
+                || arith_has_div(unit, *lhs)
+                || arith_has_div(unit, *rhs)
+        }
+        ArithExpr::Assign { op, value, .. } => {
+            matches!(op, ArithAssignOp::DivAssign | ArithAssignOp::RemAssign)
+                || arith_has_div(unit, *value)
+        }
+        ArithExpr::PreInc { .. }
+        | ArithExpr::PreDec { .. }
+        | ArithExpr::PostInc { .. }
+        | ArithExpr::PostDec { .. } => false,
+        ArithExpr::Comma { lhs, rhs } => arith_has_div(unit, *lhs) || arith_has_div(unit, *rhs),
+        _ => true,
     }
 }
 

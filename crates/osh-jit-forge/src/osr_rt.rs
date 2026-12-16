@@ -9,9 +9,13 @@ use std::ptr;
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
 
-use crate::abi::{CompiledJitEntry, JitExecCtx, JitExitCode, RT_TRIM_FAST_SYMBOL, RuntimeHelpers};
+use crate::abi::{
+    CompiledJitEntry, JitExecCtx, JitExitCode, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+};
 
-/// Stack-allocated ping-pong toggle capacity before falling back to a heap `Vec`.
+/// Stack-allocated capacity for OSR byte-slice slots and pattern descriptors.
+const INLINE_SLICE_CAP: usize = 32;
 const INLINE_TOGGLE_CAP: usize = 16;
 
 /// Outcome returned by [`invoke_osr`] after a native Forge OSR entry exits or deoptimizes.
@@ -33,17 +37,75 @@ pub struct OsrPatternSlot {
     pub slot_b: usize,
 }
 
+/// Zero-copy, `Copy`-only subslice view pinned into an immutable initial `bytes_slots[origin]`
+/// entry for the duration of one [`invoke_osr`] call.
+#[derive(Copy, Clone)]
 #[repr(C)]
-struct OsrTrimBridge<'a> {
-    bytes_slots: &'a mut [SmallBytes],
-    patterns: &'a [OsrPatternSlot],
-    toggle: &'a mut [u8],
+struct FastSlice {
+    ptr: *const u8,
+    len: u32,
+    origin: u32,
 }
 
-/// Returns the default [`RuntimeHelpers`] table with the built-in `osh_rt_trim_fast` leaf helper.
+impl FastSlice {
+    const EMPTY: Self = Self {
+        ptr: ptr::null(),
+        len: 0,
+        origin: u32::MAX,
+    };
+
+    #[inline]
+    unsafe fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `ptr..ptr+len` borrows a live pinned `bytes_slots[origin]`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct FastPatEntry {
+    lit_ptr: *const u8,
+    lit_len: usize,
+    slot_a: usize,
+    slot_b: usize,
+    toggle: u8,
+}
+
+impl FastPatEntry {
+    const EMPTY: Self = Self {
+        lit_ptr: ptr::null(),
+        lit_len: 0,
+        slot_a: 0,
+        slot_b: 0,
+        toggle: 0,
+    };
+}
+
+#[repr(C)]
+struct OsrTrimBridge<'a> {
+    slices_ptr: *mut FastSlice,
+    slices_len: usize,
+    fast_pats_ptr: *mut FastPatEntry,
+    fast_pats_len: usize,
+    patterns: &'a [OsrPatternSlot],
+}
+
+/// Returns the default [`RuntimeHelpers`] table with the built-in OSR trim leaf helpers.
 #[must_use]
 pub fn default_runtime_helpers() -> RuntimeHelpers {
-    RuntimeHelpers::new().register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
+    RuntimeHelpers::new()
+        .register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
+        .register(
+            RT_TRIM_LIT_PREFIX_SYMBOL,
+            osh_rt_trim_lit_prefix as *const (),
+        )
+        .register(
+            RT_TRIM_LIT_SUFFIX_SYMBOL,
+            osh_rt_trim_lit_suffix as *const (),
+        )
 }
 
 /// Returns `true` when `pat` is a specialized fast-path pattern supported by `osh_rt_trim_fast`.
@@ -65,19 +127,62 @@ pub fn invoke_osr(
     pending_signals_ptr: *const u64,
     scope_epoch_ptr: *const u64,
 ) -> OsrOutcome {
-    let mut inline_toggle = [0u8; INLINE_TOGGLE_CAP];
-    let mut heap_toggle = Vec::new();
-    let toggle: &mut [u8] = if patterns.len() <= INLINE_TOGGLE_CAP {
-        &mut inline_toggle[..patterns.len()]
+    let bytes_len = bytes_slots.len();
+    let mut inline_slices = [FastSlice::EMPTY; INLINE_SLICE_CAP];
+    let mut heap_slices = Vec::new();
+    let fast_slices: &mut [FastSlice] = if bytes_len <= INLINE_SLICE_CAP {
+        &mut inline_slices[..bytes_len]
     } else {
-        heap_toggle.resize(patterns.len(), 0);
-        &mut heap_toggle
+        heap_slices.resize(bytes_len, FastSlice::EMPTY);
+        &mut heap_slices
     };
+    for (idx, (dst, sb)) in fast_slices.iter_mut().zip(bytes_slots.iter()).enumerate() {
+        let b = sb.as_bytes();
+        *dst = FastSlice {
+            ptr: b.as_ptr(),
+            len: u32::try_from(b.len()).expect("OSR byte slice exceeds u32::MAX"),
+            origin: u32::try_from(idx).expect("OSR slot index exceeds u32::MAX"),
+        };
+    }
+
+    let mut inline_pats = [FastPatEntry::EMPTY; INLINE_TOGGLE_CAP];
+    let mut heap_pats = Vec::new();
+    let fast_pats: &mut [FastPatEntry] = if patterns.len() <= INLINE_TOGGLE_CAP {
+        &mut inline_pats[..patterns.len()]
+    } else {
+        heap_pats.resize(patterns.len(), FastPatEntry::EMPTY);
+        &mut heap_pats
+    };
+    for (dst, pat) in fast_pats.iter_mut().zip(patterns.iter()) {
+        assert!(
+            pat.slot_a < bytes_len && pat.slot_b < bytes_len,
+            "OSR pattern ping-pong slot out of bounds"
+        );
+        // Mark ping-pong slots as unwritten until a trim writes into them.
+        fast_slices[pat.slot_a] = FastSlice::EMPTY;
+        fast_slices[pat.slot_b] = FastSlice::EMPTY;
+        let (lit_ptr, lit_len) = match &pat.pattern {
+            CompiledPattern::Literal(lit) => {
+                let b = lit.as_bytes();
+                (b.as_ptr(), b.len())
+            }
+            _ => (ptr::null(), 0),
+        };
+        *dst = FastPatEntry {
+            lit_ptr,
+            lit_len,
+            slot_a: pat.slot_a,
+            slot_b: pat.slot_b,
+            toggle: 0,
+        };
+    }
 
     let mut bridge = OsrTrimBridge {
-        bytes_slots,
+        slices_ptr: fast_slices.as_mut_ptr(),
+        slices_len: bytes_len,
+        fast_pats_ptr: fast_pats.as_mut_ptr(),
+        fast_pats_len: fast_pats.len(),
         patterns,
-        toggle,
     };
 
     let mut ctx = JitExecCtx {
@@ -90,12 +195,142 @@ pub fn invoke_osr(
         last_status: 0,
     };
 
+    // During `entry.invoke`, `bytes_slots` is never mutated so every `FastSlice` pointer
+    // into `bytes_slots[origin]` remains valid and pinned until materialization below.
     let exit = entry.invoke(&mut ctx);
+
+    // Materialize written ping-pong `FastSlice`s back into `bytes_slots` ONCE on exit,
+    // preserving zero-copy `Arc` backing (`shares_backing`) for heap-backed `SmallBytes`.
+    if !patterns.is_empty() {
+        let mut materialized: Vec<(usize, SmallBytes)> = Vec::with_capacity(patterns.len() * 2);
+        for pat in patterns {
+            for slot_idx in [pat.slot_a, pat.slot_b] {
+                let fs = fast_slices[slot_idx];
+                if fs.origin == u32::MAX {
+                    continue;
+                }
+                let sb = if fs.len == 0 {
+                    SmallBytes::empty()
+                } else {
+                    let orig = &bytes_slots[fs.origin as usize];
+                    let base_ptr = orig.as_bytes().as_ptr() as usize;
+                    let start = (fs.ptr as usize).saturating_sub(base_ptr);
+                    orig.slice(start..start + fs.len as usize)
+                };
+                materialized.push((slot_idx, sb));
+            }
+        }
+        for (slot_idx, sb) in materialized {
+            bytes_slots[slot_idx] = sb;
+        }
+    }
+
     OsrOutcome {
         exit,
         deopt_id: ctx.deopt_id,
         last_status: ctx.last_status,
     }
+}
+
+extern "C" fn osh_rt_trim_lit_prefix(ctx_ptr: *mut JitExecCtx, src_val: i64, pat_idx: i64) -> i64 {
+    // SAFETY: `invoke_osr` passes a valid `JitExecCtx` whose `state_ptr` uniquely borrows
+    // `OsrTrimBridge` for the full JIT invocation.
+    let bridge = unsafe {
+        let ctx = &*ctx_ptr;
+        &mut *ctx.state_ptr.cast::<OsrTrimBridge<'_>>()
+    };
+    let src_idx = src_val as usize;
+    let pidx = pat_idx as usize;
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+        return src_val;
+    }
+    // SAFETY: Bounds checked above; `fast_pats` and `fast_slices` are disjoint allocations.
+    let (fp, src) = unsafe {
+        (
+            &mut *bridge.fast_pats_ptr.add(pidx),
+            *bridge.slices_ptr.add(src_idx),
+        )
+    };
+    let lit_len = fp.lit_len;
+    if (src.len as usize) < lit_len {
+        return src_val;
+    }
+    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]` and `lit_ptr` borrows
+    // the live `CompiledPattern::Literal` inside `patterns`.
+    let matched = unsafe {
+        let src_bytes = src.as_bytes();
+        let lit = std::slice::from_raw_parts(fp.lit_ptr, lit_len);
+        &src_bytes[..lit_len] == lit
+    };
+    if !matched {
+        return src_val;
+    }
+    let use_b = fp.toggle != 0;
+    fp.toggle = u8::from(!use_b);
+    let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
+    let new_len = src.len - lit_len as u32;
+    // SAFETY: `lit_len <= src.len` and `invoke_osr` asserted `slot_a`/`slot_b < slices_len`.
+    unsafe {
+        let new_ptr = if new_len == 0 {
+            src.ptr
+        } else {
+            src.ptr.add(lit_len)
+        };
+        *bridge.slices_ptr.add(dst_idx) = FastSlice {
+            ptr: new_ptr,
+            len: new_len,
+            origin: src.origin,
+        };
+    }
+    dst_idx as i64
+}
+
+extern "C" fn osh_rt_trim_lit_suffix(ctx_ptr: *mut JitExecCtx, src_val: i64, pat_idx: i64) -> i64 {
+    // SAFETY: `invoke_osr` passes a valid `JitExecCtx` whose `state_ptr` uniquely borrows
+    // `OsrTrimBridge` for the full JIT invocation.
+    let bridge = unsafe {
+        let ctx = &*ctx_ptr;
+        &mut *ctx.state_ptr.cast::<OsrTrimBridge<'_>>()
+    };
+    let src_idx = src_val as usize;
+    let pidx = pat_idx as usize;
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+        return src_val;
+    }
+    // SAFETY: Bounds checked above; `fast_pats` and `fast_slices` are disjoint allocations.
+    let (fp, src) = unsafe {
+        (
+            &mut *bridge.fast_pats_ptr.add(pidx),
+            *bridge.slices_ptr.add(src_idx),
+        )
+    };
+    let lit_len = fp.lit_len;
+    if (src.len as usize) < lit_len {
+        return src_val;
+    }
+    let keep_len = (src.len as usize) - lit_len;
+    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]` and `lit_ptr` borrows
+    // the live `CompiledPattern::Literal` inside `patterns`.
+    let matched = unsafe {
+        let src_bytes = src.as_bytes();
+        let lit = std::slice::from_raw_parts(fp.lit_ptr, lit_len);
+        &src_bytes[keep_len..] == lit
+    };
+    if !matched {
+        return src_val;
+    }
+    let use_b = fp.toggle != 0;
+    fp.toggle = u8::from(!use_b);
+    let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
+    // SAFETY: `invoke_osr` asserted `slot_a`/`slot_b < slices_len`.
+    unsafe {
+        *bridge.slices_ptr.add(dst_idx) = FastSlice {
+            ptr: src.ptr,
+            len: keep_len as u32,
+            origin: src.origin,
+        };
+    }
+    dst_idx as i64
 }
 
 extern "C" fn osh_rt_trim_fast(
@@ -114,141 +349,144 @@ extern "C" fn osh_rt_trim_fast(
 
     let src_idx = src_val as usize;
     let pidx = pat_idx as usize;
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+        return src_val;
+    }
     let pat_slot = &bridge.patterns[pidx];
-    let src = &bridge.bytes_slots[src_idx];
+    // SAFETY: `src_idx < slices_len` verified above.
+    let src = unsafe { *bridge.slices_ptr.add(src_idx) };
     let is_longest = longest != 0;
+    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]`.
+    let bytes = unsafe { src.as_bytes() };
 
-    let trimmed = if side == 0 {
-        trim_prefix_fast(&pat_slot.pattern, src, is_longest)
+    let range = if side == 0 {
+        trim_prefix_range(&pat_slot.pattern, bytes, is_longest)
     } else {
-        trim_suffix_fast(&pat_slot.pattern, src, is_longest)
+        trim_suffix_range(&pat_slot.pattern, bytes, is_longest)
+    };
+    let Some((start, new_len)) = range else {
+        return src_val;
     };
 
-    let use_b = bridge.toggle[pidx] != 0;
-    bridge.toggle[pidx] = u8::from(!use_b);
-    let dst_idx = if use_b {
-        pat_slot.slot_b
-    } else {
-        pat_slot.slot_a
-    };
-    bridge.bytes_slots[dst_idx] = trimmed;
-    dst_idx as i64
+    // SAFETY: `pidx < fast_pats_len` verified above, `start + new_len <= src.len`, and
+    // `slot_a`/`slot_b < slices_len` asserted in `invoke_osr`.
+    unsafe {
+        let fp = &mut *bridge.fast_pats_ptr.add(pidx);
+        let use_b = fp.toggle != 0;
+        fp.toggle = u8::from(!use_b);
+        let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
+        let new_ptr = if new_len == 0 {
+            src.ptr
+        } else {
+            src.ptr.add(start)
+        };
+        *bridge.slices_ptr.add(dst_idx) = FastSlice {
+            ptr: new_ptr,
+            len: new_len as u32,
+            origin: src.origin,
+        };
+        dst_idx as i64
+    }
 }
 
-fn trim_prefix_fast(pat: &CompiledPattern, text: &SmallBytes, longest: bool) -> SmallBytes {
-    let bytes = text.as_bytes();
+/// Returns `Some((start_offset, new_len))` within `bytes` if prefix trim modifies `bytes`,
+/// or `None` when the pattern does not match (caller reuses `src` handle directly).
+fn trim_prefix_range(pat: &CompiledPattern, bytes: &[u8], longest: bool) -> Option<(usize, usize)> {
     match pat {
-        CompiledPattern::Literal(lit) => text
-            .strip_prefix_bytes(lit.as_bytes())
-            .unwrap_or_else(|| text.clone()),
+        CompiledPattern::Literal(lit) => {
+            let l = lit.as_bytes();
+            bytes
+                .starts_with(l)
+                .then_some((l.len(), bytes.len() - l.len()))
+        }
         CompiledPattern::PrefixWildcard { suffix } => {
             let suf = suffix.as_bytes();
             if suf.is_empty() {
-                return if longest {
-                    SmallBytes::empty()
-                } else {
-                    text.clone()
-                };
+                return longest.then_some((0, 0));
             }
-            let found = if longest {
-                rfind_subslice(bytes, suf)
+            let idx = if longest {
+                rfind_subslice(bytes, suf)?
             } else {
-                find_subslice(bytes, suf)
+                find_subslice(bytes, suf)?
             };
-            match found {
-                Some(idx) => text.slice(idx + suf.len()..),
-                None => text.clone(),
-            }
+            let start = idx + suf.len();
+            Some((start, bytes.len() - start))
         }
         CompiledPattern::SuffixWildcard { prefix } => {
             let pre = prefix.as_bytes();
             if !bytes.starts_with(pre) {
-                return text.clone();
+                return None;
             }
             if longest {
-                SmallBytes::empty()
+                Some((0, 0))
             } else {
-                text.strip_prefix_bytes(pre).unwrap_or_else(|| text.clone())
+                Some((pre.len(), bytes.len() - pre.len()))
             }
         }
         CompiledPattern::Contains(mid) => {
             let m = mid.as_bytes();
             if m.is_empty() {
-                return if longest {
-                    SmallBytes::empty()
-                } else {
-                    text.clone()
-                };
+                return longest.then_some((0, 0));
             }
-            match find_subslice(bytes, m) {
-                Some(_) if longest => SmallBytes::empty(),
-                Some(idx) => text.slice(idx + m.len()..),
-                None => text.clone(),
+            let idx = find_subslice(bytes, m)?;
+            if longest {
+                Some((0, 0))
+            } else {
+                let start = idx + m.len();
+                Some((start, bytes.len() - start))
             }
         }
-        CompiledPattern::Glob(_) => text.clone(),
+        CompiledPattern::Glob(_) => None,
     }
 }
 
-fn trim_suffix_fast(pat: &CompiledPattern, text: &SmallBytes, longest: bool) -> SmallBytes {
-    let bytes = text.as_bytes();
+/// Returns `Some((0, new_len))` within `bytes` if suffix trim modifies `bytes`,
+/// or `None` when the pattern does not match.
+fn trim_suffix_range(pat: &CompiledPattern, bytes: &[u8], longest: bool) -> Option<(usize, usize)> {
     match pat {
-        CompiledPattern::Literal(lit) => text
-            .strip_suffix_bytes(lit.as_bytes())
-            .unwrap_or_else(|| text.clone()),
+        CompiledPattern::Literal(lit) => {
+            let l = lit.as_bytes();
+            bytes.ends_with(l).then_some((0, bytes.len() - l.len()))
+        }
         CompiledPattern::PrefixWildcard { suffix } => {
             let suf = suffix.as_bytes();
             if suf.is_empty() {
-                return if longest {
-                    SmallBytes::empty()
-                } else {
-                    text.clone()
-                };
+                return longest.then_some((0, 0));
             }
             if !bytes.ends_with(suf) {
-                return text.clone();
+                return None;
             }
             if longest {
-                SmallBytes::empty()
+                Some((0, 0))
             } else {
-                text.strip_suffix_bytes(suf).unwrap_or_else(|| text.clone())
+                Some((0, bytes.len() - suf.len()))
             }
         }
         CompiledPattern::SuffixWildcard { prefix } => {
             let pre = prefix.as_bytes();
             if pre.is_empty() {
-                return if longest {
-                    SmallBytes::empty()
-                } else {
-                    text.clone()
-                };
+                return longest.then_some((0, 0));
             }
-            let found = if longest {
-                find_subslice(bytes, pre)
+            let idx = if longest {
+                find_subslice(bytes, pre)?
             } else {
-                rfind_subslice(bytes, pre)
+                rfind_subslice(bytes, pre)?
             };
-            match found {
-                Some(idx) => text.slice(..idx),
-                None => text.clone(),
-            }
+            Some((0, idx))
         }
         CompiledPattern::Contains(mid) => {
             let m = mid.as_bytes();
             if m.is_empty() {
-                return if longest {
-                    SmallBytes::empty()
-                } else {
-                    text.clone()
-                };
+                return longest.then_some((0, 0));
             }
-            match rfind_subslice(bytes, m) {
-                Some(_) if longest => SmallBytes::empty(),
-                Some(idx) => text.slice(..idx),
-                None => text.clone(),
+            let idx = rfind_subslice(bytes, m)?;
+            if longest {
+                Some((0, 0))
+            } else {
+                Some((0, idx))
             }
         }
-        CompiledPattern::Glob(_) => text.clone(),
+        CompiledPattern::Glob(_) => None,
     }
 }
 

@@ -41,7 +41,7 @@ pub mod slab;
 
 pub use abi::{
     CompiledJitEntry, JitBackend, JitCompileError, JitExecCtx, JitExitCode, JitOptTier,
-    RT_TRIM_FAST_SYMBOL, RuntimeHelpers,
+    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 pub use backend::ForgeJitBackend;
 pub use lower::lower_mir_to_forge;

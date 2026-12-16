@@ -3,10 +3,14 @@ use forge_ir::{
     BinaryOp, Block, FuncId, Function, IntCC, Linkage, MemFlags, Module, Signature, Type, Value,
 };
 use osh_mir::{
-    CmpOp, MirBlockId, MirFunction, MirInst, MirTerm, MirTy, MirVal, TrimSide, verify_mir,
+    CmpOp, CompiledPattern, MirBlockId, MirFunction, MirInst, MirTerm, MirTy, MirVal, TrimSide,
+    verify_mir,
 };
 
-use crate::abi::{JitCompileError, JitExecCtx, JitExitCode, RT_TRIM_FAST_SYMBOL, RuntimeHelpers};
+use crate::abi::{
+    JitCompileError, JitExecCtx, JitExitCode, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+};
 
 /// Lowers a verified [`MirFunction`] into a self-contained [`forge_ir::Module`] exporting
 /// a single C-ABI entry function `fn(ctx_ptr: i64) -> i32`.
@@ -66,9 +70,14 @@ struct Lowerer<'a, 'b> {
     module: &'a mut Module,
     builder: FunctionBuilder<'b>,
     ctx_ptr: Value,
+    slots_ptr: Value,
+    sig_ptr: Value,
     block_map: Vec<Option<Block>>,
     val_map: Vec<Option<Value>>,
+    const_ints: Vec<Option<i64>>,
     trim_fast_callee: Option<FuncId>,
+    trim_lit_prefix_callee: Option<FuncId>,
+    trim_lit_suffix_callee: Option<FuncId>,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -81,6 +90,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let prologue = builder.create_block();
         let ctx_ptr = builder.append_block_param(prologue, Type::I64);
         builder.switch_to_block(prologue);
+        let slots_ptr = builder.load(
+            Type::I64,
+            MemFlags::default(),
+            ctx_ptr,
+            JitExecCtx::OFFSET_LOCAL_SLOTS_PTR,
+        );
+        let sig_ptr = builder.load(
+            Type::I64,
+            MemFlags::default(),
+            ctx_ptr,
+            JitExecCtx::OFFSET_PENDING_SIGNALS_PTR,
+        );
 
         Self {
             mir,
@@ -88,9 +109,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             module,
             builder,
             ctx_ptr,
+            slots_ptr,
+            sig_ptr,
             block_map: vec![None; mir.blocks.len()],
             val_map: vec![None; mir.val_types.len()],
+            const_ints: vec![None; mir.val_types.len()],
             trim_fast_callee: None,
+            trim_lit_prefix_callee: None,
+            trim_lit_suffix_callee: None,
         }
     }
 
@@ -147,6 +173,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_inst(&mut self, bb: MirBlockId, inst: &MirInst) -> Result<(), JitCompileError> {
         match *inst {
             MirInst::ConstInt { dst, val } => {
+                self.const_ints[dst.index()] = Some(val);
                 let v = self.builder.iconst(Type::I64, val);
                 self.def(dst, v);
             }
@@ -159,24 +186,46 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.def(dst, v);
             }
             MirInst::IAdd { dst, lhs, rhs } => {
-                let v = self.builder.iadd(self.val(lhs), self.val(rhs));
+                let v = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder.iadd_imm(self.val(lhs), imm)
+                } else if let Some(imm) = self.const_ints[lhs.index()] {
+                    self.builder.iadd_imm(self.val(rhs), imm)
+                } else {
+                    self.builder.iadd(self.val(lhs), self.val(rhs))
+                };
                 self.def(dst, v);
             }
             MirInst::ISub { dst, lhs, rhs } => {
-                let v = self.builder.isub(self.val(lhs), self.val(rhs));
+                let v = if let Some(imm) = self.const_ints[rhs.index()]
+                    && let Some(neg) = imm.checked_neg()
+                {
+                    self.builder.iadd_imm(self.val(lhs), neg)
+                } else {
+                    self.builder.isub(self.val(lhs), self.val(rhs))
+                };
                 self.def(dst, v);
             }
             MirInst::IMul { dst, lhs, rhs } => {
-                let v = self.builder.imul(self.val(lhs), self.val(rhs));
+                let v = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder.imul_imm(self.val(lhs), imm)
+                } else if let Some(imm) = self.const_ints[lhs.index()] {
+                    self.builder.imul_imm(self.val(rhs), imm)
+                } else {
+                    self.builder.imul(self.val(lhs), self.val(rhs))
+                };
                 self.def(dst, v);
             }
             MirInst::IDiv { dst, lhs, rhs } => {
                 self.lower_idiv(dst, lhs, rhs);
             }
             MirInst::ICmp { dst, op, lhs, rhs } => {
-                let v = self
-                    .builder
-                    .icmp(cmp_op_to_intcc(op), self.val(lhs), self.val(rhs));
+                let v = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder
+                        .icmp_imm(cmp_op_to_intcc(op), self.val(lhs), imm)
+                } else {
+                    self.builder
+                        .icmp(cmp_op_to_intcc(op), self.val(lhs), self.val(rhs))
+                };
                 self.def(dst, v);
             }
             MirInst::IntToStatus { dst, src } => {
@@ -188,28 +237,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.def(dst, status);
             }
             MirInst::LoadLocalInt { dst, slot } | MirInst::LoadLocalBytes { dst, slot } => {
-                let slots_ptr = self.builder.load(
-                    Type::I64,
-                    MemFlags::default(),
-                    self.ctx_ptr,
-                    JitExecCtx::OFFSET_LOCAL_SLOTS_PTR,
-                );
                 let byte_off = i32::from(slot.0) * 8;
                 let v = self
                     .builder
-                    .load(Type::I64, MemFlags::default(), slots_ptr, byte_off);
+                    .load(Type::I64, MemFlags::default(), self.slots_ptr, byte_off);
                 self.def(dst, v);
             }
             MirInst::StoreLocalInt { slot, val } | MirInst::StoreLocalBytes { slot, val } => {
-                let slots_ptr = self.builder.load(
-                    Type::I64,
-                    MemFlags::default(),
-                    self.ctx_ptr,
-                    JitExecCtx::OFFSET_LOCAL_SLOTS_PTR,
-                );
                 let byte_off = i32::from(slot.0) * 8;
                 self.builder
-                    .store(MemFlags::default(), self.val(val), slots_ptr, byte_off);
+                    .store(MemFlags::default(), self.val(val), self.slots_ptr, byte_off);
             }
             MirInst::GuardEpoch {
                 expected_epoch_val,
@@ -229,14 +266,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.emit_cold_guard(mismatch, deopt.0, JitExitCode::DeoptScopeEpochChanged);
             }
             MirInst::Safepoint { deopt } | MirInst::LoopBackedgeTick { deopt, .. } => {
-                let sig_ptr = self.builder.load(
-                    Type::I64,
-                    MemFlags::default(),
-                    self.ctx_ptr,
-                    JitExecCtx::OFFSET_PENDING_SIGNALS_PTR,
-                );
                 // Volatile load prevents forge-opt from hoisting or eliminating signal polls.
-                let pending = self.builder.load(Type::I64, MemFlags::VOLATILE, sig_ptr, 0);
+                let pending = self
+                    .builder
+                    .load(Type::I64, MemFlags::VOLATILE, self.sig_ptr, 0);
                 let has_signal = self.builder.icmp_imm(IntCC::Ne, pending, 0);
                 self.emit_cold_guard(has_signal, deopt.0, JitExitCode::DeoptSignalPending);
             }
@@ -247,22 +280,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 side,
                 longest,
             } => {
-                let callee = self.ensure_trim_fast_callee()?;
                 let src_val = self.val(src);
                 let pat_val = self.builder.iconst(Type::I64, i64::from(pat));
-                let side_val = self.builder.iconst(
-                    Type::I64,
-                    match side {
-                        TrimSide::Prefix => 0,
-                        TrimSide::Suffix => 1,
-                    },
+                let is_lit = matches!(
+                    self.mir.patterns.get(pat as usize),
+                    Some(CompiledPattern::Literal(_))
                 );
-                let longest_val = self.builder.iconst(Type::I64, i64::from(longest));
-                let call_inst = self.builder.call(
-                    callee,
-                    &[self.ctx_ptr, src_val, pat_val, side_val, longest_val],
-                    &[Type::I64],
-                );
+                let call_inst = if is_lit && let Some(spec_callee) = self.try_trim_lit_callee(side)
+                {
+                    self.builder
+                        .call(spec_callee, &[self.ctx_ptr, src_val, pat_val], &[Type::I64])
+                } else {
+                    let callee = self.ensure_trim_fast_callee()?;
+                    let side_val = self.builder.iconst(
+                        Type::I64,
+                        match side {
+                            TrimSide::Prefix => 0,
+                            TrimSide::Suffix => 1,
+                        },
+                    );
+                    let longest_val = self.builder.iconst(Type::I64, i64::from(longest));
+                    self.builder.call(
+                        callee,
+                        &[self.ctx_ptr, src_val, pat_val, side_val, longest_val],
+                        &[Type::I64],
+                    )
+                };
                 let res = self.builder.func.first_result(call_inst);
                 self.def(dst, res);
             }
@@ -319,6 +362,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.builder.ret(&[code_val]);
 
         self.builder.switch_to_block(cont_bb);
+    }
+
+    fn try_trim_lit_callee(&mut self, side: TrimSide) -> Option<FuncId> {
+        let (slot, sym) = match side {
+            TrimSide::Prefix => (&mut self.trim_lit_prefix_callee, RT_TRIM_LIT_PREFIX_SYMBOL),
+            TrimSide::Suffix => (&mut self.trim_lit_suffix_callee, RT_TRIM_LIT_SUFFIX_SYMBOL),
+        };
+        if let Some(id) = *slot {
+            return Some(id);
+        }
+        self.helpers.addr(sym)?;
+        let sig = Signature::new(&[Type::I64, Type::I64, Type::I64], &[Type::I64]);
+        let id = self.module.declare_func(sym, sig, Linkage::Import);
+        *slot = Some(id);
+        Some(id)
     }
 
     fn ensure_trim_fast_callee(&mut self) -> Result<FuncId, JitCompileError> {
