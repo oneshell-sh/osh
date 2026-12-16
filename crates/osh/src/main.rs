@@ -3,12 +3,11 @@
 //! Thin executable entry point for the `osh` shell binary.
 
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
-use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_sys::{OsWorld, UnixWorld};
+use osh_core::{ExitStatus, Fd};
+use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
 
 fn main() {
     let config = match parse_args(std::env::args_os()) {
@@ -44,35 +43,23 @@ fn main() {
     {
         let mut rc_zdotdir: Option<Vec<u8>> = None;
         let mut rc_home: Option<Vec<u8>> = None;
-        let policy = session.state.policy.clone();
-        let strip_nul = policy.nul_in_scalar == osh_core::NulPolicy::StripSilent;
-        for (k, v) in std::env::vars_os() {
-            let kb = k.as_bytes();
-            if kb.is_empty() {
-                continue;
-            }
-            let vb = v.as_bytes();
-            if !config.no_rcs {
-                if kb == b"ZDOTDIR" && !vb.is_empty() {
-                    rc_zdotdir = Some(vb.to_vec());
-                } else if kb == b"HOME" && !vb.is_empty() {
-                    rc_home = Some(vb.to_vec());
+        let need_rcs = !config.no_rcs;
+        let env_count = os_environ_count();
+        session.state.import_env_bulk(env_count, |insert| {
+            visit_os_environ(|kb, vb| {
+                if kb.is_empty() {
+                    return;
                 }
-            }
-            let sym = session.state.intern(kb);
-            let val = if strip_nul && vb.contains(&0) {
-                let clean: Vec<u8> = vb.iter().copied().filter(|&b| b != 0).collect();
-                SmallBytes::from(clean)
-            } else {
-                SmallBytes::from_slice(vb)
-            };
-            let _ = session.state.scopes.set_var(
-                sym,
-                osh_state::Value::Scalar(val),
-                osh_hir::AssignScope::Export,
-                &policy,
-            );
-        }
+                if need_rcs && !vb.is_empty() {
+                    if kb == b"ZDOTDIR" {
+                        rc_zdotdir = Some(vb.to_vec());
+                    } else if kb == b"HOME" {
+                        rc_home = Some(vb.to_vec());
+                    }
+                }
+                insert(kb, vb);
+            });
+        });
         session.set_invocation_args(config.arg0, config.positional);
 
         for (flag, enable) in config.short_opts {

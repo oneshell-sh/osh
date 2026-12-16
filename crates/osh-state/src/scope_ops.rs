@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, Symbol};
+use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -27,6 +27,52 @@ impl ScopeStack {
             }
         }
         false
+    }
+
+    /// Pre-sizes the global scope frame and its hash index for a bulk environment import.
+    pub(crate) fn reserve_global_env(&mut self, expected_len: usize) {
+        let frame = &mut self.frames[GLOBAL_FRAME_IDX];
+        frame.slots.reserve(expected_len);
+        if expected_len > 8 && frame.index.is_none() {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(expected_len + 16, Default::default());
+            for (idx, cell) in frame.slots.iter().enumerate() {
+                if let ScopeCell::Slot(slot) = cell {
+                    let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
+                    map.insert(slot.name, idx_u32);
+                }
+            }
+            frame.index = Some(map);
+        } else if let Some(ref mut map) = frame.index {
+            map.reserve(expected_len);
+        }
+    }
+
+    /// Inserts one exported global variable during bulk startup seeding without per-var epoch bumps.
+    #[inline]
+    pub(crate) fn seed_global_env_raw(&mut self, name: Symbol, val: SmallBytes) {
+        let frame = &mut self.frames[GLOBAL_FRAME_IDX];
+        let slot = VarSlot::new(name, Some(Value::Scalar(val)), VarFlags::EXPORT);
+        if let Some(ref mut map) = frame.index {
+            if let Some(&existing) = map.get(&name) {
+                frame.slots[existing as usize] = ScopeCell::Slot(slot);
+            } else {
+                let idx = frame.slots.len();
+                let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
+                frame.slots.push(ScopeCell::Slot(slot));
+                map.insert(name, idx_u32);
+            }
+        } else if let Some(idx) = frame.find_slot(name) {
+            frame.slots[idx] = ScopeCell::Slot(slot);
+        } else {
+            frame.slots.push(ScopeCell::Slot(slot));
+        }
+    }
+
+    /// Finalizes a bulk environment seed with a single epoch + export-cache bump.
+    pub(crate) fn finish_bulk_env_seed(&mut self) {
+        self.bump_epoch_pub();
+        self.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
     /// Ties a scalar variable and an array variable with separator `sep` (`typeset -T`).

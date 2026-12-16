@@ -16,7 +16,7 @@ pub use types::{
     SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 #[cfg(unix)]
-pub use unix::UnixWorld;
+pub use unix::{UnixWorld, os_environ_count, visit_os_environ};
 
 #[cfg(test)]
 mod tests_ext;

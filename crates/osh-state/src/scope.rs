@@ -633,6 +633,10 @@ impl ScopeStack {
         None
     }
 
+    pub(crate) fn bump_epoch_pub(&mut self) {
+        self.bump_epoch();
+    }
+
     fn bump_epoch(&mut self) {
         *self.scope_epoch = self.scope_epoch.wrapping_add(1);
     }

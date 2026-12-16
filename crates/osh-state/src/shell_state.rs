@@ -149,6 +149,41 @@ impl ShellState {
         state
     }
 
+    /// Bulk-imports exported environment `(key, value)` byte slices with pre-sized interner
+    /// and global scope tables and a single epoch update.
+    pub fn import_env_bulk(
+        &mut self,
+        expected_len: usize,
+        visit: impl FnOnce(&mut dyn FnMut(&[u8], &[u8])),
+    ) {
+        if expected_len > 0 && self.interner.is_empty() {
+            self.interner = Arc::new(Interner::with_capacity(expected_len + 32));
+        }
+        self.scopes.reserve_global_env(expected_len);
+        let strip_nul = self.policy.nul_in_scalar == NulPolicy::StripSilent;
+        let interner = Arc::make_mut(&mut self.interner);
+        let scopes = &mut self.scopes;
+        let mut seeded = false;
+        let mut insert = |kb: &[u8], vb: &[u8]| {
+            if kb.is_empty() {
+                return;
+            }
+            let sym = interner.intern(kb);
+            let val = if strip_nul && vb.contains(&0) {
+                let clean: Vec<u8> = vb.iter().copied().filter(|&b| b != 0).collect();
+                SmallBytes::from(clean)
+            } else {
+                SmallBytes::from_slice(vb)
+            };
+            scopes.seed_global_env_raw(sym, val);
+            seeded = true;
+        };
+        visit(&mut insert);
+        if seeded {
+            self.scopes.finish_bulk_env_seed();
+        }
+    }
+
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)
     /// copy-on-write and incrementing `subshell_depth`.
     #[must_use]
