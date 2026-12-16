@@ -536,7 +536,15 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                                             decl_needs_predeclare = true;
                                         } else if matches!(
                                             ch,
-                                            b'U' | b'l' | b'u' | b'x' | b'H' | b'g'
+                                            b'U' | b'l'
+                                                | b'u'
+                                                | b'x'
+                                                | b'H'
+                                                | b'g'
+                                                | b'T'
+                                                | b'L'
+                                                | b'R'
+                                                | b'Z'
                                         ) || (decl_is_local && ch == b'A')
                                         {
                                             decl_needs_predeclare = true;
@@ -621,87 +629,14 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         }
 
         if !decl_array_assigns.is_empty() {
-            if !decl_has_non_flag_args && assigns.is_empty() && !decl_needs_predeclare {
-                return Ok(self.unit.alloc_stmt(
-                    Stmt::Simple(SimpleCmd {
-                        assigns: decl_array_assigns,
-                        args: SmallVec::new(),
-                        redirs,
-                    }),
-                    start_span,
-                ));
-            }
-            if decl_needs_predeclare {
-                let mut decl_args = args;
-                for arr_a in &mut decl_array_assigns {
-                    if let osh_hir::AssignTarget::Var(sym) = arr_a.target
-                        && let Some(name) = self.interner.try_resolve(sym).map(<[u8]>::to_vec)
-                    {
-                        let wid = self
-                            .unit
-                            .alloc_word(osh_hir::WordExpr::literal(name, true), start_span);
-                        decl_args.push(wid);
-                    }
-                    arr_a.scope = AssignScope::Default;
-                }
-                for a in &mut assigns {
-                    a.scope = AssignScope::EnvPrefix;
-                }
-                let decl_stmt = self.unit.alloc_stmt(
-                    Stmt::Simple(SimpleCmd {
-                        assigns,
-                        args: decl_args,
-                        redirs: SmallVec::new(),
-                    }),
-                    start_span,
-                );
-                let array_stmt = self.unit.alloc_stmt(
-                    Stmt::Simple(SimpleCmd {
-                        assigns: decl_array_assigns,
-                        args: SmallVec::new(),
-                        redirs,
-                    }),
-                    start_span,
-                );
-                let (first, second) = if decl_is_readonly {
-                    (array_stmt, decl_stmt)
-                } else {
-                    (decl_stmt, array_stmt)
-                };
-                return Ok(self.unit.alloc_stmt(
-                    Stmt::List {
-                        first,
-                        op: ListOp::Seq,
-                        second,
-                    },
-                    start_span,
-                ));
-            }
-            let array_stmt = self.unit.alloc_stmt(
-                Stmt::Simple(SimpleCmd {
-                    assigns: decl_array_assigns,
-                    args: SmallVec::new(),
-                    redirs: SmallVec::new(),
-                }),
-                start_span,
-            );
-            for a in &mut assigns {
-                a.scope = AssignScope::EnvPrefix;
-            }
-            let rest_stmt = self.unit.alloc_stmt(
-                Stmt::Simple(SimpleCmd {
-                    assigns,
-                    args,
-                    redirs,
-                }),
-                start_span,
-            );
-            return Ok(self.unit.alloc_stmt(
-                Stmt::List {
-                    first: array_stmt,
-                    op: ListOp::Seq,
-                    second: rest_stmt,
-                },
+            return Ok(self.finalize_decl_array_assigns(
+                assigns,
+                args,
+                redirs,
+                decl_array_assigns,
+                decl_has_non_flag_args,
+                decl_needs_predeclare,
+                decl_is_readonly,
                 start_span,
             ));
         }
@@ -745,6 +680,5 @@ pub(crate) fn parse_nested_stmt(
 }
 
 fn strip_leading_tabs(line: &[u8]) -> &[u8] {
-    let start = line.iter().take_while(|&&b| b == b'\t').count();
-    &line[start..]
+    &line[line.iter().take_while(|&&b| b == b'\t').count()..]
 }

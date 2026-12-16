@@ -33,6 +33,14 @@ bitflags! {
         const HIDE       = 1 << 9;
         /// Special shell parameter backed by runtime hooks (`PATH`, `IFS`, `SECONDS`, etc.).
         const SPECIAL    = 1 << 10;
+        /// Left-justify scalar/numeric value on read (`typeset -L [n]`).
+        const LEFT_JUSTIFY  = 1 << 11;
+        /// Right-justify scalar/numeric value on read (`typeset -R [n]`).
+        const RIGHT_JUSTIFY = 1 << 12;
+        /// Zero-fill right-justify or strip leading zeros with `-L` (`typeset -Z [n]`).
+        const ZERO_FILL     = 1 << 13;
+        /// User-defined tag flag (`typeset -t`).
+        const TAGGED        = 1 << 14;
     }
 }
 
@@ -478,7 +486,7 @@ fn parse_shell_int(raw: &[u8]) -> i64 {
     match parsed {
         Some(mag) if neg => (mag as i64).wrapping_neg(),
         Some(mag) => mag as i64,
-        None => 0,
+        None => trimmed.parse::<f64>().map_or(0, |f| f as i64),
     }
 }
 

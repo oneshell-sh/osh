@@ -280,7 +280,13 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         let c_bases = ctx.state.get_zsh_option("cbases").unwrap_or(false);
         let octal_zeroes = ctx.state.get_zsh_option("octalzeroes").unwrap_or(false);
         return Ok(ResolvedTarget {
-            val: value_to_param_val_with_flags(val, slot.flags, c_bases, octal_zeroes),
+            val: crate::expand::var_format::format_slot_value(
+                val,
+                slot.flags,
+                slot.justify_width,
+                c_bases,
+                octal_zeroes,
+            ),
             type_meta: meta,
             sym: Some(sym),
         });
@@ -690,31 +696,6 @@ fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .and_then(|slot| slot.value.as_ref())
                 .map_or_else(SmallBytes::empty, |v| v.to_scalar_bytes(b' '));
             ParamVal::Scalar(last)
-        }
-    }
-}
-
-fn value_to_param_val_with_flags(
-    val: Value,
-    flags: VarFlags,
-    c_bases: bool,
-    octal_zeroes: bool,
-) -> ParamVal {
-    match val {
-        Value::Scalar(s) => ParamVal::Scalar(s),
-        Value::Integer(n) => ParamVal::Scalar(crate::arith::mathfunc::format_var_int(
-            n,
-            flags,
-            c_bases,
-            octal_zeroes,
-        )),
-        Value::Float(f) => ParamVal::Scalar(crate::arith::mathfunc::format_var_float(f, flags)),
-        Value::DenseArray(v) => ParamVal::Array(v),
-        Value::SparseArray(m) => ParamVal::Array(m.into_values().collect()),
-        Value::AssocArray(m) => {
-            let mut pairs: Vec<(SmallBytes, SmallBytes)> = m.into_iter().collect();
-            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            ParamVal::Assoc(pairs)
         }
     }
 }

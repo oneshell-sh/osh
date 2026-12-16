@@ -74,6 +74,8 @@ pub struct VarSlot {
     pub flags: VarFlags,
     /// Optional `(peer_symbol, delimiter_byte)` for Zsh `typeset -T` tied scalar/array pairs.
     pub tied_peer: Option<(Symbol, u8)>,
+    /// Justification field width for `typeset -L`/`-R`/`-Z` (`0` = unspecified).
+    pub justify_width: u16,
 }
 
 impl VarSlot {
@@ -85,6 +87,7 @@ impl VarSlot {
             value,
             flags,
             tied_peer: None,
+            justify_width: 0,
         }
     }
 }
@@ -355,11 +358,11 @@ impl ScopeStack {
             self.locate_assign_target(name, scope, mode)?;
         let existing_meta =
             existing_slot.and_then(|idx| match &self.frames[target_frame].slots[idx] {
-                ScopeCell::Slot(slot) => Some((slot.flags, slot.tied_peer)),
+                ScopeCell::Slot(slot) => Some((slot.flags, slot.tied_peer, slot.justify_width)),
                 _ => None,
             });
 
-        if let Some((flags, tied_peer)) = existing_meta {
+        if let Some((flags, tied_peer, _)) = existing_meta {
             if flags.contains(VarFlags::READONLY) {
                 return Err(StateError::ReadonlyVariable { name: target_name });
             }
@@ -370,9 +373,10 @@ impl ScopeStack {
             }
         }
 
-        let mut flags = existing_meta.map_or(VarFlags::empty(), |(f, _)| f);
+        let mut flags = existing_meta.map_or(VarFlags::empty(), |(f, _, _)| f);
+        let justify_width = existing_meta.map_or(0, |(_, _, w)| w);
         apply_scope_flags(&mut flags, scope, target_frame);
-        let tied_peer = existing_meta.and_then(|(_, peer)| peer);
+        let tied_peer = existing_meta.and_then(|(_, peer, _)| peer);
         let val = prepare_value(val, scope, flags, policy.nul_in_scalar);
 
         if let Some((peer_sym, sep)) = tied_peer {
@@ -390,6 +394,7 @@ impl ScopeStack {
                     value: Some(primary_val),
                     flags,
                     tied_peer: Some((peer_sym, sep)),
+                    justify_width,
                 },
             );
             self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep, mode);
@@ -404,6 +409,7 @@ impl ScopeStack {
                 value: Some(val),
                 flags,
                 tied_peer: None,
+                justify_width,
             },
         );
         Ok(())
@@ -421,15 +427,20 @@ impl ScopeStack {
             flags |= VarFlags::LOCAL;
         }
         let existing_slot = self.frames[frame_idx].find_slot(name);
-        let (merged_flags, tied_peer, old_val) = if let Some(idx) = existing_slot
+        let (merged_flags, tied_peer, old_val, justify_width) = if let Some(idx) = existing_slot
             && let ScopeCell::Slot(ref slot) = self.frames[frame_idx].slots[idx]
         {
             if slot.flags.contains(VarFlags::READONLY) && value.is_some() {
                 return Err(StateError::ReadonlyVariable { name });
             }
-            (slot.flags | flags, slot.tied_peer, slot.value.clone())
+            (
+                slot.flags | flags,
+                slot.tied_peer,
+                slot.value.clone(),
+                slot.justify_width,
+            )
         } else {
-            (flags, None, None)
+            (flags, None, None, 0)
         };
 
         let next_val = value
@@ -453,6 +464,7 @@ impl ScopeStack {
                     value: Some(primary_val),
                     flags: merged_flags,
                     tied_peer: Some((peer_sym, sep)),
+                    justify_width,
                 },
             );
             self.sync_tied_peer(
@@ -474,6 +486,7 @@ impl ScopeStack {
                 value: next_val,
                 flags: merged_flags,
                 tied_peer,
+                justify_width,
             },
         );
         Ok(())
@@ -714,29 +727,5 @@ impl ScopeStack {
             name,
             hops: MAX_NAMEREF_HOPS,
         })
-    }
-
-    fn is_readonly_in_scope(
-        &self,
-        sym: Symbol,
-        preferred_frame: usize,
-        mode: ScopeLookupMode,
-    ) -> bool {
-        self.find_peer_flags(sym, preferred_frame, mode)
-            .is_some_and(|f| f.contains(VarFlags::READONLY))
-    }
-
-    fn find_peer_flags(
-        &self,
-        sym: Symbol,
-        preferred_frame: usize,
-        mode: ScopeLookupMode,
-    ) -> Option<VarFlags> {
-        if let Some(slot_idx) = self.frames[preferred_frame].find_slot(sym)
-            && let ScopeCell::Slot(slot) = &self.frames[preferred_frame].slots[slot_idx]
-        {
-            return Some(slot.flags);
-        }
-        self.get(sym, mode).map(|slot| slot.flags)
     }
 }

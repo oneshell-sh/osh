@@ -1,12 +1,13 @@
 //! Formatting and listing helpers for `typeset -p`, `typeset -f`, `export -p`, and `readonly -p`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
-use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 use rustc_hash::FxHashMap;
 
-use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd};
+use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd, write_stderr};
 
 /// Bit shift inside `VarFlags` storing Zsh integer output radix (`2..=36`, `0` = base 10).
 pub(super) const INT_BASE_SHIFT: u32 = 16;
@@ -46,6 +47,33 @@ pub(crate) fn print_vars_matching<W: OsWorld>(
     filter_names: Option<&[&[u8]]>,
     prefix: &str,
 ) -> Result<ExitStatus, VmError> {
+    print_vars_with_mode(
+        state,
+        world,
+        required,
+        filter_names,
+        prefix,
+        PrintVarMode::Normal,
+    )
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum PrintVarMode {
+    Normal,
+    PatternAssign,
+    PatternTypes,
+    PatternPrintP,
+    ExplicitPrintP,
+}
+
+pub(super) fn print_vars_with_mode<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    required: VarFlags,
+    filter_names: Option<&[&[u8]]>,
+    prefix: &str,
+    mode: PrintVarMode,
+) -> Result<ExitStatus, VmError> {
     let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
     for frame in &state.scopes.frames {
         for cell in &frame.slots {
@@ -54,44 +82,263 @@ pub(crate) fn print_vars_matching<W: OsWorld>(
             }
         }
     }
+    let in_fn = state
+        .scopes
+        .frames
+        .iter()
+        .skip(2)
+        .any(|f| matches!(f.kind, ScopeKind::Function { .. }));
+
     let mut entries: Vec<(&[u8], &VarSlot)> = Vec::new();
-    for slot in visible.into_values().flatten() {
-        if !slot.flags.contains(required) || slot.flags.contains(VarFlags::HIDE) {
-            continue;
+    let mut status = ExitStatus::SUCCESS;
+
+    if mode == PrintVarMode::ExplicitPrintP
+        && let Some(names) = filter_names
+    {
+        for &want in names {
+            if let Some(sym) = state.interner.lookup(want)
+                && let Some(Some(slot)) = visible.get(&sym)
+            {
+                entries.push((want, slot));
+            } else {
+                write_stderr(
+                    world,
+                    "typeset",
+                    &format!("no such variable: {}", String::from_utf8_lossy(want)),
+                );
+                status = ExitStatus::FAILURE;
+            }
         }
-        let Some(name) = state.interner.try_resolve(slot.name) else {
-            continue;
+    } else if matches!(
+        mode,
+        PrintVarMode::PatternAssign | PrintVarMode::PatternTypes | PrintVarMode::PatternPrintP
+    ) && let Some(pats) = filter_names
+    {
+        let popts = PatternOpts {
+            extended_glob: state.syntax.extended_glob,
+            ksh_glob: state.syntax.ksh_glob,
+            nocase: state.policy.glob_nocase,
         };
-        if let Some(names) = filter_names
-            && !names.contains(&name)
-        {
-            continue;
+        let mut all_slots: Vec<(&[u8], &VarSlot)> = Vec::new();
+        for slot in visible.into_values().flatten() {
+            if !slot.flags.contains(required) {
+                continue;
+            }
+            if let Some(name) = state.interner.try_resolve(slot.name) {
+                all_slots.push((name, slot));
+            }
         }
-        entries.push((name, slot));
+        all_slots.sort_unstable_by_key(|(name, _)| *name);
+        for &pat_raw in pats {
+            let pat = compile_pattern_bytes(pat_raw, popts);
+            for &(name, slot) in &all_slots {
+                if pat.is_match(name) && !entries.iter().any(|&(n, _)| n == name) {
+                    entries.push((name, slot));
+                }
+            }
+        }
+    } else {
+        for slot in visible.into_values().flatten() {
+            if !slot.flags.contains(required)
+                || (slot.flags.contains(VarFlags::HIDE) && mode == PrintVarMode::Normal)
+            {
+                continue;
+            }
+            let Some(name) = state.interner.try_resolve(slot.name) else {
+                continue;
+            };
+            if let Some(names) = filter_names
+                && !names.contains(&name)
+            {
+                continue;
+            }
+            entries.push((name, slot));
+        }
+        entries.sort_unstable_by_key(|(name, _)| *name);
     }
-    entries.sort_unstable_by_key(|(name, _)| *name);
 
     let mut out = Vec::new();
     for (name, slot) in entries {
-        if prefix == "typeset " {
-            format_typeset_p_line(name, slot, &mut out);
-        } else {
-            out.extend_from_slice(prefix.as_bytes());
-            out.extend_from_slice(name);
-            if let Some(ref val) = slot.value {
-                out.push(b'=');
-                let scalar = val.to_scalar_bytes(b' ');
-                out.extend_from_slice(&single_quote_bytes(scalar.as_bytes()));
+        match mode {
+            PrintVarMode::PatternAssign => format_var_assign_only(state, name, slot, &mut out),
+            PrintVarMode::PatternTypes => format_var_type_words(state, name, slot, in_fn, &mut out),
+            PrintVarMode::PatternPrintP | PrintVarMode::ExplicitPrintP => {
+                format_typeset_p_line(state, name, slot, in_fn, &mut out);
             }
-            out.push(b'\n');
+            PrintVarMode::Normal => {
+                if prefix == "typeset " {
+                    format_typeset_p_line(state, name, slot, in_fn, &mut out);
+                } else {
+                    out.extend_from_slice(prefix.as_bytes());
+                    out.extend_from_slice(name);
+                    if let Some(ref val) = slot.value {
+                        out.push(b'=');
+                        let scalar = val.to_scalar_bytes(b' ');
+                        out.extend_from_slice(&single_quote_bytes(scalar.as_bytes()));
+                    }
+                    out.push(b'\n');
+                }
+            }
         }
     }
-    write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
+    if !out.is_empty() {
+        write_all_fd(world, Fd::STDOUT, &out)?;
+    }
+    Ok(status)
 }
 
-fn format_typeset_p_line(name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
+fn format_float_for_display(f: f64, flags: VarFlags) -> String {
+    let fixed = (flags.bits() & FLOAT_FIXED_BIT) != 0;
+    let prec_raw = ((flags.bits() & FLOAT_PREC_MASK) >> FLOAT_PREC_SHIFT) as usize;
+    let prec = if prec_raw == 0 { 10 } else { prec_raw };
+    if fixed {
+        format!("{f:.prec$}")
+    } else {
+        let sig = prec.saturating_sub(1);
+        let s = format!("{f:.sig$e}");
+        // Normalize Rust `1.2e0` -> Zsh `1.2e+00`.
+        if let Some((mant, exp_s)) = s.split_once('e')
+            && let Ok(e) = exp_s.parse::<i32>()
+        {
+            return format!("{mant}e{e:+03}");
+        }
+        s
+    }
+}
+
+fn format_var_value_rhs(val: &Value, flags: VarFlags, out: &mut Vec<u8>) {
+    match val {
+        Value::Integer(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        Value::Float(f) => out.extend_from_slice(format_float_for_display(*f, flags).as_bytes()),
+        Value::Scalar(s) => out.extend_from_slice(&quote_zsh_minimal(s.as_bytes())),
+        Value::DenseArray(elems) => {
+            if elems.is_empty() {
+                out.extend_from_slice(b"()");
+            } else {
+                out.extend_from_slice(b"( ");
+                for elem in elems {
+                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
+                    out.push(b' ');
+                }
+                out.push(b')');
+            }
+        }
+        Value::SparseArray(map) => {
+            out.extend_from_slice(b"( ");
+            for elem in map.values() {
+                out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
+                out.push(b' ');
+            }
+            out.push(b')');
+        }
+        Value::AssocArray(map) => {
+            let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
+            pairs.sort_unstable_by_key(|(k, _)| *k);
+            out.extend_from_slice(b"( ");
+            for (k, v) in pairs {
+                out.push(b'[');
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(b"]=");
+                out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
+                out.push(b' ');
+            }
+            out.push(b')');
+        }
+    }
+}
+
+fn format_var_assign_only(_state: &ShellState, name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
+    out.extend_from_slice(name);
+    if let Some(ref val) = slot.value {
+        out.push(b'=');
+        format_var_value_rhs(val, slot.flags, out);
+    } else {
+        out.extend_from_slice(b"=''");
+    }
+    out.push(b'\n');
+}
+
+fn format_var_type_words(
+    state: &ShellState,
+    name: &[u8],
+    slot: &VarSlot,
+    in_fn: bool,
+    out: &mut Vec<u8>,
+) {
+    let mut words: Vec<String> = Vec::new();
+    if slot.flags.contains(VarFlags::INTEGER) {
+        words.push("integer".to_owned());
+        if let Some(base) = decode_int_base(slot.flags) {
+            words.push(base.to_string());
+        }
+    } else if slot.flags.contains(VarFlags::FLOAT) {
+        words.push("float".to_owned());
+    } else if matches!(
+        slot.value,
+        Some(Value::DenseArray(_) | Value::SparseArray(_))
+    ) {
+        words.push("array".to_owned());
+    } else if matches!(slot.value, Some(Value::AssocArray(_))) {
+        words.push("association".to_owned());
+    }
+    if in_fn && slot.flags.contains(VarFlags::LOCAL) {
+        words.push("local".to_owned());
+    }
+    if slot.flags.contains(VarFlags::EXPORT) {
+        words.push("exported".to_owned());
+    }
+    if slot.flags.contains(VarFlags::READONLY) {
+        words.push("readonly".to_owned());
+    }
+    if slot.flags.contains(VarFlags::UNIQUE) {
+        words.push("unique".to_owned());
+    }
+    if slot.flags.contains(VarFlags::UPPERCASE) {
+        words.push("uppercase".to_owned());
+    }
+    if slot.flags.contains(VarFlags::LOWERCASE) {
+        words.push("lowercase".to_owned());
+    }
+    if slot.flags.contains(VarFlags::LEFT_JUSTIFY) {
+        words.push("left justified".to_owned());
+        if slot.justify_width > 0 {
+            words.push(slot.justify_width.to_string());
+        }
+    } else if slot.flags.contains(VarFlags::RIGHT_JUSTIFY) {
+        words.push("right justified".to_owned());
+        if slot.justify_width > 0 {
+            words.push(slot.justify_width.to_string());
+        }
+    }
+    if slot.flags.contains(VarFlags::TAGGED) {
+        words.push("tagged".to_owned());
+    }
+    if let Some((peer_sym, _)) = slot.tied_peer
+        && let Some(peer_name) = state.interner.try_resolve(peer_sym)
+    {
+        words.push("tied".to_owned());
+        words.push(String::from_utf8_lossy(peer_name).into_owned());
+    }
+    for w in &words {
+        out.extend_from_slice(w.as_bytes());
+        out.push(b' ');
+    }
+    out.extend_from_slice(name);
+    out.push(b'\n');
+}
+
+fn format_typeset_p_line(
+    state: &ShellState,
+    name: &[u8],
+    slot: &VarSlot,
+    in_fn: bool,
+    out: &mut Vec<u8>,
+) {
     let mut flag_str = String::new();
+    let is_arr = matches!(
+        slot.value,
+        Some(Value::DenseArray(_) | Value::SparseArray(_))
+    );
     if slot.flags.contains(VarFlags::INTEGER) {
         flag_str.push('i');
         if let Some(base) = decode_int_base(slot.flags) {
@@ -103,10 +350,7 @@ fn format_typeset_p_line(name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
         } else {
             flag_str.push('E');
         }
-    } else if matches!(
-        slot.value,
-        Some(Value::DenseArray(_) | Value::SparseArray(_))
-    ) {
+    } else if is_arr {
         flag_str.push('a');
     } else if matches!(slot.value, Some(Value::AssocArray(_))) {
         flag_str.push('A');
@@ -123,57 +367,77 @@ fn format_typeset_p_line(name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
     if slot.flags.contains(VarFlags::UPPERCASE) {
         flag_str.push('u');
     }
-    if slot.flags.contains(VarFlags::EXPORT) {
+    if slot.flags.contains(VarFlags::LEFT_JUSTIFY) {
+        flag_str.push('L');
+        if slot.justify_width > 0 {
+            flag_str.push_str(&slot.justify_width.to_string());
+        }
+    } else if slot.flags.contains(VarFlags::RIGHT_JUSTIFY) {
+        flag_str.push('R');
+        if slot.justify_width > 0 {
+            flag_str.push_str(&slot.justify_width.to_string());
+        }
+    } else if slot.flags.contains(VarFlags::ZERO_FILL) {
+        flag_str.push('Z');
+        if slot.justify_width > 0 {
+            flag_str.push_str(&slot.justify_width.to_string());
+        }
+    }
+    if slot.flags.contains(VarFlags::EXPORT) && slot.tied_peer.is_some() {
+        flag_str.push('x');
+    }
+    if slot.tied_peer.is_some() {
+        flag_str.push('T');
+    }
+    if slot.flags.contains(VarFlags::EXPORT) && slot.tied_peer.is_none() {
         out.extend_from_slice(b"export ");
     } else {
         out.extend_from_slice(b"typeset ");
+    }
+    if in_fn && !slot.flags.contains(VarFlags::LOCAL) {
+        out.extend_from_slice(b"-g ");
     }
     if !flag_str.is_empty() {
         out.push(b'-');
         out.extend_from_slice(flag_str.as_bytes());
         out.push(b' ');
     }
+    if let Some((peer_sym, sep)) = slot.tied_peer
+        && let Some(peer_name) = state.interner.try_resolve(peer_sym)
+    {
+        let (scalar_n, array_n, array_val) = if is_arr {
+            (peer_name, name, slot.value.as_ref())
+        } else {
+            let peer_val = state
+                .scopes
+                .get(peer_sym, state.policy.scope_mode)
+                .and_then(|s| s.value.as_ref());
+            (name, peer_name, peer_val)
+        };
+        out.extend_from_slice(scalar_n);
+        out.push(b' ');
+        out.extend_from_slice(array_n);
+        if let Some(av) = array_val {
+            out.push(b'=');
+            format_var_value_rhs(av, slot.flags, out);
+        }
+        if sep != b':' {
+            out.push(b' ');
+            if sep == 0 {
+                out.extend_from_slice(b"''");
+            } else {
+                out.extend_from_slice(&quote_zsh_minimal(&[sep]));
+            }
+        }
+        out.push(b'\n');
+        return;
+    }
     out.extend_from_slice(name);
     if let Some(ref val) = slot.value {
         out.push(b'=');
-        match val {
-            Value::Integer(n) => out.extend_from_slice(n.to_string().as_bytes()),
-            Value::Float(f) => out.extend_from_slice(format!("{f}").as_bytes()),
-            Value::Scalar(s) => out.extend_from_slice(&quote_zsh_minimal(s.as_bytes())),
-            Value::DenseArray(elems) => {
-                if elems.is_empty() {
-                    out.extend_from_slice(b"()");
-                } else {
-                    out.extend_from_slice(b"( ");
-                    for elem in elems {
-                        out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                        out.push(b' ');
-                    }
-                    out.push(b')');
-                }
-            }
-            Value::SparseArray(map) => {
-                out.extend_from_slice(b"( ");
-                for elem in map.values() {
-                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                    out.push(b' ');
-                }
-                out.push(b')');
-            }
-            Value::AssocArray(map) => {
-                let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
-                pairs.sort_unstable_by_key(|(k, _)| *k);
-                out.extend_from_slice(b"( ");
-                for (k, v) in pairs {
-                    out.push(b'[');
-                    out.extend_from_slice(k.as_bytes());
-                    out.extend_from_slice(b"]=");
-                    out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
-                    out.push(b' ');
-                }
-                out.push(b')');
-            }
-        }
+        format_var_value_rhs(val, slot.flags, out);
+    } else {
+        out.extend_from_slice(b"=''");
     }
     out.push(b'\n');
 }

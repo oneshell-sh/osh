@@ -7,6 +7,7 @@ mod modifiers;
 pub mod param;
 pub mod prompt;
 pub(crate) mod subscript;
+mod var_format;
 mod zsh_flags;
 
 pub use prompt::expand_prompt;

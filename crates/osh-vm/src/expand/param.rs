@@ -94,7 +94,15 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let joined = ParamVal::Array(elems).to_scalar(&[sep]);
                 return Ok(WordFragment::Single(make_seg(joined)));
             }
-            let items: Vec<Vec<Segment>> = elems.into_iter().map(make_seg).collect();
+            let items: Vec<Vec<Segment>> = if in_double_quotes {
+                elems.into_iter().map(make_seg).collect()
+            } else {
+                elems
+                    .into_iter()
+                    .filter(|e| !e.is_empty())
+                    .map(make_seg)
+                    .collect()
+            };
             match concat_mode {
                 ConcatMode::Splice => Ok(WordFragment::Splice(items)),
                 ConcatMode::Cartesian { empty_annihilates } => Ok(WordFragment::Cartesian {
@@ -230,9 +238,12 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         let type_meta = resolved.type_meta;
         let target_sym = resolved.sym;
 
-        // Zsh `(P)` flag: indirect variable lookup.
+        // Zsh `(P)` flag: indirect variable lookup uses raw stored value (pre `-u`/`-l`).
         if has_indirect_p {
-            let name = val.to_scalar(b" ");
+            let name = match &type_meta {
+                Some((raw_v, _)) => raw_v.to_scalar_bytes(b' '),
+                None => val.to_scalar(b" "),
+            };
             if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
                 val = resolve_named(ctx, sym)?.val;
             } else {
@@ -250,6 +261,13 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
                 wants_keys_flag,
                 wants_values_flag,
             )?;
+        } else if !skip_sub_for_op_keys
+            && !matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
+            && matches!(param.target, osh_hir::ParamTarget::Named(_))
+            && ctx.state.get_zsh_option("ksharrays").unwrap_or(false)
+            && let ParamVal::Array(elems) = val
+        {
+            val = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());
         }
         (val, type_meta, target_sym)
     };

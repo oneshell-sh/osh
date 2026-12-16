@@ -189,6 +189,7 @@ impl ScopeStack {
                 value: scalar_val,
                 flags: scalar_flags,
                 tied_peer: Some((array, sep)),
+                justify_width: 0,
             },
         );
         self.write_slot_in_frame(
@@ -199,6 +200,7 @@ impl ScopeStack {
                 value: array_val,
                 flags: array_flags,
                 tied_peer: Some((scalar, sep)),
+                justify_width: 0,
             },
         );
         Ok(())
@@ -293,19 +295,22 @@ impl ScopeStack {
             .or_else(|| self.find_cell_in_visible_frames(peer_sym, mode));
         match peer_loc {
             Some((frame_idx, slot_idx)) => {
-                let (flags, tied_peer) = match &self.frames[frame_idx].slots[slot_idx] {
-                    ScopeCell::Slot(existing) => (existing.flags, existing.tied_peer),
-                    _ => (VarFlags::empty(), Some((primary_sym, sep))),
-                };
-                let coerced = peer_val.apply_case_flags(flags);
+                let (flags, tied_peer, justify_width) =
+                    match &self.frames[frame_idx].slots[slot_idx] {
+                        ScopeCell::Slot(existing) => {
+                            (existing.flags, existing.tied_peer, existing.justify_width)
+                        }
+                        _ => (VarFlags::empty(), Some((primary_sym, sep)), 0),
+                    };
                 self.write_slot_in_frame(
                     frame_idx,
                     Some(slot_idx),
                     VarSlot {
                         name: peer_sym,
-                        value: Some(coerced),
+                        value: Some(peer_val),
                         flags,
                         tied_peer: tied_peer.or(Some((primary_sym, sep))),
+                        justify_width,
                     },
                 );
             }
@@ -323,10 +328,35 @@ impl ScopeStack {
                         value: Some(peer_val),
                         flags,
                         tied_peer: Some((primary_sym, sep)),
+                        justify_width: 0,
                     },
                 );
             }
         }
+    }
+
+    pub(super) fn is_readonly_in_scope(
+        &self,
+        sym: Symbol,
+        preferred_frame: usize,
+        mode: ScopeLookupMode,
+    ) -> bool {
+        self.find_peer_flags(sym, preferred_frame, mode)
+            .is_some_and(|f| f.contains(VarFlags::READONLY))
+    }
+
+    pub(super) fn find_peer_flags(
+        &self,
+        sym: Symbol,
+        preferred_frame: usize,
+        mode: ScopeLookupMode,
+    ) -> Option<VarFlags> {
+        if let Some(slot_idx) = self.frames[preferred_frame].find_slot(sym)
+            && let ScopeCell::Slot(slot) = &self.frames[preferred_frame].slots[slot_idx]
+        {
+            return Some(slot.flags);
+        }
+        self.get(sym, mode).map(|slot| slot.flags)
     }
 }
 
@@ -419,9 +449,6 @@ pub(crate) fn prepare_value(
     } else {
         val
     };
-    if flags.intersects(VarFlags::LOWERCASE | VarFlags::UPPERCASE) {
-        val = val.apply_case_flags(flags);
-    }
     if flags.contains(VarFlags::UNIQUE) {
         val.apply_unique();
     }

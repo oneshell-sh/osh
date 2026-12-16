@@ -1,6 +1,7 @@
 //! Variable declaration builtins (`export`, `readonly`, `local`, `typeset`, `declare`,
 //! `integer`, `float`) plus option and emulation re-exports.
 
+mod apply;
 mod emulate;
 pub(crate) mod format;
 mod opts;
@@ -10,22 +11,23 @@ pub(crate) use opts::{
     builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset, builtin_unsetopt,
 };
 
+use apply::{
+    GLOBAL_FRAME_IDX, apply_typeset_subscript, local_frame_idx, parse_opt_num, split_name_val,
+    update_slot_flags,
+};
 pub(super) use format::print_vars_matching;
 use format::{
-    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, encode_float_fmt, encode_int_base,
-    list_functions,
+    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, PrintVarMode, encode_float_fmt,
+    encode_int_base, list_functions, print_vars_with_mode,
 };
-use osh_core::{ExitStatus, SmallBytes, Symbol};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
-use crate::util::{is_valid_ident, parse_int_arg, write_stderr};
-
-/// Global frame index inside `ScopeStack::frames` (`Universal = 0`, `Global = 1`).
-const GLOBAL_FRAME_IDX: usize = 1;
+use crate::util::{is_valid_ident, write_stderr};
 
 #[derive(Default)]
 struct TypesetOpts {
@@ -34,11 +36,13 @@ struct TypesetOpts {
     int_base: Option<u8>,
     float_fixed: Option<bool>,
     float_prec: Option<u8>,
+    justify_width: Option<u16>,
     force_global: bool,
     force_local: bool,
     array: bool,
     assoc: bool,
     tied: bool,
+    untie_error: bool,
     nameref: bool,
     print_mode: bool,
     functions: bool,
@@ -46,6 +50,7 @@ struct TypesetOpts {
     func_trace: Option<bool>,
     func_trace_local: Option<bool>,
     pattern_mode: bool,
+    pattern_plus: bool,
 }
 
 /// `export [-pn] [name[=value] ...]`
@@ -126,7 +131,12 @@ pub(crate) fn builtin_readonly<W: OsWorld>(
         break;
     }
     if idx >= args.len() {
-        return print_vars_matching(state, world, VarFlags::READONLY, None, "readonly ");
+        let prefix = if state.get_zsh_option("posixbuiltins").unwrap_or(false) {
+            "readonly "
+        } else {
+            "typeset "
+        };
+        return print_vars_matching(state, world, VarFlags::READONLY, None, prefix);
     }
     let opts = TypesetOpts {
         add_flags: VarFlags::READONLY,
@@ -198,6 +208,11 @@ fn run_typeset<W: OsWorld>(
             idx += 1;
             break;
         }
+        if b == b"+" {
+            opts.pattern_plus = true;
+            idx += 1;
+            continue;
+        }
         if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
             break;
         }
@@ -211,56 +226,32 @@ fn run_typeset<W: OsWorld>(
                 b'r' => set_flag(&mut opts, VarFlags::READONLY, adding),
                 b'i' => {
                     set_flag(&mut opts, VarFlags::INTEGER, adding);
-                    if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                        if adding
-                            && let Some(base) = parse_int_arg(&b[ci + 1..])
-                            && (2..=36).contains(&base)
-                        {
-                            opts.int_base = Some(base as u8);
-                        }
-                        break;
+                    if adding {
+                        opts.remove_flags |= VarFlags::FLOAT;
                     }
-                    if ci + 1 == b.len()
-                        && let Some(next) = args.get(idx + 1)
-                        && next.as_bytes().iter().all(u8::is_ascii_digit)
-                        && !next.is_empty()
-                    {
-                        if adding
-                            && let Some(base) = parse_int_arg(next.as_bytes())
-                            && (2..=36).contains(&base)
-                        {
+                    if let Some(base) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 2, 36) {
+                        if adding {
                             opts.int_base = Some(base as u8);
                         }
-                        consumed_next = true;
+                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
+                            break;
+                        }
                     }
                 }
                 b'F' | b'E' => {
                     let is_fixed = b[ci] == b'F';
                     set_flag(&mut opts, VarFlags::FLOAT, adding);
                     if adding {
+                        opts.remove_flags |= VarFlags::INTEGER;
                         opts.float_fixed = Some(is_fixed);
                     }
-                    if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                        if adding
-                            && let Some(p) = parse_int_arg(&b[ci + 1..])
-                            && (0..=63).contains(&p)
-                        {
+                    if let Some(p) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 0, 63) {
+                        if adding {
                             opts.float_prec = Some(p as u8);
                         }
-                        break;
-                    }
-                    if ci + 1 == b.len()
-                        && let Some(next) = args.get(idx + 1)
-                        && next.as_bytes().iter().all(u8::is_ascii_digit)
-                        && !next.is_empty()
-                    {
-                        if adding
-                            && let Some(p) = parse_int_arg(next.as_bytes())
-                            && (0..=63).contains(&p)
-                        {
-                            opts.float_prec = Some(p as u8);
+                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
+                            break;
                         }
-                        consumed_next = true;
                     }
                 }
                 b'a' => opts.array = adding,
@@ -272,8 +263,10 @@ fn run_typeset<W: OsWorld>(
                 b'T' => {
                     if opts.functions {
                         opts.func_trace_local = Some(adding);
+                    } else if adding {
+                        opts.tied = true;
                     } else {
-                        opts.tied = adding;
+                        opts.untie_error = true;
                     }
                 }
                 b'n' => opts.nameref = adding,
@@ -284,11 +277,38 @@ fn run_typeset<W: OsWorld>(
                         opts.functions_names_only = true;
                     }
                 }
-                b'm' => opts.pattern_mode = true,
+                b'm' => {
+                    opts.pattern_mode = true;
+                    if !adding {
+                        opts.pattern_plus = true;
+                    }
+                }
                 b't' if opts.functions => {
                     opts.func_trace = Some(adding);
                 }
-                b'L' | b'R' | b'Z' | b'h' | b't' => {}
+                b't' => set_flag(&mut opts, VarFlags::TAGGED, adding),
+                b'L' | b'R' | b'Z' => {
+                    let flag = match b[ci] {
+                        b'L' => VarFlags::LEFT_JUSTIFY,
+                        b'R' => VarFlags::RIGHT_JUSTIFY,
+                        _ => VarFlags::ZERO_FILL,
+                    };
+                    set_flag(&mut opts, flag, adding);
+                    if adding && flag == VarFlags::LEFT_JUSTIFY {
+                        opts.remove_flags |= VarFlags::RIGHT_JUSTIFY;
+                    } else if adding && flag == VarFlags::RIGHT_JUSTIFY {
+                        opts.remove_flags |= VarFlags::LEFT_JUSTIFY;
+                    }
+                    if let Some(w) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 0, 65535) {
+                        if adding {
+                            opts.justify_width = Some(w as u16);
+                        }
+                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
+                            break;
+                        }
+                    }
+                }
+                b'h' => {}
                 _ => {
                     write_stderr(
                         world,
@@ -324,15 +344,42 @@ fn run_typeset<W: OsWorld>(
             world,
         );
     }
+    if opts.untie_error {
+        write_stderr(world, cmd_name, "use unset to remove tied variables");
+        return Ok(ExitStatus::FAILURE);
+    }
     if opts.tied {
         return handle_tied_typeset(cmd_name, rest, &opts, state, world);
     }
+    if opts.pattern_mode && !rest.is_empty() {
+        let pats: Vec<&[u8]> = rest.iter().map(SmallBytes::as_bytes).collect();
+        let mode = if opts.print_mode {
+            PrintVarMode::PatternPrintP
+        } else if opts.pattern_plus {
+            PrintVarMode::PatternTypes
+        } else {
+            PrintVarMode::PatternAssign
+        };
+        return print_vars_with_mode(state, world, opts.add_flags, Some(&pats), "typeset ", mode);
+    }
     if rest.is_empty() {
-        return print_vars_matching(state, world, opts.add_flags, None, "typeset ");
+        let mode = if opts.pattern_plus {
+            PrintVarMode::PatternTypes
+        } else {
+            PrintVarMode::Normal
+        };
+        return print_vars_with_mode(state, world, opts.add_flags, None, "typeset ", mode);
     }
     if opts.print_mode {
         let names: Vec<&[u8]> = rest.iter().map(SmallBytes::as_bytes).collect();
-        return print_vars_matching(state, world, VarFlags::empty(), Some(&names), "typeset ");
+        return print_vars_with_mode(
+            state,
+            world,
+            VarFlags::empty(),
+            Some(&names),
+            "typeset ",
+            PrintVarMode::ExplicitPrintP,
+        );
     }
 
     apply_typeset_args(cmd_name, rest, &opts, state, world)
@@ -368,16 +415,20 @@ fn handle_tied_typeset<W: OsWorld>(
         write_stderr(world, cmd_name, "-T requires scalar and array names");
         return Ok(ExitStatus::FAILURE);
     }
+    if rest.len() > 3 {
+        write_stderr(world, cmd_name, "too many arguments for -T");
+        return Ok(ExitStatus::FAILURE);
+    }
     let (scalar_name, init_val) = split_name_val(rest[0].as_bytes());
-    let array_name = rest[1].as_bytes();
+    let (array_name, _) = split_name_val(rest[1].as_bytes());
     if !is_valid_ident(scalar_name) || !is_valid_ident(array_name) {
         write_stderr(world, cmd_name, "not valid in this context");
         return Ok(ExitStatus::FAILURE);
     }
-    let sep = rest
-        .get(2)
-        .and_then(|s| s.as_bytes().first().copied())
-        .unwrap_or(b':');
+    let sep = match rest.get(2) {
+        Some(s) => s.as_bytes().first().copied().unwrap_or(0),
+        None => b':',
+    };
     let local = opts.force_local || (!opts.force_global && is_in_function(state));
     let scalar_sym = state.intern(scalar_name);
     let array_sym = state.intern(array_name);
@@ -385,8 +436,22 @@ fn handle_tied_typeset<W: OsWorld>(
     state.scopes.tie_vars(scalar_sym, array_sym, sep, local)?;
 
     if !opts.add_flags.is_empty() {
-        update_slot_flags(state, scalar_sym, opts.add_flags, opts.remove_flags, local)?;
-        update_slot_flags(state, array_sym, opts.add_flags, opts.remove_flags, local)?;
+        update_slot_flags(
+            state,
+            scalar_sym,
+            opts.add_flags,
+            opts.remove_flags,
+            opts.justify_width,
+            local,
+        )?;
+        update_slot_flags(
+            state,
+            array_sym,
+            opts.add_flags,
+            opts.remove_flags,
+            opts.justify_width,
+            local,
+        )?;
     }
 
     if let Some(val) = init_val {
@@ -431,6 +496,23 @@ fn apply_typeset_args<W: OsWorld>(
 
     for arg in rest {
         let (name_b, val_opt) = split_name_val(arg.as_bytes());
+        if let Some(lb) = name_b.iter().position(|&b| b == b'[')
+            && name_b.ends_with(b"]")
+            && is_valid_ident(&name_b[..lb])
+        {
+            if !apply_typeset_subscript(
+                cmd_name,
+                &name_b[..lb],
+                &name_b[lb + 1..name_b.len() - 1],
+                val_opt.unwrap_or(b""),
+                make_local,
+                state,
+                world,
+            )? {
+                status = ExitStatus::FAILURE;
+            }
+            continue;
+        }
         if !is_valid_ident(name_b) {
             write_stderr(
                 world,
@@ -456,7 +538,9 @@ fn apply_typeset_args<W: OsWorld>(
             } else if opts.array {
                 Value::DenseArray(vec![SmallBytes::from_slice(v)])
             } else if opts.add_flags.contains(VarFlags::INTEGER) {
-                Value::Integer(parse_int_arg(v).unwrap_or(0))
+                Value::Integer(Value::Scalar(SmallBytes::from_slice(v)).to_int())
+            } else if opts.add_flags.contains(VarFlags::FLOAT) {
+                Value::Float(Value::Scalar(SmallBytes::from_slice(v)).to_float())
             } else {
                 Value::Scalar(SmallBytes::from_slice(v))
             }),
@@ -505,7 +589,9 @@ fn apply_typeset_args<W: OsWorld>(
             }
             if opts.int_base.is_some()
                 || opts.float_fixed.is_some()
+                || opts.justify_width.is_some()
                 || !opts.remove_flags.is_empty()
+                || opts.add_flags.contains(VarFlags::UNIQUE)
             {
                 let mut clear = opts.remove_flags;
                 if opts.int_base.is_some() {
@@ -521,7 +607,7 @@ fn apply_typeset_args<W: OsWorld>(
                 if let Some(fixed) = opts.float_fixed {
                     add_b |= encode_float_fmt(fixed, opts.float_prec);
                 }
-                let _ = update_slot_flags(state, sym, add_b, clear, true);
+                let _ = update_slot_flags(state, sym, add_b, clear, opts.justify_width, true);
             }
         } else {
             let mode = state.policy.scope_mode;
@@ -543,6 +629,10 @@ fn apply_typeset_args<W: OsWorld>(
                     Some(Value::Integer(0))
                 } else if opts.add_flags.contains(VarFlags::FLOAT) {
                     Some(Value::Float(0.0))
+                } else if opts.add_flags.contains(VarFlags::READONLY)
+                    && !state.get_zsh_option("posixbuiltins").unwrap_or(false)
+                {
+                    Some(Value::Scalar(SmallBytes::empty()))
                 } else {
                     None
                 };
@@ -575,9 +665,17 @@ fn apply_typeset_args<W: OsWorld>(
             if opts.float_prec.is_some() {
                 effective_remove |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
             }
-            if (!effective_add.is_empty() || !effective_remove.is_empty())
-                && let Err(err) =
-                    update_slot_flags(state, sym, effective_add, effective_remove, false)
+            if (!effective_add.is_empty()
+                || !effective_remove.is_empty()
+                || opts.justify_width.is_some())
+                && let Err(err) = update_slot_flags(
+                    state,
+                    sym,
+                    effective_add,
+                    effective_remove,
+                    opts.justify_width,
+                    false,
+                )
             {
                 write_stderr(world, cmd_name, &err.to_string());
                 status = ExitStatus::FAILURE;
@@ -591,71 +689,4 @@ fn apply_typeset_args<W: OsWorld>(
     }
 
     Ok(status)
-}
-
-fn local_frame_idx(state: &ShellState) -> usize {
-    for (idx, frame) in state.scopes.frames.iter().enumerate().rev() {
-        if !matches!(frame.kind, ScopeKind::TempEnv) {
-            return idx;
-        }
-    }
-    GLOBAL_FRAME_IDX
-}
-
-fn update_slot_flags(
-    state: &mut ShellState,
-    sym: Symbol,
-    add: VarFlags,
-    remove: VarFlags,
-    local_only: bool,
-) -> Result<(), VmError> {
-    let target_loc = if local_only {
-        let fi = local_frame_idx(state);
-        state.scopes.frames[fi].find_slot(sym).map(|si| (fi, si))
-    } else {
-        let mut found = None;
-        for (fi, frame) in state.scopes.frames.iter().enumerate().rev() {
-            if let Some(si) = frame.find_slot(sym) {
-                found = Some((fi, si));
-                break;
-            }
-        }
-        found
-    };
-    let Some((fi, si)) = target_loc else {
-        return Ok(());
-    };
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        if slot.flags.contains(VarFlags::READONLY) && !remove.is_empty() {
-            return Err(VmError::State(osh_state::StateError::ReadonlyVariable {
-                name: sym,
-            }));
-        }
-        slot.flags.remove(remove);
-        slot.flags |= add;
-        if let Some(ref mut val) = slot.value {
-            if slot.flags.contains(VarFlags::INTEGER) {
-                *val = Value::Integer(val.to_int());
-            } else if slot.flags.contains(VarFlags::FLOAT) {
-                *val = Value::Float(val.to_float());
-            }
-            if slot
-                .flags
-                .intersects(VarFlags::LOWERCASE | VarFlags::UPPERCASE)
-            {
-                *val = val.apply_case_flags(slot.flags);
-            }
-            if slot.flags.contains(VarFlags::UNIQUE) {
-                val.apply_unique();
-            }
-        }
-    }
-    Ok(())
-}
-
-fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    match bytes.iter().position(|&b| b == b'=') {
-        Some(pos) => (&bytes[..pos], Some(&bytes[pos + 1..])),
-        None => (bytes, None),
-    }
 }

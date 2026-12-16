@@ -1,7 +1,8 @@
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, WordExpr, WordId, WordPart,
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, ListOp, RedirId, SimpleCmd,
+    Stmt, StmtId, WordExpr, WordId, WordPart,
 };
 use smallvec::SmallVec;
 
@@ -189,12 +190,111 @@ impl ZshParser<'_, '_, '_, '_> {
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizes declaration builtin with parsed assigns, args, redirs, and flags"
+    )]
+    pub(crate) fn finalize_decl_array_assigns(
+        &mut self,
+        mut assigns: SmallVec<[Assignment; 2]>,
+        args: SmallVec<[WordId; 4]>,
+        redirs: SmallVec<[RedirId; 2]>,
+        mut decl_array_assigns: SmallVec<[Assignment; 2]>,
+        decl_has_non_flag_args: bool,
+        decl_needs_predeclare: bool,
+        decl_is_readonly: bool,
+        start_span: Span,
+    ) -> StmtId {
+        if !decl_has_non_flag_args && assigns.is_empty() && !decl_needs_predeclare {
+            return self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: decl_array_assigns,
+                    args: SmallVec::new(),
+                    redirs,
+                }),
+                start_span,
+            );
+        }
+        if decl_needs_predeclare {
+            let mut decl_args = args;
+            for arr_a in &mut decl_array_assigns {
+                if let AssignTarget::Var(sym) = arr_a.target
+                    && let Some(name) = self.interner.try_resolve(sym).map(<[u8]>::to_vec)
+                {
+                    let wid = self
+                        .unit
+                        .alloc_word(WordExpr::literal(name, true), start_span);
+                    decl_args.push(wid);
+                }
+                arr_a.scope = AssignScope::Default;
+            }
+            for a in &mut assigns {
+                a.scope = AssignScope::EnvPrefix;
+            }
+            let decl_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns,
+                    args: decl_args,
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
+            );
+            let array_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: decl_array_assigns,
+                    args: SmallVec::new(),
+                    redirs,
+                }),
+                start_span,
+            );
+            let (first, second) = if decl_is_readonly {
+                (array_stmt, decl_stmt)
+            } else {
+                (decl_stmt, array_stmt)
+            };
+            return self.unit.alloc_stmt(
+                Stmt::List {
+                    first,
+                    op: ListOp::Seq,
+                    second,
+                },
+                start_span,
+            );
+        }
+        let array_stmt = self.unit.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns: decl_array_assigns,
+                args: SmallVec::new(),
+                redirs: SmallVec::new(),
+            }),
+            start_span,
+        );
+        for a in &mut assigns {
+            a.scope = AssignScope::EnvPrefix;
+        }
+        let rest_stmt = self.unit.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns,
+                args,
+                redirs,
+            }),
+            start_span,
+        );
+        self.unit.alloc_stmt(
+            Stmt::List {
+                first: array_stmt,
+                op: ListOp::Seq,
+                second: rest_stmt,
+            },
+            start_span,
+        )
+    }
 }
 
 pub(crate) fn decl_builtin_base_scope(word: &[u8]) -> Option<AssignScope> {
     match word {
-        b"local" | b"private" => Some(AssignScope::Local),
-        b"typeset" | b"declare" => Some(AssignScope::Default),
+        b"local" | b"private" | b"typeset" | b"declare" => Some(AssignScope::Local),
         b"export" => Some(AssignScope::Export),
         b"readonly" => Some(AssignScope::Readonly),
         b"integer" => Some(AssignScope::Integer),
