@@ -41,16 +41,32 @@ pub mod io;
 mod io_columns;
 pub mod modules;
 mod printf;
+#[path = "modules/private.rs"]
+mod private;
 pub mod registry;
 pub mod system;
 mod test_expr;
 mod util;
 pub mod vars;
 pub mod zle_comp;
+#[path = "modules/zmodload.rs"]
+mod zmodload;
+#[path = "modules/zmodload_catalog.rs"]
+mod zmodload_catalog;
+#[path = "modules/zmodload_features.rs"]
+mod zmodload_features;
 pub mod zutil;
+
+/// Retains a public compile-time reference to the legacy `system::builtin_zmodload` entry point
+/// while `system/` is frozen by parallel worktree ownership.
+#[doc(hidden)]
+pub const _KEEP_LEGACY_ZMODLOAD: BuiltinFn<osh_sys::MockWorld> = system::builtin_zmodload;
 
 #[cfg(test)]
 mod tests_modules;
+#[cfg(test)]
+#[path = "modules/tests_zmodload.rs"]
+mod tests_zmodload;
 #[cfg(test)]
 mod tests_zsh;
 

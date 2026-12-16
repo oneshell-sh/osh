@@ -1,10 +1,12 @@
-//! `zsh/zutil` module builtins: `zstyle`, `zparseopts`, and `zformat`.
+//! `zsh/zutil` module builtins: `zstyle`, `zparseopts`, `zformat`, and `zregexparse`.
 
 mod zformat;
 mod zparseopts;
+mod zregexparse;
 
 pub(crate) use zformat::builtin_zformat;
 pub(crate) use zparseopts::builtin_zparseopts;
+pub(crate) use zregexparse::builtin_zregexparse;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;

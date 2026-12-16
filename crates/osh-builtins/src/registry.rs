@@ -7,7 +7,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{BuiltinDispatcher, EvalHost, VmError};
 
-use crate::{control, io, modules, system, vars, zle_comp, zutil};
+use crate::{control, io, modules, private, system, vars, zle_comp, zmodload, zutil};
 
 /// Function pointer signature implemented by every shell builtin.
 pub type BuiltinFn<W> = fn(
@@ -91,6 +91,7 @@ pub(crate) const ALL_BUILTIN_NAMES: &[&[u8]] = &[
     b"popd",
     b"print",
     b"printf",
+    b"private",
     b"pushd",
     b"pwd",
     b"read",
@@ -134,6 +135,7 @@ pub(crate) const ALL_BUILTIN_NAMES: &[&[u8]] = &[
     b"zle",
     b"zmodload",
     b"zparseopts",
+    b"zregexparse",
     b"zstat",
     b"zstyle",
     b"zsystem",
@@ -143,7 +145,7 @@ struct StaticTable<W: OsWorld>(PhantomData<W>);
 
 impl<W: OsWorld> StaticTable<W> {
     /// Sorted static dispatch table stored in `.rodata` (zero heap allocation at startup).
-    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 99] = [
+    const ENTRIES: [(&'static [u8], BuiltinFn<W>); 101] = [
         (b".", control::builtin_dot),
         (b":", control::builtin_colon),
         (b"[", control::builtin_bracket),
@@ -197,6 +199,7 @@ impl<W: OsWorld> StaticTable<W> {
         (b"popd", system::builtin_popd),
         (b"print", io::builtin_print),
         (b"printf", io::builtin_printf),
+        (b"private", private::builtin_private),
         (b"pushd", system::builtin_pushd),
         (b"pwd", system::builtin_pwd),
         (b"read", io::builtin_read),
@@ -238,8 +241,9 @@ impl<W: OsWorld> StaticTable<W> {
         (b"zf_rmdir", modules::builtin_zf_rmdir),
         (b"zformat", zutil::builtin_zformat),
         (b"zle", zle_comp::builtin_zle),
-        (b"zmodload", system::builtin_zmodload),
+        (b"zmodload", zmodload::builtin_zmodload),
         (b"zparseopts", zutil::builtin_zparseopts),
+        (b"zregexparse", zutil::builtin_zregexparse),
         (b"zstat", modules::builtin_zstat),
         (b"zstyle", zutil::builtin_zstyle),
         (b"zsystem", modules::builtin_zsystem),

@@ -1,0 +1,547 @@
+//! Full Zsh 5.9 `zmodload` builtin entry point: option parsing, aliases (`-A`/`-R`),
+//! dependencies (`-d`), legacy autoloads (`-ab`/`-ac`/`-ap`/`-af`), load/unload,
+//! and dispatch to `zmodload_features` for `-F` feature operations.
+
+use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
+use osh_state::{ModuleState, ShellState};
+use osh_sys::OsWorld;
+use osh_vm::{EvalHost, VmError};
+
+use crate::util::{write_all_fd, write_stderr};
+use crate::zmodload_catalog::{
+    canonicalize_module_name, catalog_features, feature_kind_error_label, lookup_module,
+};
+use crate::zmodload_features::{
+    apply_feature_disable, apply_feature_enable, current_enabled_features,
+    handle_feature_autoloads, handle_feature_ops,
+};
+
+#[derive(Default)]
+pub(crate) struct ZmodloadOpts {
+    pub query_loaded: bool,
+    pub ignore_errors: bool,
+    pub unload: bool,
+    pub feature_mode: bool,
+    pub list_features: bool,
+    pub list_commands: bool,
+    pub autoload: bool,
+    pub alias_mode: bool,
+    pub remove_alias: bool,
+    pub dep_mode: bool,
+    pub infix_cond: bool,
+    pub kind_builtin: bool,
+    pub kind_cond: bool,
+    pub kind_param: bool,
+    pub kind_mathfunc: bool,
+    pub array_param: Option<SmallBytes>,
+}
+
+/// `zmodload [-eiuFlLaAbcpfIRd] [-P array] [module [feature ...]]`
+pub(crate) fn builtin_zmodload<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut opts = ZmodloadOpts::default();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
+        }
+        if b.len() < 2 || b[0] != b'-' {
+            break;
+        }
+        let mut ci = 1usize;
+        let mut consumed_next = false;
+        while ci < b.len() {
+            match b[ci] {
+                b'e' => opts.query_loaded = true,
+                b'i' => opts.ignore_errors = true,
+                b'u' => opts.unload = true,
+                b'F' => opts.feature_mode = true,
+                b'l' => opts.list_features = true,
+                b'L' => opts.list_commands = true,
+                b'a' => opts.autoload = true,
+                b'A' => opts.alias_mode = true,
+                b'R' => opts.remove_alias = true,
+                b'd' => opts.dep_mode = true,
+                b'I' => opts.infix_cond = true,
+                b'b' => opts.kind_builtin = true,
+                b'c' => opts.kind_cond = true,
+                b'p' => opts.kind_param = true,
+                b'f' => opts.kind_mathfunc = true,
+                b'P' => {
+                    let val = if ci + 1 < b.len() {
+                        Some(SmallBytes::from_slice(&b[ci + 1..]))
+                    } else if let Some(next) = args.get(idx + 1) {
+                        consumed_next = true;
+                        Some(next.clone())
+                    } else {
+                        None
+                    };
+                    let Some(var) = val else {
+                        write_stderr(world, "zmodload", "option requires an argument: -P");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    opts.array_param = Some(var);
+                    break;
+                }
+                _ => {
+                    write_stderr(
+                        world,
+                        "zmodload",
+                        &format!("bad option: {}", String::from_utf8_lossy(b)),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+            }
+            ci += 1;
+        }
+        idx += if consumed_next { 2 } else { 1 };
+    }
+
+    let rest = &args[idx..];
+
+    if opts.alias_mode {
+        return handle_aliases(&opts, rest, state, world);
+    }
+    if opts.remove_alias {
+        return handle_remove_aliases(rest, state, world);
+    }
+    if opts.dep_mode {
+        return handle_deps(&opts, rest, state, world);
+    }
+    if !opts.feature_mode
+        && let Some(kind) = selected_legacy_kind(&opts)
+    {
+        return handle_legacy_autoloads(&opts, kind, rest, state, world);
+    }
+    if opts.feature_mode && opts.autoload {
+        return handle_feature_autoloads(&opts, rest, state, world);
+    }
+    if opts.feature_mode {
+        return handle_feature_ops(&opts, rest, state, world);
+    }
+    if opts.query_loaded {
+        return handle_query_loaded(rest, state);
+    }
+    if opts.unload {
+        return handle_unload(&opts, rest, state, world);
+    }
+    if rest.is_empty() {
+        return handle_list_loaded(&opts, state, world);
+    }
+    handle_load(&opts, rest, state, world)
+}
+
+fn selected_legacy_kind(opts: &ZmodloadOpts) -> Option<ModuleFeatureKind> {
+    if opts.kind_builtin {
+        Some(ModuleFeatureKind::Builtin)
+    } else if opts.kind_cond {
+        Some(if opts.infix_cond {
+            ModuleFeatureKind::InfixCond
+        } else {
+            ModuleFeatureKind::Condition
+        })
+    } else if opts.kind_param {
+        Some(ModuleFeatureKind::Param)
+    } else if opts.kind_mathfunc {
+        Some(ModuleFeatureKind::MathFunc)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn resolve_module_name(state: &ShellState, raw: &[u8]) -> SmallBytes {
+    let resolved = state.autoloads.module_features.resolve_alias(raw);
+    canonicalize_module_name(resolved)
+}
+
+pub(crate) fn is_module_loaded(state: &ShellState, canon: &[u8]) -> bool {
+    if canon == b"zsh/main" {
+        state.autoloads.module_features.is_main_loaded()
+    } else {
+        state.modules.is_loaded(canon)
+    }
+}
+
+fn handle_aliases<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if rest.is_empty() {
+        let mut pairs: Vec<(&[u8], &[u8])> = state
+            .autoloads
+            .module_features
+            .aliases()
+            .map(|(a, t)| (a.as_bytes(), t.as_bytes()))
+            .collect();
+        pairs.sort_unstable();
+        let mut out = Vec::new();
+        for (alias, target) in pairs {
+            format_alias_line(opts.list_commands, alias, target, &mut out);
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    let mut out = Vec::new();
+    for arg in rest {
+        let b = arg.as_bytes();
+        if let Some(eq) = b.iter().position(|&c| c == b'=') {
+            state.autoloads.module_features.set_alias(
+                SmallBytes::from_slice(&b[..eq]),
+                SmallBytes::from_slice(&b[eq + 1..]),
+            );
+        } else if let Some(t) = state
+            .autoloads
+            .module_features
+            .aliases()
+            .find(|(a, _)| a.as_bytes() == b)
+            .map(|(_, t)| t.as_bytes())
+        {
+            format_alias_line(opts.list_commands, b, t, &mut out);
+        } else {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!("no such alias: {}", String::from_utf8_lossy(b)),
+            );
+            status = ExitStatus::FAILURE;
+        }
+    }
+    if !out.is_empty() {
+        write_all_fd(world, Fd::STDOUT, &out)?;
+    }
+    Ok(status)
+}
+
+fn format_alias_line(list_commands: bool, alias: &[u8], target: &[u8], out: &mut Vec<u8>) {
+    if list_commands {
+        out.extend_from_slice(b"zmodload -A ");
+        out.extend_from_slice(alias);
+        out.push(b'=');
+        out.extend_from_slice(target);
+    } else {
+        out.extend_from_slice(alias);
+        out.extend_from_slice(b" -> ");
+        out.extend_from_slice(target);
+    }
+    out.push(b'\n');
+}
+
+fn handle_remove_aliases<W: OsWorld>(
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut status = ExitStatus::SUCCESS;
+    for arg in rest {
+        if state
+            .autoloads
+            .module_features
+            .remove_alias(arg.as_bytes())
+            .is_none()
+        {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!("no such alias: {}", String::from_utf8_lossy(arg.as_bytes())),
+            );
+            status = ExitStatus::FAILURE;
+        }
+    }
+    Ok(status)
+}
+
+fn handle_deps<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if rest.is_empty() {
+        let mut entries: Vec<(&[u8], &[SmallBytes])> = state
+            .autoloads
+            .module_features
+            .all_deps()
+            .map(|(m, d)| (m.as_bytes(), d))
+            .collect();
+        entries.sort_unstable_by_key(|&(m, _)| m);
+        let mut out = Vec::new();
+        for (mod_name, deps) in entries {
+            if opts.list_commands {
+                out.extend_from_slice(b"zmodload -d ");
+                out.extend_from_slice(mod_name);
+            } else {
+                out.extend_from_slice(mod_name);
+                out.push(b':');
+            }
+            for d in deps {
+                out.push(b' ');
+                out.extend_from_slice(d.as_bytes());
+            }
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mod_name = rest[0].clone();
+    if opts.unload {
+        state
+            .autoloads
+            .module_features
+            .remove_deps(mod_name.as_bytes(), &rest[1..]);
+    } else if rest.len() > 1 {
+        state
+            .autoloads
+            .module_features
+            .add_deps(mod_name, &rest[1..]);
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn handle_legacy_autoloads<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    kind: ModuleFeatureKind,
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if opts.unload {
+        let mut status = ExitStatus::SUCCESS;
+        let label = feature_kind_error_label(kind);
+        for name in rest {
+            let feat = ModuleFeature::new(kind, name.clone());
+            let removed = state
+                .autoloads
+                .module_features
+                .remove_legacy_autoload(&feat)
+                .is_some()
+                || (kind == ModuleFeatureKind::Condition
+                    && state
+                        .autoloads
+                        .module_features
+                        .remove_legacy_autoload(&ModuleFeature::new(
+                            ModuleFeatureKind::InfixCond,
+                            name.clone(),
+                        ))
+                        .is_some());
+            if !removed && !opts.ignore_errors {
+                write_stderr(
+                    world,
+                    "zmodload",
+                    &format!(
+                        "{}: no such {label}",
+                        String::from_utf8_lossy(name.as_bytes())
+                    ),
+                );
+                status = ExitStatus::FAILURE;
+            }
+        }
+        return Ok(status);
+    }
+
+    if rest.is_empty() {
+        let mut items: Vec<(&[u8], &[u8])> = state
+            .autoloads
+            .module_features
+            .legacy_autoloads()
+            .filter(|(f, _)| f.kind == kind)
+            .map(|(f, m)| (f.name.as_bytes(), m.as_bytes()))
+            .collect();
+        items.sort_unstable();
+        let mut out = Vec::new();
+        for (name, mod_name) in items {
+            if opts.list_commands {
+                out.extend_from_slice(b"zmodload -a");
+                out.push(kind.prefix_byte().to_ascii_lowercase());
+                out.push(b' ');
+                out.extend_from_slice(mod_name);
+                out.push(b' ');
+                out.extend_from_slice(name);
+            } else {
+                out.extend_from_slice(name);
+                out.extend_from_slice(b" (");
+                out.extend_from_slice(mod_name);
+                out.push(b')');
+            }
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mod_name = rest[0].clone();
+    let targets = if rest.len() == 1 {
+        &rest[0..1]
+    } else {
+        &rest[1..]
+    };
+    for name in targets {
+        state
+            .autoloads
+            .module_features
+            .add_legacy_autoload(ModuleFeature::new(kind, name.clone()), mod_name.clone());
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn handle_query_loaded(rest: &[SmallBytes], state: &ShellState) -> Result<ExitStatus, VmError> {
+    for m in rest {
+        let canon = resolve_module_name(state, m.as_bytes());
+        if !is_module_loaded(state, canon.as_bytes()) {
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn handle_unload<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut status = ExitStatus::SUCCESS;
+    for m in rest {
+        let canon = resolve_module_name(state, m.as_bytes());
+        if canon.as_bytes() == b"zsh/main" {
+            if !state.autoloads.module_features.is_main_loaded() {
+                if !opts.ignore_errors {
+                    write_stderr(
+                        world,
+                        "zmodload",
+                        &format!("no such module {}", String::from_utf8_lossy(m.as_bytes())),
+                    );
+                    status = ExitStatus::FAILURE;
+                }
+            } else {
+                state.autoloads.module_features.set_main_unloaded(true);
+            }
+            continue;
+        }
+        if !state.modules.is_loaded(canon.as_bytes()) {
+            let is_autoloaded = state.modules.state(canon.as_bytes())
+                == Some(ModuleState::Autoloaded)
+                || !crate::zmodload_features::effective_autoloads_for_module(
+                    state,
+                    canon.as_bytes(),
+                )
+                .is_empty();
+            if is_autoloaded {
+                state.modules.unload(canon.as_bytes());
+                continue;
+            }
+            if !opts.ignore_errors {
+                write_stderr(
+                    world,
+                    "zmodload",
+                    &format!("no such module {}", String::from_utf8_lossy(m.as_bytes())),
+                );
+                status = ExitStatus::FAILURE;
+            }
+            continue;
+        }
+        if let Some(enabled) = current_enabled_features(state, canon.as_bytes()) {
+            for feat in &enabled {
+                apply_feature_disable(feat, state);
+            }
+        }
+        state.modules.unload(canon.as_bytes());
+        state
+            .autoloads
+            .module_features
+            .clear_enabled_features(canon.as_bytes());
+    }
+    Ok(status)
+}
+
+fn handle_list_loaded<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    state: &ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut loaded: Vec<&[u8]> = state
+        .modules
+        .iter()
+        .filter_map(|(name, &st)| (st == ModuleState::Loaded).then_some(name.as_bytes()))
+        .collect();
+    if state.autoloads.module_features.is_main_loaded() && !loaded.contains(&b"zsh/main".as_slice())
+    {
+        loaded.push(b"zsh/main");
+    }
+    loaded.sort_unstable();
+    let mut out = Vec::new();
+    for m in loaded {
+        if opts.list_commands {
+            out.extend_from_slice(b"zmodload ");
+        }
+        out.extend_from_slice(m);
+        out.push(b'\n');
+    }
+    write_all_fd(world, Fd::STDOUT, &out)?;
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn handle_load<W: OsWorld>(
+    opts: &ZmodloadOpts,
+    rest: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut status = ExitStatus::SUCCESS;
+    for m in rest {
+        let canon = resolve_module_name(state, m.as_bytes());
+        if canon.as_bytes() == b"zsh/main" {
+            state.autoloads.module_features.set_main_unloaded(false);
+            continue;
+        }
+        let Some(entry) = lookup_module(canon.as_bytes()) else {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if opts.autoload {
+            state.modules.autoload(canon);
+            continue;
+        }
+
+        let was_loaded = state.modules.is_loaded(canon.as_bytes());
+        let mut enabled = if was_loaded {
+            current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        state.modules.load(canon.clone());
+
+        if let Some(all_feats) = catalog_features(entry) {
+            for feat in all_feats {
+                if !enabled.contains(&feat) {
+                    match apply_feature_enable(canon.as_bytes(), &feat, state, world)? {
+                        Ok(()) => enabled.push(feat),
+                        Err(code) => status = code,
+                    }
+                }
+            }
+            state
+                .autoloads
+                .module_features
+                .set_enabled_features(canon, enabled);
+        }
+    }
+    Ok(status)
+}

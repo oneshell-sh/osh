@@ -1,7 +1,227 @@
 use osh_core::{SmallBytes, Symbol};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use crate::zsh_zle::{KeymapTable, WidgetKind, WidgetTable};
+
+/// Kind of feature exposed by a Zsh module (`zmodload -F`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+pub enum ModuleFeatureKind {
+    Builtin,
+    Condition,
+    InfixCond,
+    Param,
+    MathFunc,
+}
+
+impl ModuleFeatureKind {
+    #[inline]
+    #[must_use]
+    pub const fn prefix_byte(self) -> u8 {
+        match self {
+            Self::Builtin => b'b',
+            Self::Condition => b'c',
+            Self::InfixCond => b'C',
+            Self::Param => b'p',
+            Self::MathFunc => b'f',
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_prefix_byte(b: u8) -> Option<Self> {
+        match b {
+            b'b' => Some(Self::Builtin),
+            b'c' => Some(Self::Condition),
+            b'C' => Some(Self::InfixCond),
+            b'p' => Some(Self::Param),
+            b'f' => Some(Self::MathFunc),
+            _ => None,
+        }
+    }
+}
+
+/// Typed identifier of a single Zsh module feature (e.g. `b:strftime`, `p:EPOCHSECONDS`).
+#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+pub struct ModuleFeature {
+    pub kind: ModuleFeatureKind,
+    pub name: SmallBytes,
+}
+
+impl ModuleFeature {
+    #[must_use]
+    pub fn new(kind: ModuleFeatureKind, name: impl Into<SmallBytes>) -> Self {
+        Self {
+            kind,
+            name: name.into(),
+        }
+    }
+
+    /// Parses `[+-]<kind>:<name>` into `(explicit_enable, ModuleFeature)`.
+    #[must_use]
+    pub fn parse_spec(raw: &[u8]) -> Option<(Option<bool>, Self)> {
+        let (enable, rest) = if let Some(r) = raw.strip_prefix(b"+") {
+            (Some(true), r)
+        } else if let Some(r) = raw.strip_prefix(b"-") {
+            (Some(false), r)
+        } else {
+            (None, raw)
+        };
+        if rest.len() < 3 || rest[1] != b':' {
+            return None;
+        }
+        let kind = ModuleFeatureKind::from_prefix_byte(rest[0])?;
+        Some((enable, Self::new(kind, SmallBytes::from_slice(&rest[2..]))))
+    }
+
+    #[must_use]
+    pub fn format_spec(&self) -> SmallBytes {
+        let mut buf = Vec::with_capacity(2 + self.name.len());
+        buf.push(self.kind.prefix_byte());
+        buf.push(b':');
+        buf.extend_from_slice(self.name.as_bytes());
+        SmallBytes::from(buf)
+    }
+}
+
+/// Per-shell module feature enablement, feature autoloads, aliases, and dependency graph.
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
+pub struct ModuleFeatureRegistry {
+    enabled: FxHashMap<SmallBytes, Vec<ModuleFeature>>,
+    autoloads: FxHashMap<SmallBytes, Vec<(ModuleFeature, bool)>>,
+    legacy_autoloads: FxHashMap<ModuleFeature, SmallBytes>,
+    aliases: FxHashMap<SmallBytes, SmallBytes>,
+    deps: FxHashMap<SmallBytes, Vec<SmallBytes>>,
+    main_unloaded: bool,
+    custom_autoload_mods: FxHashSet<SmallBytes>,
+}
+
+impl ModuleFeatureRegistry {
+    #[inline]
+    #[must_use]
+    pub const fn is_main_loaded(&self) -> bool {
+        !self.main_unloaded
+    }
+
+    #[inline]
+    pub fn set_main_unloaded(&mut self, unloaded: bool) {
+        self.main_unloaded = unloaded;
+    }
+
+    /// Resolves a module alias chain (bounded against cycles).
+    #[must_use]
+    pub fn resolve_alias<'a>(&'a self, name: &'a [u8]) -> &'a [u8] {
+        let mut cur = name;
+        for _ in 0..16 {
+            let Some(next) = self.aliases.get(cur) else {
+                break;
+            };
+            cur = next.as_bytes();
+        }
+        cur
+    }
+
+    pub fn set_alias(&mut self, alias: SmallBytes, target: SmallBytes) {
+        self.aliases.insert(alias, target);
+    }
+
+    pub fn remove_alias(&mut self, alias: &[u8]) -> Option<SmallBytes> {
+        self.aliases.remove(alias)
+    }
+
+    pub fn aliases(&self) -> impl Iterator<Item = (&SmallBytes, &SmallBytes)> {
+        self.aliases.iter()
+    }
+
+    pub fn set_enabled_features(&mut self, module: SmallBytes, features: Vec<ModuleFeature>) {
+        self.enabled.insert(module, features);
+    }
+
+    #[must_use]
+    pub fn enabled_features(&self, module: &[u8]) -> Option<&[ModuleFeature]> {
+        self.enabled.get(module).map(Vec::as_slice)
+    }
+
+    pub fn clear_enabled_features(&mut self, module: &[u8]) {
+        self.enabled.remove(module);
+    }
+
+    pub fn set_autoload_feature(&mut self, module: SmallBytes, feat: ModuleFeature, enable: bool) {
+        self.custom_autoload_mods.insert(module.clone());
+        let list = self.autoloads.entry(module).or_default();
+        if let Some(slot) = list.iter_mut().find(|(f, _)| *f == feat) {
+            slot.1 = enable;
+        } else {
+            list.push((feat, enable));
+        }
+    }
+
+    pub fn remove_autoload_feature(&mut self, module: &[u8], feat: &ModuleFeature) -> bool {
+        let Some(list) = self.autoloads.get_mut(module) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|(f, _)| f != feat);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            self.autoloads.remove(module);
+        }
+        removed
+    }
+
+    #[must_use]
+    pub fn autoload_features(&self, module: &[u8]) -> Option<&[(ModuleFeature, bool)]> {
+        self.autoloads.get(module).map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn has_custom_autoloads(&self, module: &[u8]) -> bool {
+        self.custom_autoload_mods.contains(module)
+    }
+
+    pub fn all_autoload_features(
+        &self,
+    ) -> impl Iterator<Item = (&SmallBytes, &[(ModuleFeature, bool)])> {
+        self.autoloads.iter().map(|(m, v)| (m, v.as_slice()))
+    }
+
+    pub fn add_legacy_autoload(&mut self, feat: ModuleFeature, module: SmallBytes) {
+        self.legacy_autoloads.insert(feat, module);
+    }
+
+    pub fn remove_legacy_autoload(&mut self, feat: &ModuleFeature) -> Option<SmallBytes> {
+        self.legacy_autoloads.remove(feat)
+    }
+
+    pub fn legacy_autoloads(&self) -> impl Iterator<Item = (&ModuleFeature, &SmallBytes)> {
+        self.legacy_autoloads.iter()
+    }
+
+    pub fn add_deps(&mut self, module: SmallBytes, new_deps: &[SmallBytes]) {
+        let entry = self.deps.entry(module).or_default();
+        for d in new_deps {
+            if !entry.contains(d) {
+                entry.push(d.clone());
+            }
+        }
+    }
+
+    pub fn remove_deps(&mut self, module: &[u8], remove_deps: &[SmallBytes]) {
+        if remove_deps.is_empty() {
+            self.deps.remove(module);
+            return;
+        }
+        if let Some(list) = self.deps.get_mut(module) {
+            list.retain(|d| !remove_deps.contains(d));
+            if list.is_empty() {
+                self.deps.remove(module);
+            }
+        }
+    }
+
+    pub fn all_deps(&self) -> impl Iterator<Item = (&SmallBytes, &[SmallBytes])> {
+        self.deps.iter().map(|(m, v)| (m, v.as_slice()))
+    }
+}
 
 /// Options recorded by `autoload` for a lazy-loaded shell function (`autoload -Uz`, `-Xk`, etc.).
 #[derive(Clone, Eq, PartialEq, Hash, Default, Debug)]
@@ -27,6 +247,8 @@ pub struct MathFuncSpec {
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct AutoloadTable {
     entries: FxHashMap<Symbol, AutoloadSpec>,
+    /// Per-shell `zmodload` feature, autoload, alias, and dependency registry.
+    pub module_features: ModuleFeatureRegistry,
 }
 
 impl AutoloadTable {
@@ -175,7 +397,7 @@ impl ZStyleTable {
         F: FnMut(&[u8], &[u8]) -> bool,
     {
         let mut best: Option<(PatternScore, &[SmallBytes])> = None;
-        for (idx, rule) in self.rules.iter().enumerate() {
+        for rule in &self.rules {
             if rule.style.as_bytes() != style {
                 continue;
             }
@@ -183,8 +405,8 @@ impl ZStyleTable {
             if !matcher(pat, context) {
                 continue;
             }
-            let score = pattern_specificity(pat, idx);
-            if best.is_none_or(|(best_score, _)| score >= best_score) {
+            let score = pattern_specificity(pat);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
                 best = Some((score, rule.values.as_slice()));
             }
         }
@@ -216,10 +438,9 @@ struct PatternScore {
     exact: bool,
     literal_bytes: usize,
     pattern_len: usize,
-    idx: usize,
 }
 
-fn pattern_specificity(pattern: &[u8], idx: usize) -> PatternScore {
+fn pattern_specificity(pattern: &[u8]) -> PatternScore {
     let mut literal_bytes = 0usize;
     let mut has_wildcard = false;
     for &b in pattern {
@@ -233,7 +454,6 @@ fn pattern_specificity(pattern: &[u8], idx: usize) -> PatternScore {
         exact: !has_wildcard,
         literal_bytes,
         pattern_len: pattern.len(),
-        idx,
     }
 }
 
