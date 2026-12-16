@@ -1,0 +1,349 @@
+use osh_core::{SmallBytes, Span};
+use osh_frontend::Diagnostic;
+
+use super::Lexer;
+
+impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
+    /// Skips horizontal whitespace and comments without pulling a token.
+    pub(crate) fn skip_ws_and_comments(&mut self) {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        self.skip_comment_if_any();
+    }
+
+    /// Peeks the next raw unconsumed byte on the lexer stream.
+    #[inline]
+    pub(crate) fn peek_byte(&self) -> Option<u8> {
+        self.peek_raw()
+    }
+
+    /// Consumes a single raw byte from the lexer stream.
+    #[inline]
+    pub(crate) fn bump_byte(&mut self) -> Option<u8> {
+        self.bump_raw()
+    }
+
+    /// Returns `true` if the upcoming raw bytes match unquoted keyword `kw` followed by a delimiter.
+    pub(crate) fn is_keyword_ahead(&mut self, kw: &[u8]) -> bool {
+        self.skip_ws_and_comments();
+        for (i, &b) in kw.iter().enumerate() {
+            if self.peek_raw_n(i) != Some(b) {
+                return false;
+            }
+        }
+        match self.peek_raw_n(kw.len()) {
+            None => true,
+            Some(next) => super::is_meta(next),
+        }
+    }
+
+    /// Returns `true` if the upcoming unconsumed input starts a Zsh numeric range glob
+    /// of the form `<[digits]-[digits]>` (e.g. `<->`, `<1->`, `<-12>`, `<1-10>`).
+    pub(super) fn starts_numeric_range_glob(&self) -> bool {
+        if self.peek_raw() != Some(b'<') {
+            return false;
+        }
+        let mut i = 1usize;
+        while self.peek_raw_n(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if self.peek_raw_n(i) != Some(b'-') {
+            return false;
+        }
+        i += 1;
+        while self.peek_raw_n(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        self.peek_raw_n(i) == Some(b'>')
+    }
+
+    /// Returns `true` if the upcoming `(` starts a `case` arm's optional leading `(`
+    /// rather than a glob group like `(free|net|open)bsd*)` or `(a|b)|c)`.
+    pub(crate) fn starts_case_arm_open_paren(&mut self) -> bool {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        if self.peek_raw() != Some(b'(') {
+            return false;
+        }
+        let Some(close) = self.find_matching_case_paren_offset(0) else {
+            return true;
+        };
+        matches!(
+            self.peek_raw_n(close + 1),
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'#')
+        )
+    }
+
+    fn find_matching_case_paren_offset(&self, start: usize) -> Option<usize> {
+        let mut i = start;
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        while let Some(b) = self.peek_raw_n(i) {
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if in_double {
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'[' => {
+                    i += 1;
+                    let mut first = true;
+                    while let Some(cb) = self.peek_raw_n(i) {
+                        if cb == b'\\' {
+                            i += 2;
+                            first = false;
+                            continue;
+                        }
+                        if cb == b'[' && self.peek_raw_n(i + 1) == Some(b':') {
+                            i += 2;
+                            while let Some(nb) = self.peek_raw_n(i) {
+                                i += 1;
+                                if nb == b':' && self.peek_raw_n(i) == Some(b']') {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            first = false;
+                            continue;
+                        }
+                        i += 1;
+                        if cb == b']' && !first {
+                            break;
+                        }
+                        if !(first && matches!(cb, b'!' | b'^')) {
+                            first = false;
+                        }
+                    }
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Scans one pattern inside a `case` arm, keeping balanced Zsh glob groups `(...)`,
+    /// numeric ranges `<m-n>`, and bracket classes `[...]` intact until a top-level `|` or `)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Diagnostic`] on unterminated quotes or nested substitutions.
+    pub(crate) fn scan_case_pattern(
+        &mut self,
+        has_leading_paren: bool,
+    ) -> Result<(SmallBytes, Span, bool), Diagnostic> {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        let mark = self.mark_start();
+        let mut out = Vec::new();
+        let mut quoted = false;
+        let mut paren_depth: usize = 0;
+
+        while let Some(b) = self.peek_raw() {
+            if paren_depth == 0
+                && (matches!(b, b'\r' | b'\n' | b';' | b'&' | b'|' | b')')
+                    || (!has_leading_paren && matches!(b, b' ' | b'\t')))
+            {
+                break;
+            }
+            match b {
+                b'\'' => {
+                    quoted = true;
+                    self.scan_single_quoted(&mut out, mark)?;
+                }
+                b'"' => {
+                    quoted = true;
+                    self.scan_double_quoted(&mut out, mark)?;
+                }
+                b'\\' => {
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    quoted = true;
+                    out.push(b'\\');
+                    if let Some(esc) = self.bump_raw() {
+                        out.push(esc);
+                    }
+                }
+                b'$' => self.scan_dollar(&mut out, &mut quoted, mark, false)?,
+                b'`' => self.scan_backtick(&mut out, mark)?,
+                b'[' => {
+                    out.push(self.bump_raw().expect("checked"));
+                    self.scan_cond_bracket_group(&mut out, mark)?;
+                }
+                b'(' => {
+                    paren_depth += 1;
+                    out.push(self.bump_raw().expect("checked"));
+                }
+                b')' if paren_depth > 0 => {
+                    paren_depth -= 1;
+                    out.push(self.bump_raw().expect("checked"));
+                }
+                _ => out.push(self.bump_raw().expect("checked")),
+            }
+        }
+        Ok((SmallBytes::from(out), self.finish_span(mark), quoted))
+    }
+
+    pub(super) fn scan_cond_word(
+        &mut self,
+        allow_regex_parens: bool,
+    ) -> Result<(SmallBytes, bool), Diagnostic> {
+        let mut out = Vec::new();
+        let mut quoted = false;
+        let mark = self.mark_start();
+        let mut paren_depth: usize = 0;
+
+        while let Some(b) = self.peek_raw() {
+            if paren_depth == 0 {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                if !out.is_empty() && b == b';' {
+                    break;
+                }
+                if !quoted
+                    && out.as_slice() == b"]]"
+                    && matches!(b, b';' | b'&' | b'|' | b'<' | b'>' | b')')
+                {
+                    break;
+                }
+                if (b == b'&' && self.peek_raw_n(1) == Some(b'&'))
+                    || (b == b'|' && self.peek_raw_n(1) == Some(b'|'))
+                {
+                    break;
+                }
+                if !allow_regex_parens
+                    && (b == b')' || (b == b'(' && (out.is_empty() || out.as_slice() == b"]]")))
+                {
+                    break;
+                }
+                if allow_regex_parens && b == b')' {
+                    break;
+                }
+            }
+            match b {
+                b'\'' => {
+                    quoted = true;
+                    self.scan_single_quoted(&mut out, mark)?;
+                }
+                b'"' => {
+                    quoted = true;
+                    self.scan_double_quoted(&mut out, mark)?;
+                }
+                b'\\' => {
+                    self.bump_raw();
+                    if self.peek_raw() == Some(b'\n') {
+                        self.bump_raw();
+                        continue;
+                    }
+                    quoted = true;
+                    out.push(b'\\');
+                    if let Some(esc) = self.bump_raw() {
+                        out.push(esc);
+                    }
+                }
+                b'$' => self.scan_dollar(&mut out, &mut quoted, mark, false)?,
+                b'`' => self.scan_backtick(&mut out, mark)?,
+                b'[' => {
+                    out.push(self.bump_raw().expect("checked"));
+                    self.scan_cond_bracket_group(&mut out, mark)?;
+                }
+                b'(' if allow_regex_parens || (!out.is_empty() && out.as_slice() != b"]]") => {
+                    paren_depth += 1;
+                    out.push(self.bump_raw().expect("checked"));
+                }
+                b')' if paren_depth > 0 => {
+                    paren_depth -= 1;
+                    out.push(self.bump_raw().expect("checked"));
+                }
+                _ => out.push(self.bump_raw().expect("checked")),
+            }
+        }
+        Ok((SmallBytes::from(out), quoted))
+    }
+
+    pub(super) fn scan_cond_bracket_group(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        let mut first = true;
+        while let Some(b) = self.peek_raw() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                break;
+            }
+            if b == b'\\' {
+                out.push(self.bump_raw().expect("\\"));
+                if let Some(esc) = self.bump_raw() {
+                    out.push(esc);
+                }
+                first = false;
+                continue;
+            }
+            if b == b'\'' {
+                self.scan_single_quoted(out, mark)?;
+                first = false;
+                continue;
+            }
+            if b == b'"' {
+                self.scan_double_quoted(out, mark)?;
+                first = false;
+                continue;
+            }
+            if b == b'$' {
+                let mut dummy = false;
+                self.scan_dollar(out, &mut dummy, mark, false)?;
+                first = false;
+                continue;
+            }
+            if b == b'[' && self.peek_raw_n(1) == Some(b':') {
+                out.push(self.bump_raw().expect("["));
+                out.push(self.bump_raw().expect(":"));
+                while let Some(nb) = self.bump_raw() {
+                    out.push(nb);
+                    if nb == b':' && self.peek_raw() == Some(b']') {
+                        out.push(self.bump_raw().expect("]"));
+                        break;
+                    }
+                }
+                first = false;
+                continue;
+            }
+            out.push(self.bump_raw().expect("checked"));
+            if b == b']' && !first {
+                break;
+            }
+            if !(first && matches!(b, b'!' | b'^')) {
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}

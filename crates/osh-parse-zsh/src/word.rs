@@ -8,14 +8,20 @@ use osh_hir::{
 };
 use smallvec::SmallVec;
 
-use glob::{
-    find_arith_end, parse_extglob_alts, parse_zsh_qualifiers, try_parse_brace,
-    try_parse_char_class, try_parse_tilde,
+pub(crate) use glob::{
+    find_arith_end, find_matching_brace, find_matching_param_brace, find_matching_paren,
+    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
-pub(crate) use glob::{find_matching_brace, find_matching_paren};
+use glob::{
+    parse_extglob_alts, parse_zsh_qualifiers, try_parse_brace, try_parse_char_class,
+    try_parse_tilde,
+};
 
 use crate::arith::parse_arith_expr;
-use crate::param::parse_braced_param;
+use crate::param::{
+    attach_unbraced_subscripts, has_unbraced_zsh_prefixed_param, parse_braced_param_with_quote,
+    parse_unbraced_zsh_prefixed_param,
+};
 use crate::parser::parse_nested_stmt;
 
 /// Shared mutable parsing context threaded through word, parameter, arithmetic,
@@ -102,7 +108,7 @@ pub(crate) fn parse_word_expr(
             }
             b'$' => {
                 flush_lit(&mut lit_buf, false, &mut parts);
-                let (part, next) = parse_dollar_part(raw, pos, span, ctx)?;
+                let (part, next) = parse_dollar_part(raw, pos, false, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
@@ -194,6 +200,65 @@ pub(crate) fn parse_word_expr(
     })
 }
 
+/// Parses a subword inside a double-quoted parameter expansion (e.g., `"${1:-it's}"`),
+/// where single quotes `'` are literal while `"..."`, `$`, `` ` ``, and `\"`/`\$`/`\` `/`\\` apply.
+///
+/// # Errors
+///
+/// Returns [`Diagnostic`] if an embedded substitution or nested double-quoted string is malformed.
+pub(crate) fn parse_dquoted_param_word(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
+    let mut lit_buf = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < raw.len() {
+        match raw[pos] {
+            b'"' => {
+                flush_lit(&mut lit_buf, true, &mut parts);
+                let (dq, next) = parse_double_quoted(raw, pos, span, ctx)?;
+                parts.push(WordPart::DoubleQuoted(dq));
+                pos = next;
+            }
+            b'\\' => {
+                if let Some(&next) = raw.get(pos + 1)
+                    && matches!(next, b'"' | b'\\' | b'$' | b'`' | b'}')
+                {
+                    lit_buf.push(next);
+                    pos += 2;
+                    continue;
+                }
+                lit_buf.push(b'\\');
+                pos += 1;
+            }
+            b'$' => {
+                flush_lit(&mut lit_buf, true, &mut parts);
+                let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            b'`' => {
+                flush_lit(&mut lit_buf, true, &mut parts);
+                let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            other => {
+                lit_buf.push(other);
+                pos += 1;
+            }
+        }
+    }
+    flush_lit(&mut lit_buf, true, &mut parts);
+    Ok(WordExpr {
+        parts,
+        concat_override: None,
+    })
+}
+
 /// Parses an unquoted here-document body (expands `$`, `` ` ``, and `\$`, `` \` ``, `\\`,
 /// keeping `'` and `"` literal).
 ///
@@ -228,7 +293,7 @@ pub(crate) fn parse_heredoc_word(
             }
             b'$' => {
                 flush_lit(&mut lit_buf, true, &mut parts);
-                let (part, next) = parse_dollar_part(raw, pos, span, ctx)?;
+                let (part, next) = parse_dollar_part(raw, pos, false, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
@@ -403,8 +468,7 @@ fn parse_ansi_c_quoted(
             }
             b'0'..=b'7' => {
                 let mut val = u32::from(esc - b'0');
-                let max_more = if esc == b'0' { 3 } else { 2 };
-                for _ in 0..max_more {
+                for _ in 0..2 {
                     if let Some(&d @ b'0'..=b'7') = raw.get(i) {
                         val = (val << 3) | u32::from(d - b'0');
                         i += 1;
@@ -481,7 +545,7 @@ fn parse_double_quoted(
                     continue;
                 }
                 flush_lit_vec(&mut lit, true, &mut parts);
-                let (part, next) = parse_dollar_part(raw, i, span, ctx)?;
+                let (part, next) = parse_dollar_part(raw, i, true, span, ctx)?;
                 parts.push(part);
                 i = next;
             }
@@ -503,6 +567,7 @@ fn parse_double_quoted(
 fn parse_dollar_part(
     raw: &[u8],
     pos: usize,
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(WordPart, usize), Diagnostic> {
@@ -518,9 +583,9 @@ fn parse_dollar_part(
             ))
         }
         Some(b'{') => {
-            let end = find_matching_brace(raw, pos + 1)
+            let end = find_matching_param_brace(raw, pos + 1, in_double)
                 .ok_or_else(|| Diagnostic::new(span, "unterminated '${...}'"))?;
-            let param = parse_braced_param(&raw[pos + 2..end], span, ctx)?;
+            let param = parse_braced_param_with_quote(&raw[pos + 2..end], in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), end + 1))
         }
         Some(b'(') if raw.get(pos + 2) == Some(&b'(') => {
@@ -553,7 +618,12 @@ fn parse_dollar_part(
                 end += 1;
             }
             let sym = ctx.interner.intern(&raw[pos + 1..end]);
-            Ok((WordPart::Param(Box::new(ParamExpand::named(sym))), end))
+            let param = ParamExpand::named(sym);
+            let (param, next) = attach_unbraced_subscripts(param, raw, end, span, ctx)?;
+            Ok((WordPart::Param(Box::new(param)), next))
+        }
+        Some(b'+' | b'=' | b'~' | b'^' | b'#') if has_unbraced_zsh_prefixed_param(raw, pos + 1) => {
+            parse_unbraced_zsh_prefixed_param(raw, pos + 1, span, ctx)
         }
         Some(b'1'..=b'9') => {
             let n = u32::from(raw[pos + 1] - b'0');

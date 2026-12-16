@@ -112,6 +112,31 @@ pub(super) fn try_parse_char_class(raw: &[u8], start: usize) -> Option<(GlobPart
             return Some((GlobPart::CharClass { negated, items }, i + 1));
         }
         first = false;
+        if raw[i] == b'\'' {
+            i += 1;
+            while i < raw.len() && raw[i] != b'\'' {
+                items.push(CharClassItem::Byte(raw[i]));
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if raw[i] == b'"' {
+            i += 1;
+            while i < raw.len() && raw[i] != b'"' {
+                if raw[i] == b'\\' && i + 1 < raw.len() {
+                    i += 1;
+                }
+                items.push(CharClassItem::Byte(raw[i]));
+                i += 1;
+            }
+            if i < raw.len() {
+                i += 1;
+            }
+            continue;
+        }
         if raw[i..].starts_with(b"[:")
             && let Some(rel) = raw[i + 2..].windows(2).position(|w| w == b":]")
         {
@@ -229,106 +254,190 @@ pub(super) fn parse_zsh_qualifiers(raw: &[u8]) -> SmallVec<[ZshGlobQualifier; 2]
     out
 }
 
-pub(crate) fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+pub(crate) fn skip_single_quoted(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn skip_ansi_c_quoted(bytes: &[u8], dollar: usize) -> Option<usize> {
+    let mut i = dollar + 2;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn skip_backtick(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn skip_double_quoted(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'"' => return Some(i + 1),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = find_matching_param_brace(bytes, i + 1, true)? + 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if bytes.get(i + 2) == Some(&b'(') {
+                    i = find_arith_end(bytes, i + 3)? + 2;
+                } else {
+                    i = find_matching_paren(bytes, i + 1)? + 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_ansi_c_quoted(bytes, i)?;
+            }
+            b'`' => {
+                i = skip_backtick(bytes, i)?;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+pub(crate) fn find_matching_param_brace(
+    bytes: &[u8],
+    open: usize,
+    in_double: bool,
+) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
-    let mut in_single = false;
-    let mut in_double = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' if !in_double => i = skip_single_quoted(bytes, i)?,
+            b'"' => i = skip_double_quoted(bytes, i)?,
+            b'`' => i = skip_backtick(bytes, i)?,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_ansi_c_quoted(bytes, i)?;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
-            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if i == open {
+                    depth += 1;
+                    i += 1;
+                } else {
+                    i = find_matching_param_brace(bytes, i + 1, in_double)? + 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if bytes.get(i + 2) == Some(&b'(') {
+                    i = find_arith_end(bytes, i + 3)? + 2;
+                } else {
+                    i = find_matching_paren(bytes, i + 1)? + 1;
+                }
+            }
+            b'{' if i == open || !in_double => {
                 depth += 1;
-                i += 2;
-                continue;
+                i += 1;
             }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
                 }
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
     None
+}
+
+pub(crate) fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    find_matching_param_brace(bytes, open, false)
 }
 
 pub(crate) fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
-    let mut in_single = false;
-    let mut in_double = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => i = skip_single_quoted(bytes, i)?,
+            b'"' => i = skip_double_quoted(bytes, i)?,
+            b'`' => i = skip_backtick(bytes, i)?,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_ansi_c_quoted(bytes, i)?;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = find_matching_brace(bytes, i + 1)? + 1;
             }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'(' => depth += 1,
+            b'#' if i > open && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'(') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
             b')' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
                 }
+                i += 1;
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
     None
 }
 
-pub(super) fn find_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn find_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 1,
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
+            b'\\' => i += 2,
+            b'\'' => i = skip_single_quoted(bytes, i)?,
+            b'"' => i = skip_double_quoted(bytes, i)?,
+            b'`' => i = skip_backtick(bytes, i)?,
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                i = skip_ansi_c_quoted(bytes, i)?;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = find_matching_brace(bytes, i + 1)? + 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
             b')' if bytes.get(i + 1) == Some(&b')') => return Some(i),
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
     None
 }

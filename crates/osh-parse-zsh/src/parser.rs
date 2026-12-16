@@ -1,13 +1,16 @@
+mod assign;
+
 use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, HereDocQueue, SourceCursor, SyntaxView};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, FuncDefAttrs,
-    HereDocBody, HirUnit, ListOp, RedirKind, SimpleCmd, Stmt, StmtId, WordId,
+    AssignScope, Assignment, BlockScopeKind, FuncDefAttrs, HereDocBody, HirUnit, ListOp, RedirKind,
+    SimpleCmd, Stmt, StmtId, WordId,
 };
 use smallvec::SmallVec;
 
-use crate::lexer::{Lexer, Token, TokenKind, is_valid_ident};
+use crate::lexer::{Lexer, Token, TokenKind};
 use crate::word::{WordCtx, parse_heredoc_word, parse_word_expr};
+use assign::{decl_builtin_base_scope, is_decl_flag_arg, update_decl_scope};
 
 /// Incremental recursive-descent Zsh parser lowering directly into [`HirUnit`].
 pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
@@ -69,10 +72,35 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         self.lexer.next_token(cmd_pos)
     }
 
+    pub(crate) fn has_peeked(&self) -> bool {
+        self.peeked.is_some()
+    }
+
     pub(crate) fn skip_newlines(&mut self) -> Result<(), Diagnostic> {
         while self.peek(true)?.kind == TokenKind::Newline {
             let _nl = self.next_tok(true)?;
             self.drain_heredocs()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn skip_newlines_raw(&mut self) -> Result<(), Diagnostic> {
+        if let Some(tok) = &self.peeked {
+            if tok.kind == TokenKind::Newline {
+                let _ = self.peeked.take();
+                self.drain_heredocs()?;
+            } else {
+                return Ok(());
+            }
+        }
+        loop {
+            self.lexer.skip_ws_and_comments();
+            if self.lexer.peek_byte() == Some(b'\n') {
+                let _ = self.lexer.bump_byte();
+                self.drain_heredocs()?;
+            } else {
+                break;
+            }
         }
         Ok(())
     }
@@ -231,7 +259,14 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         &mut self,
         stop: impl Fn(&Token) -> bool,
     ) -> Result<StmtId, Diagnostic> {
-        self.skip_newlines()?;
+        loop {
+            self.skip_newlines()?;
+            if self.peek(true)?.kind == TokenKind::Semi {
+                let _s = self.next_tok(true)?;
+                continue;
+            }
+            break;
+        }
         if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
             let span = self.lexer.current_span();
             return Ok(self.unit.alloc_stmt(Stmt::Empty, span));
@@ -244,7 +279,14 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     if sep.kind == TokenKind::Newline {
                         self.drain_heredocs()?;
                     }
-                    self.skip_newlines()?;
+                    loop {
+                        self.skip_newlines()?;
+                        if self.peek(true)?.kind == TokenKind::Semi {
+                            let _ = self.next_tok(true)?;
+                            continue;
+                        }
+                        break;
+                    }
                     if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
                         return Ok(lhs);
                     }
@@ -265,7 +307,14 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     } else {
                         ListOp::Disown
                     };
-                    self.skip_newlines()?;
+                    loop {
+                        self.skip_newlines()?;
+                        if self.peek(true)?.kind == TokenKind::Semi {
+                            let _ = self.next_tok(true)?;
+                            continue;
+                        }
+                        break;
+                    }
                     if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
                         let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
                         return Ok(self.unit.alloc_stmt(
@@ -336,6 +385,16 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         }
 
         let first = self.parse_command()?;
+        self.finish_pipeline_from(first, start_span, negated, timed)
+    }
+
+    pub(crate) fn finish_pipeline_from(
+        &mut self,
+        first: StmtId,
+        start_span: Span,
+        negated: bool,
+        timed: bool,
+    ) -> Result<StmtId, Diagnostic> {
         let mut stages: SmallVec<[StmtId; 4]> = SmallVec::new();
         let mut pipe_stderr: SmallVec<[bool; 4]> = SmallVec::new();
         stages.push(first);
@@ -378,6 +437,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 Some(b"while") => self.parse_while_until(false),
                 Some(b"until") => self.parse_while_until(true),
                 Some(b"for") => self.parse_for_or_select(false),
+                Some(b"foreach") => self.parse_foreach(),
                 Some(b"select") => self.parse_for_or_select(true),
                 Some(b"repeat") => self.parse_repeat(),
                 Some(b"case") => self.parse_case(),
@@ -394,6 +454,10 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         let mut args: SmallVec<[WordId; 4]> = SmallVec::new();
         let mut redirs: SmallVec<[osh_hir::RedirId; 2]> = SmallVec::new();
         let mut next_alias_cmd_pos = true;
+        let mut decl_scope: Option<AssignScope> = None;
+        let mut decl_flags_done = false;
+        let mut decl_has_non_flag_args = false;
+        let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
 
         loop {
             let cmd_pos = args.is_empty() || next_alias_cmd_pos;
@@ -417,10 +481,31 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         assigns.push(assign);
                         continue;
                     }
+                    if args.is_empty() && !tok.quoted {
+                        decl_scope = decl_builtin_base_scope(raw.as_bytes());
+                    } else if let Some(scope) = decl_scope.as_mut() {
+                        if !decl_flags_done && !tok.quoted && is_decl_flag_arg(raw.as_bytes()) {
+                            if raw.as_bytes() == b"--" {
+                                decl_flags_done = true;
+                            } else {
+                                update_decl_scope(scope, raw.as_bytes());
+                            }
+                        } else if let Some(arr_assign) =
+                            self.try_parse_decl_array_assign(&raw, tok.span, *scope)?
+                        {
+                            decl_array_assigns.push(arr_assign);
+                            continue;
+                        } else {
+                            decl_has_non_flag_args = true;
+                        }
+                    }
                     args.push(self.alloc_word(raw.as_bytes(), tok.span)?);
                 }
                 TokenKind::LParen
-                    if assigns.is_empty() && redirs.is_empty() && !args.is_empty() =>
+                    if assigns.is_empty()
+                        && redirs.is_empty()
+                        && !args.is_empty()
+                        && decl_array_assigns.is_empty() =>
                 {
                     let _lp = self.next_tok(false)?;
                     let rp = self.next_tok(false)?;
@@ -463,6 +548,46 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             }
         }
 
+        if !decl_array_assigns.is_empty() {
+            if !decl_has_non_flag_args && assigns.is_empty() {
+                return Ok(self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns: decl_array_assigns,
+                        args: SmallVec::new(),
+                        redirs,
+                    }),
+                    start_span,
+                ));
+            }
+            let array_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: decl_array_assigns,
+                    args: SmallVec::new(),
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
+            );
+            for a in &mut assigns {
+                a.scope = AssignScope::EnvPrefix;
+            }
+            let rest_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns,
+                    args,
+                    redirs,
+                }),
+                start_span,
+            );
+            return Ok(self.unit.alloc_stmt(
+                Stmt::List {
+                    first: array_stmt,
+                    op: ListOp::Seq,
+                    second: rest_stmt,
+                },
+                start_span,
+            ));
+        }
+
         if assigns.is_empty() && args.is_empty() && redirs.is_empty() {
             let bad = self.next_tok(false)?;
             return Err(Diagnostic::new(bad.span, "expected command"));
@@ -483,81 +608,6 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             start_span,
         ))
     }
-
-    fn try_parse_assignment(
-        &mut self,
-        raw: &SmallBytes,
-        span: Span,
-    ) -> Result<Option<Assignment>, Diagnostic> {
-        let bytes = raw.as_bytes();
-        let Some((lhs, append, rhs_bytes)) = split_assignment(bytes) else {
-            return Ok(None);
-        };
-        let target = if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-            if !lhs.ends_with(b"]") || !is_valid_ident(&lhs[..lb]) {
-                return Ok(None);
-            }
-            let var = self.interner.intern(&lhs[..lb]);
-            let index = self.alloc_word(&lhs[lb + 1..lhs.len() - 1], span)?;
-            AssignTarget::Subscript { var, index }
-        } else if is_valid_ident(lhs) {
-            AssignTarget::Var(self.interner.intern(lhs))
-        } else {
-            return Ok(None);
-        };
-
-        let rhs = if rhs_bytes.is_empty()
-            && self.peek(false)?.kind == TokenKind::LParen
-            && self.peek(false)?.span.start == span.end
-        {
-            let _lp = self.next_tok(false)?;
-            let items = self.parse_array_items()?;
-            AssignRhs::Array(items)
-        } else {
-            AssignRhs::Scalar(self.alloc_word(rhs_bytes, span)?)
-        };
-
-        Ok(Some(Assignment {
-            scope: AssignScope::Default,
-            target,
-            append,
-            rhs,
-        }))
-    }
-
-    fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
-        let mut items = SmallVec::new();
-        loop {
-            self.skip_newlines()?;
-            match self.peek(false)?.kind {
-                TokenKind::RParen => {
-                    self.next_tok(false)?;
-                    return Ok(items);
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.next_tok(false)?;
-                    let TokenKind::Word(raw) = tok.kind else {
-                        unreachable!();
-                    };
-                    if let Some((key_raw, val_raw)) = split_keyed_array_item(raw.as_bytes()) {
-                        let key = self.alloc_word(key_raw, tok.span)?;
-                        let value = self.alloc_word(val_raw, tok.span)?;
-                        items.push(ArrayInitItem::Keyed { key, value });
-                    } else {
-                        let w = self.alloc_word(raw.as_bytes(), tok.span)?;
-                        items.push(ArrayInitItem::Value(w));
-                    }
-                }
-                _ => {
-                    let bad = self.next_tok(false)?;
-                    return Err(Diagnostic::new(
-                        bad.span,
-                        "expected array element or ')' in array literal",
-                    ));
-                }
-            }
-        }
-    }
 }
 
 /// Recursively parses a nested shell snippet (for `$(...)`, `` `...` ``, `<(...)`, etc.)
@@ -574,51 +624,6 @@ pub(crate) fn parse_nested_stmt(
     let stmt = parser.parse_compound_list(|t| t.kind == TokenKind::Eof)?;
     parser.drain_heredocs()?;
     Ok(stmt)
-}
-
-fn split_assignment(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
-    let mut bracket_depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' | b'"' | b'\\' | b'$' if bracket_depth == 0 => return None,
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'=' if bracket_depth == 0 => {
-                if i == 0 {
-                    return None;
-                }
-                if bytes[i - 1] == b'+' {
-                    return Some((&bytes[..i - 1], true, &bytes[i + 1..]));
-                }
-                return Some((&bytes[..i], false, &bytes[i + 1..]));
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    if bytes.first() != Some(&b'[') {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 && bytes.get(i + 1) == Some(&b'=') {
-                    return Some((&bytes[1..i], &bytes[i + 2..]));
-                }
-                if depth == 0 {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn strip_leading_tabs(line: &[u8]) -> &[u8] {

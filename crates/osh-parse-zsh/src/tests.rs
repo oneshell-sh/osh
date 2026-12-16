@@ -152,11 +152,11 @@ fn parses_words_quotes_ansi_c_tilde_globs_braces_and_substitutions() {
     let Stmt::Simple(cmd) = &u.stmt(u.root).unwrap().0 else {
         panic!("expected Simple");
     };
-    // ANSI-C literal
+    // ANSI-C literal: `\0103` consumes at most 3 octal digits (`\010` = 0x08) then literal `'3'`.
     assert_eq!(
         u.word(cmd.args[2]).unwrap().0.parts[0],
         WordPart::Literal {
-            bytes: SmallBytes::from("a\nbABC"),
+            bytes: SmallBytes::from("a\nbAB\x083"),
             quoted: true,
         }
     );

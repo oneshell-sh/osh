@@ -1,3 +1,4 @@
+mod cond_scan;
 mod scan;
 
 use osh_core::{AliasMode, Fd, SmallBytes, SourceId, Span};
@@ -221,7 +222,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         }
     }
 
-    fn skip_comment_if_any(&mut self) {
+    pub(super) fn skip_comment_if_any(&mut self) {
         if self.view.options.interactive_comments && self.peek_raw() == Some(b'#') {
             while let Some(b) = self.peek_raw() {
                 if b == b'\n' {
@@ -260,7 +261,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     alias_allows_next: false,
                 });
             }
-            if self.starts_process_subst() {
+            if self.starts_process_subst() || self.starts_numeric_range_glob() {
                 let (word, quoted) = self.scan_word(false)?;
                 return Ok(Token {
                     kind: TokenKind::Word(word),
@@ -400,7 +401,19 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         alias_allows_next: false,
                     });
                 }
-                if (b == b'<' || b == b'>') && !self.starts_process_subst() {
+                if b == b';' {
+                    self.bump_raw();
+                    return Ok(Token {
+                        kind: TokenKind::Semi,
+                        span: self.finish_span(mark),
+                        quoted: false,
+                        alias_allows_next: false,
+                    });
+                }
+                if (b == b'<' || b == b'>')
+                    && !self.starts_process_subst()
+                    && !self.starts_numeric_range_glob()
+                {
                     self.bump_raw();
                     let w = SmallBytes::from_slice(&[b]);
                     return Ok(Token {

@@ -1,0 +1,208 @@
+use osh_core::{SmallBytes, Span};
+use osh_frontend::Diagnostic;
+use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment};
+use smallvec::SmallVec;
+
+use crate::lexer::{TokenKind, is_valid_ident};
+use crate::parser::ZshParser;
+
+impl ZshParser<'_, '_, '_, '_> {
+    pub(crate) fn try_parse_assignment(
+        &mut self,
+        raw: &SmallBytes,
+        span: Span,
+    ) -> Result<Option<Assignment>, Diagnostic> {
+        let bytes = raw.as_bytes();
+        let Some((lhs, append, rhs_bytes)) = split_assignment(bytes) else {
+            return Ok(None);
+        };
+        let Some(target) = self.parse_assign_target(lhs, span)? else {
+            return Ok(None);
+        };
+
+        let rhs = if rhs_bytes.is_empty()
+            && self.peek(false)?.kind == TokenKind::LParen
+            && self.peek(false)?.span.start == span.end
+        {
+            let _lp = self.next_tok(false)?;
+            let items = self.parse_array_items()?;
+            AssignRhs::Array(items)
+        } else {
+            AssignRhs::Scalar(self.alloc_word(rhs_bytes, span)?)
+        };
+
+        Ok(Some(Assignment {
+            scope: AssignScope::Default,
+            target,
+            append,
+            rhs,
+        }))
+    }
+
+    pub(crate) fn try_parse_decl_array_assign(
+        &mut self,
+        raw: &SmallBytes,
+        span: Span,
+        scope: AssignScope,
+    ) -> Result<Option<Assignment>, Diagnostic> {
+        let Some((lhs, append, rhs_bytes)) = split_assignment(raw.as_bytes()) else {
+            return Ok(None);
+        };
+        if !rhs_bytes.is_empty()
+            || self.peek(false)?.kind != TokenKind::LParen
+            || self.peek(false)?.span.start != span.end
+        {
+            return Ok(None);
+        }
+        let Some(target) = self.parse_assign_target(lhs, span)? else {
+            return Ok(None);
+        };
+        let _lp = self.next_tok(false)?;
+        let items = self.parse_array_items()?;
+        Ok(Some(Assignment {
+            scope,
+            target,
+            append,
+            rhs: AssignRhs::Array(items),
+        }))
+    }
+
+    fn parse_assign_target(
+        &mut self,
+        lhs: &[u8],
+        span: Span,
+    ) -> Result<Option<AssignTarget>, Diagnostic> {
+        if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
+            if !lhs.ends_with(b"]") || !is_valid_ident(&lhs[..lb]) {
+                return Ok(None);
+            }
+            let var = self.interner.intern(&lhs[..lb]);
+            let index = self.alloc_word(&lhs[lb + 1..lhs.len() - 1], span)?;
+            Ok(Some(AssignTarget::Subscript { var, index }))
+        } else if is_valid_ident(lhs) {
+            Ok(Some(AssignTarget::Var(self.interner.intern(lhs))))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
+        let mut items = SmallVec::new();
+        loop {
+            self.skip_newlines()?;
+            match self.peek(false)?.kind {
+                TokenKind::Semi => {
+                    let _ = self.next_tok(false)?;
+                }
+                TokenKind::RParen => {
+                    self.next_tok(false)?;
+                    return Ok(items);
+                }
+                TokenKind::LParen => {
+                    let _lp = self.next_tok(false)?;
+                    let (raw, span) = self.lexer.scan_word_after_lparen()?;
+                    let w = self.alloc_word(raw.as_bytes(), span)?;
+                    items.push(ArrayInitItem::Value(w));
+                }
+                TokenKind::Word(_) => {
+                    let tok = self.next_tok(false)?;
+                    let TokenKind::Word(raw) = tok.kind else {
+                        unreachable!();
+                    };
+                    if let Some((key_raw, val_raw)) = split_keyed_array_item(raw.as_bytes()) {
+                        let key = self.alloc_word(key_raw, tok.span)?;
+                        let value = self.alloc_word(val_raw, tok.span)?;
+                        items.push(ArrayInitItem::Keyed { key, value });
+                    } else {
+                        let w = self.alloc_word(raw.as_bytes(), tok.span)?;
+                        items.push(ArrayInitItem::Value(w));
+                    }
+                }
+                _ => {
+                    let bad = self.next_tok(false)?;
+                    return Err(Diagnostic::new(
+                        bad.span,
+                        "expected array element or ')' in array literal",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn decl_builtin_base_scope(word: &[u8]) -> Option<AssignScope> {
+    match word {
+        b"local" | b"private" => Some(AssignScope::Local),
+        b"typeset" | b"declare" => Some(AssignScope::Default),
+        b"export" => Some(AssignScope::Export),
+        b"readonly" => Some(AssignScope::Readonly),
+        b"integer" => Some(AssignScope::Integer),
+        b"float" => Some(AssignScope::Float),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_decl_flag_arg(word: &[u8]) -> bool {
+    word.len() >= 2 && matches!(word[0], b'-' | b'+')
+}
+
+pub(crate) fn update_decl_scope(scope: &mut AssignScope, flag_word: &[u8]) {
+    if flag_word.first() != Some(&b'-') {
+        return;
+    }
+    for &b in &flag_word[1..] {
+        match b {
+            b'A' => *scope = AssignScope::Assoc,
+            b'g' if *scope != AssignScope::Assoc => *scope = AssignScope::Global,
+            b'a' if *scope == AssignScope::Default => *scope = AssignScope::Array,
+            b'x' if *scope == AssignScope::Default => *scope = AssignScope::Export,
+            b'r' if *scope == AssignScope::Default => *scope = AssignScope::Readonly,
+            _ => {}
+        }
+    }
+}
+
+fn split_assignment(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
+    let mut bracket_depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' | b'"' | b'\\' | b'$' if bracket_depth == 0 => return None,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'=' if bracket_depth == 0 => {
+                if i == 0 {
+                    return None;
+                }
+                if bytes[i - 1] == b'+' {
+                    return Some((&bytes[..i - 1], true, &bytes[i + 1..]));
+                }
+                return Some((&bytes[..i], false, &bytes[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 && bytes.get(i + 1) == Some(&b'=') {
+                    return Some((&bytes[1..i], &bytes[i + 2..]));
+                }
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

@@ -1,8 +1,13 @@
 use osh_core::{Span, Symbol};
 use osh_frontend::Diagnostic;
-use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp};
+use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordExpr, WordPart};
+use smallvec::SmallVec;
 
-use crate::word::{WordCtx, parse_word_expr};
+use crate::param::{find_matching_bracket, parse_braced_param};
+use crate::word::{
+    WordCtx, find_arith_end, find_matching_brace, find_matching_paren, parse_word_expr,
+    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+};
 
 /// Parses a Zsh/C arithmetic expression slice into `ctx.unit`.
 ///
@@ -19,8 +24,23 @@ pub(crate) fn parse_arith_expr(
         pos: 0,
         span,
     };
-    let expr = p.parse_comma(ctx)?;
-    p.skip_ws();
+    p.skip_output_base_prefix();
+    let mut expr = p.parse_comma(ctx)?;
+    loop {
+        p.skip_ws();
+        // Zsh performs word expansion inside `$(( ... ))` before arithmetic parsing, so dynamic
+        // expansions like `$(( $_base $1 ))`, `$(( $#dirstack $linepath ))`, or
+        // `$(( ${_defbase} ans ))` can expand to operators or radix prefixes at runtime.
+        let lhs_is_word = matches!(ctx.unit.arith(expr), Some((ArithExpr::Word(_), _)));
+        if p.peek() == Some(b'$') || (lhs_is_word && p.pos < p.input.len()) {
+            let rhs = p.parse_comma(ctx)?;
+            expr = ctx
+                .unit
+                .alloc_arith(ArithExpr::Comma { lhs: expr, rhs }, span);
+        } else {
+            break;
+        }
+    }
     if p.pos < p.input.len() {
         return Err(Diagnostic::new(
             span,
@@ -82,6 +102,16 @@ impl<'a> ArithParser<'a> {
         }
     }
 
+    /// Skips Zsh arithmetic output-base prefix `[#base]`, `[##base]`, or `[#]`.
+    fn skip_output_base_prefix(&mut self) {
+        self.skip_ws();
+        if self.starts_with(b"[#")
+            && let Some(end) = find_matching_bracket(self.input, self.pos)
+        {
+            self.pos = end + 1;
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
     }
@@ -113,15 +143,25 @@ impl<'a> ArithParser<'a> {
         if let Some((op, len)) = self.peek_assign_op() {
             self.pos += len;
             let value = self.parse_assign(ctx)?;
-            let (target, index) = extract_lvalue(ctx, lhs, self.span)?;
-            return Ok(ctx.unit.alloc_arith(
-                ArithExpr::Assign {
-                    op,
-                    target,
-                    index,
-                    value,
-                },
+            if let Ok((target, index)) = extract_lvalue(ctx, lhs, self.span) {
+                return Ok(ctx.unit.alloc_arith(
+                    ArithExpr::Assign {
+                        op,
+                        target,
+                        index,
+                        value,
+                    },
+                    self.span,
+                ));
+            }
+            if matches!(ctx.unit.arith(lhs), Some((ArithExpr::Word(_), _))) {
+                return Ok(ctx
+                    .unit
+                    .alloc_arith(ArithExpr::Comma { lhs, rhs: value }, self.span));
+            }
+            return Err(Diagnostic::new(
                 self.span,
+                "arithmetic assignment or increment requires a variable lvalue",
             ));
         }
         Ok(lhs)
@@ -231,9 +271,9 @@ impl<'a> ArithParser<'a> {
             Some((ArithBinOp::Shl, 8, 2, false))
         } else if rest.starts_with(b">>") && !rest.starts_with(b">>=") {
             Some((ArithBinOp::Shr, 8, 2, false))
-        } else if rest.starts_with(b"<") {
+        } else if rest.starts_with(b"<") && !rest.starts_with(b"<<=") {
             Some((ArithBinOp::Lt, 7, 1, false))
-        } else if rest.starts_with(b">") {
+        } else if rest.starts_with(b">") && !rest.starts_with(b">>=") {
             Some((ArithBinOp::Gt, 7, 1, false))
         } else if rest.starts_with(b"+") && !rest.starts_with(b"+=") && !rest.starts_with(b"++") {
             Some((ArithBinOp::Add, 9, 1, false))
@@ -269,6 +309,40 @@ impl<'a> ArithParser<'a> {
             return Ok(ctx
                 .unit
                 .alloc_arith(ArithExpr::PreDec { var, index }, self.span));
+        }
+        if self.starts_with(b"##") {
+            self.pos += 2;
+            let start = self.pos;
+            if matches!(self.peek(), Some(b'$' | b'`' | b'\'' | b'"')) {
+                self.scan_embedded_word();
+                let word = parse_word_expr(&self.input[start..self.pos], self.span, ctx)?;
+                let wid = ctx.unit.alloc_word(word, self.span);
+                return Ok(ctx.unit.alloc_arith(ArithExpr::Word(wid), self.span));
+            }
+            if self.peek() == Some(b'\\') {
+                self.pos += 1;
+            }
+            let Some(ch) = self.peek() else {
+                return Err(Diagnostic::new(
+                    self.span,
+                    "expected character after '##' in arithmetic expression",
+                ));
+            };
+            self.pos += 1;
+            return Ok(ctx
+                .unit
+                .alloc_arith(ArithExpr::Int(i64::from(ch)), self.span));
+        }
+        if self.peek() == Some(b'#') {
+            self.pos += 1;
+            let expr = self.parse_unary(ctx)?;
+            return Ok(ctx.unit.alloc_arith(
+                ArithExpr::Unary {
+                    op: ArithUnaryOp::Plus,
+                    expr,
+                },
+                self.span,
+            ));
         }
         let unary_op = match self.peek() {
             Some(b'+') => Some(ArithUnaryOp::Plus),
@@ -328,6 +402,14 @@ impl<'a> ArithParser<'a> {
             self.pos += 1;
             return Ok(inner);
         }
+        if b == b'.' && self.input.get(self.pos + 1) == Some(&b'$') {
+            let start = self.pos;
+            self.pos += 1;
+            self.scan_embedded_word();
+            let word = parse_word_expr(&self.input[start..self.pos], self.span, ctx)?;
+            let wid = ctx.unit.alloc_word(word, self.span);
+            return Ok(ctx.unit.alloc_arith(ArithExpr::Word(wid), self.span));
+        }
         if b.is_ascii_digit()
             || (b == b'.' && self.input.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
         {
@@ -344,22 +426,60 @@ impl<'a> ArithParser<'a> {
             }
             let sym = ctx.interner.intern(&self.input[start..self.pos]);
             self.skip_ws();
-            if self.peek() == Some(b'[') {
+            if self.peek() == Some(b'(') {
                 self.pos += 1;
-                let index = self.parse_comma(ctx)?;
                 self.skip_ws();
-                if self.peek() != Some(b']') {
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                    return Ok(ctx.unit.alloc_arith(ArithExpr::Var(sym), self.span));
+                }
+                let args = self.parse_comma(ctx)?;
+                self.skip_ws();
+                if self.peek() != Some(b')') {
                     return Err(Diagnostic::new(
                         self.span,
-                        "expected ']' closing array subscript in arithmetic expression",
+                        "expected ')' closing math function call",
                     ));
                 }
                 self.pos += 1;
-                return Ok(ctx
-                    .unit
-                    .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
+                return Ok(args);
+            }
+            if self.peek() == Some(b'[') {
+                let lb = self.pos;
+                if let Some(rb) = find_matching_bracket(self.input, lb) {
+                    let sub_slice = &self.input[lb + 1..rb];
+                    if let Ok(index) = parse_arith_expr(sub_slice, self.span, ctx) {
+                        self.pos = rb + 1;
+                        return Ok(ctx
+                            .unit
+                            .alloc_arith(ArithExpr::Subscript { var: sym, index }, self.span));
+                    }
+                    // Zsh subscript flags or pattern subscript like `words[(ib.i.)-m|--match]`.
+                    let param = parse_braced_param(&self.input[start..=rb], self.span, ctx)?;
+                    let mut parts = SmallVec::new();
+                    parts.push(WordPart::Param(Box::new(param)));
+                    let word_id = ctx.unit.alloc_word(
+                        WordExpr {
+                            parts,
+                            concat_override: None,
+                        },
+                        self.span,
+                    );
+                    self.pos = rb + 1;
+                    return Ok(ctx.unit.alloc_arith(ArithExpr::Word(word_id), self.span));
+                }
+                return Err(Diagnostic::new(
+                    self.span,
+                    "expected ']' closing array subscript in arithmetic expression",
+                ));
             }
             return Ok(ctx.unit.alloc_arith(ArithExpr::Var(sym), self.span));
+        }
+        if b == b'?' {
+            self.pos += 1;
+            let word = parse_word_expr(b"$?", self.span, ctx)?;
+            let word_id = ctx.unit.alloc_word(word, self.span);
+            return Ok(ctx.unit.alloc_arith(ArithExpr::Word(word_id), self.span));
         }
         if b == b'$' || b == b'`' || b == b'\'' || b == b'"' {
             let start = self.pos;
@@ -414,6 +534,12 @@ impl<'a> ArithParser<'a> {
                 ));
             }
             self.pos += 1;
+            if matches!(self.peek(), Some(b'$' | b'`' | b'\'' | b'"')) {
+                self.scan_embedded_word();
+                let word = parse_word_expr(&self.input[start..self.pos], self.span, ctx)?;
+                let wid = ctx.unit.alloc_word(word, self.span);
+                return Ok(ctx.unit.alloc_arith(ArithExpr::Word(wid), self.span));
+            }
             let digits_start = self.pos;
             while self
                 .input
@@ -473,55 +599,75 @@ impl<'a> ArithParser<'a> {
 
     fn scan_embedded_word(&mut self) {
         if self.starts_with(b"${") {
-            self.pos += 2;
-            let mut depth = 1usize;
-            while self.pos < self.input.len() && depth > 0 {
-                match self.input[self.pos] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    b'\\' => self.pos += 1,
-                    _ => {}
-                }
-                self.pos += 1;
+            if let Some(end) = find_matching_brace(self.input, self.pos + 1) {
+                self.pos = end + 1;
+            } else {
+                self.pos = self.input.len();
+            }
+        } else if self.starts_with(b"$((") {
+            if let Some(end) = find_arith_end(self.input, self.pos + 3) {
+                self.pos = end + 2;
+            } else {
+                self.pos = self.input.len();
             }
         } else if self.starts_with(b"$(") {
-            self.pos += 2;
-            let mut depth = 1usize;
-            while self.pos < self.input.len() && depth > 0 {
-                match self.input[self.pos] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    b'\\' => self.pos += 1,
-                    _ => {}
-                }
-                self.pos += 1;
+            if let Some(end) = find_matching_paren(self.input, self.pos + 1) {
+                self.pos = end + 1;
+            } else {
+                self.pos = self.input.len();
             }
+        } else if self.starts_with(b"$'") {
+            self.pos = skip_ansi_c_quoted(self.input, self.pos).unwrap_or(self.input.len());
         } else if self.peek() == Some(b'$') {
             self.pos += 1;
+            let mut p = self.pos;
+            let mut saw_hash = false;
+            while let Some(&ch) = self.input.get(p) {
+                match ch {
+                    b'+' => p += 1,
+                    b'=' | b'~' | b'^' => {
+                        p += 1;
+                        if self.input.get(p) == Some(&ch) {
+                            p += 1;
+                        }
+                    }
+                    b'#' => {
+                        saw_hash = true;
+                        p += 1;
+                    }
+                    _ => break,
+                }
+            }
             if self
-                .peek()
-                .is_some_and(|c| matches!(c, b'?' | b'$' | b'!' | b'#' | b'@' | b'*' | b'-'))
+                .input
+                .get(p)
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
             {
-                self.pos += 1;
-            } else {
+                self.pos = p;
                 while self
                     .peek()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
                 {
                     self.pos += 1;
                 }
-            }
-        } else if let Some(quote @ (b'\'' | b'"' | b'`')) = self.peek() {
-            self.pos += 1;
-            while self.pos < self.input.len() {
-                let b = self.input[self.pos];
-                self.pos += 1;
-                if b == b'\\' && quote != b'\'' {
-                    self.pos = (self.pos + 1).min(self.input.len());
-                } else if b == quote {
-                    break;
+                while self.peek() == Some(b'[')
+                    && let Some(rb) = find_matching_bracket(self.input, self.pos)
+                {
+                    self.pos = rb + 1;
                 }
+            } else if saw_hash && matches!(self.input.get(p), Some(b'*' | b'@')) {
+                self.pos = p + 1;
+            } else if self.peek().is_some_and(|c| {
+                matches!(c, b'?' | b'$' | b'!' | b'#' | b'@' | b'*' | b'-') || c.is_ascii_digit()
+            }) {
+                self.pos += 1;
             }
+        } else if self.peek() == Some(b'\'') {
+            self.pos = skip_single_quoted(self.input, self.pos).unwrap_or(self.input.len());
+        } else if self.peek() == Some(b'"') {
+            self.pos = skip_double_quoted(self.input, self.pos).unwrap_or(self.input.len());
+        } else if self.peek() == Some(b'`') {
+            self.pos = skip_backtick(self.input, self.pos).unwrap_or(self.input.len());
         }
     }
 }
