@@ -49,7 +49,7 @@ pub mod vm;
 #[cfg(test)]
 mod tests;
 
-pub use arith::{ArithVal, eval_arith};
+pub use arith::{ArithVal, eval_arith, eval_math_func};
 pub use bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, LoopMeta, Op, UnwindEntry, UnwindKind, compile_hir,
     compile_hir_with_id,
@@ -57,7 +57,8 @@ pub use bytecode::{
 pub use cond::eval_cond;
 pub use error::{ControlFlow, VmError};
 pub use expand::{
-    Segment, WordFragment, expand_word_fields, expand_word_pattern, expand_word_scalar,
+    Segment, WordFragment, expand_prompt, expand_word_fields, expand_word_pattern,
+    expand_word_scalar,
 };
 pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};

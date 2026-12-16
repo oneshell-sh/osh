@@ -2,10 +2,24 @@
 
 use osh_core::SmallBytes;
 use osh_hir::ZshParamFlag;
-use osh_state::{Value, VarFlags};
+use osh_state::{ScopeFrame, ScopeKind, Value, VarFlags};
+use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
 
+use crate::error::VmError;
+use crate::expand::lazy_params::{resolve_arg0, resolve_named};
 use crate::expand::modifiers::natural_cmp;
+use crate::expand::prompt::expand_prompt;
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+/// Tracks Zsh flags already applied during operator evaluation to avoid double-application.
+#[derive(Copy, Clone, Default, Debug)]
+pub(crate) struct ConsumedZshFlags {
+    pub(crate) keys: bool,
+    pub(crate) word_count: bool,
+    pub(crate) char_count: bool,
+}
 
 /// Intermediate parameter expansion value preserving scalar vs array shape.
 #[derive(Clone, Debug)]
@@ -48,12 +62,14 @@ impl ParamVal {
     }
 }
 
-/// Applies Zsh parameter flags `${(f)(u)(o)(U)...}` in declaration order.
-pub(crate) fn apply_zsh_flags(
+/// Applies Zsh parameter flags `${(f)(u)(o)(U)(%)(e)...}` in declaration order.
+pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
     mut val: ParamVal,
     flags: &[ZshParamFlag],
     raw_type_info: Option<(&Value, VarFlags)>,
-) -> ParamVal {
+    consumed: ConsumedZshFlags,
+) -> Result<ParamVal, VmError> {
     for flag in flags {
         val = match flag {
             ZshParamFlag::SplitLines => {
@@ -75,17 +91,23 @@ pub(crate) fn apply_zsh_flags(
                 let s = val.to_scalar(b" ");
                 ParamVal::Array(shell_split_words(s.as_bytes()))
             }
-            ZshParamFlag::Keys => match val {
-                ParamVal::Assoc(pairs) => {
-                    ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
+            ZshParamFlag::Keys => {
+                if consumed.keys {
+                    val
+                } else {
+                    match val {
+                        ParamVal::Assoc(pairs) => {
+                            ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
+                        }
+                        ParamVal::Array(v) => ParamVal::Array(
+                            (1..=v.len())
+                                .map(|i| SmallBytes::from(i.to_string()))
+                                .collect(),
+                        ),
+                        other => other,
+                    }
                 }
-                ParamVal::Array(v) => ParamVal::Array(
-                    (1..=v.len())
-                        .map(|i| SmallBytes::from(i.to_string()))
-                        .collect(),
-                ),
-                other => other,
-            },
+            }
             ZshParamFlag::Values => match val {
                 ParamVal::Assoc(pairs) => {
                     ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
@@ -113,26 +135,32 @@ pub(crate) fn apply_zsh_flags(
             ZshParamFlag::Capitalize => val.map_strings(capitalize_bytes),
             ZshParamFlag::Quote => val.map_strings(|s| zsh_quote_backslash(s.as_bytes())),
             ZshParamFlag::EvalParam => val,
-            ZshParamFlag::Raw(raw) => apply_raw_zsh_flag(val, raw.as_bytes(), raw_type_info),
+            ZshParamFlag::Raw(raw) => {
+                apply_raw_zsh_flag(ctx, val, raw.as_bytes(), raw_type_info, consumed)?
+            }
         };
     }
-    val
+    Ok(val)
 }
 
-fn apply_raw_zsh_flag(
+fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
     val: ParamVal,
     raw: &[u8],
     raw_type_info: Option<(&Value, VarFlags)>,
-) -> ParamVal {
+    consumed: ConsumedZshFlags,
+) -> Result<ParamVal, VmError> {
     match raw {
-        b"qq" => val.map_strings(|s| zsh_quote_single(s.as_bytes())),
-        b"qqq" => val.map_strings(|s| zsh_quote_double(s.as_bytes())),
-        b"Q" => val.map_strings(|s| zsh_unquote(s.as_bytes())),
-        b"t" => ParamVal::Scalar(describe_param_type(raw_type_info)),
+        b"%" => Ok(val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world))),
+        b"e" => eval_zsh_e_flag(ctx, val),
+        b"qq" => Ok(val.map_strings(|s| zsh_quote_single(s.as_bytes()))),
+        b"qqq" => Ok(val.map_strings(|s| zsh_quote_double(s.as_bytes()))),
+        b"Q" => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
+        b"t" => Ok(ParamVal::Scalar(describe_param_type(raw_type_info))),
         b"a" => {
             let mut elems = val.into_elements();
             elems.reverse();
-            ParamVal::Array(elems)
+            Ok(ParamVal::Array(elems))
         }
         b"i" => {
             let mut elems = val.into_elements();
@@ -141,31 +169,248 @@ fn apply_raw_zsh_flag(
                     .to_ascii_lowercase()
                     .cmp(&b.as_bytes().to_ascii_lowercase())
             });
-            ParamVal::Array(elems)
+            Ok(ParamVal::Array(elems))
         }
         b"n" => {
             let mut elems = val.into_elements();
             elems.sort_by(|a, b| natural_cmp(a.as_bytes(), b.as_bytes()));
-            ParamVal::Array(elems)
+            Ok(ParamVal::Array(elems))
         }
         b"w" => {
+            if consumed.word_count {
+                return Ok(val);
+            }
             let s = val.to_scalar(b" ");
-            let count = s
-                .as_bytes()
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|w| !w.is_empty())
-                .count();
-            ParamVal::Scalar(SmallBytes::from(count.to_string()))
+            let count = count_words_bytes(s.as_bytes());
+            Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))
         }
         b"c" => {
+            if consumed.char_count {
+                return Ok(val);
+            }
             let s = val.to_scalar(b" ");
             let count = match s.as_str() {
                 Ok(text) => text.chars().count(),
                 Err(_) => s.len(),
             };
-            ParamVal::Scalar(SmallBytes::from(count.to_string()))
+            Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))
         }
-        _ => val,
+        _ => Ok(val),
+    }
+}
+
+pub(crate) fn count_words_bytes(bytes: &[u8]) -> usize {
+    bytes
+        .split(u8::is_ascii_whitespace)
+        .filter(|w| !w.is_empty())
+        .count()
+}
+
+fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    val: ParamVal,
+) -> Result<ParamVal, VmError> {
+    match val {
+        ParamVal::Unset => Ok(ParamVal::Unset),
+        ParamVal::Scalar(s) => Ok(ParamVal::Scalar(eval_e_string(ctx, s)?)),
+        ParamVal::Array(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                out.push(eval_e_string(ctx, elem)?);
+            }
+            Ok(ParamVal::Array(out))
+        }
+        ParamVal::Assoc(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                out.push((k, eval_e_string(ctx, v)?));
+            }
+            Ok(ParamVal::Assoc(out))
+        }
+    }
+}
+
+fn eval_e_string<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    input: SmallBytes,
+) -> Result<SmallBytes, VmError> {
+    let raw = input.as_bytes();
+    if !raw.contains(&b'$') && !raw.contains(&b'`') {
+        return Ok(input);
+    }
+
+    if let Some(fast) = try_expand_simple_dollar(ctx, raw) {
+        return Ok(fast);
+    }
+
+    // Full `(e)` evaluation via `EvalHost::eval_bytes` inside an isolated `LexicalBlock` slot.
+    let tmp_name = b"__osh_e_flag_tmp__";
+    let tmp_sym = ctx.state.intern(tmp_name);
+    ctx.state
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
+    let _ = ctx.state.scopes.declare_local(
+        tmp_sym,
+        Some(Value::Scalar(SmallBytes::empty())),
+        VarFlags::LOCAL,
+    );
+
+    let script = build_e_eval_script(tmp_name, raw);
+    let dialect = ctx.state.policy.dialect;
+    let eval_res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &script);
+    let captured = ctx
+        .state
+        .scopes
+        .get(tmp_sym, ctx.state.policy.scope_mode)
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b' '));
+    let _ = ctx.state.scopes.pop_frame();
+
+    match eval_res {
+        Ok(_) => Ok(captured.unwrap_or(input)),
+        Err(VmError::Runtime(ref msg)) if msg.contains("NoopEvalHost") => {
+            Ok(expand_simple_dollar_lossy(ctx, raw))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn build_e_eval_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
+    let mut script = Vec::with_capacity(tmp_name.len() + raw.len() + 8);
+    script.extend_from_slice(tmp_name);
+    script.extend_from_slice(b"=\"");
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if depth == 0 && b == b'"' {
+            script.push(b'\\');
+            script.push(b'"');
+            i += 1;
+            continue;
+        }
+        if b == b'$' && matches!(raw.get(i + 1), Some(b'(' | b'{')) {
+            depth += 1;
+        } else if depth > 0 && matches!(b, b')' | b'}') {
+            depth -= 1;
+        }
+        script.push(b);
+        i += 1;
+    }
+    script.push(b'"');
+    script
+}
+
+fn try_expand_simple_dollar<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> Option<SmallBytes> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'`' {
+            return None;
+        }
+        if b != b'$' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&next) = raw.get(i) else {
+            out.push(b'$');
+            break;
+        };
+        if next == b'(' {
+            return None;
+        }
+        if next == b'{' {
+            i += 1;
+            let start = i;
+            while i < raw.len() && (raw[i].is_ascii_alphanumeric() || raw[i] == b'_') {
+                i += 1;
+            }
+            if raw.get(i) != Some(&b'}') || i == start {
+                return None;
+            }
+            let name = &raw[start..i];
+            i += 1;
+            append_simple_var(ctx, name, &mut out);
+        } else if next.is_ascii_alphabetic() || next == b'_' {
+            let start = i;
+            while i < raw.len() && (raw[i].is_ascii_alphanumeric() || raw[i] == b'_') {
+                i += 1;
+            }
+            append_simple_var(ctx, &raw[start..i], &mut out);
+        } else if next.is_ascii_digit() || matches!(next, b'?' | b'$' | b'#') {
+            i += 1;
+            append_simple_special(ctx, next, &mut out);
+        } else {
+            out.push(b'$');
+            out.push(next);
+            i += 1;
+        }
+    }
+    Some(SmallBytes::from(out))
+}
+
+fn expand_simple_dollar_lossy<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> SmallBytes {
+    try_expand_simple_dollar(ctx, raw).unwrap_or_else(|| SmallBytes::from_slice(raw))
+}
+
+fn append_simple_var<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: &[u8],
+    out: &mut Vec<u8>,
+) {
+    if name == b"0" {
+        out.extend_from_slice(resolve_arg0(ctx).as_bytes());
+        return;
+    }
+    if let Ok(s) = std::str::from_utf8(name)
+        && let Ok(idx) = s.parse::<usize>()
+        && idx > 0
+    {
+        if let Some(arg) = ctx.state.scopes.positional_params().get(idx - 1) {
+            out.extend_from_slice(arg.as_bytes());
+        }
+        return;
+    }
+    let sym = ctx.state.intern(name);
+    if let Ok(resolved) = resolve_named(ctx, sym) {
+        let s = resolved.val.to_scalar(b" ");
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+fn append_simple_special<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    ch: u8,
+    out: &mut Vec<u8>,
+) {
+    match ch {
+        b'?' => out.extend_from_slice(ctx.state.last_status.code().to_string().as_bytes()),
+        b'$' => out.extend_from_slice(ctx.world.pid().0.to_string().as_bytes()),
+        b'#' => out.extend_from_slice(
+            ctx.state
+                .scopes
+                .positional_params()
+                .len()
+                .to_string()
+                .as_bytes(),
+        ),
+        b'0' => out.extend_from_slice(resolve_arg0(ctx).as_bytes()),
+        d if d.is_ascii_digit() => {
+            let idx = usize::from(d - b'0');
+            if let Some(arg) = ctx.state.scopes.positional_params().get(idx - 1) {
+                out.extend_from_slice(arg.as_bytes());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -404,7 +649,7 @@ pub(crate) fn zsh_unquote(input: &[u8]) -> SmallBytes {
     SmallBytes::from(out)
 }
 
-fn describe_param_type(info: Option<(&Value, VarFlags)>) -> SmallBytes {
+pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags)>) -> SmallBytes {
     let Some((val, flags)) = info else {
         return SmallBytes::empty();
     };

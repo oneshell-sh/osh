@@ -527,6 +527,13 @@ impl ShellVm {
             let _ = state
                 .functions_mut()
                 .define(sym, dialect, Arc::clone(&fn_hir), *span, None);
+            if state.current_source_file.is_some() || state.current_lineno > 0 {
+                let source_file = state.current_source_file.clone();
+                let source_line = state.current_lineno;
+                let _ = state
+                    .functions_mut()
+                    .set_source(sym, source_file, source_line);
+            }
         }
         state.last_status = ExitStatus::SUCCESS;
         Ok(())

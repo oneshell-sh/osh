@@ -347,3 +347,172 @@ fn int_pow_wrapping(mut base: i64, mut exp: u64) -> i64 {
     }
     acc
 }
+
+/// Evaluates a standard Zsh `zsh/mathfunc` function (`abs`, `int`, `float`, `sqrt`, `sin`,
+/// `cos`, `tan`, `log`, `log10`, `exp`, `floor`, `ceil`, `rint`, and common two-argument
+/// companions) inside `(( ... ))` / `$(( ... ))`.
+///
+/// # Errors
+///
+/// Returns [`VmError::Runtime`] if the function name is unknown, argument count mismatches,
+/// or a domain error occurs (e.g. `sqrt` of a negative number or `log` of a non-positive value).
+pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmError> {
+    let expect_arity = |expected: usize| -> Result<(), VmError> {
+        if args.len() != expected {
+            return Err(VmError::Runtime(format!(
+                "math function `{}` expects {expected} argument(s), got {}",
+                String::from_utf8_lossy(name),
+                args.len()
+            )));
+        }
+        Ok(())
+    };
+
+    match name {
+        b"abs" => {
+            expect_arity(1)?;
+            Ok(match args[0] {
+                ArithVal::Int(n) => ArithVal::Int(n.wrapping_abs()),
+                ArithVal::Float(f) => ArithVal::Float(f.abs()),
+            })
+        }
+        b"fabs" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().abs()))
+        }
+        b"int" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Int(args[0].to_int()))
+        }
+        b"float" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float()))
+        }
+        b"sqrt" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if x < 0.0 {
+                return Err(VmError::Runtime("math: sqrt domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.sqrt()))
+        }
+        b"cbrt" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().cbrt()))
+        }
+        b"sin" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().sin()))
+        }
+        b"cos" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().cos()))
+        }
+        b"tan" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().tan()))
+        }
+        b"asin" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(VmError::Runtime("math: asin domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.asin()))
+        }
+        b"acos" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(VmError::Runtime("math: acos domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.acos()))
+        }
+        b"atan" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().atan()))
+        }
+        b"sinh" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().sinh()))
+        }
+        b"cosh" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().cosh()))
+        }
+        b"tanh" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().tanh()))
+        }
+        b"log" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if x <= 0.0 {
+                return Err(VmError::Runtime("math: log domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.ln()))
+        }
+        b"log10" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if x <= 0.0 {
+                return Err(VmError::Runtime("math: log10 domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.log10()))
+        }
+        b"log2" => {
+            expect_arity(1)?;
+            let x = args[0].to_float();
+            if x <= 0.0 {
+                return Err(VmError::Runtime("math: log2 domain error".to_owned()));
+            }
+            Ok(ArithVal::Float(x.log2()))
+        }
+        b"exp" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().exp()))
+        }
+        b"floor" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().floor()))
+        }
+        b"ceil" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().ceil()))
+        }
+        b"rint" => {
+            expect_arity(1)?;
+            Ok(ArithVal::Float(args[0].to_float().round_ties_even()))
+        }
+        b"atan2" => {
+            expect_arity(2)?;
+            Ok(ArithVal::Float(
+                args[0].to_float().atan2(args[1].to_float()),
+            ))
+        }
+        b"hypot" => {
+            expect_arity(2)?;
+            Ok(ArithVal::Float(
+                args[0].to_float().hypot(args[1].to_float()),
+            ))
+        }
+        b"fmod" => {
+            expect_arity(2)?;
+            let b = args[1].to_float();
+            if b == 0.0 {
+                return Err(VmError::Runtime("division by zero".to_owned()));
+            }
+            Ok(ArithVal::Float(args[0].to_float() % b))
+        }
+        b"copysign" => {
+            expect_arity(2)?;
+            Ok(ArithVal::Float(
+                args[0].to_float().copysign(args[1].to_float()),
+            ))
+        }
+        _ => Err(VmError::Runtime(format!(
+            "unknown math function: {}",
+            String::from_utf8_lossy(name)
+        ))),
+    }
+}

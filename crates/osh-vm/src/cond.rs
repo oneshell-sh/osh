@@ -92,10 +92,9 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"-S" => {
             Ok(stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o140_000))
         }
-        b"-O" | b"-G" => Ok(stat_path(ctx.world, raw, true).is_some()),
+        b"-O" => Ok(stat_path(ctx.world, raw, true).is_some_and(|m| m.uid == ctx.world.euid())),
+        b"-G" => Ok(stat_path(ctx.world, raw, true).is_some_and(|m| m.gid == ctx.world.egid())),
         b"-t" => {
-            // Check whether numeric FD is open (non-error dup/stat proxy not available on OsWorld;
-            // non-negative small fd check via dup_high_cloexec + close_fd).
             let Ok(fd_num) = std::str::from_utf8(raw)
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
@@ -106,15 +105,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let Ok(fd) = osh_core::Fd::new(fd_num) else {
                 return Ok(false);
             };
-            let Ok(min_fd) = osh_core::Fd::new(10) else {
-                return Ok(false);
-            };
-            if let Ok(duped) = ctx.world.dup_high_cloexec(fd, min_fd) {
-                let _ = ctx.world.close_fd(duped);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            Ok(ctx.world.isatty(fd))
         }
         other => Err(VmError::Runtime(format!(
             "unknown unary conditional operator: {}",
@@ -193,15 +184,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(match (m1, m2) {
-                (Some(a), Some(b)) => {
-                    lhs.as_bytes() == rhs.as_bytes()
-                        || (a.size == b.size
-                            && a.mode == b.mode
-                            && a.is_file == b.is_file
-                            && a.is_dir == b.is_dir
-                            && normalize_rel(ctx.world, lhs.as_bytes())
-                                == normalize_rel(ctx.world, rhs.as_bytes()))
-                }
+                (Some(a), Some(b)) => a.dev == b.dev && a.ino == b.ino,
                 _ => false,
             })
         }
@@ -209,13 +192,21 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(m1.is_some() && m2.is_none())
+            Ok(match (m1, m2) {
+                (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) > (b.mtime_sec, b.mtime_nsec),
+                (Some(_), None) => true,
+                _ => false,
+            })
         }
         b"-ot" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(m1.is_none() && m2.is_some())
+            Ok(match (m1, m2) {
+                (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) < (b.mtime_sec, b.mtime_nsec),
+                (None, Some(_)) => true,
+                _ => false,
+            })
         }
         other => Err(VmError::Runtime(format!(
             "unknown binary conditional operator: {}",
@@ -335,20 +326,4 @@ fn stat_path<W: OsWorld>(world: &W, raw: &[u8], follow: bool) -> Option<FileMeta
     } else {
         world.lstat(&nfb).ok()
     }
-}
-
-fn normalize_rel<W: OsWorld>(world: &W, raw: &[u8]) -> Vec<u8> {
-    if raw.starts_with(b"/") {
-        return raw.to_vec();
-    }
-    let cwd = world
-        .getcwd()
-        .map(|c| c.as_bytes().to_vec())
-        .unwrap_or_else(|_| b"/".to_vec());
-    let mut out = cwd;
-    if !out.ends_with(b"/") {
-        out.push(b'/');
-    }
-    out.extend_from_slice(raw);
-    out
 }

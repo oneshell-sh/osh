@@ -14,7 +14,8 @@ use crate::error::VmError;
 pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
 use crate::expand::lazy_params::{eval_target_exists, resolve_named, resolve_target};
 use crate::expand::modifiers::apply_zsh_modifiers;
-use crate::expand::zsh_flags::{ParamVal, apply_zsh_flags};
+use crate::expand::subscript::{apply_array_filter, param_val_len, try_apply_pattern_subscript};
+use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, apply_zsh_flags, count_words_bytes};
 use crate::expand::{Segment, WordFragment, expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -139,20 +140,41 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let wants_keys = matches!(param.op, ParamOp::Keys { .. })
-        || param
-            .zsh_flags
-            .iter()
-            .any(|f| matches!(f, ZshParamFlag::Keys));
-    if !wants_keys && let Some(ref sub) = param.subscript {
-        val = apply_subscript(ctx, unit, val, sub, in_double_quotes)?;
+    let wants_keys_flag = param
+        .zsh_flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::Keys));
+    let wants_values_flag = param
+        .zsh_flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::Values));
+    let skip_sub_for_op_keys = matches!(param.op, ParamOp::Keys { .. });
+    if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
+        val = apply_subscript(
+            ctx,
+            unit,
+            val,
+            sub,
+            in_double_quotes,
+            wants_keys_flag,
+            wants_values_flag,
+        )?;
     }
 
-    val = apply_param_op(ctx, unit, val, &param.op, target_sym)?;
+    let mut consumed = ConsumedZshFlags::default();
+    val = apply_param_op(
+        ctx,
+        unit,
+        val,
+        &param.op,
+        &param.zsh_flags,
+        target_sym,
+        &mut consumed,
+    )?;
 
     if !param.zsh_flags.is_empty() {
         let meta_ref = type_meta.as_ref().map(|(v, f)| (v, *f));
-        val = apply_zsh_flags(val, &param.zsh_flags, meta_ref);
+        val = apply_zsh_flags(ctx, val, &param.zsh_flags, meta_ref, consumed)?;
     }
 
     if !param.modifiers.is_empty() {
@@ -178,6 +200,8 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: ParamVal,
     sub: &Subscript,
     in_double_quotes: bool,
+    wants_keys: bool,
+    wants_values: bool,
 ) -> Result<ParamVal, VmError> {
     let base = ctx.state.policy.array_base;
     match sub {
@@ -191,6 +215,11 @@ fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         Subscript::Key(w) => {
+            if let Some(matched) =
+                try_apply_pattern_subscript(ctx, unit, &val, *w, wants_keys, wants_values)?
+            {
+                return Ok(matched);
+            }
             let key = expand_word_scalar(ctx, unit, *w)?;
             match val {
                 ParamVal::Assoc(pairs) => {
@@ -271,21 +300,37 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     val: ParamVal,
     op: &ParamOp,
+    zsh_flags: &[ZshParamFlag],
     target_sym: Option<Symbol>,
+    consumed: &mut ConsumedZshFlags,
 ) -> Result<ParamVal, VmError> {
     match op {
         ParamOp::None => Ok(val),
         ParamOp::Length => {
-            let len = match &val {
-                ParamVal::Unset => 0,
-                ParamVal::Scalar(s) => match s.as_str() {
+            if zsh_flags
+                .iter()
+                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"w"))
+            {
+                consumed.word_count = true;
+                let s = val.to_scalar(b" ");
+                let count = count_words_bytes(s.as_bytes());
+                return Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())));
+            }
+            if zsh_flags
+                .iter()
+                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"c"))
+            {
+                consumed.char_count = true;
+                let s = val.to_scalar(b" ");
+                let count = match s.as_str() {
                     Ok(t) => t.chars().count(),
                     Err(_) => s.len(),
-                },
-                ParamVal::Array(v) => v.len(),
-                ParamVal::Assoc(p) => p.len(),
-            };
-            Ok(ParamVal::Scalar(SmallBytes::from(len.to_string())))
+                };
+                return Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())));
+            }
+            Ok(ParamVal::Scalar(SmallBytes::from(
+                param_val_len(&val).to_string(),
+            )))
         }
         ParamOp::Keys { .. } => Ok(match val {
             ParamVal::Assoc(pairs) => ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect()),
@@ -356,6 +401,13 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             longest,
             pattern,
         } => {
+            let is_array_filter = matches!(side, TrimSide::Prefix)
+                && zsh_flags
+                    .iter()
+                    .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b":#"));
+            if is_array_filter {
+                return apply_array_filter(ctx, unit, val, *pattern, zsh_flags, consumed);
+            }
             if !ctx.state.policy.glob_nocase
                 && let Some(lit) = try_literal_trim_pattern(
                     unit,

@@ -1,0 +1,469 @@
+//! Zsh prompt escape expansion (`%N`, `%x`, `%i`, `%~`, `%F{...}`, `%(?.t.f)`, etc.).
+
+use osh_core::SmallBytes;
+use osh_state::{ScopeKind, ShellState};
+use osh_sys::OsWorld;
+
+/// Expands Zsh prompt escape sequences in `input` against `state` and `world`.
+///
+/// Visual formatting directives (`%F{...}`, `%f`, `%K{...}`, `%k`, `%B`, `%b`, `%U`, `%u`,
+/// `%S`, `%s`) emit ANSI SGR escapes when `state.interactive` is `true` and are stripped
+/// when non-interactive, matching Zsh prompt expansion behavior.
+#[must_use]
+pub fn expand_prompt(input: &[u8], state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    let mut out = Vec::with_capacity(input.len() + 16);
+    expand_prompt_into(input, state, world, &mut out);
+    SmallBytes::from(out)
+}
+
+fn expand_prompt_into(input: &[u8], state: &ShellState, world: &dyn OsWorld, out: &mut Vec<u8>) {
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] != b'%' {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= input.len() {
+            out.push(b'%');
+            break;
+        }
+
+        // Parse optional signed numeric prefix (e.g. `%1~`, `%-2/`, `%2m`).
+        let num = parse_optional_number(input, &mut i);
+        let Some(&code) = input.get(i) else {
+            out.push(b'%');
+            break;
+        };
+        i += 1;
+
+        match code {
+            b'%' => out.push(b'%'),
+            b')' => out.push(b')'),
+            b'N' => out.extend_from_slice(resolve_prompt_n(state).as_bytes()),
+            b'x' => out.extend_from_slice(resolve_prompt_x(state).as_bytes()),
+            b'i' | b'I' => out.extend_from_slice(state.current_lineno.to_string().as_bytes()),
+            b'n' => out.extend_from_slice(resolve_prompt_user(state, world).as_bytes()),
+            b'M' => out.extend_from_slice(world.hostname().as_bytes()),
+            b'm' => {
+                let host = world.hostname();
+                let count = num.unwrap_or(1);
+                append_host_components(host.as_bytes(), count, out);
+            }
+            b'd' | b'/' => {
+                let cwd = resolve_cwd(state, world);
+                append_path_components(cwd.as_bytes(), num, out);
+            }
+            b'~' => {
+                let tilde = resolve_tilde_cwd(state, world);
+                append_path_components(tilde.as_bytes(), num, out);
+            }
+            b'c' | b'.' => {
+                let tilde = resolve_tilde_cwd(state, world);
+                append_path_components(tilde.as_bytes(), Some(num.unwrap_or(1)), out);
+            }
+            b'C' => {
+                let cwd = resolve_cwd(state, world);
+                append_path_components(cwd.as_bytes(), Some(num.unwrap_or(1)), out);
+            }
+            b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
+            b'#' => out.push(if world.euid() == 0 { b'#' } else { b'%' }),
+            b'L' => out.extend_from_slice(resolve_shlvl(state).to_string().as_bytes()),
+            b'B' => emit_sgr(state.interactive, b"\x1b[1m", out),
+            b'b' => emit_sgr(state.interactive, b"\x1b[22m", out),
+            b'U' => emit_sgr(state.interactive, b"\x1b[4m", out),
+            b'u' => emit_sgr(state.interactive, b"\x1b[24m", out),
+            b'S' => emit_sgr(state.interactive, b"\x1b[7m", out),
+            b's' => emit_sgr(state.interactive, b"\x1b[27m", out),
+            b'f' => emit_sgr(state.interactive, b"\x1b[39m", out),
+            b'k' => emit_sgr(state.interactive, b"\x1b[49m", out),
+            b'F' | b'K' => {
+                let is_bg = code == b'K';
+                let color_arg = parse_braced_arg(input, &mut i);
+                if state.interactive {
+                    if let Some(arg) = color_arg {
+                        emit_color_sgr(arg, is_bg, out);
+                    } else if let Some(n) = num {
+                        let s = n.to_string();
+                        emit_color_sgr(s.as_bytes(), is_bg, out);
+                    }
+                }
+            }
+            b'{' => {
+                // Literal escape sequence `% {... %}` terminated by `%} `.
+                while i < input.len() {
+                    if input[i] == b'%' && input.get(i + 1) == Some(&b'}') {
+                        i += 2;
+                        break;
+                    }
+                    out.push(input[i]);
+                    i += 1;
+                }
+            }
+            b'(' => {
+                expand_ternary(input, &mut i, state, world, out);
+            }
+            other => {
+                out.push(b'%');
+                out.push(other);
+            }
+        }
+    }
+}
+
+fn parse_optional_number(input: &[u8], pos: &mut usize) -> Option<i32> {
+    let start = *pos;
+    if input.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    let digits_start = *pos;
+    while input.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+    if *pos == digits_start {
+        *pos = start;
+        return None;
+    }
+    std::str::from_utf8(&input[start..*pos]).ok()?.parse().ok()
+}
+
+fn parse_braced_arg<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if input.get(*pos) != Some(&b'{') {
+        return None;
+    }
+    let start = *pos + 1;
+    let rel_end = input[start..].iter().position(|&b| b == b'}')?;
+    *pos = start + rel_end + 1;
+    Some(&input[start..start + rel_end])
+}
+
+fn emit_sgr(interactive: bool, seq: &[u8], out: &mut Vec<u8>) {
+    if interactive {
+        out.extend_from_slice(seq);
+    }
+}
+
+fn emit_color_sgr(arg: &[u8], is_bg: bool, out: &mut Vec<u8>) {
+    let base: u8 = if is_bg { 40 } else { 30 };
+    let ext_code: u8 = if is_bg { 48 } else { 38 };
+    let default_code: u8 = if is_bg { 49 } else { 39 };
+
+    let named = match arg {
+        b"black" => Some(0u8),
+        b"red" => Some(1),
+        b"green" => Some(2),
+        b"yellow" => Some(3),
+        b"blue" => Some(4),
+        b"magenta" => Some(5),
+        b"cyan" => Some(6),
+        b"white" => Some(7),
+        b"default" => {
+            out.extend_from_slice(format!("\x1b[{default_code}m").as_bytes());
+            return;
+        }
+        _ => None,
+    };
+    if let Some(c) = named {
+        out.extend_from_slice(format!("\x1b[{}m", base + c).as_bytes());
+        return;
+    }
+    if let Some(hex) = arg.strip_prefix(b"#")
+        && hex.len() == 6
+        && let Ok(s) = std::str::from_utf8(hex)
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        )
+    {
+        out.extend_from_slice(format!("\x1b[{ext_code};2;{r};{g};{b}m").as_bytes());
+        return;
+    }
+    if let Ok(s) = std::str::from_utf8(arg)
+        && let Ok(n) = s.parse::<u8>()
+    {
+        if n < 8 {
+            out.extend_from_slice(format!("\x1b[{}m", base + n).as_bytes());
+        } else {
+            out.extend_from_slice(format!("\x1b[{ext_code};5;{n}m").as_bytes());
+        }
+    }
+}
+
+fn expand_ternary(
+    input: &[u8],
+    pos: &mut usize,
+    state: &ShellState,
+    world: &dyn OsWorld,
+    out: &mut Vec<u8>,
+) {
+    let num = parse_optional_number(input, pos);
+    let Some(&test_char) = input.get(*pos) else {
+        return;
+    };
+    *pos += 1;
+    let Some(&delim) = input.get(*pos) else {
+        return;
+    };
+    *pos += 1;
+
+    let true_start = *pos;
+    let true_end = scan_ternary_branch(input, pos, Some(delim));
+    let false_start = *pos;
+    let false_end = scan_ternary_branch(input, pos, None);
+
+    let cond = eval_ternary_cond(test_char, num, state, world);
+    let chosen = if cond {
+        &input[true_start..true_end]
+    } else {
+        &input[false_start..false_end]
+    };
+    expand_prompt_into(chosen, state, world, out);
+}
+
+fn scan_ternary_branch(input: &[u8], pos: &mut usize, stop_delim: Option<u8>) -> usize {
+    let mut depth = 0usize;
+    while *pos < input.len() {
+        let b = input[*pos];
+        if b == b'%' && *pos + 1 < input.len() {
+            let next = input[*pos + 1];
+            if next == b'(' {
+                depth += 1;
+                *pos += 2;
+                continue;
+            }
+            if matches!(next, b'%' | b')') || stop_delim == Some(next) {
+                *pos += 2;
+                continue;
+            }
+        }
+        if depth == 0 {
+            if let Some(d) = stop_delim {
+                if b == d {
+                    let end = *pos;
+                    *pos += 1;
+                    return end;
+                }
+            } else if b == b')' {
+                let end = *pos;
+                *pos += 1;
+                return end;
+            }
+        } else if b == b')' {
+            depth -= 1;
+        }
+        *pos += 1;
+    }
+    *pos
+}
+
+fn eval_ternary_cond(
+    test_char: u8,
+    num: Option<i32>,
+    state: &ShellState,
+    world: &dyn OsWorld,
+) -> bool {
+    let n = num.unwrap_or(0);
+    match test_char {
+        b'?' => state.last_status.code() == n,
+        b'!' => world.euid() == 0,
+        b'#' => u32::try_from(n).is_ok_and(|target| world.euid() == target),
+        b'g' => u32::try_from(n).is_ok_and(|target| world.egid() == target),
+        b'j' => usize::try_from(n).is_ok_and(|min| state.jobs.len() >= min),
+        b'L' => resolve_shlvl(state) >= n,
+        b'e' | b'_' => {
+            let depth = state
+                .scopes
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, ScopeKind::Function { .. }))
+                .count();
+            usize::try_from(n).is_ok_and(|min| depth >= min)
+        }
+        b'/' | b'd' => {
+            let cwd = resolve_cwd(state, world);
+            let comps = cwd
+                .as_bytes()
+                .split(|&b| b == b'/')
+                .filter(|s| !s.is_empty())
+                .count();
+            usize::try_from(n).is_ok_and(|min| comps >= min)
+        }
+        b'~' | b'c' | b'.' | b'C' => {
+            let tilde = resolve_tilde_cwd(state, world);
+            let comps = tilde
+                .as_bytes()
+                .split(|&b| b == b'/')
+                .filter(|s| !s.is_empty())
+                .count();
+            usize::try_from(n).is_ok_and(|min| comps >= min)
+        }
+        _ => false,
+    }
+}
+
+fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
+    for frame in state.scopes.frames.iter().rev() {
+        if let ScopeKind::Function { name, .. } = frame.kind
+            && let Some(bytes) = state.interner.try_resolve(name)
+        {
+            return SmallBytes::from_slice(bytes);
+        }
+    }
+    if !state.arg0.is_empty() {
+        return state.arg0.clone();
+    }
+    if let Some(ref src) = state.current_source_file {
+        return src.clone();
+    }
+    if let Some(sym) = state.interner.lookup(b"0")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        return val.to_scalar_bytes(b' ');
+    }
+    SmallBytes::from("osh")
+}
+
+fn resolve_prompt_x(state: &ShellState) -> SmallBytes {
+    if let Some(ref src) = state.current_source_file {
+        return src.clone();
+    }
+    for frame in state.scopes.frames.iter().rev() {
+        if let ScopeKind::Function { name, .. } = frame.kind
+            && let Some(entry) = state.functions.get(name)
+            && let Some(ref src) = entry.source_file
+        {
+            return src.clone();
+        }
+    }
+    resolve_prompt_n(state)
+}
+
+fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    if let Some(sym) = state.interner.lookup(b"USER")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        let s = val.to_scalar_bytes(b' ');
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    SmallBytes::from(world.uid().to_string())
+}
+
+fn resolve_shlvl(state: &ShellState) -> i32 {
+    state
+        .interner
+        .lookup(b"SHLVL")
+        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .and_then(|val| val.to_scalar_bytes(b' ').as_str().ok()?.parse::<i32>().ok())
+        .unwrap_or(1)
+}
+
+fn resolve_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    if let Ok(cwd) = world.getcwd() {
+        return SmallBytes::from_slice(cwd.as_bytes());
+    }
+    state
+        .interner
+        .lookup(b"PWD")
+        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map_or_else(|| SmallBytes::from("/"), |v| v.to_scalar_bytes(b' '))
+}
+
+fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    let cwd = resolve_cwd(state, world);
+    let cwd_bytes = cwd.as_bytes();
+    if let Some(sym) = state.interner.lookup(b"HOME")
+        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        let home = val.to_scalar_bytes(b' ');
+        let hb = home.as_bytes();
+        if !hb.is_empty() && hb != b"/" {
+            if cwd_bytes == hb {
+                return SmallBytes::from("~");
+            }
+            if let Some(rest) = cwd_bytes.strip_prefix(hb)
+                && rest.starts_with(b"/")
+            {
+                let mut out = Vec::with_capacity(1 + rest.len());
+                out.push(b'~');
+                out.extend_from_slice(rest);
+                return SmallBytes::from(out);
+            }
+        }
+    }
+    cwd
+}
+
+fn append_host_components(host: &[u8], count: i32, out: &mut Vec<u8>) {
+    let parts: Vec<&[u8]> = host.split(|&b| b == b'.').collect();
+    if count == 0 || parts.is_empty() {
+        out.extend_from_slice(host);
+        return;
+    }
+    let slice = if count > 0 {
+        let take = (count as usize).min(parts.len());
+        &parts[..take]
+    } else {
+        let take = count.unsigned_abs() as usize;
+        let start = parts.len().saturating_sub(take);
+        &parts[start..]
+    };
+    for (idx, part) in slice.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'.');
+        }
+        out.extend_from_slice(part);
+    }
+}
+
+fn append_path_components(path: &[u8], count: Option<i32>, out: &mut Vec<u8>) {
+    let Some(n) = count else {
+        out.extend_from_slice(path);
+        return;
+    };
+    if n == 0 || path == b"/" || path == b"~" {
+        out.extend_from_slice(path);
+        return;
+    }
+    let leading_slash = path.starts_with(b"/");
+    let comps: Vec<&[u8]> = path
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    if comps.is_empty() {
+        out.extend_from_slice(path);
+        return;
+    }
+    if n > 0 {
+        let take = (n as usize).min(comps.len());
+        let start = comps.len() - take;
+        if leading_slash && start == 0 {
+            out.push(b'/');
+        }
+        for (idx, comp) in comps[start..].iter().enumerate() {
+            if idx > 0 {
+                out.push(b'/');
+            }
+            out.extend_from_slice(comp);
+        }
+    } else {
+        let take = (n.unsigned_abs() as usize).min(comps.len());
+        if leading_slash {
+            out.push(b'/');
+        }
+        for (idx, comp) in comps[..take].iter().enumerate() {
+            if idx > 0 {
+                out.push(b'/');
+            }
+            out.extend_from_slice(comp);
+        }
+    }
+}

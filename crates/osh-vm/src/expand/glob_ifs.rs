@@ -55,19 +55,25 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             idx.and_then(|i| stack.get(i).cloned())
                 .unwrap_or_else(|| SmallBytes::from(format!("~{offset}")))
         }
-        TildePrefix::NamedDir(sym) => ctx
-            .state
-            .scopes
-            .get(*sym, ctx.state.policy.scope_mode)
-            .and_then(|s| s.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' '))
-            .unwrap_or_else(|| {
-                let mut out = vec![b'~'];
-                if let Some(name) = ctx.state.interner.try_resolve(*sym) {
-                    out.extend_from_slice(name);
-                }
-                SmallBytes::from(out)
-            }),
+        TildePrefix::NamedDir(sym) => {
+            if let Some(name) = ctx.state.interner.try_resolve(*sym)
+                && let Some(dir) = ctx.state.named_dirs.get(name)
+            {
+                return dir.clone();
+            }
+            ctx.state
+                .scopes
+                .get(*sym, ctx.state.policy.scope_mode)
+                .and_then(|s| s.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '))
+                .unwrap_or_else(|| {
+                    let mut out = vec![b'~'];
+                    if let Some(name) = ctx.state.interner.try_resolve(*sym) {
+                        out.extend_from_slice(name);
+                    }
+                    SmallBytes::from(out)
+                })
+        }
     }
 }
 
@@ -478,7 +484,18 @@ fn has_closing_bracket(bytes: &[u8], start: usize) -> bool {
     false
 }
 
-fn concat_segments_literal(field: &[Segment]) -> SmallBytes {
+pub(super) fn field_has_assign_eq(field: &[Segment]) -> bool {
+    let mut offset = 0usize;
+    for seg in field {
+        if let Some(pos) = seg.bytes.as_bytes().iter().position(|&b| b == b'=') {
+            return offset + pos > 0;
+        }
+        offset += seg.bytes.len();
+    }
+    false
+}
+
+pub(super) fn concat_segments_literal(field: &[Segment]) -> SmallBytes {
     match field {
         [] => SmallBytes::empty(),
         [only] => only.bytes.clone(),

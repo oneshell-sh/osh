@@ -2,9 +2,14 @@
 
 mod glob_ifs;
 mod lazy_params;
+mod lazy_tables;
 mod modifiers;
 pub mod param;
+pub mod prompt;
+mod subscript;
 mod zsh_flags;
+
+pub use prompt::expand_prompt;
 
 use osh_core::SmallBytes;
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
@@ -13,8 +18,8 @@ use osh_sys::OsWorld;
 use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::glob_ifs::{
-    escape_pattern_bytes, expand_brace, expand_field_glob, expand_tilde, has_glob_meta, read_ifs,
-    render_glob_part, split_field_by_ifs,
+    concat_segments_literal, escape_pattern_bytes, expand_brace, expand_field_glob, expand_tilde,
+    field_has_assign_eq, has_glob_meta, read_ifs, render_glob_part, split_field_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -40,6 +45,18 @@ pub enum WordFragment {
     },
 }
 
+/// Controls pathname globbing behavior during [`expand_word_fields_with_glob`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum GlobMode {
+    /// Normal pathname globbing (honoring the `GLOB` / `noglob` shell option).
+    Normal,
+    /// Suppress all pathname globbing (`noglob` precommand modifier or `setopt noglob`).
+    Disabled,
+    /// Suppress pathname globbing for fields containing `=` (Zsh declaration builtins when
+    /// `GLOB_ASSIGN` is off).
+    SuppressOnAssign,
+}
+
 /// Expands a [`WordExpr`] in argument position into zero or more final fields.
 ///
 /// Uses a zero-allocation Zsh fast path when `SH_WORD_SPLIT` and `GLOB_SUBST` are off
@@ -54,12 +71,29 @@ pub fn expand_word_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     word_id: WordId,
 ) -> Result<Vec<SmallBytes>, VmError> {
+    expand_word_fields_with_glob(ctx, unit, word_id, GlobMode::Normal)
+}
+
+/// Expands a [`WordExpr`] in argument position with an explicit [`GlobMode`].
+pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+    glob_mode: GlobMode,
+) -> Result<Vec<SmallBytes>, VmError> {
     let word = &unit
         .word(word_id)
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
-    if let Some(fast) = try_zsh_fast_path(ctx, unit, word)? {
+    let effective_glob =
+        if glob_mode == GlobMode::Disabled || !ctx.state.get_zsh_option("glob").unwrap_or(true) {
+            GlobMode::Disabled
+        } else {
+            glob_mode
+        };
+
+    if let Some(fast) = try_zsh_fast_path(ctx, unit, word, effective_glob)? {
         return Ok(fast);
     }
 
@@ -78,7 +112,13 @@ pub fn expand_word_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut out = Vec::with_capacity(after_split.len());
     for field in after_split {
-        expand_field_glob(ctx, &field, &qualifiers, &mut out)?;
+        let suppress = effective_glob == GlobMode::Disabled
+            || (effective_glob == GlobMode::SuppressOnAssign && field_has_assign_eq(&field));
+        if suppress {
+            out.push(concat_segments_literal(&field));
+        } else {
+            expand_field_glob(ctx, &field, &qualifiers, &mut out)?;
+        }
     }
     Ok(out)
 }
@@ -144,6 +184,7 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     word: &WordExpr,
+    glob_mode: GlobMode,
 ) -> Result<Option<Vec<SmallBytes>>, VmError> {
     if ctx.state.policy.word_split_default
         || ctx.state.policy.glob_on_expansion
@@ -155,13 +196,20 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match &word.parts[0] {
         WordPart::Literal { bytes, quoted } => {
-            if *quoted
+            let skip_glob = *quoted
+                || glob_mode == GlobMode::Disabled
+                || (glob_mode == GlobMode::SuppressOnAssign
+                    && bytes
+                        .as_bytes()
+                        .iter()
+                        .position(|&b| b == b'=')
+                        .is_some_and(|p| p > 0))
                 || !has_glob_meta(
                     bytes.as_bytes(),
                     ctx.state.syntax.extended_glob,
                     ctx.state.syntax.ksh_glob,
-                )
-            {
+                );
+            if skip_glob {
                 return Ok(Some(vec![bytes.clone()]));
             }
             Ok(None)

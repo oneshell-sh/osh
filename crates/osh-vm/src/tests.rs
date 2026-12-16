@@ -6,6 +6,8 @@ mod flow_tests;
 mod osr_tests;
 #[cfg(unix)]
 mod unix_tests;
+mod zsh_params_tests;
+mod zsh_phase3_tests;
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId, Span};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, StmtId, WordExpr, WordId};

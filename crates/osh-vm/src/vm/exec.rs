@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, Stmt, StmtId,
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit, Stmt, StmtId, WordId,
+    WordPart,
 };
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec};
@@ -13,10 +14,13 @@ use rustc_hash::FxHashMap;
 
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
-use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::expand::{
+    GlobMode, expand_word_fields, expand_word_fields_with_glob, expand_word_scalar,
+};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::pipeline::wait_for_exit_status;
 
 /// Result of executing a [`Stmt::Simple`] command: either completed inline or wants a tail-pushed
@@ -57,11 +61,41 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::Done(ExitStatus::SUCCESS));
     }
 
-    // 1. Expand argv words left-to-right.
+    // 1. Expand argv words left-to-right, honoring Zsh `noglob`/`nocorrect` precommand modifiers
+    //    and suppressing pathname globbing on `=` args of declaration builtins when `GLOB_ASSIGN`
+    //    is off (Zsh default).
+    let dialect = ctx.state.policy.dialect;
+    let mut suppress_all_glob = false;
+    let mut decl_suppress_assign_glob = false;
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
     for &word_id in &cmd.args {
-        let fields = expand_word_fields(ctx, unit, word_id)?;
+        if argv.is_empty() && dialect == DialectId::Zsh {
+            if is_unquoted_literal(unit, word_id, b"noglob") {
+                suppress_all_glob = true;
+                continue;
+            }
+            if is_unquoted_literal(unit, word_id, b"nocorrect") {
+                continue;
+            }
+        }
+        let glob_mode = if suppress_all_glob {
+            GlobMode::Disabled
+        } else if decl_suppress_assign_glob {
+            GlobMode::SuppressOnAssign
+        } else {
+            GlobMode::Normal
+        };
+        let fields = expand_word_fields_with_glob(ctx, unit, word_id, glob_mode)?;
+        let was_empty = argv.is_empty();
         argv.extend(fields);
+        if was_empty
+            && !argv.is_empty()
+            && dialect == DialectId::Zsh
+            && is_zsh_decl_builtin(argv[0].as_bytes())
+            && !ctx.state.get_zsh_option("globassign").unwrap_or(false)
+        {
+            decl_suppress_assign_glob = true;
+        }
     }
 
     // 2. Assignment-only or redirection-only command (no argv).
@@ -77,7 +111,6 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let cmd_name = argv[0].clone();
     let args = &argv[1..];
-    let dialect = ctx.state.policy.dialect;
 
     // Track `$_` last argument.
     let sym_underscore = ctx.state.intern_str("_");
@@ -94,7 +127,7 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         && ctx
             .builtins
             .is_special_builtin(cmd_name.as_bytes(), dialect);
-    let func_entry = if is_posix_special {
+    let mut func_entry = if is_posix_special {
         None
     } else {
         ctx.state
@@ -102,6 +135,30 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .lookup(cmd_name.as_bytes())
             .and_then(|sym| ctx.state.functions.get(sym).cloned())
     };
+
+    // 2b. Lazy `$fpath` autoload dispatch (`autoload -Uz`).
+    if func_entry.is_none()
+        && !is_posix_special
+        && let Some(sym) = ctx.state.interner.lookup(cmd_name.as_bytes())
+        && let Some(spec) = ctx.state.autoloads.get(sym).copied()
+    {
+        match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), spec)? {
+            AutoloadOutcome::Loaded(entry) => {
+                func_entry = Some(entry);
+            }
+            AutoloadOutcome::NotFound => {
+                if !spec.silent {
+                    let _ = write_stderr_msg(
+                        ctx.world,
+                        cmd_name.as_bytes(),
+                        "function definition file not found",
+                    );
+                }
+                ctx.state.last_status = ExitStatus::FAILURE;
+                return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            }
+        }
+    }
 
     // 3. Apply redirections before dispatch; restore on any failure.
     let saved_redirs = apply_redirs(ctx, unit, &cmd.redirs)?;
@@ -209,6 +266,10 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } else {
                     val
                 };
+                let is_arg0 = ctx.state.interner.try_resolve(*sym) == Some(b"0");
+                if is_arg0 && !env_prefix {
+                    ctx.state.arg0 = final_val.to_scalar_bytes(b' ');
+                }
                 let policy = ctx.state.policy.clone();
                 ctx.state.scopes.set_var(*sym, final_val, scope, &policy)?;
                 if ctx.state.interner.try_resolve(*sym) == Some(b"PATH") {
@@ -508,6 +569,30 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state.last_status = saved_status;
     Ok(())
+}
+
+fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {
+    unit.word(word_id).is_some_and(|(w, _)| {
+        w.parts.len() == 1
+            && matches!(
+                &w.parts[0],
+                WordPart::Literal { bytes, quoted: false } if bytes.as_bytes() == expected
+            )
+    })
+}
+
+fn is_zsh_decl_builtin(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"export"
+            | b"typeset"
+            | b"local"
+            | b"declare"
+            | b"readonly"
+            | b"integer"
+            | b"float"
+            | b"private"
+    )
 }
 
 fn write_stderr_msg<W: OsWorld>(

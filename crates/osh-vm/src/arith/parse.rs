@@ -7,7 +7,7 @@ use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
 use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::{ArithVal, eval_arith};
+use crate::arith::{ArithVal, eval_arith, eval_math_func};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::expand::param::eval_lazy_exists;
@@ -33,6 +33,18 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if let Some(rest) = trimmed.strip_prefix(b"$+") {
         return Ok(ArithVal::Int(i64::from(eval_dollar_plus_text(ctx, rest))));
+    }
+    if depth < MAX_ARITH_DEREF_DEPTH
+        && let Some((fn_name, arg_slice)) = split_math_call(trimmed)
+    {
+        let mut evaluated_args = Vec::new();
+        for arg_raw in split_top_level_commas(arg_slice) {
+            let trimmed_arg = trim_ascii_whitespace(arg_raw);
+            if !trimmed_arg.is_empty() {
+                evaluated_args.push(coerce_scalar_to_arith(ctx, trimmed_arg, depth + 1)?);
+            }
+        }
+        return eval_math_func(fn_name, &evaluated_args);
     }
     if depth < MAX_ARITH_DEREF_DEPTH && is_valid_ident(trimmed) {
         if let Some(sym) = ctx.state.interner.lookup(trimmed) {
@@ -124,6 +136,20 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 b"SECONDS" => return Ok(ArithVal::Int(ctx.vm.elapsed_seconds() as i64)),
                 b"RANDOM" => return Ok(ArithVal::Int(i64::from(ctx.vm.next_random()))),
                 b"ZSH_SUBSHELL" => return Ok(ArithVal::Int(i64::from(ctx.state.subshell_depth))),
+                b"UID" => return Ok(ArithVal::Int(i64::from(ctx.world.uid()))),
+                b"EUID" => return Ok(ArithVal::Int(i64::from(ctx.world.euid()))),
+                b"GID" => return Ok(ArithVal::Int(i64::from(ctx.world.gid()))),
+                b"EGID" => return Ok(ArithVal::Int(i64::from(ctx.world.egid()))),
+                b"PPID" => return Ok(ArithVal::Int(i64::from(ctx.world.ppid().0))),
+                b"LINENO" => return Ok(ArithVal::Int(i64::from(ctx.state.current_lineno))),
+                b"EPOCHSECONDS" => {
+                    let (sec, _) = ctx.world.realtime_now();
+                    return Ok(ArithVal::Int(sec));
+                }
+                b"EPOCHREALTIME" => {
+                    let (sec, nsec) = ctx.world.realtime_now();
+                    return Ok(ArithVal::Float(sec as f64 + f64::from(nsec) / 1e9));
+                }
                 _ => {}
             }
         }
@@ -348,4 +374,52 @@ fn is_valid_ident(bytes: &[u8]) -> bool {
     bytes[1..]
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn split_math_call(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !bytes.ends_with(b")") {
+        return None;
+    }
+    let open = bytes.iter().position(|&b| b == b'(')?;
+    let name = trim_ascii_whitespace(&bytes[..open]);
+    if !is_valid_ident(name) {
+        return None;
+    }
+    // Verify the opening '(' matches the final ')'.
+    let mut depth = 0usize;
+    for (idx, &b) in bytes[open..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if open + idx + 1 == bytes.len() {
+                        return Some((name, &bytes[open + 1..bytes.len() - 1]));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&bytes[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&bytes[start..]);
+    parts
 }
