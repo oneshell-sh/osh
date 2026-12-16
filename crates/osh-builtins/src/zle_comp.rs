@@ -20,17 +20,20 @@ pub(crate) fn builtin_zle<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     state.modules.load("zsh/zle");
-    // `zle` with 0 arguments checks whether a ZLE widget is currently active (false outside ZLE).
+    // `zle` with 0 arguments checks whether a ZLE widget is currently active.
     let Some(first) = args.first() else {
-        return Ok(ExitStatus::FAILURE);
+        return Ok(if state.zle_active {
+            ExitStatus::SUCCESS
+        } else {
+            ExitStatus::FAILURE
+        });
     };
     let flag = first.as_bytes();
-    if !flag.starts_with(b"-") || flag == b"-" {
-        // Invoking a widget outside an active ZLE session returns 1 in Zsh 5.9.2.
-        return Ok(ExitStatus::FAILURE);
+    if !flag.starts_with(b"-") || flag == b"-" || flag == b"--" || flag == b"-w" {
+        return zle_invoke_widget(args, state, world, host);
     }
 
     match flag {
@@ -67,6 +70,178 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         b"-F" | b"-I" | b"-R" | b"-M" | b"-U" | b"-f" | b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
         _ => Ok(ExitStatus::FAILURE),
     }
+}
+
+fn zle_invoke_widget<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    if !state.zle_active {
+        return Ok(ExitStatus::FAILURE);
+    }
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        match arg.as_bytes() {
+            b"-w" => idx += 1,
+            b"--" => {
+                idx += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let Some(widget) = args.get(idx) else {
+        return Ok(ExitStatus::FAILURE);
+    };
+    let mut rest = &args[idx + 1..];
+    if rest.first().is_some_and(|a| a.as_bytes() == b"--") {
+        rest = &rest[1..];
+    }
+
+    let raw_name = widget.as_bytes();
+    if let Some(builtin_name) = raw_name.strip_prefix(b".") {
+        return Ok(run_builtin_zle_widget(builtin_name, state));
+    }
+
+    match state.widgets.get(raw_name).cloned() {
+        Some(WidgetKind::User(func_name)) => {
+            let mut cmd = Vec::with_capacity(func_name.len() + 16);
+            cmd.extend_from_slice(&shell_quote_zsh(func_name.as_bytes()));
+            for a in rest {
+                cmd.push(b' ');
+                cmd.extend_from_slice(&shell_quote_zsh(a.as_bytes()));
+            }
+            let dialect = state.policy.dialect;
+            let status = host.eval_bytes(state, world, dialect, &cmd)?;
+            Ok(status)
+        }
+        Some(WidgetKind::Builtin(b)) => Ok(run_builtin_zle_widget(b.as_bytes(), state)),
+        Some(WidgetKind::Completion { .. }) => Ok(ExitStatus::SUCCESS),
+        None => Ok(run_builtin_zle_widget(raw_name, state)),
+    }
+}
+
+fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
+    let mut lbuf = read_zle_str(state, b"LBUFFER");
+    let mut rbuf = read_zle_str(state, b"RBUFFER");
+    match name {
+        b"self-insert" => {
+            let keys = read_zle_str(state, b"KEYS");
+            lbuf.push_str(&keys);
+            write_zle_lr(state, &lbuf, &rbuf);
+            ExitStatus::SUCCESS
+        }
+        b"magic-space" => {
+            lbuf.push(' ');
+            write_zle_lr(state, &lbuf, &rbuf);
+            ExitStatus::SUCCESS
+        }
+        b"backward-delete-char" => {
+            lbuf.pop();
+            write_zle_lr(state, &lbuf, &rbuf);
+            ExitStatus::SUCCESS
+        }
+        b"delete-char" | b"delete-char-or-list" => {
+            if let Some(ch) = rbuf.chars().next() {
+                rbuf.drain(..ch.len_utf8());
+                write_zle_lr(state, &lbuf, &rbuf);
+            }
+            ExitStatus::SUCCESS
+        }
+        b"backward-char" | b"vi-backward-char" => {
+            if let Some(ch) = lbuf.pop() {
+                rbuf.insert(0, ch);
+                write_zle_lr(state, &lbuf, &rbuf);
+            }
+            ExitStatus::SUCCESS
+        }
+        b"forward-char" | b"vi-forward-char" => {
+            if let Some(ch) = rbuf.chars().next() {
+                rbuf.drain(..ch.len_utf8());
+                lbuf.push(ch);
+                write_zle_lr(state, &lbuf, &rbuf);
+            }
+            ExitStatus::SUCCESS
+        }
+        b"beginning-of-line" => {
+            let mut full = lbuf;
+            full.push_str(&rbuf);
+            write_zle_lr(state, "", &full);
+            ExitStatus::SUCCESS
+        }
+        b"end-of-line" => {
+            lbuf.push_str(&rbuf);
+            write_zle_lr(state, &lbuf, "");
+            ExitStatus::SUCCESS
+        }
+        b"kill-line" => {
+            write_zle_lr(state, &lbuf, "");
+            ExitStatus::SUCCESS
+        }
+        b"backward-kill-line" => {
+            write_zle_lr(state, "", &rbuf);
+            ExitStatus::SUCCESS
+        }
+        b"kill-whole-line" => {
+            write_zle_lr(state, "", "");
+            ExitStatus::SUCCESS
+        }
+        b"accept-line" | b"accept-and-hold" => {
+            state.zle_accept_line = true;
+            ExitStatus::SUCCESS
+        }
+        b"send-break" => {
+            state.zle_send_break = true;
+            ExitStatus::SUCCESS
+        }
+        b"reset-prompt" | b"redisplay" | b"clear-screen" | b"undefined-key" => ExitStatus::SUCCESS,
+        _ => ExitStatus::FAILURE,
+    }
+}
+
+fn read_zle_str(state: &ShellState, name: &[u8]) -> String {
+    state
+        .interner
+        .lookup(name)
+        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|val| String::from_utf8_lossy(val.to_scalar_bytes(b' ').as_bytes()).into_owned())
+        .unwrap_or_default()
+}
+
+fn write_zle_lr(state: &mut ShellState, lbuf: &str, rbuf: &str) {
+    let mut full = String::with_capacity(lbuf.len() + rbuf.len());
+    full.push_str(lbuf);
+    full.push_str(rbuf);
+    let cursor = lbuf.chars().count() as i64;
+    let policy = std::sync::Arc::clone(&state.policy);
+    let sym_l = state.intern(b"LBUFFER");
+    let sym_r = state.intern(b"RBUFFER");
+    let sym_b = state.intern(b"BUFFER");
+    let sym_c = state.intern(b"CURSOR");
+    let _ = state.scopes.set_var(
+        sym_l,
+        Value::Scalar(SmallBytes::from(lbuf)),
+        AssignScope::Default,
+        &policy,
+    );
+    let _ = state.scopes.set_var(
+        sym_r,
+        Value::Scalar(SmallBytes::from(rbuf)),
+        AssignScope::Default,
+        &policy,
+    );
+    let _ = state.scopes.set_var(
+        sym_b,
+        Value::Scalar(SmallBytes::from(full)),
+        AssignScope::Default,
+        &policy,
+    );
+    let _ = state
+        .scopes
+        .set_var(sym_c, Value::Integer(cursor), AssignScope::Default, &policy);
 }
 
 fn zle_define_user<W: OsWorld>(

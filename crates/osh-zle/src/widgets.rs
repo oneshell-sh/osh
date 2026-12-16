@@ -21,9 +21,12 @@ impl ZleEditor {
     ) -> LoopAction {
         let wordchars = read_wordchars(state);
         match name {
-            b"self-insert" => {
+            b"self-insert" | b"magic-space" => {
                 if let KeyKind::Char(ch) = event.kind {
                     self.buffer.insert_char(ch);
+                    self.history_nav.reset();
+                } else if name == b"magic-space" {
+                    self.buffer.insert_char(' ');
                     self.history_nav.reset();
                 }
             }
@@ -92,10 +95,18 @@ impl ZleEditor {
             b"clear-screen" | b"redisplay" => {
                 self.clear_next_frame = true;
             }
-            b"up-line-or-history" | b"up-history" | b"up-line-or-search" => {
+            b"up-line-or-history"
+            | b"up-history"
+            | b"up-line-or-search"
+            | b"up-line-or-beginning-search"
+            | b"history-beginning-search-backward" => {
                 self.history_nav.up(&mut self.buffer, &state.history);
             }
-            b"down-line-or-history" | b"down-history" | b"down-line-or-search" => {
+            b"down-line-or-history"
+            | b"down-history"
+            | b"down-line-or-search"
+            | b"down-line-or-beginning-search"
+            | b"history-beginning-search-forward" => {
                 self.history_nav.down(&mut self.buffer, &state.history);
             }
             b"beginning-of-history" | b"beginning-of-buffer-or-history" => {

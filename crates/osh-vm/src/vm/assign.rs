@@ -132,6 +132,16 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                     set_alias_entry(ctx, alias_kind, ksym, next_val);
                     continue;
                 }
+                if existing_slot.is_none()
+                    && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                    && ctx.state.interner.try_resolve(*var) == Some(b"functions")
+                {
+                    let key = expand_assoc_key_word(ctx, unit, *index)?;
+                    if !key.is_empty() {
+                        define_function_from_body(ctx, key.as_bytes(), rhs.as_bytes());
+                    }
+                    continue;
+                }
                 let mut container =
                     existing_slot
                         .and_then(|s| s.value.clone())
@@ -369,9 +379,31 @@ fn apply_alias_table_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             SpecialAliasTable::Global => tbl.global.clear(),
             SpecialAliasTable::Suffix => tbl.suffix.clear(),
         }
+        tbl.recompute_fingerprint();
     }
     for (k, v) in pairs {
         let sym = ctx.state.intern(k.as_bytes());
         set_alias_entry(ctx, kind, sym, v);
     }
+}
+
+fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: &[u8],
+    body: &[u8],
+) {
+    let mut script = Vec::with_capacity(name.len() + body.len() + 24);
+    script.extend_from_slice(b"function -- '");
+    for &b in name {
+        if b == b'\'' {
+            script.extend_from_slice(b"'\\''");
+        } else {
+            script.push(b);
+        }
+    }
+    script.extend_from_slice(b"' {\n");
+    script.extend_from_slice(body);
+    script.extend_from_slice(b"\n}");
+    let dialect = ctx.state.policy.dialect;
+    let _ = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &script);
 }

@@ -145,6 +145,8 @@ impl ZleEditor {
         self.quote_next = false;
         self.pending_vi_op = None;
         self.clear_next_frame = false;
+        state.zle_accept_line = false;
+        state.zle_send_break = false;
         self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
         self.last_widget = SmallBytes::empty();
 
@@ -321,7 +323,13 @@ impl ZleEditor {
                     world,
                     host,
                 );
-                LoopAction::Continue
+                if std::mem::take(&mut state.zle_send_break) {
+                    LoopAction::Interrupt
+                } else if std::mem::take(&mut state.zle_accept_line) {
+                    LoopAction::Accept
+                } else {
+                    LoopAction::Continue
+                }
             }
             WidgetKind::Completion { name, .. } => {
                 self.invoke_user_widget(
@@ -332,7 +340,13 @@ impl ZleEditor {
                     world,
                     host,
                 );
-                LoopAction::Continue
+                if std::mem::take(&mut state.zle_send_break) {
+                    LoopAction::Interrupt
+                } else if std::mem::take(&mut state.zle_accept_line) {
+                    LoopAction::Accept
+                } else {
+                    LoopAction::Continue
+                }
             }
             WidgetKind::Builtin(builtin_name) => {
                 self.run_builtin_widget(builtin_name.as_bytes(), event, state, world, host)
@@ -386,7 +400,10 @@ impl ZleEditor {
             keymap: self.active_keymap.as_bytes(),
         };
         let snap = push_to_state(&self.buffer, &ctx, state);
+        let prev_active = state.zle_active;
+        state.zle_active = true;
         let _ = host.invoke_widget_fn(state, world, func_name, &[]);
+        state.zle_active = prev_active;
         pull_from_state(&mut self.buffer, &snap, state);
     }
 

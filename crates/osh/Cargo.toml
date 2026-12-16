@@ -23,3 +23,4 @@ osh-frontend.workspace = true
 osh-parse-zsh.workspace = true
 osh-vm.workspace = true
 osh-builtins.workspace = true
+osh-zle.workspace = true

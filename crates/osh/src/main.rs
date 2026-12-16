@@ -7,8 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
-use osh_core::{ExitStatus, SmallBytes};
-use osh_sys::UnixWorld;
+use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_sys::{OsWorld, UnixWorld};
 
 fn main() {
     let config = match parse_args(std::env::args_os()) {
@@ -32,7 +32,14 @@ fn main() {
     }
 
     let world = UnixWorld::new();
-    let mut session = ShellSession::new_fast(world, config.dialect, config.interactive);
+    let interactive = match config.interactive_explicit {
+        Some(explicit) => explicit,
+        None if matches!(config.mode, RunMode::Stdin) => {
+            world.isatty(Fd::STDIN) && world.isatty(Fd::STDERR)
+        }
+        None => false,
+    };
+    let mut session = ShellSession::new_fast(world, config.dialect, interactive);
     session.set_jit_enabled(config.jit_enabled);
     {
         let mut rc_zdotdir: Option<Vec<u8>> = None;
@@ -90,7 +97,7 @@ fn main() {
             if config.login {
                 session.source_rc_if_exists(&join_rc(&dir, b".zprofile"));
             }
-            if config.interactive {
+            if interactive {
                 session.source_rc_if_exists(&join_rc(&dir, b".zshrc"));
             }
         }
@@ -99,6 +106,9 @@ fn main() {
     let _ = match config.mode {
         RunMode::Command(cmd) => session.eval_source(cmd.as_bytes()),
         RunMode::Script(path) => session.run_file(path.as_bytes()),
+        RunMode::Stdin if interactive && session.world.isatty(Fd::STDIN) => {
+            session.run_interactive_zle()
+        }
         RunMode::Stdin => session.run_stdin(),
         RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
     };

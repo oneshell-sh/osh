@@ -496,3 +496,18 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
         Some(&Value::Scalar("/a:/b".into()))
     );
 }
+
+#[test]
+fn default_fpath_starts_with_zsh_site_functions_order() {
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    sh.init_default_fpath();
+    assert!(sh.fpath.len() >= 2);
+    assert_eq!(
+        sh.fpath[0],
+        SmallBytes::from("/usr/local/share/zsh/site-functions")
+    );
+    assert_eq!(
+        sh.fpath[1],
+        SmallBytes::from("/usr/share/zsh/site-functions")
+    );
+}

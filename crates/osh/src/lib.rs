@@ -6,7 +6,9 @@
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
 pub mod cli;
+pub mod interactive;
 pub mod session;
+mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
 pub use session::{AliasAdapter, ShellSession};

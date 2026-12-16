@@ -176,6 +176,7 @@ dependencies = [
  "osh-state",
  "osh-sys",
  "osh-vm",
+ "osh-zle",
 ]
 
 [[package]]

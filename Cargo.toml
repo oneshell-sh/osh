@@ -43,6 +43,7 @@ osh-frontend = { path = "crates/osh-frontend" }
 osh-parse-zsh = { path = "crates/osh-parse-zsh" }
 osh-vm = { path = "crates/osh-vm" }
 osh-builtins = { path = "crates/osh-builtins" }
+osh-zle = { path = "crates/osh-zle" }
 
 bitflags = "2.9"
 libc = "0.2"

@@ -215,6 +215,12 @@ fn run_source<W: OsWorld>(
             state.last_status = st;
             Ok(st)
         }
+        Err(VmError::SyntaxError(msg)) => {
+            write_stderr(world, "source", &msg);
+            let st = ExitStatus(126);
+            state.last_status = st;
+            Ok(st)
+        }
         other => other,
     }
 }

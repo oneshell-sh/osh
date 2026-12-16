@@ -63,8 +63,8 @@ pub use shell_state::{
     DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
 };
 pub use tables::{
-    AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable, ModuleRegistry,
-    ModuleState, TrapAction, TrapTable, TrapTrigger, ZshHookKind, ZshHookTable,
+    AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,
+    ModuleRegistry, ModuleState, TrapAction, TrapTable, TrapTrigger, ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags};
 pub use zsh_ext::{

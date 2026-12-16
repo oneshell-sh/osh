@@ -45,6 +45,9 @@ pub struct ShellState {
     pub max_call_depth: u32,
     pub interactive: bool,
     pub prompt_subst: bool,
+    pub zle_active: bool,
+    pub zle_accept_line: bool,
+    pub zle_send_break: bool,
     pub arg0: SmallBytes,
     pub zsh_argzero: SmallBytes,
     pub script_name: Option<SmallBytes>,
@@ -93,6 +96,9 @@ impl ShellState {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             interactive,
             prompt_subst: false,
+            zle_active: false,
+            zle_accept_line: false,
+            zle_send_break: false,
             arg0: SmallBytes::empty(),
             zsh_argzero: SmallBytes::empty(),
             script_name: None,
@@ -324,15 +330,17 @@ impl ShellState {
 }
 
 fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
-    let mut dirs = Vec::new();
-    for root in [
-        "/usr/local/share/zsh/site-functions",
-        "/usr/share/zsh/site-functions",
-        "/usr/share/zsh/vendor-functions",
-        "/usr/share/zsh/vendor-completions",
-    ] {
-        if Path::new(root).is_dir() {
-            dirs.push(SmallBytes::from(root));
+    let mut dirs = vec![
+        SmallBytes::from("/usr/local/share/zsh/site-functions"),
+        SmallBytes::from("/usr/share/zsh/site-functions"),
+    ];
+    // Debian/Ubuntu builds compile vendor-functions and vendor-completions into
+    // default fpath; upstream/Arch Zsh omits vendor-completions when vendor-functions
+    // is absent.
+    if Path::new("/usr/share/zsh/vendor-functions").is_dir() {
+        dirs.push(SmallBytes::from("/usr/share/zsh/vendor-functions"));
+        if Path::new("/usr/share/zsh/vendor-completions").is_dir() {
+            dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
         }
     }
 

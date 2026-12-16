@@ -215,7 +215,17 @@ fn run_chpwd_hooks<W: OsWorld>(
     {
         let _ = host.eval_bytes(state, world, dialect, b"chpwd")?;
     }
-    let hook_names = state.hooks.chpwd.clone();
+    let mut hook_names = state.hooks.chpwd.clone();
+    if let Some(arr_sym) = state.interner.lookup(b"chpwd_functions")
+        && let Some(slot) = state.scopes.get(arr_sym, state.policy.scope_mode)
+        && let Some(val) = slot.value.as_ref()
+    {
+        for elem in val.as_slice_elements() {
+            if !elem.is_empty() && !hook_names.contains(&elem) {
+                hook_names.push(elem);
+            }
+        }
+    }
     for hook in hook_names {
         if let Some(sym) = state.interner.lookup(hook.as_bytes())
             && state.functions.contains(sym)

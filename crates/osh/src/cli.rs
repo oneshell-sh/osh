@@ -27,12 +27,27 @@ pub struct CliConfig {
     pub dialect: DialectId,
     pub no_rcs: bool,
     pub interactive: bool,
+    /// Explicit `-i` (`Some(true)`) or `+i` (`Some(false)`) passed on the command line.
+    pub interactive_explicit: Option<bool>,
     pub login: bool,
     pub jit_enabled: bool,
     pub arg0: SmallBytes,
     pub positional: Vec<SmallBytes>,
     pub short_opts: Vec<(u8, bool)>,
     pub named_opts: Vec<(String, bool)>,
+}
+
+impl CliConfig {
+    /// Resolves effective interactive mode following POSIX/Zsh rules:
+    /// explicit `-i`/`+i` wins; otherwise stdin mode with both stdin and stderr on a TTY is interactive.
+    #[inline]
+    #[must_use]
+    pub const fn resolve_interactive(&self, stdin_tty: bool, stderr_tty: bool) -> bool {
+        match self.interactive_explicit {
+            Some(explicit) => explicit,
+            None => matches!(self.mode, RunMode::Stdin) && stdin_tty && stderr_tty,
+        }
+    }
 }
 
 /// Error returned when CLI flags are malformed or missing required arguments.
@@ -71,6 +86,7 @@ where
     let mut dialect = DialectId::Zsh;
     let mut no_rcs = false;
     let mut interactive = false;
+    let mut interactive_explicit: Option<bool> = None;
     let mut read_stdin = false;
     let mut jit_enabled = true;
     let mut cmd_flag = false;
@@ -90,6 +106,7 @@ where
                 dialect,
                 no_rcs: true,
                 interactive: false,
+                interactive_explicit: Some(false),
                 login: false,
                 jit_enabled,
                 arg0: raw_arg0,
@@ -104,6 +121,7 @@ where
                 dialect,
                 no_rcs: true,
                 interactive: false,
+                interactive_explicit: Some(false),
                 login: false,
                 jit_enabled,
                 arg0: raw_arg0,
@@ -157,7 +175,10 @@ where
                 match bytes[ci] {
                     b'c' if enable => cmd_flag = true,
                     b'f' => no_rcs = enable,
-                    b'i' => interactive = enable,
+                    b'i' => {
+                        interactive = enable;
+                        interactive_explicit = Some(enable);
+                    }
                     b'l' => login = enable,
                     b's' => read_stdin = enable,
                     b'e' | b'u' | b'x' | b'C' | b'a' => {
@@ -213,6 +234,7 @@ where
             dialect,
             no_rcs,
             interactive,
+            interactive_explicit,
             login,
             jit_enabled,
             arg0,
@@ -228,6 +250,7 @@ where
             dialect,
             no_rcs,
             interactive,
+            interactive_explicit,
             login,
             jit_enabled,
             arg0: script.clone(),
@@ -242,6 +265,7 @@ where
         dialect,
         no_rcs,
         interactive,
+        interactive_explicit,
         login,
         jit_enabled,
         arg0: raw_arg0,

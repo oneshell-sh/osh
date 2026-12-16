@@ -16,12 +16,35 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Command, global (`alias -g`), and suffix (`alias -s`) alias tables with an
 /// order-independent deterministic 64-bit fingerprint updated in O(1) on mutation.
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct AliasTable {
     pub normal: FxHashMap<Symbol, SmallBytes>,
     pub global: FxHashMap<Symbol, SmallBytes>,
     pub suffix: FxHashMap<Symbol, SmallBytes>,
     pub fingerprint: u64,
+    /// Incremental `(kind, symbol)` mutation log for O(1) parser-snapshot sync.
+    changes: Vec<(u8, Symbol)>,
+    /// Monotonic epoch incremented on bulk resets (`clear` / `recompute_fingerprint`).
+    reset_epoch: u64,
+}
+
+impl PartialEq for AliasTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+            && self.normal == other.normal
+            && self.global == other.global
+            && self.suffix == other.suffix
+    }
+}
+
+impl Eq for AliasTable {}
+
+/// Alias table kind tag emitted by [`AliasTable::changes_since`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum AliasChangeKind {
+    Normal,
+    Global,
+    Suffix,
 }
 
 impl AliasTable {
@@ -60,6 +83,7 @@ impl AliasTable {
             self.fingerprint ^= alias_entry_hash(ALIAS_KIND_NORMAL, name, old.as_bytes());
         }
         self.fingerprint ^= new_hash;
+        self.record_change(ALIAS_KIND_NORMAL, name);
         prev
     }
 
@@ -71,6 +95,7 @@ impl AliasTable {
             self.fingerprint ^= alias_entry_hash(ALIAS_KIND_GLOBAL, name, old.as_bytes());
         }
         self.fingerprint ^= new_hash;
+        self.record_change(ALIAS_KIND_GLOBAL, name);
         prev
     }
 
@@ -82,6 +107,7 @@ impl AliasTable {
             self.fingerprint ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, old.as_bytes());
         }
         self.fingerprint ^= new_hash;
+        self.record_change(ALIAS_KIND_SUFFIX, name);
         prev
     }
 
@@ -89,6 +115,7 @@ impl AliasTable {
     pub fn remove_normal(&mut self, name: Symbol) -> Option<SmallBytes> {
         let prev = self.normal.remove(&name)?;
         self.fingerprint ^= alias_entry_hash(ALIAS_KIND_NORMAL, name, prev.as_bytes());
+        self.record_change(ALIAS_KIND_NORMAL, name);
         Some(prev)
     }
 
@@ -96,6 +123,7 @@ impl AliasTable {
     pub fn remove_global(&mut self, name: Symbol) -> Option<SmallBytes> {
         let prev = self.global.remove(&name)?;
         self.fingerprint ^= alias_entry_hash(ALIAS_KIND_GLOBAL, name, prev.as_bytes());
+        self.record_change(ALIAS_KIND_GLOBAL, name);
         Some(prev)
     }
 
@@ -103,7 +131,45 @@ impl AliasTable {
     pub fn remove_suffix(&mut self, name: Symbol) -> Option<SmallBytes> {
         let prev = self.suffix.remove(&name)?;
         self.fingerprint ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, prev.as_bytes());
+        self.record_change(ALIAS_KIND_SUFFIX, name);
         Some(prev)
+    }
+
+    /// Returns the current `(reset_epoch, change_cursor)` watermark for incremental sync.
+    #[inline]
+    #[must_use]
+    pub fn sync_cursor(&self) -> (u64, usize) {
+        (self.reset_epoch, self.changes.len())
+    }
+
+    /// Iterates over alias mutations recorded since `(epoch, cursor)`, or returns `None`
+    /// if a bulk reset occurred and the caller must perform a full rebuild.
+    pub fn changes_since(
+        &self,
+        epoch: u64,
+        cursor: usize,
+    ) -> Option<impl Iterator<Item = (AliasChangeKind, Symbol)> + '_> {
+        if epoch != self.reset_epoch || cursor > self.changes.len() {
+            return None;
+        }
+        Some(self.changes[cursor..].iter().map(|&(k, sym)| {
+            let kind = match k {
+                ALIAS_KIND_GLOBAL => AliasChangeKind::Global,
+                ALIAS_KIND_SUFFIX => AliasChangeKind::Suffix,
+                _ => AliasChangeKind::Normal,
+            };
+            (kind, sym)
+        }))
+    }
+
+    fn record_change(&mut self, kind: u8, name: Symbol) {
+        const MAX_CHANGE_LOG: usize = 4096;
+        if self.changes.len() >= MAX_CHANGE_LOG {
+            self.changes.clear();
+            self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        } else {
+            self.changes.push((kind, name));
+        }
     }
 
     /// Looks up a command-position alias.
@@ -133,6 +199,8 @@ impl AliasTable {
         self.global.clear();
         self.suffix.clear();
         self.fingerprint = 0;
+        self.changes.clear();
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
     }
 
     /// Recomputes `fingerprint` from scratch after direct map mutations.
@@ -148,6 +216,8 @@ impl AliasTable {
             fp ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, val.as_bytes());
         }
         self.fingerprint = fp;
+        self.changes.clear();
+        self.reset_epoch = self.reset_epoch.wrapping_add(1);
         fp
     }
 }
