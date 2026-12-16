@@ -6,9 +6,9 @@ use std::sync::Arc;
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_frontend::{AliasLookup, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{AssignScope, HirUnit};
+use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
-use osh_state::{AliasTable, ShellState, TrapAction, TrapTrigger, Value};
+use osh_state::{AliasTable, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
@@ -312,13 +312,7 @@ impl<W: OsWorld> ShellSession<W> {
     /// Sets `$0` and positional parameters `$1..$N`.
     pub fn set_invocation_args(&mut self, arg0: SmallBytes, positional: Vec<SmallBytes>) {
         self.state.arg0 = arg0.clone();
-        self.state.zsh_argzero = arg0.clone();
-        let sym0 = self.state.intern_str("0");
-        let policy = self.state.policy.clone();
-        let _ = self
-            .state
-            .scopes
-            .set_var(sym0, Value::Scalar(arg0), AssignScope::Global, &policy);
+        self.state.zsh_argzero = arg0;
         self.state.scopes.set_positional_params(positional);
     }
 

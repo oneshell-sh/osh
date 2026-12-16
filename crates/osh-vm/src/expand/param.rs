@@ -113,8 +113,30 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<ParamVal, VmError> {
+    let has_indirect_p = param.zsh_flags.iter().any(|f| {
+        matches!(f, ZshParamFlag::EvalParam)
+            || matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
+    });
+
     if param.exists_test {
-        let exists = eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?;
+        let exists = if has_indirect_p {
+            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes)?;
+            let name = resolved.val.to_scalar(b" ");
+            if name.is_empty() {
+                false
+            } else if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
+                eval_target_exists(
+                    ctx,
+                    unit,
+                    &osh_hir::ParamTarget::Named(sym),
+                    param.subscript.as_ref(),
+                )?
+            } else {
+                eval_lazy_exists(ctx, name.as_bytes(), None)
+            }
+        } else {
+            eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?
+        };
         return Ok(ParamVal::Scalar(SmallBytes::from(if exists {
             "1"
         } else {
@@ -128,10 +150,7 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     let target_sym = resolved.sym;
 
     // Zsh `(P)` flag: indirect variable lookup.
-    if param.zsh_flags.iter().any(|f| {
-        matches!(f, ZshParamFlag::EvalParam)
-            || matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
-    }) {
+    if has_indirect_p {
         let name = val.to_scalar(b" ");
         if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
             val = resolve_named(ctx, sym)?.val;

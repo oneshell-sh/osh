@@ -32,13 +32,21 @@ pub(crate) fn apply_zsh_modifiers<W: OsWorld, B: BuiltinDispatcher<W>>(
             ZshModifier::Upper => val.map_strings(to_upper_bytes),
             ZshModifier::Quote => val.map_strings(|s| zsh_quote_single(s.as_bytes())),
             ZshModifier::Unquote => val.map_strings(|s| zsh_unquote(s.as_bytes())),
-            ZshModifier::Absolute | ZshModifier::Realpath => {
+            ZshModifier::Absolute => {
                 let cwd = ctx
                     .world
                     .getcwd()
                     .map(|c| c.as_bytes().to_vec())
                     .unwrap_or_else(|_| b"/".to_vec());
                 val.map_strings(|s| make_absolute(&cwd, s.as_bytes()))
+            }
+            ZshModifier::Realpath => {
+                let cwd = ctx
+                    .world
+                    .getcwd()
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_else(|_| b"/".to_vec());
+                val.map_strings(|s| make_realpath(&cwd, s.as_bytes()))
             }
             ZshModifier::Substitute {
                 pattern,
@@ -145,6 +153,9 @@ fn trim_trailing_slashes(bytes: &[u8]) -> &[u8] {
 }
 
 fn make_absolute(cwd: &[u8], path: &[u8]) -> SmallBytes {
+    if path.is_empty() {
+        return SmallBytes::empty();
+    }
     let full = if path.starts_with(b"/") {
         path.to_vec()
     } else {
@@ -175,4 +186,38 @@ fn make_absolute(cwd: &[u8], path: &[u8]) -> SmallBytes {
         }
     }
     SmallBytes::from(out)
+}
+
+fn make_realpath(cwd: &[u8], path: &[u8]) -> SmallBytes {
+    if path.is_empty() {
+        return SmallBytes::empty();
+    }
+    let abs = make_absolute(cwd, path);
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::path::Path;
+
+        let abs_path = Path::new(OsStr::from_bytes(abs.as_bytes()));
+        if let Ok(canon) = std::fs::canonicalize(abs_path) {
+            return SmallBytes::from(canon.into_os_string().into_vec());
+        }
+        let mut tail = Vec::new();
+        let mut cur = abs_path;
+        while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+            tail.push(name);
+            cur = parent;
+            if cur == Path::new("/") {
+                break;
+            }
+            if let Ok(mut canon) = std::fs::canonicalize(cur) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return SmallBytes::from(canon.into_os_string().into_vec());
+            }
+        }
+    }
+    abs
 }

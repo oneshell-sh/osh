@@ -22,14 +22,22 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::util::{get_var_scalar, write_all_fd, write_stderr};
 
-/// `cd [-LP] [dir | - | old new]` / `chdir`
+#[derive(Copy, Clone, Default)]
+struct CdOpts {
+    physical: bool,
+    quiet: bool,
+    no_symlinks: bool,
+    print_dir: bool,
+}
+
+/// `cd [-qsLP] [dir | - | old new]` / `chdir`
 pub(crate) fn builtin_cd<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut physical = false;
+    let mut opts = CdOpts::default();
     let mut idx = 0usize;
     while idx < args.len() {
         let b = args[idx].as_bytes();
@@ -37,22 +45,33 @@ pub(crate) fn builtin_cd<W: OsWorld>(
             idx += 1;
             break;
         }
-        if b == b"-P" {
-            physical = true;
-            idx += 1;
-            continue;
+        if b.len() < 2 || b[0] != b'-' {
+            break;
         }
-        if b == b"-L" {
-            physical = false;
-            idx += 1;
-            continue;
+        let mut all_valid = true;
+        for &c in &b[1..] {
+            if !matches!(c, b'q' | b's' | b'L' | b'P') {
+                all_valid = false;
+                break;
+            }
         }
-        break;
+        if !all_valid {
+            break;
+        }
+        for &c in &b[1..] {
+            match c {
+                b'q' => opts.quiet = true,
+                b's' => opts.no_symlinks = true,
+                b'P' => opts.physical = true,
+                b'L' => opts.physical = false,
+                _ => unreachable!(),
+            }
+        }
+        idx += 1;
     }
 
     let rest = &args[idx..];
     let current_pwd = current_logical_pwd(state, world);
-    let mut print_dir = false;
 
     let target = match rest.len() {
         0 => match get_var_scalar(state, b"HOME") {
@@ -63,7 +82,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
             }
         },
         1 if rest[0].as_bytes() == b"-" => {
-            print_dir = true;
+            opts.print_dir = true;
             match get_var_scalar(state, b"OLDPWD") {
                 Some(old) if !old.is_empty() => old,
                 _ => {
@@ -81,7 +100,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
                 write_stderr(world, "cd", &format!("string not in pwd: {old_s}"));
                 return Ok(ExitStatus::FAILURE);
             }
-            print_dir = true;
+            opts.print_dir = true;
             SmallBytes::from(cur_s.replacen(old_s.as_ref(), new_s.as_ref(), 1))
         }
         _ => {
@@ -90,24 +109,30 @@ pub(crate) fn builtin_cd<W: OsWorld>(
         }
     };
 
-    change_directory(&target, physical, print_dir, state, world, host)
+    change_directory(&target, opts, state, world, host)
 }
 
 fn change_directory<W: OsWorld>(
     target: &SmallBytes,
-    physical: bool,
-    print_dir: bool,
+    opts: CdOpts,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let old_pwd = current_logical_pwd(state, world);
-    let logical_candidate = if !physical {
-        normalize_logical_path(old_pwd.as_bytes(), target.as_bytes())
-    } else {
-        target.clone()
-    };
-    let chdir_target = if physical {
+    let logical_candidate = normalize_logical_path(old_pwd.as_bytes(), target.as_bytes());
+    if opts.no_symlinks && path_has_symlink(world, logical_candidate.as_bytes()) {
+        write_stderr(
+            world,
+            "cd",
+            &format!(
+                "not a directory: {}",
+                String::from_utf8_lossy(target.as_bytes())
+            ),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
+    let chdir_target = if opts.physical {
         target.as_bytes()
     } else {
         logical_candidate.as_bytes()
@@ -125,7 +150,7 @@ fn change_directory<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    let new_pwd = if physical {
+    let new_pwd = if opts.physical {
         world
             .getcwd()
             .map(|c| SmallBytes::from_slice(c.as_bytes()))
@@ -150,14 +175,33 @@ fn change_directory<W: OsWorld>(
         &policy,
     );
 
-    if print_dir {
+    if opts.print_dir && !opts.quiet {
         let mut line = new_pwd.as_bytes().to_vec();
         line.push(b'\n');
         write_all_fd(world, Fd::STDOUT, &line)?;
     }
 
-    run_chpwd_hooks(state, world, host)?;
+    if !opts.quiet {
+        run_chpwd_hooks(state, world, host)?;
+    }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn path_has_symlink<W: OsWorld>(world: &W, abs_path: &[u8]) -> bool {
+    let mut prefix = Vec::with_capacity(abs_path.len());
+    for comp in abs_path.split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
+        }
+        prefix.push(b'/');
+        prefix.extend_from_slice(comp);
+        if let Ok(nfb) = NulFreeBytes::new(prefix.as_slice())
+            && world.lstat(&nfb).is_ok_and(|meta| meta.is_symlink)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn run_chpwd_hooks<W: OsWorld>(
@@ -279,13 +323,13 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             write_stderr(world, "pushd", "no other directory");
             return Ok(ExitStatus::FAILURE);
         };
-        let status = change_directory(&top, false, false, state, world, host)?;
+        let status = change_directory(&top, CdOpts::default(), state, world, host)?;
         if status.is_success() {
             state.dir_stack.push(cur);
         }
         return Ok(status);
     }
-    let status = change_directory(&args[0], false, false, state, world, host)?;
+    let status = change_directory(&args[0], CdOpts::default(), state, world, host)?;
     if status.is_success() {
         state.dir_stack.push(cur);
     }
@@ -303,7 +347,7 @@ pub(crate) fn builtin_popd<W: OsWorld>(
         write_stderr(world, "popd", "directory stack empty");
         return Ok(ExitStatus::FAILURE);
     };
-    change_directory(&prev, false, false, state, world, host)
+    change_directory(&prev, CdOpts::default(), state, world, host)
 }
 
 /// `dirs [-vpl]`

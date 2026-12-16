@@ -599,8 +599,40 @@ fn diff_phase2_runtime_parity_regressions() {
                 "eval_return_from_func",
                 "f() { eval 'return 9'; print nope; }; f; print $?",
             ),
+            (
+                "set_cap_a_replace_and_overwrite",
+                "set -A arr a b c; print \"${#arr}:${(j:,:)arr}\"; set +A arr X Y; print \"${#arr}:${(j:,:)arr}\"; setopt ksharrays; set -A arr -- -p -q; print \"${#arr[@]}:${(j:,:)arr[@]}\"",
+            ),
+            (
+                "add_zsh_hook_precmd",
+                "autoload -Uz add-zsh-hook; my_hook() { print hi; }; add-zsh-hook precmd my_hook; print \"${(j:,:)precmd_functions}\"; add-zsh-hook -d precmd my_hook; print \"${+precmd_functions}\"",
+            ),
+            (
+                "cd_quiet_and_empty_test_int",
+                "chpwd() { print FIRED; }; cd -q /tmp; print \"$PWD\"; [ \"\" -eq 0 ] && print empty_eq_ok",
+            ),
+            (
+                "optind_default_and_shift",
+                "print \"$OPTIND:$(( OPTIND )):${+OPTIND}\"; f() { while getopts \"ab\" o; do :; done; shift $(( OPTIND - 1 )); print \"$*\"; }; f -a x y; f p q",
+            ),
+            (
+                "shift_array_and_pop",
+                "set -A myarr a b c d; shift 1 myarr; print \"${(j:,:)myarr}\"; shift -p 1 myarr; print \"${(j:,:)myarr}\"; shift -p myarr; print \"${(j:,:)myarr}\"",
+            ),
         ],
     );
+
+    let tmp_base = std::env::temp_dir().join(format!("osh_diff_arg0_{}", std::process::id()));
+    let real_dir = tmp_base.join("real/sub");
+    let link_dir = tmp_base.join("link");
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    std::fs::create_dir_all(&real_dir).expect("create temp real dir");
+    std::os::unix::fs::symlink(tmp_base.join("real"), &link_dir).expect("create temp symlink");
+    let plug = link_dir.join("sub/plug.zsh");
+    std::fs::write(&plug, "print -r \"${0:A:h}|${0:a:h}\"\n").expect("write temp plugin");
+    let script = format!("source '{}'", plug.display());
+    assert_zsh_parity("source_arg0_modifiers", &[("source_arg0_A_h", &script)]);
+    let _ = std::fs::remove_dir_all(&tmp_base);
 }
 
 #[test]

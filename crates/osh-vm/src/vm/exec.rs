@@ -254,6 +254,18 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         match &assign.target {
             AssignTarget::Var(sym) => {
+                if let Some(name) = ctx.state.interner.try_resolve(*sym)
+                    && !name.is_empty()
+                    && name.iter().all(u8::is_ascii_digit)
+                {
+                    let name_owned = name.to_vec();
+                    let val = eval_assign_rhs(ctx, unit, &assign.rhs, assign.scope, false)?;
+                    let scalar = val.to_scalar_bytes(b' ');
+                    if !env_prefix {
+                        assign_numeric_param(ctx, &name_owned, scalar, assign.append);
+                    }
+                    continue;
+                }
                 let existing_is_assoc = matches!(assign.rhs, AssignRhs::Array(_))
                     && ctx
                         .state
@@ -266,10 +278,6 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } else {
                     val
                 };
-                let is_arg0 = ctx.state.interner.try_resolve(*sym) == Some(b"0");
-                if is_arg0 && !env_prefix {
-                    ctx.state.arg0 = final_val.to_scalar_bytes(b' ');
-                }
                 let policy = ctx.state.policy.clone();
                 ctx.state.scopes.set_var(*sym, final_val, scope, &policy)?;
                 if ctx.state.interner.try_resolve(*sym) == Some(b"PATH") {
@@ -337,6 +345,45 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     Ok(())
+}
+
+fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: &[u8],
+    scalar: SmallBytes,
+    append: bool,
+) {
+    let Some(idx) = std::str::from_utf8(name)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return;
+    };
+    if idx == 0 {
+        if append {
+            let mut buf = Vec::with_capacity(ctx.state.arg0.len() + scalar.len());
+            buf.extend_from_slice(ctx.state.arg0.as_bytes());
+            buf.extend_from_slice(scalar.as_bytes());
+            ctx.state.arg0 = SmallBytes::from(buf);
+        } else {
+            ctx.state.arg0 = scalar;
+        }
+        return;
+    }
+    let mut params = ctx.state.scopes.positional_params().to_vec();
+    if params.len() < idx {
+        params.resize(idx, SmallBytes::empty());
+    }
+    let slot = &mut params[idx - 1];
+    if append {
+        let mut buf = Vec::with_capacity(slot.len() + scalar.len());
+        buf.extend_from_slice(slot.as_bytes());
+        buf.extend_from_slice(scalar.as_bytes());
+        *slot = SmallBytes::from(buf);
+    } else {
+        *slot = scalar;
+    }
+    ctx.state.scopes.set_positional_params(params);
 }
 
 fn eval_assign_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(

@@ -53,7 +53,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             | b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"ZSH_VERSION" | b"ZSH_PATCHLEVEL"
             | b"ZSH_NAME" | b"ZSH_ARGZERO" | b"OSTYPE" | b"MACHTYPE" | b"VENDOR" | b"CPUTYPE"
             | b"HOST" | b"USERNAME" | b"UID" | b"EUID" | b"GID" | b"EGID" | b"PPID" | b"TTY"
-            | b"LINENO" | b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"IFS" | b"PWD",
+            | b"LINENO" | b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"IFS" | b"PWD" | b"OPTIND" | b"0",
             None,
         ) => true,
         (b"PATH", None) => lookup_scope_scalar(ctx, b"path").is_some(),
@@ -281,6 +281,8 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let lazy = match name.as_slice() {
         // Lazy Zsh scalar special parameters (zero startup allocation).
+        b"0" => ParamVal::Scalar(resolve_arg0(ctx)),
+        b"OPTIND" => ParamVal::Scalar(SmallBytes::from("1")),
         b"ZSH_VERSION" => ParamVal::Scalar(SmallBytes::from("5.9.2")),
         b"ZSH_PATCHLEVEL" => ParamVal::Scalar(SmallBytes::from("osh-0.1.0")),
         b"ZSH_NAME" => ParamVal::Scalar(SmallBytes::from("zsh")),
@@ -402,12 +404,7 @@ pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !ctx.state.arg0.is_empty() {
         return ctx.state.arg0.clone();
     }
-    ctx.state
-        .interner
-        .lookup(b"0")
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map_or_else(|| SmallBytes::from("osh"), |v| v.to_scalar_bytes(b' '))
+    SmallBytes::from("osh")
 }
 
 fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(

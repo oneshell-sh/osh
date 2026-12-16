@@ -133,6 +133,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(slot) = slot else {
         if let Some(name) = ctx.state.interner.try_resolve(sym) {
             match name {
+                b"OPTIND" => return Ok(ArithVal::Int(1)),
                 b"SECONDS" => return Ok(ArithVal::Int(ctx.vm.elapsed_seconds() as i64)),
                 b"RANDOM" => return Ok(ArithVal::Int(i64::from(ctx.vm.next_random()))),
                 b"ZSH_SUBSHELL" => return Ok(ArithVal::Int(i64::from(ctx.state.subshell_depth))),

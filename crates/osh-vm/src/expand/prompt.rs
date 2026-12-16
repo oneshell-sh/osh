@@ -317,12 +317,6 @@ fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
     if let Some(ref src) = state.current_source_file {
         return src.clone();
     }
-    if let Some(sym) = state.interner.lookup(b"0")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
-        && let Some(ref val) = slot.value
-    {
-        return val.to_scalar_bytes(b' ');
-    }
     SmallBytes::from("osh")
 }
 

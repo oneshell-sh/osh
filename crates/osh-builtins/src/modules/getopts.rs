@@ -1,8 +1,8 @@
 //! POSIX/Zsh `getopts` builtin.
 
-use osh_core::{ExitStatus, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -52,6 +52,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     let optarg_sym = state.intern_str("OPTARG");
 
     let Some(cur_arg) = input_args.get(optind - 1) else {
+        set_optind(state, optind_sym, optind as i64)?;
         set_getopts_offset(state, optind, 0);
         state.scopes.set_var(
             var_sym,
@@ -66,12 +67,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     let arg_b = cur_arg.as_bytes();
     if arg_b == b"--" {
         let next_ind = optind + 1;
-        state.scopes.set_var(
-            optind_sym,
-            Value::Integer(next_ind as i64),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_optind(state, optind_sym, next_ind as i64)?;
         set_getopts_offset(state, next_ind, 0);
         state.scopes.set_var(
             var_sym,
@@ -84,6 +80,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     }
 
     if arg_b.len() < 2 || arg_b[0] != b'-' {
+        set_optind(state, optind_sym, optind as i64)?;
         set_getopts_offset(state, optind, 0);
         state.scopes.set_var(
             var_sym,
@@ -141,12 +138,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     if pos + 1 < arg_b.len() {
         let val = SmallBytes::from_slice(&arg_b[pos + 1..]);
         let next_ind = optind + 1;
-        state.scopes.set_var(
-            optind_sym,
-            Value::Integer(next_ind as i64),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_optind(state, optind_sym, next_ind as i64)?;
         set_getopts_offset(state, next_ind, 0);
         state.scopes.set_var(
             var_sym,
@@ -165,12 +157,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
 
     if let Some(next_val) = input_args.get(optind) {
         let next_ind = optind + 2;
-        state.scopes.set_var(
-            optind_sym,
-            Value::Integer(next_ind as i64),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_optind(state, optind_sym, next_ind as i64)?;
         set_getopts_offset(state, next_ind, 0);
         state.scopes.set_var(
             var_sym,
@@ -188,12 +175,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     }
 
     let next_ind = optind + 1;
-    state.scopes.set_var(
-        optind_sym,
-        Value::Integer(next_ind as i64),
-        AssignScope::Default,
-        &policy,
-    )?;
+    set_optind(state, optind_sym, next_ind as i64)?;
     set_getopts_offset(state, next_ind, 0);
     if silent {
         state.scopes.set_var(
@@ -257,30 +239,49 @@ fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
     }
 }
 
+fn set_optind(
+    state: &mut ShellState,
+    optind_sym: osh_core::Symbol,
+    val: i64,
+) -> Result<(), VmError> {
+    if state.policy.dialect == DialectId::Zsh
+        && let Some(frame) = state
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find(|f| !matches!(f.kind, ScopeKind::TempEnv))
+        && matches!(frame.kind, ScopeKind::Function { .. })
+        && frame.find_slot(optind_sym).is_none()
+    {
+        state
+            .scopes
+            .declare_local(optind_sym, Some(Value::Integer(val)), VarFlags::INTEGER)?;
+        return Ok(());
+    }
+    let policy = state.policy.clone();
+    state.scopes.set_var(
+        optind_sym,
+        Value::Integer(val),
+        AssignScope::Default,
+        &policy,
+    )?;
+    Ok(())
+}
+
 fn advance_getopts_cursor(
     state: &mut ShellState,
     optind: usize,
     pos: usize,
     arg_len: usize,
 ) -> Result<(), VmError> {
-    let policy = state.policy.clone();
     let optind_sym = state.intern_str("OPTIND");
     if pos + 1 < arg_len {
-        state.scopes.set_var(
-            optind_sym,
-            Value::Integer(optind as i64),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_optind(state, optind_sym, optind as i64)?;
         set_getopts_offset(state, optind, pos + 1);
     } else {
         let next_ind = optind + 1;
-        state.scopes.set_var(
-            optind_sym,
-            Value::Integer(next_ind as i64),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_optind(state, optind_sym, next_ind as i64)?;
         set_getopts_offset(state, next_ind, 0);
     }
     Ok(())

@@ -410,6 +410,7 @@ fn apply_typeset_args<W: OsWorld>(
             let val_to_set = match initial_val {
                 Some(v) => Some(v),
                 None if exists_in_local => None,
+                None if name_b == b"OPTIND" => Some(Value::Integer(1)),
                 None if opts.add_flags.contains(VarFlags::INTEGER) => Some(Value::Integer(0)),
                 None if opts.add_flags.contains(VarFlags::FLOAT) => Some(Value::Float(0.0)),
                 None => Some(Value::Scalar(SmallBytes::empty())),

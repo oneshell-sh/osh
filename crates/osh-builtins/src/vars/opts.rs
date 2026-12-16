@@ -158,67 +158,101 @@ pub(crate) fn builtin_unfunction<W: OsWorld>(
     builtin_unset(&forwarded, state, world, host)
 }
 
-/// `shift [n] [array_name]`
+/// `shift [-p] [n] [array_name ...]`
 pub(crate) fn builtin_shift<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let (count, target_arr): (usize, Option<&[u8]>) = match args.len() {
-        0 => (1, None),
-        1 => match parse_int_arg(args[0].as_bytes()) {
-            Some(n) if n >= 0 => (n as usize, None),
-            Some(_) => {
-                write_stderr(world, "shift", "negative shift count");
-                return Ok(ExitStatus::FAILURE);
-            }
-            None => (1, Some(args[0].as_bytes())),
-        },
-        _ => {
-            let Some(n) = parse_int_arg(args[0].as_bytes()).filter(|&n| n >= 0) else {
-                write_stderr(world, "shift", "invalid shift count");
-                return Ok(ExitStatus::FAILURE);
-            };
-            (n as usize, Some(args[1].as_bytes()))
+    let mut pop_end = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let b = args[idx].as_bytes();
+        if b == b"--" {
+            idx += 1;
+            break;
         }
+        if b == b"-p" {
+            pop_end = true;
+            idx += 1;
+            continue;
+        }
+        if b.len() >= 2 && b[0] == b'-' && !b[1].is_ascii_digit() {
+            write_stderr(
+                world,
+                "shift",
+                &format!("bad option: {}", String::from_utf8_lossy(b)),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+        break;
+    }
+
+    let rest = &args[idx..];
+    let (count, targets): (usize, &[SmallBytes]) = if rest.is_empty() {
+        (1, &[])
+    } else if let Some(n) = parse_int_arg(rest[0].as_bytes()) {
+        if n < 0 {
+            write_stderr(world, "shift", "negative shift count");
+            return Ok(ExitStatus::FAILURE);
+        }
+        (n as usize, &rest[1..])
+    } else {
+        (1, rest)
     };
 
-    if let Some(arr_name) = target_arr {
-        let Some(sym) = state.interner.lookup(arr_name) else {
+    if targets.is_empty() {
+        let params = state.scopes.positional_params();
+        if count > params.len() {
             return Ok(ExitStatus::FAILURE);
+        }
+        let remaining = if pop_end {
+            params[..params.len() - count].to_vec()
+        } else {
+            params[count..].to_vec()
+        };
+        state.scopes.set_positional_params(remaining);
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    let policy = state.policy.clone();
+    for arr_arg in targets {
+        let arr_name = arr_arg.as_bytes();
+        let Some(sym) = state.interner.lookup(arr_name) else {
+            status = ExitStatus::FAILURE;
+            continue;
         };
         let Some(mut val) = state
             .scopes
             .get(sym, state.policy.scope_mode)
             .and_then(|s| s.value.clone())
         else {
-            return Ok(ExitStatus::FAILURE);
+            status = ExitStatus::FAILURE;
+            continue;
         };
-        if let Value::DenseArray(ref mut elems) = val {
-            if count > elems.len() {
-                return Ok(ExitStatus::FAILURE);
-            }
-            elems.drain(..count);
-            let policy = state.policy.clone();
-            state
-                .scopes
-                .set_var(sym, val, AssignScope::Default, &policy)?;
-            return Ok(ExitStatus::SUCCESS);
+        let Value::DenseArray(ref mut elems) = val else {
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if count > elems.len() {
+            status = ExitStatus::FAILURE;
+            continue;
         }
-        return Ok(ExitStatus::FAILURE);
+        if pop_end {
+            elems.truncate(elems.len() - count);
+        } else {
+            elems.drain(..count);
+        }
+        state
+            .scopes
+            .set_var(sym, val, AssignScope::Default, &policy)?;
     }
-
-    let params = state.scopes.positional_params();
-    if count > params.len() {
-        return Ok(ExitStatus::FAILURE);
-    }
-    let remaining = params[count..].to_vec();
-    state.scopes.set_positional_params(remaining);
-    Ok(ExitStatus::SUCCESS)
+    Ok(status)
 }
 
-/// `set [-+eufxCo ...] [-- args...]`
+/// `set [-+eufxCo ...] [-+A name [val...]] [-- args...]`
 pub(crate) fn builtin_set<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -254,6 +288,25 @@ pub(crate) fn builtin_set<W: OsWorld>(
         let mut consumed_next = false;
         while ci < b.len() {
             match b[ci] {
+                b'A' => {
+                    let (arr_name, vals_start) = if ci + 1 < b.len() {
+                        (Some(&b[ci + 1..]), idx + 1)
+                    } else if let Some(next) = args.get(idx + 1) {
+                        (Some(next.as_bytes()), idx + 2)
+                    } else {
+                        (None, idx + 1)
+                    };
+                    let Some(name_bytes) = arr_name else {
+                        return Ok(ExitStatus::SUCCESS);
+                    };
+                    return apply_set_array(
+                        name_bytes,
+                        enable,
+                        &args[vals_start.min(args.len())..],
+                        state,
+                        world,
+                    );
+                }
                 b'e' => state.policy_mut().errexit = enable,
                 b'u' => state.policy_mut().nounset = enable,
                 b'f' => state.policy_mut().glob_on_expansion = !enable,
@@ -300,6 +353,71 @@ pub(crate) fn builtin_set<W: OsWorld>(
 
     if set_positional {
         state.scopes.set_positional_params(args[idx..].to_vec());
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn apply_set_array<W: OsWorld>(
+    arr_name: &[u8],
+    replace: bool,
+    raw_vals: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if !is_valid_ident(arr_name) {
+        write_stderr(
+            world,
+            "set",
+            &format!("not an identifier: {}", String::from_utf8_lossy(arr_name)),
+        );
+        return Ok(ExitStatus::FAILURE);
+    }
+    let vals = if (state.policy.array_base == ArrayBase::ZeroBased
+        || state.policy.dialect == DialectId::Posix)
+        && raw_vals
+            .first()
+            .is_some_and(|v| matches!(v.as_bytes(), b"--" | b"-"))
+    {
+        &raw_vals[1..]
+    } else {
+        raw_vals
+    };
+
+    let sym = state.intern(arr_name);
+    let existing = state
+        .scopes
+        .get(sym, state.policy.scope_mode)
+        .and_then(|s| s.value.clone());
+
+    let new_val = match existing {
+        Some(Value::AssocArray(mut map)) => {
+            if replace {
+                map.clear();
+            }
+            for [k, v] in vals.as_chunks::<2>().0 {
+                map.insert(k.clone(), v.clone());
+            }
+            Value::AssocArray(map)
+        }
+        Some(Value::DenseArray(mut elems)) if !replace => {
+            for (i, v) in vals.iter().enumerate() {
+                if i < elems.len() {
+                    elems[i] = v.clone();
+                } else {
+                    elems.push(v.clone());
+                }
+            }
+            Value::DenseArray(elems)
+        }
+        _ => Value::DenseArray(vals.to_vec()),
+    };
+
+    let policy = state.policy.clone();
+    state
+        .scopes
+        .set_var(sym, new_val, AssignScope::Default, &policy)?;
+    if arr_name == b"PATH" || arr_name == b"path" {
+        state.path_cache.clear();
     }
     Ok(ExitStatus::SUCCESS)
 }

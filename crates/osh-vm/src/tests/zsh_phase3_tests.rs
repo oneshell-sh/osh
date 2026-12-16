@@ -608,3 +608,75 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
         );
     }
 }
+
+#[test]
+fn numeric_positional_assignments_update_positional_params_not_scopes() {
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    state
+        .scopes
+        .set_positional_params(vec![SmallBytes::from("orig")]);
+    let sym_0 = state.intern_str("0");
+    let sym_1 = state.intern_str("1");
+    let sym_2 = state.intern_str("2");
+    let sym_3 = state.intern_str("3");
+
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let w0 = lit_word(&mut unit, "/new/arg0.zsh");
+    let w1 = lit_word(&mut unit, "alpha");
+    let w3 = lit_word(&mut unit, "gamma");
+    let w2_app = lit_word(&mut unit, "_tail");
+    let root = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![
+                Assignment {
+                    scope: AssignScope::Default,
+                    target: AssignTarget::Var(sym_0),
+                    append: false,
+                    rhs: AssignRhs::Scalar(w0),
+                },
+                Assignment {
+                    scope: AssignScope::Default,
+                    target: AssignTarget::Var(sym_1),
+                    append: false,
+                    rhs: AssignRhs::Scalar(w1),
+                },
+                Assignment {
+                    scope: AssignScope::Default,
+                    target: AssignTarget::Var(sym_3),
+                    append: false,
+                    rhs: AssignRhs::Scalar(w3),
+                },
+                Assignment {
+                    scope: AssignScope::Default,
+                    target: AssignTarget::Var(sym_2),
+                    append: true,
+                    rhs: AssignRhs::Scalar(w2_app),
+                },
+            ],
+            args: smallvec![],
+            redirs: smallvec![],
+        }),
+        span(),
+    );
+    unit.set_root(root);
+
+    let mut world = MockWorld::new();
+    let mut builtins = NoopBuiltins;
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+    vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
+        .unwrap();
+
+    assert_eq!(state.arg0.as_bytes(), b"/new/arg0.zsh");
+    assert_eq!(
+        state.scopes.positional_params(),
+        &[
+            SmallBytes::from("alpha"),
+            SmallBytes::from("_tail"),
+            SmallBytes::from("gamma"),
+        ]
+    );
+    assert!(state.scopes.get(sym_0, state.policy.scope_mode).is_none());
+    assert!(state.scopes.get(sym_1, state.policy.scope_mode).is_none());
+    assert!(state.scopes.get(sym_3, state.policy.scope_mode).is_none());
+}

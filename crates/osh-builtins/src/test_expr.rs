@@ -273,18 +273,8 @@ fn eval_binary<W: OsWorld>(lhs: &[u8], op: &[u8], rhs: &[u8], world: &W) -> Resu
         b"<" => Ok(lhs < rhs),
         b">" => Ok(lhs > rhs),
         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
-            let a = parse_int_arg(lhs).ok_or_else(|| {
-                format!(
-                    "integer expression expected: {}",
-                    String::from_utf8_lossy(lhs)
-                )
-            })?;
-            let b = parse_int_arg(rhs).ok_or_else(|| {
-                format!(
-                    "integer expression expected: {}",
-                    String::from_utf8_lossy(rhs)
-                )
-            })?;
+            let a = parse_test_int(lhs)?;
+            let b = parse_test_int(rhs)?;
             Ok(match op {
                 b"-eq" => a == b,
                 b"-ne" => a != b,
@@ -304,6 +294,18 @@ fn eval_binary<W: OsWorld>(lhs: &[u8], op: &[u8], rhs: &[u8], world: &W) -> Resu
             String::from_utf8_lossy(op)
         )),
     }
+}
+
+fn parse_test_int(raw: &[u8]) -> Result<i64, String> {
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(0);
+    }
+    parse_int_arg(raw).ok_or_else(|| {
+        format!(
+            "integer expression expected: {}",
+            String::from_utf8_lossy(raw)
+        )
+    })
 }
 
 fn stat_path<W: OsWorld>(world: &W, path: &[u8]) -> Option<osh_sys::FileMeta> {

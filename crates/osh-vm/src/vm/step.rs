@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use osh_core::ExitStatus;
+use osh_core::{DialectId, ExitStatus};
 use osh_hir::{AssignScope, FlowControl, LoopStmt, Stmt};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeFrame, ScopeKind, ShellState, Value};
+use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, eval_arith};
@@ -116,6 +116,15 @@ impl ShellVm {
                         }
                         let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
                         state.push_function_frame(func_name, func_dialect, args);
+                        if func_dialect == DialectId::Zsh
+                            && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
+                        {
+                            let _ = state.scopes.declare_local(
+                                optind_sym,
+                                Some(Value::Integer(1)),
+                                VarFlags::INTEGER,
+                            );
+                        }
                         frames.push(CallFrame::new_function(
                             fn_chunk,
                             saved_redirs,
