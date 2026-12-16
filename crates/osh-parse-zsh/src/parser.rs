@@ -380,13 +380,16 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             let op_tok = self.next_tok(false)?;
             self.skip_newlines_and_semis()?;
             let rhs = self.parse_pipeline()?;
+            let lhs_span = self.unit.stmt(lhs).map_or(op_tok.span, |(_, s)| *s);
+            let rhs_span = self.unit.stmt(rhs).map_or(op_tok.span, |(_, s)| *s);
+            let list_span = Span::new(lhs_span.source, lhs_span.start, rhs_span.end);
             lhs = self.unit.alloc_stmt(
                 Stmt::List {
                     first: lhs,
                     op,
                     second: rhs,
                 },
-                op_tok.span,
+                list_span,
             );
         }
     }

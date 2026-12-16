@@ -186,9 +186,11 @@ impl ShellVm {
                                 VarFlags::INTEGER,
                             );
                         }
+                        let prev_lineno = state.current_lineno;
                         let mut call_frame =
                             CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
                         call_frame.saved_xtrace = saved_xtrace;
+                        call_frame.saved_lineno = Some(prev_lineno);
                         frames.push(call_frame);
                         Ok(ControlFlow::Normal)
                     }

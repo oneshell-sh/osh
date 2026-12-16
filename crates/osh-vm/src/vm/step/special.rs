@@ -432,6 +432,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let mut fn_unit = (**unit).clone();
     fn_unit.dialect = dialect;
+    fn_unit.func_line_base = unit.file_line_at_offset(span.start);
     fn_unit.set_root(*body);
     let fn_hir = Arc::new(fn_unit);
 

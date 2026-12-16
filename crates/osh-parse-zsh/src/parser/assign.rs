@@ -32,7 +32,13 @@ impl ZshParser<'_, '_, '_, '_> {
             let items = self.parse_array_items()?;
             AssignRhs::Array(items)
         } else {
-            AssignRhs::Scalar(self.alloc_word(rhs_bytes, span)?)
+            let eq_offset = (lhs.len() + if append { 2 } else { 1 }) as u32;
+            let rhs_span = Span::new(
+                span.source,
+                span.start.saturating_add(eq_offset).min(span.end),
+                span.end,
+            );
+            AssignRhs::Scalar(self.alloc_word(rhs_bytes, rhs_span)?)
         };
 
         Ok(Some(Assignment {

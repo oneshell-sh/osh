@@ -1,7 +1,8 @@
 //! Zsh `ZERR` trap dispatch, `ERR_EXIT`/`ERR_RETURN` checks, and function/subshell `EXIT` traps.
 
-use osh_core::{ExitStatus, Signal};
-use osh_state::{FuncExitTrap, ShellState, TrapAction, TrapTrigger};
+use osh_core::{ExitStatus, Signal, SmallBytes};
+use osh_hir::{AssignScope, HirUnit, StmtId, format_zsh_stmt};
+use osh_state::{FuncExitTrap, ShellState, TrapAction, TrapTrigger, Value};
 use osh_sys::OsWorld;
 
 use crate::error::{ControlFlow, VmError};
@@ -227,6 +228,175 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
         }
     }
     status
+}
+
+/// Outcome of executing a Zsh `DEBUG` trap before or after a sublist.
+#[derive(Debug)]
+pub(super) enum DebugTrapOutcome {
+    Continue,
+    Skip,
+    Flow(ControlFlow),
+}
+
+/// Fast O(1) check for whether a `DEBUG` trap (`trap '...' DEBUG` or `TRAPDEBUG`) is active.
+#[inline]
+pub(super) fn has_debug_trap(state: &ShellState) -> bool {
+    (!state.traps.is_empty() && state.traps.get(TrapTrigger::Debug).is_some())
+        || (!state.active_trap_fns.is_empty()
+            && state
+                .interner
+                .lookup(b"TRAPDEBUG")
+                .is_some_and(|sym| state.active_trap_fns.contains(&sym)))
+}
+
+/// Runs the active Zsh `DEBUG` trap for `stmt_id` at `lineno`, setting `ZSH_DEBUG_CMD` and
+/// honoring `DEBUG_BEFORE_CMD`, `setopt errexit` skip-command semantics, and forced `return`.
+pub(super) fn run_debug_trap<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    unit: &HirUnit,
+    stmt_id: StmtId,
+    lineno: u32,
+    before_cmd: bool,
+) -> Result<DebugTrapOutcome, VmError> {
+    let saved_trap_cmd = state.traps.remove(TrapTrigger::Debug);
+    let trap_fn_sym = state.interner.lookup(b"TRAPDEBUG").filter(|sym| {
+        state.active_trap_fns.contains(sym) && state.functions.contains(*sym)
+    });
+    if saved_trap_cmd.is_none() && trap_fn_sym.is_none() {
+        return Ok(DebugTrapOutcome::Continue);
+    }
+    if let Some(sym) = trap_fn_sym {
+        state.active_trap_fns.retain(|&s| s != sym);
+    }
+
+    let saved_status = state.last_status;
+    let saved_lineno = state.current_lineno;
+    let prev_errexit = state.policy.errexit;
+    let prev_noerr = state.noerrexit;
+    let prev_noerrret = state.noerrreturn;
+    state.current_lineno = lineno;
+    state.noerrexit += 1;
+    state.noerrreturn += 1;
+
+    // Set `ZSH_DEBUG_CMD` for the duration of the DEBUG trap.
+    let debug_cmd_sym = state.intern_str("ZSH_DEBUG_CMD");
+    let prev_debug_cmd = state
+        .scopes
+        .get(debug_cmd_sym, state.policy.scope_mode)
+        .and_then(|slot| slot.value.clone());
+    let cmd_text = format_zsh_stmt(unit, stmt_id, &state.interner);
+    let policy_snap = state.policy.clone();
+    let _ = state.scopes.set_var(
+        debug_cmd_sym,
+        Value::Scalar(SmallBytes::from(cmd_text)),
+        AssignScope::Default,
+        &policy_snap,
+    );
+
+    let mut skip_cmd = false;
+    let eval_res = if let Some(TrapAction::Run {
+        ref source,
+        dialect,
+    }) = saved_trap_cmd
+    {
+        if source.is_empty() {
+            Ok(None)
+        } else {
+            match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+                Ok(_) => {
+                    if before_cmd && !prev_errexit && state.policy.errexit {
+                        state.policy_mut().errexit = false;
+                        skip_cmd = true;
+                    }
+                    Ok(None)
+                }
+                Err(VmError::Control(ControlFlow::Return(r))) => {
+                    Ok(Some(ControlFlow::Return(r)))
+                }
+                Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
+                    Ok(Some(ControlFlow::Exit(e)))
+                }
+                Err(e) => Err(e),
+            }
+        }
+    } else if trap_fn_sym.is_some() {
+        let dialect = state.policy.dialect;
+        match host.eval_bytes(state, world, dialect, b"TRAPDEBUG") {
+            Ok(fn_st) => {
+                if before_cmd && !fn_st.is_success() {
+                    skip_cmd = true;
+                }
+                Ok(None)
+            }
+            Err(VmError::Control(ControlFlow::Return(r))) => {
+                if before_cmd && !r.is_success() {
+                    skip_cmd = true;
+                    Ok(None)
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
+                Ok(Some(ControlFlow::Exit(e)))
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(None)
+    };
+
+    // Restore `ZSH_DEBUG_CMD`, `noerrexit`, `LINENO`, and re-arm the DEBUG trap if unchanged.
+    match prev_debug_cmd {
+        Some(val) => {
+            let pol = state.policy.clone();
+            let _ = state
+                .scopes
+                .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);
+        }
+        None => {
+            let _ = state.scopes.unset_var(debug_cmd_sym, state.policy.scope_mode);
+        }
+    }
+    state.noerrexit = prev_noerr;
+    state.noerrreturn = prev_noerrret;
+    state.current_lineno = saved_lineno;
+    if let Some(cmd) = saved_trap_cmd
+        && state.traps.get(TrapTrigger::Debug).is_none()
+    {
+        state.traps.set(TrapTrigger::Debug, cmd);
+    }
+    if let Some(sym) = trap_fn_sym
+        && state.functions.contains(sym)
+        && !state.active_trap_fns.contains(&sym)
+    {
+        state.active_trap_fns.push(sym);
+    }
+
+    match eval_res {
+        Ok(Some(flow @ (ControlFlow::Return(st) | ControlFlow::Exit(st)))) => {
+            state.last_status = st;
+            Ok(DebugTrapOutcome::Flow(flow))
+        }
+        Ok(Some(flow)) => {
+            state.last_status = saved_status;
+            Ok(DebugTrapOutcome::Flow(flow))
+        }
+        Ok(None) => {
+            if skip_cmd {
+                state.last_status = ExitStatus::FAILURE;
+                Ok(DebugTrapOutcome::Skip)
+            } else {
+                state.last_status = saved_status;
+                Ok(DebugTrapOutcome::Continue)
+            }
+        }
+        Err(e) => {
+            state.last_status = saved_status;
+            Err(e)
+        }
+    }
 }
 
 /// Recognizes Zsh `TRAP<NAME>` function names and maps them to [`TrapTrigger`].

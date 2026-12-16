@@ -59,6 +59,7 @@ impl DialectFrontend for ZshFrontend {
         view: &SyntaxView<'_>,
         interner: &mut Interner,
     ) -> Result<Option<HirUnit>, Diagnostic> {
+        let start_pos = cursor.pos();
         let mut unit = HirUnit::new(DialectId::Zsh);
         let root = {
             let mut parser = ZshParser::new(cursor, *view, interner, &mut unit);
@@ -67,6 +68,18 @@ impl DialectFrontend for ZshFrontend {
         let Some(root_id) = root else {
             return Ok(None);
         };
+        let end_pos = cursor.pos().max(start_pos);
+        let full_bytes = cursor.bytes();
+        let line_base = full_bytes[..start_pos.min(full_bytes.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as u32
+            + 1;
+        unit.source_byte_base = start_pos as u32;
+        unit.source_line_base = line_base;
+        let slice_end = end_pos.min(full_bytes.len());
+        let slice_start = start_pos.min(slice_end);
+        unit.source = Some(std::sync::Arc::from(&full_bytes[slice_start..slice_end]));
         unit.set_root(root_id);
         Ok(Some(unit))
     }

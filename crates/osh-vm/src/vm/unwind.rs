@@ -182,6 +182,9 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
             }
         }
     }
+    if let Some(prev_lineno) = frame.saved_lineno {
+        state.current_lineno = prev_lineno;
+    }
     if let Some((prev_xtrace, prev_local)) = frame.saved_xtrace {
         let _ = state.set_zsh_option("xtrace", prev_xtrace);
         state.xtrace_local = prev_local;

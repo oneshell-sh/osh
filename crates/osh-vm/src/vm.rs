@@ -151,6 +151,7 @@ pub(crate) struct CallFrame {
     pub(super) caller_redirs_on_return: Option<SavedFdFrame>,
     pub(super) caller_temp_env_on_return: bool,
     pub(super) saved_xtrace: Option<(bool, bool)>,
+    pub(super) saved_lineno: Option<u32>,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
@@ -168,6 +169,7 @@ impl CallFrame {
             caller_redirs_on_return: None,
             caller_temp_env_on_return: false,
             saved_xtrace: None,
+            saved_lineno: None,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
@@ -189,6 +191,7 @@ impl CallFrame {
             caller_redirs_on_return: Some(caller_redirs),
             caller_temp_env_on_return: has_temp_env,
             saved_xtrace: None,
+            saved_lineno: None,
             saved_redirs: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
@@ -461,6 +464,12 @@ impl ShellVm {
     ) -> Result<ExitStatus, VmError> {
         let mut frames: Vec<CallFrame> = Vec::with_capacity(16);
         let mut cur_chunk = Arc::clone(&root_chunk);
+        let preserve_root_lineno = state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
+            state
+                .scopes
+                .get(sym, state.policy.scope_mode)
+                .is_some_and(|slot| slot.value.is_some())
+        });
         frames.push(CallFrame::new_root(root_chunk));
 
         loop {
@@ -485,21 +494,122 @@ impl ShellVm {
                         drain_all_frames(&mut frames, state, world, host);
                         return Err(err);
                     }
+                    if traps::has_debug_trap(state) && !state.extra_option("debugbeforecmd", true) {
+                        let caller_pc = frames.last().expect("caller frame").pc as u32;
+                        let caller_chunk = Arc::clone(&frames.last().expect("caller frame").chunk);
+                        if let Some(hook) = caller_chunk.debug_after_at(caller_pc) {
+                            match traps::run_debug_trap(
+                                state,
+                                world,
+                                host,
+                                &caller_chunk.unit,
+                                hook.stmt,
+                                hook.lineno,
+                                false,
+                            ) {
+                                Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+                                    if let Err(err) =
+                                        unwind_frames(&mut frames, flow, None, state, world, host)
+                                    {
+                                        drain_all_frames(&mut frames, state, world, host);
+                                        return Err(err);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    drain_all_frames(&mut frames, state, world, host);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
 
-            let op = frame.chunk.ops[frame.pc];
+            let cur_pc = frame.pc;
+            let op = frame.chunk.ops[cur_pc];
+            let frame_is_fn = frame.is_function;
             if !Arc::ptr_eq(&cur_chunk, &frame.chunk) {
                 cur_chunk = Arc::clone(&frame.chunk);
             }
-            frame.pc += 1;
+            if (frame_is_fn || !preserve_root_lineno)
+                && let Some(&ln) = cur_chunk.pc_lines.get(cur_pc)
+                && ln != u32::MAX
+            {
+                state.current_lineno = ln;
+            }
+            if traps::has_debug_trap(state)
+                && state.extra_option("debugbeforecmd", true)
+                && let Some(hook) = cur_chunk.debug_before_at(cur_pc as u32)
+            {
+                match traps::run_debug_trap(
+                    state,
+                    world,
+                    host,
+                    &cur_chunk.unit,
+                    hook.stmt,
+                    hook.lineno,
+                    true,
+                ) {
+                    Ok(traps::DebugTrapOutcome::Continue) => {}
+                    Ok(traps::DebugTrapOutcome::Skip) => {
+                        frames.last_mut().expect("active frame").pc = hook.end_pc as usize;
+                        continue;
+                    }
+                    Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+                        if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host)
+                        {
+                            drain_all_frames(&mut frames, state, world, host);
+                            return Err(err);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        drain_all_frames(&mut frames, state, world, host);
+                        return Err(err);
+                    }
+                }
+            }
+            let pre_depth = frames.len();
+            frames.last_mut().expect("active frame").pc = cur_pc + 1;
 
             let step_res =
                 self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
 
             match step_res {
-                Ok(ControlFlow::Normal) => {}
+                Ok(ControlFlow::Normal) => {
+                    if frames.len() == pre_depth
+                        && traps::has_debug_trap(state)
+                        && !state.extra_option("debugbeforecmd", true)
+                        && let Some(active) = frames.last()
+                        && let Some(hook) = cur_chunk.debug_after_at(active.pc as u32)
+                    {
+                        match traps::run_debug_trap(
+                            state,
+                            world,
+                            host,
+                            &cur_chunk.unit,
+                            hook.stmt,
+                            hook.lineno,
+                            false,
+                        ) {
+                            Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+                                if let Err(err) =
+                                    unwind_frames(&mut frames, flow, None, state, world, host)
+                                {
+                                    drain_all_frames(&mut frames, state, world, host);
+                                    return Err(err);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                drain_all_frames(&mut frames, state, world, host);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
                 Ok(flow) | Err(VmError::Control(flow)) => {
                     if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host) {
                         drain_all_frames(&mut frames, state, world, host);

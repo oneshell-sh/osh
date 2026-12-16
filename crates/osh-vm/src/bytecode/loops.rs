@@ -28,7 +28,7 @@ impl Compiler<'_> {
                     next_test_pc: 0,
                 });
                 body_pcs.push(c.pc());
-                c.compile_stmt(arm.body)?;
+                c.compile_sublist(arm.body)?;
                 match arm.terminator {
                     CaseTerminator::Break => {
                         end_jumps.push(c.emit(Op::Jump(0)));
@@ -83,14 +83,14 @@ impl Compiler<'_> {
                         continue_pc: 0,
                     });
                     let cond_pc = c.pc();
-                    c.with_suppressed_err(|c2| c2.compile_stmt(cond))?;
+                    c.with_suppressed_err(|c2| c2.compile_sublist(cond))?;
                     let j_exit = if is_while {
                         c.emit(Op::JumpIfNonZero(0))
                     } else {
                         c.emit(Op::JumpIfZero(0))
                     };
                     c.emit(Op::LoopMarkBody);
-                    c.compile_stmt(body)?;
+                    c.compile_sublist(body)?;
                     c.emit(Op::LoopBackedge {
                         loop_id,
                         target_pc: cond_pc,
@@ -130,7 +130,7 @@ impl Compiler<'_> {
                     let next_pc = c.pc();
                     let next_idx = c.emit(Op::ForInNext { var, exit_pc: 0 });
                     c.emit(Op::LoopMarkBody);
-                    c.compile_stmt(body)?;
+                    c.compile_sublist(body)?;
                     c.emit(Op::LoopBackedge {
                         loop_id,
                         target_pc: next_pc,
@@ -176,7 +176,7 @@ impl Compiler<'_> {
                         None
                     };
                     c.emit(Op::LoopMarkBody);
-                    c.compile_stmt(body)?;
+                    c.compile_sublist(body)?;
                     let step_pc = c.pc();
                     if let Some(step_id) = step {
                         c.emit(Op::ExecArithEval(step_id));
@@ -217,7 +217,7 @@ impl Compiler<'_> {
                     let next_pc = c.pc();
                     let next_idx = c.emit(Op::RepeatNext { exit_pc: 0 });
                     c.emit(Op::LoopMarkBody);
-                    c.compile_stmt(body)?;
+                    c.compile_sublist(body)?;
                     c.emit(Op::LoopBackedge {
                         loop_id,
                         target_pc: next_pc,

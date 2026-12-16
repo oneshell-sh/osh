@@ -18,7 +18,14 @@ pub struct HirUnit {
     pub for_extra_vars: Vec<(StmtId, SmallVec<[Symbol; 2]>)>,
     /// Optional C-precedence alternate arithmetic roots for Zsh `C_PRECEDENCES` runtime option.
     pub arith_c_prec: Vec<(ArithId, ArithId)>,
-    /// Optional original source bytes for `LINENO` / `ZSH_DEBUG_CMD` / diagnostics.
+    /// Byte offset in the original source where `source` begins.
+    pub source_byte_base: u32,
+    /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
+    pub source_line_base: u32,
+    /// For inline function bodies (`fn() { ... }`), the 1-based header line used to compute
+    /// Zsh function-relative `LINENO` (`file_line - func_line_base`).
+    pub func_line_base: Option<u32>,
+    /// Optional original source slice covering this unit for `LINENO` and `ZSH_DEBUG_CMD`.
     pub source: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -38,6 +45,9 @@ impl HirUnit {
             conds: Vec::new(),
             for_extra_vars: Vec::new(),
             arith_c_prec: Vec::new(),
+            source_byte_base: 0,
+            source_line_base: 0,
+            func_line_base: None,
             source: None,
         }
     }
@@ -54,13 +64,42 @@ impl HirUnit {
         None
     }
 
-    /// Computes the 1-based line number for a byte offset inside `self.source`, if available.
+    /// Computes the 1-based original file line number for a byte offset inside `self.source`.
     #[must_use]
-    pub fn line_at_offset(&self, offset: u32) -> Option<u32> {
+    pub fn file_line_at_offset(&self, offset: u32) -> Option<u32> {
+        if self.source_line_base == 0 {
+            return None;
+        }
         let src = self.source.as_deref()?;
-        let end = (offset as usize).min(src.len());
+        let rel = offset.saturating_sub(self.source_byte_base) as usize;
+        let end = rel.min(src.len());
         let newlines = src[..end].iter().filter(|&&b| b == b'\n').count();
-        Some(newlines as u32 + 1)
+        Some(self.source_line_base.saturating_add(newlines as u32))
+    }
+
+    /// Computes the effective Zsh `LINENO` for a byte offset (function-relative when inside an
+    /// inline function definition, otherwise 1-based file line).
+    #[must_use]
+    pub fn lineno_at_offset(&self, offset: u32) -> Option<u32> {
+        let file_line = self.file_line_at_offset(offset)?;
+        Some(match self.func_line_base {
+            Some(base) => file_line.saturating_sub(base),
+            None => file_line,
+        })
+    }
+
+    /// Returns the raw source byte slice corresponding to `span`, when available.
+    #[must_use]
+    pub fn source_slice(&self, span: Span) -> Option<&[u8]> {
+        let src = self.source.as_deref()?;
+        let base = self.source_byte_base as usize;
+        let start = (span.start as usize).checked_sub(base)?;
+        let end = (span.end as usize).checked_sub(base)?;
+        if start <= end && end <= src.len() {
+            Some(&src[start..end])
+        } else {
+            None
+        }
     }
 
     /// Returns any extra loop variable symbols registered for a multi-variable `ForIn` statement.

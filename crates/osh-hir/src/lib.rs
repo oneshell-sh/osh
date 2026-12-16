@@ -38,9 +38,11 @@ pub mod print;
 pub mod stmt;
 pub mod verify;
 pub mod word;
+pub mod zsh_text;
 
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use print::format_hir;
+pub use zsh_text::format_zsh_stmt;
 pub use stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,
     CaseTerminator, FlowControl, FuncDefAttrs, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode,

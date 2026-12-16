@@ -26,6 +26,15 @@ pub struct LoopMeta {
     pub exit_pc: u32,
 }
 
+/// Sublist hook metadata for Zsh `DEBUG` trap (`DEBUG_BEFORE_CMD`, `ZSH_DEBUG_CMD`, `LINENO`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct DebugHook {
+    pub stmt: StmtId,
+    pub start_pc: u32,
+    pub end_pc: u32,
+    pub lineno: u32,
+}
+
 /// Static PC-range unwind action executed on `return`, `break`, `continue`, `exit`, or errors.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum UnwindKind {
@@ -157,12 +166,37 @@ pub struct BytecodeChunk {
     pub chunk_id: u64,
     pub unit: Arc<HirUnit>,
     pub ops: Vec<Op>,
+    pub pc_lines: Vec<u32>,
+    pub debug_hooks: Vec<DebugHook>,
     pub unwind: Vec<UnwindEntry>,
     pub redir_lists: Vec<SmallVec<[RedirId; 2]>>,
     pub loop_meta: Vec<LoopMeta>,
     pub loop_count: u32,
     pub func_id: Option<u64>,
     pub hotness_threshold: u32,
+}
+
+impl BytecodeChunk {
+    /// Returns the first `DebugHook` whose sublist begins at `pc`, if any.
+    #[inline]
+    #[must_use]
+    pub fn debug_before_at(&self, pc: u32) -> Option<DebugHook> {
+        self.debug_hooks
+            .iter()
+            .copied()
+            .find(|h| h.start_pc == pc)
+    }
+
+    /// Returns the innermost `DebugHook` whose sublist ends at `pc`, if any.
+    #[inline]
+    #[must_use]
+    pub fn debug_after_at(&self, pc: u32) -> Option<DebugHook> {
+        self.debug_hooks
+            .iter()
+            .rev()
+            .copied()
+            .find(|h| h.end_pc == pc)
+    }
 }
 
 /// Compiles a verified [`HirUnit`] into a [`BytecodeChunk`] in a single pass.
@@ -184,20 +218,48 @@ pub fn compile_hir_with_id(
     func_id: Option<u64>,
 ) -> Result<Arc<BytecodeChunk>, VmError> {
     verify_hir(&unit)?;
+    let has_lines = unit.source_line_base > 0;
     let mut compiler = Compiler {
         unit: &unit,
         ops: Vec::with_capacity(unit.stmts.len().saturating_mul(2).max(8)),
+        pc_lines: if has_lines {
+            Vec::with_capacity(unit.stmts.len().saturating_mul(2).max(8))
+        } else {
+            Vec::new()
+        },
+        debug_hooks: Vec::new(),
+        has_lines,
+        current_line: u32::MAX,
         unwind: Vec::new(),
         redir_lists: Vec::new(),
         loop_meta: Vec::new(),
         loop_count: 0,
     };
     let root = unit.root;
-    compiler.compile_stmt(root)?;
+    // Unwrap a function definition's outer `{ ... }` block so DEBUG traps fire per statement
+    // inside the function body rather than once on the function wrapper block.
+    if func_id.is_some()
+        && let Some((
+            Stmt::Block {
+                body,
+                scope: BlockScopeKind::Shared,
+                redirs,
+            },
+            _,
+        )) = unit.stmt(root)
+        && redirs.is_empty()
+    {
+        compiler.compile_sublist(*body)?;
+    } else {
+        compiler.compile_sublist(root)?;
+    }
+    compiler.current_line = u32::MAX;
     compiler.emit(Op::ReturnFrame);
 
     let Compiler {
         ops,
+        pc_lines,
+        debug_hooks,
         unwind,
         redir_lists,
         loop_meta,
@@ -209,6 +271,8 @@ pub fn compile_hir_with_id(
         chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
         unit,
         ops,
+        pc_lines,
+        debug_hooks,
         unwind,
         redir_lists,
         loop_meta,
@@ -221,6 +285,10 @@ pub fn compile_hir_with_id(
 pub(super) struct Compiler<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) ops: Vec<Op>,
+    pub(super) pc_lines: Vec<u32>,
+    pub(super) debug_hooks: Vec<DebugHook>,
+    pub(super) has_lines: bool,
+    pub(super) current_line: u32,
     pub(super) unwind: Vec<UnwindEntry>,
     pub(super) redir_lists: Vec<SmallVec<[RedirId; 2]>>,
     pub(super) loop_meta: Vec<LoopMeta>,
@@ -237,7 +305,53 @@ impl Compiler<'_> {
     pub(super) fn emit(&mut self, op: Op) -> usize {
         let idx = self.ops.len();
         self.ops.push(op);
+        if self.has_lines {
+            self.pc_lines.push(self.current_line);
+        }
         idx
+    }
+
+    pub(super) fn compile_sublist(&mut self, id: StmtId) -> Result<(), VmError> {
+        let Some((stmt, span)) = self.unit.stmt(id) else {
+            return Err(VmError::Runtime(format!("invalid stmt handle {id}")));
+        };
+        match stmt {
+            Stmt::Empty => {
+                self.emit(Op::Nop);
+                Ok(())
+            }
+            Stmt::List {
+                first,
+                op: ListOp::Seq,
+                second,
+            } => {
+                let (first, second) = (*first, *second);
+                self.compile_sublist(first)?;
+                self.emit(Op::Safepoint);
+                self.compile_sublist(second)?;
+                Ok(())
+            }
+            _ => {
+                let prev_line = self.current_line;
+                let lineno = self.unit.lineno_at_offset(span.start).unwrap_or(0);
+                if self.has_lines {
+                    self.current_line = lineno;
+                }
+                let start_pc = self.pc();
+                self.compile_stmt(id)?;
+                let end_pc = self.pc();
+                self.current_line = prev_line;
+                if end_pc > start_pc {
+                    self.debug_hooks.push(DebugHook {
+                        stmt: id,
+                        start_pc,
+                        end_pc,
+                        lineno,
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn alloc_loop_id(&mut self, stmt_id: StmtId) -> u32 {
@@ -304,12 +418,22 @@ impl Compiler<'_> {
     }
 
     pub(super) fn compile_stmt(&mut self, id: StmtId) -> Result<(), VmError> {
-        let stmt = &self
+        let (stmt, span) = self
             .unit
             .stmt(id)
-            .ok_or_else(|| VmError::Runtime(format!("invalid stmt handle {id}")))?
-            .0;
+            .ok_or_else(|| VmError::Runtime(format!("invalid stmt handle {id}")))?;
+        let prev_line = self.current_line;
+        if self.has_lines
+            && let Some(ln) = self.unit.lineno_at_offset(span.start)
+        {
+            self.current_line = ln;
+        }
+        let res = self.compile_stmt_inner(id, stmt);
+        self.current_line = prev_line;
+        res
+    }
 
+    fn compile_stmt_inner(&mut self, id: StmtId, stmt: &Stmt) -> Result<(), VmError> {
         match stmt {
             Stmt::Empty => {
                 self.emit(Op::Nop);
@@ -344,9 +468,9 @@ impl Compiler<'_> {
             }
             Stmt::List { first, op, second } => match op {
                 ListOp::Seq => {
-                    self.compile_stmt(*first)?;
+                    self.compile_sublist(*first)?;
                     self.emit(Op::Safepoint);
-                    self.compile_stmt(*second)?;
+                    self.compile_sublist(*second)?;
                 }
                 ListOp::And => {
                     let first_id = *first;
@@ -390,11 +514,11 @@ impl Compiler<'_> {
                 let body = *body;
                 let scope = *scope;
                 self.with_redirs(redirs, |c| match scope {
-                    BlockScopeKind::Shared => c.compile_stmt(body),
+                    BlockScopeKind::Shared => c.compile_sublist(body),
                     BlockScopeKind::Lexical => {
                         c.emit(Op::PushLexicalScope);
                         let start_pc = c.pc();
-                        c.compile_stmt(body)?;
+                        c.compile_sublist(body)?;
                         let end_pc = c.pc();
                         c.unwind.push(UnwindEntry {
                             start_pc,
@@ -414,15 +538,15 @@ impl Compiler<'_> {
                 self.with_redirs(redirs, |c| {
                     let mut end_jumps = Vec::with_capacity(branches.len());
                     for &(cond, then_body) in branches {
-                        c.with_suppressed_err(|c2| c2.compile_stmt(cond))?;
+                        c.with_suppressed_err(|c2| c2.compile_sublist(cond))?;
                         let j_false = c.emit(Op::JumpIfNonZero(0));
-                        c.compile_stmt(then_body)?;
+                        c.compile_sublist(then_body)?;
                         end_jumps.push(c.emit(Op::Jump(0)));
                         let next_branch = c.pc();
                         c.ops[j_false] = Op::JumpIfNonZero(next_branch);
                     }
                     if let Some(eb) = *else_body {
-                        c.compile_stmt(eb)?;
+                        c.compile_sublist(eb)?;
                     } else {
                         c.emit(Op::SetStatus(ExitStatus::SUCCESS));
                     }
@@ -467,14 +591,14 @@ impl Compiler<'_> {
                 always_body,
             } => {
                 let try_start = self.pc();
-                self.compile_stmt(*try_body)?;
+                self.compile_sublist(*try_body)?;
                 let try_end = self.pc();
                 let enter_idx = self.emit(Op::EnterAlwaysNormal {
                     always_pc: 0,
                     after_pc: 0,
                 });
                 let always_pc = self.pc();
-                self.compile_stmt(*always_body)?;
+                self.compile_sublist(*always_body)?;
                 self.emit(Op::TryAlwaysEnd);
                 let after_pc = self.pc();
                 self.ops[enter_idx] = Op::EnterAlwaysNormal {
