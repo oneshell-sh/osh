@@ -1,116 +1,23 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use osh_core::{
-    AliasMode, ArrayBase, ConcatMode, DialectId, ExitStatus, Interner, NoMatchPolicy, NulFreeBytes,
-    NulPolicy, Pid, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
+    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
+    SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
 };
-use rustc_hash::FxHashMap;
+use osh_hir::AssignScope;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::scope::{ScopeFrame, ScopeKind, ScopeStack, StateError};
+use crate::scope::{ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{AliasTable, FuncTable, JobTable, ModuleRegistry, TrapTable, ZshHookTable};
+use crate::value::Value;
+use crate::zsh_ext::{
+    AutoloadTable, CompDefTable, HistoryStore, KeymapTable, WidgetTable, ZStyleTable,
+};
+pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
-
-/// Canonical Zsh option identifiers backed by [`SemanticsPolicy`], [`SyntaxOptions`], or
-/// [`ShellState`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum ZshOption {
-    ShWordSplit,
-    GlobSubst,
-    NoMatch,
-    NullGlob,
-    GlobDots,
-    GlobStar,
-    CaseGlob,
-    KshArrays,
-    KshGlob,
-    LocalOptions,
-    LocalTraps,
-    Multios,
-    ExtendedGlob,
-    RcQuotes,
-    ShortLoops,
-    InteractiveComments,
-    IgnoreBraces,
-    ErrExit,
-    Unset,
-    PipeFail,
-    Clobber,
-    RcExpandParam,
-    PromptSubst,
-    ShNullCmd,
-    Aliases,
-}
-
-/// Result of normalizing a Zsh option name with case- and underscore-insensitivity plus
-/// optional single `no` prefix negation.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct ResolvedOption {
-    pub option: ZshOption,
-    pub negated: bool,
-}
-
-/// Resolves a Zsh option name using Zsh's normalization rules: ASCII case-insensitive,
-/// underscores ignored, and a single optional leading `no` prefix flips polarity.
-///
-/// Direct matches take precedence over `no`-stripping so `nomatch` resolves to
-/// `ResolvedOption { option: ZshOption::NoMatch, negated: false }`, whereas `no_nomatch`
-/// and `nonomatch` resolve to `ResolvedOption { option: ZshOption::NoMatch, negated: true }`.
-#[must_use]
-pub fn resolve_option(name: &str) -> Option<ResolvedOption> {
-    let normalized: String = name
-        .bytes()
-        .filter(|&b| b != b'_')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    if let Some(option) = lookup_canonical_option(&normalized) {
-        return Some(ResolvedOption {
-            option,
-            negated: false,
-        });
-    }
-    if let Some(stripped) = normalized.strip_prefix("no")
-        && let Some(option) = lookup_canonical_option(stripped)
-    {
-        return Some(ResolvedOption {
-            option,
-            negated: true,
-        });
-    }
-    None
-}
-
-fn lookup_canonical_option(normalized: &str) -> Option<ZshOption> {
-    match normalized {
-        "shwordsplit" => Some(ZshOption::ShWordSplit),
-        "globsubst" => Some(ZshOption::GlobSubst),
-        "nomatch" => Some(ZshOption::NoMatch),
-        "nullglob" => Some(ZshOption::NullGlob),
-        "globdots" => Some(ZshOption::GlobDots),
-        "globstarshort" | "globstar" => Some(ZshOption::GlobStar),
-        "caseglob" => Some(ZshOption::CaseGlob),
-        "ksharrays" => Some(ZshOption::KshArrays),
-        "kshglob" => Some(ZshOption::KshGlob),
-        "localoptions" => Some(ZshOption::LocalOptions),
-        "localtraps" => Some(ZshOption::LocalTraps),
-        "multios" => Some(ZshOption::Multios),
-        "extendedglob" => Some(ZshOption::ExtendedGlob),
-        "rcquotes" => Some(ZshOption::RcQuotes),
-        "shortloops" => Some(ZshOption::ShortLoops),
-        "interactivecomments" => Some(ZshOption::InteractiveComments),
-        "ignorebraces" => Some(ZshOption::IgnoreBraces),
-        "errexit" => Some(ZshOption::ErrExit),
-        "unset" => Some(ZshOption::Unset),
-        "pipefail" => Some(ZshOption::PipeFail),
-        "clobber" => Some(ZshOption::Clobber),
-        "rcexpandparam" => Some(ZshOption::RcExpandParam),
-        "promptsubst" => Some(ZshOption::PromptSubst),
-        "shnullcmd" => Some(ZshOption::ShNullCmd),
-        "aliases" => Some(ZshOption::Aliases),
-        _ => None,
-    }
-}
 
 /// Complete, instantiable shell runtime state with zero process-global mutable state.
 ///
@@ -138,6 +45,20 @@ pub struct ShellState {
     pub max_call_depth: u32,
     pub interactive: bool,
     pub prompt_subst: bool,
+    pub arg0: SmallBytes,
+    pub zsh_argzero: SmallBytes,
+    pub current_source_file: Option<SmallBytes>,
+    pub current_lineno: u32,
+    pub autoloads: AutoloadTable,
+    pub zstyles: ZStyleTable,
+    pub widgets: WidgetTable,
+    pub keymaps: KeymapTable,
+    pub compdefs: CompDefTable,
+    pub history: HistoryStore,
+    pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
+    pub disabled_builtins: FxHashSet<SmallBytes>,
+    pub disabled_reswords: FxHashSet<SmallBytes>,
+    pub extra_options: FxHashMap<SmallBytes, bool>,
 }
 
 impl Default for ShellState {
@@ -171,6 +92,20 @@ impl ShellState {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             interactive,
             prompt_subst: false,
+            arg0: SmallBytes::empty(),
+            zsh_argzero: SmallBytes::empty(),
+            current_source_file: None,
+            current_lineno: 0,
+            autoloads: AutoloadTable::new(),
+            zstyles: ZStyleTable::new(),
+            widgets: WidgetTable::new(),
+            keymaps: KeymapTable::new(),
+            compdefs: CompDefTable::new(),
+            history: HistoryStore::new(),
+            named_dirs: FxHashMap::default(),
+            disabled_builtins: FxHashSet::default(),
+            disabled_reswords: FxHashSet::default(),
+            extra_options: FxHashMap::default(),
         }
     }
 
@@ -250,6 +185,8 @@ impl ShellState {
     ) {
         let lexical_barrier =
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
+        let saved_extra_options =
+            (!self.extra_options.is_empty()).then(|| self.extra_options.clone());
         let frame = ScopeFrame::new(ScopeKind::Function {
             name,
             dialect,
@@ -257,6 +194,8 @@ impl ShellState {
             saved_policy: Some(Arc::clone(&self.policy)),
             saved_syntax: Some(self.syntax),
             saved_traps: Some(self.traps.clone()),
+            saved_prompt_subst: self.prompt_subst,
+            saved_extra_options,
             lexical_barrier,
         });
         self.scopes.push_frame(frame);
@@ -270,6 +209,8 @@ impl ShellState {
             ref saved_policy,
             saved_syntax,
             ref saved_traps,
+            saved_prompt_subst,
+            ref saved_extra_options,
             ..
         } = popped.kind
         {
@@ -282,6 +223,11 @@ impl ShellState {
                 if let Some(syntax) = saved_syntax {
                     self.syntax = syntax;
                 }
+                self.prompt_subst = saved_prompt_subst;
+                match saved_extra_options {
+                    Some(saved) => self.extra_options = saved.clone(),
+                    None => self.extra_options.clear(),
+                }
             }
             if restore_traps && let Some(traps) = saved_traps {
                 self.traps = traps.clone();
@@ -290,135 +236,114 @@ impl ShellState {
         Some(popped)
     }
 
-    /// Resolves a Zsh option name via [`resolve_option`].
-    #[inline]
-    #[must_use]
-    pub fn resolve_option(name: &str) -> Option<ResolvedOption> {
-        resolve_option(name)
-    }
-
-    /// Reads the current boolean state of a Zsh option by name (respecting `no` prefixes).
-    #[must_use]
-    pub fn get_zsh_option(&self, name: &str) -> Option<bool> {
-        let resolved = resolve_option(name)?;
-        let base_value = match resolved.option {
-            ZshOption::ShWordSplit => self.policy.word_split_default,
-            ZshOption::GlobSubst => self.policy.glob_on_expansion,
-            ZshOption::NoMatch => self.policy.glob_nomatch == NoMatchPolicy::Error,
-            ZshOption::NullGlob => self.policy.glob_nomatch == NoMatchPolicy::NullGlob,
-            ZshOption::GlobDots => self.policy.glob_dot,
-            ZshOption::GlobStar => self.policy.glob_star,
-            ZshOption::CaseGlob => !self.policy.glob_nocase,
-            ZshOption::KshArrays => self.policy.array_base == ArrayBase::ZeroBased,
-            ZshOption::KshGlob => self.syntax.ksh_glob,
-            ZshOption::LocalOptions => self.policy.local_options,
-            ZshOption::LocalTraps => self.policy.local_traps,
-            ZshOption::Multios => self.policy.multios,
-            ZshOption::ExtendedGlob => self.syntax.extended_glob,
-            ZshOption::RcQuotes => self.syntax.rc_quotes,
-            ZshOption::ShortLoops => self.syntax.short_loops,
-            ZshOption::InteractiveComments => self.syntax.interactive_comments,
-            ZshOption::IgnoreBraces => self.syntax.ignore_braces,
-            ZshOption::ErrExit => self.policy.errexit,
-            ZshOption::Unset => !self.policy.nounset,
-            ZshOption::PipeFail => self.policy.pipefail,
-            ZshOption::Clobber => !self.policy.noclobber,
-            ZshOption::RcExpandParam => {
-                matches!(self.policy.concat_mode, ConcatMode::Cartesian { .. })
-            }
-            ZshOption::PromptSubst => self.prompt_subst,
-            ZshOption::ShNullCmd => self.policy.sh_nullcmd,
-            ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
-        };
-        Some(if resolved.negated {
-            !base_value
-        } else {
-            base_value
-        })
-    }
-
-    /// Enables or disables a Zsh option by name (case- and underscore-insensitive, honoring
-    /// optional leading `no` negation).
+    /// Lazily ties `PATH`/`path` and `FPATH`/`fpath` and populates `fpath` from standard
+    /// system Zsh function directories when `fpath` is still empty.
     ///
-    /// # Errors
-    ///
-    /// Returns [`StateError::UnknownOption`] if `name` does not match a known Zsh option.
-    pub fn set_zsh_option(&mut self, name: &str, on: bool) -> Result<(), StateError> {
-        let Some(resolved) = resolve_option(name) else {
-            return Err(StateError::UnknownOption {
-                name: name.to_owned(),
+    /// Safe to call repeatedly: existing `PATH`/`FPATH`/`fpath` bindings are preserved.
+    pub fn init_default_fpath(&mut self) {
+        let sym_path_upper = self.intern_str("PATH");
+        let sym_path_lower = self.intern_str("path");
+        let _ = self
+            .scopes
+            .tie_vars(sym_path_upper, sym_path_lower, b':', false);
+
+        let sym_fpath_upper = self.intern_str("FPATH");
+        let sym_fpath_lower = self.intern_str("fpath");
+        let existing_fpath = self
+            .scopes
+            .get(sym_fpath_lower, ScopeLookupMode::Dynamic)
+            .and_then(|slot| slot.value.as_ref())
+            .map(Value::as_slice_elements)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.scopes
+                    .get(sym_fpath_upper, ScopeLookupMode::Dynamic)
+                    .and_then(|slot| slot.value.as_ref())
+                    .map(|val| {
+                        let raw = val.to_scalar_bytes(b':');
+                        raw.as_bytes()
+                            .split(|&b| b == b':')
+                            .filter(|s| !s.is_empty())
+                            .map(SmallBytes::from_slice)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
             });
-        };
-        let effective = if resolved.negated { !on } else { on };
-        match resolved.option {
-            ZshOption::ShWordSplit => {
-                Arc::make_mut(&mut self.policy).word_split_default = effective
-            }
-            ZshOption::GlobSubst => Arc::make_mut(&mut self.policy).glob_on_expansion = effective,
-            ZshOption::NoMatch => {
-                Arc::make_mut(&mut self.policy).glob_nomatch = if effective {
-                    NoMatchPolicy::Error
-                } else {
-                    NoMatchPolicy::KeepLiteral
-                };
-            }
-            ZshOption::NullGlob => {
-                let policy = Arc::make_mut(&mut self.policy);
-                if effective {
-                    policy.glob_nomatch = NoMatchPolicy::NullGlob;
-                } else if policy.glob_nomatch == NoMatchPolicy::NullGlob {
-                    policy.glob_nomatch = match policy.dialect {
-                        DialectId::Zsh | DialectId::Fish => NoMatchPolicy::Error,
-                        DialectId::Posix | DialectId::Bash => NoMatchPolicy::KeepLiteral,
-                    };
+
+        let policy = Arc::clone(&self.policy);
+        if self.fpath.is_empty() {
+            if let Some(dirs) = existing_fpath {
+                self.fpath = dirs;
+            } else {
+                self.fpath = discover_system_fpath_dirs();
+                if !self.fpath.is_empty() {
+                    let _ = self.scopes.set_var(
+                        sym_fpath_lower,
+                        Value::DenseArray(self.fpath.clone()),
+                        AssignScope::Global,
+                        &policy,
+                    );
                 }
             }
-            ZshOption::GlobDots => Arc::make_mut(&mut self.policy).glob_dot = effective,
-            ZshOption::GlobStar => Arc::make_mut(&mut self.policy).glob_star = effective,
-            ZshOption::CaseGlob => Arc::make_mut(&mut self.policy).glob_nocase = !effective,
-            ZshOption::KshArrays => {
-                Arc::make_mut(&mut self.policy).array_base = if effective {
-                    ArrayBase::ZeroBased
-                } else {
-                    ArrayBase::OneBased
-                };
-            }
-            ZshOption::KshGlob => self.syntax.ksh_glob = effective,
-            ZshOption::LocalOptions => Arc::make_mut(&mut self.policy).local_options = effective,
-            ZshOption::LocalTraps => Arc::make_mut(&mut self.policy).local_traps = effective,
-            ZshOption::Multios => Arc::make_mut(&mut self.policy).multios = effective,
-            ZshOption::ExtendedGlob => self.syntax.extended_glob = effective,
-            ZshOption::RcQuotes => self.syntax.rc_quotes = effective,
-            ZshOption::ShortLoops => self.syntax.short_loops = effective,
-            ZshOption::InteractiveComments => self.syntax.interactive_comments = effective,
-            ZshOption::IgnoreBraces => self.syntax.ignore_braces = effective,
-            ZshOption::ErrExit => Arc::make_mut(&mut self.policy).errexit = effective,
-            ZshOption::Unset => Arc::make_mut(&mut self.policy).nounset = !effective,
-            ZshOption::PipeFail => Arc::make_mut(&mut self.policy).pipefail = effective,
-            ZshOption::Clobber => Arc::make_mut(&mut self.policy).noclobber = !effective,
-            ZshOption::RcExpandParam => {
-                Arc::make_mut(&mut self.policy).concat_mode = if effective {
-                    ConcatMode::Cartesian {
-                        empty_annihilates: false,
+        } else if existing_fpath.is_none() {
+            let _ = self.scopes.set_var(
+                sym_fpath_lower,
+                Value::DenseArray(self.fpath.clone()),
+                AssignScope::Global,
+                &policy,
+            );
+        }
+
+        let _ = self
+            .scopes
+            .tie_vars(sym_fpath_upper, sym_fpath_lower, b':', false);
+    }
+}
+
+fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
+    let mut dirs = Vec::new();
+    for root in [
+        "/usr/local/share/zsh/site-functions",
+        "/usr/share/zsh/site-functions",
+        "/usr/share/zsh/vendor-functions",
+        "/usr/share/zsh/vendor-completions",
+    ] {
+        if Path::new(root).is_dir() {
+            dirs.push(SmallBytes::from(root));
+        }
+    }
+
+    let func_root = Path::new("/usr/share/zsh/functions");
+    if func_root.is_dir() {
+        let subdirs = sorted_child_dirs(func_root);
+        if subdirs.is_empty() {
+            dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
+        } else {
+            for sub in subdirs {
+                let path_str = sub.to_string_lossy();
+                dirs.push(SmallBytes::from(path_str.as_ref()));
+                if let Some(name) = sub.file_name().and_then(|n| n.to_str())
+                    && matches!(name, "Completion" | "VCS_Info")
+                {
+                    for nested in sorted_child_dirs(&sub) {
+                        dirs.push(SmallBytes::from(nested.to_string_lossy().as_ref()));
                     }
-                } else {
-                    ConcatMode::Splice
-                };
-            }
-            ZshOption::PromptSubst => self.prompt_subst = effective,
-            ZshOption::ShNullCmd => Arc::make_mut(&mut self.policy).sh_nullcmd = effective,
-            ZshOption::Aliases => {
-                self.syntax.alias_mode = if effective {
-                    match self.syntax.dialect {
-                        DialectId::Zsh => AliasMode::GlobalAndSuffix,
-                        DialectId::Posix | DialectId::Bash => AliasMode::CommandPosition,
-                        DialectId::Fish => AliasMode::Disabled,
-                    }
-                } else {
-                    AliasMode::Disabled
-                };
+                }
             }
         }
-        Ok(())
     }
+    dirs
+}
+
+fn sorted_child_dirs(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort_unstable();
+    dirs
 }

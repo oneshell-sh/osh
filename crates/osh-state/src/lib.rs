@@ -47,9 +47,14 @@ mod scope_ops;
 pub mod shell_state;
 pub mod tables;
 pub mod value;
+pub mod zsh_ext;
+pub mod zsh_options;
+mod zsh_zle;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_zsh;
 
 pub use scope::{
     MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError, VarSlot,
@@ -62,3 +67,7 @@ pub use tables::{
     ModuleState, TrapAction, TrapTable, TrapTrigger, ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags};
+pub use zsh_ext::{
+    AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable, WidgetKind,
+    WidgetTable, ZStyleRule, ZStyleTable,
+};

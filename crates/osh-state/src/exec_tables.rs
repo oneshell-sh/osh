@@ -187,6 +187,8 @@ pub struct FunctionEntry {
     pub call_count: u32,
     pub defined_at: Span,
     pub source_text: Option<Arc<str>>,
+    pub source_file: Option<SmallBytes>,
+    pub source_line: u32,
 }
 
 /// Single authoritative function store with monotonic per-definition IDs.
@@ -222,6 +224,8 @@ impl FuncTable {
             call_count: 0,
             defined_at,
             source_text,
+            source_file: None,
+            source_line: 0,
         });
         self.entries.insert(name, Arc::clone(&entry));
         entry
@@ -260,6 +264,22 @@ impl FuncTable {
             return false;
         };
         Arc::make_mut(entry).mir = Some(mir);
+        true
+    }
+
+    /// Records the source file and 1-based line where `name` was defined (`$functions_source`).
+    pub fn set_source(
+        &mut self,
+        name: Symbol,
+        source_file: Option<SmallBytes>,
+        source_line: u32,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        let inner = Arc::make_mut(entry);
+        inner.source_file = source_file;
+        inner.source_line = source_line;
         true
     }
 

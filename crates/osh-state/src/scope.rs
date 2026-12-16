@@ -108,6 +108,8 @@ pub enum ScopeKind {
         saved_policy: Option<Arc<SemanticsPolicy>>,
         saved_syntax: Option<SyntaxOptions>,
         saved_traps: Option<TrapTable>,
+        saved_prompt_subst: bool,
+        saved_extra_options: Option<FxHashMap<SmallBytes, bool>>,
         lexical_barrier: bool,
     },
     LexicalBlock,
