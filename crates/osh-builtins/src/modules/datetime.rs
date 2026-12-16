@@ -8,6 +8,8 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::util::{is_valid_ident, write_all_fd, write_stderr};
 
+const MAX_STRFTIME_WIDTH: usize = 256;
+
 const WEEKDAY_SHORT: &[&str] = &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAY_LONG: &[&str] = &[
     "Sunday",
@@ -36,7 +38,7 @@ const MONTH_LONG: &[&str] = &[
     "December",
 ];
 
-/// `strftime [-q] [-r] [-s var] format [epochtime]`
+/// `strftime [-q] [-n] [-r] [-s var] format [epochtime [nanoseconds]]`
 pub(crate) fn builtin_strftime<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -45,6 +47,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut reverse = false;
     let mut quiet = false;
+    let mut no_newline = false;
     let mut target_var: Option<SmallBytes> = None;
     let mut idx = 0usize;
 
@@ -63,7 +66,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
             match b[ci] {
                 b'r' => reverse = true,
                 b'q' => quiet = true,
-                b'n' => {}
+                b'n' => no_newline = true,
                 b's' => {
                     let var = if ci + 1 < b.len() {
                         Some(SmallBytes::from_slice(&b[ci + 1..]))
@@ -106,7 +109,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
 
-    let result = if reverse {
+    let result_bytes: Vec<u8> = if reverse {
         let Some(timestr) = rest.get(1) else {
             if !quiet {
                 write_stderr(world, "strftime", "missing timestring for -r");
@@ -119,25 +122,51 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
             }
             return Ok(ExitStatus::FAILURE);
         };
-        epoch.to_string()
+        epoch.to_string().into_bytes()
     } else {
-        let epoch = match rest.get(1) {
+        let (epoch, nsecs) = match rest.get(1) {
             Some(arg) => {
                 let s = String::from_utf8_lossy(arg.as_bytes());
-                let int_part = s.trim().split('.').next().unwrap_or("");
-                match int_part.parse::<i64>() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        if !quiet {
-                            write_stderr(world, "strftime", &format!("invalid epoch time: {s}"));
-                        }
-                        return Ok(ExitStatus::FAILURE);
+                let trimmed = s.trim();
+                let int_part = trimmed.split('.').next().unwrap_or("");
+                let Ok(ep) = int_part.parse::<i64>() else {
+                    if !quiet {
+                        write_stderr(world, "strftime", &format!("invalid epoch time: {s}"));
                     }
-                }
+                    return Ok(ExitStatus::FAILURE);
+                };
+                let ns = match rest.get(2) {
+                    Some(ns_arg) => match parse_nanoseconds(ns_arg.as_bytes()) {
+                        Some(v) => v,
+                        None => {
+                            if !quiet {
+                                write_stderr(
+                                    world,
+                                    "strftime",
+                                    &format!(
+                                        "invalid nanoseconds: {}",
+                                        String::from_utf8_lossy(ns_arg.as_bytes())
+                                    ),
+                                );
+                            }
+                            return Ok(ExitStatus::FAILURE);
+                        }
+                    },
+                    None => 0,
+                };
+                (ep, ns)
             }
-            None => world.realtime_now().0,
+            None => world.realtime_now(),
         };
-        format_epoch_utc(fmt.as_bytes(), epoch)
+        match format_epoch_utc_bytes(fmt.as_bytes(), epoch, nsecs) {
+            Ok(bytes) => bytes,
+            Err(msg) => {
+                if !quiet {
+                    write_stderr(world, "strftime", msg);
+                }
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
     };
 
     if let Some(ref var_name) = target_var {
@@ -151,16 +180,30 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
         let policy = state.policy.clone();
         state.scopes.set_var(
             sym,
-            Value::Scalar(SmallBytes::from(result)),
+            Value::Scalar(SmallBytes::from(result_bytes)),
             AssignScope::Default,
             &policy,
         )?;
     } else {
-        let mut line = result.into_bytes();
-        line.push(b'\n');
+        let mut line = result_bytes;
+        if !no_newline {
+            line.push(b'\n');
+        }
         write_all_fd(world, Fd::STDOUT, &line)?;
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn parse_nanoseconds(raw: &[u8]) -> Option<u32> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return None;
+    }
+    let val = s.parse::<u64>().ok()?;
+    if val >= 1_000_000_000 {
+        return None;
+    }
+    u32::try_from(val).ok()
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -222,70 +265,199 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+#[derive(Copy, Clone, Default)]
+struct FmtMods {
+    no_pad: bool,
+    space_pad: bool,
+    zero_pad: bool,
+    upper: bool,
+    swap_case: bool,
+    width: Option<usize>,
+}
+
 /// Formats `epoch` (Unix seconds) using POSIX/Zsh `strftime` specifiers in UTC.
 pub(crate) fn format_epoch_utc(fmt: &[u8], epoch: i64) -> String {
+    let bytes = format_epoch_utc_bytes(fmt, epoch, 0).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn format_epoch_utc_bytes(fmt: &[u8], epoch: i64, nsecs: u32) -> Result<Vec<u8>, &'static str> {
     let dt = epoch_to_utc(epoch);
-    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut out = Vec::with_capacity(fmt.len() + 16);
     let mut i = 0usize;
     while i < fmt.len() {
         if fmt[i] != b'%' || i + 1 >= fmt.len() {
-            out.push(fmt[i] as char);
+            out.push(fmt[i]);
             i += 1;
             continue;
         }
         i += 1;
-        if matches!(fmt[i], b'-' | b'_' | b'0') && i + 1 < fmt.len() {
+        let mut mods = FmtMods::default();
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => mods.no_pad = true,
+                b'_' => mods.space_pad = true,
+                b'0' => mods.zero_pad = true,
+                b'^' => mods.upper = true,
+                b'#' => mods.swap_case = true,
+                _ => break,
+            }
             i += 1;
         }
-        match fmt[i] {
-            b'%' => out.push('%'),
-            b'Y' => out.push_str(&format!("{:04}", dt.year)),
-            b'y' => out.push_str(&format!("{:02}", dt.year.rem_euclid(100))),
-            b'C' => out.push_str(&format!("{:02}", dt.year.div_euclid(100))),
-            b'm' => out.push_str(&format!("{:02}", dt.month)),
-            b'd' => out.push_str(&format!("{:02}", dt.day)),
-            b'e' => out.push_str(&format!("{:2}", dt.day)),
-            b'H' => out.push_str(&format!("{:02}", dt.hour)),
-            b'I' => {
-                let h12 = match dt.hour % 12 {
-                    0 => 12,
-                    h => h,
-                };
-                out.push_str(&format!("{h12:02}"));
+        if i < fmt.len() && fmt[i].is_ascii_digit() {
+            let mut w: usize = 0;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                w = w
+                    .saturating_mul(10)
+                    .saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
             }
-            b'M' => out.push_str(&format!("{:02}", dt.minute)),
-            b'S' => out.push_str(&format!("{:02}", dt.second)),
-            b's' => out.push_str(&epoch.to_string()),
-            b'F' => out.push_str(&format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)),
-            b'T' => out.push_str(&format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second)),
-            b'R' => out.push_str(&format!("{:02}:{:02}", dt.hour, dt.minute)),
-            b'D' => out.push_str(&format!(
+            if w > MAX_STRFTIME_WIDTH {
+                return Err("format width too large");
+            }
+            mods.width = Some(w);
+        }
+        if i < fmt.len() && matches!(fmt[i], b'E' | b'O') && i + 1 < fmt.len() {
+            i += 1;
+        }
+        if i >= fmt.len() {
+            out.push(b'%');
+            break;
+        }
+        let spec = fmt[i];
+        i += 1;
+
+        let piece = format_specifier(spec, dt, epoch, nsecs, mods);
+        out.extend_from_slice(piece.as_bytes());
+    }
+    Ok(out)
+}
+
+fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: FmtMods) -> String {
+    let (mut s, is_num) = match spec {
+        b'%' => ("%".to_owned(), false),
+        b'Y' => (format!("{:04}", dt.year), true),
+        b'y' => (format!("{:02}", dt.year.rem_euclid(100)), true),
+        b'C' => (format!("{:02}", dt.year.div_euclid(100)), true),
+        b'm' => (format_num_default(dt.month, 2, '0', mods), true),
+        b'd' => (format_num_default(dt.day, 2, '0', mods), true),
+        b'e' => (format_num_default(dt.day, 2, ' ', mods), true),
+        b'f' => (dt.day.to_string(), true),
+        b'H' => (format_num_default(dt.hour, 2, '0', mods), true),
+        b'K' => (dt.hour.to_string(), true),
+        b'I' => {
+            let h12 = if dt.hour.is_multiple_of(12) {
+                12
+            } else {
+                dt.hour % 12
+            };
+            (format_num_default(h12, 2, '0', mods), true)
+        }
+        b'L' => {
+            let h12 = if dt.hour.is_multiple_of(12) {
+                12
+            } else {
+                dt.hour % 12
+            };
+            (h12.to_string(), true)
+        }
+        b'M' => (format_num_default(dt.minute, 2, '0', mods), true),
+        b'S' => (format_num_default(dt.second, 2, '0', mods), true),
+        b's' => (epoch.to_string(), true),
+        b'F' => (
+            format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day),
+            false,
+        ),
+        b'T' | b'X' => (
+            format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second),
+            false,
+        ),
+        b'R' => (format!("{:02}:{:02}", dt.hour, dt.minute), false),
+        b'D' | b'x' => (
+            format!(
                 "{:02}/{:02}/{:02}",
                 dt.month,
                 dt.day,
                 dt.year.rem_euclid(100)
-            )),
-            b'a' => out.push_str(WEEKDAY_SHORT[dt.wday as usize]),
-            b'A' => out.push_str(WEEKDAY_LONG[dt.wday as usize]),
-            b'b' | b'h' => out.push_str(MONTH_SHORT[(dt.month - 1) as usize]),
-            b'B' => out.push_str(MONTH_LONG[(dt.month - 1) as usize]),
-            b'j' => out.push_str(&format!("{:03}", dt.yday)),
-            b'u' => out.push_str(&if dt.wday == 0 { 7 } else { dt.wday }.to_string()),
-            b'w' => out.push_str(&dt.wday.to_string()),
-            b'p' => out.push_str(if dt.hour < 12 { "AM" } else { "PM" }),
-            b'P' => out.push_str(if dt.hour < 12 { "am" } else { "pm" }),
-            b'Z' => out.push_str("UTC"),
-            b'z' => out.push_str("+0000"),
-            b'n' => out.push('\n'),
-            b't' => out.push('\t'),
-            other => {
-                out.push('%');
-                out.push(other as char);
-            }
-        }
-        i += 1;
+            ),
+            false,
+        ),
+        b'a' => (WEEKDAY_SHORT[dt.wday as usize].to_owned(), false),
+        b'A' => (WEEKDAY_LONG[dt.wday as usize].to_owned(), false),
+        b'b' | b'h' => (MONTH_SHORT[(dt.month - 1) as usize].to_owned(), false),
+        b'B' => (MONTH_LONG[(dt.month - 1) as usize].to_owned(), false),
+        b'j' => (format_num_default(dt.yday, 3, '0', mods), true),
+        b'u' => (if dt.wday == 0 { 7 } else { dt.wday }.to_string(), true),
+        b'w' => (dt.wday.to_string(), true),
+        b'p' => (if dt.hour < 12 { "AM" } else { "PM" }.to_owned(), false),
+        b'P' => (if dt.hour < 12 { "am" } else { "pm" }.to_owned(), false),
+        b'Z' => ("UTC".to_owned(), false),
+        b'z' => ("+0000".to_owned(), false),
+        b'n' => ("\n".to_owned(), false),
+        b't' => ("\t".to_owned(), false),
+        b'N' => (format!("{nsecs:09}"), false),
+        b'.' => return format_subseconds(nsecs, mods.width),
+        other => return format!("%{}", other as char),
+    };
+
+    if mods.upper {
+        s = s.to_ascii_uppercase();
+    } else if mods.swap_case {
+        s = if s.chars().all(|c| !c.is_ascii_lowercase()) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_ascii_uppercase()
+        };
     }
+
+    if let Some(width) = mods.width
+        && s.len() < width
+    {
+        let pad_ch = if mods.space_pad || (!is_num && !mods.zero_pad) {
+            ' '
+        } else {
+            '0'
+        };
+        let mut padded = String::with_capacity(width);
+        for _ in 0..(width - s.len()) {
+            padded.push(pad_ch);
+        }
+        padded.push_str(&s);
+        return padded;
+    }
+    s
+}
+
+fn format_num_default(val: u32, default_width: usize, default_pad: char, mods: FmtMods) -> String {
+    if mods.no_pad {
+        return val.to_string();
+    }
+    let width = mods.width.unwrap_or(default_width);
+    let pad = if mods.space_pad {
+        ' '
+    } else if mods.zero_pad {
+        '0'
+    } else {
+        default_pad
+    };
+    let raw = val.to_string();
+    if raw.len() >= width {
+        return raw;
+    }
+    let mut out = String::with_capacity(width);
+    for _ in 0..(width - raw.len()) {
+        out.push(pad);
+    }
+    out.push_str(&raw);
     out
+}
+
+fn format_subseconds(nsecs: u32, width: Option<usize>) -> String {
+    let digits = width.unwrap_or(3).clamp(1, 9);
+    let div = 10u64.pow((9 - digits) as u32);
+    let max_val = 10u64.pow(digits as u32) - 1;
+    let rounded = ((u64::from(nsecs) + div / 2) / div).min(max_val);
+    format!("{rounded:0digits$}")
 }
 
 fn parse_epoch_utc(fmt: &[u8], input: &[u8]) -> Option<i64> {
