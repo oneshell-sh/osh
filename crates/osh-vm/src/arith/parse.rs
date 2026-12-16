@@ -28,8 +28,15 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if trimmed.is_empty() {
         return Ok(ArithVal::Int(0));
     }
+    if trimmed == b"?" {
+        return Ok(ArithVal::Int(i64::from(ctx.state.last_status.0)));
+    }
     if let Some(num) = parse_zsh_number(trimmed) {
-        return Ok(num);
+        return Ok(if ctx.state.get_zsh_option("forcefloat").unwrap_or(false) {
+            ArithVal::Float(num.to_float())
+        } else {
+            num
+        });
     }
     if let Some(rest) = trimmed.strip_prefix(b"$+") {
         return Ok(ArithVal::Int(i64::from(eval_dollar_plus_text(ctx, rest))));
@@ -57,6 +64,12 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(val);
     }
+    if trimmed.contains(&b')') || trimmed.contains(&b'(') {
+        return Err(VmError::Runtime(format!(
+            "bad math expression: {}",
+            String::from_utf8_lossy(trimmed)
+        )));
+    }
     Ok(ArithVal::Int(0))
 }
 
@@ -77,7 +90,27 @@ pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
     if rest.is_empty() {
         return None;
     }
+    if rest.eq_ignore_ascii_case("inf") {
+        return Some(ArithVal::Float(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }));
+    }
+    if rest.eq_ignore_ascii_case("nan") {
+        return Some(ArithVal::Float(f64::NAN));
+    }
 
+    if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        let clean = strip_underscores(bin);
+        let mag = u64::from_str_radix(&clean, 2).ok()?;
+        let val = if neg {
+            (mag as i64).wrapping_neg()
+        } else {
+            mag as i64
+        };
+        return Some(ArithVal::Int(val));
+    }
     if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
         let clean = strip_underscores(hex);
         let mag = u64::from_str_radix(&clean, 16).ok()?;
@@ -89,7 +122,7 @@ pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
         return Some(ArithVal::Int(val));
     }
     if let Some((radix_str, digits)) = rest.split_once('#') {
-        let radix: u32 = radix_str.parse().ok()?;
+        let radix: u32 = strip_underscores(radix_str).parse().ok()?;
         if !(2..=36).contains(&radix) || digits.is_empty() {
             return None;
         }
@@ -104,8 +137,9 @@ pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
     }
 
     if rest.contains('.') || rest.contains('e') || rest.contains('E') {
-        let f = text.parse::<f64>().ok()?;
-        return f.is_finite().then_some(ArithVal::Float(f));
+        let clean = strip_underscores(text);
+        let f = clean.parse::<f64>().ok()?;
+        return Some(ArithVal::Float(f));
     }
 
     let clean = strip_underscores(rest);
@@ -123,14 +157,20 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     depth: u8,
 ) -> Result<ArithVal, VmError> {
-    if let Some(name) = ctx.state.interner.try_resolve(sym)
-        && let Some(rest) = name.strip_prefix(b"$+")
-    {
-        let rest_owned = rest.to_vec();
-        return Ok(ArithVal::Int(i64::from(eval_dollar_plus_text(
-            ctx,
-            &rest_owned,
-        ))));
+    if let Some(name) = ctx.state.interner.try_resolve(sym) {
+        if name.eq_ignore_ascii_case(b"inf") {
+            return Ok(ArithVal::Float(f64::INFINITY));
+        }
+        if name.eq_ignore_ascii_case(b"nan") {
+            return Ok(ArithVal::Float(f64::NAN));
+        }
+        if let Some(rest) = name.strip_prefix(b"$+") {
+            let rest_owned = rest.to_vec();
+            return Ok(ArithVal::Int(i64::from(eval_dollar_plus_text(
+                ctx,
+                &rest_owned,
+            ))));
+        }
     }
 
     let mode = ctx.state.policy.scope_mode;
@@ -196,6 +236,118 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         },
         Value::AssocArray(_) => Ok(ArithVal::Int(0)),
     }
+}
+
+pub(super) enum SubscriptLoc {
+    Assoc(SmallBytes),
+    Index(i64),
+}
+
+pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    target: Symbol,
+    index: ArithId,
+) -> Result<SubscriptLoc, VmError> {
+    let is_assoc = ctx
+        .state
+        .scopes
+        .try_get(target, ctx.state.policy.scope_mode)?
+        .and_then(|s| s.value.as_ref())
+        .is_some_and(|v| matches!(v, Value::AssocArray(_)));
+    if is_assoc {
+        Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?))
+    } else {
+        Ok(SubscriptLoc::Index(eval_arith(ctx, unit, index)?.to_int()))
+    }
+}
+
+pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    var: Symbol,
+    loc: &SubscriptLoc,
+) -> Result<ArithVal, VmError> {
+    let mode = ctx.state.policy.scope_mode;
+    let Some(slot) = ctx.state.scopes.try_get(var, mode)?.cloned() else {
+        return Ok(ArithVal::Int(0));
+    };
+    let Some(val) = slot.value else {
+        return Ok(ArithVal::Int(0));
+    };
+    let elem = match loc {
+        SubscriptLoc::Assoc(k) => val.get_assoc(k.as_bytes()),
+        SubscriptLoc::Index(i) => val.get_indexed(*i, ctx.state.policy.array_base),
+    };
+    let Some(bytes) = elem else {
+        return Ok(if slot.flags.contains(VarFlags::FLOAT) {
+            ArithVal::Float(0.0)
+        } else {
+            ArithVal::Int(0)
+        });
+    };
+    if slot.flags.contains(VarFlags::FLOAT) {
+        Ok(ArithVal::Float(
+            coerce_scalar_to_arith(ctx, bytes.as_bytes(), 0)?.to_float(),
+        ))
+    } else {
+        coerce_scalar_to_arith(ctx, bytes.as_bytes(), 0)
+    }
+}
+
+pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    target: Symbol,
+    loc: SubscriptLoc,
+    val: ArithVal,
+) -> Result<ArithVal, VmError> {
+    let policy = ctx.state.policy.clone();
+    let mode = policy.scope_mode;
+    let existing = ctx.state.scopes.try_get(target, mode)?.cloned();
+    let mut container = existing
+        .as_ref()
+        .and_then(|s| s.value.clone())
+        .unwrap_or_else(|| Value::DenseArray(Vec::new()));
+    let coerced = if existing
+        .as_ref()
+        .is_some_and(|s| s.flags.contains(VarFlags::FLOAT))
+    {
+        ArithVal::Float(val.to_float())
+    } else {
+        val
+    };
+    match loc {
+        SubscriptLoc::Assoc(k) => container.set_assoc(k, coerced.to_small_bytes()),
+        SubscriptLoc::Index(idx) => {
+            container.set_indexed(idx, policy.array_base, coerced.to_small_bytes());
+        }
+    }
+    ctx.state
+        .scopes
+        .set_var(target, container, AssignScope::Default, &policy)?;
+    Ok(coerced)
+}
+
+pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    sym: Symbol,
+) -> i64 {
+    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
+        return 0;
+    };
+    let Some(ref val) = slot.value else {
+        return 0;
+    };
+    let scalar = val.to_scalar_bytes(b' ');
+    let bytes = scalar.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if let Ok(s) = std::str::from_utf8(bytes)
+        && let Some(ch) = s.chars().next()
+    {
+        return i64::from(ch as u32);
+    }
+    i64::from(bytes[0])
 }
 
 pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -302,9 +454,19 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         val
     };
+    let store_val = if existing_flags.is_empty()
+        && ctx
+            .state
+            .get_zsh_option("posixidentifiers")
+            .unwrap_or(false)
+    {
+        Value::Scalar(final_val.to_small_bytes())
+    } else {
+        final_val.to_value()
+    };
     ctx.state
         .scopes
-        .set_var(target, final_val.to_value(), AssignScope::Default, &policy)?;
+        .set_var(target, store_val, AssignScope::Default, &policy)?;
     Ok(final_val)
 }
 

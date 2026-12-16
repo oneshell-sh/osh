@@ -78,6 +78,10 @@ impl Printer<'_> {
                     BraceExpr::CharSeq { start, end, step } => {
                         let _ = write!(self.out, "char {start}..{end} step={step:?}");
                     }
+                    BraceExpr::Ccl(w) => {
+                        self.out.push_str("ccl ");
+                        self.word(*w);
+                    }
                 }
                 self.out.push(')');
             }
@@ -362,6 +366,35 @@ impl Printer<'_> {
                 self.sym(*var);
                 self.out.push(')');
             }
+            ArithExpr::Call { name, args } => {
+                self.out.push_str("(call ");
+                self.sym(*name);
+                for &arg in args {
+                    self.out.push(' ');
+                    self.arith(arg);
+                }
+                self.out.push(')');
+            }
+            ArithExpr::CharCode(sym) => {
+                self.out.push('#');
+                self.sym(*sym);
+            }
+            ArithExpr::LeadingZeroInt(raw) => {
+                let _ = write!(self.out, "{}", String::from_utf8_lossy(raw.as_bytes()));
+            }
+            ArithExpr::Format { expr, .. } => {
+                self.out.push_str("(fmt ");
+                self.arith(*expr);
+                self.out.push(')');
+            }
+            ArithExpr::Error(msg) => {
+                let _ = write!(
+                    self.out,
+                    "(err {:?})",
+                    String::from_utf8_lossy(msg.as_bytes())
+                );
+            }
+            ArithExpr::Dynamic(w) => self.word(*w),
         }
         self.active_ariths[idx] = false;
     }

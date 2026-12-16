@@ -11,6 +11,19 @@ use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd};
 /// Bit shift inside `VarFlags` storing Zsh integer output radix (`2..=36`, `0` = base 10).
 pub(super) const INT_BASE_SHIFT: u32 = 16;
 pub(super) const INT_BASE_MASK: u32 = 0x3f << INT_BASE_SHIFT;
+/// Bit 22 inside `VarFlags`: `1` = fixed-point `typeset -F`, `0` = scientific `typeset -E`.
+pub(super) const FLOAT_FIXED_BIT: u32 = 1 << 22;
+/// Bits 23..28 inside `VarFlags`: Zsh float precision (`1..=63`, `0` = default 10).
+pub(super) const FLOAT_PREC_SHIFT: u32 = 23;
+pub(super) const FLOAT_PREC_MASK: u32 = 0x3f << FLOAT_PREC_SHIFT;
+
+pub(super) fn encode_float_fmt(fixed: bool, prec: Option<u8>) -> VarFlags {
+    let mut bits = if fixed { FLOAT_FIXED_BIT } else { 0 };
+    if let Some(p) = prec {
+        bits |= (u32::from(p.min(63)) & 0x3f) << FLOAT_PREC_SHIFT;
+    }
+    VarFlags::from_bits_retain(bits)
+}
 
 pub(super) fn encode_int_base(base: u8) -> VarFlags {
     let b = if (2..=36).contains(&base) && base != 10 {
@@ -85,7 +98,11 @@ fn format_typeset_p_line(name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
             flag_str.push_str(&base.to_string());
         }
     } else if slot.flags.contains(VarFlags::FLOAT) {
-        flag_str.push('E');
+        if (slot.flags.bits() & FLOAT_FIXED_BIT) != 0 {
+            flag_str.push('F');
+        } else {
+            flag_str.push('E');
+        }
     } else if matches!(
         slot.value,
         Some(Value::DenseArray(_) | Value::SparseArray(_))

@@ -1,0 +1,244 @@
+//! Helper parsers for Zsh arithmetic output-base prefixes, `##` character escapes, and dynamic word triggers.
+
+use osh_core::SmallBytes;
+
+/// Parsed Zsh `[#base]`, `[##base]`, `[#_]`, `[#base_group]` output formatting prefix.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ArithFormatSpec {
+    pub(super) base: Option<u8>,
+    pub(super) no_radix: bool,
+    pub(super) sep_group: Option<u8>,
+}
+
+/// Parses the contents inside `[#...]` (after the leading `[#`, before `]`).
+pub(super) fn parse_format_prefix_inner(inner: &[u8]) -> Option<ArithFormatSpec> {
+    let (no_radix, rest) = match inner.strip_prefix(b"#") {
+        Some(r) => (true, r),
+        None => (false, inner),
+    };
+    if rest.is_empty() {
+        return Some(ArithFormatSpec {
+            base: None,
+            no_radix,
+            sep_group: None,
+        });
+    }
+    let (base_part, sep_part) = match rest.iter().position(|&b| b == b'_') {
+        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+        None => (rest, None),
+    };
+    let base = if base_part.is_empty() {
+        None
+    } else {
+        let s = std::str::from_utf8(base_part).ok()?;
+        let n: u8 = s.parse().ok()?;
+        if !(2..=36).contains(&n) {
+            return None;
+        }
+        Some(n)
+    };
+    let sep_group = match sep_part {
+        None => None,
+        Some(b"") => Some(3),
+        Some(sp) => {
+            let s = std::str::from_utf8(sp).ok()?;
+            let n: u8 = s.parse().ok()?;
+            Some(n.max(1))
+        }
+    };
+    Some(ArithFormatSpec {
+        base,
+        no_radix,
+        sep_group,
+    })
+}
+
+/// Decodes a Zsh `##<char>` character literal starting right after `##`, returning `(codepoint, consumed_bytes)`.
+pub(super) fn decode_hash_hash_char(slice: &[u8]) -> Option<(i64, usize)> {
+    let &first = slice.first()?;
+    if first != b'\\' {
+        let s = std::str::from_utf8(slice).ok();
+        if let Some(ch) = s.and_then(|t| t.chars().next()) {
+            return Some((i64::from(ch as u32), ch.len_utf8()));
+        }
+        return Some((i64::from(first), 1));
+    }
+    let &esc = slice.get(1)?;
+    match esc {
+        b'a' => Some((7, 2)),
+        b'b' => Some((8, 2)),
+        b'e' | b'E' => Some((27, 2)),
+        b'f' => Some((12, 2)),
+        b'n' => Some((10, 2)),
+        b'r' => Some((13, 2)),
+        b't' => Some((9, 2)),
+        b'v' => Some((11, 2)),
+        b'C' if slice.get(2) == Some(&b'-') => {
+            let &ch = slice.get(3)?;
+            let code = if ch == b'?' { 127 } else { ch & 0x1f };
+            Some((i64::from(code), 4))
+        }
+        b'M' if slice.get(2) == Some(&b'-') => {
+            let (inner, len) = decode_hash_hash_char(&slice[3..])?;
+            Some((inner | 0x80, 3 + len))
+        }
+        b'x' => {
+            let mut val = 0u32;
+            let mut n = 0usize;
+            while n < 2 {
+                let Some(&d) = slice.get(2 + n) else { break };
+                let Some(hd) = (d as char).to_digit(16) else {
+                    break;
+                };
+                val = (val << 4) | hd;
+                n += 1;
+            }
+            if n > 0 {
+                Some((i64::from(val), 2 + n))
+            } else {
+                Some((i64::from(b'x'), 2))
+            }
+        }
+        b'0'..=b'7' => {
+            let mut val = 0u32;
+            let mut n = 0usize;
+            while n < 3 {
+                let Some(&d) = slice.get(1 + n) else { break };
+                if !matches!(d, b'0'..=b'7') {
+                    break;
+                }
+                val = (val << 3) | u32::from(d - b'0');
+                n += 1;
+            }
+            Some((i64::from(val & 0xff), 1 + n))
+        }
+        other => Some((i64::from(other), 2)),
+    }
+}
+
+/// Returns `true` when raw arithmetic text requires full Zsh word expansion before math parsing
+/// (e.g., POSIX double quotes `"6+2" / "1+3"` or `$1_000_000` numeric-suffix substitution).
+pub(super) fn needs_dynamic_word_expansion(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        match raw[i] {
+            b'\\' => i += 2,
+            b'#' if raw.get(i + 1) == Some(&b'#') => {
+                // Skip `##\"` or `##"` literal character codepoint.
+                i += 2;
+                if raw.get(i) == Some(&b'\\') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => return true,
+            b'$' if raw.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && raw.get(i + 2) == Some(&b'_') =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Strips ASCII underscores from a byte slice into [`SmallBytes`].
+pub(super) fn strip_underscores_bytes(bytes: &[u8]) -> SmallBytes {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b != b'_' {
+            out.push(b);
+        }
+    }
+    SmallBytes::from(out)
+}
+
+pub(super) fn strip_underscores(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .copied()
+        .filter(|&b| b != b'_')
+        .map(char::from)
+        .collect()
+}
+
+pub(super) fn has_exact_only_sub_flag_prefix(raw: &[u8]) -> bool {
+    if raw.first() != Some(&b'(') {
+        return false;
+    }
+    let Some(close) = raw[1..].iter().position(|&b| b == b')').map(|i| i + 1) else {
+        return false;
+    };
+    let flags = &raw[1..close];
+    !flags.is_empty()
+        && flags
+            .iter()
+            .all(|&b| matches!(b, b'e' | b'w' | b'f' | b'p'))
+}
+
+pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
+    let rest = &input[start..];
+    if rest.starts_with(b"${") {
+        crate::word::find_matching_brace(input, start + 1).map_or(input.len(), |e| e + 1)
+    } else if rest.starts_with(b"$((") {
+        crate::word::find_arith_end(input, start + 3).map_or(input.len(), |e| e + 2)
+    } else if rest.starts_with(b"$(") {
+        crate::word::find_matching_paren_shell(input, start + 1).map_or(input.len(), |e| e + 1)
+    } else if rest.starts_with(b"$'") {
+        crate::word::skip_ansi_c_quoted(input, start).unwrap_or(input.len())
+    } else if input.get(start) == Some(&b'$') {
+        let mut pos = start + 1;
+        let mut p = pos;
+        let mut saw_hash = false;
+        while let Some(&ch) = input.get(p) {
+            match ch {
+                b'+' => p += 1,
+                b'=' | b'~' | b'^' => {
+                    p += 1;
+                    if input.get(p) == Some(&ch) {
+                        p += 1;
+                    }
+                }
+                b'#' => {
+                    saw_hash = true;
+                    p += 1;
+                }
+                _ => break,
+            }
+        }
+        if input
+            .get(p)
+            .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        {
+            pos = p;
+            while input
+                .get(pos)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                pos += 1;
+            }
+            while input.get(pos) == Some(&b'[')
+                && let Some(rb) = crate::param::find_matching_bracket(input, pos)
+            {
+                pos = rb + 1;
+            }
+        } else if saw_hash && matches!(input.get(p), Some(b'*' | b'@')) {
+            pos = p + 1;
+        } else if input.get(pos).is_some_and(|&c| {
+            matches!(c, b'?' | b'$' | b'!' | b'#' | b'@' | b'*' | b'-') || c.is_ascii_digit()
+        }) {
+            pos += 1;
+        }
+        pos
+    } else if input.get(start) == Some(&b'\'') {
+        crate::word::skip_single_quoted(input, start).unwrap_or(input.len())
+    } else if input.get(start) == Some(&b'"') {
+        crate::word::skip_double_quoted(input, start).unwrap_or(input.len())
+    } else if input.get(start) == Some(&b'`') {
+        crate::word::skip_backtick(input, start).unwrap_or(input.len())
+    } else {
+        start
+    }
+}

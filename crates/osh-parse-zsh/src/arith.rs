@@ -1,13 +1,32 @@
-use osh_core::{Span, Symbol};
+mod helpers;
+
+use osh_core::{SmallBytes, Span, Symbol};
 use osh_frontend::Diagnostic;
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordExpr, WordPart};
 use smallvec::SmallVec;
 
-use crate::param::{find_matching_bracket, parse_braced_param};
-use crate::word::{
-    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_word_expr,
-    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+use crate::arith::helpers::{
+    ArithFormatSpec, decode_hash_hash_char, has_exact_only_sub_flag_prefix,
+    needs_dynamic_word_expansion, parse_format_prefix_inner, scan_embedded_word_pos,
+    strip_underscores, strip_underscores_bytes,
 };
+use crate::param::{find_matching_bracket, parse_braced_param};
+use crate::word::{WordCtx, parse_word_expr};
+
+/// Parses a top-level Zsh `$((...))` / `((...))` expression, deferring math syntax errors
+/// into [`ArithExpr::Error`] so they fail at runtime with exit status `1` (matching Zsh).
+pub(crate) fn parse_arith_expr_deferred(
+    input: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<ArithId, Diagnostic> {
+    match parse_arith_expr(input, span, ctx) {
+        Ok(id) => Ok(id),
+        Err(diag) => Ok(ctx
+            .unit
+            .alloc_arith(ArithExpr::Error(SmallBytes::from(diag.message)), span)),
+    }
+}
 
 /// Parses a Zsh/C arithmetic expression slice into `ctx.unit`.
 ///
@@ -24,7 +43,19 @@ pub(crate) fn parse_arith_expr(
         pos: 0,
         span,
     };
-    p.skip_output_base_prefix();
+    let fmt = p.parse_output_base_prefix();
+    p.skip_ws();
+    if p.pos >= p.input.len() {
+        let zero = ctx.unit.alloc_arith(ArithExpr::Int(0), span);
+        return Ok(wrap_format(ctx, fmt, zero, span));
+    }
+    let body = &p.input[p.pos..];
+    if needs_dynamic_word_expansion(body) {
+        let word = parse_word_expr(body, span, ctx)?;
+        let wid = ctx.unit.alloc_word(word, span);
+        let dyn_id = ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span);
+        return Ok(wrap_format(ctx, fmt, dyn_id, span));
+    }
     let mut expr = p.parse_comma(ctx)?;
     loop {
         p.skip_ws();
@@ -50,7 +81,27 @@ pub(crate) fn parse_arith_expr(
             ),
         ));
     }
-    Ok(expr)
+    Ok(wrap_format(ctx, fmt, expr, span))
+}
+
+fn wrap_format(
+    ctx: &mut WordCtx<'_, '_>,
+    fmt: Option<ArithFormatSpec>,
+    expr: ArithId,
+    span: Span,
+) -> ArithId {
+    match fmt {
+        Some(spec) => ctx.unit.alloc_arith(
+            ArithExpr::Format {
+                base: spec.base,
+                no_radix: spec.no_radix,
+                sep_group: spec.sep_group,
+                expr,
+            },
+            span,
+        ),
+        None => expr,
+    }
 }
 
 /// Splits a `for (( init; cond; step ))` header into its three semicolon-separated clauses.
@@ -102,14 +153,19 @@ impl<'a> ArithParser<'a> {
         }
     }
 
-    /// Skips Zsh arithmetic output-base prefix `[#base]`, `[##base]`, or `[#]`.
-    fn skip_output_base_prefix(&mut self) {
+    /// Parses Zsh arithmetic output-base prefix `[#base]`, `[##base]`, `[#_]`, `[#16_4]`.
+    fn parse_output_base_prefix(&mut self) -> Option<ArithFormatSpec> {
         self.skip_ws();
         if self.starts_with(b"[#")
             && let Some(end) = find_matching_bracket(self.input, self.pos)
         {
-            self.pos = end + 1;
+            let inner = &self.input[self.pos + 2..end];
+            if let Some(spec) = parse_format_prefix_inner(inner) {
+                self.pos = end + 1;
+                return Some(spec);
+            }
         }
+        None
     }
 
     fn peek(&self) -> Option<u8> {
@@ -248,45 +304,47 @@ impl<'a> ArithParser<'a> {
     }
 
     fn peek_bin_op(&self) -> Option<(ArithBinOp, u8, usize, bool)> {
+        // Zsh default (NO_C_PRECEDENCES): `<<`/`>>` (11) > `&` (10) > `^` (9) > `|` (8) >
+        // `**` (7, right) > `*`/`/`/`%` (6) > `+`/`-` (5) > rel (4) > eq (3) > `&&` (2) > `||` (1).
         let rest = &self.input[self.pos..];
         if rest.starts_with(b"||") {
             Some((ArithBinOp::LogOr, 1, 2, false))
         } else if rest.starts_with(b"&&") {
             Some((ArithBinOp::LogAnd, 2, 2, false))
-        } else if rest.starts_with(b"|") && !rest.starts_with(b"|=") {
-            Some((ArithBinOp::BitOr, 3, 1, false))
-        } else if rest.starts_with(b"^") && !rest.starts_with(b"^=") {
-            Some((ArithBinOp::BitXor, 4, 1, false))
-        } else if rest.starts_with(b"&") && !rest.starts_with(b"&=") {
-            Some((ArithBinOp::BitAnd, 5, 1, false))
         } else if rest.starts_with(b"==") {
-            Some((ArithBinOp::Eq, 6, 2, false))
+            Some((ArithBinOp::Eq, 3, 2, false))
         } else if rest.starts_with(b"!=") {
-            Some((ArithBinOp::Ne, 6, 2, false))
+            Some((ArithBinOp::Ne, 3, 2, false))
         } else if rest.starts_with(b"<=") {
-            Some((ArithBinOp::Le, 7, 2, false))
+            Some((ArithBinOp::Le, 4, 2, false))
         } else if rest.starts_with(b">=") {
-            Some((ArithBinOp::Ge, 7, 2, false))
+            Some((ArithBinOp::Ge, 4, 2, false))
         } else if rest.starts_with(b"<<") && !rest.starts_with(b"<<=") {
-            Some((ArithBinOp::Shl, 8, 2, false))
+            Some((ArithBinOp::Shl, 11, 2, false))
         } else if rest.starts_with(b">>") && !rest.starts_with(b">>=") {
-            Some((ArithBinOp::Shr, 8, 2, false))
+            Some((ArithBinOp::Shr, 11, 2, false))
         } else if rest.starts_with(b"<") && !rest.starts_with(b"<<=") {
-            Some((ArithBinOp::Lt, 7, 1, false))
+            Some((ArithBinOp::Lt, 4, 1, false))
         } else if rest.starts_with(b">") && !rest.starts_with(b">>=") {
-            Some((ArithBinOp::Gt, 7, 1, false))
+            Some((ArithBinOp::Gt, 4, 1, false))
         } else if rest.starts_with(b"+") && !rest.starts_with(b"+=") && !rest.starts_with(b"++") {
-            Some((ArithBinOp::Add, 9, 1, false))
+            Some((ArithBinOp::Add, 5, 1, false))
         } else if rest.starts_with(b"-") && !rest.starts_with(b"-=") && !rest.starts_with(b"--") {
-            Some((ArithBinOp::Sub, 9, 1, false))
+            Some((ArithBinOp::Sub, 5, 1, false))
         } else if rest.starts_with(b"**") {
-            Some((ArithBinOp::Pow, 11, 2, true))
+            Some((ArithBinOp::Pow, 7, 2, true))
         } else if rest.starts_with(b"*") && !rest.starts_with(b"*=") {
-            Some((ArithBinOp::Mul, 10, 1, false))
+            Some((ArithBinOp::Mul, 6, 1, false))
         } else if rest.starts_with(b"/") && !rest.starts_with(b"/=") {
-            Some((ArithBinOp::Div, 10, 1, false))
+            Some((ArithBinOp::Div, 6, 1, false))
         } else if rest.starts_with(b"%") && !rest.starts_with(b"%=") {
-            Some((ArithBinOp::Rem, 10, 1, false))
+            Some((ArithBinOp::Rem, 6, 1, false))
+        } else if rest.starts_with(b"|") && !rest.starts_with(b"|=") {
+            Some((ArithBinOp::BitOr, 8, 1, false))
+        } else if rest.starts_with(b"^") && !rest.starts_with(b"^=") {
+            Some((ArithBinOp::BitXor, 9, 1, false))
+        } else if rest.starts_with(b"&") && !rest.starts_with(b"&=") {
+            Some((ArithBinOp::BitAnd, 10, 1, false))
         } else {
             None
         }
@@ -319,22 +377,28 @@ impl<'a> ArithParser<'a> {
                 let wid = ctx.unit.alloc_word(word, self.span);
                 return Ok(ctx.unit.alloc_arith(ArithExpr::Word(wid), self.span));
             }
-            if self.peek() == Some(b'\\') {
-                self.pos += 1;
-            }
-            let Some(ch) = self.peek() else {
-                return Err(Diagnostic::new(
-                    self.span,
-                    "expected character after '##' in arithmetic expression",
-                ));
+            let Some((code, consumed)) = decode_hash_hash_char(&self.input[self.pos..]) else {
+                return Err(Diagnostic::new(self.span, "character missing after ##"));
             };
-            self.pos += 1;
-            return Ok(ctx
-                .unit
-                .alloc_arith(ArithExpr::Int(i64::from(ch)), self.span));
+            self.pos += consumed;
+            return Ok(ctx.unit.alloc_arith(ArithExpr::Int(code), self.span));
         }
         if self.peek() == Some(b'#') {
             self.pos += 1;
+            let ident_start = self.pos;
+            if self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            {
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    self.pos += 1;
+                }
+                let sym = ctx.interner.intern(&self.input[ident_start..self.pos]);
+                return Ok(ctx.unit.alloc_arith(ArithExpr::CharCode(sym), self.span));
+            }
             let expr = self.parse_unary(ctx)?;
             return Ok(ctx.unit.alloc_arith(
                 ArithExpr::Unary {
@@ -428,13 +492,19 @@ impl<'a> ArithParser<'a> {
             self.skip_ws();
             if self.peek() == Some(b'(') {
                 self.pos += 1;
+                let mut call_args: SmallVec<[ArithId; 2]> = SmallVec::new();
                 self.skip_ws();
-                if self.peek() == Some(b')') {
-                    self.pos += 1;
-                    return Ok(ctx.unit.alloc_arith(ArithExpr::Var(sym), self.span));
+                if self.peek() != Some(b')') {
+                    loop {
+                        call_args.push(self.parse_assign(ctx)?);
+                        self.skip_ws();
+                        if self.peek() == Some(b',') {
+                            self.pos += 1;
+                            continue;
+                        }
+                        break;
+                    }
                 }
-                let args = self.parse_comma(ctx)?;
-                self.skip_ws();
                 if self.peek() != Some(b')') {
                     return Err(Diagnostic::new(
                         self.span,
@@ -442,7 +512,13 @@ impl<'a> ArithParser<'a> {
                     ));
                 }
                 self.pos += 1;
-                return Ok(args);
+                return Ok(ctx.unit.alloc_arith(
+                    ArithExpr::Call {
+                        name: sym,
+                        args: call_args,
+                    },
+                    self.span,
+                ));
             }
             if self.peek() == Some(b'[') {
                 let lb = self.pos;
@@ -509,6 +585,24 @@ impl<'a> ArithParser<'a> {
 
     fn parse_number(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
         let start = self.pos;
+        if self.starts_with(b"0b") || self.starts_with(b"0B") {
+            self.pos += 2;
+            let digits_start = self.pos;
+            while self
+                .input
+                .get(self.pos)
+                .is_some_and(|&c| matches!(c, b'0' | b'1' | b'_'))
+            {
+                self.pos += 1;
+            }
+            if self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return Err(Diagnostic::new(self.span, "invalid binary integer literal"));
+            }
+            let cleaned = strip_underscores(&self.input[digits_start..self.pos]);
+            let val = i64::from_str_radix(&cleaned, 2)
+                .map_err(|_| Diagnostic::new(self.span, "invalid binary integer literal"))?;
+            return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
+        }
         if self.starts_with(b"0x") || self.starts_with(b"0X") {
             self.pos += 2;
             let digits_start = self.pos;
@@ -596,9 +690,10 @@ impl<'a> ArithParser<'a> {
             return Ok(ctx.unit.alloc_arith(ArithExpr::Float(val), self.span));
         }
         if cleaned.len() > 1 && cleaned.starts_with('0') {
-            let val = i64::from_str_radix(&cleaned[1..], 8)
-                .map_err(|_| Diagnostic::new(self.span, "invalid octal integer literal"))?;
-            return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
+            return Ok(ctx.unit.alloc_arith(
+                ArithExpr::LeadingZeroInt(strip_underscores_bytes(&self.input[start..self.pos])),
+                self.span,
+            ));
         }
         let val: i64 = cleaned
             .parse()
@@ -607,77 +702,7 @@ impl<'a> ArithParser<'a> {
     }
 
     fn scan_embedded_word(&mut self) {
-        if self.starts_with(b"${") {
-            if let Some(end) = find_matching_brace(self.input, self.pos + 1) {
-                self.pos = end + 1;
-            } else {
-                self.pos = self.input.len();
-            }
-        } else if self.starts_with(b"$((") {
-            if let Some(end) = find_arith_end(self.input, self.pos + 3) {
-                self.pos = end + 2;
-            } else {
-                self.pos = self.input.len();
-            }
-        } else if self.starts_with(b"$(") {
-            if let Some(end) = find_matching_paren_shell(self.input, self.pos + 1) {
-                self.pos = end + 1;
-            } else {
-                self.pos = self.input.len();
-            }
-        } else if self.starts_with(b"$'") {
-            self.pos = skip_ansi_c_quoted(self.input, self.pos).unwrap_or(self.input.len());
-        } else if self.peek() == Some(b'$') {
-            self.pos += 1;
-            let mut p = self.pos;
-            let mut saw_hash = false;
-            while let Some(&ch) = self.input.get(p) {
-                match ch {
-                    b'+' => p += 1,
-                    b'=' | b'~' | b'^' => {
-                        p += 1;
-                        if self.input.get(p) == Some(&ch) {
-                            p += 1;
-                        }
-                    }
-                    b'#' => {
-                        saw_hash = true;
-                        p += 1;
-                    }
-                    _ => break,
-                }
-            }
-            if self
-                .input
-                .get(p)
-                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
-            {
-                self.pos = p;
-                while self
-                    .peek()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-                {
-                    self.pos += 1;
-                }
-                while self.peek() == Some(b'[')
-                    && let Some(rb) = find_matching_bracket(self.input, self.pos)
-                {
-                    self.pos = rb + 1;
-                }
-            } else if saw_hash && matches!(self.input.get(p), Some(b'*' | b'@')) {
-                self.pos = p + 1;
-            } else if self.peek().is_some_and(|c| {
-                matches!(c, b'?' | b'$' | b'!' | b'#' | b'@' | b'*' | b'-') || c.is_ascii_digit()
-            }) {
-                self.pos += 1;
-            }
-        } else if self.peek() == Some(b'\'') {
-            self.pos = skip_single_quoted(self.input, self.pos).unwrap_or(self.input.len());
-        } else if self.peek() == Some(b'"') {
-            self.pos = skip_double_quoted(self.input, self.pos).unwrap_or(self.input.len());
-        } else if self.peek() == Some(b'`') {
-            self.pos = skip_backtick(self.input, self.pos).unwrap_or(self.input.len());
-        }
+        self.pos = scan_embedded_word_pos(self.input, self.pos);
     }
 }
 
@@ -694,27 +719,4 @@ fn extract_lvalue(
             "arithmetic assignment or increment requires a variable lvalue",
         )),
     }
-}
-
-fn has_exact_only_sub_flag_prefix(raw: &[u8]) -> bool {
-    if raw.first() != Some(&b'(') {
-        return false;
-    }
-    let Some(close) = raw[1..].iter().position(|&b| b == b')').map(|i| i + 1) else {
-        return false;
-    };
-    let flags = &raw[1..close];
-    !flags.is_empty()
-        && flags
-            .iter()
-            .all(|&b| matches!(b, b'e' | b'w' | b'f' | b'p'))
-}
-
-fn strip_underscores(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .copied()
-        .filter(|&b| b != b'_')
-        .map(char::from)
-        .collect()
 }

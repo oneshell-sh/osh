@@ -84,6 +84,8 @@ pub enum BraceExpr {
         end: char,
         step: Option<i64>,
     },
+    /// Zsh `BRACE_CCL` character-class brace expansion (`{za-q521}`, `{$'\0'-$'\5'}`).
+    Ccl(WordId),
 }
 
 /// Syntax form of a command substitution.
@@ -445,6 +447,26 @@ pub enum ArithExpr {
         var: Symbol,
         index: Option<ArithId>,
     },
+    /// Zsh math function call (`atan(1.0)`, `atan(3, 2)`, `rand48()`).
+    Call {
+        name: Symbol,
+        args: SmallVec<[ArithId; 2]>,
+    },
+    /// Zsh `#var` character codepoint of the first character of `$var`.
+    CharCode(Symbol),
+    /// Leading-zero integer literal (`077`, `09`) resolved dynamically per `OCTAL_ZEROES`.
+    LeadingZeroInt(SmallBytes),
+    /// Zsh `[#base]` / `[##base]` / `[#base_group]` output formatting wrapper.
+    Format {
+        base: Option<u8>,
+        no_radix: bool,
+        sep_group: Option<u8>,
+        expr: ArithId,
+    },
+    /// Deferred runtime math syntax error (Zsh returns status 1 at evaluation time).
+    Error(SmallBytes),
+    /// Raw arithmetic expression requiring word expansion before runtime math parsing.
+    Dynamic(WordId),
 }
 
 /// Unary arithmetic operator.

@@ -436,6 +436,7 @@ impl Verifier<'_> {
                 Ok(())
             }
             WordPart::Brace(BraceExpr::Alternation(words)) => self.words(words),
+            WordPart::Brace(BraceExpr::Ccl(w)) => self.word(*w),
             WordPart::Brace(_) => Ok(()),
             WordPart::Param(param) => self.param(param),
             WordPart::CmdSubst { body, .. } | WordPart::ProcSubst { body, .. } => self.stmt(*body),
@@ -537,11 +538,23 @@ impl Verifier<'_> {
         self.ariths[idx] = State::Visiting;
 
         match &self.unit.ariths[idx].0 {
-            ArithExpr::Int(_) | ArithExpr::Float(_) | ArithExpr::Var(_) => {}
-            ArithExpr::Subscript { index, .. } | ArithExpr::Unary { expr: index, .. } => {
+            ArithExpr::Int(_)
+            | ArithExpr::Float(_)
+            | ArithExpr::Var(_)
+            | ArithExpr::CharCode(_)
+            | ArithExpr::LeadingZeroInt(_)
+            | ArithExpr::Error(_) => {}
+            ArithExpr::Subscript { index, .. }
+            | ArithExpr::Unary { expr: index, .. }
+            | ArithExpr::Format { expr: index, .. } => {
                 self.arith(*index)?;
             }
-            ArithExpr::Word(w) => self.word(*w)?,
+            ArithExpr::Word(w) | ArithExpr::Dynamic(w) => self.word(*w)?,
+            ArithExpr::Call { args, .. } => {
+                for &a in args {
+                    self.arith(a)?;
+                }
+            }
             ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
                 self.arith(*lhs)?;
                 self.arith(*rhs)?;

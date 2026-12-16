@@ -1,5 +1,6 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
+pub(crate) mod mathfunc;
 pub(crate) mod parse;
 mod str_eval;
 
@@ -8,8 +9,13 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUn
 use osh_state::Value;
 use osh_sys::OsWorld;
 
+pub use crate::arith::mathfunc::eval_math_func;
+use crate::arith::mathfunc::{format_zsh_arith_float, format_zsh_arith_int};
+use crate::arith::parse::{
+    SubscriptLoc, eval_subscript_loc, read_char_code_var, read_subscript_arith,
+    read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
+};
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
-use crate::arith::parse::{read_subscript_arith, read_var_arith, write_arith_target};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::traits::BuiltinDispatcher;
@@ -20,16 +26,34 @@ use crate::vm::ExecCtx;
 pub enum ArithVal {
     Int(i64),
     Float(f64),
+    FormattedInt {
+        value: i64,
+        base: u8,
+        no_radix: bool,
+        sep_group: u8,
+        c_bases: bool,
+    },
+    FormattedFloat {
+        value: f64,
+        sep_group: u8,
+    },
 }
 
 impl ArithVal {
+    /// Returns `true` when this value is floating-point.
+    #[inline]
+    #[must_use]
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Float(_) | Self::FormattedFloat { .. })
+    }
+
     /// Returns `true` when the value is non-zero.
     #[inline]
     #[must_use]
     pub fn is_truthy(self) -> bool {
         match self {
-            Self::Int(n) => n != 0,
-            Self::Float(f) => f != 0.0,
+            Self::Int(n) | Self::FormattedInt { value: n, .. } => n != 0,
+            Self::Float(f) | Self::FormattedFloat { value: f, .. } => f != 0.0,
         }
     }
 
@@ -38,8 +62,8 @@ impl ArithVal {
     #[must_use]
     pub const fn to_int(self) -> i64 {
         match self {
-            Self::Int(n) => n,
-            Self::Float(f) => f as i64,
+            Self::Int(n) | Self::FormattedInt { value: n, .. } => n,
+            Self::Float(f) | Self::FormattedFloat { value: f, .. } => f as i64,
         }
     }
 
@@ -48,8 +72,8 @@ impl ArithVal {
     #[must_use]
     pub const fn to_float(self) -> f64 {
         match self {
-            Self::Int(n) => n as f64,
-            Self::Float(f) => f,
+            Self::Int(n) | Self::FormattedInt { value: n, .. } => n as f64,
+            Self::Float(f) | Self::FormattedFloat { value: f, .. } => f,
         }
     }
 
@@ -58,8 +82,8 @@ impl ArithVal {
     #[must_use]
     pub const fn to_value(self) -> Value {
         match self {
-            Self::Int(n) => Value::Integer(n),
-            Self::Float(f) => Value::Float(f),
+            Self::Int(n) | Self::FormattedInt { value: n, .. } => Value::Integer(n),
+            Self::Float(f) | Self::FormattedFloat { value: f, .. } => Value::Float(f),
         }
     }
 
@@ -68,13 +92,15 @@ impl ArithVal {
     pub fn to_small_bytes(self) -> SmallBytes {
         match self {
             Self::Int(n) => SmallBytes::from(n.to_string()),
-            Self::Float(f) => {
-                if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e15 {
-                    SmallBytes::from(format!("{f:.1}"))
-                } else {
-                    SmallBytes::from(format!("{f}"))
-                }
-            }
+            Self::Float(f) => format_zsh_arith_float(f, 0),
+            Self::FormattedInt {
+                value,
+                base,
+                no_radix,
+                sep_group,
+                c_bases,
+            } => format_zsh_arith_int(value, base, no_radix, sep_group, c_bases),
+            Self::FormattedFloat { value, sep_group } => format_zsh_arith_float(value, sep_group),
         }
     }
 }
@@ -84,26 +110,95 @@ impl ArithVal {
 /// # Errors
 ///
 /// Returns [`VmError`] on division/remainder by zero, overflow, invalid bitwise float use,
-/// readonly variable assignment, or invalid HIR handle.
+/// readonly variable assignment, unknown math function, or invalid HIR handle.
 pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let expr = &unit
+    let expr = unit
         .arith(id)
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?
-        .0;
+        .0
+        .clone();
+    let force_float = ctx.state.get_zsh_option("forcefloat").unwrap_or(false);
 
-    match *expr {
-        ArithExpr::Int(n) => Ok(ArithVal::Int(n)),
+    match expr {
+        ArithExpr::Int(n) => Ok(if force_float {
+            ArithVal::Float(n as f64)
+        } else {
+            ArithVal::Int(n)
+        }),
         ArithExpr::Float(f) => Ok(ArithVal::Float(f)),
-        ArithExpr::Var(sym) => read_var_arith(ctx, sym, 0),
-        ArithExpr::Subscript { var, index } => read_subscript_arith(ctx, unit, var, index),
+        ArithExpr::Var(sym) => {
+            let v = read_var_arith(ctx, sym, 0)?;
+            Ok(if force_float {
+                ArithVal::Float(v.to_float())
+            } else {
+                v
+            })
+        }
+        ArithExpr::Subscript { var, index } => {
+            let v = read_subscript_arith(ctx, unit, var, index)?;
+            Ok(if force_float {
+                ArithVal::Float(v.to_float())
+            } else {
+                v
+            })
+        }
         ArithExpr::Word(word_id) => {
             let expanded = expand_word_scalar(ctx, unit, word_id)?;
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
+        ArithExpr::Dynamic(word_id) => {
+            let expanded = expand_word_scalar(ctx, unit, word_id)?;
+            str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
+        }
+        ArithExpr::LeadingZeroInt(raw) => {
+            let s = std::str::from_utf8(raw.as_bytes()).unwrap_or("0");
+            let val = if ctx.state.get_zsh_option("octalzeroes").unwrap_or(false) {
+                i64::from_str_radix(&s[1..], 8)
+                    .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
+            } else {
+                s.parse::<i64>()
+                    .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
+            };
+            Ok(if force_float {
+                ArithVal::Float(val as f64)
+            } else {
+                ArithVal::Int(val)
+            })
+        }
+        ArithExpr::CharCode(sym) => Ok(ArithVal::Int(read_char_code_var(ctx, sym))),
+        ArithExpr::Format {
+            base,
+            no_radix,
+            sep_group,
+            expr: inner,
+        } => {
+            let v = eval_arith(ctx, unit, inner)?;
+            let c_bases = ctx.state.get_zsh_option("cbases").unwrap_or(false);
+            let group = sep_group.unwrap_or(0);
+            if v.is_float() {
+                Ok(ArithVal::FormattedFloat {
+                    value: v.to_float(),
+                    sep_group: group,
+                })
+            } else {
+                Ok(ArithVal::FormattedInt {
+                    value: v.to_int(),
+                    base: base.unwrap_or(10),
+                    no_radix,
+                    sep_group: group,
+                    c_bases,
+                })
+            }
+        }
+        ArithExpr::Error(msg) => Err(VmError::Runtime(format!(
+            "bad math expression: {}",
+            String::from_utf8_lossy(msg.as_bytes())
+        ))),
+        ArithExpr::Call { name, args } => eval_math_call(ctx, unit, name, &args),
         ArithExpr::Unary { op, expr } => eval_unary(ctx, unit, op, expr),
         ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, op, lhs, rhs),
         ArithExpr::Assign {
@@ -134,6 +229,31 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    name: Symbol,
+    arg_ids: &[ArithId],
+) -> Result<ArithVal, VmError> {
+    let fn_name = ctx.state.interner.try_resolve(name).unwrap_or(b"").to_vec();
+    if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
+        return Err(VmError::Runtime(format!(
+            "unknown function: {}",
+            String::from_utf8_lossy(&fn_name)
+        )));
+    }
+    let mut vals = Vec::with_capacity(arg_ids.len());
+    for &aid in arg_ids {
+        vals.push(eval_arith(ctx, unit, aid)?);
+    }
+    if fn_name.as_slice() == b"rand48" {
+        let r = f64::from(ctx.vm.next_random()) / 32768.0
+            + f64::from(ctx.vm.next_random()) / (32768.0 * 32768.0);
+        return Ok(ArithVal::Float(r));
+    }
+    eval_math_func(&fn_name, &vals)
+}
+
 fn eval_unary<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -143,16 +263,20 @@ fn eval_unary<W: OsWorld, B: BuiltinDispatcher<W>>(
     let v = eval_arith(ctx, unit, expr)?;
     match op {
         ArithUnaryOp::Plus => Ok(v),
-        ArithUnaryOp::Neg => Ok(match v {
-            ArithVal::Int(n) => ArithVal::Int(n.wrapping_neg()),
-            ArithVal::Float(f) => ArithVal::Float(-f),
+        ArithUnaryOp::Neg => Ok(if v.is_float() {
+            ArithVal::Float(-v.to_float())
+        } else {
+            ArithVal::Int(v.to_int().wrapping_neg())
         }),
-        ArithUnaryOp::BitNot => match v {
-            ArithVal::Int(n) => Ok(ArithVal::Int(!n)),
-            ArithVal::Float(_) => Err(VmError::Runtime(
-                "bitwise complement requires integer operand".to_owned(),
-            )),
-        },
+        ArithUnaryOp::BitNot => {
+            if v.is_float() {
+                Err(VmError::Runtime(
+                    "bitwise complement requires integer operand".to_owned(),
+                ))
+            } else {
+                Ok(ArithVal::Int(!v.to_int()))
+            }
+        }
         ArithUnaryOp::LogNot => Ok(ArithVal::Int(i64::from(!v.is_truthy()))),
     }
 }
@@ -190,27 +314,15 @@ fn eval_binary<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 fn apply_binary_op(op: ArithBinOp, lhs: ArithVal, rhs: ArithVal) -> Result<ArithVal, VmError> {
-    if matches!(lhs, ArithVal::Float(_)) || matches!(rhs, ArithVal::Float(_)) {
+    if lhs.is_float() || rhs.is_float() {
         let a = lhs.to_float();
         let b = rhs.to_float();
         return match op {
             ArithBinOp::Add => Ok(ArithVal::Float(a + b)),
             ArithBinOp::Sub => Ok(ArithVal::Float(a - b)),
             ArithBinOp::Mul => Ok(ArithVal::Float(a * b)),
-            ArithBinOp::Div => {
-                if b == 0.0 {
-                    Err(VmError::Runtime("division by zero".to_owned()))
-                } else {
-                    Ok(ArithVal::Float(a / b))
-                }
-            }
-            ArithBinOp::Rem => {
-                if b == 0.0 {
-                    Err(VmError::Runtime("division by zero".to_owned()))
-                } else {
-                    Ok(ArithVal::Float(a % b))
-                }
-            }
+            ArithBinOp::Div => Ok(ArithVal::Float(a / b)),
+            ArithBinOp::Rem => Ok(ArithVal::Float(a % b)),
             ArithBinOp::Pow => Ok(ArithVal::Float(a.powf(b))),
             ArithBinOp::Eq => Ok(ArithVal::Int(i64::from(a == b))),
             ArithBinOp::Ne => Ok(ArithVal::Int(i64::from(a != b))),
@@ -284,12 +396,16 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     index: Option<ArithId>,
     value_id: ArithId,
 ) -> Result<ArithVal, VmError> {
+    let loc: Option<SubscriptLoc> = match index {
+        Some(idx_id) => Some(eval_subscript_loc(ctx, unit, target, idx_id)?),
+        None => None,
+    };
     let rhs = eval_arith(ctx, unit, value_id)?;
     let result = match op {
         ArithAssignOp::Assign => rhs,
         other => {
-            let cur = match index {
-                Some(idx_id) => read_subscript_arith(ctx, unit, target, idx_id)?,
+            let cur = match &loc {
+                Some(l) => read_subscript_at_loc(ctx, target, l)?,
                 None => read_var_arith(ctx, target, 0)?,
             };
             let bin = match other {
@@ -308,7 +424,10 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             apply_binary_op(bin, cur, rhs)?
         }
     };
-    write_arith_target(ctx, unit, target, index, result)
+    match loc {
+        Some(l) => write_arith_target_at_loc(ctx, target, l, result),
+        None => write_arith_target(ctx, unit, target, None, result),
+    }
 }
 
 fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -319,15 +438,23 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
     delta: i64,
     is_pre: bool,
 ) -> Result<ArithVal, VmError> {
-    let cur = match index {
-        Some(idx_id) => read_subscript_arith(ctx, unit, var, idx_id)?,
+    let loc: Option<SubscriptLoc> = match index {
+        Some(idx_id) => Some(eval_subscript_loc(ctx, unit, var, idx_id)?),
+        None => None,
+    };
+    let cur = match &loc {
+        Some(l) => read_subscript_at_loc(ctx, var, l)?,
         None => read_var_arith(ctx, var, 0)?,
     };
-    let next = match cur {
-        ArithVal::Int(n) => ArithVal::Int(n.wrapping_add(delta)),
-        ArithVal::Float(f) => ArithVal::Float(f + delta as f64),
+    let next = if cur.is_float() {
+        ArithVal::Float(cur.to_float() + delta as f64)
+    } else {
+        ArithVal::Int(cur.to_int().wrapping_add(delta))
     };
-    let stored = write_arith_target(ctx, unit, var, index, next)?;
+    let stored = match loc {
+        Some(l) => write_arith_target_at_loc(ctx, var, l, next)?,
+        None => write_arith_target(ctx, unit, var, None, next)?,
+    };
     Ok(if is_pre { stored } else { cur })
 }
 
@@ -343,173 +470,4 @@ fn int_pow_wrapping(mut base: i64, mut exp: u64) -> i64 {
         }
     }
     acc
-}
-
-/// Evaluates a standard Zsh `zsh/mathfunc` function (`abs`, `int`, `float`, `sqrt`, `sin`,
-/// `cos`, `tan`, `log`, `log10`, `exp`, `floor`, `ceil`, `rint`, and common two-argument
-/// companions) inside `(( ... ))` / `$(( ... ))`.
-///
-/// # Errors
-///
-/// Returns [`VmError::Runtime`] if the function name is unknown, argument count mismatches,
-/// or a domain error occurs (e.g. `sqrt` of a negative number or `log` of a non-positive value).
-pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmError> {
-    let expect_arity = |expected: usize| -> Result<(), VmError> {
-        if args.len() != expected {
-            return Err(VmError::Runtime(format!(
-                "math function `{}` expects {expected} argument(s), got {}",
-                String::from_utf8_lossy(name),
-                args.len()
-            )));
-        }
-        Ok(())
-    };
-
-    match name {
-        b"abs" => {
-            expect_arity(1)?;
-            Ok(match args[0] {
-                ArithVal::Int(n) => ArithVal::Int(n.wrapping_abs()),
-                ArithVal::Float(f) => ArithVal::Float(f.abs()),
-            })
-        }
-        b"fabs" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().abs()))
-        }
-        b"int" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Int(args[0].to_int()))
-        }
-        b"float" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float()))
-        }
-        b"sqrt" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if x < 0.0 {
-                return Err(VmError::Runtime("math: sqrt domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.sqrt()))
-        }
-        b"cbrt" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().cbrt()))
-        }
-        b"sin" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().sin()))
-        }
-        b"cos" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().cos()))
-        }
-        b"tan" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().tan()))
-        }
-        b"asin" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if !(-1.0..=1.0).contains(&x) {
-                return Err(VmError::Runtime("math: asin domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.asin()))
-        }
-        b"acos" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if !(-1.0..=1.0).contains(&x) {
-                return Err(VmError::Runtime("math: acos domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.acos()))
-        }
-        b"atan" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().atan()))
-        }
-        b"sinh" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().sinh()))
-        }
-        b"cosh" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().cosh()))
-        }
-        b"tanh" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().tanh()))
-        }
-        b"log" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if x <= 0.0 {
-                return Err(VmError::Runtime("math: log domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.ln()))
-        }
-        b"log10" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if x <= 0.0 {
-                return Err(VmError::Runtime("math: log10 domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.log10()))
-        }
-        b"log2" => {
-            expect_arity(1)?;
-            let x = args[0].to_float();
-            if x <= 0.0 {
-                return Err(VmError::Runtime("math: log2 domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.log2()))
-        }
-        b"exp" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().exp()))
-        }
-        b"floor" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().floor()))
-        }
-        b"ceil" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().ceil()))
-        }
-        b"rint" => {
-            expect_arity(1)?;
-            Ok(ArithVal::Float(args[0].to_float().round_ties_even()))
-        }
-        b"atan2" => {
-            expect_arity(2)?;
-            Ok(ArithVal::Float(
-                args[0].to_float().atan2(args[1].to_float()),
-            ))
-        }
-        b"hypot" => {
-            expect_arity(2)?;
-            Ok(ArithVal::Float(
-                args[0].to_float().hypot(args[1].to_float()),
-            ))
-        }
-        b"fmod" => {
-            expect_arity(2)?;
-            let b = args[1].to_float();
-            if b == 0.0 {
-                return Err(VmError::Runtime("division by zero".to_owned()));
-            }
-            Ok(ArithVal::Float(args[0].to_float() % b))
-        }
-        b"copysign" => {
-            expect_arity(2)?;
-            Ok(ArithVal::Float(
-                args[0].to_float().copysign(args[1].to_float()),
-            ))
-        }
-        _ => Err(VmError::Runtime(format!(
-            "unknown math function: {}",
-            String::from_utf8_lossy(name)
-        ))),
-    }
 }

@@ -8,6 +8,24 @@ use crate::error::VmError;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
+/// Evaluates an arbitrary Zsh arithmetic expression string strictly, returning `Err` on syntax error.
+pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+    depth: u8,
+) -> Result<ArithVal, VmError> {
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(ArithVal::Int(0));
+    }
+    match eval_arith_str(ctx, raw, depth)? {
+        Some(v) => Ok(v),
+        None => Err(VmError::Runtime(format!(
+            "bad math expression: {}",
+            String::from_utf8_lossy(raw)
+        ))),
+    }
+}
+
 /// Evaluates an arbitrary Zsh arithmetic expression string (operators, parens, vars, math funcs).
 /// Returns `Ok(None)` when the string is not syntactically an arithmetic expression.
 pub(super) fn eval_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -312,9 +330,10 @@ impl<'a> StrArithParser<'a> {
             Some(b'-') => {
                 self.pos += 1;
                 let v = self.parse_unary(ctx)?;
-                Ok(match v {
-                    ArithVal::Int(n) => ArithVal::Int(n.wrapping_neg()),
-                    ArithVal::Float(f) => ArithVal::Float(-f),
+                Ok(if v.is_float() {
+                    ArithVal::Float(-v.to_float())
+                } else {
+                    ArithVal::Int(v.to_int().wrapping_neg())
                 })
             }
             Some(b'!') => {
@@ -362,7 +381,12 @@ impl<'a> StrArithParser<'a> {
                 }
                 self.pos += 1;
             }
-            return Ok(parse_zsh_number(&self.raw[start..self.pos]).unwrap_or(ArithVal::Int(0)));
+            let num = parse_zsh_number(&self.raw[start..self.pos]).unwrap_or(ArithVal::Int(0));
+            return Ok(if ctx.state.get_zsh_option("forcefloat").unwrap_or(false) {
+                ArithVal::Float(num.to_float())
+            } else {
+                num
+            });
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = self.pos;
@@ -382,7 +406,16 @@ impl<'a> StrArithParser<'a> {
                         }
                     }
                 }
-                let _ = self.eat(b")");
+                if !self.eat(b")") {
+                    self.syntax_err = true;
+                    return Ok(ArithVal::Int(0));
+                }
+                if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
+                    return Err(VmError::Runtime(format!(
+                        "unknown function: {}",
+                        String::from_utf8_lossy(ident)
+                    )));
+                }
                 return eval_math_func(ident, &args);
             }
             return coerce_scalar_to_arith(ctx, ident, self.depth + 1);
@@ -425,13 +458,8 @@ fn mul_vals(a: ArithVal, b: ArithVal) -> ArithVal {
 }
 
 fn div_vals(a: ArithVal, b: ArithVal) -> Result<ArithVal, VmError> {
-    if matches!(a, ArithVal::Float(_)) || matches!(b, ArithVal::Float(_)) {
-        let bv = b.to_float();
-        if bv == 0.0 {
-            Err(VmError::Runtime("division by zero".to_owned()))
-        } else {
-            Ok(ArithVal::Float(a.to_float() / bv))
-        }
+    if a.is_float() || b.is_float() {
+        Ok(ArithVal::Float(a.to_float() / b.to_float()))
     } else {
         let bv = b.to_int();
         if bv == 0 {
@@ -443,13 +471,8 @@ fn div_vals(a: ArithVal, b: ArithVal) -> Result<ArithVal, VmError> {
 }
 
 fn rem_vals(a: ArithVal, b: ArithVal) -> Result<ArithVal, VmError> {
-    if matches!(a, ArithVal::Float(_)) || matches!(b, ArithVal::Float(_)) {
-        let bv = b.to_float();
-        if bv == 0.0 {
-            Err(VmError::Runtime("division by zero".to_owned()))
-        } else {
-            Ok(ArithVal::Float(a.to_float() % bv))
-        }
+    if a.is_float() || b.is_float() {
+        Ok(ArithVal::Float(a.to_float() % b.to_float()))
     } else {
         let bv = b.to_int();
         if bv == 0 {

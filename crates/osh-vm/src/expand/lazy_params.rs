@@ -277,8 +277,10 @@ pub(super) fn resolve_named<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
         };
         let meta = Some((val.clone(), slot.flags));
+        let c_bases = ctx.state.get_zsh_option("cbases").unwrap_or(false);
+        let octal_zeroes = ctx.state.get_zsh_option("octalzeroes").unwrap_or(false);
         return Ok(ResolvedTarget {
-            val: value_to_param_val_with_flags(val, slot.flags),
+            val: value_to_param_val_with_flags(val, slot.flags, c_bases, octal_zeroes),
             type_meta: meta,
             sym: Some(sym),
         });
@@ -692,51 +694,21 @@ fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Bit shift inside `VarFlags` storing Zsh integer output radix (`2..=36`, `0` = base 10).
-const INT_BASE_SHIFT: u32 = 16;
-const INT_BASE_MASK: u32 = 0x3f << INT_BASE_SHIFT;
-
-fn decode_int_base(flags: VarFlags) -> Option<u8> {
-    let base = ((flags.bits() & INT_BASE_MASK) >> INT_BASE_SHIFT) as u8;
-    ((2..=36).contains(&base) && base != 10).then_some(base)
-}
-
-fn format_int_radix(n: i64, base: u8) -> SmallBytes {
-    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut mag = n.unsigned_abs();
-    let b = u64::from(base);
-    let mut rev = Vec::with_capacity(64);
-    if mag == 0 {
-        rev.push(b'0');
-    } else {
-        while mag > 0 {
-            rev.push(DIGITS[(mag % b) as usize]);
-            mag /= b;
-        }
-    }
-    let mut out = Vec::with_capacity(rev.len() + 5);
-    if n < 0 {
-        out.push(b'-');
-    }
-    out.extend_from_slice(base.to_string().as_bytes());
-    out.push(b'#');
-    for &ch in rev.iter().rev() {
-        out.push(ch);
-    }
-    SmallBytes::from(out)
-}
-
-fn value_to_param_val_with_flags(val: Value, flags: VarFlags) -> ParamVal {
+fn value_to_param_val_with_flags(
+    val: Value,
+    flags: VarFlags,
+    c_bases: bool,
+    octal_zeroes: bool,
+) -> ParamVal {
     match val {
         Value::Scalar(s) => ParamVal::Scalar(s),
-        Value::Integer(n) => {
-            if let Some(base) = decode_int_base(flags) {
-                ParamVal::Scalar(format_int_radix(n, base))
-            } else {
-                ParamVal::Scalar(SmallBytes::from(n.to_string()))
-            }
-        }
-        Value::Float(f) => ParamVal::Scalar(SmallBytes::from(format!("{f}"))),
+        Value::Integer(n) => ParamVal::Scalar(crate::arith::mathfunc::format_var_int(
+            n,
+            flags,
+            c_bases,
+            octal_zeroes,
+        )),
+        Value::Float(f) => ParamVal::Scalar(crate::arith::mathfunc::format_var_float(f, flags)),
         Value::DenseArray(v) => ParamVal::Array(v),
         Value::SparseArray(m) => ParamVal::Array(m.into_values().collect()),
         Value::AssocArray(m) => {
