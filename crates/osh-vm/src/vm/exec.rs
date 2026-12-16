@@ -103,6 +103,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     // 1. Expand argv words left-to-right, honoring Zsh `noglob`/`nocorrect` precommand modifiers
     //    and suppressing pathname globbing on `=` args of declaration builtins when `GLOB_ASSIGN`
     //    is off (Zsh default).
+    ctx.vm.cmd_subst_ran = false;
     let dialect = ctx.state.policy.dialect;
     let mut suppress_all_glob = false;
     let mut decl_suppress_assign_glob = false;
@@ -157,8 +158,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let restore_res = saved.restore(ctx.world);
         assign_res?;
         restore_res?;
-        ctx.state.last_status = ExitStatus::SUCCESS;
-        return Ok(SimpleOutcome::Done(ExitStatus::SUCCESS));
+        if !ctx.vm.cmd_subst_ran {
+            ctx.state.last_status = ExitStatus::SUCCESS;
+        }
+        return Ok(SimpleOutcome::Done(ctx.state.last_status));
     }
 
     // Track `$_` last argument without per-command interner lookup or Arc<Policy> clone.

@@ -318,6 +318,17 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     match loc {
         SubscriptLoc::Assoc(k) => container.set_assoc(k, coerced.to_small_bytes()),
         SubscriptLoc::Index(idx) => {
+            if idx == 0 && policy.array_base == osh_core::ArrayBase::OneBased {
+                let name = ctx
+                    .state
+                    .interner
+                    .try_resolve(target)
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                return Err(VmError::Runtime(format!(
+                    "{name}: assignment to invalid subscript range"
+                )));
+            }
             container.set_indexed(idx, policy.array_base, coerced.to_small_bytes());
         }
     }
@@ -433,6 +444,17 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             _ => {
                 let idx = eval_arith(ctx, unit, idx_id)?.to_int();
+                if idx == 0 && policy.array_base == osh_core::ArrayBase::OneBased {
+                    let name = ctx
+                        .state
+                        .interner
+                        .try_resolve(target)
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    return Err(VmError::Runtime(format!(
+                        "{name}: assignment to invalid subscript range"
+                    )));
+                }
                 container.set_indexed(idx, policy.array_base, coerced.to_small_bytes());
             }
         }

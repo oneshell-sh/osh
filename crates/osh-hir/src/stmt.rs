@@ -16,6 +16,10 @@ pub struct HirUnit {
     pub conds: Vec<(CondExpr, Span)>,
     /// Optional additional loop variables for Zsh multi-variable `for k v ... in ...` statements.
     pub for_extra_vars: Vec<(StmtId, SmallVec<[Symbol; 2]>)>,
+    /// Optional C-precedence alternate arithmetic roots for Zsh `C_PRECEDENCES` runtime option.
+    pub arith_c_prec: Vec<(ArithId, ArithId)>,
+    /// Optional original source bytes for `LINENO` / `ZSH_DEBUG_CMD` / diagnostics.
+    pub source: Option<std::sync::Arc<[u8]>>,
 }
 
 impl HirUnit {
@@ -33,7 +37,30 @@ impl HirUnit {
             ariths: Vec::new(),
             conds: Vec::new(),
             for_extra_vars: Vec::new(),
+            arith_c_prec: Vec::new(),
+            source: None,
         }
+    }
+
+    /// Returns the alternate C-precedence arithmetic root for `id`, if one was recorded.
+    #[inline]
+    #[must_use]
+    pub fn c_prec_arith_for(&self, id: ArithId) -> Option<ArithId> {
+        for &(zsh_id, c_id) in &self.arith_c_prec {
+            if zsh_id == id {
+                return Some(c_id);
+            }
+        }
+        None
+    }
+
+    /// Computes the 1-based line number for a byte offset inside `self.source`, if available.
+    #[must_use]
+    pub fn line_at_offset(&self, offset: u32) -> Option<u32> {
+        let src = self.source.as_deref()?;
+        let end = (offset as usize).min(src.len());
+        let newlines = src[..end].iter().filter(|&&b| b == b'\n').count();
+        Some(newlines as u32 + 1)
     }
 
     /// Returns any extra loop variable symbols registered for a multi-variable `ForIn` statement.

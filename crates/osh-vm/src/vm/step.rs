@@ -163,6 +163,20 @@ impl ShellVm {
                             None
                         };
                         state.push_function_frame(func_name, func_dialect, args);
+                        if func_dialect != state.policy.dialect {
+                            let mut policy = osh_core::SemanticsPolicy::for_dialect(func_dialect);
+                            policy.local_options = true;
+                            state.policy = Arc::new(policy);
+                            state.syntax = osh_core::SyntaxOptions::for_dialect(
+                                func_dialect,
+                                state.interactive,
+                            );
+                            if func_dialect == DialectId::Posix {
+                                let _ = state.set_zsh_option("posixtraps", true);
+                                let _ = state.set_zsh_option("posixbuiltins", true);
+                                let _ = state.set_zsh_option("shwordsplit", true);
+                            }
+                        }
                         if func_dialect == DialectId::Zsh
                             && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
                         {

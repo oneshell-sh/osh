@@ -116,6 +116,11 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: ArithId,
 ) -> Result<ArithVal, VmError> {
+    let id = if !unit.arith_c_prec.is_empty() && ctx.state.extra_option("cprecedences", false) {
+        unit.c_prec_arith_for(id).unwrap_or(id)
+    } else {
+        id
+    };
     let expr = unit
         .arith(id)
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?

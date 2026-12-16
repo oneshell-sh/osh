@@ -199,6 +199,132 @@ pub(super) fn has_exact_only_sub_flag_prefix(raw: &[u8]) -> bool {
             .all(|&b| matches!(b, b'e' | b'w' | b'f' | b'p'))
 }
 
+/// Returns `(op, precedence, byte_len, right_assoc)` for a binary arithmetic operator at `rest`.
+pub(super) fn peek_arith_bin_op(
+    rest: &[u8],
+    c_precedences: bool,
+) -> Option<(osh_hir::ArithBinOp, u8, usize, bool)> {
+    use osh_hir::ArithBinOp;
+    // Zsh default (NO_C_PRECEDENCES): `<<`/`>>` (11) > `&` (10) > `^` (9) > `|` (8) >
+    // `**` (7, right) > `*`/`/`/`%` (6) > `+`/`-` (5) > rel (4) > eq (3) > `&&` (2) > `||` (1).
+    // C_PRECEDENCES: `**` (11, right) > `*`/`/`/`%` (10) > `+`/`-` (9) > `<<`/`>>` (8) >
+    // rel (7) > eq (6) > `&` (5) > `^` (4) > `|` (3) > `&&` (2) > `||` (1).
+    if rest.starts_with(b"||") {
+        Some((ArithBinOp::LogOr, 1, 2, false))
+    } else if rest.starts_with(b"&&") {
+        Some((ArithBinOp::LogAnd, 2, 2, false))
+    } else if rest.starts_with(b"==") {
+        Some((ArithBinOp::Eq, if c_precedences { 6 } else { 3 }, 2, false))
+    } else if rest.starts_with(b"!=") {
+        Some((ArithBinOp::Ne, if c_precedences { 6 } else { 3 }, 2, false))
+    } else if rest.starts_with(b"<=") {
+        Some((ArithBinOp::Le, if c_precedences { 7 } else { 4 }, 2, false))
+    } else if rest.starts_with(b">=") {
+        Some((ArithBinOp::Ge, if c_precedences { 7 } else { 4 }, 2, false))
+    } else if rest.starts_with(b"<<") && !rest.starts_with(b"<<=") {
+        Some((
+            ArithBinOp::Shl,
+            if c_precedences { 8 } else { 11 },
+            2,
+            false,
+        ))
+    } else if rest.starts_with(b">>") && !rest.starts_with(b">>=") {
+        Some((
+            ArithBinOp::Shr,
+            if c_precedences { 8 } else { 11 },
+            2,
+            false,
+        ))
+    } else if rest.starts_with(b"<") && !rest.starts_with(b"<<=") {
+        Some((ArithBinOp::Lt, if c_precedences { 7 } else { 4 }, 1, false))
+    } else if rest.starts_with(b">") && !rest.starts_with(b">>=") {
+        Some((ArithBinOp::Gt, if c_precedences { 7 } else { 4 }, 1, false))
+    } else if rest.starts_with(b"+") && !rest.starts_with(b"+=") && !rest.starts_with(b"++") {
+        Some((
+            ArithBinOp::Add,
+            if c_precedences { 9 } else { 5 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"-") && !rest.starts_with(b"-=") && !rest.starts_with(b"--") {
+        Some((
+            ArithBinOp::Sub,
+            if c_precedences { 9 } else { 5 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"**") {
+        Some((
+            ArithBinOp::Pow,
+            if c_precedences { 11 } else { 7 },
+            2,
+            true,
+        ))
+    } else if rest.starts_with(b"*") && !rest.starts_with(b"*=") {
+        Some((
+            ArithBinOp::Mul,
+            if c_precedences { 10 } else { 6 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"/") && !rest.starts_with(b"/=") {
+        Some((
+            ArithBinOp::Div,
+            if c_precedences { 10 } else { 6 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"%") && !rest.starts_with(b"%=") {
+        Some((
+            ArithBinOp::Rem,
+            if c_precedences { 10 } else { 6 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"|") && !rest.starts_with(b"|=") {
+        Some((
+            ArithBinOp::BitOr,
+            if c_precedences { 3 } else { 8 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"^") && !rest.starts_with(b"^=") {
+        Some((
+            ArithBinOp::BitXor,
+            if c_precedences { 4 } else { 9 },
+            1,
+            false,
+        ))
+    } else if rest.starts_with(b"&") && !rest.starts_with(b"&=") {
+        Some((
+            ArithBinOp::BitAnd,
+            if c_precedences { 5 } else { 10 },
+            1,
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `input` contains bitwise or shift operators whose precedence differs
+/// between Zsh default (`NO_C_PRECEDENCES`) and `C_PRECEDENCES`.
+pub(super) fn has_c_prec_sensitive_ops(input: &[u8]) -> bool {
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'&' if input.get(i + 1) != Some(&b'&') => return true,
+            b'|' if input.get(i + 1) != Some(&b'|') => return true,
+            b'^' => return true,
+            b'<' if input.get(i + 1) == Some(&b'<') => return true,
+            b'>' if input.get(i + 1) == Some(&b'>') => return true,
+            b'&' | b'|' => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
     let rest = &input[start..];
     if rest.starts_with(b"${") {
@@ -247,6 +373,11 @@ pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize) -> usize {
             }
         } else if saw_hash && matches!(input.get(p), Some(b'*' | b'@')) {
             pos = p + 1;
+        } else if saw_hash && input.get(p).is_some_and(u8::is_ascii_digit) {
+            pos = p;
+            while input.get(pos).is_some_and(u8::is_ascii_digit) {
+                pos += 1;
+            }
         } else if input.get(pos).is_some_and(|&c| {
             matches!(c, b'?' | b'$' | b'!' | b'#' | b'@' | b'*' | b'-') || c.is_ascii_digit()
         }) {

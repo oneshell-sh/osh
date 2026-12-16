@@ -6,9 +6,9 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordE
 use smallvec::SmallVec;
 
 use crate::arith::helpers::{
-    ArithFormatSpec, decode_hash_hash_char, has_exact_only_sub_flag_prefix,
-    needs_dynamic_word_expansion, parse_format_prefix_inner, scan_embedded_word_pos,
-    strip_underscores, strip_underscores_bytes,
+    ArithFormatSpec, decode_hash_hash_char, has_c_prec_sensitive_ops,
+    has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
+    peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, strip_underscores_bytes,
 };
 use crate::param::{find_matching_bracket, parse_braced_param};
 use crate::word::{WordCtx, parse_word_expr};
@@ -38,10 +38,26 @@ pub(crate) fn parse_arith_expr(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ArithId, Diagnostic> {
+    let zsh_id = parse_arith_expr_with_prec(input, span, ctx, false)?;
+    if has_c_prec_sensitive_ops(input)
+        && let Ok(c_id) = parse_arith_expr_with_prec(input, span, ctx, true)
+    {
+        ctx.unit.arith_c_prec.push((zsh_id, c_id));
+    }
+    Ok(zsh_id)
+}
+
+fn parse_arith_expr_with_prec(
+    input: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+    c_precedences: bool,
+) -> Result<ArithId, Diagnostic> {
     let mut p = ArithParser {
         input,
         pos: 0,
         span,
+        c_precedences,
     };
     let fmt = p.parse_output_base_prefix();
     p.skip_ws();
@@ -140,6 +156,7 @@ struct ArithParser<'a> {
     input: &'a [u8],
     pos: usize,
     span: Span,
+    c_precedences: bool,
 }
 
 impl<'a> ArithParser<'a> {
@@ -304,50 +321,7 @@ impl<'a> ArithParser<'a> {
     }
 
     fn peek_bin_op(&self) -> Option<(ArithBinOp, u8, usize, bool)> {
-        // Zsh default (NO_C_PRECEDENCES): `<<`/`>>` (11) > `&` (10) > `^` (9) > `|` (8) >
-        // `**` (7, right) > `*`/`/`/`%` (6) > `+`/`-` (5) > rel (4) > eq (3) > `&&` (2) > `||` (1).
-        let rest = &self.input[self.pos..];
-        if rest.starts_with(b"||") {
-            Some((ArithBinOp::LogOr, 1, 2, false))
-        } else if rest.starts_with(b"&&") {
-            Some((ArithBinOp::LogAnd, 2, 2, false))
-        } else if rest.starts_with(b"==") {
-            Some((ArithBinOp::Eq, 3, 2, false))
-        } else if rest.starts_with(b"!=") {
-            Some((ArithBinOp::Ne, 3, 2, false))
-        } else if rest.starts_with(b"<=") {
-            Some((ArithBinOp::Le, 4, 2, false))
-        } else if rest.starts_with(b">=") {
-            Some((ArithBinOp::Ge, 4, 2, false))
-        } else if rest.starts_with(b"<<") && !rest.starts_with(b"<<=") {
-            Some((ArithBinOp::Shl, 11, 2, false))
-        } else if rest.starts_with(b">>") && !rest.starts_with(b">>=") {
-            Some((ArithBinOp::Shr, 11, 2, false))
-        } else if rest.starts_with(b"<") && !rest.starts_with(b"<<=") {
-            Some((ArithBinOp::Lt, 4, 1, false))
-        } else if rest.starts_with(b">") && !rest.starts_with(b">>=") {
-            Some((ArithBinOp::Gt, 4, 1, false))
-        } else if rest.starts_with(b"+") && !rest.starts_with(b"+=") && !rest.starts_with(b"++") {
-            Some((ArithBinOp::Add, 5, 1, false))
-        } else if rest.starts_with(b"-") && !rest.starts_with(b"-=") && !rest.starts_with(b"--") {
-            Some((ArithBinOp::Sub, 5, 1, false))
-        } else if rest.starts_with(b"**") {
-            Some((ArithBinOp::Pow, 7, 2, true))
-        } else if rest.starts_with(b"*") && !rest.starts_with(b"*=") {
-            Some((ArithBinOp::Mul, 6, 1, false))
-        } else if rest.starts_with(b"/") && !rest.starts_with(b"/=") {
-            Some((ArithBinOp::Div, 6, 1, false))
-        } else if rest.starts_with(b"%") && !rest.starts_with(b"%=") {
-            Some((ArithBinOp::Rem, 6, 1, false))
-        } else if rest.starts_with(b"|") && !rest.starts_with(b"|=") {
-            Some((ArithBinOp::BitOr, 8, 1, false))
-        } else if rest.starts_with(b"^") && !rest.starts_with(b"^=") {
-            Some((ArithBinOp::BitXor, 9, 1, false))
-        } else if rest.starts_with(b"&") && !rest.starts_with(b"&=") {
-            Some((ArithBinOp::BitAnd, 10, 1, false))
-        } else {
-            None
-        }
+        peek_arith_bin_op(&self.input[self.pos..], self.c_precedences)
     }
 
     fn parse_unary(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
@@ -488,8 +462,25 @@ impl<'a> ArithParser<'a> {
             {
                 self.pos += 1;
             }
-            let sym = ctx.interner.intern(&self.input[start..self.pos]);
+            let ident = &self.input[start..self.pos];
             self.skip_ws();
+            if self.peek() != Some(b'(') {
+                if ident.eq_ignore_ascii_case(b"inf") {
+                    if self.peek() == Some(b'[') {
+                        return Err(Diagnostic::new(self.span, "bad base syntax"));
+                    }
+                    return Ok(ctx
+                        .unit
+                        .alloc_arith(ArithExpr::Float(f64::INFINITY), self.span));
+                }
+                if ident.eq_ignore_ascii_case(b"nan") {
+                    if self.peek() == Some(b'[') {
+                        return Err(Diagnostic::new(self.span, "bad base syntax"));
+                    }
+                    return Ok(ctx.unit.alloc_arith(ArithExpr::Float(f64::NAN), self.span));
+                }
+            }
+            let sym = ctx.interner.intern(ident);
             if self.peek() == Some(b'(') {
                 self.pos += 1;
                 let raw_start = self.pos;

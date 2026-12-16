@@ -319,11 +319,14 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(())
         }
         Err(VmError::Runtime(msg))
-            if msg.starts_with("unknown function:") || msg.starts_with("bad math expression:") =>
+            if msg.starts_with("unknown function:")
+                || msg.starts_with("bad math expression:")
+                || msg.ends_with(": assignment to invalid subscript range")
+                || msg.ends_with(": parameter not set") =>
         {
             let line = format!("osh: {msg}\n");
             let _ = write_all_fd(ctx.world, Fd::STDERR, line.as_bytes());
-            ctx.state.last_status = ExitStatus::FAILURE;
+            ctx.state.last_status = ExitStatus(2);
             Ok(())
         }
         Err(other) => Err(other),
@@ -426,7 +429,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some((Stmt::FuncDef { names, body, attrs }, span)) = unit.stmt(stmt_id) else {
         return Ok(());
     };
-    let dialect = attrs.sticky_emulation.unwrap_or(unit.dialect);
+    let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let mut fn_unit = (**unit).clone();
     fn_unit.dialect = dialect;
     fn_unit.set_root(*body);

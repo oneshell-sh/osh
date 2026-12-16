@@ -172,12 +172,15 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
         let _ = state.scopes.pop_frame();
     }
     if frame.is_function {
-        match run_func_exit_trap(state, world, host) {
-            Ok(tf) => trap_flow = tf,
-            Err(err) if first_err.is_none() => first_err = Some(err),
-            Err(_) => {}
-        }
+        let exit_trap = state.func_exit_trap.take();
         let _ = state.pop_function_frame();
+        if let Some(trap) = exit_trap {
+            match run_func_exit_trap(trap, state, world, host) {
+                Ok(tf) => trap_flow = tf,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
     }
     if let Some((prev_xtrace, prev_local)) = frame.saved_xtrace {
         let _ = state.set_zsh_option("xtrace", prev_xtrace);

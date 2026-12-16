@@ -366,6 +366,10 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     mode: CmdSubstMode,
 ) -> Result<SmallBytes, VmError> {
     ctx.vm.cmd_subst_ran = true;
+    if matches!(unit.stmt(body), Some((Stmt::Empty, _))) {
+        ctx.state.last_status = ExitStatus::SUCCESS;
+        return Ok(SmallBytes::empty());
+    }
     if mode == CmdSubstMode::NoFork {
         let (rfd, wfd) = ctx.world.pipe_cloexec()?;
         let mut saved = SavedFdFrame::new();

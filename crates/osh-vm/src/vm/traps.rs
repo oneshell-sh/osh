@@ -124,18 +124,17 @@ fn try_run_zerr_trap<W: OsWorld>(
     }
 }
 
-/// Runs a native Zsh function-local `EXIT` trap before the function scope pops.
+/// Runs a native Zsh function-local `EXIT` trap after the function's local scope has popped
+/// (matching Zsh semantics where `EXIT` traps see the caller's variable environment).
 ///
 /// Returns `Some(ControlFlow::Return(r))` if a ksh-style `trap '...' EXIT` executed `return r`,
 /// which forces the enclosing caller function to return `r`.
 pub(super) fn run_func_exit_trap<W: OsWorld>(
+    trap: FuncExitTrap,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<Option<ControlFlow>, VmError> {
-    let Some(trap) = state.func_exit_trap.take() else {
-        return Ok(None);
-    };
     let saved_status = state.last_status;
     let prev_noerr = state.noerrexit;
     let prev_noerrret = state.noerrreturn;
