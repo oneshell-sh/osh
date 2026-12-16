@@ -73,6 +73,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 )?;
                 frame.loop_stack.truncate(target_idx + 1);
                 frame.loop_stack[target_idx].last_body_status = ExitStatus::SUCCESS;
+                frame.iter_stack.truncate(target_loop.continue_iter_depth);
                 state.last_status = ExitStatus::SUCCESS;
                 frame.pc = target_loop.continue_pc as usize;
                 return Ok(());

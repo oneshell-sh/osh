@@ -471,6 +471,12 @@ pub trait OsWorld {
     /// Closes `fd`.
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
 
+    /// Sets or clears the `FD_CLOEXEC` flag on `fd`.
+    fn set_cloexec(&mut self, fd: Fd, cloexec: bool) -> Result<(), SysError> {
+        let _ = (fd, cloexec);
+        Ok(())
+    }
+
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
 

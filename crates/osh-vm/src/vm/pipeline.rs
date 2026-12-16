@@ -451,6 +451,12 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             match ctx.world.fork_subshell() {
                 Ok(ForkOutcome::Child) => {
                     ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                    for scope in &ctx.vm.proc_sub_scopes {
+                        for &(fd, _) in scope {
+                            let _ = ctx.world.close_fd(fd);
+                        }
+                    }
+                    ctx.vm.proc_sub_scopes.clear();
                     if dir == ProcSubstDir::ReadFrom {
                         let _ = ctx.world.close_fd(rfd);
                         let _ = ctx.world.dup2(wfd, Fd::STDOUT);
@@ -471,7 +477,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                     };
                     ctx.world.exit_subshell(st);
                 }
-                Ok(ForkOutcome::Parent { child: _ }) => {
+                Ok(ForkOutcome::Parent { child }) => {
                     let exposed = if dir == ProcSubstDir::ReadFrom {
                         let _ = ctx.world.close_fd(wfd);
                         rfd
@@ -479,6 +485,8 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                         let _ = ctx.world.close_fd(rfd);
                         wfd
                     };
+                    let _ = ctx.world.set_cloexec(exposed, false);
+                    ctx.vm.record_proc_sub(exposed, child);
                     Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
                 }
                 Err(err) if is_enosys(err) => {

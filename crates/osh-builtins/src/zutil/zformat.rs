@@ -6,7 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{is_valid_ident, write_stderr};
+use crate::util::{is_valid_ident, parse_int_arg, write_stderr};
 
 /// `zformat -f param format spec...` | `zformat -a array sep spec...`
 pub(crate) fn builtin_zformat<W: OsWorld>(
@@ -20,7 +20,8 @@ pub(crate) fn builtin_zformat<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     match mode {
-        b"-f" | b"-F" => zformat_format(&args[1..], state, world),
+        b"-f" => zformat_format(&args[1..], false, state, world),
+        b"-F" => zformat_format(&args[1..], true, state, world),
         b"-a" => zformat_align(&args[1..], state, world),
         other => {
             write_stderr(
@@ -35,6 +36,7 @@ pub(crate) fn builtin_zformat<W: OsWorld>(
 
 fn zformat_format<W: OsWorld>(
     args: &[SmallBytes],
+    non_empty_mode: bool,
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
@@ -58,6 +60,28 @@ fn zformat_format<W: OsWorld>(
         .collect();
 
     let mut out = Vec::with_capacity(fmt.len() + 16);
+    if !expand_zformat_slice(fmt, &specs, non_empty_mode, &mut out) {
+        write_stderr(world, "zformat", "malformed format string");
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let sym = state.intern(param);
+    let policy = state.policy.clone();
+    state.scopes.set_var(
+        sym,
+        Value::Scalar(SmallBytes::from(out)),
+        AssignScope::Default,
+        &policy,
+    )?;
+    Ok(ExitStatus::SUCCESS)
+}
+
+fn expand_zformat_slice(
+    fmt: &[u8],
+    specs: &[(u8, &[u8])],
+    non_empty_mode: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     let mut i = 0usize;
     while i < fmt.len() {
         if fmt[i] != b'%' || i + 1 >= fmt.len() {
@@ -71,6 +95,12 @@ fn zformat_format<W: OsWorld>(
             i += 1;
             continue;
         }
+        if fmt[i] == b')' {
+            out.push(b')');
+            i += 1;
+            continue;
+        }
+        let num_start = i;
         let left_align = if fmt[i] == b'-' {
             i += 1;
             true
@@ -81,6 +111,62 @@ fn zformat_format<W: OsWorld>(
         while i < fmt.len() && fmt[i].is_ascii_digit() {
             i += 1;
         }
+        if i < fmt.len() && fmt[i] == b'(' {
+            let pre_num: Option<i64> = if i > width_start {
+                parse_int_arg(&fmt[num_start..i])
+            } else {
+                None
+            };
+            i += 1; // consume '('
+            let post_start = i;
+            if i < fmt.len() && fmt[i] == b'-' {
+                i += 1;
+            }
+            let post_digits = i;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            let test_num = if i > post_digits {
+                parse_int_arg(&fmt[post_start..i]).unwrap_or(0)
+            } else {
+                pre_num.unwrap_or(0)
+            };
+            if i + 1 >= fmt.len() {
+                return false;
+            }
+            let cond_char = fmt[i];
+            let delim = fmt[i + 1];
+            i += 2;
+            let Some((true_part, false_part, end_idx)) = split_ternary_branches(fmt, i, delim)
+            else {
+                return false;
+            };
+            i = end_idx;
+            let spec_val = specs
+                .iter()
+                .rev()
+                .find(|&&(k, _)| k == cond_char)
+                .map(|&(_, v)| v);
+            let is_true = if non_empty_mode {
+                spec_val.is_some_and(|v| {
+                    if test_num == 0 {
+                        !v.is_empty()
+                    } else if test_num > 0 {
+                        v.len() >= test_num as usize
+                    } else {
+                        v.len() <= test_num.unsigned_abs() as usize
+                    }
+                })
+            } else {
+                let val_num = spec_val.and_then(parse_int_arg).unwrap_or(0);
+                val_num == test_num
+            };
+            let branch = if is_true { true_part } else { false_part };
+            if !expand_zformat_slice(branch, specs, non_empty_mode, out) {
+                return false;
+            }
+            continue;
+        }
         let min_width: usize = if i > width_start {
             std::str::from_utf8(&fmt[width_start..i])
                 .ok()
@@ -89,16 +175,32 @@ fn zformat_format<W: OsWorld>(
         } else {
             0
         };
+        let max_width: Option<usize> = if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let ms = i;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            std::str::from_utf8(&fmt[ms..i])
+                .ok()
+                .and_then(|s| s.parse().ok())
+        } else {
+            None
+        };
         if i >= fmt.len() {
             break;
         }
         let code = fmt[i];
         i += 1;
-        let replacement = specs
+        let raw_rep = specs
             .iter()
             .rev()
             .find(|&&(k, _)| k == code)
             .map_or(b"".as_slice(), |&(_, v)| v);
+        let replacement = match max_width {
+            Some(mw) if raw_rep.len() > mw => &raw_rep[..mw],
+            _ => raw_rep,
+        };
         if min_width > replacement.len() {
             let pad = min_width - replacement.len();
             if left_align {
@@ -112,16 +214,54 @@ fn zformat_format<W: OsWorld>(
             out.extend_from_slice(replacement);
         }
     }
+    true
+}
 
-    let sym = state.intern(param);
-    let policy = state.policy.clone();
-    state.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(out)),
-        AssignScope::Default,
-        &policy,
-    )?;
-    Ok(ExitStatus::SUCCESS)
+fn split_ternary_branches(fmt: &[u8], start: usize, delim: u8) -> Option<(&[u8], &[u8], usize)> {
+    let mut i = start;
+    let mut depth = 0usize;
+    let mut sep_pos: Option<usize> = None;
+    while i < fmt.len() {
+        if fmt[i] == b'%' && i + 1 < fmt.len() {
+            let next = fmt[i + 1];
+            if next == b'(' {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            if next == b')' || next == b'%' || next == delim {
+                i += 2;
+                continue;
+            }
+            // Check `%<digits>(` nested ternary
+            let mut j = i + 1;
+            if j < fmt.len() && fmt[j] == b'-' {
+                j += 1;
+            }
+            while j < fmt.len() && fmt[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < fmt.len() && fmt[j] == b'(' {
+                depth += 1;
+                i = j + 1;
+                continue;
+            }
+        }
+        if depth == 0 && sep_pos.is_none() && fmt[i] == delim {
+            sep_pos = Some(i);
+            i += 1;
+            continue;
+        }
+        if fmt[i] == b')' {
+            if depth == 0 {
+                let sep = sep_pos?;
+                return Some((&fmt[start..sep], &fmt[sep + 1..i], i + 1));
+            }
+            depth -= 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn zformat_align<W: OsWorld>(

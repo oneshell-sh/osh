@@ -511,6 +511,9 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             if is_array_filter {
                 return apply_array_filter(ctx, unit, val, *pattern, zsh_flags, consumed);
             }
+            let keep_matching = zsh_flags
+                .iter()
+                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"M"));
             if !ctx.state.policy.glob_nocase
                 && let Some(lit) = try_literal_trim_pattern(
                     unit,
@@ -519,9 +522,20 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.syntax.ksh_glob,
                 )
             {
-                return Ok(val.map_strings(|s| match side {
-                    TrimSide::Prefix => s.strip_prefix_bytes(lit).unwrap_or(s),
-                    TrimSide::Suffix => s.strip_suffix_bytes(lit).unwrap_or(s),
+                return Ok(val.map_strings(|s| {
+                    let trimmed = match side {
+                        TrimSide::Prefix => s.strip_prefix_bytes(lit),
+                        TrimSide::Suffix => s.strip_suffix_bytes(lit),
+                    };
+                    if keep_matching {
+                        if trimmed.is_some() {
+                            SmallBytes::from_slice(lit)
+                        } else {
+                            SmallBytes::empty()
+                        }
+                    } else {
+                        trimmed.unwrap_or(s)
+                    }
                 }));
             }
             let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
@@ -533,9 +547,19 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     nocase: ctx.state.policy.glob_nocase,
                 },
             );
-            Ok(val.map_strings(|s| match side {
-                TrimSide::Prefix => pat.trim_prefix(&s, *longest),
-                TrimSide::Suffix => pat.trim_suffix(&s, *longest),
+            Ok(val.map_strings(|s| {
+                let trimmed = match side {
+                    TrimSide::Prefix => pat.trim_prefix(&s, *longest),
+                    TrimSide::Suffix => pat.trim_suffix(&s, *longest),
+                };
+                if keep_matching {
+                    match side {
+                        TrimSide::Prefix => s.slice(0..s.len() - trimmed.len()),
+                        TrimSide::Suffix => s.slice(trimmed.len()..s.len()),
+                    }
+                } else {
+                    trimmed
+                }
             }))
         }
         ParamOp::Replace {

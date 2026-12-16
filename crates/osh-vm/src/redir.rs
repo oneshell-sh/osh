@@ -36,6 +36,7 @@ struct SavedFdEntry {
 #[derive(Default, Debug)]
 pub struct SavedFdFrame {
     entries: SmallVec<[SavedFdEntry; 4]>,
+    proc_subs: SmallVec<[(Fd, Pid); 2]>,
     multio_children: SmallVec<[Pid; 2]>,
 }
 
@@ -46,11 +47,15 @@ impl SavedFdFrame {
         Self::default()
     }
 
-    /// Returns `true` when no descriptors or multio helpers were recorded.
+    /// Returns `true` when no descriptors, process substitutions, or multio helpers were recorded.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.multio_children.is_empty()
+        self.entries.is_empty() && self.proc_subs.is_empty() && self.multio_children.is_empty()
+    }
+
+    pub(crate) fn extend_proc_subs(&mut self, items: impl IntoIterator<Item = (Fd, Pid)>) {
+        self.proc_subs.extend(items);
     }
 
     pub(super) fn push_multio_child(&mut self, pid: Pid) {
@@ -95,6 +100,18 @@ impl SavedFdFrame {
                 }
                 None => {
                     let _ = world.close_fd(entry.target);
+                }
+            }
+        }
+        for (fd, _) in &self.proc_subs {
+            let _ = world.close_fd(*fd);
+        }
+        for (_, pid) in self.proc_subs {
+            loop {
+                match world.wait_pid(pid, WaitOpts::default()) {
+                    Ok(_) => break,
+                    Err(err) if err.is_interrupted() => continue,
+                    Err(_) => break,
                 }
             }
         }

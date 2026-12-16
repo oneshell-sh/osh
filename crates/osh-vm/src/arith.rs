@@ -1,6 +1,7 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
 pub(crate) mod parse;
+mod str_eval;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit};
@@ -240,18 +241,14 @@ fn apply_binary_op(op: ArithBinOp, lhs: ArithVal, rhs: ArithVal) -> Result<Arith
             if b == 0 {
                 Err(VmError::Runtime("division by zero".to_owned()))
             } else {
-                a.checked_div(b)
-                    .map(ArithVal::Int)
-                    .ok_or_else(|| VmError::Runtime("integer overflow in division".to_owned()))
+                Ok(ArithVal::Int(a.wrapping_div(b)))
             }
         }
         ArithBinOp::Rem => {
             if b == 0 {
                 Err(VmError::Runtime("division by zero".to_owned()))
             } else {
-                a.checked_rem(b)
-                    .map(ArithVal::Int)
-                    .ok_or_else(|| VmError::Runtime("integer overflow in remainder".to_owned()))
+                Ok(ArithVal::Int(a.wrapping_rem(b)))
             }
         }
         ArithBinOp::Pow => {

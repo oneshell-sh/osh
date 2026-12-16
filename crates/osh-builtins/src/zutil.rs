@@ -13,7 +13,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{is_valid_ident, shell_quote_zsh, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, quote_zsh_minimal, write_all_fd, write_stderr};
 
 /// Internal sentinel prefix stored as element 0 of `ZStyleRule::values` for `zstyle -e`.
 const ZSTYLE_EVAL_MARKER: &[u8] = b"\0__osh_zstyle_eval__";
@@ -143,28 +143,38 @@ fn list_zstyles_commands<W: OsWorld>(
         .map(|p| compile_pattern_bytes(p.as_bytes(), ZSTYLE_PATTERN_OPTS));
     let style_filter = args.get(1).map(SmallBytes::as_bytes);
 
+    let mut matched_rules: Vec<&osh_state::ZStyleRule> = state
+        .zstyles
+        .list()
+        .iter()
+        .filter(|rule| {
+            if let Some(ref pat) = pat_filter
+                && !pat.is_match(rule.context_pattern.as_bytes())
+            {
+                return false;
+            }
+            if let Some(st) = style_filter
+                && rule.style.as_bytes() != st
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    matched_rules.sort_by(|a, b| a.style.cmp(&b.style));
+
     let mut out = Vec::new();
-    for rule in state.zstyles.list() {
-        if let Some(ref pat) = pat_filter
-            && !pat.is_match(rule.context_pattern.as_bytes())
-        {
-            continue;
-        }
-        if let Some(st) = style_filter
-            && rule.style.as_bytes() != st
-        {
-            continue;
-        }
+    for rule in matched_rules {
         out.extend_from_slice(b"zstyle ");
         if is_eval_values(&rule.values) {
             out.extend_from_slice(b"-e ");
         }
-        out.extend_from_slice(&shell_quote_zsh(rule.context_pattern.as_bytes()));
+        out.extend_from_slice(&quote_zsh_minimal(rule.context_pattern.as_bytes()));
         out.push(b' ');
-        out.extend_from_slice(&shell_quote_zsh(rule.style.as_bytes()));
+        out.extend_from_slice(&quote_zsh_minimal(rule.style.as_bytes()));
         for val in strip_eval_marker(&rule.values) {
             out.push(b' ');
-            out.extend_from_slice(&shell_quote_zsh(val.as_bytes()));
+            out.extend_from_slice(&quote_zsh_minimal(val.as_bytes()));
         }
         out.push(b'\n');
     }
@@ -262,6 +272,14 @@ fn lookup_zstyle_scalar<W: OsWorld>(
     let Some(vals) =
         lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?
     else {
+        let sym = state.intern(param);
+        let policy = state.policy.clone();
+        state.scopes.set_var(
+            sym,
+            Value::Scalar(SmallBytes::empty()),
+            AssignScope::Default,
+            &policy,
+        )?;
         return Ok(ExitStatus::FAILURE);
     };
     let sep = args.get(3).map_or(b" ".as_slice(), SmallBytes::as_bytes);
@@ -301,6 +319,14 @@ fn lookup_zstyle_array<W: OsWorld>(
     let Some(vals) =
         lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?
     else {
+        let sym = state.intern(param);
+        let policy = state.policy.clone();
+        state.scopes.set_var(
+            sym,
+            Value::DenseArray(Vec::new()),
+            AssignScope::Default,
+            &policy,
+        )?;
         return Ok(ExitStatus::FAILURE);
     };
     let sym = state.intern(param);

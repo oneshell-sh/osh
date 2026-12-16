@@ -1,0 +1,128 @@
+//! ANSI-C `$'...'` escape decoder for Zsh words.
+
+use osh_core::{SmallBytes, Span};
+use osh_frontend::Diagnostic;
+
+pub(super) fn parse_ansi_c_quoted(
+    raw: &[u8],
+    start: usize,
+    span: Span,
+) -> Result<(SmallBytes, usize), Diagnostic> {
+    let mut out = Vec::new();
+    let mut i = start + 2;
+    while i < raw.len() {
+        let b = raw[i];
+        i += 1;
+        if b == b'\'' {
+            return Ok((SmallBytes::from(out), i));
+        }
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let Some(&esc) = raw.get(i) else {
+            return Err(Diagnostic::new(span, "unterminated ANSI-C escape"));
+        };
+        i += 1;
+        match esc {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'e' | b'E' => out.push(0x1b),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'\\' => out.push(b'\\'),
+            b'\'' => out.push(b'\''),
+            b'"' => out.push(b'"'),
+            b'?' => out.push(b'?'),
+            b'x' => {
+                let val = read_hex_digits(raw, &mut i, 2);
+                out.push(val as u8);
+            }
+            b'u' => {
+                let code = read_hex_digits(raw, &mut i, 4);
+                push_unicode(&mut out, code);
+            }
+            b'U' => {
+                let code = read_hex_digits(raw, &mut i, 8);
+                push_unicode(&mut out, code);
+            }
+            b'C' if raw.get(i) == Some(&b'-') => {
+                if let Some(&ctrl) = raw.get(i + 1) {
+                    out.push(if ctrl == b'?' { 0x7f } else { ctrl & 0x1f });
+                    i += 2;
+                } else {
+                    out.push(b'\\');
+                    out.push(b'C');
+                }
+            }
+            b'M' if raw.get(i) == Some(&b'-') => {
+                if raw.get(i + 1) == Some(&b'\\')
+                    && raw.get(i + 2) == Some(&b'C')
+                    && raw.get(i + 3) == Some(&b'-')
+                    && let Some(&ctrl) = raw.get(i + 4)
+                {
+                    let c = if ctrl == b'?' { 0x7f } else { ctrl & 0x1f };
+                    out.push(c | 0x80);
+                    i += 5;
+                } else if let Some(&ch) = raw.get(i + 1) {
+                    out.push(ch | 0x80);
+                    i += 2;
+                } else {
+                    out.push(b'\\');
+                    out.push(b'M');
+                }
+            }
+            b'c' => {
+                if let Some(&ctrl) = raw.get(i) {
+                    out.push(ctrl & 0x1f);
+                    i += 1;
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = u32::from(esc - b'0');
+                for _ in 0..2 {
+                    if let Some(&d @ b'0'..=b'7') = raw.get(i) {
+                        val = (val << 3) | u32::from(d - b'0');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push((val & 0xff) as u8);
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+            }
+        }
+    }
+    Err(Diagnostic::new(span, "unterminated ANSI-C quoted string"))
+}
+
+fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {
+    let mut val = 0u32;
+    for _ in 0..max_digits {
+        let Some(&b) = raw.get(*pos) else {
+            break;
+        };
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a') + 10,
+            b'A'..=b'F' => u32::from(b - b'A') + 10,
+            _ => break,
+        };
+        val = (val << 4) | digit;
+        *pos += 1;
+    }
+    val
+}
+
+fn push_unicode(out: &mut Vec<u8>, code: u32) {
+    if let Some(ch) = char::from_u32(code) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+}

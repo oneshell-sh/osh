@@ -362,6 +362,14 @@ impl OsWorld for MockWorld {
         Ok(())
     }
 
+    fn set_cloexec(&mut self, fd: Fd, cloexec: bool) -> Result<(), SysError> {
+        let Some(slot) = self.fds.get_mut(&fd) else {
+            return Err(SysError::new(libc::EBADF, "fcntl(F_SETFD)"));
+        };
+        slot.cloexec = cloexec;
+        Ok(())
+    }
+
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
         let Some(&slot) = self.fds.get(&fd) else {
             return Err(SysError::new(libc::EBADF, "read"));

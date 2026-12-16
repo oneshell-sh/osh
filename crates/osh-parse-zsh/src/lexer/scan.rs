@@ -157,11 +157,10 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     continue;
                 }
                 if b == b'('
+                    && out.last() != Some(&b'=')
                     && (has_glob
                         || (self.view.options.ksh_glob && is_extglob_prefix(&out))
-                        || (!out.is_empty()
-                            && out.last() != Some(&b'=')
-                            && self.peek_raw_n(1) != Some(b')')))
+                        || (!out.is_empty() && self.peek_raw_n(1) != Some(b')')))
                 {
                     out.push(self.bump_raw().expect("checked"));
                     self.scan_balanced_parens(&mut out, mark)?;

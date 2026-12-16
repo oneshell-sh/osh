@@ -97,8 +97,9 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             AssignTarget::Subscript { var, index } => {
-                let rhs = match &assign.rhs {
-                    AssignRhs::Scalar(w) => expand_word_scalar(ctx, unit, *w)?,
+                let is_array_rhs = matches!(assign.rhs, AssignRhs::Array(_));
+                let rhs_elems: Vec<SmallBytes> = match &assign.rhs {
+                    AssignRhs::Scalar(w) => vec![expand_word_scalar(ctx, unit, *w)?],
                     AssignRhs::Array(items) => {
                         let mut parts = Vec::new();
                         for item in items {
@@ -106,11 +107,35 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                                 parts.extend(expand_word_fields(ctx, unit, *w)?);
                             }
                         }
-                        Value::DenseArray(parts).to_scalar_bytes(b' ')
+                        parts
                     }
+                };
+                let rhs = if rhs_elems.len() == 1 && !is_array_rhs {
+                    rhs_elems[0].clone()
+                } else {
+                    Value::DenseArray(rhs_elems.clone()).to_scalar_bytes(b' ')
                 };
                 let policy = ctx.state.policy.clone();
                 let existing_slot = ctx.state.scopes.try_get(*var, policy.scope_mode)?;
+                if !env_prefix
+                    && policy.dialect == osh_core::DialectId::Zsh
+                    && existing_slot.is_none()
+                    && ctx.state.interner.try_resolve(*var) == Some(b"argv")
+                {
+                    let key = expand_word_scalar(ctx, unit, *index)?;
+                    let mut params = ctx.state.scopes.positional_params().to_vec();
+                    apply_indexed_or_slice_assign(
+                        ctx,
+                        &mut params,
+                        key.as_bytes(),
+                        &rhs_elems,
+                        &rhs,
+                        is_array_rhs,
+                        assign.append,
+                    )?;
+                    ctx.state.scopes.set_positional_params(params);
+                    continue;
+                }
                 if existing_slot.is_none()
                     && let Some(alias_kind) = ctx
                         .state
@@ -167,6 +192,18 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
                         };
                         container.set_assoc(key, next_val);
                     }
+                    Value::DenseArray(elems) => {
+                        let key = expand_word_scalar(ctx, unit, *index)?;
+                        apply_indexed_or_slice_assign(
+                            ctx,
+                            elems,
+                            key.as_bytes(),
+                            &rhs_elems,
+                            &rhs,
+                            is_array_rhs,
+                            assign.append,
+                        )?;
+                    }
                     _ => {
                         let key = expand_word_scalar(ctx, unit, *index)?;
                         let idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
@@ -188,6 +225,119 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     Ok(())
+}
+
+fn apply_indexed_or_slice_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    elems: &mut Vec<SmallBytes>,
+    key_bytes: &[u8],
+    rhs_elems: &[SmallBytes],
+    rhs_scalar: &SmallBytes,
+    is_array_rhs: bool,
+    append: bool,
+) -> Result<(), VmError> {
+    let base = ctx.state.policy.array_base;
+    if let Some(comma) = key_bytes.iter().position(|&b| b == b',') {
+        let lhs_s = &key_bytes[..comma];
+        let rhs_s = &key_bytes[comma + 1..];
+        let start = coerce_scalar_to_arith(ctx, lhs_s, 0)?.to_int();
+        let end = if rhs_s.iter().all(u8::is_ascii_whitespace) {
+            None
+        } else {
+            Some(coerce_scalar_to_arith(ctx, rhs_s, 0)?.to_int())
+        };
+        let len = elems.len();
+        let sp = resolve_slice_pos(start, len, base, false);
+        let ep = match end {
+            Some(e) => resolve_slice_pos(e, len, base, true),
+            None => len,
+        };
+        let lo = sp.min(len);
+        let hi = ep.max(lo).min(len);
+        elems.splice(lo..hi, rhs_elems.iter().cloned());
+        return Ok(());
+    }
+
+    let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
+    if is_array_rhs && !append {
+        let len = elems.len();
+        let pos = match base {
+            osh_core::ArrayBase::OneBased => {
+                if idx < 0 {
+                    len.saturating_sub(idx.unsigned_abs() as usize)
+                } else if idx == 0 {
+                    0
+                } else {
+                    (idx - 1) as usize
+                }
+            }
+            osh_core::ArrayBase::ZeroBased => {
+                if idx < 0 {
+                    len.saturating_sub(idx.unsigned_abs() as usize)
+                } else {
+                    idx as usize
+                }
+            }
+        };
+        if pos < len {
+            elems.splice(pos..pos + 1, rhs_elems.iter().cloned());
+        } else {
+            elems.resize(pos, SmallBytes::empty());
+            elems.extend(rhs_elems.iter().cloned());
+        }
+        return Ok(());
+    }
+
+    let mut tmp = Value::DenseArray(std::mem::take(elems));
+    let next_val = if append {
+        let mut buf = tmp
+            .get_indexed(idx, base)
+            .map(|b| b.as_bytes().to_vec())
+            .unwrap_or_default();
+        buf.extend_from_slice(rhs_scalar.as_bytes());
+        SmallBytes::from(buf)
+    } else {
+        rhs_scalar.clone()
+    };
+    tmp.set_indexed(idx, base, next_val);
+    if let Value::DenseArray(updated) = tmp {
+        *elems = updated;
+    }
+    Ok(())
+}
+
+fn resolve_slice_pos(
+    idx: i64,
+    len: usize,
+    base: osh_core::ArrayBase,
+    inclusive_end: bool,
+) -> usize {
+    if idx < 0 {
+        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
+        if inclusive_end {
+            len.saturating_add(1).saturating_sub(dist).min(len)
+        } else {
+            len.saturating_sub(dist)
+        }
+    } else {
+        match base {
+            osh_core::ArrayBase::ZeroBased => {
+                let raw = usize::try_from(idx).unwrap_or(len);
+                if inclusive_end {
+                    raw.saturating_add(1).min(len)
+                } else {
+                    raw.min(len)
+                }
+            }
+            osh_core::ArrayBase::OneBased => {
+                if inclusive_end {
+                    usize::try_from(idx).unwrap_or(0).min(len)
+                } else {
+                    usize::try_from(idx.saturating_sub(1)).unwrap_or(0).min(len)
+                }
+            }
+        }
+    }
 }
 
 fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(

@@ -120,6 +120,18 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         &self.view
     }
 
+    /// Slices the underlying physical source buffer over `[start..end]` if in bounds.
+    #[inline]
+    #[must_use]
+    pub fn source_slice(&self, start: usize, end: usize) -> Option<&'src [u8]> {
+        let bytes = self.cursor.bytes();
+        if start <= end && end <= bytes.len() {
+            Some(&bytes[start..end])
+        } else {
+            None
+        }
+    }
+
     /// Reads one physical line directly from the underlying source buffer for here-doc bodies.
     pub fn read_heredoc_line(&mut self) -> Option<&'src [u8]> {
         self.cursor.read_line()

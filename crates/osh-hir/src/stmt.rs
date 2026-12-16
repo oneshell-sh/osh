@@ -384,10 +384,11 @@ pub enum CaseTerminator {
 }
 
 /// Function definition metadata (e.g. Zsh sticky emulation via `emulate <mode> -c`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
+#[derive(Clone, Eq, PartialEq, Hash, Default, Debug)]
 pub struct FuncDefAttrs {
     pub sticky_emulation: Option<DialectId>,
     pub has_trailing_redirs: bool,
+    pub source_text: Option<SmallBytes>,
 }
 
 /// Structured loop/function/process control transfer.

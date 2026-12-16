@@ -436,7 +436,7 @@ pub(super) fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
 }
 
 fn emit_pattern_segment(s: &Segment, buf: &mut Vec<u8>) {
-    if s.quoted {
+    if !s.glob_eligible {
         escape_pattern_bytes(s.bytes.as_bytes(), buf);
     } else {
         buf.extend_from_slice(s.bytes.as_bytes());

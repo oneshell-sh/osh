@@ -81,6 +81,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut sort_desc = false;
     let mut out_fd = Fd::STDOUT;
     let mut printf_fmt: Option<SmallBytes> = None;
+    let mut target_var: Option<SmallBytes> = None;
     let mut to_buffer = false;
     let mut idx = 0usize;
 
@@ -145,6 +146,19 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     printf_fmt = Some(fmt_val);
                     break;
                 }
+                b'v' => {
+                    let var_val = if ci + 1 < bytes.len() {
+                        SmallBytes::from_slice(&bytes[ci + 1..])
+                    } else if let Some(next) = args.get(idx + 1) {
+                        consumed_next = true;
+                        next.clone()
+                    } else {
+                        write_stderr(world, "print", "option requires an argument: -v");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    target_var = Some(var_val);
+                    break;
+                }
                 b'm' | b'a' | b'c' | b'C' | b'i' | b'D' | b'p' => {}
                 _ => {
                     valid_cluster = false;
@@ -169,7 +183,11 @@ pub(crate) fn builtin_print<W: OsWorld>(
     }
 
     if let Some(fmt_val) = printf_fmt {
-        let mut pf_args = Vec::with_capacity(args.len() - idx + 2);
+        let mut pf_args = Vec::with_capacity(args.len() - idx + 4);
+        if let Some(var_name) = target_var {
+            pf_args.push(SmallBytes::from("-v"));
+            pf_args.push(var_name);
+        }
         pf_args.push(SmallBytes::from("--"));
         pf_args.push(fmt_val);
         pf_args.extend_from_slice(&args[idx..]);
@@ -221,12 +239,27 @@ pub(crate) fn builtin_print<W: OsWorld>(
             if !items.is_empty() {
                 out.push(0);
             }
-        } else {
+        } else if target_var.is_none() || per_line {
             out.push(b'\n');
         }
     }
 
-    write_all_fd(world, out_fd, &out)?;
+    if let Some(var_name) = target_var {
+        if !is_valid_ident(var_name.as_bytes()) {
+            write_stderr(world, "print", "invalid identifier");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let sym = state.intern(var_name.as_bytes());
+        let policy = state.policy.clone();
+        state.scopes.set_var(
+            sym,
+            Value::Scalar(SmallBytes::from(out)),
+            AssignScope::Default,
+            &policy,
+        )?;
+    } else {
+        write_all_fd(world, out_fd, &out)?;
+    }
     Ok(ExitStatus::SUCCESS)
 }
 

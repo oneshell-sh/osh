@@ -62,6 +62,13 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         Ok(self.unit.alloc_word(word, span))
     }
 
+    pub(crate) fn current_source_pos(&self) -> usize {
+        self.peeked.as_ref().map_or_else(
+            || self.lexer.current_span().start as usize,
+            |t| t.span.start as usize,
+        )
+    }
+
     pub(crate) fn peek(&mut self, cmd_pos: bool) -> Result<&Token, Diagnostic> {
         if self.peeked.is_none() {
             self.peeked = Some(self.lexer.next_token(cmd_pos)?);
@@ -468,6 +475,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         let mut redirs: SmallVec<[osh_hir::RedirId; 2]> = SmallVec::new();
         let mut next_alias_cmd_pos = true;
         let mut decl_scope: Option<AssignScope> = None;
+        let mut decl_is_local = false;
+        let mut decl_is_readonly = false;
+        let mut decl_needs_predeclare = false;
         let mut decl_flags_done = false;
         let mut decl_has_non_flag_args = false;
         let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
@@ -496,12 +506,32 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     }
                     if args.is_empty() && !tok.quoted {
                         decl_scope = decl_builtin_base_scope(raw.as_bytes());
+                        decl_is_local = matches!(raw.as_bytes(), b"local" | b"private");
+                        decl_is_readonly = raw.as_bytes() == b"readonly";
+                        if matches!(raw.as_bytes(), b"readonly" | b"export") {
+                            decl_needs_predeclare = true;
+                        }
                     } else if let Some(scope) = decl_scope.as_mut() {
                         if !decl_flags_done && !tok.quoted && is_decl_flag_arg(raw.as_bytes()) {
                             if raw.as_bytes() == b"--" {
                                 decl_flags_done = true;
                             } else {
-                                update_decl_scope(scope, raw.as_bytes());
+                                let fb = raw.as_bytes();
+                                if fb.first() == Some(&b'-') {
+                                    for &ch in &fb[1..] {
+                                        if ch == b'r' {
+                                            decl_is_readonly = true;
+                                            decl_needs_predeclare = true;
+                                        } else if matches!(
+                                            ch,
+                                            b'U' | b'l' | b'u' | b'x' | b'H' | b'g'
+                                        ) || (decl_is_local && ch == b'A')
+                                        {
+                                            decl_needs_predeclare = true;
+                                        }
+                                    }
+                                }
+                                update_decl_scope(scope, fb);
                             }
                         } else if let Some(arr_assign) =
                             self.try_parse_decl_array_assign(&raw, tok.span, *scope)?
@@ -535,7 +565,16 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         ));
                     }
                     self.skip_newlines()?;
+                    let body_start = self.peek(true)?.span.start as usize;
                     let body = self.parse_command()?;
+                    let body_end = self.peeked.as_ref().map_or_else(
+                        || self.lexer.current_span().start as usize,
+                        |t| t.span.start as usize,
+                    );
+                    let source_text = self
+                        .lexer
+                        .source_slice(body_start, body_end)
+                        .map(|s| SmallBytes::from_slice(s.trim_ascii()));
                     let trailing = self.parse_trailing_redirs()?;
                     let has_trailing_redirs = !trailing.is_empty();
                     let body = if has_trailing_redirs {
@@ -558,6 +597,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                             attrs: FuncDefAttrs {
                                 sticky_emulation: None,
                                 has_trailing_redirs,
+                                source_text,
                             },
                         },
                         start_span,
@@ -568,13 +608,59 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         }
 
         if !decl_array_assigns.is_empty() {
-            if !decl_has_non_flag_args && assigns.is_empty() {
+            if !decl_has_non_flag_args && assigns.is_empty() && !decl_needs_predeclare {
                 return Ok(self.unit.alloc_stmt(
                     Stmt::Simple(SimpleCmd {
                         assigns: decl_array_assigns,
                         args: SmallVec::new(),
                         redirs,
                     }),
+                    start_span,
+                ));
+            }
+            if decl_needs_predeclare {
+                let mut decl_args = args;
+                for arr_a in &mut decl_array_assigns {
+                    if let osh_hir::AssignTarget::Var(sym) = arr_a.target
+                        && let Some(name) = self.interner.try_resolve(sym).map(<[u8]>::to_vec)
+                    {
+                        let wid = self
+                            .unit
+                            .alloc_word(osh_hir::WordExpr::literal(name, true), start_span);
+                        decl_args.push(wid);
+                    }
+                    arr_a.scope = AssignScope::Default;
+                }
+                for a in &mut assigns {
+                    a.scope = AssignScope::EnvPrefix;
+                }
+                let decl_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns,
+                        args: decl_args,
+                        redirs: SmallVec::new(),
+                    }),
+                    start_span,
+                );
+                let array_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns: decl_array_assigns,
+                        args: SmallVec::new(),
+                        redirs,
+                    }),
+                    start_span,
+                );
+                let (first, second) = if decl_is_readonly {
+                    (array_stmt, decl_stmt)
+                } else {
+                    (decl_stmt, array_stmt)
+                };
+                return Ok(self.unit.alloc_stmt(
+                    Stmt::List {
+                        first,
+                        op: ListOp::Seq,
+                        second,
+                    },
                     start_span,
                 ));
             }

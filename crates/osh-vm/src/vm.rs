@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use osh_core::{ExitStatus, SmallBytes};
+use osh_core::{ExitStatus, Fd, Pid, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
 use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
@@ -117,6 +117,7 @@ pub(crate) struct ActiveLoop {
     pub(super) break_pc: u32,
     pub(super) continue_pc: u32,
     pub(super) iter_depth: usize,
+    pub(super) continue_iter_depth: usize,
     pub(super) redir_depth: usize,
     pub(super) lexical_depth: usize,
     pub(super) case_depth: usize,
@@ -200,6 +201,7 @@ pub struct ShellVm {
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
+    pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
     rng_state: u64,
     start_instant: Instant,
 }
@@ -234,6 +236,7 @@ impl ShellVm {
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
+            proc_sub_scopes: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -250,6 +253,7 @@ impl ShellVm {
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
+            proc_sub_scopes: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -341,6 +345,31 @@ impl ShellVm {
     #[must_use]
     pub fn elapsed_seconds(&self) -> u64 {
         self.start_instant.elapsed().as_secs()
+    }
+
+    pub(crate) fn push_proc_sub_scope(&mut self) {
+        self.proc_sub_scopes.push(Vec::new());
+    }
+
+    pub(crate) fn record_proc_sub(&mut self, fd: Fd, pid: Pid) {
+        if let Some(top) = self.proc_sub_scopes.last_mut() {
+            top.push((fd, pid));
+        } else {
+            self.proc_sub_scopes.push(vec![(fd, pid)]);
+        }
+    }
+
+    pub(crate) fn pop_proc_sub_scope(&mut self) -> Vec<(Fd, Pid)> {
+        self.proc_sub_scopes.pop().unwrap_or_default()
+    }
+
+    pub(crate) fn cleanup_proc_subs<W: OsWorld>(world: &mut W, items: Vec<(Fd, Pid)>) {
+        for &(fd, _) in &items {
+            let _ = world.close_fd(fd);
+        }
+        for (_, pid) in items {
+            let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
+        }
     }
 
     /// Produces the next pseudo-random integer in `0..32768` (`$RANDOM`).

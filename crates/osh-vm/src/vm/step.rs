@@ -46,14 +46,26 @@ impl ShellVm {
             }
             Op::PushRedirs(idx) => {
                 let redirs = &chunk.redir_lists[idx as usize];
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
+                self.push_proc_sub_scope();
+                let res = {
+                    let mut ctx = ExecCtx {
+                        state,
+                        world,
+                        builtins,
+                        host,
+                        vm: self,
+                    };
+                    apply_redirs(&mut ctx, unit, redirs)
                 };
-                let saved = apply_redirs(&mut ctx, unit, redirs)?;
+                let psubs = self.pop_proc_sub_scope();
+                let mut saved = match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        Self::cleanup_proc_subs(world, psubs);
+                        return Err(err);
+                    }
+                };
+                saved.extend_proc_subs(psubs);
                 frames
                     .last_mut()
                     .expect("active frame")
@@ -261,10 +273,12 @@ impl ShellVm {
                 ..
             } => {
                 let frame = frames.last_mut().expect("active frame");
+                let iter_depth = frame.iter_stack.len();
                 let active = ActiveLoop {
                     break_pc,
                     continue_pc,
-                    iter_depth: frame.iter_stack.len(),
+                    iter_depth,
+                    continue_iter_depth: iter_depth,
                     redir_depth: frame.saved_redirs.len(),
                     lexical_depth: frame.lexical_scopes,
                     case_depth: frame.case_stack.len(),
@@ -327,14 +341,15 @@ impl ShellVm {
                         out
                     }
                 };
-                frames
-                    .last_mut()
-                    .expect("active frame")
-                    .iter_stack
-                    .push(IterState::ForIn {
-                        items: expanded,
-                        idx: 0,
-                    });
+                let frame = frames.last_mut().expect("active frame");
+                frame.iter_stack.push(IterState::ForIn {
+                    items: expanded,
+                    idx: 0,
+                });
+                let new_depth = frame.iter_stack.len();
+                if let Some(lp) = frame.loop_stack.last_mut() {
+                    lp.continue_iter_depth = new_depth;
+                }
                 Ok(ControlFlow::Normal)
             }
             Op::ForInNext { var, exit_pc } => {
@@ -374,11 +389,12 @@ impl ShellVm {
                     coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int()
                 };
                 let remaining = if count_val > 0 { count_val as u64 } else { 0 };
-                frames
-                    .last_mut()
-                    .expect("active frame")
-                    .iter_stack
-                    .push(IterState::Repeat { remaining });
+                let frame = frames.last_mut().expect("active frame");
+                frame.iter_stack.push(IterState::Repeat { remaining });
+                let new_depth = frame.iter_stack.len();
+                if let Some(lp) = frame.loop_stack.last_mut() {
+                    lp.continue_iter_depth = new_depth;
+                }
                 Ok(ControlFlow::Normal)
             }
             Op::RepeatNext { exit_pc } => {
@@ -531,11 +547,19 @@ impl ShellVm {
                 expanded_names.push(expand_word_scalar(&mut ctx, unit, w)?);
             }
         }
+        let source_text: Option<Arc<str>> = attrs
+            .source_text
+            .as_ref()
+            .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
         for name in expanded_names {
             let sym = state.intern(name.as_bytes());
-            let _ = state
-                .functions_mut()
-                .define(sym, dialect, Arc::clone(&fn_hir), *span, None);
+            let _ = state.functions_mut().define(
+                sym,
+                dialect,
+                Arc::clone(&fn_hir),
+                *span,
+                source_text.clone(),
+            );
             if state.current_source_file.is_some() || state.current_lineno > 0 {
                 let source_file = state.current_source_file.clone();
                 let source_line = state.current_lineno;

@@ -394,12 +394,11 @@ fn diff_runtime_09_jit_vs_no_jit_and_deopt() {
 }
 
 // ============================================================================
-// Tracked Zsh 5.9.2 conformance gaps discovered in osh (run with --run-ignored)
+// Zsh 5.9.2 runtime conformance regression tests (previously tracked gaps)
 // ============================================================================
 
 #[test]
-#[ignore = "KNOWN_GAP: process substitution <(...) closes /dev/fd/N across exec and leaks pipe FD in parent"]
-fn known_gap_proc_sub_argv_and_fd_leak() {
+fn diff_runtime_10_proc_sub_argv_and_fd_leak() {
     assert_single_parity("gap_proc_sub_argv", "cat <(print one) <(print two)");
     let script = concat!(
         "list_fds() { local -a fds=(/proc/self/fd/*(:t)); print -r -- \"${(j:,:)${(@on)fds}}\"; }\n",
@@ -412,8 +411,7 @@ fn known_gap_proc_sub_argv_and_fd_leak() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: continue N (N>=2) terminates outer loop instead of advancing it"]
-fn known_gap_continue_n_nested() {
+fn diff_runtime_11_continue_n_nested() {
     assert_single_parity(
         "gap_continue_2",
         r#"out=''; for i in 1 2 3; do for j in a b; do [[ $j == b ]] && continue 2; out+="$i$j,"; done; out+="END,"; done; print -r -- "$out""#,
@@ -421,8 +419,7 @@ fn known_gap_continue_n_nested() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: parameter flags (F), (On), (q+), (#), (M) on #/%, (l:/r:), and :q differ from Zsh 5.9.2"]
-fn known_gap_param_flags_and_modifiers() {
+fn diff_runtime_12_param_flags_and_modifiers() {
     assert_batched_parity(
         "gap_param_flags",
         &[
@@ -433,6 +430,10 @@ fn known_gap_param_flags_and_modifiers() {
             (
                 "flag_On_reverse_numeric",
                 r#"local -a a=(f10 f2 f1 f20); print -r -- "${(j:,:)${(@On)a}}""#,
+            ),
+            (
+                "flag_oi_ci_stable",
+                r#"local -a a=(b A c B a); print -r -- "${(j:,:)${(@oi)a}}""#,
             ),
             (
                 "flag_qplus_quoting",
@@ -456,8 +457,7 @@ fn known_gap_param_flags_and_modifiers() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: arrays/scoping gaps: typeset -U += dedup, slice assign, argv[i]=, assoc-local (t)"]
-fn known_gap_arrays_and_argv() {
+fn diff_runtime_13_arrays_and_argv() {
     assert_batched_parity(
         "gap_arrays_argv",
         &[
@@ -486,8 +486,7 @@ fn known_gap_arrays_and_argv() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: conditionals/glob/arith gaps: [[ 2+3 -eq 5 ]], [[ ax == $p ]], (om), typeset -i16, i64::MIN/-1"]
-fn known_gap_cond_glob_arith() {
+fn diff_runtime_14_cond_glob_arith() {
     assert_batched_parity(
         "gap_cond_glob_arith",
         &[
@@ -495,6 +494,10 @@ fn known_gap_cond_glob_arith() {
             (
                 "cond_var_rhs_literal",
                 r#"local p='a*'; [[ ax == $p ]] && print 1 || print 0"#,
+            ),
+            (
+                "cond_var_rhs_tilde_glob",
+                r#"local p='a*'; [[ ax == $~p ]] && print 1 || print 0"#,
             ),
             (
                 "typeset_i16_radix",
@@ -518,8 +521,7 @@ fn known_gap_cond_glob_arith() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: builtins/traps gaps: print -v, TRAPEXIT, typeset -p/-f, zstyle -L/-s, zformat %(...), noclobber abort"]
-fn known_gap_builtins_and_traps() {
+fn diff_runtime_15_builtins_and_noclobber() {
     assert_batched_parity(
         "gap_builtins",
         &[
@@ -547,11 +549,16 @@ fn known_gap_builtins_and_traps() {
         ],
     );
     assert_single_parity(
+        "gap_noclobber_nonfatal",
+        "setopt noclobber; f=$(mktemp); { print a >$f; } 2>/dev/null; r1=$?; print b >|$f; print -r -- \"$r1|$(cat $f)\"; rm -f $f",
+    );
+}
+
+#[test]
+#[ignore = "KNOWN_GAP: TRAPEXIT function hook in crates/osh/src/session.rs (deferred until p4-wire merge)"]
+fn known_gap_trapexit() {
+    assert_single_parity(
         "gap_trapexit_fn",
         "TRAPEXIT() { print from_trapexit; }; print main",
-    );
-    assert_single_parity(
-        "gap_noclobber_nonfatal",
-        "setopt noclobber; f=$(mktemp); print a >$f 2>/dev/null; r1=$?; print b >|$f; print -r -- \"$r1|$(cat $f)\"; rm -f $f",
     );
 }

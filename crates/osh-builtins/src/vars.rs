@@ -1,6 +1,7 @@
 //! Variable declaration builtins (`export`, `readonly`, `local`, `typeset`, `declare`,
 //! `integer`, `float`) plus option and emulation re-exports.
 
+mod format;
 mod opts;
 
 pub(crate) use opts::{
@@ -8,14 +9,16 @@ pub(crate) use opts::{
     builtin_unsetopt,
 };
 
-use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
+pub(super) use format::print_vars_matching;
+use format::{INT_BASE_MASK, encode_int_base, list_functions};
+use osh_core::{ExitStatus, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
-use crate::util::{is_valid_ident, single_quote_bytes, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, parse_int_arg, write_stderr};
 
 /// Global frame index inside `ScopeStack::frames` (`Universal = 0`, `Global = 1`).
 const GLOBAL_FRAME_IDX: usize = 1;
@@ -24,6 +27,7 @@ const GLOBAL_FRAME_IDX: usize = 1;
 struct TypesetOpts {
     add_flags: VarFlags,
     remove_flags: VarFlags,
+    int_base: Option<u8>,
     force_global: bool,
     force_local: bool,
     array: bool,
@@ -200,6 +204,12 @@ fn run_typeset<W: OsWorld>(
                 b'i' => {
                     set_flag(&mut opts, VarFlags::INTEGER, adding);
                     if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
+                        if adding
+                            && let Some(base) = parse_int_arg(&b[ci + 1..])
+                            && (2..=36).contains(&base)
+                        {
+                            opts.int_base = Some(base as u8);
+                        }
                         break;
                     }
                     if ci + 1 == b.len()
@@ -207,6 +217,12 @@ fn run_typeset<W: OsWorld>(
                         && next.as_bytes().iter().all(u8::is_ascii_digit)
                         && !next.is_empty()
                     {
+                        if adding
+                            && let Some(base) = parse_int_arg(next.as_bytes())
+                            && (2..=36).contains(&base)
+                        {
+                            opts.int_base = Some(base as u8);
+                        }
                         consumed_next = true;
                     }
                 }
@@ -395,6 +411,8 @@ fn apply_typeset_args<W: OsWorld>(
                 Value::AssocArray(FxHashMap::default())
             } else if opts.array {
                 Value::DenseArray(vec![SmallBytes::from_slice(v)])
+            } else if opts.add_flags.contains(VarFlags::INTEGER) {
+                Value::Integer(parse_int_arg(v).unwrap_or(0))
             } else {
                 Value::Scalar(SmallBytes::from_slice(v))
             }),
@@ -429,13 +447,23 @@ fn apply_typeset_args<W: OsWorld>(
                 None if opts.add_flags.contains(VarFlags::FLOAT) => Some(Value::Float(0.0)),
                 None => Some(Value::Scalar(SmallBytes::empty())),
             };
-            if let Err(err) = state.scopes.declare_local(sym, val_to_set, opts.add_flags) {
+            let effective_add = match opts.int_base {
+                Some(b) => opts.add_flags | encode_int_base(b),
+                None => opts.add_flags,
+            };
+            if let Err(err) = state.scopes.declare_local(sym, val_to_set, effective_add) {
                 write_stderr(world, cmd_name, &err.to_string());
                 status = ExitStatus::FAILURE;
                 continue;
             }
-            if !opts.remove_flags.is_empty() {
-                let _ = update_slot_flags(state, sym, VarFlags::empty(), opts.remove_flags, true);
+            if opts.int_base.is_some() || !opts.remove_flags.is_empty() {
+                let clear = if opts.int_base.is_some() {
+                    opts.remove_flags | VarFlags::from_bits_retain(INT_BASE_MASK)
+                } else {
+                    opts.remove_flags
+                };
+                let add_b = opts.int_base.map_or(VarFlags::empty(), encode_int_base);
+                let _ = update_slot_flags(state, sym, add_b, clear, true);
             }
         } else {
             let mode = state.policy.scope_mode;
@@ -472,9 +500,18 @@ fn apply_typeset_args<W: OsWorld>(
                     state.scopes.frames[GLOBAL_FRAME_IDX].ensure_index();
                 }
             }
-            if (!opts.add_flags.is_empty() || !opts.remove_flags.is_empty())
+            let effective_add = match opts.int_base {
+                Some(b) => opts.add_flags | encode_int_base(b),
+                None => opts.add_flags,
+            };
+            let effective_remove = if opts.int_base.is_some() {
+                opts.remove_flags | VarFlags::from_bits_retain(INT_BASE_MASK)
+            } else {
+                opts.remove_flags
+            };
+            if (!effective_add.is_empty() || !effective_remove.is_empty())
                 && let Err(err) =
-                    update_slot_flags(state, sym, opts.add_flags, opts.remove_flags, false)
+                    update_slot_flags(state, sym, effective_add, effective_remove, false)
             {
                 write_stderr(world, cmd_name, &err.to_string());
                 status = ExitStatus::FAILURE;
@@ -528,8 +565,8 @@ fn update_slot_flags(
                 name: sym,
             }));
         }
-        slot.flags |= add;
         slot.flags.remove(remove);
+        slot.flags |= add;
         if let Some(ref mut val) = slot.value {
             if slot.flags.contains(VarFlags::INTEGER) {
                 *val = Value::Integer(val.to_int());
@@ -555,115 +592,4 @@ fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
         Some(pos) => (&bytes[..pos], Some(&bytes[pos + 1..])),
         None => (bytes, None),
     }
-}
-
-pub(super) fn print_vars_matching<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    required: VarFlags,
-    filter_names: Option<&[&[u8]]>,
-    prefix: &str,
-) -> Result<ExitStatus, VmError> {
-    let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-    for frame in &state.scopes.frames {
-        for cell in &frame.slots {
-            if let ScopeCell::Slot(slot) = cell {
-                visible.insert(slot.name, Some(slot));
-            }
-        }
-    }
-    let mut entries: Vec<(&[u8], &VarSlot)> = Vec::new();
-    for slot in visible.into_values().flatten() {
-        if !slot.flags.contains(required) || slot.flags.contains(VarFlags::HIDE) {
-            continue;
-        }
-        let Some(name) = state.interner.try_resolve(slot.name) else {
-            continue;
-        };
-        if let Some(names) = filter_names
-            && !names.contains(&name)
-        {
-            continue;
-        }
-        entries.push((name, slot));
-    }
-    entries.sort_unstable_by_key(|(name, _)| *name);
-
-    let mut out = Vec::new();
-    for (name, slot) in entries {
-        out.extend_from_slice(prefix.as_bytes());
-        out.extend_from_slice(name);
-        if let Some(ref val) = slot.value {
-            out.push(b'=');
-            let scalar = val.to_scalar_bytes(b' ');
-            out.extend_from_slice(&single_quote_bytes(scalar.as_bytes()));
-        }
-        out.push(b'\n');
-    }
-    write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
-}
-
-fn list_functions<W: OsWorld>(
-    names: &[SmallBytes],
-    names_only: bool,
-    pattern_mode: bool,
-    state: &ShellState,
-    world: &mut W,
-) -> Result<ExitStatus, VmError> {
-    let mut list: Vec<&[u8]> = Vec::new();
-    if names.is_empty() || pattern_mode {
-        let mut all_names: Vec<&[u8]> = Vec::new();
-        for (&sym, _) in state.functions.iter() {
-            if let Some(n) = state.interner.try_resolve(sym) {
-                all_names.push(n);
-            }
-        }
-        for (&sym, _) in state.autoloads.iter() {
-            if !state.functions.contains(sym)
-                && let Some(n) = state.interner.try_resolve(sym)
-            {
-                all_names.push(n);
-            }
-        }
-        all_names.sort_unstable();
-        if pattern_mode && !names.is_empty() {
-            let pat_opts = osh_pattern::PatternOpts {
-                extended_glob: state.syntax.extended_glob,
-                ksh_glob: state.syntax.ksh_glob,
-                nocase: state.policy.glob_nocase,
-            };
-            for pat_arg in names {
-                let pat = osh_pattern::compile_pattern_bytes(pat_arg.as_bytes(), pat_opts);
-                for &n in &all_names {
-                    if pat.is_match(n) {
-                        list.push(n);
-                    }
-                }
-            }
-        } else {
-            list = all_names;
-        }
-    } else {
-        for n in names {
-            if let Some(sym) = state.interner.lookup(n.as_bytes())
-                && (state.functions.contains(sym) || state.autoloads.contains(sym))
-            {
-                list.push(n.as_bytes());
-            } else {
-                return Ok(ExitStatus::FAILURE);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for n in list {
-        out.extend_from_slice(n);
-        if names_only {
-            out.push(b'\n');
-        } else {
-            out.extend_from_slice(b" () {\n\t# function\n}\n");
-        }
-    }
-    write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
 }

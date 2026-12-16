@@ -558,6 +558,7 @@ pub(super) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     if count_result {
+        consumed.hash_count = true;
         Ok(ParamVal::Scalar(SmallBytes::from(
             param_val_len(&filtered).to_string(),
         )))

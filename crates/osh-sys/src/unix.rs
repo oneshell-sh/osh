@@ -131,6 +131,27 @@ impl OsWorld for UnixWorld {
         Ok(())
     }
 
+    fn set_cloexec(&mut self, fd: Fd, cloexec: bool) -> Result<(), SysError> {
+        // SAFETY: `fcntl(F_GETFD)` / `fcntl(F_SETFD)` operate only on integer FD flags.
+        let cur = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
+        if cur < 0 {
+            return Err(SysError::last_os_error("fcntl(F_GETFD)"));
+        }
+        let next = if cloexec {
+            cur | libc::FD_CLOEXEC
+        } else {
+            cur & !libc::FD_CLOEXEC
+        };
+        if next != cur {
+            // SAFETY: `fd` is a valid open descriptor and `next` is a valid FD flag bitmask.
+            let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_SETFD, next) };
+            if rc < 0 {
+                return Err(SysError::last_os_error("fcntl(F_SETFD)"));
+            }
+        }
+        Ok(())
+    }
+
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
         // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
         let n = unsafe {

@@ -130,7 +130,15 @@ impl ZshParser<'_, '_, '_, '_> {
                 return Ok(None);
             }
             let var = self.interner.intern(&lhs[..lb]);
-            let index = self.alloc_word(&lhs[lb + 1..lhs.len() - 1], span)?;
+            let index = {
+                let mut ctx = self.word_ctx();
+                let word = crate::param::parse_subscript_word(
+                    &lhs[lb + 1..lhs.len() - 1],
+                    span,
+                    &mut ctx,
+                )?;
+                ctx.unit.alloc_word(word, span)
+            };
             Ok(Some(AssignTarget::Subscript { var, index }))
         } else if is_valid_assign_var(lhs) {
             Ok(Some(AssignTarget::Var(self.interner.intern(lhs))))

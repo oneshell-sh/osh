@@ -52,6 +52,11 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Ok(ArithVal::Int(0));
     }
+    if depth < MAX_ARITH_DEREF_DEPTH
+        && let Some(val) = crate::arith::str_eval::eval_arith_str(ctx, trimmed, depth + 1)?
+    {
+        return Ok(val);
+    }
     Ok(ArithVal::Int(0))
 }
 

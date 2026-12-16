@@ -5,8 +5,9 @@ use smallvec::SmallVec;
 
 use crate::arith::parse_arith_expr;
 use crate::word::{
-    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_word_expr,
-    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_backtick_part,
+    parse_dollar_part, parse_word_expr, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
+    skip_single_quoted,
 };
 
 /// Finds the closing `)` of a Zsh parameter-expansion flag group `(...)`,
@@ -168,14 +169,14 @@ pub(crate) fn parse_subscript(
     }
     // Zsh subscript flags `[(r)...]`, `[(I)...]`, `[(i)...]`, `[(w)...]`, `[(b:pos:I)...]`
     if raw.starts_with(b"(") {
-        let word = parse_word_expr(raw, span, ctx)?;
+        let word = parse_subscript_word(raw, span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         return Ok(Subscript::Key(word_id));
     }
     if let Some(comma) = find_top_level_comma(raw) {
         let lhs = &raw[..comma];
         let rhs = &raw[comma + 1..];
-        let word = parse_word_expr(raw, span, ctx)?;
+        let word = parse_subscript_word(raw, span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         if let Ok(start) = parse_arith_expr(lhs, span, ctx) {
             if rhs.iter().all(u8::is_ascii_whitespace) {
@@ -200,7 +201,7 @@ pub(crate) fn parse_subscript(
     {
         return Ok(Subscript::Index(arith_id));
     }
-    let word = parse_word_expr(raw, span, ctx)?;
+    let word = parse_subscript_word(raw, span, ctx)?;
     let word_id = ctx.unit.alloc_word(word, span);
     if let Ok(arith_id) = parse_arith_expr(raw, span, ctx) {
         return Ok(Subscript::IndexOrKey {
@@ -209,6 +210,94 @@ pub(crate) fn parse_subscript(
         });
     }
     Ok(Subscript::Key(word_id))
+}
+
+/// Parses a Zsh subscript `[...]` word: preserves single/double quotes literally,
+/// expands `$` and backticks, and honors backslash escapes for metacharacters.
+pub(crate) fn parse_subscript_word(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<osh_hir::WordExpr, Diagnostic> {
+    let mut parts: SmallVec<[osh_hir::WordPart; 4]> = SmallVec::new();
+    let mut lit_buf = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < raw.len() {
+        match raw[pos] {
+            b'\\' => {
+                if let Some(&next) = raw.get(pos + 1)
+                    && matches!(
+                        next,
+                        b'\\'
+                            | b'$'
+                            | b'`'
+                            | b']'
+                            | b'['
+                            | b'*'
+                            | b'?'
+                            | b'('
+                            | b')'
+                            | b'|'
+                            | b'~'
+                            | b'^'
+                            | b'#'
+                    )
+                {
+                    if !lit_buf.is_empty() {
+                        parts.push(osh_hir::WordPart::Literal {
+                            bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
+                            quoted: false,
+                        });
+                    }
+                    parts.push(osh_hir::WordPart::Literal {
+                        bytes: SmallBytes::from_slice(&[next]),
+                        quoted: true,
+                    });
+                    pos += 2;
+                    continue;
+                }
+                lit_buf.push(b'\\');
+                pos += 1;
+            }
+            b'$' => {
+                if !lit_buf.is_empty() {
+                    parts.push(osh_hir::WordPart::Literal {
+                        bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
+                        quoted: false,
+                    });
+                }
+                let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            b'`' => {
+                if !lit_buf.is_empty() {
+                    parts.push(osh_hir::WordPart::Literal {
+                        bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
+                        quoted: false,
+                    });
+                }
+                let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
+                parts.push(part);
+                pos = next;
+            }
+            other => {
+                lit_buf.push(other);
+                pos += 1;
+            }
+        }
+    }
+    if !lit_buf.is_empty() {
+        parts.push(osh_hir::WordPart::Literal {
+            bytes: SmallBytes::from(lit_buf),
+            quoted: false,
+        });
+    }
+    Ok(osh_hir::WordExpr {
+        parts,
+        concat_override: None,
+    })
 }
 
 fn is_plain_decimal_or_ident(raw: &[u8]) -> bool {

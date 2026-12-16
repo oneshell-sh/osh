@@ -191,6 +191,22 @@ pub(super) fn sort_and_dedup(
             });
             matches
         }
+        Some((key @ (b'm' | b'a' | b'c'), reverse)) => {
+            matches.sort();
+            matches.dedup();
+            let mut keyed: Vec<(SmallBytes, (i64, i64))> = matches
+                .into_iter()
+                .map(|m| {
+                    let t = path_time(world, m.as_bytes(), key);
+                    (m, t)
+                })
+                .collect();
+            keyed.sort_by(|(a, ta), (b, tb)| {
+                let ord = if reverse { ta.cmp(tb) } else { tb.cmp(ta) };
+                ord.then_with(|| a.cmp(b))
+            });
+            keyed.into_iter().map(|(m, _)| m).collect()
+        }
         Some((_, reverse)) => {
             matches.sort();
             matches.dedup();
@@ -213,6 +229,18 @@ fn path_size(world: &dyn OsWorld, path: &[u8]) -> u64 {
         .ok()
         .and_then(|p| world.lstat(&p).ok())
         .map_or(0, |m| m.size)
+}
+
+fn path_time(world: &dyn OsWorld, path: &[u8], key: u8) -> (i64, i64) {
+    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+    NulFreeBytes::new(trimmed)
+        .ok()
+        .and_then(|p| world.lstat(&p).ok())
+        .map_or((0, 0), |m| match key {
+            b'a' => (m.atime_sec, 0),
+            b'c' => (m.ctime_sec, 0),
+            _ => (m.mtime_sec, m.mtime_nsec),
+        })
 }
 
 pub(super) fn apply_slice(

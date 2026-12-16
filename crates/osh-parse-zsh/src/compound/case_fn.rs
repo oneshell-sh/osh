@@ -1,3 +1,4 @@
+use osh_core::SmallBytes;
 use osh_frontend::Diagnostic;
 use osh_hir::{
     BlockScopeKind, CaseArm, CaseTerminator, FuncDefAttrs, RedirId, Stmt, StmtId, WordId,
@@ -203,7 +204,13 @@ impl ZshParser<'_, '_, '_, '_> {
             ));
         }
         self.skip_newlines()?;
+        let body_start = self.peek(true)?.span.start as usize;
         let body = self.parse_command()?;
+        let body_end = self.current_source_pos();
+        let source_text = self
+            .lexer
+            .source_slice(body_start, body_end)
+            .map(|s| SmallBytes::from_slice(s.trim_ascii()));
         let trailing = self.parse_trailing_redirs()?;
         let has_trailing_redirs = !trailing.is_empty();
         let body = if has_trailing_redirs {
@@ -225,6 +232,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 attrs: FuncDefAttrs {
                     sticky_emulation: None,
                     has_trailing_redirs,
+                    source_text,
                 },
             },
             kw.span,

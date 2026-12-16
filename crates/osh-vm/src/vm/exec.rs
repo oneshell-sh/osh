@@ -39,6 +39,42 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stmt_id: StmtId,
 ) -> Result<SimpleOutcome, VmError> {
+    ctx.vm.push_proc_sub_scope();
+    let res = exec_simple_cmd_inner(ctx, unit, stmt_id);
+    let psubs = ctx.vm.pop_proc_sub_scope();
+    match res {
+        Ok(SimpleOutcome::PushFunctionCall {
+            func_id,
+            func_name,
+            func_dialect,
+            hir,
+            args,
+            mut saved_redirs,
+            has_temp_env,
+        }) => {
+            saved_redirs.extend_proc_subs(psubs);
+            Ok(SimpleOutcome::PushFunctionCall {
+                func_id,
+                func_name,
+                func_dialect,
+                hir,
+                args,
+                saved_redirs,
+                has_temp_env,
+            })
+        }
+        other => {
+            crate::vm::ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            other
+        }
+    }
+}
+
+fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stmt_id: StmtId,
+) -> Result<SimpleOutcome, VmError> {
     let cmd = match unit.stmt(stmt_id).map(|(s, _)| s) {
         Some(Stmt::Simple(sc)) => sc,
         _ => {
@@ -94,7 +130,15 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 2. Assignment-only or redirection-only command (no argv).
     if argv.is_empty() {
-        let saved = apply_redirs(ctx, unit, &cmd.redirs)?;
+        let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
+            Ok(s) => s,
+            Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+            Err(err) => {
+                let _ = write_redir_error(ctx.world, &err);
+                ctx.state.last_status = ExitStatus::FAILURE;
+                return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            }
+        };
         let assign_res = apply_assignments(ctx, unit, &cmd.assigns, false);
         let restore_res = saved.restore(ctx.world);
         assign_res?;
@@ -159,7 +203,15 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // 3. Apply redirections before dispatch; restore on any failure.
-    let saved_redirs = apply_redirs(ctx, unit, &cmd.redirs)?;
+    let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
+        Ok(s) => s,
+        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+        Err(err) => {
+            let _ = write_redir_error(ctx.world, &err);
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+        }
+    };
 
     // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
     if let Some(entry) = func_entry {
@@ -413,6 +465,15 @@ fn write_stderr_msg<W: OsWorld>(
     line.extend_from_slice(b"osh: ");
     line.extend_from_slice(cmd);
     line.extend_from_slice(b": ");
+    line.extend_from_slice(msg.as_bytes());
+    line.push(b'\n');
+    write_all_fd(world, Fd::STDERR, &line)
+}
+
+fn write_redir_error<W: OsWorld>(world: &mut W, err: &VmError) -> Result<(), osh_sys::SysError> {
+    let msg = err.to_string();
+    let mut line = Vec::with_capacity(msg.len() + 6);
+    line.extend_from_slice(b"osh: ");
     line.extend_from_slice(msg.as_bytes());
     line.push(b'\n');
     write_all_fd(world, Fd::STDERR, &line)

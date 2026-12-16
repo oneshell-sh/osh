@@ -270,6 +270,48 @@ pub(crate) fn single_quote_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Minimal Zsh readable quoting (matches `(q+)`, `zstyle -L`, and `typeset -p`).
+#[must_use]
+pub(crate) fn quote_zsh_minimal(bytes: &[u8]) -> Vec<u8> {
+    if bytes.is_empty() {
+        return b"''".to_vec();
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        let mut out = Vec::with_capacity(bytes.len() + 6);
+        out.extend_from_slice(b"$'");
+        for &b in bytes {
+            match b {
+                0x07 => out.extend_from_slice(b"\\a"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x1b => out.extend_from_slice(b"\\e"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                0x0b => out.extend_from_slice(b"\\v"),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\'' => out.extend_from_slice(b"\\'"),
+                0..=0x1f | 0x7f => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
+                _ => out.push(b),
+            }
+        }
+        out.push(b'\'');
+        return out;
+    }
+    let all_safe = bytes.iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
+            )
+    });
+    if all_safe {
+        bytes.to_vec()
+    } else {
+        single_quote_bytes(bytes)
+    }
+}
+
 /// Looks up a scalar variable in `state` by ASCII name.
 #[must_use]
 pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {

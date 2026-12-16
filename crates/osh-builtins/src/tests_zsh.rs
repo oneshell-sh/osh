@@ -415,7 +415,7 @@ fn zstyle_full_lifecycle_lookup_test_eval_list_delete() {
         ),
         ExitStatus::SUCCESS
     );
-    assert!(String::from_utf8_lossy(w_list.stdout_bytes()).starts_with("zstyle -e :dyn:"));
+    assert!(String::from_utf8_lossy(w_list.stdout_bytes()).starts_with("zstyle -e ':dyn:*'"));
 
     assert_eq!(
         s(

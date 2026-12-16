@@ -8,7 +8,10 @@ use rustc_hash::FxHashSet;
 
 use crate::error::VmError;
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
-use crate::expand::modifiers::natural_cmp;
+use crate::expand::modifiers::{
+    apply_zsh_pad, natural_cmp, natural_cmp_ci, zsh_codepoint_to_utf8, zsh_quote_backslash,
+    zsh_quote_double, zsh_quote_plus, zsh_quote_single, zsh_unquote,
+};
 use crate::expand::prompt::expand_prompt;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -19,6 +22,7 @@ pub(crate) struct ConsumedZshFlags {
     pub(crate) keys: bool,
     pub(crate) word_count: bool,
     pub(crate) char_count: bool,
+    pub(crate) hash_count: bool,
 }
 
 /// Intermediate parameter expansion value preserving scalar vs array shape.
@@ -95,6 +99,16 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
         assoc_kv_handled = true;
     }
 
+    let has_sort_dir = flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::SortAsc | ZshParamFlag::SortDesc));
+    let sort_ci = flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"i"));
+    let sort_num = flags
+        .iter()
+        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"n"));
+
     for flag in flags {
         val = match flag {
             ZshParamFlag::SplitLines => {
@@ -153,12 +167,12 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ZshParamFlag::SortAsc => {
                 let mut elems = val.into_elements();
-                elems.sort();
+                sort_zsh_elements(&mut elems, false, sort_ci, sort_num);
                 ParamVal::Array(elems)
             }
             ZshParamFlag::SortDesc => {
                 let mut elems = val.into_elements();
-                elems.sort_by(|a, b| b.cmp(a));
+                sort_zsh_elements(&mut elems, true, sort_ci, sort_num);
                 ParamVal::Array(elems)
             }
             ZshParamFlag::Upper => val.map_strings(to_upper_bytes),
@@ -166,12 +180,32 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             ZshParamFlag::Capitalize => val.map_strings(capitalize_bytes),
             ZshParamFlag::Quote => val.map_strings(|s| zsh_quote_backslash(s.as_bytes())),
             ZshParamFlag::EvalParam => val,
-            ZshParamFlag::Raw(raw) => {
-                apply_raw_zsh_flag(ctx, val, raw.as_bytes(), raw_type_info, consumed)?
-            }
+            ZshParamFlag::Raw(raw) => apply_raw_zsh_flag(
+                ctx,
+                val,
+                raw.as_bytes(),
+                raw_type_info,
+                consumed,
+                has_sort_dir,
+            )?,
         };
     }
     Ok(val)
+}
+
+fn sort_zsh_elements(elems: &mut [SmallBytes], desc: bool, ci: bool, num: bool) {
+    elems.sort_by(|a, b| {
+        let ord = match (ci, num) {
+            (false, false) => a.cmp(b),
+            (true, false) => a
+                .as_bytes()
+                .to_ascii_lowercase()
+                .cmp(&b.as_bytes().to_ascii_lowercase()),
+            (false, true) => natural_cmp(a.as_bytes(), b.as_bytes()),
+            (true, true) => natural_cmp_ci(a.as_bytes(), b.as_bytes()),
+        };
+        if desc { ord.reverse() } else { ord }
+    });
 }
 
 fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -180,13 +214,23 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     raw_type_info: Option<(&Value, VarFlags)>,
     consumed: ConsumedZshFlags,
+    has_sort_dir: bool,
 ) -> Result<ParamVal, VmError> {
     match raw {
+        b"F" => Ok(ParamVal::Scalar(val.to_scalar(b"\n"))),
         b"%" => Ok(val.map_strings(|s| expand_prompt(s.as_bytes(), ctx.state, ctx.world))),
         b"e" => eval_zsh_e_flag(ctx, val),
+        b"q+" => Ok(val.map_strings(|s| zsh_quote_plus(s.as_bytes()))),
         b"qq" => Ok(val.map_strings(|s| zsh_quote_single(s.as_bytes()))),
         b"qqq" => Ok(val.map_strings(|s| zsh_quote_double(s.as_bytes()))),
         b"Q" => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
+        b"#" => {
+            if consumed.hash_count {
+                Ok(val)
+            } else {
+                Ok(val.map_strings(|s| zsh_codepoint_to_utf8(s.as_bytes())))
+            }
+        }
         b"t" => Ok(ParamVal::Scalar(describe_param_type(raw_type_info))),
         b"a" => {
             let mut elems = val.into_elements();
@@ -194,17 +238,19 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(ParamVal::Array(elems))
         }
         b"i" => {
+            if has_sort_dir {
+                return Ok(val);
+            }
             let mut elems = val.into_elements();
-            elems.sort_by(|a, b| {
-                a.as_bytes()
-                    .to_ascii_lowercase()
-                    .cmp(&b.as_bytes().to_ascii_lowercase())
-            });
+            sort_zsh_elements(&mut elems, false, true, false);
             Ok(ParamVal::Array(elems))
         }
         b"n" => {
+            if has_sort_dir {
+                return Ok(val);
+            }
             let mut elems = val.into_elements();
-            elems.sort_by(|a, b| natural_cmp(a.as_bytes(), b.as_bytes()));
+            sort_zsh_elements(&mut elems, false, false, true);
             Ok(ParamVal::Array(elems))
         }
         b"w" => {
@@ -225,6 +271,9 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Err(_) => s.len(),
             };
             Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))
+        }
+        other if matches!(other.first(), Some(b'l' | b'r')) && other.len() >= 3 => {
+            Ok(val.map_strings(|s| apply_zsh_pad(s, other)))
         }
         _ => Ok(val),
     }
@@ -570,111 +619,6 @@ fn capitalize_bytes(s: SmallBytes) -> SmallBytes {
         } else {
             out.push(b);
             new_word = true;
-        }
-    }
-    SmallBytes::from(out)
-}
-
-fn zsh_quote_backslash(input: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(input.len() + 8);
-    for &b in input {
-        if matches!(
-            b,
-            b' ' | b'\t'
-                | b'\n'
-                | b'\\'
-                | b'\''
-                | b'"'
-                | b'$'
-                | b'`'
-                | b'*'
-                | b'?'
-                | b'['
-                | b']'
-                | b'('
-                | b')'
-                | b'{'
-                | b'}'
-                | b'|'
-                | b'&'
-                | b';'
-                | b'<'
-                | b'>'
-                | b'#'
-                | b'~'
-                | b'!'
-        ) {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    SmallBytes::from(out)
-}
-
-pub(crate) fn zsh_quote_single(input: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(input.len() + 2);
-    out.push(b'\'');
-    for &b in input {
-        if b == b'\'' {
-            out.extend_from_slice(b"'\\''");
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(b'\'');
-    SmallBytes::from(out)
-}
-
-fn zsh_quote_double(input: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(input.len() + 2);
-    out.push(b'"');
-    for &b in input {
-        if matches!(b, b'"' | b'\\' | b'$' | b'`') {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    out.push(b'"');
-    SmallBytes::from(out)
-}
-
-pub(crate) fn zsh_unquote(input: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < input.len() {
-        let b = input[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            } else {
-                out.push(b);
-            }
-            i += 1;
-        } else if in_double {
-            if b == b'"' {
-                in_double = false;
-                i += 1;
-            } else if b == b'\\' && i + 1 < input.len() {
-                out.push(input[i + 1]);
-                i += 2;
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        } else if b == b'\'' {
-            in_single = true;
-            i += 1;
-        } else if b == b'"' {
-            in_double = true;
-            i += 1;
-        } else if b == b'\\' && i + 1 < input.len() {
-            out.push(input[i + 1]);
-            i += 2;
-        } else {
-            out.push(b);
-            i += 1;
         }
     }
     SmallBytes::from(out)

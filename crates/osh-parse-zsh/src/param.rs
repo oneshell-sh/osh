@@ -9,7 +9,7 @@ use osh_hir::{
 };
 use smallvec::SmallVec;
 
-pub(crate) use flags::{find_matching_bracket, parse_subscript};
+pub(crate) use flags::{find_matching_bracket, parse_subscript, parse_subscript_word};
 pub(crate) use unbraced::{
     attach_unbraced_subscripts, has_unbraced_zsh_prefixed_param, parse_unbraced_zsh_prefixed_param,
 };
