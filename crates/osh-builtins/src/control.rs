@@ -76,7 +76,7 @@ pub(crate) fn builtin_return<W: OsWorld>(
     let code = match args.first() {
         None => state.last_status,
         Some(arg) => match eval_arith_int_arg(arg.as_bytes(), state, world, host)? {
-            Some(n) => ExitStatus((n & 0xff) as i32),
+            Some(n) => ExitStatus(n as i32),
             None => {
                 write_stderr(world, "return", "numeric argument required");
                 return Ok(ExitStatus::FAILURE);
@@ -99,8 +99,16 @@ pub(crate) fn builtin_break<W: OsWorld>(
         Some(arg) => match parse_int_arg(arg.as_bytes()) {
             Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
             _ => {
-                write_stderr(world, "break", "invalid loop count");
-                return Ok(ExitStatus::FAILURE);
+                write_stderr(
+                    world,
+                    "break",
+                    &format!(
+                        "argument is not positive: {}",
+                        String::from_utf8_lossy(arg.as_bytes())
+                    ),
+                );
+                state.last_status = ExitStatus::FAILURE;
+                return Err(VmError::Exit(ExitStatus::FAILURE));
             }
         },
     };
@@ -120,8 +128,16 @@ pub(crate) fn builtin_continue<W: OsWorld>(
         Some(arg) => match parse_int_arg(arg.as_bytes()) {
             Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
             _ => {
-                write_stderr(world, "continue", "invalid loop count");
-                return Ok(ExitStatus::FAILURE);
+                write_stderr(
+                    world,
+                    "continue",
+                    &format!(
+                        "argument is not positive: {}",
+                        String::from_utf8_lossy(arg.as_bytes())
+                    ),
+                );
+                state.last_status = ExitStatus::FAILURE;
+                return Err(VmError::Exit(ExitStatus::FAILURE));
             }
         },
     };
@@ -195,8 +211,12 @@ fn run_source<W: OsWorld>(
                 String::from_utf8_lossy(file.as_bytes())
             ),
         );
-        return Ok(ExitStatus::FAILURE);
+        return Ok(ExitStatus::NOT_FOUND);
     };
+    let is_empty_source = NulFreeBytes::new(resolved.as_bytes())
+        .ok()
+        .and_then(|p| world.stat(&p).ok())
+        .is_some_and(|m| m.size == 0);
     let script_args = &args[1..];
     let saved_pos = if !script_args.is_empty() {
         let prev = state.scopes.positional_params().to_vec();
@@ -206,6 +226,9 @@ fn run_source<W: OsWorld>(
         None
     };
 
+    if is_empty_source {
+        state.last_status = ExitStatus::SUCCESS;
+    }
     let res = host.source_file(state, world, &resolved, None, script_args);
     if let Some(prev) = saved_pos {
         state.scopes.set_positional_params(prev);

@@ -10,7 +10,9 @@ use smallvec::SmallVec;
 
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::word::{WordCtx, parse_heredoc_word, parse_word_expr};
-use assign::{decl_builtin_base_scope, is_decl_flag_arg, update_decl_scope};
+use assign::{
+    decl_builtin_base_scope, is_decl_flag_arg, is_standalone_bang_end, update_decl_scope,
+};
 
 /// Incremental recursive-descent Zsh parser lowering directly into [`HirUnit`].
 pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
@@ -132,7 +134,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
     pub(crate) fn drain_heredocs(&mut self) -> Result<(), Diagnostic> {
         while let Some(pending) = self.heredocs.pop_front() {
             let mut body_buf = Vec::new();
-            while let Some(line) = self.lexer.read_heredoc_line() {
+            while let Some((line, had_nl)) = self.lexer.read_heredoc_line_with_nl() {
                 let effective = if pending.strip_tabs {
                     strip_leading_tabs(line)
                 } else {
@@ -142,7 +144,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     break;
                 }
                 body_buf.extend_from_slice(effective);
-                body_buf.push(b'\n');
+                if had_nl {
+                    body_buf.push(b'\n');
+                }
             }
             let span = self
                 .unit
@@ -374,7 +378,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 _ => return Ok(lhs),
             };
             let op_tok = self.next_tok(false)?;
-            self.skip_newlines()?;
+            self.skip_newlines_and_semis()?;
             let rhs = self.parse_pipeline()?;
             lhs = self.unit.alloc_stmt(
                 Stmt::List {
@@ -392,6 +396,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         let mut negated = false;
         let start_span = self.peek(true)?.span;
 
+        let mut saw_bang = false;
         loop {
             if !timed && self.peek(true)?.is_keyword(b"time") {
                 let _t = self.next_tok(true)?;
@@ -399,9 +404,16 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             } else if self.peek(true)?.is_keyword(b"!") {
                 let _b = self.next_tok(true)?;
                 negated = !negated;
+                saw_bang = true;
             } else {
                 break;
             }
+        }
+
+        let brace_depth = self.brace_depth;
+        if saw_bang && is_standalone_bang_end(self.peek(true)?, brace_depth) {
+            let stmt = self.make_standalone_bang(negated, start_span);
+            return self.finish_pipeline_from(stmt, start_span, false, timed);
         }
 
         let first = self.parse_command()?;
@@ -426,7 +438,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 _ => break,
             };
             let _op = self.next_tok(false)?;
-            self.skip_newlines()?;
+            self.skip_newlines_and_semis()?;
             pipe_stderr.push(is_err);
             stages.push(self.parse_command()?);
         }

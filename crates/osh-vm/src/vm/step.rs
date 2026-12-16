@@ -1,14 +1,16 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
+mod special;
+
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus};
-use osh_hir::{AssignScope, FlowControl, LoopStmt, Stmt};
+use osh_hir::{FlowControl, LoopStmt, Stmt};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::{coerce_scalar_to_arith, eval_arith};
+use crate::arith::coerce_scalar_to_arith;
 use crate::bytecode::{BytecodeChunk, Op, compile_hir};
 use crate::cond::eval_cond;
 use crate::error::{ControlFlow, VmError};
@@ -19,6 +21,7 @@ use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{
     exec_async, exec_pipeline, exec_subshell, negate_status, sub_unit_for_stmt,
 };
+use crate::vm::step::special::{run_arith_op, step_for_in_next, try_exec_special_simple_cmd};
 use crate::vm::unwind::{cleanup_finished_frame, read_try_block_error, set_try_block_error};
 use crate::vm::{ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm};
 
@@ -102,6 +105,12 @@ impl ShellVm {
                     host,
                     vm: self,
                 };
+                if let Some(st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
+                    if state.policy.errexit && !st.is_success() {
+                        return Ok(ControlFlow::Exit(st));
+                    }
+                    return Ok(ControlFlow::Normal);
+                }
                 match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
                     SimpleOutcome::Done(st) => {
                         if state.policy.errexit && !st.is_success() {
@@ -204,12 +213,7 @@ impl ShellVm {
                     host,
                     vm: self,
                 };
-                let val = eval_arith(&mut ctx, unit, arith_id)?;
-                state.last_status = if val.is_truthy() {
-                    ExitStatus::SUCCESS
-                } else {
-                    ExitStatus::FAILURE
-                };
+                run_arith_op(&mut ctx, unit, arith_id, true)?;
                 Ok(ControlFlow::Normal)
             }
             Op::ExecArithEval(arith_id) => {
@@ -220,7 +224,7 @@ impl ShellVm {
                     host,
                     vm: self,
                 };
-                let _ = eval_arith(&mut ctx, unit, arith_id)?;
+                run_arith_op(&mut ctx, unit, arith_id, false)?;
                 Ok(ControlFlow::Normal)
             }
             Op::ExecCondCmd(cond_id) => {
@@ -318,11 +322,14 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ForInInit { stmt, .. } => {
-                let items_opt = match unit.stmt(stmt).map(|(s, _)| s) {
+                let (items_opt, empty_body) = match unit.stmt(stmt).map(|(s, _)| s) {
                     Some(Stmt::Loop(
-                        LoopStmt::ForIn { items, .. } | LoopStmt::Select { items, .. },
-                    )) => items.clone(),
-                    _ => None,
+                        LoopStmt::ForIn { items, body, .. } | LoopStmt::Select { items, body, .. },
+                    )) => (
+                        items.clone(),
+                        matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
+                    ),
+                    _ => (None, false),
                 };
                 let expanded = match items_opt {
                     None => state.scopes.positional_params().to_vec(),
@@ -341,6 +348,9 @@ impl ShellVm {
                         out
                     }
                 };
+                if empty_body {
+                    state.last_status = ExitStatus::SUCCESS;
+                }
                 let frame = frames.last_mut().expect("active frame");
                 frame.iter_stack.push(IterState::ForIn {
                     items: expanded,
@@ -354,26 +364,7 @@ impl ShellVm {
             }
             Op::ForInNext { var, exit_pc } => {
                 let frame = frames.last_mut().expect("active frame");
-                let next_val = match frame.iter_stack.last_mut() {
-                    Some(IterState::ForIn { items, idx }) if *idx < items.len() => {
-                        let v = items[*idx].clone();
-                        *idx += 1;
-                        Some(v)
-                    }
-                    _ => None,
-                };
-                match next_val {
-                    Some(v) => {
-                        let policy = state.policy.clone();
-                        state.scopes.set_var(
-                            var,
-                            Value::Scalar(v),
-                            AssignScope::Default,
-                            &policy,
-                        )?;
-                    }
-                    None => frame.pc = exit_pc as usize,
-                }
+                step_for_in_next(frame, chunk, unit, state, var, exit_pc)?;
                 Ok(ControlFlow::Normal)
             }
             Op::RepeatInit { count_word } => {
@@ -483,7 +474,7 @@ impl ShellVm {
                     if read_try_block_error(state) != Some(0) {
                         return Err(err);
                     }
-                    state.last_status = ExitStatus::SUCCESS;
+                    state.last_status = ExitStatus::FAILURE;
                     frame.pc = pending.after_pc as usize;
                     return Ok(ControlFlow::Normal);
                 }
@@ -712,8 +703,7 @@ impl ShellVm {
         };
         match fc {
             FlowControl::Return(w) => {
-                let code =
-                    eval_opt_num(*w)?.map_or(state.last_status, |n| ExitStatus((n & 0xff) as i32));
+                let code = eval_opt_num(*w)?.map_or(state.last_status, |n| ExitStatus(n as i32));
                 state.last_status = code;
                 Ok(ControlFlow::Return(code))
             }

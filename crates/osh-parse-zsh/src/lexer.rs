@@ -133,8 +133,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     }
 
     /// Reads one physical line directly from the underlying source buffer for here-doc bodies.
-    pub fn read_heredoc_line(&mut self) -> Option<&'src [u8]> {
-        self.cursor.read_line()
+    /// Reads one physical line for a pending here-document body along with whether it ended in `\n`.
+    pub fn read_heredoc_line_with_nl(&mut self) -> Option<(&'src [u8], bool)> {
+        let before = self.cursor.pos();
+        let line = self.cursor.read_line()?;
+        let had_nl = self.cursor.pos() > before + line.len();
+        Some((line, had_nl))
     }
 
     /// Returns the current byte span anchor (the alias origin when inside an expansion).
@@ -538,8 +542,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             (b'<', Some(b'>'), _, _) => (TokenKind::LessGreat, 2),
             (b'<', Some(b'&'), _, _) => (TokenKind::LessAmp, 2),
             (b'<', _, _, _) => (TokenKind::Less, 1),
+            (b'>', Some(b'>'), Some(b'&'), Some(b'|' | b'!')) => (TokenKind::AmpDGreatClobber, 4),
+            (b'>', Some(b'>'), Some(b'&'), _) => (TokenKind::AmpDGreat, 3),
             (b'>', Some(b'>'), Some(b'|' | b'!'), _) => (TokenKind::AppendClobber, 3),
             (b'>', Some(b'>'), _, _) => (TokenKind::DGreater, 2),
+            (b'>', Some(b'&'), Some(b'|' | b'!'), _) => (TokenKind::AmpGreatClobber, 3),
             (b'>', Some(b'|' | b'!'), _, _) => (TokenKind::Clobber, 2),
             (b'>', Some(b'&'), _, _) => (TokenKind::GreatAmp, 2),
             (b'>', _, _, _) => (TokenKind::Greater, 1),

@@ -280,3 +280,50 @@ fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     None
 }
+
+pub(crate) fn is_standalone_bang_end(tok: &crate::lexer::Token, brace_depth: usize) -> bool {
+    matches!(
+        tok.kind,
+        TokenKind::Semi
+            | TokenKind::Newline
+            | TokenKind::Eof
+            | TokenKind::AndIf
+            | TokenKind::OrIf
+            | TokenKind::Amp
+            | TokenKind::AmpBang
+            | TokenKind::AmpPipe
+            | TokenKind::RParen
+            | TokenKind::DoubleSemi
+            | TokenKind::SemiAmp
+            | TokenKind::SemiPipe
+            | TokenKind::DoubleSemiAmp
+    ) || (brace_depth > 0 && tok.is_keyword(b"}"))
+        || matches!(
+            tok.unquoted_word(),
+            Some(b"then" | b"elif" | b"else" | b"fi" | b"do" | b"done" | b"esac")
+        )
+}
+
+impl ZshParser<'_, '_, '_, '_> {
+    pub(crate) fn skip_newlines_and_semis(&mut self) -> Result<(), Diagnostic> {
+        while matches!(self.peek(true)?.kind, TokenKind::Newline | TokenKind::Semi) {
+            let sep = self.next_tok(true)?;
+            if sep.kind == TokenKind::Newline {
+                self.drain_heredocs()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn make_standalone_bang(&mut self, negated: bool, span: Span) -> osh_hir::StmtId {
+        let val = i64::from(!negated);
+        let aid = self.unit.alloc_arith(osh_hir::ArithExpr::Int(val), span);
+        self.unit.alloc_stmt(
+            osh_hir::Stmt::ArithCmd {
+                expr: aid,
+                redirs: SmallVec::new(),
+            },
+            span,
+        )
+    }
+}

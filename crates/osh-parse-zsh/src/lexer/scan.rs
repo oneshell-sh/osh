@@ -9,11 +9,14 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     pub fn is_arith_cmd_ahead(&mut self) -> bool {
         self.pop_exhausted_frames();
         self.skip_horizontal_ws();
-        if self.peek_raw() != Some(b'(') || self.peek_raw_n(1) != Some(b'(') {
-            return false;
-        }
-        let mut i = 2usize;
-        let mut depth: usize = 2;
+        self.peek_raw() == Some(b'(')
+            && self.peek_raw_n(1) == Some(b'(')
+            && self.is_double_paren_arith_ahead(2)
+    }
+
+    fn is_double_paren_arith_ahead(&self, start: usize) -> bool {
+        let mut i = start;
+        let mut depth: usize = 0;
         let mut in_single = false;
         let mut in_double = false;
         while let Some(b) = self.peek_raw_n(i) {
@@ -39,12 +42,8 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'\'' => in_single = true,
                 b'"' => in_double = true,
                 b'(' => depth += 1,
-                b')' => {
-                    if depth == 2 {
-                        return self.peek_raw_n(i + 1) == Some(b')');
-                    }
-                    depth -= 1;
-                }
+                b')' if depth > 0 => depth -= 1,
+                b')' => return self.peek_raw_n(i + 1) == Some(b')'),
                 _ => {}
             }
             i += 1;
@@ -328,7 +327,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 out.push(self.bump_raw().expect("{"));
                 self.scan_balanced_braces(out, mark, in_double)
             }
-            Some(b'(') if self.peek_raw_n(2) == Some(b'(') => {
+            Some(b'(')
+                if self.peek_raw_n(2) == Some(b'(') && self.is_double_paren_arith_ahead(3) =>
+            {
                 out.push(self.bump_raw().expect("$"));
                 out.push(self.bump_raw().expect("("));
                 out.push(self.bump_raw().expect("("));

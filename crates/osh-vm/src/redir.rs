@@ -6,7 +6,7 @@ use std::io;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
-use osh_state::Value;
+use osh_state::{Value, VarFlags};
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError, WaitOpts};
 use smallvec::SmallVec;
 
@@ -129,6 +129,37 @@ impl SavedFdFrame {
             None => Ok(()),
         }
     }
+
+    /// Commits redirected descriptors permanently (used by `exec` without a command),
+    /// closing only the high backup copies and waiting for any helper children.
+    pub fn commit_permanent<W: OsWorld>(self, world: &mut W) {
+        for entry in self.entries {
+            if let Some(hi) = entry.saved {
+                let _ = world.close_fd(hi);
+            }
+        }
+        for (fd, _) in &self.proc_subs {
+            let _ = world.close_fd(*fd);
+        }
+        for (_, pid) in self.proc_subs {
+            loop {
+                match world.wait_pid(pid, WaitOpts::default()) {
+                    Ok(_) => break,
+                    Err(err) if err.is_interrupted() => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        for pid in self.multio_children {
+            loop {
+                match world.wait_pid(pid, WaitOpts::default()) {
+                    Ok(_) => break,
+                    Err(err) if err.is_interrupted() => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }
 
 /// Applies an ordered slice of HIR redirections, returning a [`SavedFdFrame`] for restoration.
@@ -190,7 +221,13 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let target_fd = match redir.fd {
-        RedirFd::Default => default_fd_for(&redir.kind),
+        RedirFd::Default => match redir.kind {
+            RedirKind::File {
+                mode: OpenMode::ReadWrite,
+                ..
+            } => Fd::STDIN,
+            _ => default_fd_for(&redir.kind),
+        },
         RedirFd::Explicit(fd) => fd,
         RedirFd::VarAlloc(_) => unreachable!(),
     };
@@ -284,23 +321,78 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: osh_core::Symbol,
     kind: &RedirKind,
 ) -> Result<(), VmError> {
-    if matches!(kind, RedirKind::Close) {
-        if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-            && let Some(ref val) = slot.value
-            && let Ok(fd) = Fd::new(val.to_int() as i32)
-        {
-            let _ = ctx.world.close_fd(fd);
+    let var_name = String::from_utf8_lossy(ctx.state.interner.resolve(sym)).into_owned();
+    let is_close = match kind {
+        RedirKind::Close => true,
+        RedirKind::Dup { target, .. } => expand_word_scalar(ctx, unit, *target)?.as_bytes() == b"-",
+        _ => false,
+    };
+    if is_close {
+        if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) {
+            if slot.flags.contains(VarFlags::READONLY) {
+                return Err(VmError::Runtime(format!(
+                    "can't close file descriptor from readonly parameter {var_name}"
+                )));
+            }
+            if let Some(ref val) = slot.value {
+                let raw = val.to_int();
+                if let Ok(fd) = Fd::new(raw as i32) {
+                    if let Err(err) = ctx.world.close_fd(fd) {
+                        if is_ebadf(err) {
+                            return Err(VmError::Runtime(format!("{raw}: bad file descriptor")));
+                        }
+                        return Err(VmError::Sys(err));
+                    }
+                    return Ok(());
+                }
+            }
         }
-        return Ok(());
+        return Err(VmError::Runtime(format!(
+            "cannot close file descriptor from parameter {var_name}"
+        )));
     }
-    let opened = open_redir_source_fd(ctx, unit, kind)?;
+    if ctx.state.policy.noclobber
+        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(ref val) = slot.value
+    {
+        let existing = val.to_int();
+        if existing >= 0 {
+            return Err(VmError::Runtime(format!(
+                "can't clobber parameter {var_name} containing file descriptor {existing}"
+            )));
+        }
+    }
     let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-    let hi_fd = if opened.as_u32() >= SAVED_FD_MIN {
-        opened
-    } else {
-        let hi = ctx.world.dup_high_cloexec(opened, min_fd)?;
-        let _ = ctx.world.close_fd(opened);
-        hi
+    let hi_fd = match kind {
+        RedirKind::Dup { target, move_fd } => {
+            let expanded = expand_word_scalar(ctx, unit, *target)?;
+            let raw = expanded.as_bytes();
+            let (num_bytes, trailing_close) = match raw.strip_suffix(b"-") {
+                Some(prefix) => (prefix, true),
+                None => (raw, false),
+            };
+            let src_fd = parse_fd_bytes(num_bytes).ok_or_else(|| {
+                VmError::Runtime(format!(
+                    "bad file descriptor: {}",
+                    String::from_utf8_lossy(raw)
+                ))
+            })?;
+            let hi = ctx.world.dup_high_cloexec(src_fd, min_fd)?;
+            if (*move_fd || trailing_close) && src_fd != hi {
+                let _ = ctx.world.close_fd(src_fd);
+            }
+            hi
+        }
+        _ => {
+            let opened = open_redir_source_fd(ctx, unit, kind)?;
+            if opened.as_u32() >= SAVED_FD_MIN {
+                opened
+            } else {
+                let hi = ctx.world.dup_high_cloexec(opened, min_fd)?;
+                let _ = ctx.world.close_fd(opened);
+                hi
+            }
+        }
     };
     let policy = ctx.state.policy.clone();
     ctx.state.scopes.set_var(
@@ -356,16 +448,30 @@ fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map_err(|_| VmError::Runtime("redirection path contains NUL byte".to_owned()))?;
     if ctx.state.policy.noclobber
         && mode == OpenMode::Write
-        && ctx.world.stat(&path).is_ok_and(|meta| meta.is_file)
+        && let Ok(meta) = ctx.world.stat(&path)
+        && meta.is_file
     {
-        return Err(VmError::Runtime(format!(
-            "file exists (noclobber): {}",
-            String::from_utf8_lossy(raw_path)
-        )));
+        let allow_empty =
+            meta.size == 0 && ctx.state.get_zsh_option("clobberempty").unwrap_or(false);
+        if !allow_empty {
+            return Err(VmError::Runtime(format!(
+                "file exists (noclobber): {}",
+                String::from_utf8_lossy(raw_path)
+            )));
+        }
     }
     let flags = match mode {
         OpenMode::Read => OpenFlags::READ_ONLY,
         OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
+        OpenMode::Append if ctx.state.policy.noclobber => OpenFlags {
+            read: false,
+            write: true,
+            create: false,
+            trunc: false,
+            append: true,
+            excl: false,
+            cloexec: true,
+        },
         OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
         OpenMode::ReadWrite => OpenFlags {
             read: true,

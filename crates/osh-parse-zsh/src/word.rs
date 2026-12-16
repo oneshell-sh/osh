@@ -22,7 +22,7 @@ use glob::{
     try_parse_tilde,
 };
 
-use crate::arith::parse_arith_expr;
+use crate::arith::parse_arith_expr_deferred;
 use crate::param::{
     attach_unbraced_subscripts, has_unbraced_zsh_prefixed_param, parse_braced_param_with_quote,
     parse_unbraced_zsh_prefixed_param,
@@ -512,10 +512,26 @@ pub(crate) fn parse_dollar_part(
             Ok((WordPart::Param(Box::new(param)), end + 1))
         }
         Some(b'(') if raw.get(pos + 2) == Some(&b'(') => {
-            let end = find_arith_end(raw, pos + 3)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$((...))'"))?;
-            let arith_id = parse_arith_expr(&raw[pos + 3..end], span, ctx)?;
-            Ok((WordPart::Arith(arith_id), end + 2))
+            if let Some(end) = find_arith_end(raw, pos + 3) {
+                let arith_id = parse_arith_expr_deferred(&raw[pos + 3..end], span, ctx)?;
+                return Ok((WordPart::Arith(arith_id), end + 2));
+            }
+            let end = find_matching_paren_shell(raw, pos + 1)
+                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+            let body = parse_nested_stmt(
+                &raw[pos + 2..end],
+                ctx.source_id,
+                ctx.view,
+                ctx.interner,
+                ctx.unit,
+            )?;
+            Ok((
+                WordPart::CmdSubst {
+                    body,
+                    mode: CmdSubstMode::DollarParen,
+                },
+                end + 1,
+            ))
         }
         Some(b'(') => {
             let end = find_matching_paren_shell(raw, pos + 1)

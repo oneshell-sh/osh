@@ -279,7 +279,11 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
                     | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
                 ) => st,
                 Err(VmError::Control(_)) => ExitStatus::SUCCESS,
-                Err(_) => ExitStatus::FAILURE,
+                Err(err) => {
+                    let msg = format!("osh: {err}\n");
+                    let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                    ExitStatus::FAILURE
+                }
             };
             ctx.world.exit_subshell(st);
         }
@@ -322,7 +326,11 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
                     | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
                 ) => st,
                 Err(VmError::Control(_)) => ExitStatus::SUCCESS,
-                Err(_) => ExitStatus::FAILURE,
+                Err(err) => {
+                    let msg = format!("osh: {err}\n");
+                    let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                    ExitStatus::FAILURE
+                }
             };
             ctx.world.exit_subshell(st);
         }
@@ -385,7 +393,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
                     | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
                 ) => st,
                 Err(VmError::Control(_)) => ExitStatus::SUCCESS,
-                Err(_) => ExitStatus::FAILURE,
+                Err(err) => {
+                    let msg = format!("osh: {err}\n");
+                    let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                    ExitStatus::FAILURE
+                }
             };
             ctx.world.exit_subshell(st);
         }

@@ -5,7 +5,7 @@ use osh_frontend::Diagnostic;
 use osh_hir::{BlockScopeKind, ListOp, LoopStmt, Stmt, StmtId, WordId};
 use smallvec::SmallVec;
 
-use crate::arith::{parse_arith_expr, split_cfor_clauses};
+use crate::arith::{parse_arith_expr, parse_arith_expr_deferred, split_cfor_clauses};
 use crate::cond::parse_cond_expr;
 use crate::lexer::{Token, TokenKind, is_valid_ident};
 use crate::parser::ZshParser;
@@ -120,7 +120,7 @@ impl ZshParser<'_, '_, '_, '_> {
         };
         let expr = {
             let mut ctx = self.word_ctx();
-            parse_arith_expr(raw.as_bytes(), tok.span, &mut ctx)?
+            parse_arith_expr_deferred(raw.as_bytes(), tok.span, &mut ctx)?
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self
@@ -334,6 +334,7 @@ impl ZshParser<'_, '_, '_, '_> {
             ));
         }
         let var = self.interner.intern(var_raw.as_bytes());
+        let mut all_vars: SmallVec<[osh_core::Symbol; 4]> = smallvec::smallvec![var];
 
         // Zsh multi-variable `for k v in ...` / `for k v ( ... )` / `for 2 3 4 in ...`.
         if !is_select {
@@ -341,7 +342,10 @@ impl ZshParser<'_, '_, '_, '_> {
                 if extra == b"in" || extra == b"do" || !is_valid_loop_var(extra) {
                     break;
                 }
-                let _extra_var = self.next_tok(false)?;
+                let extra_tok = self.next_tok(false)?;
+                if let TokenKind::Word(ew) = extra_tok.kind {
+                    all_vars.push(self.interner.intern(ew.as_bytes()));
+                }
             }
         }
 
@@ -366,7 +370,7 @@ impl ZshParser<'_, '_, '_, '_> {
             self.skip_list_sep()?;
             let body = self.parse_loop_body()?;
             let redirs = self.parse_trailing_redirs()?;
-            return Ok(self.unit.alloc_stmt(
+            let sid = self.unit.alloc_stmt(
                 Stmt::Loop(LoopStmt::ForIn {
                     var,
                     items: Some(items),
@@ -374,7 +378,13 @@ impl ZshParser<'_, '_, '_, '_> {
                     redirs,
                 }),
                 kw.span,
-            ));
+            );
+            if all_vars.len() > 1 {
+                self.unit
+                    .for_extra_vars
+                    .push((sid, all_vars[1..].iter().copied().collect()));
+            }
+            return Ok(sid);
         }
 
         self.skip_newlines()?;
@@ -416,7 +426,13 @@ impl ZshParser<'_, '_, '_, '_> {
                 redirs,
             }
         };
-        Ok(self.unit.alloc_stmt(Stmt::Loop(lp), kw.span))
+        let sid = self.unit.alloc_stmt(Stmt::Loop(lp), kw.span);
+        if !is_select && all_vars.len() > 1 {
+            self.unit
+                .for_extra_vars
+                .push((sid, all_vars[1..].iter().copied().collect()));
+        }
+        Ok(sid)
     }
 
     pub(crate) fn parse_foreach(&mut self) -> Result<StmtId, Diagnostic> {

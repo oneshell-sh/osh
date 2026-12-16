@@ -20,7 +20,8 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut no_newline = false;
-    let mut interpret_escapes = state.policy.dialect != DialectId::Posix;
+    let mut interpret_escapes = state.policy.dialect != DialectId::Posix
+        && !state.get_zsh_option("bsdecho").unwrap_or(false);
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -91,7 +92,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             idx += 1;
             break;
         }
-        if bytes.len() < 2 || bytes[0] != b'-' {
+        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1].is_ascii_digit() {
             break;
         }
         let mut ci = 1usize;
@@ -293,7 +294,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             idx += 1;
             break;
         }
-        if bytes.len() < 2 || bytes[0] != b'-' {
+        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1].is_ascii_digit() {
             break;
         }
         let mut ci = 1usize;

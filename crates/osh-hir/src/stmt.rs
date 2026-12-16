@@ -14,6 +14,8 @@ pub struct HirUnit {
     pub redirs: Vec<(Redir, Span)>,
     pub ariths: Vec<(ArithExpr, Span)>,
     pub conds: Vec<(CondExpr, Span)>,
+    /// Optional additional loop variables for Zsh multi-variable `for k v ... in ...` statements.
+    pub for_extra_vars: Vec<(StmtId, SmallVec<[Symbol; 2]>)>,
 }
 
 impl HirUnit {
@@ -30,7 +32,19 @@ impl HirUnit {
             redirs: Vec::new(),
             ariths: Vec::new(),
             conds: Vec::new(),
+            for_extra_vars: Vec::new(),
         }
+    }
+
+    /// Returns any extra loop variable symbols registered for a multi-variable `ForIn` statement.
+    #[must_use]
+    pub fn for_extra_vars_for(&self, stmt: StmtId) -> &[Symbol] {
+        for (id, vars) in &self.for_extra_vars {
+            if *id == stmt {
+                return vars.as_slice();
+            }
+        }
+        &[]
     }
 
     /// Sets the root statement handle for this unit.

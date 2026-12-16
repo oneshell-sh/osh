@@ -1,0 +1,384 @@
+//! Special simple-command handling (`exec` permanent redirs/`-a`/`-c`/`-l`, Zsh `NULLCMD`/`READNULLCMD`, and `XTRACE`).
+
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt, StmtId, WordId, WordPart};
+use osh_state::{ScopeFrame, ScopeKind};
+use osh_sys::{OsWorld, SignalSet, SpawnSpec};
+use smallvec::SmallVec;
+
+use crate::error::VmError;
+use crate::expand::expand_word_fields;
+use crate::redir::{apply_redirs, write_all_fd};
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+use crate::vm::assign::apply_assignments;
+use crate::vm::exec::resolve_command_path;
+use crate::vm::pipeline::wait_for_exit_status;
+
+fn is_literal_exec_word(unit: &HirUnit, wid: WordId) -> bool {
+    let Some((word, _)) = unit.word(wid) else {
+        return false;
+    };
+    let mut buf: SmallVec<[u8; 8]> = SmallVec::new();
+    for part in &word.parts {
+        match part {
+            WordPart::Literal { bytes, .. } => {
+                if buf.len() + bytes.len() > 8 {
+                    return false;
+                }
+                buf.extend_from_slice(bytes.as_bytes());
+            }
+            _ => return false,
+        }
+    }
+    buf.as_slice() == b"exec"
+}
+
+/// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
+/// redirection-only commands before falling back to normal simple-command dispatch.
+pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    stmt_id: StmtId,
+) -> Result<Option<ExitStatus>, VmError> {
+    let Some(Stmt::Simple(cmd)) = unit.stmt(stmt_id).map(|(s, _)| s) else {
+        return Ok(None);
+    };
+
+    // Zsh NULLCMD / READNULLCMD for redirection-only simple commands (`>file`, `<file`).
+    if cmd.args.is_empty()
+        && cmd.assigns.is_empty()
+        && !cmd.redirs.is_empty()
+        && ctx.state.policy.dialect == DialectId::Zsh
+        && !ctx.state.get_zsh_option("shnullcmd").unwrap_or(false)
+    {
+        return try_exec_nullcmd(ctx, unit, &cmd.redirs);
+    }
+
+    if !cmd
+        .args
+        .first()
+        .is_some_and(|&w| is_literal_exec_word(unit, w))
+    {
+        return Ok(None);
+    }
+
+    let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
+    for &wid in &cmd.args {
+        argv.extend(expand_word_fields(ctx, unit, wid)?);
+    }
+    if argv.first().map(SmallBytes::as_bytes) != Some(b"exec") {
+        return Ok(None);
+    }
+
+    let mut clear_env = false;
+    let mut login_dash = false;
+    let mut argv0_override: Option<SmallBytes> = None;
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let arg = argv[idx].as_bytes();
+        if arg == b"--" || arg == b"-" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with(b"-") || arg.len() == 1 {
+            break;
+        }
+        let mut j = 1usize;
+        let mut bad_opt = false;
+        while j < arg.len() {
+            match arg[j] {
+                b'c' => clear_env = true,
+                b'l' => login_dash = true,
+                b'a' => {
+                    if j + 1 < arg.len() {
+                        argv0_override = Some(SmallBytes::from_slice(&arg[j + 1..]));
+                    } else if idx + 1 < argv.len() {
+                        idx += 1;
+                        argv0_override = Some(argv[idx].clone());
+                    }
+                    break;
+                }
+                _ => {
+                    bad_opt = true;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if bad_opt {
+            break;
+        }
+        idx += 1;
+    }
+
+    let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
+        Ok(s) => s,
+        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+        Err(err) => {
+            let msg = format!("osh: {err}\n");
+            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(Some(ExitStatus::FAILURE));
+        }
+    };
+
+    let rest = &argv[idx..];
+    if rest.is_empty() {
+        if !cmd.assigns.is_empty() && ctx.state.get_zsh_option("posixbuiltins").unwrap_or(false) {
+            apply_assignments(ctx, unit, &cmd.assigns, false)?;
+        }
+        saved.commit_permanent(ctx.world);
+        ctx.state.last_status = ExitStatus::SUCCESS;
+        return Ok(Some(ExitStatus::SUCCESS));
+    }
+
+    let envp = if clear_env {
+        Vec::new()
+    } else if !cmd.assigns.is_empty() {
+        ctx.state
+            .scopes
+            .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+        let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
+        let pairs = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
+        let _ = ctx.state.scopes.pop_frame();
+        if let Err(err) = assign_res {
+            let _ = saved.restore(ctx.world);
+            return Err(err);
+        }
+        pairs
+    } else {
+        ctx.state.scopes.export_env_pairs(&ctx.state.interner)
+    };
+
+    let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
+        let _ = saved.restore(ctx.world);
+        let msg = format!(
+            "osh: exec: command not found: {}\n",
+            String::from_utf8_lossy(rest[0].as_bytes())
+        );
+        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+        ctx.state.last_status = ExitStatus::NOT_FOUND;
+        return Err(VmError::Exit(ExitStatus::NOT_FOUND));
+    };
+
+    let mut c_argv = Vec::with_capacity(rest.len());
+    let first_arg = if let Some(ov) = argv0_override {
+        ov
+    } else if login_dash {
+        let mut v = Vec::with_capacity(rest[0].len() + 1);
+        v.push(b'-');
+        v.extend_from_slice(rest[0].as_bytes());
+        SmallBytes::from(v)
+    } else {
+        rest[0].clone()
+    };
+    let push_arg = |out: &mut Vec<NulFreeBytes>, raw: &[u8]| -> Result<(), VmError> {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        out.push(
+            NulFreeBytes::new(&raw[..end])
+                .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))?,
+        );
+        Ok(())
+    };
+    push_arg(&mut c_argv, first_arg.as_bytes())?;
+    for a in &rest[1..] {
+        push_arg(&mut c_argv, a.as_bytes())?;
+    }
+
+    let spec = SpawnSpec {
+        program,
+        argv: c_argv,
+        envp,
+        cwd: None,
+        fd_actions: Vec::new(),
+        pgid: None,
+        reset_signals: SignalSet::EMPTY,
+    };
+    let status = match ctx.world.spawn_external(&spec) {
+        Ok(pid) => wait_for_exit_status(ctx.world, pid),
+        Err(_) => ExitStatus::NOT_FOUND,
+    };
+    let _ = saved.restore(ctx.world);
+    ctx.state.last_status = status;
+    Err(VmError::Exit(status))
+}
+
+fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    redirs: &[osh_hir::RedirId],
+) -> Result<Option<ExitStatus>, VmError> {
+    let mut has_out = false;
+    let mut has_in = false;
+    for &rid in redirs {
+        if let Some((r, _)) = unit.redir(rid) {
+            match &r.kind {
+                RedirKind::File {
+                    mode:
+                        OpenMode::Write
+                        | OpenMode::WriteClobber
+                        | OpenMode::Append
+                        | OpenMode::AppendClobber,
+                    ..
+                }
+                | RedirKind::BothOut { .. } => has_out = true,
+                RedirKind::File {
+                    mode: OpenMode::Read | OpenMode::ReadWrite,
+                    ..
+                }
+                | RedirKind::HereDoc { .. }
+                | RedirKind::HereString(_) => has_in = true,
+                _ => {}
+            }
+        }
+    }
+    if !has_out && !has_in {
+        return Ok(None);
+    }
+    let var_name = if has_out {
+        b"NULLCMD".as_slice()
+    } else {
+        b"READNULLCMD".as_slice()
+    };
+    let looked_up = ctx
+        .state
+        .interner
+        .lookup(var_name)
+        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b' '));
+    let explicitly_unset = ctx.state.interner.lookup(var_name).is_some() && looked_up.is_none();
+    let null_cmd =
+        looked_up.unwrap_or_else(|| SmallBytes::from_slice(if has_out { b"cat" } else { b"more" }));
+    if explicitly_unset || null_cmd.is_empty() {
+        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
+        ctx.state.last_status = ExitStatus::FAILURE;
+        return Ok(Some(ExitStatus::FAILURE));
+    }
+    if null_cmd.as_bytes() == b":" {
+        return Ok(None);
+    }
+    let saved = match apply_redirs(ctx, unit, redirs) {
+        Ok(s) => s,
+        Err(err) => {
+            let msg = format!("osh: {err}\n");
+            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Ok(Some(ExitStatus::FAILURE));
+        }
+    };
+    let status = if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
+        let argv0 = NulFreeBytes::new(null_cmd.as_bytes())
+            .map_err(|_| VmError::Runtime("nullcmd contains NUL".to_owned()))?;
+        let spec = SpawnSpec {
+            program: prog,
+            argv: vec![argv0],
+            envp: ctx.state.scopes.export_env_pairs(&ctx.state.interner),
+            cwd: None,
+            fd_actions: Vec::new(),
+            pgid: None,
+            reset_signals: SignalSet::EMPTY,
+        };
+        match ctx.world.spawn_external(&spec) {
+            Ok(pid) => wait_for_exit_status(ctx.world, pid),
+            Err(_) => ExitStatus::NOT_FOUND,
+        }
+    } else {
+        ExitStatus::NOT_FOUND
+    };
+    saved.restore(ctx.world)?;
+    ctx.state.last_status = status;
+    Ok(Some(status))
+}
+
+/// Evaluates `(( expr ))` or `for (( ... ))` arithmetic clause, printing runtime math errors
+/// to stderr and setting `$? = 1` without aborting the enclosing script (matching Zsh).
+pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    arith_id: osh_hir::ArithId,
+    update_status: bool,
+) -> Result<(), VmError> {
+    match crate::arith::eval_arith(ctx, unit, arith_id) {
+        Ok(val) => {
+            if update_status {
+                ctx.state.last_status = if val.is_truthy() {
+                    ExitStatus::SUCCESS
+                } else {
+                    ExitStatus::FAILURE
+                };
+            }
+            Ok(())
+        }
+        Err(VmError::Runtime(msg))
+            if msg.starts_with("unknown function:") || msg.starts_with("bad math expression:") =>
+        {
+            let line = format!("osh: {msg}\n");
+            let _ = write_all_fd(ctx.world, Fd::STDERR, line.as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(())
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Advances the top `ForIn` iterator into `var` (plus any extra Zsh multi-var loop variables).
+pub(crate) fn step_for_in_next(
+    frame: &mut crate::vm::CallFrame,
+    chunk: &crate::bytecode::BytecodeChunk,
+    unit: &HirUnit,
+    state: &mut osh_state::ShellState,
+    var: osh_core::Symbol,
+    exit_pc: u32,
+) -> Result<(), VmError> {
+    let extra_vars = if !unit.for_extra_vars.is_empty()
+        && let Some(crate::bytecode::Op::ForInInit { stmt, .. }) =
+            chunk.ops.get(frame.pc.wrapping_sub(2))
+    {
+        unit.for_extra_vars_for(*stmt)
+    } else {
+        &[]
+    };
+    let next_vals = match frame.iter_stack.last_mut() {
+        Some(crate::vm::IterState::ForIn { items, idx }) if *idx < items.len() => {
+            let mut vals = Vec::with_capacity(1 + extra_vars.len());
+            vals.push(items[*idx].clone());
+            *idx += 1;
+            for _ in extra_vars {
+                let ev = if *idx < items.len() {
+                    let v = items[*idx].clone();
+                    *idx += 1;
+                    v
+                } else {
+                    SmallBytes::empty()
+                };
+                vals.push(ev);
+            }
+            Some(vals)
+        }
+        _ => None,
+    };
+    match next_vals {
+        Some(mut vals) => {
+            let policy = state.policy.clone();
+            let first_v = vals.remove(0);
+            state.scopes.set_var(
+                var,
+                osh_state::Value::Scalar(first_v),
+                osh_hir::AssignScope::Default,
+                &policy,
+            )?;
+            for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
+                state.scopes.set_var(
+                    ev_sym,
+                    osh_state::Value::Scalar(ev_val),
+                    osh_hir::AssignScope::Default,
+                    &policy,
+                )?;
+            }
+        }
+        None => frame.pc = exit_pc as usize,
+    }
+    Ok(())
+}
