@@ -19,10 +19,11 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::resolve_command_path;
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
+use crate::vm::pipeline_fast::try_exec_pipeline_capture_posix_spawn;
 
 /// Upper bound on total expanded argument bytes for in-process builtin pipe capture so output
 /// stays far below the 64 KiB OS pipe buffer and can never deadlock on a single thread.
-const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 8192;
+pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 8192;
 
 /// Returns `true` when `body` contains a literal command or global-alias word matching a live
 /// entry in `state.aliases`, so `$(...)` re-parses with runtime aliases (`C01 #36`, `C04 #26`, `D06 #33`).
@@ -87,6 +88,19 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
+    if let Some((
+        Stmt::Pipeline {
+            stages,
+            pipe_stderr,
+            negated: false,
+            timed: false,
+        },
+        _,
+    )) = unit.stmt(body)
+        && stages.len() >= 2
+    {
+        return try_exec_pipeline_capture_posix_spawn(ctx, unit, stages, pipe_stderr);
+    }
     let Some(simple) = unwrap_simple_cmd(unit, body) else {
         return Ok(None);
     };
@@ -148,67 +162,9 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // Fast Path B: direct `posix_spawn` for pure external commands.
-    let mut slice = argv.as_slice();
-    let mut bypass_fn_builtin = false;
-    if slice[0].as_bytes() == b"command" {
-        let rest = &slice[1..];
-        if rest.is_empty() {
-            return Ok(None);
-        }
-        let rest = if rest[0].as_bytes() == b"--" {
-            &rest[1..]
-        } else if rest[0].as_bytes().starts_with(b"-") {
-            return Ok(None);
-        } else {
-            rest
-        };
-        if rest.is_empty() {
-            return Ok(None);
-        }
-        slice = rest;
-        bypass_fn_builtin = true;
-    }
-
-    let cmd = slice[0].as_bytes();
-    if cmd.is_empty() || is_shell_prefix_or_special(cmd) {
-        return Ok(None);
-    }
-    if !bypass_fn_builtin {
-        if let Some(sym) = ctx.state.interner.lookup(cmd)
-            && (ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym))
-        {
-            return Ok(None);
-        }
-        if !ctx.state.disabled_builtins.contains(cmd)
-            && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
-        {
-            return Ok(None);
-        }
-    }
-
-    let program = if cmd.contains(&b'/') {
-        let Ok(nfb) = NulFreeBytes::new(cmd) else {
-            return Ok(None);
-        };
-        match ctx.world.stat(&nfb) {
-            Ok(meta) if !meta.is_dir && (meta.mode & 0o111) != 0 => nfb,
-            _ => return Ok(None),
-        }
-    } else if let Some(found) = resolve_command_path(ctx, cmd) {
-        found
-    } else {
+    let Some((program, c_argv)) = resolve_external_stage(ctx, &argv) else {
         return Ok(None);
     };
-
-    let mut c_argv = Vec::with_capacity(slice.len());
-    for arg in slice {
-        let bytes = arg.as_bytes();
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        let Ok(nfb) = NulFreeBytes::new(&bytes[..end]) else {
-            return Ok(None);
-        };
-        c_argv.push(nfb);
-    }
 
     let (rfd, wfd) = ctx.world.pipe_cloexec()?;
     let mut fd_actions = Vec::with_capacity(parsed_redirs.stderr_actions.len() + 4);
@@ -729,7 +685,64 @@ fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
     }
 }
 
-pub(super) fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
+/// Resolves an already-expanded external command `argv` into `(program, c_argv)`.
+pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    argv: &[SmallBytes],
+) -> Option<(NulFreeBytes, Vec<NulFreeBytes>)> {
+    let mut slice = argv;
+    let mut bypass_fn_builtin = false;
+    if slice.first()?.as_bytes() == b"command" {
+        let rest = &slice[1..];
+        let rest = match rest.first()?.as_bytes() {
+            b"--" => &rest[1..],
+            first if first.starts_with(b"-") => return None,
+            _ => rest,
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        slice = rest;
+        bypass_fn_builtin = true;
+    }
+
+    let cmd = slice[0].as_bytes();
+    if cmd.is_empty() || is_shell_prefix_or_special(cmd) {
+        return None;
+    }
+    if !bypass_fn_builtin {
+        let shadowed =
+            ctx.state.interner.lookup(cmd).is_some_and(|s| {
+                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
+            });
+        if shadowed
+            || (!ctx.state.disabled_builtins.contains(cmd)
+                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect))
+        {
+            return None;
+        }
+    }
+
+    let program = if cmd.contains(&b'/') {
+        let nfb = NulFreeBytes::new(cmd).ok()?;
+        match ctx.world.stat(&nfb) {
+            Ok(meta) if !meta.is_dir && (meta.mode & 0o111) != 0 => nfb,
+            _ => return None,
+        }
+    } else {
+        resolve_command_path(ctx, cmd)?
+    };
+
+    let mut c_argv = Vec::with_capacity(slice.len());
+    for arg in slice {
+        let b = arg.as_bytes();
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        c_argv.push(NulFreeBytes::new(&b[..end]).ok()?);
+    }
+    Some((program, c_argv))
+}
+
+fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
     matches!(
         cmd,
         b"builtin" | b"noglob" | b"nocorrect" | b"exec" | b"eval" | b"source" | b"." | b"-"
