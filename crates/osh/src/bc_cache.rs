@@ -5,15 +5,23 @@
 //! `eval` / `-c` batches use a fixed 512-byte 2-hit admission filter (`eval_seen.bin`) so
 //! repeated static init scripts promote cleanly while dynamic hooks never write `.oshbc` files.
 
+#[path = "bc_cache_zwc.rs"]
+mod zwc;
+
+pub(crate) use zwc::{
+    format_file_syntax_error, load_zwc_or_warn, read_file_with_meta_via_world,
+    write_file_via_world, write_stderr_all,
+};
+
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use osh_core::{Interner, NulFreeBytes, SmallBytes, SourceId, SyntaxOptions};
+use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_hir::pack_syntax_options;
-use osh_sys::{FileMeta, OpenFlags, OsWorld, TrustedDir};
+use osh_sys::{FileMeta, TrustedDir};
 use osh_vm::bytecode::codec::read_aligned_bundle;
 use osh_vm::{
     BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunk, CachedChunkRef, FileStamp,
@@ -388,62 +396,6 @@ pub(crate) fn encode_recorded_bundle(
         })
         .collect();
     encode_bytecode_bundle(stamp, &refs, interner)
-}
-
-/// Checks for a fresh `<src_path>.zwc` sibling compiled by `zcompile` and decodes it if valid.
-pub(crate) fn try_load_zwc<W: OsWorld>(
-    world: &mut W,
-    src_path: &[u8],
-    src_meta: FileMeta,
-    source: &[u8],
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> Option<Vec<CachedChunk>> {
-    if src_path.is_empty() || src_path.ends_with(b".zwc") || src_path.contains(&0) {
-        return None;
-    }
-    let mut stack_buf = [0u8; 256];
-    let nfb = if src_path.len() + 4 <= stack_buf.len() {
-        stack_buf[..src_path.len()].copy_from_slice(src_path);
-        stack_buf[src_path.len()..src_path.len() + 4].copy_from_slice(b".zwc");
-        NulFreeBytes::new(&stack_buf[..src_path.len() + 4]).ok()?
-    } else {
-        let mut zwc = Vec::with_capacity(src_path.len() + 4);
-        zwc.extend_from_slice(src_path);
-        zwc.extend_from_slice(b".zwc");
-        NulFreeBytes::new(zwc).ok()?
-    };
-    let zwc_meta = world.stat(&nfb).ok()?;
-    if !zwc_meta.is_file {
-        return None;
-    }
-    if (zwc_meta.mtime_sec, zwc_meta.mtime_nsec) < (src_meta.mtime_sec, src_meta.mtime_nsec) {
-        return None;
-    }
-    let fd = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0).ok()?;
-    let mut raw = Vec::with_capacity(zwc_meta.size.min(4 * 1024 * 1024) as usize);
-    let mut buf = [0u8; 8192];
-    let mut ok = true;
-    loop {
-        match world.read_fd(fd, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(err) if err.is_interrupted() => continue,
-            Err(_) => {
-                ok = false;
-                break;
-            }
-        }
-    }
-    let _ = world.close_fd(fd);
-    if !ok {
-        return None;
-    }
-    let (stamp, chunks) = decode_bytecode_bundle(&raw, None, source, source_id, interner).ok()?;
-    if stamp.size != source.len() as u64 || stamp.content_hash != fast_hash64(source) {
-        return None;
-    }
-    Some(chunks)
 }
 
 fn evict_if_needed(dir: &TrustedDir, keep_name: &str, max_files: usize, max_bytes: u64) {

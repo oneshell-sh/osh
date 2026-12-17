@@ -102,7 +102,24 @@ pub(crate) fn builtin_private<W: OsWorld>(
     if operands.is_empty() || print_mode || plus_mode {
         return vars::builtin_local(args, state, world, host);
     }
+    if !validate_private_operands("private", operands, hide, state, world) {
+        return Ok(ExitStatus::FAILURE);
+    }
 
+    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    forwarded.push(SmallBytes::from("-P"));
+    forwarded.extend_from_slice(args);
+    vars::builtin_local(&forwarded, state, world, host)
+}
+
+/// Validates operands for `private` and `local -P` against Zsh's `zsh/param/private` rules.
+pub(crate) fn validate_private_operands<W: OsWorld>(
+    cmd_name: &str,
+    operands: &[SmallBytes],
+    hide: bool,
+    state: &ShellState,
+    world: &mut W,
+) -> bool {
     let in_function = state
         .scopes
         .frames
@@ -116,53 +133,49 @@ pub(crate) fn builtin_private<W: OsWorld>(
         if name.contains(&b'[') {
             write_stderr(
                 world,
-                "private",
+                cmd_name,
                 &format!(
                     "{}: can't create local array elements",
                     String::from_utf8_lossy(name)
                 ),
             );
-            return Ok(ExitStatus::FAILURE);
+            return false;
         }
         if !is_valid_ident(name) {
             write_stderr(
                 world,
-                "private",
+                cmd_name,
                 &format!(
                     "not valid in this context: {}",
                     String::from_utf8_lossy(name)
                 ),
             );
-            return Ok(ExitStatus::FAILURE);
+            return false;
         }
         if !hide && is_protected_param(state, name) {
             write_stderr(
                 world,
-                "private",
+                cmd_name,
                 &format!(
                     "can't change scope of existing param: {}",
                     String::from_utf8_lossy(name)
                 ),
             );
-            return Ok(ExitStatus::FAILURE);
+            return false;
         }
         if in_function && exists_in_current_local_frame(state, name) {
             write_stderr(
                 world,
-                "private",
+                cmd_name,
                 &format!(
                     "can't change scope of existing param: {}",
                     String::from_utf8_lossy(name)
                 ),
             );
-            return Ok(ExitStatus::FAILURE);
+            return false;
         }
     }
-
-    let mut forwarded = Vec::with_capacity(args.len() + 1);
-    forwarded.push(SmallBytes::from("-P"));
-    forwarded.extend_from_slice(args);
-    vars::builtin_local(&forwarded, state, world, host)
+    true
 }
 
 fn split_assign_name(raw: &[u8]) -> &[u8] {

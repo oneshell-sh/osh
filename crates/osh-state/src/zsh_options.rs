@@ -176,6 +176,95 @@ pub fn resolve_option(name: &str) -> Option<ResolvedOption> {
     })
 }
 
+/// Maps a Zsh (or `SH_OPTION_LETTERS`) single-letter shell option flag (`-X`/`+X` on CLI or `set`)
+/// to its canonical option name (with leading `no` prefix when `-X` disables the base option).
+#[must_use]
+pub const fn resolve_short_option(letter: u8, sh_option_letters: bool) -> Option<&'static str> {
+    if sh_option_letters {
+        return match letter {
+            b'a' => Some("allexport"),
+            b'b' => Some("notify"),
+            b'C' => Some("noclobber"),
+            b'e' => Some("errexit"),
+            b'f' => Some("noglob"),
+            b'h' => Some("hashcmds"),
+            b'i' => Some("interactive"),
+            b'l' => Some("login"),
+            b'm' => Some("monitor"),
+            b'n' => Some("noexec"),
+            b'p' => Some("privileged"),
+            b'r' => Some("restricted"),
+            b's' => Some("shinstdin"),
+            b't' => Some("singlecommand"),
+            b'u' => Some("nounset"),
+            b'v' => Some("verbose"),
+            b'x' => Some("xtrace"),
+            b'X' => Some("markdirs"),
+            b'V' => Some("vi"),
+            b'E' => Some("emacs"),
+            _ => None,
+        };
+    }
+    match letter {
+        b'0' => Some("correct"),
+        b'1' => Some("printexitvalue"),
+        b'2' => Some("nobadpattern"),
+        b'3' => Some("nonomatch"),
+        b'4' => Some("globdots"),
+        b'5' => Some("notify"),
+        b'6' => Some("bgnice"),
+        b'7' => Some("ignoreeof"),
+        b'8' => Some("markdirs"),
+        b'9' => Some("autolist"),
+        b'B' => Some("nobeep"),
+        b'C' => Some("noclobber"),
+        b'D' => Some("pushdtohome"),
+        b'E' => Some("pushdsilent"),
+        b'F' => Some("noglob"),
+        b'G' => Some("nullglob"),
+        b'H' => Some("rmstarsilent"),
+        b'I' => Some("ignorebraces"),
+        b'J' => Some("autocd"),
+        b'K' => Some("nobanghist"),
+        b'L' => Some("sunkeyboardhack"),
+        b'M' => Some("singlelinezle"),
+        b'N' => Some("autopushd"),
+        b'O' => Some("correctall"),
+        b'P' => Some("rcexpandparam"),
+        b'Q' => Some("pathdirs"),
+        b'R' => Some("longlistjobs"),
+        b'S' => Some("recexact"),
+        b'T' => Some("cdablevars"),
+        b'U' => Some("mailwarning"),
+        b'V' => Some("nopromptcr"),
+        b'W' => Some("autoresume"),
+        b'X' => Some("listtypes"),
+        b'Y' => Some("menucomplete"),
+        b'Z' => Some("zle"),
+        b'a' => Some("allexport"),
+        b'd' => Some("noglobalrcs"),
+        b'e' => Some("errexit"),
+        b'f' => Some("norcs"),
+        b'g' => Some("histignorespace"),
+        b'h' => Some("histignoredups"),
+        b'i' => Some("interactive"),
+        b'k' => Some("interactivecomments"),
+        b'l' => Some("login"),
+        b'm' => Some("monitor"),
+        b'n' => Some("noexec"),
+        b'p' => Some("privileged"),
+        b'r' => Some("restricted"),
+        b's' => Some("shinstdin"),
+        b't' => Some("singlecommand"),
+        b'u' => Some("nounset"),
+        b'v' => Some("verbose"),
+        b'w' => Some("chaselinks"),
+        b'x' => Some("xtrace"),
+        b'y' => Some("shwordsplit"),
+        _ => None,
+    }
+}
+
 fn lookup_canonical_option(normalized: &str) -> Option<(ZshOption, bool)> {
     if normalized == "globstar" {
         return Some((ZshOption::GlobStar, false));

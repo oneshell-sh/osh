@@ -189,6 +189,7 @@ pub(crate) fn parse_zsh_flags(
 
 pub(crate) fn parse_subscript(
     raw: &[u8],
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<Subscript, Diagnostic> {
@@ -199,12 +200,12 @@ pub(crate) fn parse_subscript(
         return Ok(Subscript::Star);
     }
     if raw.starts_with(b"(") {
-        let word = parse_subscript_word(raw, span, ctx)?;
+        let word = parse_subscript_word(raw, in_double, span, ctx)?;
         return Ok(Subscript::Key(ctx.unit.alloc_word(word, span)));
     }
     if let Some(comma) = find_top_level_comma(raw) {
         let (lhs, rhs) = (&raw[..comma], &raw[comma + 1..]);
-        let word = parse_subscript_word(raw, span, ctx)?;
+        let word = parse_subscript_word(raw, in_double, span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         if let Ok(start) = parse_arith_expr(lhs, span, ctx) {
             if rhs.iter().all(u8::is_ascii_whitespace) {
@@ -229,7 +230,7 @@ pub(crate) fn parse_subscript(
     {
         return Ok(Subscript::Index(arith_id));
     }
-    let word = parse_subscript_word(raw, span, ctx)?;
+    let word = parse_subscript_word(raw, in_double, span, ctx)?;
     let word_id = ctx.unit.alloc_word(word, span);
     Ok(if let Ok(arith) = parse_arith_expr(raw, span, ctx) {
         Subscript::IndexOrKey {
@@ -251,33 +252,42 @@ fn flush_lit(parts: &mut SmallVec<[osh_hir::WordPart; 4]>, lit: &mut Vec<u8>, qu
 }
 
 /// Parses a Zsh subscript `[...]` word: preserves single/double quotes literally,
-/// expands `$` and backticks, and honors backslash escapes for metacharacters.
+/// expands `$` and backticks, and honors backslash escapes for metacharacters
+/// (plus `\"` when inside double quotes).
 pub(crate) fn parse_subscript_word(
     raw: &[u8],
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<osh_hir::WordExpr, Diagnostic> {
     let (mut parts, mut lit_buf, mut pos) = (SmallVec::new(), Vec::new(), 0usize);
+    if raw.starts_with(b"(")
+        && let Some(flag_end) = find_zsh_flag_end(raw, 0)
+    {
+        lit_buf.extend_from_slice(&raw[..=flag_end]);
+        pos = flag_end + 1;
+    }
     while pos < raw.len() {
         match raw[pos] {
             b'\\'
                 if raw.get(pos + 1).is_some_and(|&n| {
-                    matches!(
-                        n,
-                        b'\\'
-                            | b'$'
-                            | b'`'
-                            | b']'
-                            | b'['
-                            | b'*'
-                            | b'?'
-                            | b'('
-                            | b')'
-                            | b'|'
-                            | b'~'
-                            | b'^'
-                            | b'#'
-                    )
+                    (in_double && n == b'"')
+                        || matches!(
+                            n,
+                            b'\\'
+                                | b'$'
+                                | b'`'
+                                | b']'
+                                | b'['
+                                | b'*'
+                                | b'?'
+                                | b'('
+                                | b')'
+                                | b'|'
+                                | b'~'
+                                | b'^'
+                                | b'#'
+                        )
                 }) =>
             {
                 flush_lit(&mut parts, &mut lit_buf, false);
@@ -287,15 +297,23 @@ pub(crate) fn parse_subscript_word(
                 });
                 pos += 2;
             }
+            b'\\' => {
+                flush_lit(&mut parts, &mut lit_buf, false);
+                parts.push(osh_hir::WordPart::Literal {
+                    bytes: SmallBytes::from_slice(b"\\"),
+                    quoted: true,
+                });
+                pos += 1;
+            }
             b'$' => {
                 flush_lit(&mut parts, &mut lit_buf, false);
-                let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
+                let (part, next) = parse_dollar_part(raw, pos, in_double, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
             b'`' => {
                 flush_lit(&mut parts, &mut lit_buf, false);
-                let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
+                let (part, next) = parse_backtick_part(raw, pos, in_double, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
@@ -406,7 +424,7 @@ pub(crate) fn parse_unbraced_modifiers(
     in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-    out: &mut SmallVec<[ZshModifier; 2]>,
+    param: &mut osh_hir::ParamExpand,
 ) -> Result<usize, Diagnostic> {
     let bound = if in_double {
         let mut k = pos;
@@ -427,10 +445,17 @@ pub(crate) fn parse_unbraced_modifiers(
     let slice = &raw[..bound];
     while slice.get(pos) == Some(&b':') && is_history_modifier_start(&slice[pos..]) {
         let saved = pos;
+        let is_subst_mod = matches!(slice.get(pos + 1), Some(b's'))
+            || (matches!(slice.get(pos + 1), Some(b'g' | b'G'))
+                && slice.get(pos + 2) == Some(&b's'));
         pos += 1;
         match parse_single_modifier(slice, &mut pos, false, span, ctx) {
-            Ok(Some(m)) => out.push(m),
+            Ok(Some(m)) => param.modifiers.push(m),
             Ok(None) => {}
+            Err(_) if is_subst_mod => {
+                param.op = osh_hir::ParamOp::BadSubst(SmallBytes::from_slice(b"bad substitution"));
+                return Ok(bound);
+            }
             Err(_) => {
                 pos = saved;
                 break;
@@ -559,13 +584,14 @@ fn parse_subst_modifier(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ZshModifier, Diagnostic> {
     let Some(&delim) = rest.get(*pos) else {
-        return Err(Diagnostic::new(span, "missing delimiter after ':s'"));
+        return Err(Diagnostic::new(span, "bad substitution"));
     };
     *pos += 1;
     let pat_slice = scan_escaped_until(rest, pos, delim);
-    if *pos < rest.len() {
-        *pos += 1;
+    if *pos >= rest.len() {
+        return Err(Diagnostic::new(span, "bad substitution"));
     }
+    *pos += 1;
     let rep_slice = scan_escaped_until(rest, pos, delim);
     if rest.get(*pos) == Some(&delim) {
         *pos += 1;

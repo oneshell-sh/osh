@@ -122,7 +122,7 @@ fn run_unset<W: OsWorld>(
             }
             for sym in matching {
                 if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
-                    write_stderr(world, "unset", &err.to_string());
+                    write_stderr(world, "unset", &err.format_with_interner(&state.interner));
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -149,7 +149,7 @@ fn run_unset<W: OsWorld>(
                     .scopes
                     .set_var(sym, val, AssignScope::Default, &policy)
                 {
-                    write_stderr(world, "unset", &err.to_string());
+                    write_stderr(world, "unset", &err.format_with_interner(&state.interner));
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -158,7 +158,7 @@ fn run_unset<W: OsWorld>(
 
         if let Some(sym) = state.interner.lookup(raw) {
             if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
-                write_stderr(world, cmd_name, &err.to_string());
+                write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
                 status = ExitStatus::FAILURE;
             }
             if let Some((peer_name, _)) = super::tied::special_tied_peer(raw)
@@ -297,22 +297,6 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 };
                 return apply_set_array(name_bytes, enable, fp.rest(), state, world);
             }
-            b'e' => {
-                let _ = state.set_zsh_option("errexit", enable);
-            }
-            b'u' => state.policy_mut().nounset = enable,
-            b'f' => state.policy_mut().glob_on_expansion = !enable,
-            b'C' => {
-                let _ = state.set_zsh_option("clobber", !enable);
-            }
-            b'n' => state.no_exec = enable,
-            b'x' => {
-                let _ = state.set_zsh_option("xtrace", enable);
-            }
-            b'a' => {
-                let _ = state.set_zsh_option("allexport", enable);
-            }
-            b'v' | b'h' | b'm' => {}
             b'o' => match fp.take_arg() {
                 None => {
                     let mut out = Vec::new();
@@ -335,8 +319,24 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 }
             },
             other => {
-                write_stderr(world, "set", &format!("unknown option: -{}", other as char));
-                return Ok(ExitStatus::FAILURE);
+                let sh_letters = state.policy.dialect == DialectId::Posix
+                    || state.extra_option("shoptionletters", false);
+                if let Some(opt_name) =
+                    osh_state::zsh_options::resolve_short_option(other, sh_letters)
+                {
+                    let _ = state.set_zsh_option(opt_name, enable);
+                } else {
+                    write_stderr(
+                        world,
+                        "set",
+                        &format!(
+                            "unknown option: {}{}",
+                            if enable { '-' } else { '+' },
+                            other as char
+                        ),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
             }
         }
     }

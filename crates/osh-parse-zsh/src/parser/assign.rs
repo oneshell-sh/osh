@@ -145,6 +145,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 let mut ctx = self.word_ctx();
                 let word = crate::param::parse_subscript_word(
                     &lhs[lb + 1..lhs.len() - 1],
+                    false,
                     span,
                     &mut ctx,
                 )?;

@@ -1,130 +1,25 @@
 //! Pipeline, subshell, background job, command substitution, and process substitution engine.
 
+#[path = "jobs.rs"]
+mod jobs;
+
+pub(crate) use jobs::{FgJobControl, exec_async};
+
 use std::io::Write as _;
 use std::sync::Arc;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId, format_zsh_stmt};
-use osh_state::{HotOptions, JobState, ShellState};
-use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SigDisp, WaitOpts, WaitStatus};
+use osh_sys::{ForkOutcome, OpenFlags, OsWorld, WaitOpts, WaitStatus};
 
 use crate::error::{ControlFlow, VmError};
 use crate::redir::{SavedFdFrame, is_enosys, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
-use crate::vm::exec::{child_reset_signals, pipe_above_stdio};
+use crate::vm::exec::pipe_above_stdio;
 use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
 use crate::vm::step::special::try_exec_subshell_inproc;
-
-/// Cohesive interactive foreground job-control coordinator (`setpgid`, `tcsetpgrp` handoff,
-/// `WUNTRACED` wait, guaranteed TTY reclaim, and stopped-job registration).
-pub(crate) struct FgJobControl {
-    tty_fd: Fd,
-    shell_pgid: Pgid,
-    job_pgid: Option<Pgid>,
-}
-
-impl FgJobControl {
-    pub(crate) fn enter<W: OsWorld>(state: &ShellState, world: &W) -> Option<Self> {
-        if !state.interactive || state.subshell_depth > 0 || !state.hot_opt(HotOptions::MONITOR) {
-            return None;
-        }
-        let tty_fd = [Fd::STDIN, Fd::STDERR, Fd::STDOUT]
-            .into_iter()
-            .find(|&fd| world.isatty(fd))?;
-        let shell_pgid = world.tcgetpgrp(tty_fd).unwrap_or(Pgid(world.pid().0));
-        Some(Self {
-            tty_fd,
-            shell_pgid,
-            job_pgid: None,
-        })
-    }
-
-    pub(crate) fn next_spawn_pgid(&self) -> Pgid {
-        self.job_pgid.unwrap_or(Pgid(0))
-    }
-
-    pub(crate) fn attach_child<W: OsWorld>(&mut self, world: &mut W, pid: Pid, give_tty: bool) {
-        let is_leader = self.job_pgid.is_none();
-        let pgid = *self.job_pgid.get_or_insert(Pgid(pid.0));
-        let _ = world.setpgid(pid, pgid);
-        if give_tty && is_leader {
-            let _ = world.tcsetpgrp(self.tty_fd, pgid);
-        }
-    }
-
-    pub(crate) fn reclaim_tty<W: OsWorld>(&self, world: &mut W) {
-        let _ = world.tcsetpgrp(self.tty_fd, self.shell_pgid);
-    }
-
-    pub(crate) fn init_forked_child<W: OsWorld>(state: &ShellState, world: &mut W, pgid: Pgid) {
-        let _ = world.setpgid(Pid(0), pgid);
-        for sig in child_reset_signals(state) {
-            let _ = world.set_signal_disposition(sig, SigDisp::Default);
-        }
-    }
-
-    pub(crate) fn wait_single<W: OsWorld>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        pid: Pid,
-        command: impl FnOnce(&ShellState) -> SmallBytes,
-    ) -> ExitStatus {
-        self.wait_children(state, world, &[Ok(pid)], false, command)
-            .pop()
-            .unwrap_or(ExitStatus::FAILURE)
-    }
-
-    /// Waits for foreground job children with `WUNTRACED`, reclaims TTY, and records stopped jobs.
-    pub(crate) fn wait_children<W: OsWorld>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        entries: &[Result<Pid, ExitStatus>],
-        give_tty: bool,
-        command: impl FnOnce(&ShellState) -> SmallBytes,
-    ) -> Vec<ExitStatus> {
-        if give_tty && let Some(pgid) = self.job_pgid {
-            let _ = world.tcsetpgrp(self.tty_fd, pgid);
-        }
-        let mut statuses = Vec::with_capacity(entries.len());
-        let mut stopped = None;
-        for (idx, &entry) in entries.iter().enumerate() {
-            match entry {
-                Err(st) => statuses.push(st),
-                Ok(pid) => {
-                    let (st, stop_sig) = wait_pid_blocking(world, pid, true);
-                    statuses.push(st);
-                    if let Some(sig) = stop_sig {
-                        stopped = Some((sig, idx));
-                        break;
-                    }
-                }
-            }
-        }
-        self.reclaim_tty(world);
-        if let Some((sig, stop_idx)) = stopped {
-            let live_pids: Vec<Pid> = entries[stop_idx..].iter().filter_map(|e| e.ok()).collect();
-            let pgid = self
-                .job_pgid
-                .or_else(|| live_pids.first().map(|p| Pgid(p.0)))
-                .unwrap_or(self.shell_pgid);
-            let cmd_text = command(state);
-            let id = state.jobs.insert(pgid, live_pids, cmd_text.clone(), false);
-            state.jobs.update_state(id, JobState::Stopped(sig));
-            let msg = format!(
-                "\n[{}]  + suspended  {}\n",
-                id.0,
-                String::from_utf8_lossy(cmd_text.as_bytes())
-            );
-            let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
-            statuses.resize(entries.len(), ExitStatus::from_signal(sig));
-        }
-        statuses
-    }
-}
 
 /// Executes a multi-stage or timed [`Stmt::Pipeline`] with `lastpipe`, `pipestatus`,
 /// `pipefail`, and `!` negation.
@@ -275,7 +170,11 @@ fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(st) => st,
         Err(err) => {
             if log_err {
-                let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
+                let text = match &err {
+                    VmError::State(se) => se.format_with_interner(&ctx.state.interner),
+                    other => other.to_string(),
+                };
+                let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {text}\n").as_bytes());
             }
             ExitStatus::FAILURE
         }
@@ -472,36 +371,6 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state.last_status = st;
     Ok(st)
-}
-
-/// Launches an asynchronous background job (`cmd &` / `cmd &!`).
-pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    stmt: StmtId,
-    disown: bool,
-) -> Result<ExitStatus, VmError> {
-    match ctx.world.fork_subshell() {
-        Ok(ForkOutcome::Child) => {
-            ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
-            let res = ctx.exec_substatement_in_current_shell(unit, stmt);
-            finish_child_and_exit(ctx, res, false, true);
-        }
-        Ok(ForkOutcome::Parent { child }) => {
-            ctx.state.last_bg_pid = Some(child);
-            if !disown {
-                ctx.state
-                    .jobs
-                    .insert(Pgid(child.0), vec![child], SmallBytes::from("&"), true);
-            }
-        }
-        Err(err) if is_enosys(err) => {
-            let _ = ctx.exec_substatement_isolated(unit, stmt);
-        }
-        Err(err) => return Err(VmError::Sys(err)),
-    }
-    ctx.state.last_status = ExitStatus::SUCCESS;
-    Ok(ExitStatus::SUCCESS)
 }
 
 fn capture_stdout_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(

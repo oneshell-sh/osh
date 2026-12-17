@@ -130,7 +130,7 @@ pub(crate) fn parse_braced_param_with_quote(
                 "unterminated subscript '[...]' in parameter expansion",
             )
         })?;
-        let next_sub = parse_subscript(&body[pos + 1..end], span, ctx)?;
+        let next_sub = parse_subscript(&body[pos + 1..end], in_double, span, ctx)?;
         if let Some(prev_sub) = subscript.take() {
             let inner = ParamExpand {
                 target,

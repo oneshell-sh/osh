@@ -3,21 +3,21 @@
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{
-    AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes, SourceId, SyntaxOptions,
-};
+use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
-use osh_sys::{FileMeta, OpenFlags, OsWorld};
+use osh_sys::{FileMeta, OsWorld};
 use osh_vm::vm::SharedChunkCache;
 use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
 use crate::alias_snapshot::AliasSnapshot;
+pub(crate) use crate::bc_cache::read_file_with_meta_via_world;
 use crate::bc_cache::{
     BytecodeDiskCache, CacheMode, FileCacheCtx, RecordedChunk, compute_eval_cache_key,
-    compute_file_cache_key, disabled_reswords_fp, encode_recorded_bundle, try_load_zwc,
+    compute_file_cache_key, disabled_reswords_fp, encode_recorded_bundle, format_file_syntax_error,
+    load_zwc_or_warn, write_file_via_world, write_stderr_all,
 };
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
@@ -82,6 +82,58 @@ impl SessionHost {
         }
     }
 
+    fn exec_chunks<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        vm: &mut ShellVm,
+        builtins: &mut BuiltinRegistry,
+        chunks: impl IntoIterator<Item = Arc<osh_vm::BytecodeChunk>>,
+    ) -> Result<ExitStatus, VmError> {
+        let mut last_status = state.last_status;
+        for chunk in chunks {
+            last_status = vm.exec_chunk(state, world, builtins, self, chunk)?;
+            state.last_status = last_status;
+        }
+        Ok(last_status)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "file cache probe carries file identity, syntax, and fingerprint keys"
+    )]
+    fn load_file_bc_cache(
+        &mut self,
+        mode: CacheMode,
+        path: &[u8],
+        meta: FileMeta,
+        source: &[u8],
+        source_id: SourceId,
+        syntax_opts: SyntaxOptions,
+        alias_fp: u64,
+        dis_fp: u64,
+        force_comments: bool,
+        state: &mut ShellState,
+    ) -> (
+        Option<Vec<osh_vm::CachedChunk>>,
+        Option<(String, FileStamp)>,
+    ) {
+        if !self.bc_cache.is_eligible(source.len()) {
+            return (None, None);
+        }
+        let key = compute_file_cache_key(mode, path, syntax_opts, alias_fp, dis_fp, force_comments);
+        let stamp = FileStamp::from_meta_and_bytes(meta, source);
+        let hit = self.bc_cache.load(
+            &key,
+            stamp,
+            source,
+            source_id,
+            Arc::make_mut(&mut state.interner),
+        );
+        let miss = hit.is_none().then_some((key, stamp));
+        (hit, miss)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "incremental evaluator accepts optional file cache identity"
@@ -105,7 +157,7 @@ impl SessionHost {
         if let Some(fctx) = file_ctx
             && fctx.meta.is_file
         {
-            let zwc_hit = try_load_zwc(
+            let zwc_hit = load_zwc_or_warn(
                 world,
                 fctx.path,
                 fctx.meta,
@@ -115,35 +167,27 @@ impl SessionHost {
             );
             let cached_chunks = if zwc_hit.is_some() {
                 zwc_hit
-            } else if self.bc_cache.is_eligible(source.len()) {
+            } else {
                 let mut init_opts = state.syntax;
                 if force_comments {
                     init_opts.interactive_comments = true;
                 }
                 let init_alias_fp = self.current_alias_content_fp(state);
                 let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-                let key = compute_file_cache_key(
+                let (hit, miss) = self.load_file_bc_cache(
                     CacheMode::FileIncremental,
                     fctx.path,
+                    fctx.meta,
+                    source,
+                    source_id,
                     init_opts,
                     init_alias_fp,
                     init_dis_fp,
                     force_comments,
+                    state,
                 );
-                let stamp = FileStamp::from_meta_and_bytes(fctx.meta, source);
-                let hit = self.bc_cache.load(
-                    &key,
-                    stamp,
-                    source,
-                    source_id,
-                    Arc::make_mut(&mut state.interner),
-                );
-                if hit.is_none() {
-                    cache_miss = Some((key, stamp));
-                }
+                cache_miss = miss;
                 hit
-            } else {
-                None
             };
 
             if let Some(cached_chunks) = cached_chunks {
@@ -216,7 +260,15 @@ impl SessionHost {
             let unit = match parsed {
                 Ok(Some(u)) => u,
                 Ok(None) => break,
-                Err(diag) => return Err(VmError::SyntaxError(diag.to_string())),
+                Err(diag) => {
+                    let msg = match file_ctx {
+                        Some(fctx) => {
+                            format_file_syntax_error(fctx.path, source, diag.span.start, false)
+                        }
+                        None => diag.to_string(),
+                    };
+                    return Err(VmError::SyntaxError(msg));
+                }
             };
 
             let chunk = compile_hir(Arc::new(unit))?;
@@ -256,6 +308,7 @@ impl SessionHost {
         alias_fp: u64,
         dis_fp: u64,
         allow_aliases: bool,
+        file_diag: Option<(&[u8], bool)>,
     ) -> Result<Vec<RecordedChunk>, VmError> {
         let mut cursor = SourceCursor::new(source_id, source);
         let use_aliases =
@@ -277,7 +330,15 @@ impl SessionHost {
             let Some(u) = self
                 .frontend
                 .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| VmError::SyntaxError(d.to_string()))?
+                .map_err(|d| {
+                    let msg = match file_diag {
+                        Some((p, wrapped)) => {
+                            format_file_syntax_error(p, source, d.span.start, wrapped)
+                        }
+                        None => d.to_string(),
+                    };
+                    VmError::SyntaxError(msg)
+                })?
             else {
                 break;
             };
@@ -348,12 +409,13 @@ impl SessionHost {
                     && c.alias_fingerprint == init_alias_fp
                     && c.disabled_reswords_fp == init_dis_fp
             }) {
-                let mut last_status = state.last_status;
-                for cc in chunks {
-                    last_status = vm.exec_chunk(state, world, builtins, self, cc.chunk)?;
-                    state.last_status = last_status;
-                }
-                return Ok(last_status);
+                return self.exec_chunks(
+                    state,
+                    world,
+                    vm,
+                    builtins,
+                    chunks.into_iter().map(|c| c.chunk),
+                );
             }
             Some((eval_fp, key, stamp, init_alias_fp, init_dis_fp))
         } else {
@@ -371,6 +433,7 @@ impl SessionHost {
             alias_fp,
             dis_fp,
             true,
+            None,
         )?;
 
         if let Some((eval_fp, key, stamp, _, _)) = cache_miss
@@ -380,12 +443,13 @@ impl SessionHost {
                 .store_recorded(&key, stamp, &recorded, &state.interner);
         }
 
-        let mut last_status = state.last_status;
-        for rec in recorded {
-            last_status = vm.exec_chunk(state, world, builtins, self, rec.chunk)?;
-            state.last_status = last_status;
-        }
-        Ok(last_status)
+        self.exec_chunks(
+            state,
+            world,
+            vm,
+            builtins,
+            recorded.into_iter().map(|r| r.chunk),
+        )
     }
 
     /// Batch-evaluates a file-backed `$fpath` autoload file with `bc-v1` / `.zwc` caching.
@@ -417,43 +481,35 @@ impl SessionHost {
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if meta.is_file {
-            let zwc_hit = if !wrapped {
-                try_load_zwc(
-                    world,
+            let zwc_hit = (!wrapped)
+                .then(|| {
+                    load_zwc_or_warn(
+                        world,
+                        path,
+                        meta,
+                        source,
+                        source_id,
+                        Arc::make_mut(&mut state.interner),
+                    )
+                })
+                .flatten();
+            let cached = if zwc_hit.is_some() {
+                zwc_hit
+            } else {
+                let (hit, miss) = self.load_file_bc_cache(
+                    mode,
                     path,
                     meta,
                     source,
                     source_id,
-                    Arc::make_mut(&mut state.interner),
-                )
-            } else {
-                None
-            };
-            let cached = if zwc_hit.is_some() {
-                zwc_hit
-            } else if self.bc_cache.is_eligible(source.len()) {
-                let key = compute_file_cache_key(
-                    mode,
-                    path,
                     syntax_opts,
                     init_alias_fp,
                     init_dis_fp,
                     false,
+                    state,
                 );
-                let stamp = FileStamp::from_meta_and_bytes(meta, source);
-                let hit = self.bc_cache.load(
-                    &key,
-                    stamp,
-                    source,
-                    source_id,
-                    Arc::make_mut(&mut state.interner),
-                );
-                if hit.is_none() {
-                    cache_miss = Some((key, stamp));
-                }
+                cache_miss = miss;
                 hit
-            } else {
-                None
             };
 
             if let Some(chunks) = cached
@@ -463,16 +519,17 @@ impl SessionHost {
                         && c.disabled_reswords_fp == init_dis_fp
                 })
             {
-                let mut last_status = state.last_status;
-                for cc in chunks {
-                    last_status = vm.exec_chunk(state, world, builtins, self, cc.chunk)?;
-                    state.last_status = last_status;
-                }
-                return Ok(last_status);
+                return self.exec_chunks(
+                    state,
+                    world,
+                    vm,
+                    builtins,
+                    chunks.into_iter().map(|c| c.chunk),
+                );
             }
         }
 
-        let recorded = self.parse_compile_batch(
+        let recorded = match self.parse_compile_batch(
             state,
             source_id,
             source,
@@ -480,17 +537,28 @@ impl SessionHost {
             init_alias_fp,
             init_dis_fp,
             true,
-        )?;
+            Some((path, wrapped)),
+        ) {
+            Ok(rec) => rec,
+            Err(VmError::SyntaxError(msg)) => {
+                let mut line = msg.into_bytes();
+                line.push(b'\n');
+                write_stderr_all(world, &line);
+                return Err(VmError::Control(ControlFlow::Return(ExitStatus::FAILURE)));
+            }
+            Err(err) => return Err(err),
+        };
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
                 .store_recorded(&key, stamp, &recorded, &state.interner);
         }
-        let mut last_status = state.last_status;
-        for rec in recorded {
-            last_status = vm.exec_chunk(state, world, builtins, self, rec.chunk)?;
-            state.last_status = last_status;
-        }
-        Ok(last_status)
+        self.exec_chunks(
+            state,
+            world,
+            vm,
+            builtins,
+            recorded.into_iter().map(|r| r.chunk),
+        )
     }
 }
 
@@ -663,65 +731,11 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             alias_fp,
             dis_fp,
             !unaliased,
+            Some((src_path.as_bytes(), false)),
         )?;
         let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
         let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
     }
-}
-
-pub(crate) fn read_file_with_meta_via_world<W: OsWorld>(
-    world: &mut W,
-    path: &[u8],
-) -> Result<(Vec<u8>, Option<FileMeta>), VmError> {
-    let nfb = NulFreeBytes::new(path)
-        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
-    let meta = world.stat(&nfb).ok();
-    let fd = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0)?;
-    let init_cap = meta
-        .filter(|m| m.is_file)
-        .map_or(0, |m| (m.size as usize).min(4 * 1024 * 1024));
-    let mut out = Vec::with_capacity(init_cap);
-    let mut buf = [0u8; 32768];
-    loop {
-        match world.read_fd(fd, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => {
-                let _ = world.close_fd(fd);
-                return Err(VmError::Sys(e));
-            }
-        }
-    }
-    let _ = world.close_fd(fd);
-    Ok((out, meta))
-}
-
-fn write_file_via_world<W: OsWorld>(
-    world: &mut W,
-    path: &[u8],
-    data: &[u8],
-) -> Result<(), VmError> {
-    let nfb = NulFreeBytes::new(path)
-        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
-    let fd = world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o644)?;
-    let mut slice = data;
-    while !slice.is_empty() {
-        match world.write_fd(fd, slice) {
-            Ok(0) => {
-                let _ = world.close_fd(fd);
-                return Err(VmError::Runtime("short write".to_owned()));
-            }
-            Ok(n) => slice = &slice[n..],
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => {
-                let _ = world.close_fd(fd);
-                return Err(VmError::Sys(e));
-            }
-        }
-    }
-    let _ = world.close_fd(fd);
-    Ok(())
 }
