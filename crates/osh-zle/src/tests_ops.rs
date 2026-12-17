@@ -486,8 +486,8 @@ impl OsWorld for FlakyRestoreWorld {
     fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
         self.inner.take_pending_signals_masked(mask)
     }
-    fn pending_signals_ptr(&self) -> *const u64 {
-        self.inner.pending_signals_ptr()
+    fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64 {
+        self.inner.pending_signals_atomic()
     }
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
         self.inner.spawn_multio_tee(input, outputs)

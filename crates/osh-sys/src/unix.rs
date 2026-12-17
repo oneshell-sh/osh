@@ -280,8 +280,8 @@ impl OsWorld for UnixWorld {
         self.signals.take_pending_masked(mask)
     }
 
-    fn pending_signals_ptr(&self) -> *const u64 {
-        self.signals.pending_mask_ptr()
+    fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64 {
+        self.signals.pending_mask_atomic()
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {

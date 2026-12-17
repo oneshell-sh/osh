@@ -287,7 +287,7 @@ impl ShellVm {
                 strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
                 arrays: &arrays,
                 assoc_maps: &mut assoc_maps,
-                pending_signals_ptr: world.pending_signals_ptr(),
+                pending_signals: world.pending_signals_atomic(),
                 scope_epoch: &scope_epoch,
             };
 

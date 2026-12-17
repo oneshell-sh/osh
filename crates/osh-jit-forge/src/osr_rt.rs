@@ -89,11 +89,8 @@ pub struct OsrRuntimeEnv<'a> {
     pub strip_nuls: bool,
     pub arrays: &'a [&'a [SmallBytes]],
     pub assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
-    /// Async-signal-safe pending-signal bitmask pointer obtained from `osh_sys::OsWorld::pending_signals_ptr`.
-    ///
-    /// Kept as `*const u64` because `osh-sys` exposes `*const u64` across the `#![forbid(unsafe_code)]`
-    /// `osh-vm` boundary; [`invoke_osr_ext`] validates non-null and 8-byte alignment before entering JIT code.
-    pub pending_signals_ptr: *const u64,
+    /// Borrowed async-signal-safe pending-signal bitmask for Forge JIT safepoint loads.
+    pub pending_signals: &'a std::sync::atomic::AtomicU64,
     /// Borrowed active scope epoch counter for `GuardEpoch` checks.
     pub scope_epoch: &'a u64,
 }
@@ -320,20 +317,13 @@ pub const fn is_fast_trim_pattern(pat: &CompiledPattern) -> bool {
     !matches!(pat, CompiledPattern::Glob(_))
 }
 
-#[inline]
-fn is_valid_u64_ptr(ptr: *const u64) -> bool {
-    !ptr.is_null() && ptr.is_aligned()
-}
-
 /// Invokes a compiled Forge OSR entry against the full safe [`OsrRuntimeEnv`] (literals,
 /// byte variables, precompiled patterns, read-only dense arrays, and mutable associative arrays).
 ///
-/// Validates slice capacities, local-slot bounds, initial byte-slice handles, and pointer
-/// alignment before calling into native code; returns [`JitExitCode::DeoptRuntimeError`] if any
-/// invariant fails.
+/// Validates slice capacities, local-slot bounds, and initial byte-slice handles before calling
+/// into native code; returns [`JitExitCode::DeoptRuntimeError`] if any invariant fails.
 pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>) -> OsrOutcome {
-    if !is_valid_u64_ptr(env.pending_signals_ptr)
-        || env.local_slots.len() < entry.required_local_slots()
+    if env.local_slots.len() < entry.required_local_slots()
         || env.literals.len() < entry.required_literals()
         || env.patterns.len() < entry.required_patterns()
         || env.bytes_vars.len() != env.bytes_var_local_slots.len()
@@ -465,7 +455,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         let mut ctx = JitExecCtx {
             state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
             world_ptr: ptr::null_mut(),
-            pending_signals_ptr: env.pending_signals_ptr,
+            pending_signals_ptr: env.pending_signals.as_ptr().cast_const(),
             scope_epoch_ptr: ptr::from_ref(env.scope_epoch),
             local_slots_ptr: env.local_slots.as_mut_ptr(),
             deopt_id: 0,
@@ -475,7 +465,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         // SAFETY: Validated `local_slots.len() >= entry.required_local_slots()`,
         // `literals.len() >= entry.required_literals()`, `patterns.len() >= entry.required_patterns()`,
         // all bytes local-slot handles `< total_slices`, `scope_epoch` is a live `&u64`,
-        // `pending_signals_ptr` is non-null and aligned, and `bridge` lives for the call duration.
+        // `pending_signals` is a live `&AtomicU64`, and `bridge` lives for the call duration.
         exit = unsafe { entry.invoke(&mut ctx) };
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
@@ -510,11 +500,10 @@ pub fn invoke_osr(
     local_slots: &mut [u64],
     bytes_slots: &mut [SmallBytes],
     patterns: &[OsrPatternSlot],
-    pending_signals_ptr: *const u64,
+    pending_signals: &std::sync::atomic::AtomicU64,
     scope_epoch: &u64,
 ) -> OsrOutcome {
-    if !is_valid_u64_ptr(pending_signals_ptr)
-        || local_slots.len() < entry.required_local_slots()
+    if local_slots.len() < entry.required_local_slots()
         || patterns.len() < entry.required_patterns()
     {
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
@@ -614,7 +603,7 @@ pub fn invoke_osr(
         let mut ctx = JitExecCtx {
             state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
             world_ptr: ptr::null_mut(),
-            pending_signals_ptr,
+            pending_signals_ptr: pending_signals.as_ptr().cast_const(),
             scope_epoch_ptr: ptr::from_ref(scope_epoch),
             local_slots_ptr: local_slots.as_mut_ptr(),
             deopt_id: 0,
@@ -623,8 +612,8 @@ pub fn invoke_osr(
 
         // SAFETY: Validated `local_slots.len() >= entry.required_local_slots()`,
         // `patterns.len() >= entry.required_patterns()`, all pattern slots and bytes handles are
-        // in bounds, `scope_epoch` is a live `&u64`, `pending_signals_ptr` is non-null and
-        // aligned, and `bridge` lives for the call duration.
+        // in bounds, `scope_epoch` is a live `&u64`, `pending_signals` is a live `&AtomicU64`,
+        // and `bridge` lives for the call duration.
         exit = unsafe { entry.invoke(&mut ctx) };
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;

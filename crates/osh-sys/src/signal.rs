@@ -182,6 +182,14 @@ impl SignalBridge {
         SignalSet::from_raw(prev & bits)
     }
 
+    /// Returns a reference to the process-global `PENDING_MASK` atomic for Forge JIT
+    /// `MemFlags::VOLATILE` safepoint loads.
+    #[inline]
+    #[must_use]
+    pub fn pending_mask_atomic(&self) -> &'static AtomicU64 {
+        &PENDING_MASK
+    }
+
     /// Returns the stable process-global pointer to `PENDING_MASK` for Forge JIT
     /// `MemFlags::VOLATILE` safepoint loads.
     #[inline]

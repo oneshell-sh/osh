@@ -553,8 +553,8 @@ impl OsWorld for MockWorld {
         SignalSet::from_raw(prev & bits)
     }
 
-    fn pending_signals_ptr(&self) -> *const u64 {
-        self.pending_signals.as_ptr().cast_const()
+    fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.pending_signals
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {

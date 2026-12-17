@@ -127,7 +127,7 @@ fn invoke_osr_runs_specialized_prefix_and_suffix_trims_zero_alloc() {
         &mut local_slots,
         &mut bytes_slots,
         &patterns,
-        pending.as_ptr(),
+        &pending,
         &epoch,
     );
     assert_eq!(outcome.exit, JitExitCode::Completed);
@@ -263,7 +263,7 @@ fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
         strip_nuls: false,
         arrays: &arrays,
         assoc_maps: &mut assoc_maps,
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
 
@@ -349,7 +349,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(
@@ -370,7 +370,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(
@@ -391,7 +391,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(
@@ -399,33 +399,8 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         JitExitCode::DeoptRuntimeError
     );
 
-    // 4. Null and misaligned `pending_signals_ptr`.
+    // 4. Missing required literals or patterns.
     let mut slots = [0u64, 1u64];
-    for bad_ptr in [
-        std::ptr::null(),
-        pending.as_ptr().cast::<u8>().wrapping_add(1).cast::<u64>(),
-    ] {
-        let mut env = OsrRuntimeEnv {
-            local_slots: &mut slots,
-            literals: &lits,
-            bytes_vars: &mut bvars,
-            bytes_var_local_slots: &[1],
-            patterns: &patterns,
-            glob_matcher: None,
-            nocase: false,
-            strip_nuls: false,
-            arrays: &[],
-            assoc_maps: &mut [],
-            pending_signals_ptr: bad_ptr,
-            scope_epoch: &epoch,
-        };
-        assert_eq!(
-            invoke_osr_ext(&*compiled, &mut env).exit,
-            JitExitCode::DeoptRuntimeError
-        );
-    }
-
-    // 5. Missing required literals or patterns.
     let mut env = OsrRuntimeEnv {
         local_slots: &mut slots,
         literals: &[],
@@ -437,7 +412,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(
@@ -456,7 +431,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(
@@ -464,7 +439,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         JitExitCode::DeoptRuntimeError
     );
 
-    // 6. Legacy `invoke_osr` rejects undersized slots, null signal ptr, and OOB pattern slots.
+    // 6. Legacy `invoke_osr` rejects undersized slots and OOB pattern slots.
     let mut bslots = [SmallBytes::from("abc")];
     assert_eq!(
         invoke_osr(
@@ -472,19 +447,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
             &mut [0u64; 1],
             &mut bslots,
             &patterns,
-            pending.as_ptr(),
-            &epoch,
-        )
-        .exit,
-        JitExitCode::DeoptRuntimeError
-    );
-    assert_eq!(
-        invoke_osr(
-            &*compiled,
-            &mut [0u64, 0u64],
-            &mut bslots,
-            &patterns,
-            std::ptr::null(),
+            &pending,
             &epoch,
         )
         .exit,
@@ -501,7 +464,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
             &mut [0u64, 0u64],
             &mut bslots,
             &bad_pats,
-            pending.as_ptr(),
+            &pending,
             &epoch,
         )
         .exit,
@@ -521,7 +484,7 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         strip_nuls: false,
         arrays: &[],
         assoc_maps: &mut [],
-        pending_signals_ptr: pending.as_ptr(),
+        pending_signals: &pending,
         scope_epoch: &epoch,
     };
     assert_eq!(

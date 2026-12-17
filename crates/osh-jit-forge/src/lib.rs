@@ -41,7 +41,7 @@
 //!     strip_nuls: false,
 //!     arrays: &[],
 //!     assoc_maps: &mut [],
-//!     pending_signals_ptr: pending.as_ptr(),
+//!     pending_signals: &pending,
 //!     scope_epoch: &epoch,
 //! };
 //! let outcome = invoke_osr_ext(&*compiled, &mut env);

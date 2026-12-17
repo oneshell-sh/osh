@@ -545,9 +545,15 @@ pub trait OsWorld {
         SignalSet::from_raw(self.take_pending_signals().as_raw() & mask.as_raw())
     }
 
+    /// Returns a borrowed reference to the `AtomicU64` pending-signal bitmask for safe Forge JIT
+    /// volatile safepoint loads (`MemFlags::VOLATILE`).
+    fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64;
+
     /// Returns a stable pointer to the `u64` pending-signal bitmask for Forge JIT
     /// volatile safepoint loads (`MemFlags::VOLATILE`).
-    fn pending_signals_ptr(&self) -> *const u64;
+    fn pending_signals_ptr(&self) -> *const u64 {
+        self.pending_signals_atomic().as_ptr().cast_const()
+    }
 
     /// Spawns a single-threaded forked relay that copies `input` to every descriptor in `outputs`.
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError>;
