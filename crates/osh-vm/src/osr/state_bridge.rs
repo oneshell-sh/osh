@@ -11,6 +11,7 @@ use crate::arith::ArithVal;
 use crate::arith::parse::parse_zsh_number;
 use crate::error::VmError;
 use crate::osr::CompiledOsrLoop;
+use crate::osr::inline_call::inlined_funcs_allow_osr;
 use crate::osr::lower::OsrSlotLayout;
 use crate::vm::{ActiveLoop, IterState};
 
@@ -18,8 +19,63 @@ const OSR_FORMAT_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
     .union(VarFlags::RIGHT_JUSTIFY)
     .union(VarFlags::ZERO_FILL);
 
+/// Checks whether entering `additional_depth` nested shell function call(s) stays within
+/// `FUNCNEST` (or `state.max_call_depth` when unset/negative), matching Tier-1 `effective_funcnest`.
+pub(super) fn funcnest_allows_call(state: &ShellState, additional_depth: usize) -> bool {
+    let limit = match state.interner.lookup(b"FUNCNEST") {
+        None => state.max_call_depth as usize,
+        Some(sym) => match state.scopes.try_get(sym, state.policy.scope_mode) {
+            Ok(Some(slot)) => slot
+                .value
+                .as_ref()
+                .and_then(|v| {
+                    std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                })
+                .filter(|&n| n >= 0)
+                .map_or(state.max_call_depth as usize, |n| n as usize),
+            Ok(None) => state.max_call_depth as usize,
+            Err(_) => return false,
+        },
+    };
+    let depth = state
+        .scopes
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, ScopeKind::Function { .. }))
+        .count();
+    depth.saturating_add(additional_depth) <= limit
+}
+
 pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bool {
-    if state.policy.errexit {
+    if state.policy.errexit
+        || state.hot_opt_any(
+            HotOptions::XTRACE
+                | HotOptions::ERR_RETURN
+                | HotOptions::WARN_NESTED_VAR
+                | HotOptions::WARN_CREATE_GLOBAL,
+        )
+    {
+        return false;
+    }
+    if state.functions.has_warn_nested()
+        && state
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| match f.kind {
+                ScopeKind::Function { name, .. } => Some(name),
+                _ => None,
+            })
+            .is_some_and(|fn_sym| {
+                state
+                    .functions
+                    .get(fn_sym)
+                    .is_some_and(|e| e.warn_nested_var)
+            })
+    {
         return false;
     }
     if state.traps.get(TrapTrigger::Debug).is_some()
@@ -37,9 +93,7 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     if state.policy.nounset && (layout.has_array_index_get || layout.has_assoc_get) {
         return false;
     }
-    if layout.has_assoc_set
-        && (state.scopes.allexport || state.hot_opt(HotOptions::WARN_NESTED_VAR))
-    {
+    if layout.has_assoc_set && state.scopes.allexport {
         return false;
     }
     if layout.has_local_decl && state.scopes.allexport {
@@ -48,12 +102,8 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     if !layout.inlined_funcs.is_empty()
         && (state.xtrace_local
             || state.func_exit_trap.is_some()
-            || state.hot_opt(
-                HotOptions::XTRACE
-                    | HotOptions::ERR_RETURN
-                    | HotOptions::WARN_NESTED_VAR
-                    | HotOptions::WARN_CREATE_GLOBAL,
-            ))
+            || !inlined_funcs_allow_osr(&layout.inlined_funcs, state)
+            || !funcnest_allows_call(state, 1))
     {
         return false;
     }
@@ -285,7 +335,7 @@ pub(super) fn populate_and_validate_osr_inputs(
     }
 
     local_slots[layout.epoch_slot.index()] = state.scopes.scope_epoch();
-    local_slots[layout.status_slot.index()] = u64::from(lp.last_body_status.is_success());
+    local_slots[layout.status_slot.index()] = i64::from(lp.last_body_status.0) as u64;
     Ok(true)
 }
 
@@ -392,12 +442,9 @@ pub(super) fn writeback_osr_outputs(
         }
     }
 
-    let truth = local_slots[layout.status_slot.index()];
-    lp.last_body_status = if truth != 0 {
-        ExitStatus::SUCCESS
-    } else {
-        ExitStatus::FAILURE
-    };
+    let status = ExitStatus(local_slots[layout.status_slot.index()] as i32);
+    lp.last_body_status = status;
+    state.last_status = status;
     lp.ran_body = true;
     Ok(())
 }

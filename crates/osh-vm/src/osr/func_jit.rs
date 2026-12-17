@@ -13,9 +13,7 @@ use osh_mir::{MirFuncId, optimize_mir};
 use osh_pattern::{
     Pattern, PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_full,
 };
-use osh_state::{
-    FunctionEntry, HotOptions, ScopeCell, ScopeKind, ShellState, TrapTrigger, Value, VarFlags,
-};
+use osh_state::{FunctionEntry, HotOptions, ScopeCell, ShellState, TrapTrigger, Value, VarFlags};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -26,7 +24,7 @@ use crate::error::VmError;
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, FuncSlotLayout, build_func_mir};
 use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin};
-use crate::osr::state_bridge::locate_plain_slot;
+use crate::osr::state_bridge::{funcnest_allows_call, locate_plain_slot};
 use crate::osr::{FUNC_CACHE_LOOP_ID, OsrCacheEntry};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::{ExecCtx, ShellVm};
@@ -100,6 +98,7 @@ impl ShellVm {
     ) -> Result<Option<ExitStatus>, VmError> {
         if !self.jit_enabled
             || entry.traced
+            || entry.trace_local
             || entry.sticky_emulation.is_some()
             || entry.warn_nested_var
             || entry.dialect != state.policy.dialect
@@ -345,7 +344,7 @@ fn fast_entry_allows_func_jit(state: &ShellState) -> bool {
     if state.policy.errexit
         || state.xtrace_local
         || state.func_exit_trap.is_some()
-        || state.hot_opt(
+        || state.hot_opt_any(
             HotOptions::XTRACE
                 | HotOptions::ERR_RETURN
                 | HotOptions::WARN_NESTED_VAR
@@ -360,32 +359,7 @@ fn fast_entry_allows_func_jit(state: &ShellState) -> bool {
     {
         return false;
     }
-    if let Some(sym) = state.interner.lookup(b"FUNCNEST")
-        && let Ok(Some(slot)) = state.scopes.try_get(sym, state.policy.scope_mode)
-    {
-        let limit = match &slot.value {
-            Some(Value::Integer(n)) => Some(*n),
-            Some(Value::Scalar(s)) => match parse_zsh_number(s.as_bytes()) {
-                Some(ArithVal::Int(n)) => Some(n),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(lim) = limit
-            && lim > 0
-        {
-            let depth = state
-                .scopes
-                .frames
-                .iter()
-                .filter(|f| matches!(f.kind, ScopeKind::Function { .. }))
-                .count();
-            if depth >= lim as usize {
-                return false;
-            }
-        }
-    }
-    true
+    funcnest_allows_call(state, 1)
 }
 
 fn state_allows_func_jit(state: &ShellState, layout: &FuncSlotLayout, argc: usize) -> bool {

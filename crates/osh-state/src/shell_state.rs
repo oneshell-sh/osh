@@ -298,11 +298,22 @@ impl ShellState {
         Arc::make_mut(&mut self.policy)
     }
 
-    /// Fast single-cycle bitmask lookup for hot-path shell options.
+    /// Fast single-cycle bitmask lookup for a single hot-path shell option.
     #[inline(always)]
     #[must_use]
     pub const fn hot_opt(&self, flag: HotOptions) -> bool {
+        debug_assert!(
+            flag.bits().count_ones() == 1,
+            "hot_opt expects a single flag; use hot_opt_any for masks"
+        );
         self.hot_opts.contains(flag)
+    }
+
+    /// Fast single-cycle bitmask lookup returning `true` when any flag in `mask` is enabled.
+    #[inline(always)]
+    #[must_use]
+    pub const fn hot_opt_any(&self, mask: HotOptions) -> bool {
+        self.hot_opts.intersects(mask)
     }
 
     /// Clears extended option overrides and resets `hot_opts` to active dialect defaults.

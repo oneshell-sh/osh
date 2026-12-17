@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use osh_core::Symbol;
-use osh_mir::CmpOp;
+use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit};
 use rustc_hash::FxHashMap;
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::extract_pure_literal;
+use crate::osr::counted::{bytes_expr_writes_sym, int_expr_writes_sym};
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{FuncLiveState, FuncLowerCtx};
 use crate::osr::func_plan::{
@@ -15,7 +16,7 @@ use crate::osr::func_plan::{
     FuncStmt,
 };
 use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
-use crate::osr::plan::{OsrInlineCall, OsrStmt};
+use crate::osr::plan::{OsrBytesExpr, OsrInlineArg, OsrInlineCall, OsrIntExpr, OsrStmt};
 
 /// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop body as a monomorphic
 /// inlineable shell function call guarded by `(func_sym, entry.id)`.
@@ -31,6 +32,7 @@ pub(super) fn try_analyze_inline_call(
     let entry = analyzer.state.functions.get(func_sym)?.clone();
 
     if entry.traced
+        || entry.trace_local
         || entry.sticky_emulation.is_some()
         || entry.warn_nested_var
         || entry.dialect != analyzer.state.policy.dialect
@@ -63,32 +65,57 @@ pub(super) fn try_analyze_inline_call(
             .any(|v| v.origin == FuncBytesOrigin::Positional(pos))
     };
 
-    let mut arg_bytes = Vec::with_capacity(call_args.len());
-    let mut arg_ints = Vec::with_capacity(call_args.len());
+    let mut args = Vec::with_capacity(call_args.len());
     for (i, &wid) in call_args.iter().enumerate() {
         let pos = u32::try_from(i + 1).ok()?;
         let want_int = needs_pos_int(pos);
         let want_bytes = needs_pos_bytes(pos);
-        let int_expr = if want_int {
-            Some(analyzer.analyze_int_word(wid)?)
-        } else {
-            None
-        };
-        let bytes_expr = if want_bytes {
-            Some(analyzer.analyze_bytes_word(wid)?)
-        } else if !want_int {
-            // Unused argument must still be pure (no side effects).
-            if analyzer.analyze_bytes_word(wid).is_none()
-                && analyzer.analyze_int_word(wid).is_none()
-            {
-                return None;
+        let arg = match (want_int, want_bytes) {
+            (true, true) => {
+                let int_expr = analyzer.analyze_int_word(wid)?;
+                let bytes_expr = analyzer.analyze_bytes_word(wid)?;
+                if int_expr_may_have_effect(analyzer.unit, &int_expr)
+                    || bytes_expr_may_have_effect(analyzer.unit, &bytes_expr)
+                {
+                    return None;
+                }
+                OsrInlineArg::Both {
+                    bytes: bytes_expr,
+                    int: int_expr,
+                }
             }
-            None
-        } else {
-            None
+            (true, false) => OsrInlineArg::Int {
+                expr: analyzer.analyze_int_word(wid)?,
+                bind: true,
+            },
+            (false, true) => OsrInlineArg::Bytes {
+                expr: analyzer.analyze_bytes_word(wid)?,
+                bind: true,
+            },
+            (false, false) => {
+                if let Some(bytes_expr) = analyzer.analyze_bytes_word(wid) {
+                    if bytes_expr_may_have_effect(analyzer.unit, &bytes_expr) {
+                        OsrInlineArg::Bytes {
+                            expr: bytes_expr,
+                            bind: false,
+                        }
+                    } else {
+                        OsrInlineArg::PureUnused
+                    }
+                } else {
+                    let int_expr = analyzer.analyze_int_word(wid)?;
+                    if int_expr_may_have_effect(analyzer.unit, &int_expr) {
+                        OsrInlineArg::Int {
+                            expr: int_expr,
+                            bind: false,
+                        }
+                    } else {
+                        OsrInlineArg::PureUnused
+                    }
+                }
+            }
         };
-        arg_bytes.push(bytes_expr);
-        arg_ints.push(int_expr);
+        args.push(arg);
     }
 
     let mut global_int_map = Vec::with_capacity(callee_plan.int_vars.len());
@@ -158,8 +185,7 @@ pub(super) fn try_analyze_inline_call(
     Some(OsrStmt::InlineCall(Box::new(OsrInlineCall {
         callee_unit: Arc::clone(callee_hir),
         callee_plan,
-        arg_bytes,
-        arg_ints,
+        args,
         global_int_map,
         bytes_map,
     })))
@@ -174,24 +200,33 @@ pub(super) fn lower_inline_call(
     let span = outer.span;
     let plan = &call.callee_plan;
 
-    let mut eval_bytes = Vec::with_capacity(call.arg_bytes.len());
-    for opt_expr in &call.arg_bytes {
-        if let Some(expr) = opt_expr {
-            let (v, next) = outer.lower_bytes_expr(expr, live)?;
-            live = next;
-            eval_bytes.push(Some(v));
-        } else {
-            eval_bytes.push(None);
-        }
-    }
-    let mut eval_ints = Vec::with_capacity(call.arg_ints.len());
-    for opt_expr in &call.arg_ints {
-        if let Some(expr) = opt_expr {
-            let (v, next) = outer.lower_int_expr(expr, live)?;
-            live = next;
-            eval_ints.push(Some(v));
-        } else {
-            eval_ints.push(None);
+    let mut eval_bytes = Vec::with_capacity(call.args.len());
+    let mut eval_ints = Vec::with_capacity(call.args.len());
+    for arg in &call.args {
+        match arg {
+            OsrInlineArg::PureUnused => {
+                eval_bytes.push(None);
+                eval_ints.push(None);
+            }
+            OsrInlineArg::Bytes { expr, bind } => {
+                let (v, next) = outer.lower_bytes_expr(expr, live)?;
+                live = next;
+                eval_bytes.push(bind.then_some(v));
+                eval_ints.push(None);
+            }
+            OsrInlineArg::Int { expr, bind } => {
+                let (v, next) = outer.lower_int_expr(expr, live)?;
+                live = next;
+                eval_bytes.push(None);
+                eval_ints.push(bind.then_some(v));
+            }
+            OsrInlineArg::Both { bytes, int } => {
+                let (bv, next1) = outer.lower_bytes_expr(bytes, live)?;
+                let (iv, next2) = outer.lower_int_expr(int, next1)?;
+                live = next2;
+                eval_bytes.push(Some(bv));
+                eval_ints.push(Some(iv));
+            }
         }
     }
 
@@ -220,7 +255,7 @@ pub(super) fn lower_inline_call(
             FuncIntOrigin::ArgCount => {
                 arg_count_idx = Some(ci);
                 callee_int_dirty_idx.push(None);
-                init_ints.push(outer.b.const_int(call.arg_bytes.len() as i64, span));
+                init_ints.push(outer.b.const_int(call.args.len() as i64, span));
             }
             FuncIntOrigin::Positional(pos) => {
                 pos_int_index.insert(pos, ci);
@@ -270,20 +305,7 @@ pub(super) fn lower_inline_call(
     let init_status = if matches!(plan.body, FuncStmt::Empty) {
         zero
     } else {
-        let was_ok = outer.b.icmp(CmpOp::Ne, live.truth, zero, span);
-        let t_bb = outer.b.create_block();
-        let f_bb = outer.b.create_block();
-        let m_bb = outer.b.create_block();
-        let st_p = outer.b.add_block_param(m_bb, osh_mir::MirTy::Int64);
-        outer.b.branch(was_ok, t_bb, vec![], f_bb, vec![]);
-        outer.b.switch_to_block(t_bb);
-        let z0 = outer.b.const_int(0, span);
-        outer.b.jump(m_bb, vec![z0]);
-        outer.b.switch_to_block(f_bb);
-        let o1 = outer.b.const_int(1, span);
-        outer.b.jump(m_bb, vec![o1]);
-        outer.b.switch_to_block(m_bb);
-        st_p
+        live.status
     };
 
     let after_inline_bb = outer.b.create_block();
@@ -355,17 +377,63 @@ pub(super) fn lower_inline_call(
         }
     }
     live.dirty = after_state.dirty;
-    let z = outer.b.const_int(0, span);
-    let ok_flag = outer.b.icmp(CmpOp::Eq, after_state.status, z, span);
-    live.truth = outer.bool_to_i64(ok_flag);
+    live.status = after_state.status;
     Some(live)
 }
 
-pub(super) fn inline_call_writes_sym(call: &OsrInlineCall, sym: Symbol) -> bool {
+pub(super) fn inline_call_writes_sym(unit: &HirUnit, call: &OsrInlineCall, sym: Symbol) -> bool {
     call.callee_plan
         .int_vars
         .iter()
         .any(|v| v.written && v.origin == FuncIntOrigin::Global(sym))
+        || call.args.iter().any(|arg| match arg {
+            OsrInlineArg::PureUnused => false,
+            OsrInlineArg::Bytes { expr, .. } => bytes_expr_writes_sym(unit, expr, sym),
+            OsrInlineArg::Int { expr, .. } => int_expr_writes_sym(unit, expr, sym),
+            OsrInlineArg::Both { bytes, int } => {
+                bytes_expr_writes_sym(unit, bytes, sym) || int_expr_writes_sym(unit, int, sym)
+            }
+        })
+}
+
+fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> bool {
+    match expr {
+        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
+        OsrIntExpr::Arith(aid) => arith_may_have_effect(unit, *aid),
+        OsrIntExpr::BytesLen(b) => bytes_expr_may_have_effect(unit, b),
+    }
+}
+
+fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) -> bool {
+    match expr {
+        OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
+        OsrBytesExpr::ArrayGet { index, .. } => int_expr_may_have_effect(unit, index),
+        OsrBytesExpr::AssocGet { key, .. } => bytes_expr_may_have_effect(unit, key),
+    }
+}
+
+fn arith_may_have_effect(unit: &HirUnit, id: ArithId) -> bool {
+    let Some((expr, _)) = unit.arith(id) else {
+        return true;
+    };
+    match expr {
+        ArithExpr::Int(_) | ArithExpr::Var(_) | ArithExpr::Word(_) => false,
+        ArithExpr::Unary { expr, .. } => arith_may_have_effect(unit, *expr),
+        ArithExpr::Binary { op, lhs, rhs } => {
+            matches!(op, ArithBinOp::Div | ArithBinOp::Rem)
+                || arith_may_have_effect(unit, *lhs)
+                || arith_may_have_effect(unit, *rhs)
+        }
+        ArithExpr::Comma { lhs, rhs } => {
+            arith_may_have_effect(unit, *lhs) || arith_may_have_effect(unit, *rhs)
+        }
+        ArithExpr::Assign { .. }
+        | ArithExpr::PreInc { .. }
+        | ArithExpr::PreDec { .. }
+        | ArithExpr::PostInc { .. }
+        | ArithExpr::PostDec { .. } => true,
+        _ => true,
+    }
 }
 
 fn remap_func_plan_slots(plan: &mut FuncPlan, arr_map: &[u16], assoc_map: &[u16]) {
@@ -485,12 +553,30 @@ fn remap_bytes(expr: &mut FuncBytesExpr, arr_map: &[u16], assoc_map: &[u16]) {
 }
 
 /// Checks whether all monomorphically inlined shell functions still point to the exact `entry.id`
-/// captured when the OSR loop was compiled.
-pub(super) fn inlined_funcs_still_valid(
+/// captured when the OSR loop was compiled (triggers recompilation on redefinition or removal).
+pub(super) fn inlined_funcs_ids_match(
     inlined: &[(Symbol, u64)],
     state: &osh_state::ShellState,
 ) -> bool {
     inlined
         .iter()
         .all(|&(sym, id)| state.functions.get(sym).is_some_and(|e| e.id == id))
+}
+
+/// Checks on every OSR entry that all inlined callees still satisfy all mutable eligibility flags
+/// (`id`, `!traced`, `!trace_local`, `!warn_nested_var`, `sticky_emulation.is_none()`, dialect).
+pub(super) fn inlined_funcs_allow_osr(
+    inlined: &[(Symbol, u64)],
+    state: &osh_state::ShellState,
+) -> bool {
+    inlined.iter().all(|&(sym, id)| {
+        state.functions.get(sym).is_some_and(|e| {
+            e.id == id
+                && !e.traced
+                && !e.trace_local
+                && !e.warn_nested_var
+                && e.sticky_emulation.is_none()
+                && e.dialect == state.policy.dialect
+        })
+    })
 }

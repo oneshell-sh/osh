@@ -17,7 +17,7 @@ pub(super) struct LiveState {
     pub(super) ints: Vec<MirVal>,
     pub(super) bytes: Vec<MirVal>,
     pub(super) dirty: Vec<MirVal>,
-    pub(super) truth: MirVal,
+    pub(super) status: MirVal,
     pub(super) iter: Option<MirVal>,
     pub(super) rem: Option<MirVal>,
 }
@@ -34,7 +34,7 @@ impl LiveState {
         out.extend_from_slice(&self.ints);
         out.extend_from_slice(&self.bytes);
         out.extend_from_slice(&self.dirty);
-        out.push(self.truth);
+        out.push(self.status);
         if let Some(it) = self.iter {
             out.push(it);
         }
@@ -44,9 +44,9 @@ impl LiveState {
         out
     }
 
-    pub(super) fn to_args_with_truth(&self, truth: MirVal, include_rem: bool) -> Vec<MirVal> {
+    pub(super) fn to_args_with_status(&self, status: MirVal, include_rem: bool) -> Vec<MirVal> {
         let mut clone = self.clone();
-        clone.truth = truth;
+        clone.status = status;
         clone.to_args(include_rem)
     }
 }
@@ -86,7 +86,7 @@ impl MirLowerCtx<'_> {
         let dirty = (0..self.dirty_slots.len())
             .map(|_| self.b.add_block_param(bb, MirTy::Int64))
             .collect();
-        let truth = self.b.add_block_param(bb, MirTy::Int64);
+        let status = self.b.add_block_param(bb, MirTy::Int64);
         let iter = self
             .has_iter
             .then(|| self.b.add_block_param(bb, MirTy::Int64));
@@ -96,7 +96,7 @@ impl MirLowerCtx<'_> {
             ints,
             bytes,
             dirty,
-            truth,
+            status,
             iter,
             rem,
         }
@@ -149,19 +149,21 @@ impl MirLowerCtx<'_> {
             OsrStmt::Arith(arith_id) => {
                 let val =
                     self.lower_arith_val(*arith_id, &mut live.ints, &live.bytes, &mut live.dirty)?;
-                live.truth = val;
+                let zero = self.b.const_int(0, self.span);
+                let truthy = self.b.icmp(CmpOp::Ne, val, zero, self.span);
+                live.status = self.bool_to_status_i64(truthy);
                 Some(live)
             }
             OsrStmt::Cond(cond) => {
                 let (flag, mut after) = self.lower_cond(cond, live)?;
-                after.truth = self.bool_to_i64(flag);
+                after.status = self.bool_to_status_i64(flag);
                 Some(after)
             }
             OsrStmt::IntAssign { dst, expr } => {
                 let (val, mut after) = self.lower_int_expr(expr, live)?;
                 after.ints[*dst] = val;
                 self.mark_int_dirty(*dst, &mut after.dirty);
-                after.truth = self.b.const_int(1, self.span);
+                after.status = self.b.const_int(0, self.span);
                 Some(after)
             }
             OsrStmt::BytesAssign { dst, expr } => {
@@ -175,7 +177,7 @@ impl MirLowerCtx<'_> {
                 };
                 after.bytes[*dst] = final_val;
                 self.mark_bytes_dirty(*dst, &mut after.dirty);
-                after.truth = self.b.const_int(1, self.span);
+                after.status = self.b.const_int(0, self.span);
                 Some(after)
             }
             OsrStmt::AssocSet {
@@ -187,7 +189,7 @@ impl MirLowerCtx<'_> {
                 let (k, live1) = self.lower_bytes_expr(key, live)?;
                 let (v, mut live2) = self.lower_bytes_expr(val, live1)?;
                 self.b.assoc_set(*var_sym, k, v, *assoc_slot, self.span);
-                live2.truth = self.b.const_int(1, self.span);
+                live2.status = self.b.const_int(0, self.span);
                 Some(live2)
             }
             OsrStmt::If {
@@ -199,19 +201,19 @@ impl MirLowerCtx<'_> {
             OsrStmt::Not(inner) => {
                 let mut after = self.lower_stmt(inner, live)?;
                 let zero = self.b.const_int(0, self.span);
-                let is_zero = self.b.icmp(CmpOp::Eq, after.truth, zero, self.span);
-                after.truth = self.bool_to_i64(is_zero);
+                let was_ok = self.b.icmp(CmpOp::Eq, after.status, zero, self.span);
+                after.status = self.bool_to_i64(was_ok);
                 Some(after)
             }
             OsrStmt::Break => {
-                let one = self.b.const_int(1, self.span);
-                let args = live.to_args_with_truth(one, false);
+                let zero = self.b.const_int(0, self.span);
+                let args = live.to_args_with_status(zero, false);
                 self.b.jump(self.exit_bb, args);
                 None
             }
             OsrStmt::Continue => {
-                let one = self.b.const_int(1, self.span);
-                let args = live.to_args_with_truth(one, true);
+                let zero = self.b.const_int(0, self.span);
+                let args = live.to_args_with_status(zero, true);
                 self.b.jump(self.latch_bb, args);
                 None
             }
@@ -247,13 +249,16 @@ impl MirLowerCtx<'_> {
             self.b.branch(flag, then_bb, vec![], next_bb, vec![]);
 
             self.b.switch_to_block(then_bb);
-            if let Some(after_then) = self.lower_stmt(body, after_cond.clone()) {
+            let mut then_live = after_cond.clone();
+            then_live.status = self.b.const_int(0, self.span);
+            if let Some(after_then) = self.lower_stmt(body, then_live) {
                 self.b.jump(merge_bb, after_then.to_args(true));
                 any_fallthrough = true;
             }
 
             self.b.switch_to_block(next_bb);
             cur = after_cond;
+            cur.status = self.b.const_int(1, self.span);
         }
 
         if let Some(eb) = else_body {
@@ -262,8 +267,8 @@ impl MirLowerCtx<'_> {
                 any_fallthrough = true;
             }
         } else {
-            let one = self.b.const_int(1, self.span);
-            self.b.jump(merge_bb, cur.to_args_with_truth(one, true));
+            let zero = self.b.const_int(0, self.span);
+            self.b.jump(merge_bb, cur.to_args_with_status(zero, true));
             any_fallthrough = true;
         }
 
@@ -291,23 +296,13 @@ impl MirLowerCtx<'_> {
         let merge_state = self.add_state_params(merge_bb, true);
 
         let zero = self.b.const_int(0, self.span);
-        let is_truthy = self.b.icmp(CmpOp::Ne, after_first.truth, zero, self.span);
+        let is_ok = self.b.icmp(CmpOp::Eq, after_first.status, zero, self.span);
         if run_second_on_true {
-            self.b.branch(
-                is_truthy,
-                rhs_bb,
-                vec![],
-                merge_bb,
-                after_first.to_args(true),
-            );
+            self.b
+                .branch(is_ok, rhs_bb, vec![], merge_bb, after_first.to_args(true));
         } else {
-            self.b.branch(
-                is_truthy,
-                merge_bb,
-                after_first.to_args(true),
-                rhs_bb,
-                vec![],
-            );
+            self.b
+                .branch(is_ok, merge_bb, after_first.to_args(true), rhs_bb, vec![]);
         }
 
         self.b.switch_to_block(rhs_bb);
@@ -689,17 +684,25 @@ impl MirLowerCtx<'_> {
     }
 
     pub(super) fn bool_to_i64(&mut self, cond: MirVal) -> MirVal {
+        self.bool_to_int_pair(cond, 1, 0)
+    }
+
+    pub(super) fn bool_to_status_i64(&mut self, cond: MirVal) -> MirVal {
+        self.bool_to_int_pair(cond, 0, 1)
+    }
+
+    fn bool_to_int_pair(&mut self, cond: MirVal, on_true: i64, on_false: i64) -> MirVal {
         let t_bb = self.b.create_block();
         let f_bb = self.b.create_block();
         let merge_bb = self.b.create_block();
         let res = self.b.add_block_param(merge_bb, MirTy::Int64);
         self.b.branch(cond, t_bb, vec![], f_bb, vec![]);
         self.b.switch_to_block(t_bb);
-        let one = self.b.const_int(1, self.span);
-        self.b.jump(merge_bb, vec![one]);
+        let tv = self.b.const_int(on_true, self.span);
+        self.b.jump(merge_bb, vec![tv]);
         self.b.switch_to_block(f_bb);
-        let zero = self.b.const_int(0, self.span);
-        self.b.jump(merge_bb, vec![zero]);
+        let fv = self.b.const_int(on_false, self.span);
+        self.b.jump(merge_bb, vec![fv]);
         self.b.switch_to_block(merge_bb);
         res
     }

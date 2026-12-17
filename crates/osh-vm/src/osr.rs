@@ -195,7 +195,7 @@ impl ShellVm {
                     || entry.sh_glob != cur_sh_glob
                     || entry.glob_subst != cur_glob_subst
                     || entry.array_base != cur_array_base
-                    || !inline_call::inlined_funcs_still_valid(&entry.layout.inlined_funcs, state)
+                    || !inline_call::inlined_funcs_ids_match(&entry.layout.inlined_funcs, state)
             }
         };
 
@@ -336,7 +336,7 @@ impl ShellVm {
         match outcome.exit {
             JitExitCode::Completed => {
                 let status = if body_ran {
-                    let s = ExitStatus(outcome.last_status);
+                    let s = ExitStatus(local_slots[compiled.layout.status_slot.index()] as i32);
                     lp.last_body_status = s;
                     lp.ran_body = true;
                     state.last_status = s;

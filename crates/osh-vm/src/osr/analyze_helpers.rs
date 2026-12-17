@@ -282,6 +282,13 @@ pub(super) fn prescan_var_hints(
                     }
                 }
             }
+            for &wid in &cmd.args {
+                if let Some((w, _)) = unit.word(wid)
+                    && let Some(WordPart::Arith(aid)) = unwrap_single_part(&w.parts)
+                {
+                    prescan_arith(unit, *aid, forced_int, forced_bytes);
+                }
+            }
         }
         _ => {}
     }

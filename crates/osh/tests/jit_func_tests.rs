@@ -4,22 +4,18 @@
 //! inside OSR loops: proves native compilation, cache invalidation, deopt safety, and exact
 //! byte-for-byte parity with `--no-jit` and `/usr/bin/zsh`.
 
-#[expect(
-    dead_code,
-    reason = "shared test harness exports helpers used by other integration tests"
-)]
 mod common;
 
 use common::assert_batched_parity;
 use osh::ShellSession;
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, ExitStatus, SmallBytes, SourceId};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId};
 use osh_frontend::SyntaxView;
 use osh_hir::HirUnit;
 use osh_parse_zsh::{parse_arith_str, parse_zsh_all};
 use osh_state::ShellState;
-use osh_sys::MockWorld;
-use osh_vm::{EvalHost, ShellVm, VmError};
+use osh_sys::{MockWorld, OsWorld};
+use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 struct TestEvalHost;
 
@@ -74,7 +70,7 @@ impl EvalHost<MockWorld> for TestEvalHost {
     }
 }
 
-fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, ExitStatus) {
+fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, ExitStatus) {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     let mut vm = ShellVm::new_lazy_jit(jit_enabled);
@@ -91,34 +87,58 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, ExitStatus)
     .expect("valid Zsh script");
     let mut st = ExitStatus::SUCCESS;
     for unit in &units {
-        st = vm
-            .exec_hir(&mut state, &mut world, &mut builtins, &mut host, unit)
-            .expect("exec_hir");
+        match vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, unit) {
+            Ok(s) => st = s,
+            Err(VmError::Control(ControlFlow::Exit(s) | ControlFlow::Return(s))) => {
+                st = s;
+                break;
+            }
+            Err(VmError::Runtime(msg)) => {
+                let _ = world.write_fd(Fd::STDERR, format!("osh: {msg}\n").as_bytes());
+                st = ExitStatus::FAILURE;
+                break;
+            }
+            Err(e) => panic!("unexpected exec_hir error: {e:?}"),
+        }
     }
-    (vm, world.stdout_bytes().to_vec(), st)
+    let (out, err) = (world.stdout_bytes().to_vec(), world.stderr_bytes().to_vec());
+    (vm, out, err, st)
+}
+
+fn assert_jit_parity(
+    name: &str,
+    script: &str,
+    min_osr: usize,
+    min_func: usize,
+    check_zsh: bool,
+) -> (Vec<u8>, Vec<u8>, ExitStatus) {
+    let (vm_jit, out_jit, err_jit, st_jit) = eval_on_vm(script, true);
+    assert!(
+        vm_jit.osr_compiled_count() >= min_osr && vm_jit.func_jit_compiled_count() >= min_func,
+        "[{name}] expected osr>={min_osr} func>={min_func}, got osr={} func={}",
+        vm_jit.osr_compiled_count(),
+        vm_jit.func_jit_compiled_count()
+    );
+    let (vm_no, out_no, err_no, st_no) = eval_on_vm(script, false);
+    assert_eq!(
+        (vm_no.osr_compiled_count(), vm_no.func_jit_compiled_count()),
+        (0, 0)
+    );
+    assert_eq!(
+        (out_jit.as_slice(), err_jit.as_slice(), st_jit),
+        (out_no.as_slice(), err_no.as_slice(), st_no),
+        "[{name}] JIT vs Tier-1 mismatch"
+    );
+    if check_zsh {
+        common::assert_single_parity(name, script);
+    }
+    (out_jit, err_jit, st_jit)
 }
 
 fn run_vm_expect_func_jit(name: &str, script: &str, min_funcs: usize) -> Vec<u8> {
-    let (vm_jit, out_jit, st_jit) = eval_on_vm(script, true);
-    assert_eq!(st_jit, ExitStatus::SUCCESS, "[{name}] JIT run failed");
-    assert!(
-        vm_jit.func_jit_compiled_count() >= min_funcs,
-        "[{name}] expected >= {min_funcs} compiled Whole-Function JIT entries, got {}",
-        vm_jit.func_jit_compiled_count()
-    );
-
-    let (vm_no_jit, out_no_jit, st_no_jit) = eval_on_vm(script, false);
-    assert_eq!(
-        st_no_jit,
-        ExitStatus::SUCCESS,
-        "[{name}] --no-jit run failed"
-    );
-    assert_eq!(vm_no_jit.func_jit_compiled_count(), 0);
-    assert_eq!(
-        out_jit, out_no_jit,
-        "[{name}] Whole-Function JIT vs Tier-1 stdout mismatch"
-    );
-    out_jit
+    let (out, _, st) = assert_jit_parity(name, script, 0, min_funcs, false);
+    assert_eq!(st, ExitStatus::SUCCESS, "[{name}] JIT run failed");
+    out
 }
 
 #[test]
@@ -545,4 +565,158 @@ print -r -- "$FIB_RES $acc"
             ),
         ],
     );
+}
+
+#[test]
+fn hot_opt_any_guards_each_option_independently_before_and_after_warmup() {
+    let check = |name, script, (osr, func), zsh, out_exp: &str, err_sub: &str| {
+        let (out, err, _) = assert_jit_parity(name, script, osr, func, zsh);
+        if !out_exp.is_empty() {
+            assert_eq!(out, out_exp.as_bytes(), "[{name}] stdout mismatch");
+        }
+        if !err_sub.is_empty() {
+            assert!(
+                String::from_utf8_lossy(&err).contains(err_sub),
+                "[{name}] missing {err_sub:?} in stderr: {:?}",
+                String::from_utf8_lossy(&err)
+            );
+        }
+    };
+    let er_post = "f() { false; x=bad; }\ninteger i=0\nwhile (( i < 20 )); do f; (( i += 1 )); done\nx=ok; () { setopt local_options err_return; f; }; print -r -- \"post:$?:$x\"\n";
+    let er_pre = "f() { false; x=bad; }\nx=ok; () { setopt local_options err_return; integer i=0; while (( i < 20 )); do f; (( i += 1 )); done; }; print -r -- \"pre:$?:$x\"\n";
+    let er_osr = "f() { false; x=bad; }\nrun_loop() { integer i=0; while (( i < 50 )); do f; (( i += 1 )); done; }\nrun_loop\nx=ok; () { setopt local_options err_return; run_loop; }; print -r -- \"osr:$?:$x\"\n";
+    let xt_post = "f() { REPLY=ok; true; }\ninteger i=0\nwhile (( i < 20 )); do f; (( i += 1 )); done\nsetopt xtrace; f; unsetopt xtrace\nprint -r -- \"$REPLY\"\n";
+    let xt_pre = "f() { REPLY=ok; true; }\nsetopt xtrace\ninteger i=0\nwhile (( i < 20 )); do f; (( i += 1 )); done\nunsetopt xtrace\nprint -r -- \"$REPLY\"\n";
+    let xt_osr = "f() { REPLY=ok; true; }\nrun_loop() { integer i=0; while (( i < 50 )); do f; (( i += 1 )); done; }\nrun_loop\nsetopt xtrace; run_loop; unsetopt xtrace\n";
+    let wnv_post = "f() { x=2; }\nouter() { local x=1; f; }\ninteger i=0\nwhile (( i < 20 )); do outer; (( i += 1 )); done\nsetopt warn_nested_var; outer; unsetopt warn_nested_var\n";
+    let wnv_pre = "f() { x=2; }\nouter() { local x=1; f; }\nsetopt warn_nested_var\ninteger i=0\nwhile (( i < 20 )); do outer; (( i += 1 )); done\nunsetopt warn_nested_var\n";
+    let wcg_post = "f() { gvar=1; }\ninteger i=0\nwhile (( i < 20 )); do f; (( i += 1 )); done\nunset gvar; setopt warn_create_global; f; unsetopt warn_create_global\n";
+    let wcg_pre = "f() { gvar=1; }\nsetopt warn_create_global\ninteger i=0\nwhile (( i < 20 )); do unset gvar; f; (( i += 1 )); done\nunsetopt warn_create_global\n";
+    check(
+        "err_return_post_func",
+        er_post,
+        (0, 1),
+        true,
+        "post:1:ok\n",
+        "",
+    );
+    check(
+        "err_return_pre_func",
+        er_pre,
+        (0, 0),
+        true,
+        "pre:1:ok\n",
+        "",
+    );
+    check(
+        "err_return_post_osr",
+        er_osr,
+        (1, 0),
+        true,
+        "osr:1:ok\n",
+        "",
+    );
+    check("xtrace_post_func", xt_post, (0, 1), false, "ok\n", "true");
+    check("xtrace_pre_func", xt_pre, (0, 0), false, "ok\n", "true");
+    check("xtrace_post_osr", xt_osr, (1, 0), false, "", "true");
+    check("warn_nested_var_post", wnv_post, (0, 1), true, "", "x");
+    check("warn_nested_var_pre", wnv_pre, (0, 0), true, "", "x");
+    check(
+        "warn_create_global_post",
+        wcg_post,
+        (0, 1),
+        true,
+        "",
+        "gvar",
+    );
+    check("warn_create_global_pre", wcg_pre, (0, 0), true, "", "gvar");
+}
+
+#[test]
+fn inlined_call_preserves_unused_arg_side_effects_and_fallible_traps() {
+    let (out, _, _) = assert_jit_parity(
+        "unused_arg_side_effect",
+        "sink() { :; }\ninteger i=0 hits=0 a=0 b=0\nwhile (( i < 200 )); do\n  sink \"$((++hits))\" \"$((a += 1))\" \"$((b = a * 2))\"\n  (( i += 1 ))\ndone\nprint -r -- \"$hits|$a|$b\"\n",
+        1,
+        0,
+        true,
+    );
+    assert_eq!(out, b"200|200|400\n");
+
+    let (out, _, _) = assert_jit_parity(
+        "unused_arg_mutates_iv",
+        "sink() { :; }\ninteger i=0 steps=0\nwhile (( i < 200 )); do\n  sink \"$((++i))\"\n  (( i += 1 ))\n  (( steps += 1 ))\ndone\nprint -r -- \"$i|$steps\"\n",
+        1,
+        0,
+        true,
+    );
+    assert_eq!(out, b"200|100\n");
+
+    let div_zero = "sink() { :; }\ninteger i=0 d=1\nwhile (( i < 60 )); do\n  if (( i == 45 )); then d=0; fi\n  sink \"$((1 / d))\"\n  (( i += 1 ))\ndone\nprint -r -- \"after:$i\"\n";
+    let (out, err, st) = assert_jit_parity("unused_arg_div_zero", div_zero, 1, 0, false);
+    assert_eq!((out.as_slice(), st), (b"".as_slice(), ExitStatus::FAILURE));
+    assert!(String::from_utf8_lossy(&err).contains("division by zero"));
+    let (z_out, z_err, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", div_zero]);
+    assert_eq!((z_out.as_slice(), z_rc), (b"".as_slice(), 1));
+    assert!(String::from_utf8_lossy(&z_err).contains("division by zero"));
+}
+
+#[test]
+fn inlined_call_preserves_exact_return_codes_and_boolean_short_circuit() {
+    let (out, _, _) = assert_jit_parity(
+        "inlined_ret_7",
+        "f() { return 7; }\ninteger i=0\nwhile (( i < 200 )); do (( i += 1 )); f; done\necho $?\n",
+        1,
+        0,
+        true,
+    );
+    assert_eq!(out, b"7\n");
+
+    let (out, _, _) = assert_jit_parity(
+        "inlined_dynamic_rc",
+        "f() { return $1; }\nfor code in 0 1 42 255; do\n  integer i=0 ok=0 fail=0 inv=0\n  while (( i < 50 )); do\n    (( i += 1 ))\n    f \"$code\" && (( ok += 1 ))\n    f \"$code\" || (( fail += 1 ))\n    ! f \"$code\" && (( inv += 1 ))\n    f \"$code\"\n  done\n  print -r -- \"c=$code rc=$? ok=$ok fail=$fail inv=$inv\"\ndone\n",
+        1,
+        0,
+        true,
+    );
+    assert_eq!(
+        out,
+        b"c=0 rc=0 ok=50 fail=0 inv=0\nc=1 rc=1 ok=0 fail=50 inv=50\nc=42 rc=42 ok=0 fail=50 inv=50\nc=255 rc=255 ok=0 fail=50 inv=50\n"
+    );
+}
+
+#[test]
+fn inlined_call_revalidates_functions_trace_and_funcnest() {
+    let trace_script = "f() { true; (( acc += 1 )); }\nrun_loop() { integer i=0; while (( i < 50 )); do f; (( i += 1 )); done; }\ninteger acc=0\nrun_loop\nfunctions -t f\nrun_loop\nfunctions +t f\nrun_loop\nprint -r -- \"acc=$acc\"\n";
+    let (out, err, _) = assert_jit_parity("inlined_functions_trace", trace_script, 1, 0, false);
+    assert_eq!(out, b"acc=150\n");
+    let traced_lines = String::from_utf8_lossy(&err)
+        .lines()
+        .filter(|l| l.contains("true"))
+        .count();
+    assert_eq!(traced_lines, 50, "expected all 50 traced calls on stderr");
+    let (z_out, z_err, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", trace_script]);
+    let (o_out, o_err, o_rc) = common::run_cmd(common::OSH_BIN, &["-fc", trace_script]);
+    assert_eq!((o_out, o_rc), (z_out, z_rc));
+    assert_eq!(
+        String::from_utf8_lossy(&o_err)
+            .lines()
+            .filter(|l| l.contains("true"))
+            .count(),
+        String::from_utf8_lossy(&z_err)
+            .lines()
+            .filter(|l| l.contains("true"))
+            .count(),
+    );
+
+    let funcnest_osr = "f() { (( acc += 1 )); }\nrun_loop() { integer i=0; while (( i < 50 )); do f; (( i += 1 )); done; }\nouter() { run_loop; }\ninteger acc=0\nFUNCNEST=2\nrun_loop\nouter\nprint -r -- \"after:$acc\"\n";
+    let (out, err, _) = assert_jit_parity("inlined_funcnest_osr", funcnest_osr, 1, 0, false);
+    assert_eq!(out, b"after:50\n");
+    assert!(String::from_utf8_lossy(&err).contains("maximum nested function level reached"));
+    let (_, z_err, _) = common::run_cmd(common::ZSH_BIN, &["-fc", funcnest_osr]);
+    assert!(String::from_utf8_lossy(&z_err).contains("maximum nested function level reached"));
+
+    let funcnest_zero = "f() { (( acc += 1 )); }\ninteger i=0 acc=0\nwhile (( i < 20 )); do f; (( i += 1 )); done\nFUNCNEST=0\nf\nprint -r -- \"zero:$acc\"\n";
+    let (_, err, _) = assert_jit_parity("func_jit_funcnest_zero", funcnest_zero, 0, 1, false);
+    assert!(String::from_utf8_lossy(&err).contains("maximum nested function level reached"));
 }

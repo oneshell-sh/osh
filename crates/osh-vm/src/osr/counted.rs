@@ -209,7 +209,9 @@ fn stmt_writes_int_var(unit: &HirUnit, stmt: &OsrStmt, iv: usize, iv_sym: Symbol
                 || stmt_writes_int_var(unit, second, iv, iv_sym)
         }
         OsrStmt::Not(inner) => stmt_writes_int_var(unit, inner, iv, iv_sym),
-        OsrStmt::InlineCall(call) => crate::osr::inline_call::inline_call_writes_sym(call, iv_sym),
+        OsrStmt::InlineCall(call) => {
+            crate::osr::inline_call::inline_call_writes_sym(unit, call, iv_sym)
+        }
     }
 }
 
@@ -232,7 +234,7 @@ fn cond_writes_sym(unit: &HirUnit, cond: &OsrCond, sym: Symbol) -> bool {
     }
 }
 
-fn int_expr_writes_sym(unit: &HirUnit, expr: &OsrIntExpr, sym: Symbol) -> bool {
+pub(super) fn int_expr_writes_sym(unit: &HirUnit, expr: &OsrIntExpr, sym: Symbol) -> bool {
     match expr {
         OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
         OsrIntExpr::Arith(aid) => arith_writes_sym(unit, *aid, sym),
@@ -240,7 +242,7 @@ fn int_expr_writes_sym(unit: &HirUnit, expr: &OsrIntExpr, sym: Symbol) -> bool {
     }
 }
 
-fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Symbol) -> bool {
+pub(super) fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Symbol) -> bool {
     match expr {
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_writes_sym(unit, index, sym),

@@ -127,13 +127,28 @@ pub(super) enum OsrCond {
     },
 }
 
+/// Analyzed argument expression for an inlined shell function call, evaluated in source order.
+#[derive(Clone, Debug)]
+pub(super) enum OsrInlineArg {
+    /// Unused pure argument proven free of arithmetic side effects and fallible ops.
+    PureUnused,
+    /// Byte-string argument (bound to `$k` when `bind`, or evaluated for subscript side effects).
+    Bytes { expr: OsrBytesExpr, bind: bool },
+    /// Integer argument (bound to `$k` when `bind`, or evaluated for arithmetic side effects/traps).
+    Int { expr: OsrIntExpr, bind: bool },
+    /// Pure argument bound to both `$k` (byte string) and `$k` (integer).
+    Both {
+        bytes: OsrBytesExpr,
+        int: OsrIntExpr,
+    },
+}
+
 /// Monomorphically inlined shell function call inside an OSR loop body.
 #[derive(Clone, Debug)]
 pub(super) struct OsrInlineCall {
     pub(super) callee_unit: Arc<HirUnit>,
     pub(super) callee_plan: FuncPlan,
-    pub(super) arg_bytes: Vec<Option<OsrBytesExpr>>,
-    pub(super) arg_ints: Vec<Option<OsrIntExpr>>,
+    pub(super) args: Vec<OsrInlineArg>,
     pub(super) global_int_map: Vec<Option<usize>>,
     pub(super) bytes_map: Vec<Option<usize>>,
 }

@@ -182,7 +182,7 @@ pub(super) fn build_osr_mir(
 
     // Entry: load initial slots and jump to outer header.
     ctx.b.switch_to_block(entry);
-    let init_truth = ctx.b.load_local_int(status_slot, span);
+    let init_status = ctx.b.load_local_int(status_slot, span);
     let init_iter = iter_slot.map(|s| ctx.b.load_local_int(s, span));
     let iter_len_val = iter_len_slot.map(|s| ctx.b.load_local_int(s, span));
     let chunk_size = if bytes_vars.is_empty() && !plan.has_assoc_set {
@@ -209,7 +209,7 @@ pub(super) fn build_osr_mir(
         ints: entry_ints,
         bytes: entry_bytes,
         dirty: vec![zero_const; dirty_slots.len()],
-        truth: init_truth,
+        status: init_status,
         iter: init_iter,
         rem: None,
     };
@@ -463,11 +463,11 @@ pub(super) fn build_osr_mir(
     ctx.b.store_local_int(body_ran_slot, one_const, span);
     ctx.b.jump(exit_bb, break_exit_state.to_args(false));
 
-    // Exit: commit final state and return exact Zsh exit status.
+    // Exit: commit final state (exact shell status stored in `status_slot`) and return cleanly.
     ctx.b.switch_to_block(exit_bb);
     emit_slot_stores(&mut ctx, &exit_state, iter_slot, status_slot);
-    let status = ctx.b.int_to_status(exit_state.truth, span);
-    ctx.b.ret(status);
+    let ok_status = ctx.b.int_to_status(one_const, span);
+    ctx.b.ret(ok_status);
 
     let trim_pat_indices = ctx.trim_pat_indices;
     let match_pat_raws = ctx.match_pat_raws;
@@ -523,5 +523,5 @@ fn emit_slot_stores(
     if let (Some(slot), Some(val)) = (iter_slot, state.iter) {
         ctx.b.store_local_int(slot, val, ctx.span);
     }
-    ctx.b.store_local_int(status_slot, state.truth, ctx.span);
+    ctx.b.store_local_int(status_slot, state.status, ctx.span);
 }
