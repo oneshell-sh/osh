@@ -66,6 +66,34 @@ pub(super) fn build_osr_mir(
         bytes_index.insert(var.sym, idx);
     }
 
+    let mut dirty_slots = Vec::new();
+    let mut int_dirty_idx = vec![None; int_vars.len()];
+    for (idx, var) in int_vars.iter_mut().enumerate() {
+        if var.written && var.conditionally_written {
+            let slot = b.add_local(LocalSlotMeta {
+                name: Symbol(0),
+                speculated_ty: MirTy::Int64,
+                escapes_to_dynamic: false,
+            });
+            var.dirty_slot = Some(slot);
+            int_dirty_idx[idx] = Some(dirty_slots.len());
+            dirty_slots.push(slot);
+        }
+    }
+    let mut bytes_dirty_idx = vec![None; bytes_vars.len()];
+    for (idx, var) in bytes_vars.iter_mut().enumerate() {
+        if var.written && var.conditionally_written {
+            let slot = b.add_local(LocalSlotMeta {
+                name: Symbol(0),
+                speculated_ty: MirTy::Int64,
+                escapes_to_dynamic: false,
+            });
+            var.dirty_slot = Some(slot);
+            bytes_dirty_idx[idx] = Some(dirty_slots.len());
+            dirty_slots.push(slot);
+        }
+    }
+
     let is_repeat = matches!(plan.kind, OsrLoopKind::Repeat);
     let for_in_var = match plan.kind {
         OsrLoopKind::ForIn { var, .. } => Some(var),
@@ -99,6 +127,7 @@ pub(super) fn build_osr_mir(
     });
     let total_local_slots = int_vars.len()
         + bytes_vars.len()
+        + dirty_slots.len()
         + usize::from(iter_slot.is_some())
         + usize::from(iter_len_slot.is_some())
         + 2;
@@ -123,8 +152,11 @@ pub(super) fn build_osr_mir(
         unit,
         int_vars: &int_vars,
         int_index: &int_index,
+        int_dirty_idx: &int_dirty_idx,
         bytes_vars: &bytes_vars,
         bytes_index: &bytes_index,
+        bytes_dirty_idx: &bytes_dirty_idx,
+        dirty_slots: &dirty_slots,
         array_base,
         has_fallible,
         has_iter,
@@ -169,6 +201,7 @@ pub(super) fn build_osr_mir(
     let entry_state = LiveState {
         ints: entry_ints,
         bytes: entry_bytes,
+        dirty: vec![zero_const; dirty_slots.len()],
         truth: init_truth,
         iter: init_iter,
         rem: None,
@@ -216,7 +249,12 @@ pub(super) fn build_osr_mir(
         OsrLoopKind::CFor { cond, .. } => {
             let mut after_cond = active_state;
             if let Some(cid) = cond {
-                let flag = ctx.lower_arith_cond(*cid, &mut after_cond.ints, &after_cond.bytes)?;
+                let flag = ctx.lower_arith_cond(
+                    *cid,
+                    &mut after_cond.ints,
+                    &after_cond.bytes,
+                    &mut after_cond.dirty,
+                )?;
                 ctx.b
                     .branch(flag, body_bb, vec![], exit_bb, after_cond.to_args(false));
             } else {
@@ -248,6 +286,7 @@ pub(super) fn build_osr_mir(
             let elem = ctx.b.bytes_copy(raw_elem, bytes_vars[*var].slot, span);
             let mut next_state = active_state;
             next_state.bytes[*var] = elem;
+            ctx.mark_bytes_dirty(*var, &mut next_state.dirty);
             next_state.iter = Some(ctx.b.iadd(cur_idx, one_const, span));
             ctx.b.jump(body_bb, vec![]);
             next_state
@@ -268,7 +307,12 @@ pub(super) fn build_osr_mir(
         ..
     } = plan.kind
     {
-        let _ = ctx.lower_arith_val(step_id, &mut post_latch.ints, &post_latch.bytes)?;
+        let _ = ctx.lower_arith_val(
+            step_id,
+            &mut post_latch.ints,
+            &post_latch.bytes,
+            &mut post_latch.dirty,
+        )?;
     }
 
     if let Some(ih) = inner_header {
@@ -335,6 +379,9 @@ fn emit_slot_stores(
             ctx.b
                 .store_local_bytes(var.slot, state.bytes[idx], ctx.span);
         }
+    }
+    for (idx, &slot) in ctx.dirty_slots.iter().enumerate() {
+        ctx.b.store_local_int(slot, state.dirty[idx], ctx.span);
     }
     if let (Some(slot), Some(val)) = (iter_slot, state.iter) {
         ctx.b.store_local_int(slot, val, ctx.span);

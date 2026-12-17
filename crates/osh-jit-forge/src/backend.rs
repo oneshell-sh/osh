@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use forge_codegen::{CodegenContext, TargetIsa, Triple};
 #[cfg(feature = "opt-o2")]
 use forge_opt::OptLevel;
-use osh_mir::{MirFuncId, MirFunction};
+use osh_mir::{MirFuncId, MirFunction, MirTy};
 
 use crate::abi::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier, RuntimeHelpers};
 use crate::lower::lower_mir_to_forge;
 use crate::osr_rt::default_runtime_helpers;
-use crate::slab::JitSlab;
+use crate::slab::{JitSlab, JitSlabMeta};
 
 /// Tier-2 native JIT backend built on `0xtlt/forge` (`forge-ir`, `forge-opt`,
 /// `forge-codegen`, and the host ISA backend).
@@ -122,7 +122,27 @@ impl JitBackend for ForgeJitBackend {
             .compile_function(&module.decls, func, cg_ctx)
             .map_err(|err| JitCompileError::Codegen(err.to_string()))?;
 
-        let slab = JitSlab::load(&compiled, &module.decls, &self.helpers)?;
+        let bytes_local_slots: Box<[u16]> = mir
+            .local_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, meta)| {
+                matches!(meta.speculated_ty, MirTy::Bytes)
+                    .then(|| u16::try_from(idx).ok())
+                    .flatten()
+            })
+            .collect();
+        let meta = JitSlabMeta {
+            required_local_slots: mir.local_slots.len(),
+            required_literals: mir.literals.len(),
+            required_patterns: mir.patterns.len(),
+            bytes_local_slots,
+        };
+
+        // SAFETY: `compiled` was emitted by Forge for the host ISA from `mir` after
+        // `verify_mir` and lowering in `lower_mir_to_forge`, `meta` records exact MIR bounds,
+        // and `self.helpers` only contains pointers registered via `unsafe` or audited built-ins.
+        let slab = unsafe { JitSlab::load(&compiled, &module.decls, &self.helpers, meta)? };
         Ok(Arc::new(slab))
     }
 }

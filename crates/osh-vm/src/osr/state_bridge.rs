@@ -310,7 +310,7 @@ pub(super) fn writeback_osr_outputs(
     let policy = state.policy.clone();
 
     for var in &layout.int_vars {
-        if var.written {
+        if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
             let val = local_slots[var.slot.index()] as i64;
             let value = if var.written_as_scalar && !var.written_as_arith {
                 Value::Scalar(SmallBytes::from(val.to_string()))
@@ -324,7 +324,7 @@ pub(super) fn writeback_osr_outputs(
     }
 
     for var in &layout.bytes_vars {
-        if var.written {
+        if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
             let bytes = bytes_vars[var.init_bytes_idx].clone();
             state
                 .scopes

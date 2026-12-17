@@ -128,7 +128,7 @@ fn invoke_osr_runs_specialized_prefix_and_suffix_trims_zero_alloc() {
         &mut bytes_slots,
         &patterns,
         pending.as_ptr(),
-        &raw const epoch,
+        &epoch,
     );
     assert_eq!(outcome.exit, JitExitCode::Completed);
     assert_eq!(outcome.last_status, 0);
@@ -264,7 +264,7 @@ fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
         arrays: &arrays,
         assoc_maps: &mut assoc_maps,
         pending_signals_ptr: pending.as_ptr(),
-        scope_epoch_ptr: &raw const epoch,
+        scope_epoch: &epoch,
     };
 
     let outcome = invoke_osr_ext(&*compiled, &mut env);
@@ -277,5 +277,255 @@ fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
             .get(&SmallBytes::from("k22"))
             .map(SmallBytes::as_bytes),
         Some(b"hit".as_slice())
+    );
+}
+
+#[test]
+fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() {
+    let mut interner = Interner::new();
+    let span = Span::new(SourceId(0), 0, 1);
+    let mut b = MirBuilder::new(Some(interner.intern_str("bounds_check")), DialectId::Zsh);
+
+    let slot_i = b.add_local(LocalSlotMeta {
+        name: interner.intern_str("i"),
+        speculated_ty: MirTy::Int64,
+        escapes_to_dynamic: false,
+    });
+    let slot_s = b.add_local(LocalSlotMeta {
+        name: interner.intern_str("s"),
+        speculated_ty: MirTy::Bytes,
+        escapes_to_dynamic: false,
+    });
+    let lit = b.add_literal("abc");
+    let pat = b.add_pattern(CompiledPattern::Literal(SmallBytes::from("a")));
+
+    let entry = b.create_block();
+    let deopt = b.add_deopt_point(DeoptPoint {
+        tier1_pc: 0,
+        live_mappings: Default::default(),
+    });
+    b.switch_to_block(entry);
+    b.safepoint(deopt, span);
+    let _iv = b.load_local_int(slot_i, span);
+    let sv = b.load_local_bytes(slot_s, span);
+    let _len = b.bytes_len(sv, span);
+    let lv = b.const_bytes(lit, span);
+    let _m = b.pattern_match(lv, pat, span);
+    let one = b.const_int(1, span);
+    let st = b.int_to_status(one, span);
+    b.ret(st);
+
+    let mir = b.build_verified().expect("valid MIR");
+    let mut backend = ForgeJitBackend::new_with_runtime().expect("host ISA");
+    let compiled = backend
+        .compile_function(MirFuncId(12), &mir, JitOptTier::FastOsr)
+        .expect("compile bounds_check");
+
+    assert_eq!(compiled.required_local_slots(), 2);
+    assert_eq!(compiled.required_literals(), 1);
+    assert_eq!(compiled.required_patterns(), 1);
+    assert_eq!(compiled.bytes_local_slots(), &[1]);
+
+    let pending = AtomicU64::new(0);
+    let epoch = 0u64;
+    let patterns = [OsrPatternSlot {
+        pattern: CompiledPattern::Literal(SmallBytes::from("a")),
+        slot_a: 0,
+        slot_b: 0,
+    }];
+    let lits = [SmallBytes::from("abc")];
+
+    // 1. Undersized `local_slots` returns DeoptRuntimeError instead of OOB access.
+    let mut short_slots = [0u64; 1];
+    let mut bvars = [SmallBytes::from("x")];
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut short_slots,
+        literals: &lits,
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[1],
+        patterns: &patterns,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    // 2. Out-of-bounds `bytes_var_local_slots` index.
+    let mut slots = [0u64, 1u64];
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut slots,
+        literals: &lits,
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[99],
+        patterns: &patterns,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    // 3. Out-of-bounds initial bytes slice handle in `local_slots`.
+    let mut bad_handle_slots = [0u64, 999_999u64];
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut bad_handle_slots,
+        literals: &lits,
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[1],
+        patterns: &patterns,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    // 4. Null and misaligned `pending_signals_ptr`.
+    let mut slots = [0u64, 1u64];
+    for bad_ptr in [
+        std::ptr::null(),
+        pending.as_ptr().cast::<u8>().wrapping_add(1).cast::<u64>(),
+    ] {
+        let mut env = OsrRuntimeEnv {
+            local_slots: &mut slots,
+            literals: &lits,
+            bytes_vars: &mut bvars,
+            bytes_var_local_slots: &[1],
+            patterns: &patterns,
+            glob_matcher: None,
+            nocase: false,
+            strip_nuls: false,
+            arrays: &[],
+            assoc_maps: &mut [],
+            pending_signals_ptr: bad_ptr,
+            scope_epoch: &epoch,
+        };
+        assert_eq!(
+            invoke_osr_ext(&*compiled, &mut env).exit,
+            JitExitCode::DeoptRuntimeError
+        );
+    }
+
+    // 5. Missing required literals or patterns.
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut slots,
+        literals: &[],
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[1],
+        patterns: &patterns,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut slots,
+        literals: &lits,
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[1],
+        patterns: &[],
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    // 6. Legacy `invoke_osr` rejects undersized slots, null signal ptr, and OOB pattern slots.
+    let mut bslots = [SmallBytes::from("abc")];
+    assert_eq!(
+        invoke_osr(
+            &*compiled,
+            &mut [0u64; 1],
+            &mut bslots,
+            &patterns,
+            pending.as_ptr(),
+            &epoch,
+        )
+        .exit,
+        JitExitCode::DeoptRuntimeError
+    );
+    assert_eq!(
+        invoke_osr(
+            &*compiled,
+            &mut [0u64, 0u64],
+            &mut bslots,
+            &patterns,
+            std::ptr::null(),
+            &epoch,
+        )
+        .exit,
+        JitExitCode::DeoptRuntimeError
+    );
+    let bad_pats = [OsrPatternSlot {
+        pattern: CompiledPattern::Literal(SmallBytes::from("a")),
+        slot_a: 5,
+        slot_b: 0,
+    }];
+    assert_eq!(
+        invoke_osr(
+            &*compiled,
+            &mut [0u64, 0u64],
+            &mut bslots,
+            &bad_pats,
+            pending.as_ptr(),
+            &epoch,
+        )
+        .exit,
+        JitExitCode::DeoptRuntimeError
+    );
+
+    // 7. Valid environment succeeds cleanly.
+    let mut valid_slots = [0u64, 1u64];
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut valid_slots,
+        literals: &lits,
+        bytes_vars: &mut bvars,
+        bytes_var_local_slots: &[1],
+        patterns: &patterns,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: false,
+        arrays: &[],
+        assoc_maps: &mut [],
+        pending_signals_ptr: pending.as_ptr(),
+        scope_epoch: &epoch,
+    };
+    assert_eq!(
+        invoke_osr_ext(&*compiled, &mut env).exit,
+        JitExitCode::Completed
     );
 }

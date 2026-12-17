@@ -45,6 +45,16 @@ impl Drop for MmapGuard {
     }
 }
 
+/// Compile-time metadata attached to a [`JitSlab`] so safe bridges validate runtime bounds
+/// before transferring control to native machine code.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct JitSlabMeta {
+    pub(crate) required_local_slots: usize,
+    pub(crate) required_literals: usize,
+    pub(crate) required_patterns: usize,
+    pub(crate) bytes_local_slots: Box<[u16]>,
+}
+
 /// W^X executable memory slab holding one compiled native function plus its GOT/veneer slots.
 ///
 /// Pages are allocated `PROT_READ | PROT_WRITE`, patched while non-executable, transitioned
@@ -53,6 +63,7 @@ pub struct JitSlab {
     ptr: *mut u8,
     len: usize,
     code_bytes: usize,
+    meta: JitSlabMeta,
 }
 
 // SAFETY: After `JitSlab::load` succeeds, the mapped region is `PROT_READ | PROT_EXEC`
@@ -70,6 +81,7 @@ impl fmt::Debug for JitSlab {
             .field("ptr", &self.ptr)
             .field("mapped_bytes", &self.len)
             .field("code_bytes", &self.code_bytes)
+            .field("required_local_slots", &self.meta.required_local_slots)
             .finish()
     }
 }
@@ -85,11 +97,11 @@ impl Drop for JitSlab {
 }
 
 impl CompiledJitEntry for JitSlab {
-    fn invoke(&self, ctx: &mut JitExecCtx) -> JitExitCode {
+    unsafe fn invoke(&self, ctx: &mut JitExecCtx) -> JitExitCode {
         // SAFETY: `self.ptr` points to the start of a `PROT_READ | PROT_EXEC` machine-code
         // buffer compiled with C ABI signature `extern "C" fn(*mut JitExecCtx) -> i32`,
-        // all relocations were resolved prior to `mprotect`, and `self` remains alive for
-        // the entire call.
+        // all relocations were resolved prior to `mprotect`, `self` remains alive for
+        // the entire call, and the caller upholds `CompiledJitEntry::invoke`'s pointer contract.
         let entry: extern "C" fn(*mut JitExecCtx) -> i32 = unsafe { std::mem::transmute(self.ptr) };
         let raw = entry(ptr::from_mut(ctx));
         JitExitCode::from_raw(raw)
@@ -98,20 +110,44 @@ impl CompiledJitEntry for JitSlab {
     fn code_bytes(&self) -> usize {
         self.code_bytes
     }
+
+    fn required_local_slots(&self) -> usize {
+        self.meta.required_local_slots
+    }
+
+    fn required_literals(&self) -> usize {
+        self.meta.required_literals
+    }
+
+    fn required_patterns(&self) -> usize {
+        self.meta.required_patterns
+    }
+
+    fn bytes_local_slots(&self) -> &[u16] {
+        &self.meta.bytes_local_slots
+    }
 }
 
 impl JitSlab {
     /// Copies `compiled` machine code into an anonymous page-aligned slab, patches all
     /// symbolic relocations against `helpers`, and flips memory protection to RX (W^X).
     ///
+    /// # Safety
+    ///
+    /// `compiled` must contain valid host-ISA machine code lowered from a verified
+    /// [`osh_mir::MirFunction`] with C-ABI entry signature `extern "C" fn(*mut JitExecCtx) -> i32`
+    /// whose slot, literal, and pattern accesses are bounded by `meta`, and every helper address
+    /// resolved from `helpers` must match the ABI signature expected by `decls`.
+    ///
     /// # Errors
     ///
     /// Returns [`JitCompileError`] on empty code, layout overflow, unresolved symbols,
     /// unsupported or out-of-range relocations, or `mmap`/`mprotect` failures.
-    pub fn load(
+    pub(crate) unsafe fn load(
         compiled: &CompiledFunction,
         decls: &ModuleDecls,
         helpers: &RuntimeHelpers,
+        meta: JitSlabMeta,
     ) -> Result<Self, JitCompileError> {
         let code_len = compiled.code.len();
         if code_len == 0 {
@@ -184,6 +220,7 @@ impl JitSlab {
             ptr: base,
             len: total,
             code_bytes: code_len,
+            meta,
         })
     }
 }

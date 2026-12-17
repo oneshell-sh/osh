@@ -79,19 +79,23 @@ impl fmt::Display for JitExitCode {
 
 /// ABI-stable execution context passed as the sole pointer argument (`rdi` on x86-64,
 /// `x0` on AArch64) to every Forge-compiled JIT entry point.
+///
+/// Raw-pointer fields are crate-private so safe external callers cannot construct or mutate
+/// dangling/null pointers; external callers should execute compiled entries via the safe
+/// [`crate::invoke_osr_ext`] bridge.
 #[repr(C)]
 #[derive(Debug)]
 pub struct JitExecCtx {
-    /// Opaque pointer to the active shell execution state.
-    pub state_ptr: *mut c_void,
+    /// Opaque pointer to the active shell execution state (crate-internal OSR bridge).
+    pub(crate) state_ptr: *mut c_void,
     /// Opaque pointer to the active OS world implementation.
-    pub world_ptr: *mut c_void,
+    pub(crate) world_ptr: *mut c_void,
     /// Pointer to the async-signal-safe pending-signal bitmask (`AtomicU64` backing word).
-    pub pending_signals_ptr: *const u64,
+    pub(crate) pending_signals_ptr: *const u64,
     /// Pointer to the active scope epoch counter for O(1) guard checks.
-    pub scope_epoch_ptr: *const u64,
+    pub(crate) scope_epoch_ptr: *const u64,
     /// Pointer to the current function frame's contiguous 64-bit local slot array.
-    pub local_slots_ptr: *mut u64,
+    pub(crate) local_slots_ptr: *mut u64,
     /// Populated before returning a non-zero [`JitExitCode`] with the triggering `DeoptPointId`.
     pub deopt_id: u32,
     /// Populated on [`JitExitCode::Completed`] with the shell exit status (`$?`).
@@ -232,14 +236,24 @@ impl RuntimeHelpers {
     }
 
     /// Registers a runtime helper symbol and returns `self` for chaining.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid, permanently resident `extern "C"` function whose ABI
+    /// signature and `JitExecCtx` pointer expectations match the runtime helper named by `name`.
     #[must_use]
-    pub fn register(mut self, name: impl Into<String>, ptr: *const ()) -> Self {
+    pub unsafe fn register(mut self, name: impl Into<String>, ptr: *const ()) -> Self {
         self.symbols.insert(name.into(), ptr.addr());
         self
     }
 
     /// Inserts or replaces a runtime helper symbol in place.
-    pub fn insert(&mut self, name: impl Into<String>, ptr: *const ()) -> &mut Self {
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to a valid, permanently resident `extern "C"` function whose ABI
+    /// signature and `JitExecCtx` pointer expectations match the runtime helper named by `name`.
+    pub unsafe fn insert(&mut self, name: impl Into<String>, ptr: *const ()) -> &mut Self {
         self.symbols.insert(name.into(), ptr.addr());
         self
     }
@@ -273,18 +287,48 @@ impl RuntimeHelpers {
 pub trait CompiledJitEntry: Send + Sync {
     /// Invokes the compiled function with `ctx`.
     ///
-    /// Callers must ensure all raw pointers inside `ctx` required by the compiled
-    /// function remain valid and properly aligned for the duration of the call.
-    fn invoke(&self, ctx: &mut JitExecCtx) -> JitExitCode;
+    /// # Safety
+    ///
+    /// Callers must guarantee that for the entire duration of the call:
+    /// - `ctx.local_slots_ptr` is non-null, 8-byte aligned, and valid for reads and writes of at
+    ///   least [`Self::required_local_slots`] contiguous `u64` entries whenever
+    ///   `required_local_slots() > 0`.
+    /// - `ctx.pending_signals_ptr` is non-null, 8-byte aligned, and valid for volatile `u64`
+    ///   reads whenever the compiled MIR contains safepoints or backedge ticks.
+    /// - `ctx.scope_epoch_ptr` is non-null, 8-byte aligned, and valid for `u64` reads whenever
+    ///   the compiled MIR contains `GuardEpoch`.
+    /// - `ctx.state_ptr` points to a valid, uniquely borrowed runtime bridge matching every
+    ///   runtime helper and inline byte-slice load emitted for this entry, with all literal,
+    ///   pattern, and [`Self::bytes_local_slots`] slice handles in bounds.
+    unsafe fn invoke(&self, ctx: &mut JitExecCtx) -> JitExitCode;
 
     /// Returns the size of the emitted machine code in bytes (excluding slab padding and stubs).
     fn code_bytes(&self) -> usize;
+
+    /// Returns the minimum number of 64-bit slots required in `ctx.local_slots_ptr`.
+    fn required_local_slots(&self) -> usize;
+
+    /// Returns the minimum number of literal entries required in the OSR slice table.
+    fn required_literals(&self) -> usize {
+        0
+    }
+
+    /// Returns the minimum number of pattern entries required in the OSR pattern table.
+    fn required_patterns(&self) -> usize {
+        0
+    }
+
+    /// Returns the local slot indices typed as [`osh_mir::MirTy::Bytes`] in the compiled MIR.
+    fn bytes_local_slots(&self) -> &[u16] {
+        &[]
+    }
 }
 
 impl fmt::Debug for dyn CompiledJitEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledJitEntry")
             .field("code_bytes", &self.code_bytes())
+            .field("required_local_slots", &self.required_local_slots())
             .finish()
     }
 }

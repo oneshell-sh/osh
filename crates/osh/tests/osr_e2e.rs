@@ -140,6 +140,46 @@ print -r -- "$total ${m[c]}"
 "#,
     );
     assert_eq!(out5, b"900 beta\n");
+
+    let out6 = run_session_expect_osr(
+        "conditional_assign_never_taken_keeps_unset_and_scalar",
+        r#"
+unset x s u
+typeset sc="042"
+integer i=0
+while (( i < 200 )); do
+  if (( i < 0 )); then
+    (( x = 7 ))
+    s="never"
+    (( sc = 9 ))
+  fi
+  (( i < 0 && (u = 5) ))
+  (( ++i ))
+done
+print -r -- "${+x} ${+s} ${+u} $sc ${(t)sc}"
+"#,
+    );
+    assert_eq!(out6, b"0 0 0 042 scalar\n");
+
+    let out7 = run_session_expect_osr(
+        "conditional_assign_taken_at_iter_100_writes_back",
+        r#"
+unset x s u
+typeset sc="042"
+integer i=0
+while (( i < 200 )); do
+  if (( i == 100 )); then
+    (( x = 7 ))
+    s="hit"
+    (( sc = 9 ))
+  fi
+  (( i == 100 && (u = 5) ))
+  (( ++i ))
+done
+print -r -- "${+x}:$x ${+s}:$s ${+u}:$u $sc"
+"#,
+    );
+    assert_eq!(out7, b"1:7 1:hit 1:5 9\n");
 }
 
 #[test]
@@ -214,6 +254,42 @@ while (( i < 60 )); do
 done
 enable continue
 print -r -- "$i $acc"
+"#,
+            ),
+            (
+                "conditional_writeback_never_taken_parity",
+                r#"
+unset x s u
+typeset sc="042"
+integer i=0
+while (( i < 200 )); do
+  if (( i < 0 )); then
+    (( x = 7 ))
+    s="hello"
+    (( sc = 9 ))
+  fi
+  (( i < 0 && (u = 5) ))
+  (( ++i ))
+done
+print -r -- "${+x} ${+s} ${+u} $sc ${(t)sc}"
+"#,
+            ),
+            (
+                "conditional_writeback_taken_at_100_parity",
+                r#"
+unset x s u
+typeset sc="042"
+integer i=0
+while (( i < 200 )); do
+  if (( i == 100 )); then
+    (( x = 7 ))
+    s="hello"
+    (( sc = 9 ))
+  fi
+  (( i == 100 && (u = 5) ))
+  (( ++i ))
+done
+print -r -- "${+x}:$x ${+s}:$s ${+u}:$u $sc"
 "#,
             ),
         ],

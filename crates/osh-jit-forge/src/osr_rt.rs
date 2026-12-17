@@ -53,6 +53,19 @@ pub struct OsrOutcome {
     pub last_status: i32,
 }
 
+impl OsrOutcome {
+    /// Creates a deopt outcome with zeroed `deopt_id` and `last_status`.
+    #[inline]
+    #[must_use]
+    pub const fn deopt(exit: JitExitCode) -> Self {
+        Self {
+            exit,
+            deopt_id: 0,
+            last_status: 0,
+        }
+    }
+}
+
 /// Precompiled pattern descriptor paired with ping-pong output slots for `TrimFast`.
 #[derive(Clone, Debug)]
 pub struct OsrPatternSlot {
@@ -76,8 +89,13 @@ pub struct OsrRuntimeEnv<'a> {
     pub strip_nuls: bool,
     pub arrays: &'a [&'a [SmallBytes]],
     pub assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
+    /// Async-signal-safe pending-signal bitmask pointer obtained from `osh_sys::OsWorld::pending_signals_ptr`.
+    ///
+    /// Kept as `*const u64` because `osh-sys` exposes `*const u64` across the `#![forbid(unsafe_code)]`
+    /// `osh-vm` boundary; [`invoke_osr_ext`] validates non-null and 8-byte alignment before entering JIT code.
     pub pending_signals_ptr: *const u64,
-    pub scope_epoch_ptr: *const u64,
+    /// Borrowed active scope epoch counter for `GuardEpoch` checks.
+    pub scope_epoch: &'a u64,
 }
 
 impl fmt::Debug for OsrRuntimeEnv<'_> {
@@ -142,7 +160,7 @@ pub(super) struct FastPatEntry {
 
 impl FastPatEntry {
     const EMPTY: Self = Self {
-        lit_ptr: ptr::null(),
+        lit_ptr: ptr::dangling(),
         lit_len: 0,
         slot_a: 0,
         slot_b: 0,
@@ -273,22 +291,26 @@ fn slice_from_origin(orig: &SmallBytes, fs: FastSlice) -> SmallBytes {
 /// Returns the default [`RuntimeHelpers`] table with all built-in OSR runtime helpers.
 #[must_use]
 pub fn default_runtime_helpers() -> RuntimeHelpers {
-    RuntimeHelpers::new()
-        .register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
-        .register(
-            RT_TRIM_LIT_PREFIX_SYMBOL,
-            osh_rt_trim_lit_prefix as *const (),
-        )
-        .register(
-            RT_TRIM_LIT_SUFFIX_SYMBOL,
-            osh_rt_trim_lit_suffix as *const (),
-        )
-        .register(RT_BYTES_EQ_SYMBOL, osh_rt_bytes_eq as *const ())
-        .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
-        .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
-        .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
-        .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
-        .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
+    // SAFETY: Every registered pointer is a crate-internal `extern "C"` leaf helper whose ABI
+    // signature and `OsrBridge` expectations match the corresponding `RT_*_SYMBOL` declaration.
+    unsafe {
+        RuntimeHelpers::new()
+            .register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
+            .register(
+                RT_TRIM_LIT_PREFIX_SYMBOL,
+                osh_rt_trim_lit_prefix as *const (),
+            )
+            .register(
+                RT_TRIM_LIT_SUFFIX_SYMBOL,
+                osh_rt_trim_lit_suffix as *const (),
+            )
+            .register(RT_BYTES_EQ_SYMBOL, osh_rt_bytes_eq as *const ())
+            .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
+            .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
+            .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
+            .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
+            .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
+    }
 }
 
 /// Returns `true` when `pat` is a specialized fast-path pattern supported by `osh_rt_trim_fast`.
@@ -298,18 +320,62 @@ pub const fn is_fast_trim_pattern(pat: &CompiledPattern) -> bool {
     !matches!(pat, CompiledPattern::Glob(_))
 }
 
+#[inline]
+fn is_valid_u64_ptr(ptr: *const u64) -> bool {
+    !ptr.is_null() && ptr.is_aligned()
+}
+
 /// Invokes a compiled Forge OSR entry against the full safe [`OsrRuntimeEnv`] (literals,
 /// byte variables, precompiled patterns, read-only dense arrays, and mutable associative arrays).
+///
+/// Validates slice capacities, local-slot bounds, initial byte-slice handles, and pointer
+/// alignment before calling into native code; returns [`JitExitCode::DeoptRuntimeError`] if any
+/// invariant fails.
 pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>) -> OsrOutcome {
+    if !is_valid_u64_ptr(env.pending_signals_ptr)
+        || env.local_slots.len() < entry.required_local_slots()
+        || env.literals.len() < entry.required_literals()
+        || env.patterns.len() < entry.required_patterns()
+        || env.bytes_vars.len() != env.bytes_var_local_slots.len()
+    {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    }
+
     let lit_len = env.literals.len();
     let var_len = env.bytes_vars.len();
     let pat_len = env.patterns.len();
 
+    let Some(total_slices) = lit_len
+        .checked_add(var_len)
+        .and_then(|n| n.checked_add(pat_len.checked_mul(2)?))
+        .and_then(|n| n.checked_add(var_len.checked_mul(VAR_POOL_WIDTH)?))
+        .and_then(|n| n.checked_add(SCRATCH_CAP + 1))
+    else {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    };
     let pat_base = lit_len + var_len;
     let pool_base = pat_base + pat_len * 2;
     let scratch_base = pool_base + var_len * VAR_POOL_WIDTH;
     let empty_slot_idx = scratch_base + SCRATCH_CAP;
-    let total_slices = empty_slot_idx + 1;
+
+    for &lslot in env.bytes_var_local_slots {
+        let idx = lslot as usize;
+        let Some(&handle) = env.local_slots.get(idx) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
+        if (handle as usize) >= total_slices {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        }
+    }
+    for &lslot in entry.bytes_local_slots() {
+        let idx = lslot as usize;
+        let Some(&handle) = env.local_slots.get(idx) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
+        if (handle as usize) >= total_slices {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        }
+    }
 
     let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
     let mut origins = vec![SliceOrigin::Empty; total_slices];
@@ -317,9 +383,12 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
 
     for (i, sb) in env.literals.iter().enumerate() {
         let b = sb.as_bytes();
+        let Ok(len) = u32::try_from(b.len()) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
         fast_slices[i] = FastSlice {
             ptr: b.as_ptr(),
-            len: u32::try_from(b.len()).expect("OSR literal exceeds u32::MAX"),
+            len,
             _pad: 0,
         };
         origins[i] = SliceOrigin::Literal(i as u32);
@@ -328,9 +397,12 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     for (v, sb) in env.bytes_vars.iter().enumerate() {
         let slot_idx = lit_len + v;
         let b = sb.as_bytes();
+        let Ok(len) = u32::try_from(b.len()) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
         fast_slices[slot_idx] = FastSlice {
             ptr: b.as_ptr(),
-            len: u32::try_from(b.len()).expect("OSR byte variable exceeds u32::MAX"),
+            len,
             _pad: 0,
         };
         origins[slot_idx] = SliceOrigin::InitVar(v as u32);
@@ -345,7 +417,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
                 let b = lit.as_bytes();
                 (b.as_ptr(), b.len())
             }
-            _ => (ptr::null(), 0),
+            _ => (ptr::dangling(), 0),
         };
         *dst = FastPatEntry {
             lit_ptr,
@@ -359,9 +431,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     let mut slot_to_pool_base = vec![u32::MAX; env.local_slots.len()];
     for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
         let idx = lslot as usize;
-        if idx < slot_to_pool_base.len() {
-            slot_to_pool_base[idx] = (pool_base + v * VAR_POOL_WIDTH) as u32;
-        }
+        slot_to_pool_base[idx] = (pool_base + v * VAR_POOL_WIDTH) as u32;
     }
 
     let exit;
@@ -396,13 +466,17 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
             state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
             world_ptr: ptr::null_mut(),
             pending_signals_ptr: env.pending_signals_ptr,
-            scope_epoch_ptr: env.scope_epoch_ptr,
+            scope_epoch_ptr: ptr::from_ref(env.scope_epoch),
             local_slots_ptr: env.local_slots.as_mut_ptr(),
             deopt_id: 0,
             last_status: 0,
         };
 
-        exit = entry.invoke(&mut ctx);
+        // SAFETY: Validated `local_slots.len() >= entry.required_local_slots()`,
+        // `literals.len() >= entry.required_literals()`, `patterns.len() >= entry.required_patterns()`,
+        // all bytes local-slot handles `< total_slices`, `scope_epoch` is a live `&u64`,
+        // `pending_signals_ptr` is non-null and aligned, and `bridge` lives for the call duration.
+        exit = unsafe { entry.invoke(&mut ctx) };
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
 
@@ -427,17 +501,47 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
 }
 
 /// Legacy OSR entry wrapper over flat `bytes_slots` + `patterns` slices.
+///
+/// Validates slice capacities, pattern ping-pong indices, byte-slot handles, and pointer
+/// alignment before entering native code; returns [`JitExitCode::DeoptRuntimeError`] if any
+/// invariant fails.
 pub fn invoke_osr(
     entry: &dyn CompiledJitEntry,
     local_slots: &mut [u64],
     bytes_slots: &mut [SmallBytes],
     patterns: &[OsrPatternSlot],
     pending_signals_ptr: *const u64,
-    scope_epoch_ptr: *const u64,
+    scope_epoch: &u64,
 ) -> OsrOutcome {
+    if !is_valid_u64_ptr(pending_signals_ptr)
+        || local_slots.len() < entry.required_local_slots()
+        || patterns.len() < entry.required_patterns()
+    {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    }
+
     let bytes_len = bytes_slots.len();
-    let total_slices = bytes_len + SCRATCH_CAP + 1;
+    let Some(total_slices) = bytes_len.checked_add(SCRATCH_CAP + 1) else {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    };
     let empty_slot_idx = bytes_len + SCRATCH_CAP;
+
+    if entry.required_literals() > total_slices {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    }
+    for &lslot in entry.bytes_local_slots() {
+        let Some(&handle) = local_slots.get(lslot as usize) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
+        if (handle as usize) >= total_slices {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        }
+    }
+    for pat in patterns {
+        if pat.slot_a >= bytes_len || pat.slot_b >= bytes_len {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        }
+    }
 
     let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
     let mut origins = vec![SliceOrigin::Empty; total_slices];
@@ -445,9 +549,12 @@ pub fn invoke_osr(
 
     for (idx, sb) in bytes_slots.iter().enumerate() {
         let b = sb.as_bytes();
+        let Ok(len) = u32::try_from(b.len()) else {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        };
         fast_slices[idx] = FastSlice {
             ptr: b.as_ptr(),
-            len: u32::try_from(b.len()).expect("OSR byte slice exceeds u32::MAX"),
+            len,
             _pad: 0,
         };
         origins[idx] = SliceOrigin::InitVar(idx as u32);
@@ -455,10 +562,6 @@ pub fn invoke_osr(
 
     let mut fast_pats = vec![FastPatEntry::EMPTY; patterns.len()];
     for (dst, pat) in fast_pats.iter_mut().zip(patterns.iter()) {
-        assert!(
-            pat.slot_a < bytes_len && pat.slot_b < bytes_len,
-            "OSR pattern ping-pong slot out of bounds"
-        );
         fast_slices[pat.slot_a] = FastSlice::EMPTY;
         fast_slices[pat.slot_b] = FastSlice::EMPTY;
         origins[pat.slot_a] = SliceOrigin::Empty;
@@ -468,7 +571,7 @@ pub fn invoke_osr(
                 let b = lit.as_bytes();
                 (b.as_ptr(), b.len())
             }
-            _ => (ptr::null(), 0),
+            _ => (ptr::dangling(), 0),
         };
         *dst = FastPatEntry {
             lit_ptr,
@@ -512,13 +615,17 @@ pub fn invoke_osr(
             state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
             world_ptr: ptr::null_mut(),
             pending_signals_ptr,
-            scope_epoch_ptr,
+            scope_epoch_ptr: ptr::from_ref(scope_epoch),
             local_slots_ptr: local_slots.as_mut_ptr(),
             deopt_id: 0,
             last_status: 0,
         };
 
-        exit = entry.invoke(&mut ctx);
+        // SAFETY: Validated `local_slots.len() >= entry.required_local_slots()`,
+        // `patterns.len() >= entry.required_patterns()`, all pattern slots and bytes handles are
+        // in bounds, `scope_epoch` is a live `&u64`, `pending_signals_ptr` is non-null and
+        // aligned, and `bridge` lives for the call duration.
+        exit = unsafe { entry.invoke(&mut ctx) };
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
 

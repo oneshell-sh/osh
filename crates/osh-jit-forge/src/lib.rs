@@ -8,9 +8,10 @@
 //! # Examples
 //!
 //! ```
+//! use std::sync::atomic::AtomicU64;
 //! use osh_core::{DialectId, SourceId, Span};
 //! use osh_jit_forge::{
-//!     ForgeJitBackend, JitBackend, JitExecCtx, JitExitCode, JitOptTier,
+//!     ForgeJitBackend, JitBackend, JitExitCode, JitOptTier, OsrRuntimeEnv, invoke_osr_ext,
 //! };
 //! use osh_mir::{MirBuilder, MirFuncId};
 //!
@@ -27,9 +28,25 @@
 //! let compiled = backend
 //!     .compile_function(MirFuncId(0), &mir, JitOptTier::Optimizing)
 //!     .expect("JIT compile");
-//! let mut ctx = JitExecCtx::default();
-//! assert_eq!(compiled.invoke(&mut ctx), JitExitCode::Completed);
-//! assert_eq!(ctx.last_status, 0);
+//! let pending = AtomicU64::new(0);
+//! let epoch = 0u64;
+//! let mut env = OsrRuntimeEnv {
+//!     local_slots: &mut [],
+//!     literals: &[],
+//!     bytes_vars: &mut [],
+//!     bytes_var_local_slots: &[],
+//!     patterns: &[],
+//!     glob_matcher: None,
+//!     nocase: false,
+//!     strip_nuls: false,
+//!     arrays: &[],
+//!     assoc_maps: &mut [],
+//!     pending_signals_ptr: pending.as_ptr(),
+//!     scope_epoch: &epoch,
+//! };
+//! let outcome = invoke_osr_ext(&*compiled, &mut env);
+//! assert_eq!(outcome.exit, JitExitCode::Completed);
+//! assert_eq!(outcome.last_status, 0);
 //! assert!(compiled.code_bytes() > 0);
 //! ```
 
@@ -165,7 +182,8 @@ mod tests {
                 ..JitExecCtx::default()
             };
 
-            let exit = entry.invoke(&mut ctx);
+            // SAFETY: `ctx` supplies valid aligned pointers for the 2 local slots, `pending`, and `epoch`.
+            let exit = unsafe { entry.invoke(&mut ctx) };
             assert_eq!(exit, JitExitCode::Completed, "tier={tier:?}");
             assert_eq!(slots[0], 10_000, "tier={tier:?}");
             assert_eq!(slots[1], 20_000, "tier={tier:?}");
@@ -209,7 +227,8 @@ mod tests {
             ..JitExecCtx::default()
         };
 
-        let exit = compiled.invoke(&mut ctx);
+        // SAFETY: `mir` only dereferences `pending_signals_ptr`, which points to live `pending`.
+        let exit = unsafe { compiled.invoke(&mut ctx) };
         assert_eq!(exit, JitExitCode::DeoptSignalPending);
         assert_eq!(ctx.deopt_id, 2);
         assert_eq!(pending.load(Ordering::Relaxed), 1 << 2);
@@ -244,7 +263,8 @@ mod tests {
             last_status: -1,
             ..JitExecCtx::default()
         };
-        assert_eq!(compiled.invoke(&mut ctx), JitExitCode::Completed);
+        // SAFETY: `mir` only dereferences `scope_epoch_ptr`, which points to live `matching_epoch`.
+        assert_eq!(unsafe { compiled.invoke(&mut ctx) }, JitExitCode::Completed);
         assert_eq!(ctx.last_status, 0);
 
         // Stale/changed epoch triggers DeoptScopeEpochChanged with deopt_id == 1.
@@ -255,7 +275,8 @@ mod tests {
             ..JitExecCtx::default()
         };
         assert_eq!(
-            compiled.invoke(&mut ctx),
+            // SAFETY: `mir` only dereferences `scope_epoch_ptr`, which points to live `changed_epoch`.
+            unsafe { compiled.invoke(&mut ctx) },
             JitExitCode::DeoptScopeEpochChanged
         );
         assert_eq!(ctx.deopt_id, 1);
@@ -304,7 +325,8 @@ mod tests {
             last_status: -1,
             ..JitExecCtx::default()
         };
-        assert_eq!(compiled.invoke(&mut ctx), JitExitCode::Completed);
+        // SAFETY: `slots` has all 3 local slots required by `compiled`.
+        assert_eq!(unsafe { compiled.invoke(&mut ctx) }, JitExitCode::Completed);
         assert_eq!(slots[2] as i64, 7);
         assert_eq!(ctx.last_status, 0);
 
@@ -315,7 +337,8 @@ mod tests {
             last_status: -1,
             ..JitExecCtx::default()
         };
-        assert_eq!(compiled.invoke(&mut ctx), JitExitCode::Completed);
+        // SAFETY: `slots` has all 3 local slots required by `compiled`.
+        assert_eq!(unsafe { compiled.invoke(&mut ctx) }, JitExitCode::Completed);
         assert_eq!(slots[2] as i64, 0);
         assert_eq!(ctx.last_status, 1);
 
@@ -325,7 +348,11 @@ mod tests {
             local_slots_ptr: slots.as_mut_ptr(),
             ..JitExecCtx::default()
         };
-        assert_eq!(compiled.invoke(&mut ctx), JitExitCode::DeoptRuntimeError);
+        assert_eq!(
+            // SAFETY: `slots` has all 3 local slots required by `compiled`.
+            unsafe { compiled.invoke(&mut ctx) },
+            JitExitCode::DeoptRuntimeError
+        );
 
         // Signed overflow i64::MIN / -1 deopts with DeoptIntOverflow instead of SIGFPE.
         let mut slots = [i64::MIN as u64, (-1i64) as u64, 0u64];
@@ -333,7 +360,11 @@ mod tests {
             local_slots_ptr: slots.as_mut_ptr(),
             ..JitExecCtx::default()
         };
-        assert_eq!(compiled.invoke(&mut ctx), JitExitCode::DeoptIntOverflow);
+        assert_eq!(
+            // SAFETY: `slots` has all 3 local slots required by `compiled`.
+            unsafe { compiled.invoke(&mut ctx) },
+            JitExitCode::DeoptIntOverflow
+        );
     }
 
     #[repr(C)]
@@ -424,8 +455,10 @@ mod tests {
         b.ret(status);
 
         let mir = b.build_verified().expect("valid trim loop MIR");
-        let helpers =
-            RuntimeHelpers::new().register(RT_TRIM_FAST_SYMBOL, test_rt_trim_fast as *const ());
+        // SAFETY: `test_rt_trim_fast` matches the 5-arg `RT_TRIM_FAST_SYMBOL` C ABI signature.
+        let helpers = unsafe {
+            RuntimeHelpers::new().register(RT_TRIM_FAST_SYMBOL, test_rt_trim_fast as *const ())
+        };
         let mut backend = ForgeJitBackend::with_helpers(helpers).expect("host ISA");
 
         for tier in [JitOptTier::FastOsr, JitOptTier::Optimizing] {
@@ -450,7 +483,8 @@ mod tests {
                 ..JitExecCtx::default()
             };
 
-            let exit = compiled.invoke(&mut ctx);
+            // SAFETY: `ctx` supplies valid pointers to `state`, `pending`, and `slots` (len 1).
+            let exit = unsafe { compiled.invoke(&mut ctx) };
             assert_eq!(exit, JitExitCode::Completed, "tier={tier:?}");
             assert_eq!(ctx.last_status, 0, "tier={tier:?}");
             assert_eq!(state.calls, 5_000, "tier={tier:?}");

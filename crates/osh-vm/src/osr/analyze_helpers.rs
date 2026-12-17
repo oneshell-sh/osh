@@ -2,14 +2,14 @@
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{
-    ArithExpr, ArithId, AssignRhs, AssignTarget, CharClassItem, CondExpr, CondId, GlobPart,
-    HirUnit, LoopStmt, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId,
-    WordPart,
+    ArithBinOp, ArithExpr, ArithId, AssignRhs, AssignTarget, CharClassItem, CondExpr, CondId,
+    GlobPart, HirUnit, LoopStmt, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript,
+    WordId, WordPart,
 };
 use osh_mir::CompiledPattern;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::osr::plan::OsrStmt;
+use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr, OsrLoopKind, OsrStmt};
 
 pub(super) fn flatten_seq(stmt: OsrStmt, out: &mut Vec<OsrStmt>) {
     match stmt {
@@ -410,5 +410,284 @@ fn prescan_word_as_bytes(unit: &HirUnit, wid: WordId, forced_bytes: &mut FxHashS
         && let ParamTarget::Named(sym) = p.target
     {
         forced_bytes.insert(sym);
+    }
+}
+
+struct DefWrites {
+    ints: Vec<bool>,
+    bytes: Vec<bool>,
+    may_continue: bool,
+    falls_through: bool,
+}
+
+impl DefWrites {
+    fn empty(n_ints: usize, n_bytes: usize) -> Self {
+        Self {
+            ints: vec![false; n_ints],
+            bytes: vec![false; n_bytes],
+            may_continue: false,
+            falls_through: true,
+        }
+    }
+}
+
+fn union_bools(dst: &mut [bool], src: &[bool]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d |= s;
+    }
+}
+
+fn intersect_bools(dst: &mut [bool], src: &[bool]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d &= s;
+    }
+}
+
+/// Computes `(int_def_written, bytes_def_written)` marking variables guaranteed to be written on
+/// every iteration path that reaches `Op::LoopBackedge`. Any written variable not marked `true`
+/// receives a dynamic SSA dirty flag so never-executed conditional branches skip writeback.
+pub(super) fn compute_definitely_written(
+    unit: &HirUnit,
+    kind: &OsrLoopKind,
+    body: &OsrStmt,
+    int_index: &FxHashMap<Symbol, usize>,
+    n_ints: usize,
+    n_bytes: usize,
+) -> (Vec<bool>, Vec<bool>) {
+    let mut ints = vec![false; n_ints];
+    let mut bytes = vec![false; n_bytes];
+    match kind {
+        OsrLoopKind::While(c) | OsrLoopKind::Until(c) => {
+            def_cond(unit, c, int_index, &mut ints);
+        }
+        OsrLoopKind::CFor { cond, step } => {
+            if let Some(c) = cond {
+                def_arith(unit, *c, int_index, &mut ints);
+            }
+            if let Some(s) = step {
+                def_arith(unit, *s, int_index, &mut ints);
+            }
+        }
+        OsrLoopKind::ForIn { var, .. } => {
+            bytes[*var] = true;
+        }
+        OsrLoopKind::Repeat => {}
+    }
+    let body_res = def_stmt(unit, body, int_index, n_ints, n_bytes);
+    union_bools(&mut ints, &body_res.ints);
+    union_bools(&mut bytes, &body_res.bytes);
+    (ints, bytes)
+}
+
+fn def_arith(
+    unit: &HirUnit,
+    id: ArithId,
+    int_index: &FxHashMap<Symbol, usize>,
+    dst_ints: &mut [bool],
+) {
+    let Some((expr, _)) = unit.arith(id) else {
+        return;
+    };
+    match expr {
+        ArithExpr::Int(_) | ArithExpr::Var(_) | ArithExpr::Word(_) => {}
+        ArithExpr::Unary { expr, .. } => def_arith(unit, *expr, int_index, dst_ints),
+        ArithExpr::Binary {
+            op: ArithBinOp::LogAnd | ArithBinOp::LogOr,
+            lhs,
+            ..
+        } => def_arith(unit, *lhs, int_index, dst_ints),
+        ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
+            def_arith(unit, *lhs, int_index, dst_ints);
+            def_arith(unit, *rhs, int_index, dst_ints);
+        }
+        ArithExpr::Assign { target, value, .. } => {
+            def_arith(unit, *value, int_index, dst_ints);
+            if let Some(&idx) = int_index.get(target) {
+                dst_ints[idx] = true;
+            }
+        }
+        ArithExpr::PreInc { var, .. }
+        | ArithExpr::PreDec { var, .. }
+        | ArithExpr::PostInc { var, .. }
+        | ArithExpr::PostDec { var, .. } => {
+            if let Some(&idx) = int_index.get(var) {
+                dst_ints[idx] = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn def_int_expr(
+    unit: &HirUnit,
+    expr: &OsrIntExpr,
+    int_index: &FxHashMap<Symbol, usize>,
+    dst_ints: &mut [bool],
+) {
+    match expr {
+        OsrIntExpr::Arith(aid) => def_arith(unit, *aid, int_index, dst_ints),
+        OsrIntExpr::BytesLen(b) => def_bytes_expr(unit, b, int_index, dst_ints),
+        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => {}
+    }
+}
+
+fn def_bytes_expr(
+    unit: &HirUnit,
+    expr: &OsrBytesExpr,
+    int_index: &FxHashMap<Symbol, usize>,
+    dst_ints: &mut [bool],
+) {
+    match expr {
+        OsrBytesExpr::ArrayGet { index, .. } => def_int_expr(unit, index, int_index, dst_ints),
+        OsrBytesExpr::AssocGet { key, .. } => def_bytes_expr(unit, key, int_index, dst_ints),
+        OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => {}
+    }
+}
+
+fn def_cond(
+    unit: &HirUnit,
+    cond: &OsrCond,
+    int_index: &FxHashMap<Symbol, usize>,
+    dst_ints: &mut [bool],
+) {
+    match cond {
+        OsrCond::Arith(aid) => def_arith(unit, *aid, int_index, dst_ints),
+        OsrCond::Not(inner) => def_cond(unit, inner, int_index, dst_ints),
+        OsrCond::And(lhs, _) | OsrCond::Or(lhs, _) => def_cond(unit, lhs, int_index, dst_ints),
+        OsrCond::IntCmp { lhs, rhs, .. } => {
+            def_int_expr(unit, lhs, int_index, dst_ints);
+            def_int_expr(unit, rhs, int_index, dst_ints);
+        }
+        OsrCond::BytesNonEmpty(e)
+        | OsrCond::BytesEmpty(e)
+        | OsrCond::PatternMatch { src: e, .. } => def_bytes_expr(unit, e, int_index, dst_ints),
+        OsrCond::BytesEq { lhs, rhs, .. } => {
+            def_bytes_expr(unit, lhs, int_index, dst_ints);
+            def_bytes_expr(unit, rhs, int_index, dst_ints);
+        }
+    }
+}
+
+fn def_stmt(
+    unit: &HirUnit,
+    stmt: &OsrStmt,
+    int_index: &FxHashMap<Symbol, usize>,
+    n_ints: usize,
+    n_bytes: usize,
+) -> DefWrites {
+    let mut out = DefWrites::empty(n_ints, n_bytes);
+    match stmt {
+        OsrStmt::Empty => out,
+        OsrStmt::Break => {
+            out.falls_through = false;
+            out
+        }
+        OsrStmt::Continue => {
+            out.may_continue = true;
+            out.falls_through = false;
+            out
+        }
+        OsrStmt::Arith(aid) => {
+            def_arith(unit, *aid, int_index, &mut out.ints);
+            out
+        }
+        OsrStmt::Cond(c) => {
+            def_cond(unit, c, int_index, &mut out.ints);
+            out
+        }
+        OsrStmt::IntAssign { dst, expr } => {
+            def_int_expr(unit, expr, int_index, &mut out.ints);
+            out.ints[*dst] = true;
+            out
+        }
+        OsrStmt::BytesAssign { dst, expr } => {
+            def_bytes_expr(unit, expr, int_index, &mut out.ints);
+            out.bytes[*dst] = true;
+            out
+        }
+        OsrStmt::AssocSet { key, val, .. } => {
+            def_bytes_expr(unit, key, int_index, &mut out.ints);
+            def_bytes_expr(unit, val, int_index, &mut out.ints);
+            out
+        }
+        OsrStmt::Not(inner) => def_stmt(unit, inner, int_index, n_ints, n_bytes),
+        OsrStmt::And { first, second } | OsrStmt::Or { first, second } => {
+            let mut r = def_stmt(unit, first, int_index, n_ints, n_bytes);
+            if r.falls_through {
+                let s = def_stmt(unit, second, int_index, n_ints, n_bytes);
+                r.may_continue |= s.may_continue;
+            }
+            r
+        }
+        OsrStmt::Seq(items) => {
+            for item in items {
+                let r = def_stmt(unit, item, int_index, n_ints, n_bytes);
+                if !out.may_continue {
+                    union_bools(&mut out.ints, &r.ints);
+                    union_bools(&mut out.bytes, &r.bytes);
+                }
+                out.may_continue |= r.may_continue;
+                if !r.falls_through {
+                    out.falls_through = false;
+                    break;
+                }
+            }
+            out
+        }
+        OsrStmt::If {
+            branches,
+            else_body,
+        } => {
+            if let Some((first_cond, _)) = branches.first() {
+                def_cond(unit, first_cond, int_index, &mut out.ints);
+            }
+            let mut any_continue = false;
+            let mut inter: Option<(Vec<bool>, Vec<bool>)> = None;
+            for (_, body) in branches {
+                let r = def_stmt(unit, body, int_index, n_ints, n_bytes);
+                any_continue |= r.may_continue;
+                if r.falls_through {
+                    match inter {
+                        None => inter = Some((r.ints, r.bytes)),
+                        Some((ref mut bi, ref mut bb)) => {
+                            intersect_bools(bi, &r.ints);
+                            intersect_bools(bb, &r.bytes);
+                        }
+                    }
+                }
+            }
+            match else_body {
+                Some(eb) => {
+                    let r = def_stmt(unit, eb, int_index, n_ints, n_bytes);
+                    any_continue |= r.may_continue;
+                    if r.falls_through {
+                        match inter {
+                            None => inter = Some((r.ints, r.bytes)),
+                            Some((ref mut bi, ref mut bb)) => {
+                                intersect_bools(bi, &r.ints);
+                                intersect_bools(bb, &r.bytes);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    inter = Some((vec![false; n_ints], vec![false; n_bytes]));
+                }
+            }
+            out.may_continue = any_continue;
+            match inter {
+                Some((bi, bb)) => {
+                    if !any_continue {
+                        union_bools(&mut out.ints, &bi);
+                        union_bools(&mut out.bytes, &bb);
+                    }
+                    out.falls_through = true;
+                }
+                None => {
+                    out.falls_through = false;
+                }
+            }
+            out
+        }
     }
 }

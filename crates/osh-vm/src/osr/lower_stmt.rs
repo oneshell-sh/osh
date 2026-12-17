@@ -4,7 +4,7 @@ use osh_core::{ArrayBase, SmallBytes, Span, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamOp, WordPart,
 };
-use osh_mir::{CmpOp, CompiledPattern, MirBlockId, MirBuilder, MirTy, MirVal};
+use osh_mir::{CmpOp, CompiledPattern, LocalSlot, MirBlockId, MirBuilder, MirTy, MirVal};
 use rustc_hash::FxHashMap;
 
 use crate::osr::plan::{OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar, OsrStmt};
@@ -14,6 +14,7 @@ use crate::osr::plan::{OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar
 pub(super) struct LiveState {
     pub(super) ints: Vec<MirVal>,
     pub(super) bytes: Vec<MirVal>,
+    pub(super) dirty: Vec<MirVal>,
     pub(super) truth: MirVal,
     pub(super) iter: Option<MirVal>,
     pub(super) rem: Option<MirVal>,
@@ -23,12 +24,14 @@ impl LiveState {
     pub(super) fn to_args(&self, include_rem: bool) -> Vec<MirVal> {
         let cap = self.ints.len()
             + self.bytes.len()
+            + self.dirty.len()
             + 1
             + usize::from(self.iter.is_some())
             + usize::from(include_rem && self.rem.is_some());
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&self.ints);
         out.extend_from_slice(&self.bytes);
+        out.extend_from_slice(&self.dirty);
         out.push(self.truth);
         if let Some(it) = self.iter {
             out.push(it);
@@ -51,8 +54,11 @@ pub(super) struct MirLowerCtx<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) int_vars: &'a [OsrIntVar],
     pub(super) int_index: &'a FxHashMap<Symbol, usize>,
+    pub(super) int_dirty_idx: &'a [Option<usize>],
     pub(super) bytes_vars: &'a [OsrBytesVar],
     pub(super) bytes_index: &'a FxHashMap<Symbol, usize>,
+    pub(super) bytes_dirty_idx: &'a [Option<usize>],
+    pub(super) dirty_slots: &'a [LocalSlot],
     pub(super) array_base: ArrayBase,
     pub(super) has_fallible: bool,
     pub(super) has_iter: bool,
@@ -73,6 +79,9 @@ impl MirLowerCtx<'_> {
         let bytes = (0..self.bytes_vars.len())
             .map(|_| self.b.add_block_param(bb, MirTy::Bytes))
             .collect();
+        let dirty = (0..self.dirty_slots.len())
+            .map(|_| self.b.add_block_param(bb, MirTy::Int64))
+            .collect();
         let truth = self.b.add_block_param(bb, MirTy::Int64);
         let iter = self
             .has_iter
@@ -82,9 +91,22 @@ impl MirLowerCtx<'_> {
         LiveState {
             ints,
             bytes,
+            dirty,
             truth,
             iter,
             rem,
+        }
+    }
+
+    pub(super) fn mark_int_dirty(&mut self, idx: usize, dirty: &mut [MirVal]) {
+        if let Some(di) = self.int_dirty_idx[idx] {
+            dirty[di] = self.b.const_int(1, self.span);
+        }
+    }
+
+    pub(super) fn mark_bytes_dirty(&mut self, idx: usize, dirty: &mut [MirVal]) {
+        if let Some(di) = self.bytes_dirty_idx[idx] {
+            dirty[di] = self.b.const_int(1, self.span);
         }
     }
 
@@ -121,7 +143,8 @@ impl MirLowerCtx<'_> {
                 Some(live)
             }
             OsrStmt::Arith(arith_id) => {
-                let val = self.lower_arith_val(*arith_id, &mut live.ints, &live.bytes)?;
+                let val =
+                    self.lower_arith_val(*arith_id, &mut live.ints, &live.bytes, &mut live.dirty)?;
                 live.truth = val;
                 Some(live)
             }
@@ -133,6 +156,7 @@ impl MirLowerCtx<'_> {
             OsrStmt::IntAssign { dst, expr } => {
                 let (val, mut after) = self.lower_int_expr(expr, live)?;
                 after.ints[*dst] = val;
+                self.mark_int_dirty(*dst, &mut after.dirty);
                 after.truth = self.b.const_int(1, self.span);
                 Some(after)
             }
@@ -146,6 +170,7 @@ impl MirLowerCtx<'_> {
                     raw_val
                 };
                 after.bytes[*dst] = final_val;
+                self.mark_bytes_dirty(*dst, &mut after.dirty);
                 after.truth = self.b.const_int(1, self.span);
                 Some(after)
             }
@@ -294,7 +319,8 @@ impl MirLowerCtx<'_> {
     ) -> Option<(MirVal, LiveState)> {
         match cond {
             OsrCond::Arith(aid) => {
-                let flag = self.lower_arith_cond(*aid, &mut live.ints, &live.bytes)?;
+                let flag =
+                    self.lower_arith_cond(*aid, &mut live.ints, &live.bytes, &mut live.dirty)?;
                 Some((flag, live))
             }
             OsrCond::Not(inner) => {
@@ -390,7 +416,7 @@ impl MirLowerCtx<'_> {
             OsrIntExpr::Const(n) => Some((self.b.const_int(*n, self.span), live)),
             OsrIntExpr::Var(idx) => Some((live.ints[*idx], live)),
             OsrIntExpr::Arith(aid) => {
-                let v = self.lower_arith_val(*aid, &mut live.ints, &live.bytes)?;
+                let v = self.lower_arith_val(*aid, &mut live.ints, &live.bytes, &mut live.dirty)?;
                 Some((v, live))
             }
             OsrIntExpr::BytesLen(inner) => {
@@ -448,15 +474,16 @@ impl MirLowerCtx<'_> {
         id: ArithId,
         cur_ints: &mut [MirVal],
         cur_bytes: &[MirVal],
+        cur_dirty: &mut [MirVal],
     ) -> Option<MirVal> {
         if let ArithExpr::Binary { op, lhs, rhs } = self.unit.arith(id)?.0
             && let Some(cmp) = binop_to_cmp(op)
         {
-            let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
-            let r = self.lower_arith_val(rhs, cur_ints, cur_bytes)?;
+            let l = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
+            let r = self.lower_arith_val(rhs, cur_ints, cur_bytes, cur_dirty)?;
             return Some(self.b.icmp(cmp, l, r, self.span));
         }
-        let v = self.lower_arith_val(id, cur_ints, cur_bytes)?;
+        let v = self.lower_arith_val(id, cur_ints, cur_bytes, cur_dirty)?;
         let zero = self.b.const_int(0, self.span);
         Some(self.b.icmp(CmpOp::Ne, v, zero, self.span))
     }
@@ -466,6 +493,7 @@ impl MirLowerCtx<'_> {
         id: ArithId,
         cur_ints: &mut [MirVal],
         cur_bytes: &[MirVal],
+        cur_dirty: &mut [MirVal],
     ) -> Option<MirVal> {
         match self.unit.arith(id)?.0 {
             ArithExpr::Int(n) => Some(self.b.const_int(n, self.span)),
@@ -503,7 +531,7 @@ impl MirLowerCtx<'_> {
                 }
             }
             ArithExpr::Unary { op, expr } => {
-                let v = self.lower_arith_val(expr, cur_ints, cur_bytes)?;
+                let v = self.lower_arith_val(expr, cur_ints, cur_bytes, cur_dirty)?;
                 match op {
                     ArithUnaryOp::Plus => Some(v),
                     ArithUnaryOp::Neg => {
@@ -527,7 +555,7 @@ impl MirLowerCtx<'_> {
                 rhs,
             } => {
                 let is_and = matches!(op, ArithBinOp::LogAnd);
-                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
+                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
                 let zero = self.b.const_int(0, self.span);
                 let l_true = self.b.icmp(CmpOp::Ne, l, zero, self.span);
                 let rhs_bb = self.b.create_block();
@@ -535,10 +563,15 @@ impl MirLowerCtx<'_> {
                 let merge_ints: Vec<MirVal> = (0..cur_ints.len())
                     .map(|_| self.b.add_block_param(merge_bb, MirTy::Int64))
                     .collect();
+                let merge_dirty: Vec<MirVal> = (0..cur_dirty.len())
+                    .map(|_| self.b.add_block_param(merge_bb, MirTy::Int64))
+                    .collect();
                 let res_param = self.b.add_block_param(merge_bb, MirTy::Int64);
 
                 let short_val = self.b.const_int(i64::from(!is_and), self.span);
-                let mut short_args = cur_ints.to_vec();
+                let mut short_args = Vec::with_capacity(cur_ints.len() + cur_dirty.len() + 1);
+                short_args.extend_from_slice(cur_ints);
+                short_args.extend_from_slice(cur_dirty);
                 short_args.push(short_val);
                 if is_and {
                     self.b.branch(l_true, rhs_bb, vec![], merge_bb, short_args);
@@ -548,20 +581,23 @@ impl MirLowerCtx<'_> {
 
                 self.b.switch_to_block(rhs_bb);
                 let mut rhs_ints = cur_ints.to_vec();
-                let r = self.lower_arith_val(rhs, &mut rhs_ints, cur_bytes)?;
+                let mut rhs_dirty = cur_dirty.to_vec();
+                let r = self.lower_arith_val(rhs, &mut rhs_ints, cur_bytes, &mut rhs_dirty)?;
                 let rz = self.b.const_int(0, self.span);
                 let r_true = self.b.icmp(CmpOp::Ne, r, rz, self.span);
                 let r_i64 = self.bool_to_i64(r_true);
+                rhs_ints.extend_from_slice(&rhs_dirty);
                 rhs_ints.push(r_i64);
                 self.b.jump(merge_bb, rhs_ints);
 
                 self.b.switch_to_block(merge_bb);
                 cur_ints.copy_from_slice(&merge_ints);
+                cur_dirty.copy_from_slice(&merge_dirty);
                 Some(res_param)
             }
             ArithExpr::Binary { op, lhs, rhs } => {
-                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
-                let r = self.lower_arith_val(rhs, cur_ints, cur_bytes)?;
+                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
+                let r = self.lower_arith_val(rhs, cur_ints, cur_bytes, cur_dirty)?;
                 match op {
                     ArithBinOp::Add => Some(self.b.iadd(l, r, self.span)),
                     ArithBinOp::Sub => Some(self.b.isub(l, r, self.span)),
@@ -585,7 +621,7 @@ impl MirLowerCtx<'_> {
                 index: None,
                 value,
             } => {
-                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes)?;
+                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
                 let idx = *self.int_index.get(&target)?;
                 let lhs = cur_ints[idx];
                 let res = match op {
@@ -602,6 +638,7 @@ impl MirLowerCtx<'_> {
                     _ => return None,
                 };
                 cur_ints[idx] = res;
+                self.mark_int_dirty(idx, cur_dirty);
                 Some(res)
             }
             ArithExpr::PreInc { var, index: None } => {
@@ -609,6 +646,7 @@ impl MirLowerCtx<'_> {
                 let one = self.b.const_int(1, self.span);
                 let next = self.b.iadd(cur_ints[idx], one, self.span);
                 cur_ints[idx] = next;
+                self.mark_int_dirty(idx, cur_dirty);
                 Some(next)
             }
             ArithExpr::PreDec { var, index: None } => {
@@ -616,6 +654,7 @@ impl MirLowerCtx<'_> {
                 let one = self.b.const_int(1, self.span);
                 let next = self.b.isub(cur_ints[idx], one, self.span);
                 cur_ints[idx] = next;
+                self.mark_int_dirty(idx, cur_dirty);
                 Some(next)
             }
             ArithExpr::PostInc { var, index: None } => {
@@ -623,6 +662,7 @@ impl MirLowerCtx<'_> {
                 let old = cur_ints[idx];
                 let one = self.b.const_int(1, self.span);
                 cur_ints[idx] = self.b.iadd(old, one, self.span);
+                self.mark_int_dirty(idx, cur_dirty);
                 Some(old)
             }
             ArithExpr::PostDec { var, index: None } => {
@@ -630,11 +670,12 @@ impl MirLowerCtx<'_> {
                 let old = cur_ints[idx];
                 let one = self.b.const_int(1, self.span);
                 cur_ints[idx] = self.b.isub(old, one, self.span);
+                self.mark_int_dirty(idx, cur_dirty);
                 Some(old)
             }
             ArithExpr::Comma { lhs, rhs } => {
-                let _ = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
-                self.lower_arith_val(rhs, cur_ints, cur_bytes)
+                let _ = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
+                self.lower_arith_val(rhs, cur_ints, cur_bytes, cur_dirty)
             }
             _ => None,
         }

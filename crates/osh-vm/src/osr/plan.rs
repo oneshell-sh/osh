@@ -10,6 +10,8 @@ pub(super) struct OsrIntVar {
     pub(super) sym: Symbol,
     pub(super) slot: LocalSlot,
     pub(super) written: bool,
+    pub(super) conditionally_written: bool,
+    pub(super) dirty_slot: Option<LocalSlot>,
     pub(super) written_as_arith: bool,
     pub(super) written_as_scalar: bool,
     pub(super) read_before_write: bool,
@@ -22,6 +24,8 @@ pub(super) struct OsrBytesVar {
     pub(super) slot: LocalSlot,
     pub(super) init_bytes_idx: usize,
     pub(super) written: bool,
+    pub(super) conditionally_written: bool,
+    pub(super) dirty_slot: Option<LocalSlot>,
     pub(super) read_before_write: bool,
 }
 

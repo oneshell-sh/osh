@@ -10,8 +10,9 @@ use osh_state::{ShellState, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::osr::analyze_helpers::{
-    extract_pure_literal, flatten_seq, has_no_param_mods, is_flow_count_one, is_plain_named_param,
-    parse_decimal_i64, prescan_var_hints, unwrap_single_part, word_has_subscript_flags,
+    compute_definitely_written, extract_pure_literal, flatten_seq, has_no_param_mods,
+    is_flow_count_one, is_plain_named_param, parse_decimal_i64, prescan_var_hints,
+    unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::plan::{
     OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrIntExpr, OsrIntVar, OsrLoopKind,
@@ -25,8 +26,10 @@ pub(super) struct Analyzer<'a> {
     forced_bytes: FxHashSet<Symbol>,
     int_index: FxHashMap<Symbol, usize>,
     int_vars: Vec<OsrIntVar>,
+    int_read: Vec<bool>,
     bytes_index: FxHashMap<Symbol, usize>,
     bytes_vars: Vec<OsrBytesVar>,
+    bytes_read: Vec<bool>,
     array_index: FxHashMap<Symbol, u16>,
     array_vars: Vec<OsrArrayVar>,
     assoc_index: FxHashMap<Symbol, u16>,
@@ -53,8 +56,10 @@ impl<'a> Analyzer<'a> {
             forced_bytes,
             int_index: FxHashMap::default(),
             int_vars: Vec::new(),
+            int_read: Vec::new(),
             bytes_index: FxHashMap::default(),
             bytes_vars: Vec::new(),
+            bytes_read: Vec::new(),
             array_index: FxHashMap::default(),
             array_vars: Vec::new(),
             assoc_index: FxHashMap::default(),
@@ -101,8 +106,11 @@ impl<'a> Analyzer<'a> {
         let is_write = write_arith || write_scalar;
         if let Some(&idx) = self.int_index.get(&sym) {
             let entry = &mut self.int_vars[idx];
-            if is_read && !entry.written {
-                entry.read_before_write = true;
+            if is_read {
+                self.int_read[idx] = true;
+                if !entry.written {
+                    entry.read_before_write = true;
+                }
             }
             if is_write {
                 entry.written = true;
@@ -117,10 +125,13 @@ impl<'a> Analyzer<'a> {
         }
         let idx = self.int_vars.len();
         self.int_index.insert(sym, idx);
+        self.int_read.push(is_read);
         self.int_vars.push(OsrIntVar {
             sym,
             slot: LocalSlot(0),
             written: is_write,
+            conditionally_written: false,
+            dirty_slot: None,
             written_as_arith: write_arith,
             written_as_scalar: write_scalar,
             read_before_write: is_read,
@@ -143,8 +154,11 @@ impl<'a> Analyzer<'a> {
         }
         if let Some(&idx) = self.bytes_index.get(&sym) {
             let entry = &mut self.bytes_vars[idx];
-            if is_read && !entry.written {
-                entry.read_before_write = true;
+            if is_read {
+                self.bytes_read[idx] = true;
+                if !entry.written {
+                    entry.read_before_write = true;
+                }
             }
             if is_write {
                 entry.written = true;
@@ -153,11 +167,14 @@ impl<'a> Analyzer<'a> {
         }
         let idx = self.bytes_vars.len();
         self.bytes_index.insert(sym, idx);
+        self.bytes_read.push(is_read);
         self.bytes_vars.push(OsrBytesVar {
             sym,
             slot: LocalSlot(0),
             init_bytes_idx: idx,
             written: is_write,
+            conditionally_written: false,
+            dirty_slot: None,
             read_before_write: is_read,
         });
         Some(idx)
@@ -513,6 +530,27 @@ pub(super) fn analyze_osr_loop(
         },
         other => other,
     };
+
+    let (def_ints, def_bytes) = compute_definitely_written(
+        unit,
+        &kind,
+        &body,
+        &analyzer.int_index,
+        analyzer.int_vars.len(),
+        analyzer.bytes_vars.len(),
+    );
+    for (idx, var) in analyzer.int_vars.iter_mut().enumerate() {
+        var.conditionally_written = var.written && !def_ints[idx];
+        if var.conditionally_written && analyzer.int_read[idx] {
+            var.read_before_write = true;
+        }
+    }
+    for (idx, var) in analyzer.bytes_vars.iter_mut().enumerate() {
+        var.conditionally_written = var.written && !def_bytes[idx];
+        if var.conditionally_written && analyzer.bytes_read[idx] {
+            var.read_before_write = true;
+        }
+    }
 
     Some(OsrLoopPlan {
         kind,

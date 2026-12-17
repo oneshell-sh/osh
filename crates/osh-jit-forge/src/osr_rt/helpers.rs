@@ -37,8 +37,8 @@ pub(super) extern "C" fn osh_rt_trim_lit_prefix(
         if (src.len as usize) < fp.lit_len {
             return src_val;
         }
-        let matched =
-            &src.as_bytes()[..fp.lit_len] == std::slice::from_raw_parts(fp.lit_ptr, fp.lit_len);
+        let matched = fp.lit_len == 0
+            || &src.as_bytes()[..fp.lit_len] == std::slice::from_raw_parts(fp.lit_ptr, fp.lit_len);
         if !matched {
             return src_val;
         }
@@ -72,8 +72,8 @@ pub(super) extern "C" fn osh_rt_trim_lit_suffix(
             return src_val;
         }
         let keep_len = (src.len as usize) - fp.lit_len;
-        let matched =
-            &src.as_bytes()[keep_len..] == std::slice::from_raw_parts(fp.lit_ptr, fp.lit_len);
+        let matched = fp.lit_len == 0
+            || &src.as_bytes()[keep_len..] == std::slice::from_raw_parts(fp.lit_ptr, fp.lit_len);
         if !matched {
             return src_val;
         }

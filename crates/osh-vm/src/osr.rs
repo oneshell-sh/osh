@@ -275,6 +275,7 @@ impl ShellVm {
             let glob_matcher: Option<OsrGlobMatcher<'_>> =
                 (!compiled.layout.match_pat_raws.is_empty()).then_some(&matcher);
 
+            let scope_epoch = state.scopes.scope_epoch();
             let mut env = OsrRuntimeEnv {
                 local_slots: &mut local_slots,
                 literals: &compiled.literals,
@@ -287,7 +288,7 @@ impl ShellVm {
                 arrays: &arrays,
                 assoc_maps: &mut assoc_maps,
                 pending_signals_ptr: world.pending_signals_ptr(),
-                scope_epoch_ptr: state.scopes.scope_epoch_ptr(),
+                scope_epoch: &scope_epoch,
             };
 
             invoke_osr_ext(&*compiled.entry, &mut env)
