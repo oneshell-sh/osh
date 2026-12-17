@@ -43,6 +43,30 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !has_out && !has_in {
         return Ok(None);
     }
+    // Inside `$(...)`, bare `< file` copies stdin to stdout directly without invoking
+    // `READNULLCMD` (e.g. `more`) or failing under `CSH_NULL_CMD`, matching Zsh `exec.c`.
+    if has_in
+        && !has_out
+        && ctx
+            .state
+            .eval_context
+            .last()
+            .is_some_and(|e| e.as_bytes() == b"cmdsubst")
+    {
+        let saved = match apply_redirs(ctx, unit, redirs) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("osh: {err}\n");
+                let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                ctx.state.last_status = ExitStatus::FAILURE;
+                return Ok(Some(ExitStatus::FAILURE));
+            }
+        };
+        let status = copy_fd_to_fd(ctx.world, Fd::STDIN, Fd::STDOUT);
+        saved.restore(ctx.world)?;
+        ctx.state.last_status = status;
+        return Ok(Some(status));
+    }
     if ctx.state.hot_opt(osh_state::HotOptions::CSH_NULL_CMD) {
         let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
         ctx.state.last_status = ExitStatus::FAILURE;
@@ -114,4 +138,20 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     saved.restore(ctx.world)?;
     ctx.state.last_status = status;
     Ok(Some(status))
+}
+
+fn copy_fd_to_fd<W: OsWorld>(world: &mut W, src: Fd, dst: Fd) -> ExitStatus {
+    let mut buf = [0u8; 16384];
+    loop {
+        match world.read_fd(src, &mut buf) {
+            Ok(0) => return ExitStatus::SUCCESS,
+            Ok(n) => {
+                if write_all_fd(world, dst, &buf[..n]).is_err() {
+                    return ExitStatus::FAILURE;
+                }
+            }
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => return ExitStatus::FAILURE,
+        }
+    }
 }

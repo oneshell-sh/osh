@@ -4,7 +4,7 @@
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
     HirUnit, OpenMode, ParamOp, Redir, RedirFd, RedirKind, SimpleCmd, Stmt, StmtId, WordId,
-    WordPart,
+    WordPart, ZshModifier, ZshParamFlag,
 };
 use osh_sys::{FdAction, OpenFlags, OsWorld, SignalSet, SpawnSpec};
 
@@ -114,7 +114,7 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
         let RedirKind::File { mode, target } = redir.kind else {
             return Ok(None);
         };
-        let flags = match mode {
+        let mut flags = match mode {
             OpenMode::Write => {
                 if ctx.state.policy.noclobber {
                     return Ok(None);
@@ -125,6 +125,7 @@ pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
             OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
             _ => return Ok(None),
         };
+        flags.cloexec = false;
         if !word_is_pure_no_side_effect(unit, target) {
             return Ok(None);
         }
@@ -303,7 +304,7 @@ fn unwrap_simple_cmd(unit: &HirUnit, mut id: StmtId) -> Option<&SimpleCmd> {
     None
 }
 
-fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bool {
+pub(super) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bool {
     let Some((word, _)) = unit.word(word_id) else {
         return false;
     };
@@ -312,12 +313,48 @@ fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bool {
         .all(|part| part_is_pure_no_side_effect(unit, part))
 }
 
+fn modifier_is_pure(unit: &HirUnit, modifier: &ZshModifier) -> bool {
+    match modifier {
+        ZshModifier::Head
+        | ZshModifier::HeadCount(_)
+        | ZshModifier::Tail
+        | ZshModifier::TailCount(_)
+        | ZshModifier::Root
+        | ZshModifier::Extension
+        | ZshModifier::Absolute
+        | ZshModifier::Realpath
+        | ZshModifier::Physical
+        | ZshModifier::Upper
+        | ZshModifier::Lower
+        | ZshModifier::Quote
+        | ZshModifier::Unquote => true,
+        ZshModifier::Repeat { inner, .. } => modifier_is_pure(unit, inner),
+        ZshModifier::Substitute {
+            pattern,
+            replacement,
+            ..
+        } => {
+            word_is_pure_no_side_effect(unit, *pattern)
+                && word_is_pure_no_side_effect(unit, *replacement)
+        }
+    }
+}
+
 fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
     match part {
         WordPart::Literal { .. } | WordPart::Tilde(_) | WordPart::Glob(_) => true,
         WordPart::DoubleQuoted(inner) => inner.iter().all(|p| part_is_pure_no_side_effect(unit, p)),
         WordPart::Param(p) => {
-            if !p.zsh_flags.is_empty() || !p.modifiers.is_empty() || p.subscript.is_some() {
+            if p.subscript.is_some() {
+                return false;
+            }
+            if p.zsh_flags
+                .iter()
+                .any(|f| matches!(f, ZshParamFlag::EvalParam | ZshParamFlag::Raw(_)))
+            {
+                return false;
+            }
+            if !p.modifiers.iter().all(|m| modifier_is_pure(unit, m)) {
                 return false;
             }
             match &p.op {
@@ -332,7 +369,7 @@ fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
     }
 }
 
-fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
+pub(super) fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
     matches!(
         cmd,
         b"builtin" | b"noglob" | b"nocorrect" | b"exec" | b"eval" | b"source" | b"." | b"-"

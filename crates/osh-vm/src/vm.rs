@@ -7,6 +7,7 @@ mod coproc;
 pub(crate) mod exec;
 pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
+mod pipeline_fast;
 mod step;
 pub(crate) mod sticky;
 mod traps;

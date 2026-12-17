@@ -70,15 +70,26 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    // Attempt real Unix fork-based concurrent pipeline; fall back cleanly on ENOSYS (MockWorld).
-    let statuses = match exec_pipeline_forked(ctx, unit, &stages, &pipe_stderr, &pipes) {
-        Ok(sts) => sts,
-        Err(PipelineForkFallback::NoSys) => {
-            exec_pipeline_in_process(ctx, unit, &stages, &pipe_stderr, &pipes)?
-        }
-        Err(PipelineForkFallback::Error(err)) => {
-            close_all_pipes(ctx.world, &pipes);
-            return Err(err);
+    // Fast path: spawn pure external pipelines directly via `posix_spawn` without `fork()`.
+    let statuses = if let Some(sts) = crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn(
+        ctx,
+        unit,
+        &stages,
+        &pipe_stderr,
+        &pipes,
+    )? {
+        sts
+    } else {
+        // Attempt real Unix fork-based concurrent pipeline; fall back cleanly on ENOSYS (MockWorld).
+        match exec_pipeline_forked(ctx, unit, &stages, &pipe_stderr, &pipes) {
+            Ok(sts) => sts,
+            Err(PipelineForkFallback::NoSys) => {
+                exec_pipeline_in_process(ctx, unit, &stages, &pipe_stderr, &pipes)?
+            }
+            Err(PipelineForkFallback::Error(err)) => {
+                close_all_pipes(ctx.world, &pipes);
+                return Err(err);
+            }
         }
     };
 
