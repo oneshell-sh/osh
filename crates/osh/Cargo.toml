@@ -20,6 +20,7 @@ osh-mir.workspace = true
 osh-jit-forge.workspace = true
 osh-state.workspace = true
 osh-frontend.workspace = true
+osh-parse-bash.workspace = true
 osh-parse-zsh.workspace = true
 osh-vm.workspace = true
 osh-builtins.workspace = true

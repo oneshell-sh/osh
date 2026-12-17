@@ -415,7 +415,8 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"==" | b"=" | b"!=" => {
             let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
             let pb = pat_bytes.as_bytes();
-            if !ctx.state.policy.glob_nocase
+            let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
+            if !nocase
                 && !pb.iter().any(|&c| {
                     matches!(
                         c,
@@ -435,7 +436,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let opts = PatternOpts {
                 extended_glob: ctx.state.syntax.extended_glob,
                 ksh_glob: ctx.state.syntax.ksh_glob,
-                nocase: ctx.state.policy.glob_nocase,
+                nocase,
             };
             let disabled_mask = if ctx.state.disabled_patterns.is_empty() {
                 0
@@ -479,7 +480,11 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(if op == b"!=" { !matched } else { matched })
         }
         b"=~" => {
-            let regex_word = expand_word_scalar(ctx, unit, rhs_id)?;
+            let regex_word = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                crate::cond_regex::expand_bash_regex_word(ctx, unit, rhs_id)?
+            } else {
+                expand_word_scalar(ctx, unit, rhs_id)?
+            };
             eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes())
         }
         b"<" => {

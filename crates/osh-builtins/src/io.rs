@@ -28,8 +28,11 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut no_newline = false;
-    let mut interpret_escapes = state.policy.dialect != DialectId::Posix
-        && !state.get_zsh_option("bsdecho").unwrap_or(false);
+    let mut interpret_escapes = match state.policy.dialect {
+        DialectId::Posix => false,
+        DialectId::Bash => state.bash_xpg_echo(),
+        _ => !state.get_zsh_option("bsdecho").unwrap_or(false),
+    };
     let mut idx = 0usize;
 
     while idx < args.len() {

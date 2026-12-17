@@ -1,7 +1,10 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(S)(B)(E)(N)`, `(w)/(W)`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{AssignScope, HirUnit, ReplaceMode, Subscript, TrimSide, WordId, ZshParamFlag};
+use osh_hir::{
+    AssignScope, HirUnit, ParamExpand, ParamOp, ReplaceMode, Subscript, TrimSide, WordId,
+    ZshParamFlag,
+};
 use osh_pattern::CompiledPattern;
 use osh_state::Value;
 use osh_sys::OsWorld;
@@ -9,9 +12,13 @@ use rustc_hash::FxHashSet;
 
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
+use crate::expand::WordFragment;
+use crate::expand::bash_ops;
 use crate::expand::expand_word_scalar;
-use crate::expand::lazy_params::resolve_named;
-use crate::expand::param::slice_ops::{expand_assign_array_elems, join_with_ifs};
+use crate::expand::lazy_params::{resolve_named, resolve_target, try_resolve_lazy_subscript};
+use crate::expand::param::slice_ops::{
+    apply_subscript, expand_assign_array_elems, expand_fallback_word_fragment, join_with_ifs,
+};
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
 use crate::traits::BuiltinDispatcher;
@@ -689,4 +696,50 @@ pub(crate) fn glob_to_capture_regex(pat: &[u8], mode: osh_hir::ReplaceMode) -> S
         out.push('$');
     }
     out
+}
+
+pub(super) fn try_expand_fallback_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+    in_double_quotes: bool,
+) -> Result<Option<WordFragment>, VmError> {
+    let val = if let (osh_hir::ParamTarget::Named(sym), Some(sub)) =
+        (&param.target, &param.subscript)
+        && let Some(direct) = try_resolve_lazy_subscript(ctx, unit, *sym, sub)?
+    {
+        direct
+    } else {
+        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
+        let mut v = resolved.val;
+        if matches!(v, ParamVal::Unset)
+            && let Some(sym) = resolved.sym
+            && let Some(sp) = bash_ops::try_resolve_bash_special(ctx, sym)
+        {
+            v = sp;
+        }
+        if let Some(ref sub) = param.subscript {
+            v = apply_subscript(ctx, unit, v, sub, in_double_quotes, false, false)?;
+        }
+        v
+    };
+    let (take_word, word_id) = match &param.op {
+        ParamOp::Default { colon_null, word } => (is_missing(&val, *colon_null), *word),
+        ParamOp::Alternate { colon_null, word } => (!is_missing(&val, *colon_null), *word),
+        _ => return Ok(None),
+    };
+    if !take_word {
+        return Ok(None);
+    }
+    let frag = expand_fallback_word_fragment(ctx, unit, param, word_id, in_double_quotes)?;
+    Ok(Some(frag))
+}
+
+pub(super) fn is_missing(val: &ParamVal, colon_null: bool) -> bool {
+    match val {
+        ParamVal::Unset => true,
+        ParamVal::Scalar(s) => colon_null && s.is_empty(),
+        ParamVal::Array(v) => colon_null && v.is_empty(),
+        ParamVal::Assoc(p) => colon_null && p.is_empty(),
+    }
 }
