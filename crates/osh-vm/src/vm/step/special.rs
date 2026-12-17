@@ -8,14 +8,16 @@ use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use smallvec::SmallVec;
 
+use crate::arith::static_literal_bytes;
 use crate::bytecode::compile_hir_subroot;
+use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
-use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
-use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
+use crate::vm::pipeline::{unwrap_isolated_status, wait_for_exit_status};
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
@@ -117,12 +119,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     };
 
-    let mut clear_env = false;
-    let mut login_dash = false;
-    let mut argv0_override: Option<SmallBytes> = None;
+    let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
-    while idx < argv.len() {
-        let arg = argv[idx].as_bytes();
+    while let Some(arg) = argv.get(idx).map(SmallBytes::as_bytes) {
         if arg == b"--" || arg == b"-" {
             idx += 1;
             break;
@@ -130,19 +129,20 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         if !arg.starts_with(b"-") || arg.len() == 1 {
             break;
         }
-        let mut j = 1usize;
         let mut bad_opt = false;
-        while j < arg.len() {
-            match arg[j] {
+        for (j, &c) in arg[1..].iter().enumerate() {
+            match c {
                 b'c' => clear_env = true,
                 b'l' => login_dash = true,
                 b'a' => {
-                    if j + 1 < arg.len() {
-                        argv0_override = Some(SmallBytes::from_slice(&arg[j + 1..]));
+                    argv0_override = if j + 2 < arg.len() {
+                        Some(SmallBytes::from_slice(&arg[j + 2..]))
                     } else if idx + 1 < argv.len() {
                         idx += 1;
-                        argv0_override = Some(argv[idx].clone());
-                    }
+                        Some(argv[idx].clone())
+                    } else {
+                        None
+                    };
                     break;
                 }
                 _ => {
@@ -150,7 +150,6 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                     break;
                 }
             }
-            j += 1;
         }
         if bad_opt {
             break;
@@ -159,23 +158,21 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     ctx.vm.push_proc_sub_scope();
-    let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
+    let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
+    let psubs = ctx.vm.pop_proc_sub_scope();
+    let saved = match redir_res {
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
-            let psubs = ctx.vm.pop_proc_sub_scope();
             ShellVm::cleanup_proc_subs(ctx.world, psubs);
             return Err(err);
         }
         Err(err) => {
-            let psubs = ctx.vm.pop_proc_sub_scope();
             ShellVm::cleanup_proc_subs(ctx.world, psubs);
-            let msg = format!("osh: {err}\n");
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
-    let psubs = ctx.vm.pop_proc_sub_scope();
 
     let rest = &argv[idx..];
     if rest.is_empty() {
@@ -223,15 +220,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             if i > 0 {
                 line.push(b' ');
             }
-            line.push(b'\'');
-            for &b in a.as_bytes() {
-                if b == b'\'' {
-                    line.extend_from_slice(b"'\\''");
-                } else {
-                    line.push(b);
-                }
-            }
-            line.push(b'\'');
+            append_shell_quoted(&mut line, a.as_bytes());
         }
         let st = ctx
             .host
@@ -270,28 +259,22 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(VmError::Exit(ExitStatus::NOT_FOUND));
     };
 
+    let first_arg = argv0_override.unwrap_or_else(|| {
+        if login_dash {
+            SmallBytes::from([b"-", rest[0].as_bytes()].concat())
+        } else {
+            rest[0].clone()
+        }
+    });
     let mut c_argv = Vec::with_capacity(rest.len());
-    let first_arg = if let Some(ov) = argv0_override {
-        ov
-    } else if login_dash {
-        let mut v = Vec::with_capacity(rest[0].len() + 1);
-        v.push(b'-');
-        v.extend_from_slice(rest[0].as_bytes());
-        SmallBytes::from(v)
-    } else {
-        rest[0].clone()
-    };
-    let push_arg = |out: &mut Vec<NulFreeBytes>, raw: &[u8]| -> Result<(), VmError> {
+    for raw in
+        std::iter::once(first_arg.as_bytes()).chain(rest[1..].iter().map(SmallBytes::as_bytes))
+    {
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        out.push(
+        c_argv.push(
             NulFreeBytes::new(&raw[..end])
                 .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))?,
         );
-        Ok(())
-    };
-    push_arg(&mut c_argv, first_arg.as_bytes())?;
-    for a in &rest[1..] {
-        push_arg(&mut c_argv, a.as_bytes())?;
     }
 
     let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
@@ -351,17 +334,13 @@ pub(crate) fn step_select_next<W: OsWorld>(
     var: osh_core::Symbol,
     exit_pc: u32,
 ) -> Result<(), VmError> {
-    let items = match frame.iter_stack.last() {
-        Some(crate::vm::IterState::Select { items, .. }) => items.clone(),
-        _ => {
-            frame.pc = exit_pc as usize;
-            return Ok(());
-        }
-    };
-    if items.is_empty() {
+    let Some(items) = frame.iter_stack.last().and_then(|s| match s {
+        crate::vm::IterState::Select { items, .. } if !items.is_empty() => Some(items.clone()),
+        _ => None,
+    }) else {
         frame.pc = exit_pc as usize;
         return Ok(());
-    }
+    };
     let ps3 = state
         .interner
         .lookup(b"PS3")
@@ -371,20 +350,14 @@ pub(crate) fn step_select_next<W: OsWorld>(
         .unwrap_or_else(|| SmallBytes::from_slice(b"?# "));
 
     loop {
-        let need_menu = match frame.iter_stack.last_mut() {
-            Some(crate::vm::IterState::Select { printed_menu, .. }) => {
-                let need = !*printed_menu;
-                *printed_menu = true;
-                need
-            }
-            _ => false,
-        };
-        if need_menu {
+        if let Some(crate::vm::IterState::Select { printed_menu, .. }) = frame.iter_stack.last_mut()
+            && !std::mem::replace(printed_menu, true)
+        {
             let mut menu = Vec::new();
             for (i, item) in items.iter().enumerate() {
-                let entry = format!("{}) {}", i + 1, String::from_utf8_lossy(item.as_bytes()));
-                menu.extend_from_slice(entry.as_bytes());
-                menu.push(b'\n');
+                menu.extend_from_slice(
+                    format!("{}) {}\n", i + 1, String::from_utf8_lossy(item.as_bytes())).as_bytes(),
+                );
             }
             let _ = write_all_fd(world, Fd::STDERR, &menu);
         }
@@ -392,18 +365,15 @@ pub(crate) fn step_select_next<W: OsWorld>(
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         let mut got_any = false;
-        loop {
-            match world.read_fd(Fd::STDIN, &mut byte) {
-                Ok(0) => break,
-                Ok(_) => {
-                    got_any = true;
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                    line.push(byte[0]);
-                }
-                Err(_) => break,
+        while let Ok(n) = world.read_fd(Fd::STDIN, &mut byte) {
+            if n == 0 {
+                break;
             }
+            got_any = true;
+            if byte[0] == b'\n' {
+                break;
+            }
+            line.push(byte[0]);
         }
         if !got_any {
             let _ = write_all_fd(world, Fd::STDERR, b"\n");
@@ -537,32 +507,35 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let body_root = *body;
-    let func_line_base = unit.file_line_at_offset(span.start);
+    let func_line_base = vm.file_line_at_offset_cached(unit, span.start);
 
-    let mut expanded_names = Vec::with_capacity(names.len());
-    {
-        let mut ctx = ExecCtx {
-            state,
-            world,
-            builtins,
-            host,
-            vm,
-        };
+    let single_lit = if names.len() == 1 {
+        static_literal_bytes(unit, names[0]).map(SmallBytes::from_slice)
+    } else {
+        None
+    };
+    let expanded_names: SmallVec<[SmallBytes; 2]> = if let Some(lit) = single_lit {
+        smallvec::smallvec![lit]
+    } else {
+        let mut out = SmallVec::with_capacity(names.len());
+        let mut ctx = ExecCtx::new(state, world, builtins, host, vm);
         for &w in names {
-            expanded_names.extend(expand_word_fields_with_glob(
+            out.extend(expand_word_fields_with_glob(
                 &mut ctx,
                 unit,
                 w,
                 GlobMode::Disabled,
             )?);
         }
-    }
+        out
+    };
     let source_text: Option<Arc<str>> = attrs
         .source_text
         .as_ref()
         .map(|b| Arc::from(String::from_utf8_lossy(b.as_bytes()).into_owned()));
     let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
     let in_fn = state.in_function();
+    let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
     for name in expanded_names {
         let sym = state.intern(name.as_bytes());
         if name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps {
@@ -575,7 +548,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 root: body_root,
                 func_line_base,
                 mir: None,
-                call_count: 0,
+                call_count: std::sync::atomic::AtomicU32::new(0),
                 defined_at: *span,
                 source_text: source_text.clone(),
                 source_file: state.current_source_file.clone(),
@@ -601,7 +574,22 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )
             })
             .map(|e| (e.traced, e.trace_local));
-        let _ = state.functions_mut().define_with_root(
+        let (traced, trace_local) = if attrs.traced {
+            (true, true)
+        } else if let Some((t, tl)) = prev_trace
+            && t
+        {
+            (t, tl)
+        } else {
+            (false, false)
+        };
+        let (src_file, src_line) = if has_source {
+            (state.current_source_file.clone(), state.current_lineno)
+        } else {
+            (None, 0)
+        };
+        let sticky = state.active_sticky.clone();
+        let _ = state.functions_mut().define_full(
             sym,
             dialect,
             Arc::clone(unit),
@@ -609,29 +597,81 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             func_line_base,
             *span,
             source_text.clone(),
+            src_file,
+            src_line,
+            traced,
+            trace_local,
+            sticky,
         );
-        if let Some(sticky) = state.active_sticky.as_deref().cloned() {
-            let _ = state
-                .functions_mut()
-                .set_sticky_emulation(sym, Some(sticky));
-        }
-        if attrs.traced {
-            let _ = state.functions_mut().set_trace(sym, true, true);
-        } else if let Some((t, tl)) = prev_trace
-            && t
-        {
-            let _ = state.functions_mut().set_trace(sym, t, tl);
-        }
-        if state.current_source_file.is_some() || state.current_lineno > 0 {
-            let source_file = state.current_source_file.clone();
-            let source_line = state.current_lineno;
-            let _ = state
-                .functions_mut()
-                .set_source(sym, source_file, source_line);
-        }
     }
     state.last_status = ExitStatus::SUCCESS;
     Ok(())
+}
+
+pub(super) fn with_subshell_vm_guard<W: OsWorld, B: BuiltinDispatcher<W>, T>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    bump_depth: bool,
+    f: impl FnOnce(&mut ExecCtx<'_, W, B>) -> T,
+) -> T {
+    let saved = (
+        ctx.state.subshell_depth,
+        ctx.vm.pipe_multio_in,
+        ctx.vm.pipe_multio_out,
+        ctx.vm.cmd_subst_ran,
+        ctx.vm.rng_state,
+    );
+    if bump_depth {
+        ctx.state.subshell_depth = saved.0.saturating_add(1);
+    }
+    (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
+    let out = f(ctx);
+    (
+        ctx.state.subshell_depth,
+        ctx.vm.pipe_multio_in,
+        ctx.vm.pipe_multio_out,
+        ctx.vm.cmd_subst_ran,
+        ctx.vm.rng_state,
+    ) = saved;
+    out
+}
+
+/// Runs pure side-effect-free subshells in-process (zero `fork`), preserving full Zsh semantics.
+pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &Arc<HirUnit>,
+    body: StmtId,
+) -> Result<Option<ExitStatus>, VmError> {
+    if !ctx.state.traps.is_empty() || !ctx.state.active_trap_fns.is_empty() {
+        return Ok(None);
+    }
+    if !ctx.state.hot_opt(osh_state::HotOptions::XTRACE)
+        && let Some(st) = super::try_exec_readonly_subshell(ctx, unit, body)?
+    {
+        return Ok(Some(st));
+    }
+    if !is_inproc_pure_subshell(unit, body, ctx.state, 0) {
+        return Ok(None);
+    }
+    let chunk = compile_hir_subroot(Arc::clone(unit), body, None, None)?;
+    let mut child = ctx.state.fork_logical();
+    child.reset_subshell_exit_traps();
+    let res = with_subshell_vm_guard(ctx, false, |c| {
+        c.vm.exec_chunk(&mut child, c.world, c.builtins, c.host, chunk)
+    });
+    Ok(Some(finish_inproc_status(ctx.world, res)))
+}
+
+pub(super) fn finish_inproc_status<W: OsWorld>(
+    world: &mut W,
+    res: Result<ExitStatus, VmError>,
+) -> ExitStatus {
+    match unwrap_isolated_status(res) {
+        Ok(st) => st,
+        Err(err) => {
+            let _ = write_all_fd(world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
+            ExitStatus::FAILURE
+        }
+    }
 }
 
 /// Executes `Op::CallAnonFunc`, pushing a heap call frame with optional `function -T` tracing.
@@ -665,13 +705,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let mut expanded_args = Vec::with_capacity(args.len());
     {
-        let mut ctx = ExecCtx {
-            state,
-            world,
-            builtins,
-            host,
-            vm,
-        };
+        let mut ctx = ExecCtx::new(state, world, builtins, host, vm);
         for &w in args {
             expanded_args.extend(expand_word_fields(&mut ctx, unit, w)?);
         }

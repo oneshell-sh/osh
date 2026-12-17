@@ -1,12 +1,15 @@
 //! Full `[[ ... ]]` conditional expression evaluator.
 
 use osh_core::{ArrayBase, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_hir::{CondExpr, CondId, HirUnit, WordId};
+use osh_hir::{
+    ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
+    RedirKind, Stmt, StmtId, WordId,
+};
 use osh_pattern::{PatternEnv, PatternOpts, compile_pattern_bytes};
-use osh_state::Value;
+use osh_state::{ShellState, Value};
 use osh_sys::{FileMeta, OsWorld};
 
-use crate::arith::coerce_scalar_to_arith;
+use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_bytes};
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
 use crate::expand::param::eval_lazy_exists;
@@ -58,42 +61,232 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: CondId,
 ) -> Result<CondOutcome, VmError> {
-    let expr = unit
+    let (expr, _) = unit
         .cond(id)
-        .ok_or_else(|| VmError::Runtime(format!("invalid cond handle {id}")))?
-        .0
-        .clone();
+        .ok_or_else(|| VmError::Runtime(format!("invalid cond handle {id}")))?;
 
     match expr {
         CondExpr::WordNonEmpty(word_id) => {
-            let s = expand_word_scalar(ctx, unit, word_id)?;
+            let s = expand_word_scalar(ctx, unit, *word_id)?;
             Ok(if s.is_empty() {
                 CondOutcome::False
             } else {
                 CondOutcome::True
             })
         }
-        CondExpr::Not(inner) => Ok(match eval_cond_outcome(ctx, unit, inner)? {
+        CondExpr::Not(inner) => Ok(match eval_cond_outcome(ctx, unit, *inner)? {
             CondOutcome::True => CondOutcome::False,
             CondOutcome::False => CondOutcome::True,
             CondOutcome::InvalidOption => CondOutcome::InvalidOption,
         }),
-        CondExpr::And(lhs, rhs) => match eval_cond_outcome(ctx, unit, lhs)? {
-            CondOutcome::True => eval_cond_outcome(ctx, unit, rhs),
+        CondExpr::And(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
+            CondOutcome::True => eval_cond_outcome(ctx, unit, *rhs),
             other => Ok(other),
         },
-        CondExpr::Or(lhs, rhs) => match eval_cond_outcome(ctx, unit, lhs)? {
+        CondExpr::Or(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
             CondOutcome::True => Ok(CondOutcome::True),
-            CondOutcome::False | CondOutcome::InvalidOption => eval_cond_outcome(ctx, unit, rhs),
+            CondOutcome::False | CondOutcome::InvalidOption => eval_cond_outcome(ctx, unit, *rhs),
         },
-        CondExpr::Unary { op, arg } => eval_unary_cond(ctx, unit, op.as_bytes(), arg),
+        CondExpr::Unary { op, arg } => eval_unary_cond(ctx, unit, op.as_bytes(), *arg),
         CondExpr::Binary { op, lhs, rhs } => {
-            Ok(if eval_binary_cond(ctx, unit, op.as_bytes(), lhs, rhs)? {
+            Ok(if eval_binary_cond(ctx, unit, op.as_bytes(), *lhs, *rhs)? {
                 CondOutcome::True
             } else {
                 CondOutcome::False
             })
         }
+    }
+}
+
+/// Returns `true` when `[[ ... ]]` conditional `id` uses only pure words and side-effect-free ops.
+pub(crate) fn cond_is_pure(unit: &HirUnit, id: CondId) -> bool {
+    cond_is_pure_rec(unit, id, 0)
+}
+
+fn cond_is_pure_rec(unit: &HirUnit, id: CondId, depth: u8) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some((expr, _)) = unit.cond(id) else {
+        return false;
+    };
+    let pure_w = |w| crate::vm::word_is_pure_no_side_effect(unit, w);
+    match expr {
+        CondExpr::WordNonEmpty(w) => pure_w(*w),
+        CondExpr::Not(inner) => cond_is_pure_rec(unit, *inner, depth + 1),
+        CondExpr::And(a, b) | CondExpr::Or(a, b) => {
+            cond_is_pure_rec(unit, *a, depth + 1) && cond_is_pure_rec(unit, *b, depth + 1)
+        }
+        CondExpr::Unary { op, arg } => {
+            matches!(
+                op.as_bytes(),
+                b"-z"
+                    | b"-n"
+                    | b"-v"
+                    | b"-o"
+                    | b"-e"
+                    | b"-a"
+                    | b"-f"
+                    | b"-d"
+                    | b"-L"
+                    | b"-h"
+                    | b"-s"
+                    | b"-r"
+                    | b"-w"
+                    | b"-x"
+                    | b"-u"
+                    | b"-g"
+                    | b"-k"
+                    | b"-b"
+                    | b"-c"
+                    | b"-p"
+                    | b"-S"
+                    | b"-O"
+                    | b"-G"
+                    | b"-t"
+            ) && pure_w(*arg)
+        }
+        CondExpr::Binary { op, lhs, rhs } => {
+            matches!(
+                op.as_bytes(),
+                b"=="
+                    | b"="
+                    | b"!="
+                    | b"=~"
+                    | b"<"
+                    | b">"
+                    | b"-eq"
+                    | b"-ne"
+                    | b"-lt"
+                    | b"-le"
+                    | b"-gt"
+                    | b"-ge"
+                    | b"-ef"
+                    | b"-nt"
+                    | b"-ot"
+            ) && pure_w(*lhs)
+                && pure_w(*rhs)
+        }
+    }
+}
+
+/// Conservative static purity predicate for zero-fork in-process subshell execution.
+pub(crate) fn is_inproc_pure_subshell(
+    unit: &HirUnit,
+    stmt_id: StmtId,
+    state: &ShellState,
+    depth: u8,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some((stmt, _)) = unit.stmt(stmt_id) else {
+        return false;
+    };
+    let pure_w = |w| crate::vm::word_is_pure_no_side_effect(unit, w);
+    match stmt {
+        Stmt::Empty => true,
+        Stmt::Simple(sc) => {
+            let assigns_ok = sc.assigns.iter().all(|a| {
+                matches!(a.target, AssignTarget::Var(_))
+                    && match &a.rhs {
+                        AssignRhs::Scalar(w) => pure_w(*w),
+                        AssignRhs::Array(items) => items.iter().all(|it| match it {
+                            ArrayInitItem::Value(w) => pure_w(*w),
+                            ArrayInitItem::Keyed { key, value, .. } => {
+                                pure_w(*key) && pure_w(*value)
+                            }
+                        }),
+                    }
+            });
+            let redirs_ok = sc.redirs.is_empty()
+                || ((sc.redirs.len() == 1 || !state.policy.multios)
+                    && sc.redirs.iter().all(|&rid| {
+                        unit.redir(rid).is_some_and(|(r, _)| match &r.kind {
+                            RedirKind::Close => true,
+                            RedirKind::File { target, .. }
+                            | RedirKind::Dup {
+                                target,
+                                move_fd: false,
+                            } => pure_w(*target),
+                            _ => false,
+                        })
+                    }));
+            if !redirs_ok || !assigns_ok {
+                return false;
+            }
+            if sc.args.is_empty() {
+                return true;
+            }
+            if !sc.args.iter().all(|&w| pure_w(w)) {
+                return false;
+            }
+            let Some((cmd, idx, _)) = pure_builtin_head(unit, &sc.args, state) else {
+                return false;
+            };
+            matches!(
+                cmd,
+                b":" | b"true"
+                    | b"false"
+                    | b"type"
+                    | b"whence"
+                    | b"which"
+                    | b"test"
+                    | b"["
+                    | b"setopt"
+                    | b"unsetopt"
+                    | b"typeset"
+                    | b"local"
+                    | b"export"
+                    | b"unset"
+                    | b"set"
+                    | b"shift"
+            ) || (cmd == b"let" && state.math_funcs.is_empty())
+                || (cmd == b"command"
+                    && sc
+                        .args
+                        .get(idx + 1)
+                        .and_then(|&w| static_literal_bytes(unit, w))
+                        .is_some_and(|f| matches!(f, b"-v" | b"-V")))
+        }
+        Stmt::ArithCmd { expr, redirs } => {
+            redirs.is_empty()
+                && state.math_funcs.is_empty()
+                && crate::arith::arith_is_pure(unit, *expr)
+        }
+        Stmt::CondCmd { expr, redirs } => redirs.is_empty() && cond_is_pure(unit, *expr),
+        Stmt::Flow(
+            FlowControl::Exit(w)
+            | FlowControl::Return(w)
+            | FlowControl::Break(w)
+            | FlowControl::Continue(w),
+        ) => w.is_none_or(pure_w),
+        Stmt::List { first, op, second } => {
+            matches!(op, ListOp::Seq | ListOp::And | ListOp::Or)
+                && is_inproc_pure_subshell(unit, *first, state, depth + 1)
+                && is_inproc_pure_subshell(unit, *second, state, depth + 1)
+        }
+        Stmt::Pipeline {
+            stages,
+            timed: false,
+            ..
+        } => stages.len() == 1 && is_inproc_pure_subshell(unit, stages[0], state, depth + 1),
+        Stmt::Block { body, redirs, .. } | Stmt::Subshell { body, redirs, .. } => {
+            redirs.is_empty() && is_inproc_pure_subshell(unit, *body, state, depth + 1)
+        }
+        Stmt::If {
+            branches,
+            else_body,
+            redirs,
+        } => {
+            redirs.is_empty()
+                && branches.iter().all(|&(cond, body)| {
+                    is_inproc_pure_subshell(unit, cond, state, depth + 1)
+                        && is_inproc_pure_subshell(unit, body, state, depth + 1)
+                })
+                && else_body.is_none_or(|eb| is_inproc_pure_subshell(unit, eb, state, depth + 1))
+        }
+        _ => false,
     }
 }
 
@@ -221,10 +414,21 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     match op {
         b"==" | b"=" | b"!=" => {
             let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
+            let pb = pat_bytes.as_bytes();
+            if !ctx.state.policy.glob_nocase
+                && !pb.iter().any(|&c| {
+                    matches!(
+                        c,
+                        b'*' | b'?' | b'[' | b'\\' | b'(' | b'~' | b'^' | b'#' | b'<' | b'|'
+                    )
+                })
+            {
+                let matched = lhs.as_bytes() == pb;
+                return Ok(if op == b"!=" { !matched } else { matched });
+            }
             if ctx.state.syntax.extended_glob
-                && pat_bytes.as_bytes().windows(4).any(|w| w == b"(#b)")
-                && let Some(matched) =
-                    try_match_glob_backrefs(ctx, lhs.as_bytes(), pat_bytes.as_bytes())?
+                && pb.windows(4).any(|w| w == b"(#b)")
+                && let Some(matched) = try_match_glob_backrefs(ctx, lhs.as_bytes(), pb)?
             {
                 return Ok(if op == b"!=" { !matched } else { matched });
             }
@@ -244,27 +448,33 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 sh_glob: ctx.state.syntax.sh_glob,
                 disabled_mask,
             };
-            let env_ifs = ctx
-                .state
-                .interner
-                .lookup(b"IFS")
-                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-                .and_then(|slot| slot.value.as_ref())
-                .map(|v| v.to_scalar_bytes(b' '));
-            let env_wc = ctx
-                .state
-                .interner
-                .lookup(b"WORDCHARS")
-                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-                .and_then(|slot| slot.value.as_ref())
-                .map(|v| v.to_scalar_bytes(b' '));
+            let needs_char_class_env = pb.windows(2).any(|w| w == b"[:");
+            let env_ifs = needs_char_class_env
+                .then(|| {
+                    ctx.state
+                        .interner
+                        .lookup(b"IFS")
+                        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                        .and_then(|slot| slot.value.as_ref())
+                        .map(|v| v.to_scalar_bytes(b' '))
+                })
+                .flatten();
+            let env_wc = needs_char_class_env
+                .then(|| {
+                    ctx.state
+                        .interner
+                        .lookup(b"WORDCHARS")
+                        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                        .and_then(|slot| slot.value.as_ref())
+                        .map(|v| v.to_scalar_bytes(b' '))
+                })
+                .flatten();
             let def = PatternEnv::default();
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
             };
-            let pat =
-                osh_pattern::compile_pattern_bytes_full(pat_bytes.as_bytes(), opts, penv, flags);
+            let pat = osh_pattern::compile_pattern_bytes_full(pb, opts, penv, flags);
             let matched = pat.is_match(lhs.as_bytes());
             Ok(if op == b"!=" { !matched } else { matched })
         }

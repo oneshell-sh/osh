@@ -5,8 +5,10 @@ pub(crate) mod parse;
 mod str_eval;
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit};
-use osh_state::Value;
+use osh_hir::{
+    ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordId, WordPart,
+};
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
 pub use crate::arith::mathfunc::eval_math_func;
@@ -125,22 +127,20 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         id
     };
-    let expr = unit
+    let (expr, _) = unit
         .arith(id)
-        .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?
-        .0
-        .clone();
+        .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {id}")))?;
     let force_float = ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT);
 
     match expr {
         ArithExpr::Int(n) => Ok(if force_float {
-            ArithVal::Float(n as f64)
+            ArithVal::Float(*n as f64)
         } else {
-            ArithVal::Int(n)
+            ArithVal::Int(*n)
         }),
-        ArithExpr::Float(f) => Ok(ArithVal::Float(f)),
+        ArithExpr::Float(f) => Ok(ArithVal::Float(*f)),
         ArithExpr::Var(sym) => {
-            let v = read_var_arith(ctx, sym, 0)?;
+            let v = read_var_arith(ctx, *sym, 0)?;
             Ok(if force_float {
                 ArithVal::Float(v.to_float())
             } else {
@@ -148,7 +148,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         ArithExpr::Subscript { var, index } => {
-            let v = read_subscript_arith(ctx, unit, var, index)?;
+            let v = read_subscript_arith(ctx, unit, *var, *index)?;
             Ok(if force_float {
                 ArithVal::Float(v.to_float())
             } else {
@@ -156,11 +156,11 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         ArithExpr::Word(word_id) => {
-            let expanded = expand_word_scalar(ctx, unit, word_id)?;
+            let expanded = expand_word_scalar(ctx, unit, *word_id)?;
             coerce_scalar_to_arith(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::Dynamic(word_id) => {
-            let expanded = expand_word_scalar(ctx, unit, word_id)?;
+            let expanded = expand_word_scalar(ctx, unit, *word_id)?;
             str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::LeadingZeroInt(raw) => {
@@ -178,14 +178,14 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ArithVal::Int(val)
             })
         }
-        ArithExpr::CharCode(sym) => Ok(ArithVal::Int(read_char_code_var(ctx, sym))),
+        ArithExpr::CharCode(sym) => Ok(ArithVal::Int(read_char_code_var(ctx, *sym))),
         ArithExpr::Format {
             base,
             no_radix,
             sep_group,
             expr: inner,
         } => {
-            let v = eval_arith(ctx, unit, inner)?;
+            let v = eval_arith(ctx, unit, *inner)?;
             let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
             let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
             let group = sep_group.unwrap_or(0);
@@ -198,7 +198,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Ok(ArithVal::FormattedInt {
                     value: v.to_int(),
                     base: base.unwrap_or(10),
-                    no_radix,
+                    no_radix: *no_radix,
                     sep_group: group,
                     c_bases,
                     octal_zeroes,
@@ -213,35 +213,115 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             name,
             args,
             raw_args,
-        } => eval_math_call(ctx, unit, name, &args, raw_args.as_ref()),
-        ArithExpr::Unary { op, expr } => eval_unary(ctx, unit, op, expr),
-        ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, op, lhs, rhs),
+        } => eval_math_call(ctx, unit, *name, args, raw_args.as_ref()),
+        ArithExpr::Unary { op, expr } => eval_unary(ctx, unit, *op, *expr),
+        ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, *op, *lhs, *rhs),
         ArithExpr::Assign {
             op,
             target,
             index,
             value,
-        } => eval_assign(ctx, unit, op, target, index, value),
+        } => eval_assign(ctx, unit, *op, *target, *index, *value),
         ArithExpr::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            if eval_arith(ctx, unit, cond)?.is_truthy() {
-                eval_arith(ctx, unit, then_expr)
+            if eval_arith(ctx, unit, *cond)?.is_truthy() {
+                eval_arith(ctx, unit, *then_expr)
             } else {
-                eval_arith(ctx, unit, else_expr)
+                eval_arith(ctx, unit, *else_expr)
             }
         }
         ArithExpr::Comma { lhs, rhs } => {
-            let _ = eval_arith(ctx, unit, lhs)?;
-            eval_arith(ctx, unit, rhs)
+            let _ = eval_arith(ctx, unit, *lhs)?;
+            eval_arith(ctx, unit, *rhs)
         }
-        ArithExpr::PreInc { var, index } => eval_inc_dec(ctx, unit, var, index, 1, true),
-        ArithExpr::PreDec { var, index } => eval_inc_dec(ctx, unit, var, index, -1, true),
-        ArithExpr::PostInc { var, index } => eval_inc_dec(ctx, unit, var, index, 1, false),
-        ArithExpr::PostDec { var, index } => eval_inc_dec(ctx, unit, var, index, -1, false),
+        ArithExpr::PreInc { var, index } => eval_inc_dec(ctx, unit, *var, *index, 1, true),
+        ArithExpr::PreDec { var, index } => eval_inc_dec(ctx, unit, *var, *index, -1, true),
+        ArithExpr::PostInc { var, index } => eval_inc_dec(ctx, unit, *var, *index, 1, false),
+        ArithExpr::PostDec { var, index } => eval_inc_dec(ctx, unit, *var, *index, -1, false),
     }
+}
+
+/// Returns `true` when arithmetic expression `id` cannot invoke user functions or command substs.
+pub(crate) fn arith_is_pure(unit: &HirUnit, id: ArithId) -> bool {
+    arith_is_pure_rec(unit, id, 0)
+}
+
+fn arith_is_pure_rec(unit: &HirUnit, id: ArithId, depth: u8) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some((expr, _)) = unit.arith(id) else {
+        return false;
+    };
+    match expr {
+        ArithExpr::Int(_)
+        | ArithExpr::Float(_)
+        | ArithExpr::Var(_)
+        | ArithExpr::LeadingZeroInt(_)
+        | ArithExpr::CharCode(_)
+        | ArithExpr::Error(_) => true,
+        ArithExpr::Word(w) => crate::vm::word_is_pure_no_side_effect(unit, *w),
+        ArithExpr::Subscript { index, .. } => arith_is_pure_rec(unit, *index, depth + 1),
+        ArithExpr::Unary { expr, .. } | ArithExpr::Format { expr, .. } => {
+            arith_is_pure_rec(unit, *expr, depth + 1)
+        }
+        ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
+            arith_is_pure_rec(unit, *lhs, depth + 1) && arith_is_pure_rec(unit, *rhs, depth + 1)
+        }
+        ArithExpr::Assign { index, value, .. } => {
+            index.is_none_or(|i| arith_is_pure_rec(unit, i, depth + 1))
+                && arith_is_pure_rec(unit, *value, depth + 1)
+        }
+        ArithExpr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            arith_is_pure_rec(unit, *cond, depth + 1)
+                && arith_is_pure_rec(unit, *then_expr, depth + 1)
+                && arith_is_pure_rec(unit, *else_expr, depth + 1)
+        }
+        ArithExpr::PreInc { index, .. }
+        | ArithExpr::PreDec { index, .. }
+        | ArithExpr::PostInc { index, .. }
+        | ArithExpr::PostDec { index, .. } => {
+            index.is_none_or(|i| arith_is_pure_rec(unit, i, depth + 1))
+        }
+        ArithExpr::Call { .. } | ArithExpr::Dynamic(_) => false,
+    }
+}
+
+pub(crate) fn static_literal_bytes(unit: &HirUnit, wid: WordId) -> Option<&[u8]> {
+    match unit.word(wid)?.0.parts.as_slice() {
+        [WordPart::Literal { bytes, .. }] => Some(bytes.as_bytes()),
+        _ => None,
+    }
+}
+
+pub(crate) fn pure_builtin_head<'a>(
+    unit: &'a HirUnit,
+    args: &[WordId],
+    state: &ShellState,
+) -> Option<(&'a [u8], usize, bool)> {
+    let first = static_literal_bytes(unit, *args.first()?)?;
+    let (cmd, idx, forced) = if first == b"builtin" {
+        (static_literal_bytes(unit, *args.get(1)?)?, 1usize, true)
+    } else {
+        (first, 0usize, false)
+    };
+    if !forced
+        && (state.disabled_builtins.contains(cmd)
+            || state
+                .interner
+                .lookup(cmd)
+                .is_some_and(|s| state.functions.contains(s) || state.autoloads.contains(s)))
+    {
+        return None;
+    }
+    Some((cmd, idx, forced))
 }
 
 fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -616,4 +696,39 @@ fn int_pow_wrapping(mut base: i64, mut exp: u64) -> i64 {
         }
     }
     acc
+}
+
+pub(crate) fn builtin_may_mutate_export_flags(argv: &[SmallBytes]) -> bool {
+    let slice = if argv.first().map(SmallBytes::as_bytes) == Some(b"builtin") {
+        &argv[1..]
+    } else {
+        argv
+    };
+    let Some((cmd_sb, rest)) = slice.split_first() else {
+        return false;
+    };
+    let cmd = cmd_sb.as_bytes();
+    if cmd == b"export" {
+        return true;
+    }
+    if matches!(cmd, b"integer" | b"float") {
+        return rest.iter().any(|a| {
+            let b = a.as_bytes();
+            !b.contains(&b'=')
+                || (matches!(b.first(), Some(b'-' | b'+'))
+                    && b[1..].iter().any(|&c| matches!(c, b'x' | b'T')))
+        });
+    }
+    crate::vm::exec::is_zsh_decl_builtin(cmd)
+        && rest
+            .iter()
+            .map(SmallBytes::as_bytes)
+            .take_while(|&b| b != b"--")
+            .any(|b| {
+                b.len() >= 2
+                    && matches!(b[0], b'-' | b'+')
+                    && b[1..]
+                        .iter()
+                        .any(|&c| matches!(c, b'x' | b'i' | b'F' | b'E' | b'U' | b'T'))
+            })
 }

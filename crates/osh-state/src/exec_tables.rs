@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
 use osh_hir::{HirUnit, StmtId};
@@ -212,7 +213,7 @@ pub struct StickyEmulation {
 }
 
 /// Authoritative shell function definition storing HIR, optional lowered MIR, and hotness counter.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FunctionEntry {
     pub id: u64,
     pub name: Symbol,
@@ -224,7 +225,7 @@ pub struct FunctionEntry {
     /// Optional 1-based function header line in `hir.source` for function-relative `LINENO`.
     pub func_line_base: Option<u32>,
     pub mir: Option<Arc<MirFunction>>,
-    pub call_count: u32,
+    pub call_count: AtomicU32,
     pub defined_at: Span,
     pub source_text: Option<Arc<str>>,
     pub source_file: Option<SmallBytes>,
@@ -234,6 +235,59 @@ pub struct FunctionEntry {
     pub warn_nested_var: bool,
     /// Optional sticky emulation profile inherited from an enclosing `emulate <mode> -c`.
     pub sticky_emulation: Option<Box<StickyEmulation>>,
+}
+
+impl Clone for FunctionEntry {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            name: self.name,
+            dialect: self.dialect,
+            hir: Arc::clone(&self.hir),
+            root: self.root,
+            func_line_base: self.func_line_base,
+            mir: self.mir.clone(),
+            call_count: AtomicU32::new(self.call_count.load(Ordering::Relaxed)),
+            defined_at: self.defined_at,
+            source_text: self.source_text.clone(),
+            source_file: self.source_file.clone(),
+            source_line: self.source_line,
+            traced: self.traced,
+            trace_local: self.trace_local,
+            warn_nested_var: self.warn_nested_var,
+            sticky_emulation: self.sticky_emulation.clone(),
+        }
+    }
+}
+
+impl FunctionEntry {
+    /// Atomically increments the call counter (saturating) with zero `Arc::make_mut` cloning.
+    #[inline]
+    pub fn record_call(&self) -> u32 {
+        let mut cur = self.call_count.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(1);
+            if next == cur {
+                return cur;
+            }
+            match self.call_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Returns the current observed call count.
+    #[inline]
+    #[must_use]
+    pub fn call_count(&self) -> u32 {
+        self.call_count.load(Ordering::Relaxed)
+    }
 }
 
 /// Single authoritative function store with monotonic per-definition IDs.
@@ -289,6 +343,43 @@ impl FuncTable {
         defined_at: Span,
         source_text: Option<Arc<str>>,
     ) -> Arc<FunctionEntry> {
+        self.define_full(
+            name,
+            dialect,
+            hir,
+            root,
+            func_line_base,
+            defined_at,
+            source_text,
+            None,
+            0,
+            false,
+            false,
+            None,
+        )
+    }
+
+    /// Defines or redefines a shell function with full source/trace/sticky metadata in a single
+    /// map insertion (avoiding follow-up `Arc::make_mut` mutations).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fused function registration constructs FunctionEntry in one allocation"
+    )]
+    pub fn define_full(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        hir: Arc<HirUnit>,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_text: Option<Arc<str>>,
+        source_file: Option<SmallBytes>,
+        source_line: u32,
+        traced: bool,
+        trace_local: bool,
+        sticky_emulation: Option<Box<StickyEmulation>>,
+    ) -> Arc<FunctionEntry> {
         self.next_id = self.next_id.checked_add(1).expect("function id overflow");
         let entry = Arc::new(FunctionEntry {
             id: self.next_id,
@@ -298,15 +389,15 @@ impl FuncTable {
             root,
             func_line_base,
             mir: None,
-            call_count: 0,
+            call_count: AtomicU32::new(0),
             defined_at,
             source_text,
-            source_file: None,
-            source_line: 0,
-            traced: false,
-            trace_local: false,
+            source_file,
+            source_line,
+            traced,
+            trace_local,
             warn_nested_var: false,
-            sticky_emulation: None,
+            sticky_emulation,
         });
         self.entries.insert(name, Arc::clone(&entry));
         entry
@@ -342,12 +433,9 @@ impl FuncTable {
         self.entries.contains_key(&name)
     }
 
-    /// Increments the call counter for `name` (saturating) and returns the updated count.
-    pub fn record_call(&mut self, name: Symbol) -> Option<u32> {
-        let entry = self.entries.get_mut(&name)?;
-        let inner = Arc::make_mut(entry);
-        inner.call_count = inner.call_count.saturating_add(1);
-        Some(inner.call_count)
+    /// Increments the call counter for `name` (saturating) with zero `Arc::make_mut` cloning.
+    pub fn record_call(&self, name: Symbol) -> Option<u32> {
+        Some(self.entries.get(&name)?.record_call())
     }
 
     /// Records the source file and 1-based line where `name` was defined (`$functions_source`).

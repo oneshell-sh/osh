@@ -15,6 +15,7 @@ use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
 use crate::vm::exec::{child_reset_signals, pipe_above_stdio};
 use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
+use crate::vm::step::special::try_exec_subshell_inproc;
 
 /// Cohesive interactive foreground job-control coordinator (`setpgid`, `tcsetpgrp` handoff,
 /// `WUNTRACED` wait, guaranteed TTY reclaim, and stopped-job registration).
@@ -156,9 +157,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         let mut pipes = Vec::with_capacity(stages.len() - 1);
         for _ in 1..stages.len() {
-            let pair =
-                pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?;
-            pipes.push(pair);
+            pipes.push(
+                pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
+            );
         }
         let statuses = if let Some(sts) =
             try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
@@ -251,7 +252,9 @@ fn emit_timefmt_report<W: OsWorld, B: BuiltinDispatcher<W>>(
     let _ = write_all_fd(ctx.world, Fd::STDERR, &out);
 }
 
-fn unwrap_isolated_status(res: Result<ExitStatus, VmError>) -> Result<ExitStatus, VmError> {
+pub(crate) fn unwrap_isolated_status(
+    res: Result<ExitStatus, VmError>,
+) -> Result<ExitStatus, VmError> {
     match res {
         Ok(st)
         | Err(
@@ -432,12 +435,16 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(statuses)
 }
 
-/// Executes a `Stmt::Subshell` body via `fork_subshell` + `exit_subshell`, or logical fork on `MockWorld`.
+/// Executes a `Stmt::Subshell` body via pure in-process fast paths, `fork_subshell`, or logical fork.
 pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
+    unit: &Arc<HirUnit>,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
+    if let Some(st) = try_exec_subshell_inproc(ctx, unit, body)? {
+        ctx.state.last_status = st;
+        return Ok(st);
+    }
     let mut fg = FgJobControl::enter(ctx.state, ctx.world);
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
@@ -687,14 +694,12 @@ fn wait_pid_blocking<W: OsWorld>(
     pid: Pid,
     untraced: bool,
 ) -> (ExitStatus, Option<Signal>) {
+    let opts = WaitOpts {
+        nohang: false,
+        untraced,
+    };
     loop {
-        match world.wait_pid(
-            pid,
-            WaitOpts {
-                nohang: false,
-                untraced,
-            },
-        ) {
+        match world.wait_pid(pid, opts) {
             Ok(WaitStatus::Exited(st)) => return (st, None),
             Ok(WaitStatus::Signaled(sig)) => return (ExitStatus::from_signal(sig), None),
             Ok(WaitStatus::Stopped(sig)) => return (ExitStatus::from_signal(sig), Some(sig)),
@@ -711,8 +716,7 @@ pub(crate) fn wait_for_exit_status<W: OsWorld>(world: &mut W, pid: Pid) -> ExitS
 
 fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
     for &(r, w) in pipes {
-        let _ = world.close_fd(r);
-        let _ = world.close_fd(w);
+        let _ = (world.close_fd(r), world.close_fd(w));
     }
 }
 

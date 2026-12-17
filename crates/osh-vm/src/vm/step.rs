@@ -1,7 +1,7 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
 mod nullcmd;
-mod special;
+pub(crate) mod special;
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::coerce_scalar_to_arith;
+use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_bytes};
 use crate::bytecode::{BytecodeChunk, Op};
 use crate::cond::eval_cond_status;
 use crate::error::{ControlFlow, VmError};
@@ -24,9 +24,15 @@ use crate::vm::step::special::{
     exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, step_select_next,
     try_exec_special_simple_cmd,
 };
-use crate::vm::traps::check_err_action;
-use crate::vm::unwind::{cleanup_finished_frame, read_try_block_error, set_try_block_error};
-use crate::vm::{ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm};
+use crate::vm::traps::{self, check_err_action};
+use crate::vm::unwind::{
+    cleanup_finished_frame, drain_all_frames, read_try_block_error, set_try_block_error,
+    unwind_frames,
+};
+use crate::vm::{
+    ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
+    word_is_pure_no_side_effect,
+};
 
 impl ShellVm {
     #[expect(
@@ -54,13 +60,7 @@ impl ShellVm {
                 let redirs = &chunk.redir_lists[idx as usize];
                 self.push_proc_sub_scope();
                 let res = {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     apply_redirs(&mut ctx, unit, redirs)
                 };
                 let psubs = self.pop_proc_sub_scope();
@@ -101,13 +101,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecSimple(stmt_id) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
                     return check_err_action(state, world, host);
                 }
@@ -119,11 +113,9 @@ impl ShellVm {
                         saved_redirs,
                         has_temp_env,
                     } => {
-                        let func_name = entry.name;
-                        let func_dialect = entry.dialect;
+                        let (func_name, func_dialect) = (entry.name, entry.dialect);
                         let depth = frames.iter().filter(|f| f.is_function).count();
-                        let max_depth = effective_funcnest(state);
-                        if depth >= max_depth {
+                        if depth >= effective_funcnest(self, state) {
                             if has_temp_env {
                                 let _ = state.scopes.pop_frame();
                             }
@@ -131,8 +123,7 @@ impl ShellVm {
                             let name_s = state
                                 .interner
                                 .try_resolve(func_name)
-                                .map(|b| String::from_utf8_lossy(b).into_owned())
-                                .unwrap_or_else(|| "osh".to_owned());
+                                .map_or("osh".into(), |b| String::from_utf8_lossy(b));
                             let msg = format!(
                                 "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
                             );
@@ -148,28 +139,26 @@ impl ShellVm {
                         if is_empty_stmt(&entry.hir, entry.root) {
                             state.last_status = ExitStatus::SUCCESS;
                         }
-                        let prev_xtrace = state.hot_opt(osh_state::HotOptions::XTRACE);
-                        let prev_local = state.xtrace_local;
-                        let saved_xtrace = if entry.traced {
-                            let _ = state.set_zsh_option("xtrace", true);
-                            state.xtrace_local = entry.trace_local;
-                            Some((prev_xtrace, prev_local))
-                        } else if prev_local {
-                            let _ = state.set_zsh_option("xtrace", false);
-                            state.xtrace_local = false;
-                            Some((prev_xtrace, prev_local))
+                        let prev_xt = (
+                            state.hot_opt(osh_state::HotOptions::XTRACE),
+                            state.xtrace_local,
+                        );
+                        let saved_xtrace = if entry.traced || prev_xt.1 {
+                            let _ = state.set_zsh_option("xtrace", entry.traced);
+                            state.xtrace_local = entry.traced && entry.trace_local;
+                            Some(prev_xt)
                         } else {
                             None
                         };
-                        self.pipe_multio_in = false;
-                        self.pipe_multio_out = false;
-                        let caller_label = crate::vm::sticky::current_caller_label(state);
-                        let call_line = state.current_lineno;
+                        (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
                         let fn_last_arg = args.last().cloned().or_else(|| {
                             ((func_name.0 as usize) < state.interner.len())
                                 .then(|| state.interner.resolve_small(func_name).clone())
                         });
-                        state.call_trace.push((caller_label, call_line));
+                        state.call_trace.push((
+                            crate::vm::sticky::current_caller_label(state),
+                            state.current_lineno,
+                        ));
                         state
                             .eval_context
                             .push(osh_core::SmallBytes::from("shfunc"));
@@ -180,7 +169,7 @@ impl ShellVm {
                             entry.sticky_emulation.as_deref(),
                         );
                         if func_dialect == DialectId::Zsh
-                            && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
+                            && let Some(optind_sym) = self.lookup_optind_sym(&state.interner)
                         {
                             let _ = state.scopes.declare_local(
                                 optind_sym,
@@ -188,33 +177,22 @@ impl ShellVm {
                                 VarFlags::INTEGER,
                             );
                         }
-                        let prev_lineno = state.current_lineno;
                         let saved_source_file = entry
                             .source_file
                             .clone()
                             .map(|sf| state.current_source_file.replace(sf));
-                        let mut call_frame =
-                            CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
-                        call_frame.saved_xtrace = saved_xtrace;
-                        call_frame.saved_lineno = Some(prev_lineno);
-                        call_frame.saved_source_file = saved_source_file;
-                        call_frame.saved_underscore = fn_last_arg;
-                        call_frame.saved_sticky = saved_sticky;
-                        call_frame.pushed_eval_context = true;
-                        call_frame.pushed_call_trace = true;
-                        frames.push(call_frame);
+                        let mut cf = CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
+                        (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
+                            (saved_xtrace, Some(state.current_lineno), saved_source_file);
+                        (cf.saved_underscore, cf.saved_sticky) = (fn_last_arg, saved_sticky);
+                        (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
+                        frames.push(cf);
                         Ok(ControlFlow::Normal)
                     }
                 }
             }
             Op::ExecPipeline(stmt_id) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
                 check_err_action(state, world, host)
             }
@@ -223,70 +201,34 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecSubshell(body) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 let _ = exec_subshell(&mut ctx, unit, body)?;
                 check_err_action(state, world, host)
             }
             Op::ExecAsync { stmt, disown } => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 let _ = exec_async(&mut ctx, unit, stmt, disown)?;
                 Ok(ControlFlow::Normal)
             }
             Op::ExecCoproc(stmt_id) => {
                 if let Some((Stmt::Coproc { body, .. }, _)) = unit.stmt(stmt_id) {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *body)?;
                 }
                 Ok(ControlFlow::Normal)
             }
             Op::ExecArithCmd(arith_id) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 run_arith_op(&mut ctx, unit, arith_id, true)?;
                 check_err_action(state, world, host)
             }
             Op::ExecArithEval(arith_id) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 run_arith_op(&mut ctx, unit, arith_id, false)?;
                 Ok(ControlFlow::Normal)
             }
             Op::ExecCondCmd(cond_id) => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
                 state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
                 check_err_action(state, world, host)
@@ -353,12 +295,8 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::LoopMarkBody => {
-                if let Some(lp) = frames
-                    .last_mut()
-                    .expect("active frame")
-                    .loop_stack
-                    .last_mut()
-                {
+                let frame = frames.last_mut().expect("active frame");
+                if let Some(lp) = frame.loop_stack.last_mut() {
                     lp.ran_body = true;
                 }
                 Ok(ControlFlow::Normal)
@@ -382,26 +320,24 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ForInInit { stmt, .. } => {
-                let (items_opt, empty_body) = match unit.stmt(stmt).map(|(s, _)| s) {
-                    Some(Stmt::Loop(
-                        LoopStmt::ForIn { items, body, .. } | LoopStmt::Select { items, body, .. },
-                    )) => (
+                let (items_opt, empty_body, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
+                    Some(Stmt::Loop(LoopStmt::ForIn { items, body, .. })) => (
                         items.clone(),
                         matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
+                        false,
                     ),
-                    _ => (None, false),
+                    Some(Stmt::Loop(LoopStmt::Select { items, body, .. })) => (
+                        items.clone(),
+                        matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
+                        true,
+                    ),
+                    _ => (None, false, false),
                 };
                 let expanded = match items_opt {
                     None => state.scopes.positional_params().to_vec(),
                     Some(words) => {
                         let mut out = Vec::with_capacity(words.len());
-                        let mut ctx = ExecCtx {
-                            state,
-                            world,
-                            builtins,
-                            host,
-                            vm: self,
-                        };
+                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                         for w in words {
                             out.extend(expand_word_fields(&mut ctx, unit, w)?);
                         }
@@ -411,22 +347,19 @@ impl ShellVm {
                 if empty_body {
                     state.last_status = ExitStatus::SUCCESS;
                 }
-                let is_select = matches!(
-                    unit.stmt(stmt).map(|(s, _)| s),
-                    Some(Stmt::Loop(LoopStmt::Select { .. }))
-                );
                 let frame = frames.last_mut().expect("active frame");
-                if is_select {
-                    frame.iter_stack.push(IterState::Select {
+                let iter = if is_select {
+                    IterState::Select {
                         items: expanded,
                         printed_menu: false,
-                    });
+                    }
                 } else {
-                    frame.iter_stack.push(IterState::ForIn {
+                    IterState::ForIn {
                         items: expanded,
                         idx: 0,
-                    });
-                }
+                    }
+                };
+                frame.iter_stack.push(iter);
                 let new_depth = frame.iter_stack.len();
                 if let Some(lp) = frame.loop_stack.last_mut() {
                     lp.continue_iter_depth = new_depth;
@@ -445,13 +378,7 @@ impl ShellVm {
             }
             Op::RepeatInit { count_word } => {
                 let count_val = {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let raw = expand_word_scalar(&mut ctx, unit, count_word)?;
                     coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int()
                 };
@@ -466,37 +393,23 @@ impl ShellVm {
             }
             Op::RepeatNext { exit_pc } => {
                 let frame = frames.last_mut().expect("active frame");
-                let take = match frame.iter_stack.last_mut() {
-                    Some(IterState::Repeat { remaining }) if *remaining > 0 => {
-                        *remaining -= 1;
-                        true
-                    }
-                    _ => false,
-                };
-                if !take {
+                if let Some(IterState::Repeat { remaining }) = frame.iter_stack.last_mut()
+                    && *remaining > 0
+                {
+                    *remaining -= 1;
+                } else {
                     frame.pc = exit_pc as usize;
                 }
                 Ok(ControlFlow::Normal)
             }
             Op::CaseInit(scrutinee_word) => {
-                let scrutinee = {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
-                    expand_word_scalar(&mut ctx, unit, scrutinee_word)?
-                };
-                frames
-                    .last_mut()
-                    .expect("active frame")
-                    .case_stack
-                    .push(ActiveCase {
-                        scrutinee,
-                        matched: false,
-                    });
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                let scrutinee = expand_word_scalar(&mut ctx, unit, scrutinee_word)?;
+                let frame = frames.last_mut().expect("active frame");
+                frame.case_stack.push(ActiveCase {
+                    scrutinee,
+                    matched: false,
+                });
                 Ok(ControlFlow::Normal)
             }
             Op::CaseTestArm {
@@ -565,13 +478,7 @@ impl ShellVm {
             }
             Op::Flow(stmt_id) => self.op_flow(unit, stmt_id, state, world, builtins, host),
             Op::Safepoint => {
-                let mut ctx = ExecCtx {
-                    state,
-                    world,
-                    builtins,
-                    host,
-                    vm: self,
-                };
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 poll_signal_traps(&mut ctx)?;
                 Ok(ControlFlow::Normal)
             }
@@ -625,13 +532,7 @@ impl ShellVm {
         };
         let mut matched = false;
         {
-            let mut ctx = ExecCtx {
-                state,
-                world,
-                builtins,
-                host,
-                vm: self,
-            };
+            let mut ctx = ExecCtx::new(state, world, builtins, host, self);
             for pat_word in patterns {
                 let pat_bytes = expand_word_pattern(&mut ctx, unit, pat_word)?;
                 let pat = compile_pattern_bytes(pat_bytes.as_bytes(), opts);
@@ -667,13 +568,7 @@ impl ShellVm {
         let mut eval_opt_num = |w: Option<osh_hir::WordId>| -> Result<Option<i64>, VmError> {
             match w {
                 Some(wid) => {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     let raw = expand_word_scalar(&mut ctx, unit, wid)?;
                     Ok(Some(
                         coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int(),
@@ -706,22 +601,17 @@ impl ShellVm {
     }
 }
 
-fn effective_funcnest(state: &ShellState) -> usize {
-    if let Some(sym) = state.interner.lookup(b"FUNCNEST")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
-        && let Some(ref val) = slot.value
-    {
-        let s = val.to_scalar_bytes(b' ');
-        if let Ok(n) = std::str::from_utf8(s.as_bytes())
-            .unwrap_or("")
-            .trim()
-            .parse::<i64>()
-            && n >= 0
-        {
-            return n as usize;
-        }
-    }
-    state.max_call_depth as usize
+fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
+    vm.lookup_funcnest_sym(&state.interner)
+        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .and_then(|v| {
+            std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+        })
+        .filter(|&n| n >= 0)
+        .map_or(state.max_call_depth as usize, |n| n as usize)
 }
 
 fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
@@ -730,4 +620,129 @@ fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
         Some(Stmt::Block { body, redirs, .. }) if redirs.is_empty() => is_empty_stmt(unit, *body),
         _ => false,
     }
+}
+
+pub(super) fn unwind_or_drain<W: OsWorld>(
+    frames: &mut Vec<CallFrame>,
+    flow: ControlFlow,
+    err: Option<VmError>,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    if let Err(e) = unwind_frames(frames, flow, err, state, world, host) {
+        drain_all_frames(frames, state, world, host);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn handle_debug_after<W: OsWorld>(
+    frames: &mut Vec<CallFrame>,
+    chunk: &BytecodeChunk,
+    pc: u32,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<(), VmError> {
+    let Some(hook) = chunk.debug_after_at(pc) else {
+        return Ok(());
+    };
+    match traps::run_debug_trap(
+        state,
+        world,
+        host,
+        &chunk.unit,
+        hook.stmt,
+        hook.lineno,
+        false,
+    ) {
+        Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+            unwind_or_drain(frames, flow, None, state, world, host)
+        }
+        Ok(_) => Ok(()),
+        Err(err) => {
+            drain_all_frames(frames, state, world, host);
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn report_no_exec_bad_subst<W: OsWorld>(
+    unit: &osh_hir::HirUnit,
+    state: &mut ShellState,
+    world: &mut W,
+) {
+    for (word, _) in &unit.words {
+        for part in &word.parts {
+            if let osh_hir::WordPart::Param(p) = part
+                && let osh_hir::ParamOp::BadSubst(ref msg) = p.op
+            {
+                let line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, line.as_bytes());
+                state.last_status = ExitStatus::FAILURE;
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &osh_hir::HirUnit,
+    mut stmt_id: osh_hir::StmtId,
+) -> Result<Option<ExitStatus>, VmError> {
+    let sc = loop {
+        match unit.stmt(stmt_id).map(|(s, _)| s) {
+            Some(Stmt::Simple(sc)) => break sc,
+            Some(Stmt::Pipeline {
+                stages,
+                negated: false,
+                timed: false,
+                ..
+            }) if stages.len() == 1 => stmt_id = stages[0],
+            _ => return Ok(None),
+        }
+    };
+    if !sc.assigns.is_empty()
+        || !sc.redirs.is_empty()
+        || !sc
+            .args
+            .iter()
+            .all(|&w| word_is_pure_no_side_effect(unit, w))
+    {
+        return Ok(None);
+    }
+    let Some((cmd, arg_start, forced)) = pure_builtin_head(unit, &sc.args, ctx.state) else {
+        return Ok(None);
+    };
+    let is_cmd_v = cmd == b"command"
+        && sc
+            .args
+            .get(arg_start + 1)
+            .and_then(|&w| static_literal_bytes(unit, w))
+            .is_some_and(|f| matches!(f, b"-v" | b"-V"));
+    if !(is_cmd_v
+        || matches!(
+            cmd,
+            b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
+        ))
+        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.state.modules.is_builtin_enabled(cmd)
+        || (!forced && ctx.state.disabled_builtins.contains(cmd))
+    {
+        return Ok(None);
+    }
+    let res = special::with_subshell_vm_guard(ctx, true, |c| {
+        let mut args = Vec::with_capacity(sc.args.len().saturating_sub(arg_start + 1));
+        for &w in &sc.args[arg_start + 1..] {
+            args.extend(expand_word_fields(c, unit, w)?);
+        }
+        match cmd {
+            b":" | b"true" => Ok(ExitStatus::SUCCESS),
+            b"false" => Ok(ExitStatus::FAILURE),
+            _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
+        }
+    });
+    Ok(Some(special::finish_inproc_status(ctx.world, res)))
 }

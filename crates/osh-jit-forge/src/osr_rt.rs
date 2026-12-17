@@ -34,16 +34,43 @@ pub(super) const VAR_POOL_WIDTH: usize = 3;
 /// Shift count for indexing 16-byte [`FastSlice`] entries (`index << 4`).
 pub(crate) const FAST_SLICE_SHIFT: i64 = 4;
 
+/// Byte offset of `FastSlice::ptr` (`*const u8`) inside a 16-byte [`FastSlice`].
+pub(crate) const FAST_SLICE_PTR_OFFSET: i32 = std::mem::offset_of!(FastSlice, ptr) as i32;
+
 /// Byte offset of `FastSlice::len` (`u32`) inside a 16-byte [`FastSlice`].
 pub(crate) const FAST_SLICE_LEN_OFFSET: i32 = std::mem::offset_of!(FastSlice, len) as i32;
+
+/// Byte offset of `FastSlice::_pad` (`u32` root-origin tag) inside a 16-byte [`FastSlice`].
+pub(crate) const FAST_SLICE_PAD_OFFSET: i32 = std::mem::offset_of!(FastSlice, _pad) as i32;
+
+/// Root-origin tag bits packed into `FastSlice::_pad` so inline JIT `TrimFast` skips `origins`.
+const FAST_SLICE_TAG_MASK: u32 = 0xC000_0000;
+const FAST_SLICE_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+const FAST_SLICE_TAG_LITERAL: u32 = 0x4000_0000;
+const FAST_SLICE_TAG_INIT_VAR: u32 = 0x8000_0000;
+const FAST_SLICE_TAG_OWNED: u32 = u32::MAX;
+
+/// Byte stride and field offsets of [`FastPatEntry`] for inline JIT `TrimFast` ping-ponging.
+pub(crate) const FAST_PAT_SIZE: i64 = std::mem::size_of::<FastPatEntry>() as i64;
+pub(crate) const FAST_PAT_SLOT_A_OFFSET: i32 = std::mem::offset_of!(FastPatEntry, slot_a) as i32;
+pub(crate) const FAST_PAT_SLOT_B_OFFSET: i32 = std::mem::offset_of!(FastPatEntry, slot_b) as i32;
+pub(crate) const FAST_PAT_TOGGLE_OFFSET: i32 = std::mem::offset_of!(FastPatEntry, toggle) as i32;
 
 /// Byte offset of `OsrBridge::slices_ptr` inside `OsrBridge` (pointed to by `JitExecCtx::state_ptr`).
 pub(crate) const OSR_BRIDGE_SLICES_PTR_OFFSET: i32 =
     std::mem::offset_of!(OsrBridge<'static>, slices_ptr) as i32;
 
-const _: () = assert!(std::mem::size_of::<FastSlice>() == 16);
-const _: () = assert!(FAST_SLICE_LEN_OFFSET == 8);
-const _: () = assert!(OSR_BRIDGE_SLICES_PTR_OFFSET == 0);
+/// Byte offset of `OsrBridge::fast_pats_ptr` inside `OsrBridge`.
+pub(crate) const OSR_BRIDGE_FAST_PATS_PTR_OFFSET: i32 =
+    std::mem::offset_of!(OsrBridge<'static>, fast_pats_ptr) as i32;
+
+const _: () = {
+    assert!(std::mem::size_of::<FastSlice>() == 16);
+    assert!(FAST_SLICE_PTR_OFFSET == 0);
+    assert!(FAST_SLICE_LEN_OFFSET == 8);
+    assert!(FAST_SLICE_PAD_OFFSET == 12);
+    assert!(OSR_BRIDGE_SLICES_PTR_OFFSET == 0);
+};
 
 /// Outcome returned by [`invoke_osr`] and [`invoke_osr_ext`] after a native Forge OSR entry exits.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -147,6 +174,7 @@ pub(super) enum SliceOrigin {
 }
 
 #[derive(Copy, Clone)]
+#[repr(C)]
 pub(super) struct FastPatEntry {
     pub(super) lit_ptr: *const u8,
     pub(super) lit_len: usize,
@@ -156,13 +184,49 @@ pub(super) struct FastPatEntry {
 }
 
 impl FastPatEntry {
-    const EMPTY: Self = Self {
-        lit_ptr: ptr::dangling(),
-        lit_len: 0,
-        slot_a: 0,
-        slot_b: 0,
-        toggle: 0,
-    };
+    fn from_pattern(pat: &CompiledPattern, slot_a: usize, slot_b: usize) -> Self {
+        let (lit_ptr, lit_len) = match pat {
+            CompiledPattern::Literal(lit) => (lit.as_bytes().as_ptr(), lit.len()),
+            _ => (ptr::dangling(), 0),
+        };
+        Self {
+            lit_ptr,
+            lit_len,
+            slot_a,
+            slot_b,
+            toggle: 0,
+        }
+    }
+}
+
+fn validate_bytes_handles(local_slots: &[u64], indices: &[u16], total_slices: usize) -> bool {
+    indices.iter().all(|&lslot| {
+        local_slots
+            .get(lslot as usize)
+            .is_some_and(|&h| (h as usize) < total_slices)
+    })
+}
+
+fn fill_tagged_slices(
+    dst: &mut [FastSlice],
+    origins: &mut [SliceOrigin],
+    src: &[SmallBytes],
+    tag: u32,
+    mk_origin: fn(u32) -> SliceOrigin,
+) -> bool {
+    for (i, sb) in src.iter().enumerate() {
+        let b = sb.as_bytes();
+        let Ok(len) = u32::try_from(b.len()) else {
+            return false;
+        };
+        dst[i] = FastSlice {
+            ptr: b.as_ptr(),
+            len,
+            _pad: tag | (i as u32),
+        };
+        origins[i] = mk_origin(i as u32);
+    }
+    true
 }
 
 #[repr(C)]
@@ -213,7 +277,7 @@ impl OsrBridge<'_> {
             *self.slices_ptr.add(dst_idx) = FastSlice {
                 ptr: b.as_ptr(),
                 len,
-                _pad: 0,
+                _pad: FAST_SLICE_TAG_OWNED,
             };
         }
         self.origins[dst_idx] = SliceOrigin::Owned;
@@ -269,7 +333,7 @@ impl OsrBridge<'_> {
             *self.slices_ptr.add(dst_idx) = FastSlice {
                 ptr: src.ptr.add(start),
                 len: len_u32,
-                _pad: 0,
+                _pad: src._pad,
             };
         }
         self.origins[dst_idx] = self.origins[src_idx];
@@ -293,6 +357,20 @@ impl OsrBridge<'_> {
         let fs = unsafe { *self.slices_ptr.add(idx) };
         if fs.len == 0 {
             return SmallBytes::empty();
+        }
+        let tag = fs._pad & FAST_SLICE_TAG_MASK;
+        let payload = (fs._pad & FAST_SLICE_PAYLOAD_MASK) as usize;
+        if tag == FAST_SLICE_TAG_LITERAL {
+            return self
+                .literals
+                .get(payload)
+                .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs));
+        }
+        if tag == FAST_SLICE_TAG_INIT_VAR {
+            return self
+                .init_bytes
+                .get(payload)
+                .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs));
         }
         match self.origins[idx] {
             SliceOrigin::Empty => SmallBytes::empty(),
@@ -393,7 +471,11 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     else {
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     };
-    if u32::try_from(total_slices).is_err() || u32::try_from(env.arrays.len()).is_err() {
+    if u32::try_from(total_slices).is_err()
+        || u32::try_from(env.arrays.len()).is_err()
+        || lit_len > FAST_SLICE_PAYLOAD_MASK as usize
+        || var_len > FAST_SLICE_PAYLOAD_MASK as usize
+    {
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
     for &arr in env.arrays {
@@ -418,81 +500,55 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     let scratch_base = pool_base + var_len * VAR_POOL_WIDTH;
     let empty_slot_idx = scratch_base + SCRATCH_CAP;
 
-    for &lslot in env.bytes_var_local_slots {
-        let idx = lslot as usize;
-        let Some(&handle) = env.local_slots.get(idx) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        if (handle as usize) >= total_slices {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        }
-    }
-    for &lslot in entry.bytes_local_slots() {
-        let idx = lslot as usize;
-        let Some(&handle) = env.local_slots.get(idx) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        if (handle as usize) >= total_slices {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        }
+    if !validate_bytes_handles(env.local_slots, env.bytes_var_local_slots, total_slices)
+        || !validate_bytes_handles(env.local_slots, entry.bytes_local_slots(), total_slices)
+    {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
 
     let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
     let mut origins = vec![SliceOrigin::Empty; total_slices];
-    let mut owned_slots = vec![SmallBytes::empty(); total_slices];
+    let mut owned_slots = if env.assoc_maps.is_empty() {
+        Vec::new()
+    } else {
+        vec![SmallBytes::empty(); total_slices]
+    };
 
-    for (i, sb) in env.literals.iter().enumerate() {
-        let b = sb.as_bytes();
-        let Ok(len) = u32::try_from(b.len()) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        fast_slices[i] = FastSlice {
-            ptr: b.as_ptr(),
-            len,
-            _pad: 0,
-        };
-        origins[i] = SliceOrigin::Literal(i as u32);
+    if !fill_tagged_slices(
+        &mut fast_slices[..lit_len],
+        &mut origins[..lit_len],
+        env.literals,
+        FAST_SLICE_TAG_LITERAL,
+        SliceOrigin::Literal,
+    ) || !fill_tagged_slices(
+        &mut fast_slices[lit_len..lit_len + var_len],
+        &mut origins[lit_len..lit_len + var_len],
+        env.bytes_vars,
+        FAST_SLICE_TAG_INIT_VAR,
+        SliceOrigin::InitVar,
+    ) {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
 
-    for (v, sb) in env.bytes_vars.iter().enumerate() {
-        let slot_idx = lit_len + v;
-        let b = sb.as_bytes();
-        let Ok(len) = u32::try_from(b.len()) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        fast_slices[slot_idx] = FastSlice {
-            ptr: b.as_ptr(),
-            len,
-            _pad: 0,
-        };
-        origins[slot_idx] = SliceOrigin::InitVar(v as u32);
-    }
+    let mut fast_pats: Vec<FastPatEntry> = env
+        .patterns
+        .iter()
+        .enumerate()
+        .map(|(idx, pat)| {
+            let slot_a = pat_base + idx * 2;
+            FastPatEntry::from_pattern(&pat.pattern, slot_a, slot_a + 1)
+        })
+        .collect();
 
-    let mut fast_pats = vec![FastPatEntry::EMPTY; pat_len];
-    for (idx, (dst, pat)) in fast_pats.iter_mut().zip(env.patterns.iter()).enumerate() {
-        let slot_a = pat_base + idx * 2;
-        let slot_b = slot_a + 1;
-        let (lit_ptr, lit_len) = match &pat.pattern {
-            CompiledPattern::Literal(lit) => {
-                let b = lit.as_bytes();
-                (b.as_ptr(), b.len())
-            }
-            _ => (ptr::dangling(), 0),
-        };
-        *dst = FastPatEntry {
-            lit_ptr,
-            lit_len,
-            slot_a,
-            slot_b,
-            toggle: 0,
-        };
-    }
-
-    let mut slot_to_pool_base = vec![u32::MAX; env.local_slots.len()];
-    for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
-        let idx = lslot as usize;
-        slot_to_pool_base[idx] = (pool_base + v * VAR_POOL_WIDTH) as u32;
-    }
+    let slot_to_pool_base = if var_len == 0 {
+        Vec::new()
+    } else {
+        let mut tbl = vec![u32::MAX; env.local_slots.len()];
+        for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
+            tbl[lslot as usize] = (pool_base + v * VAR_POOL_WIDTH) as u32;
+        }
+        tbl
+    };
 
     let exit;
     let deopt_id;
@@ -540,13 +596,17 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
 
-        materialized = (0..var_len)
-            .map(|v| {
-                let lslot = env.bytes_var_local_slots[v] as usize;
-                let handle = env.local_slots[lslot] as usize;
-                bridge.materialize_slice(handle)
-            })
-            .collect();
+        materialized = if var_len == 0 {
+            Vec::new()
+        } else {
+            (0..var_len)
+                .map(|v| {
+                    let lslot = env.bytes_var_local_slots[v] as usize;
+                    let handle = env.local_slots[lslot] as usize;
+                    bridge.materialize_slice(handle)
+                })
+                .collect()
+        };
     }
 
     for (v, sb) in materialized.into_iter().enumerate() {
@@ -585,61 +645,39 @@ pub fn invoke_osr(
     };
     let empty_slot_idx = bytes_len + SCRATCH_CAP;
 
-    if entry.required_literals() > total_slices {
+    if entry.required_literals() > total_slices
+        || !validate_bytes_handles(local_slots, entry.bytes_local_slots(), total_slices)
+        || patterns
+            .iter()
+            .any(|p| p.slot_a >= bytes_len || p.slot_b >= bytes_len)
+        || bytes_len > FAST_SLICE_PAYLOAD_MASK as usize
+    {
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
-    for &lslot in entry.bytes_local_slots() {
-        let Some(&handle) = local_slots.get(lslot as usize) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        if (handle as usize) >= total_slices {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        }
-    }
-    for pat in patterns {
-        if pat.slot_a >= bytes_len || pat.slot_b >= bytes_len {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        }
-    }
-
     let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
     let mut origins = vec![SliceOrigin::Empty; total_slices];
     let mut owned_slots = vec![SmallBytes::empty(); total_slices];
 
-    for (idx, sb) in bytes_slots.iter().enumerate() {
-        let b = sb.as_bytes();
-        let Ok(len) = u32::try_from(b.len()) else {
-            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-        };
-        fast_slices[idx] = FastSlice {
-            ptr: b.as_ptr(),
-            len,
-            _pad: 0,
-        };
-        origins[idx] = SliceOrigin::InitVar(idx as u32);
+    if !fill_tagged_slices(
+        &mut fast_slices[..bytes_len],
+        &mut origins[..bytes_len],
+        bytes_slots,
+        FAST_SLICE_TAG_INIT_VAR,
+        SliceOrigin::InitVar,
+    ) {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
 
-    let mut fast_pats = vec![FastPatEntry::EMPTY; patterns.len()];
-    for (dst, pat) in fast_pats.iter_mut().zip(patterns.iter()) {
-        fast_slices[pat.slot_a] = FastSlice::EMPTY;
-        fast_slices[pat.slot_b] = FastSlice::EMPTY;
-        origins[pat.slot_a] = SliceOrigin::Empty;
-        origins[pat.slot_b] = SliceOrigin::Empty;
-        let (lit_ptr, lit_len) = match &pat.pattern {
-            CompiledPattern::Literal(lit) => {
-                let b = lit.as_bytes();
-                (b.as_ptr(), b.len())
-            }
-            _ => (ptr::dangling(), 0),
-        };
-        *dst = FastPatEntry {
-            lit_ptr,
-            lit_len,
-            slot_a: pat.slot_a,
-            slot_b: pat.slot_b,
-            toggle: 0,
-        };
-    }
+    let mut fast_pats: Vec<FastPatEntry> = patterns
+        .iter()
+        .map(|pat| {
+            fast_slices[pat.slot_a] = FastSlice::EMPTY;
+            fast_slices[pat.slot_b] = FastSlice::EMPTY;
+            origins[pat.slot_a] = SliceOrigin::Empty;
+            origins[pat.slot_b] = SliceOrigin::Empty;
+            FastPatEntry::from_pattern(&pat.pattern, pat.slot_a, pat.slot_b)
+        })
+        .collect();
 
     let exit;
     let deopt_id;
@@ -690,7 +728,9 @@ pub fn invoke_osr(
 
         for pat in patterns {
             for slot_idx in [pat.slot_a, pat.slot_b] {
-                if bridge.origins[slot_idx] != SliceOrigin::Empty {
+                // SAFETY: `slot_idx < bytes_len < slices_len` verified above.
+                let pad = unsafe { (*bridge.slices_ptr.add(slot_idx))._pad };
+                if bridge.origins[slot_idx] != SliceOrigin::Empty || pad != 0 {
                     materialized.push((slot_idx, bridge.materialize_slice(slot_idx)));
                 }
             }

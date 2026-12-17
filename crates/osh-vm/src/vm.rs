@@ -3,6 +3,9 @@
 pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
+pub(crate) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: osh_hir::WordId) -> bool {
+    cmd_subst_fast::word_is_pure_no_side_effect(unit, word_id)
+}
 mod coproc;
 pub(crate) mod exec;
 pub(crate) mod mod_autoload;
@@ -15,7 +18,7 @@ mod unwind;
 pub(crate) mod xtrace;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use osh_core::{ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol, SyntaxOptions};
@@ -33,7 +36,7 @@ use crate::redir::SavedFdFrame;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::resolve_command_path;
 use crate::vm::pipeline::{exec_cmd_subst, exec_proc_subst, sub_unit_for_stmt};
-use crate::vm::unwind::{cleanup_finished_frame, drain_all_frames, unwind_frames};
+use crate::vm::unwind::{cleanup_finished_frame, drain_all_frames};
 
 /// Execution context bundling mutable shell state, OS world, builtins, eval host, and VM.
 pub struct ExecCtx<'a, W: OsWorld, B: BuiltinDispatcher<W>> {
@@ -72,7 +75,6 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
     pub(crate) fn resolve_command_path(&mut self, cmd: &[u8]) -> Option<osh_core::NulFreeBytes> {
         resolve_command_path(self, cmd)
     }
-
     pub(crate) fn exec_cmd_subst(
         &mut self,
         unit: &HirUnit,
@@ -81,7 +83,6 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
     ) -> Result<SmallBytes, VmError> {
         exec_cmd_subst(self, unit, body, mode)
     }
-
     pub(crate) fn exec_proc_subst(
         &mut self,
         unit: &HirUnit,
@@ -90,7 +91,6 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
     ) -> Result<SmallBytes, VmError> {
         exec_proc_subst(self, unit, dir, body)
     }
-
     pub(crate) fn exec_substatement_in_current_shell(
         &mut self,
         unit: &HirUnit,
@@ -100,7 +100,6 @@ impl<'a, W: OsWorld, B: BuiltinDispatcher<W>> ExecCtx<'a, W, B> {
         self.vm
             .exec_hir_arc(self.state, self.world, self.builtins, self.host, sub)
     }
-
     pub(crate) fn exec_substatement_isolated(
         &mut self,
         unit: &HirUnit,
@@ -179,13 +178,18 @@ pub(crate) struct CallFrame {
 }
 
 impl CallFrame {
-    fn new_root(chunk: Arc<BytecodeChunk>) -> Self {
+    fn new_base(
+        chunk: Arc<BytecodeChunk>,
+        is_function: bool,
+        caller_redirs_on_return: Option<SavedFdFrame>,
+        caller_temp_env_on_return: bool,
+    ) -> Self {
         Self {
             chunk,
             pc: 0,
-            is_function: false,
-            caller_redirs_on_return: None,
-            caller_temp_env_on_return: false,
+            is_function,
+            caller_redirs_on_return,
+            caller_temp_env_on_return,
             saved_xtrace: None,
             saved_lineno: None,
             saved_source_file: None,
@@ -202,33 +206,32 @@ impl CallFrame {
         }
     }
 
+    fn new_root(chunk: Arc<BytecodeChunk>) -> Self {
+        Self::new_base(chunk, false, None, false)
+    }
+
     pub(super) fn new_function(
         chunk: Arc<BytecodeChunk>,
         caller_redirs: SavedFdFrame,
         has_temp_env: bool,
     ) -> Self {
-        Self {
-            chunk,
-            pc: 0,
-            is_function: true,
-            caller_redirs_on_return: Some(caller_redirs),
-            caller_temp_env_on_return: has_temp_env,
-            saved_xtrace: None,
-            saved_lineno: None,
-            saved_source_file: None,
-            saved_underscore: None,
-            saved_sticky: None,
-            pushed_eval_context: false,
-            pushed_call_trace: false,
-            saved_redirs: Vec::new(),
-            lexical_scopes: 0,
-            loop_stack: Vec::new(),
-            iter_stack: Vec::new(),
-            case_stack: Vec::new(),
-            always_stack: Vec::new(),
-        }
+        Self::new_base(chunk, true, Some(caller_redirs), has_temp_env)
     }
 }
+
+/// Shared compiled function-bytecode cache shared across top-level and nested `ShellVm`s.
+#[derive(Clone, Default, Debug)]
+pub struct SharedChunkCache(Arc<Mutex<FxHashMap<u64, Arc<BytecodeChunk>>>>);
+
+impl SharedChunkCache {
+    /// Creates an empty shared chunk cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+type SymCacheSlot = Option<(usize, usize, Option<Symbol>)>;
 
 /// Function pointer type for canonical frontend arithmetic string parsing.
 pub type ArithParserFn =
@@ -238,8 +241,9 @@ pub type ArithParserFn =
 pub struct ShellVm {
     jit: Option<Box<dyn JitBackend>>,
     pub(crate) jit_enabled: bool,
-    chunk_cache: FxHashMap<u64, Arc<BytecodeChunk>>,
+    chunk_cache: SharedChunkCache,
     last_func_chunk: Option<(u64, Arc<BytecodeChunk>)>,
+    reusable_frames: Vec<CallFrame>,
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
@@ -248,20 +252,23 @@ pub struct ShellVm {
     pub(crate) pipe_multio_in: bool,
     pub(crate) pipe_multio_out: bool,
     pub(crate) sym_underscore: Option<Symbol>,
+    sym_cache: [SymCacheSlot; 3],
+    pub(crate) last_line_scan: Option<(usize, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
     pub(crate) arith_parser: Option<ArithParserFn>,
     pub(crate) arith_str_depth: u8,
-    rng_state: u64,
+    pub(crate) rng_state: u64,
     start_instant: Instant,
 }
 
 impl fmt::Debug for ShellVm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cached_chunks = self.chunk_cache.0.lock().map_or(0, |m| m.len());
         f.debug_struct("ShellVm")
             .field("has_jit", &self.jit.is_some())
             .field("jit_enabled", &self.jit_enabled)
-            .field("cached_chunks", &self.chunk_cache.len())
+            .field("cached_chunks", &cached_chunks)
             .field("compiled_jit_entries", &self.compiled_jit.len())
             .field("osr_cache_entries", &self.osr_cache.len())
             .finish()
@@ -282,8 +289,9 @@ impl ShellVm {
         Self {
             jit,
             jit_enabled,
-            chunk_cache: FxHashMap::default(),
+            chunk_cache: SharedChunkCache::new(),
             last_func_chunk: None,
+            reusable_frames: Vec::new(),
             compiled_jit: FxHashMap::default(),
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
@@ -292,6 +300,8 @@ impl ShellVm {
             pipe_multio_in: false,
             pipe_multio_out: false,
             sym_underscore: None,
+            sym_cache: [None; 3],
+            last_line_scan: None,
             cmd_subst_ran: false,
             autoload_sticky: FxHashMap::default(),
             arith_parser: None,
@@ -301,8 +311,69 @@ impl ShellVm {
         }
     }
 
-    /// Creates a new `ShellVm` with lazy Forge JIT instantiation (zero startup overhead until
-    /// an OSR-eligible loop crosses [`crate::OSR_THRESHOLD`]).
+    /// Attaches a session-wide [`SharedChunkCache`] so nested VMs reuse compiled functions.
+    #[inline]
+    pub fn set_shared_chunk_cache(&mut self, cache: &SharedChunkCache) {
+        if !Arc::ptr_eq(&self.chunk_cache.0, &cache.0) {
+            self.chunk_cache = cache.clone();
+        }
+    }
+
+    #[inline]
+    fn lookup_sym_cached(
+        &mut self,
+        idx: usize,
+        interner: &Arc<Interner>,
+        name: &[u8],
+    ) -> Option<Symbol> {
+        let (ptr, len) = (Arc::as_ptr(interner) as usize, interner.len());
+        if let Some((c_ptr, c_len, sym)) = self.sym_cache[idx]
+            && c_ptr == ptr
+            && (sym.is_some() || c_len == len)
+        {
+            return sym;
+        }
+        let sym = interner.lookup(name);
+        self.sym_cache[idx] = Some((ptr, len, sym));
+        sym
+    }
+
+    #[inline]
+    pub(crate) fn lookup_funcnest_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
+        self.lookup_sym_cached(1, interner, b"FUNCNEST")
+    }
+
+    #[inline]
+    pub(crate) fn lookup_optind_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
+        self.lookup_sym_cached(2, interner, b"OPTIND")
+    }
+
+    /// Computes 1-based file line at `offset` in O(N) amortized forward passes across `unit`.
+    pub(crate) fn file_line_at_offset_cached(
+        &mut self,
+        unit: &Arc<HirUnit>,
+        offset: u32,
+    ) -> Option<u32> {
+        if unit.source_line_base == 0 {
+            return None;
+        }
+        let Some(src) = unit.source.as_ref().map(SmallBytes::as_bytes) else {
+            return Some(unit.source_line_base);
+        };
+        let end = (offset.saturating_sub(unit.source_byte_base) as usize).min(src.len());
+        let ptr = Arc::as_ptr(unit) as usize;
+        let line = match self.last_line_scan {
+            Some((c_ptr, prev_end, prev_line)) if c_ptr == ptr && end >= prev_end => prev_line
+                .saturating_add(src[prev_end..end].iter().filter(|&&b| b == b'\n').count() as u32),
+            _ => unit
+                .source_line_base
+                .saturating_add(src[..end].iter().filter(|&&b| b == b'\n').count() as u32),
+        };
+        self.last_line_scan = Some((ptr, end, line));
+        Some(line)
+    }
+
+    /// Creates a new `ShellVm` with lazy Forge JIT instantiation.
     #[must_use]
     pub fn new_lazy_jit(jit_enabled: bool) -> Self {
         let mut vm = Self::new(None);
@@ -310,7 +381,7 @@ impl ShellVm {
         vm
     }
 
-    /// Registers the canonical frontend arithmetic parser used for dynamic arithmetic strings.
+    /// Registers the canonical frontend arithmetic parser for dynamic arithmetic strings.
     #[inline]
     pub fn set_arith_parser(&mut self, parser: ArithParserFn) {
         self.arith_parser = Some(parser);
@@ -362,11 +433,10 @@ impl ShellVm {
         self.jit.as_deref_mut()
     }
 
-    /// Compiles and caches a Tier-2 native entry via the attached [`JitBackend`] for Phase 2 OSR.
+    /// Compiles and caches a Tier-2 native entry via the attached [`JitBackend`].
     ///
     /// # Errors
-    ///
-    /// Returns [`JitCompileError`] if JIT compilation fails, or `Ok(None)` if no JIT backend is attached.
+    /// Returns [`JitCompileError`] on JIT failure, or `Ok(None)` if no backend is attached.
     pub fn compile_mir_jit(
         &mut self,
         func_id: u64,
@@ -403,10 +473,9 @@ impl ShellVm {
     }
 
     pub(crate) fn record_proc_sub(&mut self, fd: Fd, pid: Pid) {
-        if let Some(top) = self.proc_sub_scopes.last_mut() {
-            top.push((fd, pid));
-        } else {
-            self.proc_sub_scopes.push(vec![(fd, pid)]);
+        match self.proc_sub_scopes.last_mut() {
+            Some(top) => top.push((fd, pid)),
+            None => self.proc_sub_scopes.push(vec![(fd, pid)]),
         }
     }
 
@@ -477,9 +546,12 @@ impl ShellVm {
         {
             return Ok(Arc::clone(chunk));
         }
-        if let Some(chunk) = self.chunk_cache.get(&func_id) {
-            self.last_func_chunk = Some((func_id, Arc::clone(chunk)));
-            return Ok(Arc::clone(chunk));
+        if let Ok(map) = self.chunk_cache.0.lock()
+            && let Some(chunk) = map.get(&func_id)
+        {
+            let hit = Arc::clone(chunk);
+            self.last_func_chunk = Some((func_id, Arc::clone(&hit)));
+            return Ok(hit);
         }
         let compiled = crate::bytecode::compile_hir_subroot(
             Arc::clone(&entry.hir),
@@ -487,7 +559,9 @@ impl ShellVm {
             entry.func_line_base,
             Some(func_id),
         )?;
-        self.chunk_cache.insert(func_id, Arc::clone(&compiled));
+        if let Ok(mut map) = self.chunk_cache.0.lock() {
+            map.insert(func_id, Arc::clone(&compiled));
+        }
         self.last_func_chunk = Some((func_id, Arc::clone(&compiled)));
         Ok(compiled)
     }
@@ -506,236 +580,161 @@ impl ShellVm {
         root_chunk: Arc<BytecodeChunk>,
     ) -> Result<ExitStatus, VmError> {
         if state.no_exec {
-            if let Some(msg) = find_first_bad_subst(&root_chunk.unit) {
-                let err_line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
-                let _ =
-                    crate::redir::write_all_fd(world, osh_core::Fd::STDERR, err_line.as_bytes());
-                state.last_status = ExitStatus::FAILURE;
-                return Ok(ExitStatus::FAILURE);
-            }
+            step::report_no_exec_bad_subst(&root_chunk.unit, state, world);
             return Ok(state.last_status);
         }
-        let pushed_base_eval_ctx = state.eval_context.is_empty();
-        if pushed_base_eval_ctx {
-            let base = if state.interactive || state.script_name.is_some() {
-                "toplevel"
-            } else {
-                "cmdarg"
-            };
-            state.eval_context.push(SmallBytes::from(base));
-        }
-        let mut frames: Vec<CallFrame> = Vec::with_capacity(16);
-        let mut cur_chunk = Arc::clone(&root_chunk);
-        let in_eval_no_lineno = state
-            .eval_context
-            .last()
-            .is_some_and(|tok| tok.as_bytes() == b"eval")
-            && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
-        let preserve_root_lineno = in_eval_no_lineno
-            || state.interner.lookup(b"ZSH_DEBUG_CMD").is_some_and(|sym| {
-                state
-                    .scopes
-                    .get(sym, state.policy.scope_mode)
-                    .is_some_and(|slot| slot.value.is_some())
-            });
-        let mut root_frame = CallFrame::new_root(root_chunk);
-        root_frame.pushed_eval_context = pushed_base_eval_ctx;
-        frames.push(root_frame);
-
-        loop {
-            if state.no_exec {
-                if let Some(msg) = find_first_bad_subst(&cur_chunk.unit) {
-                    let err_line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
-                    let _ = crate::redir::write_all_fd(
-                        world,
-                        osh_core::Fd::STDERR,
-                        err_line.as_bytes(),
-                    );
-                    state.last_status = ExitStatus::FAILURE;
-                }
-                drain_all_frames(&mut frames, state, world, host);
-                return Ok(state.last_status);
+        let mut frames = std::mem::take(&mut self.reusable_frames);
+        frames.clear();
+        let res = (|| -> Result<ExitStatus, VmError> {
+            let pushed_base_eval_ctx = state.eval_context.is_empty();
+            if pushed_base_eval_ctx {
+                let base = if state.interactive || state.script_name.is_some() {
+                    "toplevel"
+                } else {
+                    "cmdarg"
+                };
+                state.eval_context.push(SmallBytes::from(base));
             }
-            let Some(frame) = frames.last_mut() else {
-                return Ok(state.last_status);
-            };
-            if frame.pc >= frame.chunk.ops.len() {
-                let finished = frames.pop().expect("checked non-empty");
-                let was_fn = finished.is_function;
-                let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
-                if let Some(flow) = trap_flow {
-                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host) {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(err);
-                    }
-                } else if was_fn && !frames.is_empty() {
-                    let err_flow = traps::check_err_action(state, world, host)?;
-                    if !matches!(err_flow, ControlFlow::Normal)
-                        && let Err(err) =
-                            unwind_frames(&mut frames, err_flow, None, state, world, host)
-                    {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(err);
-                    }
-                    if traps::has_debug_trap(state)
-                        && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
-                    {
-                        let caller_pc = frames.last().expect("caller frame").pc as u32;
-                        let caller_chunk = Arc::clone(&frames.last().expect("caller frame").chunk);
-                        if let Some(hook) = caller_chunk.debug_after_at(caller_pc) {
-                            match traps::run_debug_trap(
-                                state,
-                                world,
-                                host,
-                                &caller_chunk.unit,
-                                hook.stmt,
-                                hook.lineno,
-                                false,
-                            ) {
-                                Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                                    if let Err(err) =
-                                        unwind_frames(&mut frames, flow, None, state, world, host)
-                                    {
-                                        drain_all_frames(&mut frames, state, world, host);
-                                        return Err(err);
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    drain_all_frames(&mut frames, state, world, host);
-                                    return Err(err);
-                                }
-                            }
+            let mut cur_chunk = Arc::clone(&root_chunk);
+            let in_eval_no_lineno = state
+                .eval_context
+                .last()
+                .is_some_and(|tok| tok.as_bytes() == b"eval")
+                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+            let preserve_root_lineno = in_eval_no_lineno
+                || self
+                    .lookup_sym_cached(0, &state.interner, b"ZSH_DEBUG_CMD")
+                    .is_some_and(|sym| {
+                        state
+                            .scopes
+                            .get(sym, state.policy.scope_mode)
+                            .is_some_and(|slot| slot.value.is_some())
+                    });
+            let mut root_frame = CallFrame::new_root(root_chunk);
+            root_frame.pushed_eval_context = pushed_base_eval_ctx;
+            frames.push(root_frame);
+
+            loop {
+                if state.no_exec {
+                    step::report_no_exec_bad_subst(&cur_chunk.unit, state, world);
+                    drain_all_frames(&mut frames, state, world, host);
+                    return Ok(state.last_status);
+                }
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(state.last_status);
+                };
+                if frame.pc >= frame.chunk.ops.len() {
+                    let finished = frames.pop().expect("checked non-empty");
+                    let was_fn = finished.is_function;
+                    let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                    if let Some(flow) = trap_flow {
+                        step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                    } else if was_fn && !frames.is_empty() {
+                        let err_flow = traps::check_err_action(state, world, host)?;
+                        if !matches!(err_flow, ControlFlow::Normal) {
+                            step::unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;
                         }
-                    }
-                }
-                continue;
-            }
-
-            let cur_pc = frame.pc;
-            let op = frame.chunk.ops[cur_pc];
-            let frame_is_fn = frame.is_function;
-            if !Arc::ptr_eq(&cur_chunk, &frame.chunk) {
-                cur_chunk = Arc::clone(&frame.chunk);
-            }
-            if (frame_is_fn || !preserve_root_lineno)
-                && let Some(&ln) = cur_chunk.pc_lines.get(cur_pc)
-                && ln != u32::MAX
-            {
-                state.current_lineno = ln;
-            }
-            if traps::has_debug_trap(state)
-                && state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
-                && let Some(hook) = cur_chunk.debug_before_at(cur_pc as u32)
-            {
-                match traps::run_debug_trap(
-                    state,
-                    world,
-                    host,
-                    &cur_chunk.unit,
-                    hook.stmt,
-                    hook.lineno,
-                    true,
-                ) {
-                    Ok(traps::DebugTrapOutcome::Continue) => {}
-                    Ok(traps::DebugTrapOutcome::Skip) => {
-                        frames.last_mut().expect("active frame").pc = hook.end_pc as usize;
-                        continue;
-                    }
-                    Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                        if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host)
+                        if traps::has_debug_trap(state)
+                            && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
                         {
-                            drain_all_frames(&mut frames, state, world, host);
-                            return Err(err);
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(err);
-                    }
-                }
-            }
-            let pre_depth = frames.len();
-            frames.last_mut().expect("active frame").pc = cur_pc + 1;
-
-            let step_res =
-                self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
-
-            match step_res {
-                Ok(ControlFlow::Normal) => {
-                    if frames.len() == pre_depth
-                        && traps::has_debug_trap(state)
-                        && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
-                        && let Some(active) = frames.last()
-                        && let Some(hook) = cur_chunk.debug_after_at(active.pc as u32)
-                    {
-                        match traps::run_debug_trap(
-                            state,
-                            world,
-                            host,
-                            &cur_chunk.unit,
-                            hook.stmt,
-                            hook.lineno,
-                            false,
-                        ) {
-                            Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                                if let Err(err) =
-                                    unwind_frames(&mut frames, flow, None, state, world, host)
-                                {
-                                    drain_all_frames(&mut frames, state, world, host);
-                                    return Err(err);
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                drain_all_frames(&mut frames, state, world, host);
-                                return Err(err);
-                            }
+                            let caller = frames.last().expect("caller frame");
+                            let (pc, chunk) = (caller.pc as u32, Arc::clone(&caller.chunk));
+                            step::handle_debug_after(&mut frames, &chunk, pc, state, world, host)?;
                         }
                     }
+                    continue;
                 }
-                Ok(flow) | Err(VmError::Control(flow)) => {
-                    if let Err(err) = unwind_frames(&mut frames, flow, None, state, world, host) {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(err);
-                    }
+
+                let (cur_pc, op, frame_is_fn) =
+                    (frame.pc, frame.chunk.ops[frame.pc], frame.is_function);
+                if !Arc::ptr_eq(&cur_chunk, &frame.chunk) {
+                    cur_chunk = Arc::clone(&frame.chunk);
                 }
-                Err(VmError::Exit(st)) => {
-                    if let Err(err) =
-                        unwind_frames(&mut frames, ControlFlow::Exit(st), None, state, world, host)
-                    {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(err);
-                    }
+                if (frame_is_fn || !preserve_root_lineno)
+                    && let Some(&ln) = cur_chunk.pc_lines.get(cur_pc)
+                    && ln != u32::MAX
+                {
+                    state.current_lineno = ln;
                 }
-                Err(err) => {
-                    if let Err(unhandled) = unwind_frames(
-                        &mut frames,
-                        ControlFlow::Normal,
-                        Some(err),
+                if traps::has_debug_trap(state)
+                    && state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
+                    && let Some(hook) = cur_chunk.debug_before_at(cur_pc as u32)
+                {
+                    match traps::run_debug_trap(
                         state,
                         world,
                         host,
+                        &cur_chunk.unit,
+                        hook.stmt,
+                        hook.lineno,
+                        true,
                     ) {
-                        drain_all_frames(&mut frames, state, world, host);
-                        return Err(unhandled);
+                        Ok(traps::DebugTrapOutcome::Continue) => {}
+                        Ok(traps::DebugTrapOutcome::Skip) => {
+                            frames.last_mut().expect("active frame").pc = hook.end_pc as usize;
+                            continue;
+                        }
+                        Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+                            step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                            continue;
+                        }
+                        Err(err) => {
+                            drain_all_frames(&mut frames, state, world, host);
+                            return Err(err);
+                        }
+                    }
+                }
+                let pre_depth = frames.len();
+                frames.last_mut().expect("active frame").pc = cur_pc + 1;
+
+                match self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host) {
+                    Ok(ControlFlow::Normal) => {
+                        if frames.len() == pre_depth
+                            && traps::has_debug_trap(state)
+                            && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
+                            && let Some(active) = frames.last()
+                        {
+                            let pc = active.pc as u32;
+                            step::handle_debug_after(
+                                &mut frames,
+                                &cur_chunk,
+                                pc,
+                                state,
+                                world,
+                                host,
+                            )?;
+                        }
+                    }
+                    Ok(flow) | Err(VmError::Control(flow)) => {
+                        step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                    }
+                    Err(VmError::Exit(st)) => {
+                        step::unwind_or_drain(
+                            &mut frames,
+                            ControlFlow::Exit(st),
+                            None,
+                            state,
+                            world,
+                            host,
+                        )?;
+                    }
+                    Err(err) => {
+                        step::unwind_or_drain(
+                            &mut frames,
+                            ControlFlow::Normal,
+                            Some(err),
+                            state,
+                            world,
+                            host,
+                        )?;
                     }
                 }
             }
+        })();
+        frames.clear();
+        if self.reusable_frames.capacity() < frames.capacity() {
+            self.reusable_frames = frames;
         }
+        res
     }
-}
-
-fn find_first_bad_subst(unit: &HirUnit) -> Option<&SmallBytes> {
-    for (word, _) in &unit.words {
-        for part in &word.parts {
-            if let osh_hir::WordPart::Param(p) = part
-                && let osh_hir::ParamOp::BadSubst(ref msg) = p.op
-            {
-                return Some(msg);
-            }
-        }
-    }
-    None
 }

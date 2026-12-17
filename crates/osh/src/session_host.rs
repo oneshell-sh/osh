@@ -11,6 +11,7 @@ use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
+use osh_vm::vm::SharedChunkCache;
 use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
 use crate::alias_snapshot::AliasSnapshot;
@@ -30,6 +31,7 @@ pub(crate) struct SessionHost {
     pub(crate) bc_cache: BytecodeDiskCache,
     pub(crate) next_source_id: u32,
     pub(crate) jit_enabled: bool,
+    pub(crate) shared_chunk_cache: SharedChunkCache,
     pub(crate) vm_pool: Vec<ShellVm>,
 }
 
@@ -41,6 +43,7 @@ impl SessionHost {
             bc_cache: BytecodeDiskCache::new(false),
             next_source_id: 0,
             jit_enabled: true,
+            shared_chunk_cache: SharedChunkCache::new(),
             vm_pool: Vec::new(),
         }
     }
@@ -55,9 +58,11 @@ impl SessionHost {
         let mut vm = self.vm_pool.pop().unwrap_or_else(|| {
             let mut v = ShellVm::new_lazy_jit(self.jit_enabled);
             v.set_arith_parser(osh_parse_zsh::parse_arith_str);
+            v.set_shared_chunk_cache(&self.shared_chunk_cache);
             v
         });
         vm.set_jit_enabled(self.jit_enabled);
+        vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         vm
     }
 
@@ -91,6 +96,7 @@ impl SessionHost {
         force_comments: bool,
         file_ctx: Option<FileCacheCtx<'_>>,
     ) -> Result<ExitStatus, VmError> {
+        vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let mut cursor = SourceCursor::new(source_id, source);
         let mut last_status = state.last_status;
@@ -304,6 +310,7 @@ impl SessionHost {
         source: &[u8],
         force_comments: bool,
     ) -> Result<ExitStatus, VmError> {
+        vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let mut syntax_opts = state.syntax;
         if force_comments {
@@ -397,6 +404,7 @@ impl SessionHost {
         source: &[u8],
         wrapped: bool,
     ) -> Result<ExitStatus, VmError> {
+        vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let syntax_opts = state.syntax;
         let init_alias_fp = self.current_alias_content_fp(state);

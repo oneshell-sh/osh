@@ -224,8 +224,17 @@ impl BytecodeDiskCache {
         interner: &mut Interner,
     ) -> Option<Vec<CachedChunk>> {
         let dir = self.dir_state.open_existing()?;
-        let file_name = format!("{key_hex}.oshbc");
-        let (mut file, len) = dir.open_trusted_file(&file_name, self.max_bytes).ok()??;
+        let mut name_buf = [0u8; 32];
+        let file_name_str: &str = if key_hex.len() + 6 <= name_buf.len() {
+            name_buf[..key_hex.len()].copy_from_slice(key_hex.as_bytes());
+            name_buf[key_hex.len()..key_hex.len() + 6].copy_from_slice(b".oshbc");
+            std::str::from_utf8(&name_buf[..key_hex.len() + 6]).ok()?
+        } else {
+            return None;
+        };
+        let (mut file, len) = dir
+            .open_trusted_file(file_name_str, self.max_bytes)
+            .ok()??;
         let max_bytes = usize::try_from(self.max_bytes).unwrap_or(usize::MAX);
         let size_hint = usize::try_from(len).unwrap_or(max_bytes);
         let snapshot = read_aligned_bundle(&mut file, size_hint, max_bytes).ok()??;
@@ -393,10 +402,17 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
     if src_path.is_empty() || src_path.ends_with(b".zwc") || src_path.contains(&0) {
         return None;
     }
-    let mut zwc = Vec::with_capacity(src_path.len() + 4);
-    zwc.extend_from_slice(src_path);
-    zwc.extend_from_slice(b".zwc");
-    let nfb = NulFreeBytes::new(zwc).ok()?;
+    let mut stack_buf = [0u8; 256];
+    let nfb = if src_path.len() + 4 <= stack_buf.len() {
+        stack_buf[..src_path.len()].copy_from_slice(src_path);
+        stack_buf[src_path.len()..src_path.len() + 4].copy_from_slice(b".zwc");
+        NulFreeBytes::new(&stack_buf[..src_path.len() + 4]).ok()?
+    } else {
+        let mut zwc = Vec::with_capacity(src_path.len() + 4);
+        zwc.extend_from_slice(src_path);
+        zwc.extend_from_slice(b".zwc");
+        NulFreeBytes::new(zwc).ok()?
+    };
     let zwc_meta = world.stat(&nfb).ok()?;
     if !zwc_meta.is_file {
         return None;
