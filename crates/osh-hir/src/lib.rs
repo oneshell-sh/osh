@@ -33,6 +33,7 @@
 //! );
 //! ```
 
+pub mod codec;
 pub mod ids;
 pub mod print;
 pub mod stmt;
@@ -41,6 +42,10 @@ pub mod word;
 pub mod zsh_text;
 mod zsh_text_helpers;
 
+pub use codec::{
+    CachedUnit, CachedUnitRef, CodecError, HIR_CACHE_MAGIC, HIR_CACHE_VERSION, decode_cached_units,
+    encode_cached_units, pack_syntax_options, unpack_syntax_options,
+};
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use print::format_hir;
 pub use stmt::{
