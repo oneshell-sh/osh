@@ -575,3 +575,52 @@ fn untrusted_cache_directory_permissions_and_symlinks_refuse_load_and_store() {
     assert!(final_meta.file_type().is_file());
     assert_eq!(final_meta.mode() & 0o777, 0o600);
 }
+
+#[test]
+fn pinned_dirfd_survives_cache_directory_rename_and_symlink_swap() {
+    let tmp = TempDir::new("dirfd-pin");
+    let cache_dir = tmp.path.join("bc-v1");
+    let moved_dir = tmp.path.join("bc-v1-moved");
+    let decoy_dir = tmp.path.join("decoy-target");
+    fs::create_dir(&decoy_dir).unwrap();
+    fs::set_permissions(&decoy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script1 = tmp.path.join("first.zsh");
+    let script2 = tmp.path.join("second.zsh");
+    fs::write(&script1, pad_to_cache_threshold("PIN_A=1\n", 2400)).unwrap();
+    fs::write(&script2, pad_to_cache_threshold("PIN_B=2\n", 2400)).unwrap();
+
+    let mut sess = ShellSession::new_fast(UnixWorld::new(), DialectId::Zsh, false);
+    sess.set_disk_cache_dir(cache_dir.clone());
+
+    // First run creates `cache_dir` (0o700), pins its `dirfd`, and writes `script1`'s `.oshbc`.
+    assert_eq!(
+        sess.run_file(script1.as_os_str().as_encoded_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(count_oshbc_files(&cache_dir), 1);
+
+    // Rename the original cache directory away and swap a symlink to `decoy_dir` at the old path.
+    fs::rename(&cache_dir, &moved_dir).unwrap();
+    symlink(&decoy_dir, &cache_dir).unwrap();
+
+    // Subsequent load and store in the same session remain pinned to `moved_dir`, never `decoy_dir`.
+    assert_eq!(
+        sess.run_file(script1.as_os_str().as_encoded_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        sess.run_file(script2.as_os_str().as_encoded_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        count_oshbc_files(&moved_dir),
+        2,
+        "pinned dirfd must continue writing to the original directory inode after path rename"
+    );
+    assert_eq!(
+        count_oshbc_files(&decoy_dir),
+        0,
+        "swapped symlink at original cache path must never receive cache artifacts"
+    );
+}

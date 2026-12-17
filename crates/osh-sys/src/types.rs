@@ -541,9 +541,7 @@ pub trait OsWorld {
 
     /// Atomically drains and returns only caught pending signals present in `mask`,
     /// leaving all other pending signal bits intact for later consumers.
-    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
-        SignalSet::from_raw(self.take_pending_signals().as_raw() & mask.as_raw())
-    }
+    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
 
     /// Returns a borrowed reference to the `AtomicU64` pending-signal bitmask for safe Forge JIT
     /// volatile safepoint loads (`MemFlags::VOLATILE`).
