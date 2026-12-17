@@ -261,16 +261,79 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
             String::from_utf8_lossy(&fn_name)
         )));
     }
+    if fn_name.as_slice() == b"rand48" {
+        let raw_arg = match raw_args {
+            Some(raw) => raw.as_bytes().to_vec(),
+            None if arg_ids.is_empty() => Vec::new(),
+            None if arg_ids.len() == 1 => match unit.arith(arg_ids[0]) {
+                Some((ArithExpr::Var(sym), _)) => {
+                    ctx.state.interner.try_resolve(*sym).unwrap_or(b"").to_vec()
+                }
+                _ => {
+                    return Err(VmError::Runtime("not an identifier: rand48".to_owned()));
+                }
+            },
+            None => {
+                return Err(VmError::Runtime(
+                    "wrong number of arguments: rand48".to_owned(),
+                ));
+            }
+        };
+        return eval_rand48(ctx, &raw_arg);
+    }
     let mut vals = Vec::with_capacity(arg_ids.len());
     for &aid in arg_ids {
         vals.push(eval_arith(ctx, unit, aid)?);
     }
-    if fn_name.as_slice() == b"rand48" {
-        let r = f64::from(ctx.vm.next_random()) / 32768.0
-            + f64::from(ctx.vm.next_random()) / (32768.0 * 32768.0);
-        return Ok(ArithVal::Float(r));
-    }
     eval_math_func(&fn_name, &vals)
+}
+
+/// Evaluates `zsh/mathfunc`'s `rand48([seed_var])` using the standard POSIX 48-bit LCG.
+pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw_arg: &[u8],
+) -> Result<ArithVal, VmError> {
+    let trimmed = parse::trim_ascii_whitespace(raw_arg);
+    if trimmed.is_empty() {
+        let (next, val) = mathfunc::step_rand48(ctx.state.rand48_seed);
+        ctx.state.rand48_seed = next;
+        return Ok(ArithVal::Float(val));
+    }
+    if !parse::is_valid_ident(trimmed) {
+        return Err(VmError::Runtime(format!(
+            "not an identifier: {}",
+            String::from_utf8_lossy(trimmed),
+        )));
+    }
+    let sym = ctx.state.intern(trimmed);
+    let mode = ctx.state.policy.scope_mode;
+    let initial_seed = ctx
+        .state
+        .scopes
+        .try_get(sym, mode)?
+        .and_then(|slot| slot.value.as_ref())
+        .and_then(|val| {
+            let scalar = val.to_scalar_bytes(b' ');
+            mathfunc::decode_rand48_seed(scalar.as_bytes())
+        });
+    let seed = match initial_seed {
+        Some(s) => s,
+        None => {
+            let (fresh, _) = mathfunc::step_rand48(ctx.state.rand48_seed);
+            ctx.state.rand48_seed = fresh;
+            fresh
+        }
+    };
+    let (next, val) = mathfunc::step_rand48(seed);
+    let encoded = mathfunc::encode_rand48_seed(next);
+    let policy = ctx.state.policy.clone();
+    ctx.state.scopes.set_var(
+        sym,
+        Value::Scalar(encoded),
+        osh_hir::AssignScope::Default,
+        &policy,
+    )?;
+    Ok(ArithVal::Float(val))
 }
 
 fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(

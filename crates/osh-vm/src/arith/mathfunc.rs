@@ -289,6 +289,50 @@ pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmErro
     }
 }
 
+/// Standard POSIX 48-bit linear congruential generator multiplier (`erand48`).
+const RAND48_MULT: u64 = 0x0005_DEEC_E66D;
+/// Standard POSIX 48-bit linear congruential generator addend (`erand48`).
+const RAND48_ADD: u64 = 0xB;
+/// 48-bit state mask (`2^48 - 1`).
+const RAND48_MASK: u64 = (1u64 << 48) - 1;
+/// Scale divisor `2^48` mapping 48-bit LCG state into `[0.0, 1.0)`.
+const RAND48_SCALE: f64 = (1u64 << 48) as f64;
+
+/// Advances a 48-bit POSIX `erand48` LCG state by one step, returning `(next_state, float)`.
+#[must_use]
+pub(crate) fn step_rand48(state: u64) -> (u64, f64) {
+    let next = state.wrapping_mul(RAND48_MULT).wrapping_add(RAND48_ADD) & RAND48_MASK;
+    (next, (next as f64) / RAND48_SCALE)
+}
+
+/// Decodes a Zsh 12-hex-digit `rand48` seed into a 48-bit `erand48` state.
+///
+/// Zsh stores `unsigned short xsubi[3]` in order `xsubi[0]`, `xsubi[1]`, `xsubi[2]`, where
+/// `xsubi[0]` holds bits `0..16`, `xsubi[1]` holds bits `16..32`, and `xsubi[2]` holds bits `32..48`.
+#[must_use]
+pub(crate) fn decode_rand48_seed(raw: &[u8]) -> Option<u64> {
+    if raw.len() != 12 {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let w0 = u16::from_str_radix(&s[0..4], 16).ok()?;
+    let w1 = u16::from_str_radix(&s[4..8], 16).ok()?;
+    let w2 = u16::from_str_radix(&s[8..12], 16).ok()?;
+    Some((u64::from(w2) << 32) | (u64::from(w1) << 16) | u64::from(w0))
+}
+
+/// Encodes a 48-bit `erand48` state as a 12-lowercase-hex-digit Zsh seed string.
+#[must_use]
+pub(crate) fn encode_rand48_seed(state: u64) -> SmallBytes {
+    let w0 = (state & 0xffff) as u16;
+    let w1 = ((state >> 16) & 0xffff) as u16;
+    let w2 = ((state >> 32) & 0xffff) as u16;
+    SmallBytes::from(format!("{w0:04x}{w1:04x}{w2:04x}"))
+}
+
 /// Abramowitz & Stegun 7.1.26 error function approximation (max error < 1.5e-7).
 fn erf_approx(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -529,4 +573,31 @@ pub(crate) fn format_var_float(f: f64, flags: osh_state::VarFlags) -> SmallBytes
         return SmallBytes::from(format!("{mant}e{sign}{exp_val:02}"));
     }
     SmallBytes::from(raw)
+}
+
+#[cfg(test)]
+mod rand48_tests {
+    use super::{decode_rand48_seed, encode_rand48_seed, step_rand48};
+
+    #[test]
+    fn rand48_matches_zsh_erand48_sequence() {
+        let s0 = decode_rand48_seed(b"f45677a6cbe4").expect("valid 12-hex seed");
+        let (s1, v1) = step_rand48(s0);
+        assert_eq!(encode_rand48_seed(s1).as_bytes(), b"4ca9c4e3ef40");
+        assert!((v1 - 0.934_582_047_932_654_1).abs() < 1e-12);
+
+        let (s2, v2) = step_rand48(s1);
+        assert_eq!(encode_rand48_seed(s2).as_bytes(), b"7a0045732cca");
+        assert!((v2 - 0.174_961_415_0).abs() < 1e-9);
+
+        let (s3, v3) = step_rand48(s2);
+        assert_eq!(encode_rand48_seed(s3).as_bytes(), b"f20bc9c658c5");
+        assert!((v3 - 0.346_768_008_3).abs() < 1e-9);
+
+        // Uppercase hex decodes identically.
+        assert_eq!(decode_rand48_seed(b"F45677A6CBE4"), Some(s0));
+        // Invalid lengths or non-hex digits return None.
+        assert_eq!(decode_rand48_seed(b"abc"), None);
+        assert_eq!(decode_rand48_seed(b"zzzzzzzzzzzz"), None);
+    }
 }

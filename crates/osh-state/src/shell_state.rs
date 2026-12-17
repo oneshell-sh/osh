@@ -98,6 +98,8 @@ pub struct ShellState {
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
     pub last_arith_val: (i64, bool, f64),
+    /// Per-session 48-bit POSIX `erand48` PRNG state for `zsh/mathfunc`'s `rand48()`.
+    pub rand48_seed: u64,
     /// Stack of Zsh `$ZSH_EVAL_CONTEXT` / `$zsh_eval_context` tokens (`toplevel`, `shfunc`, `eval`, ...).
     pub eval_context: Vec<SmallBytes>,
     /// Active Zsh coprocess pipe descriptors `(from_child_read, to_child_write)`.
@@ -176,6 +178,7 @@ impl ShellState {
             active_trap_fns: Vec::new(),
             math_funcs: FxHashMap::default(),
             last_arith_val: (0, false, 0.0),
+            rand48_seed: 0x1234_ABCD_330E,
             eval_context: Vec::new(),
             coproc_fds: None,
             call_trace: Vec::new(),

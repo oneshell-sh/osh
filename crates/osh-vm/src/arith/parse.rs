@@ -44,6 +44,12 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth < MAX_ARITH_DEREF_DEPTH
         && let Some((fn_name, arg_slice)) = split_math_call(trimmed)
     {
+        if fn_name == b"rand48" {
+            if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
+                return Err(VmError::Runtime("unknown function: rand48".to_owned()));
+            }
+            return crate::arith::eval_rand48(ctx, arg_slice);
+        }
         let mut evaluated_args = Vec::new();
         for arg_raw in split_top_level_commas(arg_slice) {
             let trimmed_arg = trim_ascii_whitespace(arg_raw);
@@ -549,7 +555,7 @@ fn strip_underscores(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     while let Some(&first) = bytes.first() {
         if first.is_ascii_whitespace() {
             bytes = &bytes[1..];
@@ -567,7 +573,7 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn is_valid_ident(bytes: &[u8]) -> bool {
+pub(super) fn is_valid_ident(bytes: &[u8]) -> bool {
     let Some(&first) = bytes.first() else {
         return false;
     };

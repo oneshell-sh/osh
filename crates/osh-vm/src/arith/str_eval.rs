@@ -405,6 +405,30 @@ impl<'a> StrArithParser<'a> {
             }
             let ident = &self.raw[start..self.pos];
             if self.eat(b"(") {
+                if ident == b"rand48" {
+                    let arg_start = self.pos;
+                    let mut paren_depth = 1usize;
+                    while self.pos < self.raw.len() && paren_depth > 0 {
+                        match self.raw[self.pos] {
+                            b'(' => paren_depth += 1,
+                            b')' => paren_depth -= 1,
+                            _ => {}
+                        }
+                        if paren_depth > 0 {
+                            self.pos += 1;
+                        }
+                    }
+                    if paren_depth != 0 {
+                        self.syntax_err = true;
+                        return Ok(ArithVal::Int(0));
+                    }
+                    let raw_arg = &self.raw[arg_start..self.pos];
+                    self.pos += 1;
+                    if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
+                        return Err(VmError::Runtime("unknown function: rand48".to_owned()));
+                    }
+                    return crate::arith::eval_rand48(ctx, raw_arg);
+                }
                 let mut args = Vec::new();
                 if self.peek() != Some(b')') {
                     loop {

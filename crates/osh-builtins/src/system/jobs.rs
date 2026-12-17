@@ -162,11 +162,34 @@ fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
         return match rest {
             "" | "+" | "%" => state.jobs.current(),
             "-" => state.jobs.previous(),
-            _ => rest
+            _ if rest.bytes().all(|b| b.is_ascii_digit()) => rest
                 .parse::<u32>()
                 .ok()
                 .map(JobId)
                 .filter(|&id| state.jobs.get(id).is_some()),
+            _ if let Some(needle) = rest.strip_prefix('?') => {
+                if needle.is_empty() {
+                    return None;
+                }
+                let nb = needle.as_bytes();
+                state
+                    .jobs
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry.command.as_bytes().windows(nb.len()).any(|w| w == nb)
+                    })
+                    .map(|(&id, _)| id)
+                    .last()
+            }
+            _ => {
+                let pb = rest.as_bytes();
+                state
+                    .jobs
+                    .iter()
+                    .filter(|(_, entry)| entry.command.as_bytes().starts_with(pb))
+                    .map(|(&id, _)| id)
+                    .last()
+            }
         };
     }
     parse_int_arg(raw)
@@ -181,6 +204,11 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let args = if args.first().is_some_and(|a| a.as_bytes() == b"--") {
+        &args[1..]
+    } else {
+        args
+    };
     if args.is_empty() {
         let pids: Vec<(JobId, Vec<Pid>)> = state
             .jobs
@@ -227,6 +255,15 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             state.jobs.remove(id);
         } else if let Some(pid_num) = parse_int_arg(raw).and_then(|n| i32::try_from(n).ok()) {
             let pid = Pid(pid_num);
+            if let Some((id, JobState::Done(st))) = state
+                .jobs
+                .find_by_pid(pid)
+                .map(|entry| (entry.id, entry.state))
+            {
+                last_status = st;
+                state.jobs.remove(id);
+                continue;
+            }
             match wait_one(world, pid) {
                 Some(st) => last_status = st,
                 None => {
@@ -396,4 +433,39 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     } else {
         ExitStatus(errors.min(255) as i32)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, Pgid, Pid, SmallBytes};
+    use osh_state::ShellState;
+
+    use super::resolve_jobs_spec;
+
+    #[test]
+    fn resolve_jobs_spec_handles_prefix_and_substring() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let id1 = state.jobs.insert(
+            Pgid(100),
+            vec![Pid(100)],
+            SmallBytes::from("sleep 10"),
+            true,
+        );
+        let id2 = state.jobs.insert(
+            Pgid(200),
+            vec![Pid(200)],
+            SmallBytes::from("echo hello world"),
+            true,
+        );
+
+        assert_eq!(resolve_jobs_spec(&state, b"%%"), Some(id2));
+        assert_eq!(resolve_jobs_spec(&state, b"%+"), Some(id2));
+        assert_eq!(resolve_jobs_spec(&state, b"%-"), Some(id1));
+        assert_eq!(resolve_jobs_spec(&state, b"%1"), Some(id1));
+        assert_eq!(resolve_jobs_spec(&state, b"%sl"), Some(id1));
+        assert_eq!(resolve_jobs_spec(&state, b"%?hello"), Some(id2));
+        assert_eq!(resolve_jobs_spec(&state, b"%?missing"), None);
+        assert_eq!(resolve_jobs_spec(&state, b"%?"), None);
+        assert_eq!(resolve_jobs_spec(&state, b"%foo"), None);
+    }
 }
