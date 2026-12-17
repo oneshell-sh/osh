@@ -349,6 +349,70 @@ mod tests {
         );
         assert_eq!(state.scopes.positional_params(), sb(&["c"]).as_slice());
 
+        // `typeset -gi X=` / `typeset -gF F=` / `typeset -gE E=` treat empty RHS as 0 without math error.
+        assert_eq!(
+            reg.run_builtin(
+                b"typeset",
+                &sb(&["-gi", "EMPTY_I=", "WS_I=  "]),
+                &mut state,
+                &mut world,
+                &mut host
+            )
+            .unwrap(),
+            ExitStatus::SUCCESS
+        );
+        assert_eq!(
+            reg.run_builtin(
+                b"typeset",
+                &sb(&["-gF", "EMPTY_F="]),
+                &mut state,
+                &mut world,
+                &mut host
+            )
+            .unwrap(),
+            ExitStatus::SUCCESS
+        );
+        assert_eq!(
+            reg.run_builtin(
+                b"typeset",
+                &sb(&["-gE", "EMPTY_E="]),
+                &mut state,
+                &mut world,
+                &mut host
+            )
+            .unwrap(),
+            ExitStatus::SUCCESS
+        );
+        assert!(world.stderr_bytes().is_empty());
+        assert!(host.evals.is_empty());
+        let sym_i = state.interner.lookup(b"EMPTY_I").unwrap();
+        assert_eq!(
+            state
+                .scopes
+                .get(sym_i, ScopeLookupMode::Dynamic)
+                .unwrap()
+                .value,
+            Some(Value::Integer(0))
+        );
+        let sym_f = state.interner.lookup(b"EMPTY_F").unwrap();
+        assert_eq!(
+            state
+                .scopes
+                .get(sym_f, ScopeLookupMode::Dynamic)
+                .unwrap()
+                .value,
+            Some(Value::Float(0.0))
+        );
+        let sym_e = state.interner.lookup(b"EMPTY_E").unwrap();
+        assert_eq!(
+            state
+                .scopes
+                .get(sym_e, ScopeLookupMode::Dynamic)
+                .unwrap()
+                .value,
+            Some(Value::Float(0.0))
+        );
+
         // `emulate -L sh` inside function frame restores options on pop.
         let fn_sym = state.intern_str("f");
         state.push_function_frame(fn_sym, DialectId::Zsh, Vec::new());

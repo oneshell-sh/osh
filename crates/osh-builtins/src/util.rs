@@ -527,6 +527,9 @@ pub(crate) fn eval_arith_int_arg<W: OsWorld>(
     if state.policy.dialect != osh_core::DialectId::Zsh {
         return Ok(None);
     }
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Some(0));
+    }
     let tmp_sym = state.intern(b"__osh_arith_arg__");
     let prev = state
         .scopes

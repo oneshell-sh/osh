@@ -447,7 +447,9 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     Value::DenseArray(vec![SmallBytes::from_slice(v)])
                 }
             } else if opts.add_flags.contains(VarFlags::INTEGER) {
-                let n = if let Some(simple) = parse_int_arg(v) {
+                let n = if v.iter().all(u8::is_ascii_whitespace) {
+                    0
+                } else if let Some(simple) = parse_int_arg(v) {
                     simple
                 } else {
                     eval_arith_int_arg(v, state, world, host)?
@@ -455,7 +457,12 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 };
                 Value::Integer(n)
             } else if opts.add_flags.contains(VarFlags::FLOAT) {
-                Value::Float(Value::Scalar(SmallBytes::from_slice(v)).to_float())
+                let f = if v.iter().all(u8::is_ascii_whitespace) {
+                    0.0
+                } else {
+                    Value::Scalar(SmallBytes::from_slice(v)).to_float()
+                };
+                Value::Float(f)
             } else {
                 Value::Scalar(SmallBytes::from_slice(v))
             }),
