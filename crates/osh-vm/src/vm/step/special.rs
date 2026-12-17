@@ -5,7 +5,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
-use osh_sys::{OsWorld, SignalSet, SpawnSpec};
+use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
 use smallvec::SmallVec;
 
 use crate::bytecode::compile_hir;
@@ -18,7 +18,7 @@ use crate::vm::exec::resolve_command_path;
 use crate::vm::pipeline::{sub_unit_for_stmt, wait_for_exit_status};
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
-fn is_literal_exec_word(unit: &HirUnit, wid: WordId) -> bool {
+fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
     let Some((word, _)) = unit.word(wid) else {
         return false;
     };
@@ -34,7 +34,34 @@ fn is_literal_exec_word(unit: &HirUnit, wid: WordId) -> bool {
             _ => return false,
         }
     }
-    buf.as_slice() == b"exec"
+    buf.as_slice() == expected
+}
+
+/// Closes exposed `/dev/fd/N` descriptors for permanent `exec` process substitutions and detaches
+/// their child PIDs without blocking, reaping any previously exited detached children via `WNOHANG`.
+fn detach_permanent_proc_subs<W: OsWorld>(
+    vm: &mut ShellVm,
+    world: &mut W,
+    psubs: Vec<(Fd, osh_core::Pid)>,
+) {
+    for (fd, pid) in psubs {
+        let _ = world.close_fd(fd);
+        vm.detached_proc_subs.push(pid);
+    }
+    if !vm.detached_proc_subs.is_empty() {
+        vm.detached_proc_subs.retain(|&pid| {
+            matches!(
+                world.wait_pid(
+                    pid,
+                    WaitOpts {
+                        nohang: true,
+                        untraced: false
+                    }
+                ),
+                Ok(WaitStatus::Running)
+            )
+        });
+    }
 }
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
@@ -58,11 +85,20 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
 
-    if !cmd
+    let is_exec = cmd
         .args
         .first()
-        .is_some_and(|&w| is_literal_exec_word(unit, w))
-    {
+        .is_some_and(|&w| is_literal_word(unit, w, b"exec"));
+    let is_builtin_exec = !is_exec
+        && cmd
+            .args
+            .first()
+            .is_some_and(|&w| is_literal_word(unit, w, b"builtin"))
+        && cmd
+            .args
+            .get(1)
+            .is_some_and(|&w| is_literal_word(unit, w, b"exec"));
+    if !is_exec && !is_builtin_exec {
         return Ok(None);
     }
 
@@ -70,14 +106,21 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     for &wid in &cmd.args {
         argv.extend(expand_word_fields(ctx, unit, wid)?);
     }
-    if argv.first().map(SmallBytes::as_bytes) != Some(b"exec") {
+    let exec_pos = if is_builtin_exec
+        && argv.first().map(SmallBytes::as_bytes) == Some(b"builtin")
+        && argv.get(1).map(SmallBytes::as_bytes) == Some(b"exec")
+    {
+        1usize
+    } else if argv.first().map(SmallBytes::as_bytes) == Some(b"exec") {
+        0usize
+    } else {
         return Ok(None);
-    }
+    };
 
     let mut clear_env = false;
     let mut login_dash = false;
     let mut argv0_override: Option<SmallBytes> = None;
-    let mut idx = 1usize;
+    let mut idx = exec_pos + 1;
     while idx < argv.len() {
         let arg = argv[idx].as_bytes();
         if arg == b"--" || arg == b"-" {
@@ -115,16 +158,24 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         idx += 1;
     }
 
+    ctx.vm.push_proc_sub_scope();
     let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
+            let psubs = ctx.vm.pop_proc_sub_scope();
+            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            return Err(err);
+        }
         Err(err) => {
+            let psubs = ctx.vm.pop_proc_sub_scope();
+            ShellVm::cleanup_proc_subs(ctx.world, psubs);
             let msg = format!("osh: {err}\n");
             let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
+    let psubs = ctx.vm.pop_proc_sub_scope();
 
     let rest = &argv[idx..];
     if rest.is_empty() {
@@ -141,8 +192,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         saved.commit_permanent(ctx.world);
+        detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
+    }
+    if !psubs.is_empty() {
+        detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
     }
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {

@@ -243,7 +243,8 @@ impl ZleEditor {
                         && self.isearch.is_none()
                         && !self.completion.is_active()
                         && self.buffer.postdisplay().is_empty()
-                        && self.last_widget.as_bytes() == b"self-insert";
+                        && (self.last_widget.as_bytes() == b"self-insert"
+                            || self.last_widget.as_bytes().ends_with(b"self-insert"));
                     if coalesce_redraw {
                         dirty_render = true;
                     } else {
