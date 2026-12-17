@@ -27,6 +27,12 @@ use crate::alias_snapshot::mix64;
 /// Tiny scripts and one-liners bypass disk caching with zero environment lookups or I/O.
 pub const MIN_CACHE_SOURCE_LEN: usize = 2048;
 
+/// Minimum `.oshbc` file size in bytes mapped via `mmap(2)` instead of `read(2)`.
+///
+/// Below one 4 KiB page, a direct heap read avoids `mmap`/`munmap` TLB teardown overhead.
+#[cfg(unix)]
+const MMAP_THRESHOLD_BYTES: u64 = 4096;
+
 /// Default maximum number of `.oshbc` artifacts retained in the cache directory.
 pub const DEFAULT_MAX_CACHE_FILES: usize = 128;
 
@@ -165,7 +171,19 @@ impl BytecodeDiskCache {
     ) -> Option<Vec<CachedChunk>> {
         let dir = self.resolve_dir()?;
         let path = dir.join(format!("{key_hex}.oshbc"));
-        let bytes = std::fs::read(&path).ok()?;
+        let mut file = std::fs::File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        #[cfg(unix)]
+        if len >= MMAP_THRESHOLD_BYTES
+            && let Ok(mapped) = osh_sys::MappedFile::from_file(&file)
+        {
+            let (_, chunks) =
+                decode_bytecode_bundle(&mapped, Some(expected_stamp), source, source_id, interner)
+                    .ok()?;
+            return Some(chunks);
+        }
+        let mut bytes = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes).ok()?;
         let (_, chunks) =
             decode_bytecode_bundle(&bytes, Some(expected_stamp), source, source_id, interner)
                 .ok()?;

@@ -1,12 +1,7 @@
 use std::fmt;
 
-macro_rules! define_arena_id {
-    ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
-        $(#[$meta])*
-        #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
-        #[repr(transparent)]
-        pub struct $name(pub u32);
-
+macro_rules! impl_arena_id {
+    ($name:ident, $prefix:literal) => {
         impl $name {
             /// Returns the raw `u32` handle value.
             #[inline]
@@ -31,32 +26,97 @@ macro_rules! define_arena_id {
     };
 }
 
-define_arena_id!(
-    /// Arena handle into [`crate::HirUnit::stmts`].
-    StmtId,
-    "stmt"
-);
+/// Arena handle into [`crate::HirUnit::stmts`].
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+#[repr(transparent)]
+pub struct StmtId(pub u32);
+impl_arena_id!(StmtId, "stmt");
 
-define_arena_id!(
-    /// Arena handle into [`crate::HirUnit::words`].
-    WordId,
-    "word"
-);
+/// Arena handle into [`crate::HirUnit::words`].
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+#[repr(transparent)]
+pub struct WordId(pub u32);
+impl_arena_id!(WordId, "word");
 
-define_arena_id!(
-    /// Arena handle into [`crate::HirUnit::redirs`].
-    RedirId,
-    "redir"
-);
+/// Arena handle into [`crate::HirUnit::redirs`].
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+#[repr(transparent)]
+pub struct RedirId(pub u32);
+impl_arena_id!(RedirId, "redir");
 
-define_arena_id!(
-    /// Arena handle into [`crate::HirUnit::ariths`].
-    ArithId,
-    "arith"
-);
+/// Arena handle into [`crate::HirUnit::ariths`].
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+#[repr(transparent)]
+pub struct ArithId(pub u32);
+impl_arena_id!(ArithId, "arith");
 
-define_arena_id!(
-    /// Arena handle into [`crate::HirUnit::conds`].
-    CondId,
-    "cond"
-);
+/// Arena handle into [`crate::HirUnit::conds`].
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+#[repr(transparent)]
+pub struct CondId(pub u32);
+impl_arena_id!(CondId, "cond");

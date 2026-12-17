@@ -6,7 +6,10 @@ use smallvec::SmallVec;
 use crate::ids::{ArithId, CondId, StmtId, WordId};
 
 /// Structured shell word expression with zero private-use sentinel bytes.
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+#[derive(
+    Clone, Eq, PartialEq, Default, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Debug))]
 pub struct WordExpr {
     pub parts: SmallVec<[WordPart; 4]>,
     pub concat_override: Option<ConcatMode>,
@@ -35,13 +38,22 @@ impl WordExpr {
 }
 
 /// Atomic part inside a [`WordExpr`].
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    derive(Debug),
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(__D::Error: rkyv::rancor::Source),
+    bytecheck(bounds(__C: rkyv::validation::ArchiveContext)),
+)]
 pub enum WordPart {
     Literal {
         bytes: SmallBytes,
         quoted: bool,
     },
-    DoubleQuoted(Vec<WordPart>),
+    DoubleQuoted(#[rkyv(omit_bounds)] Vec<WordPart>),
     Tilde(TildePrefix),
     Brace(BraceExpr),
     Param(Box<ParamExpand>),
@@ -59,7 +71,8 @@ pub enum WordPart {
 }
 
 /// Tilde expansion prefix (`~`, `~user`, `~+`, `~-`, Zsh named dirs and dirstack).
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum TildePrefix {
     Home,
     User(SmallBytes),
@@ -70,7 +83,8 @@ pub enum TildePrefix {
 }
 
 /// Brace expansion expression (`{a,b}`, `{1..10..2}`, `{a..z}`).
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum BraceExpr {
     Alternation(SmallVec<[WordId; 4]>),
     IntSeq {
@@ -89,7 +103,10 @@ pub enum BraceExpr {
 }
 
 /// Syntax form of a command substitution.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum CmdSubstMode {
     /// `$(...)`
     DollarParen,
@@ -100,7 +117,10 @@ pub enum CmdSubstMode {
 }
 
 /// Direction of a process substitution.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ProcSubstDir {
     /// `<(...)` (FIFO / `/dev/fd` readable by parent).
     ReadFrom,
@@ -111,7 +131,8 @@ pub enum ProcSubstDir {
 }
 
 /// Structured filename/pattern glob operator.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum GlobPart {
     Star,
     GlobStar,
@@ -142,7 +163,10 @@ pub enum GlobPart {
 }
 
 /// Ksh / Bash / Zsh `KSH_GLOB` extended glob prefix.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ExtGlobKind {
     /// `?(pat|...)`
     ZeroOrOne,
@@ -157,7 +181,8 @@ pub enum ExtGlobKind {
 }
 
 /// Element inside a `[...]` bracket character class.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum CharClassItem {
     Byte(u8),
     Range(u8, u8),
@@ -165,7 +190,8 @@ pub enum CharClassItem {
 }
 
 /// Zsh trailing glob qualifier inside `*(...)`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum ZshGlobQualifier {
     PlainFile,
     Directory,
@@ -179,7 +205,8 @@ pub enum ZshGlobQualifier {
 }
 
 /// Full parameter expansion (`$x`, `${x}`, Zsh `${(f)${x}#foo}:t`, etc.).
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub struct ParamExpand {
     pub target: ParamTarget,
     pub subscript: Option<Subscript>,
@@ -215,17 +242,29 @@ impl ParamExpand {
 }
 
 /// Target of a parameter expansion.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    derive(Debug),
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(__D::Error: rkyv::rancor::Source),
+    bytecheck(bounds(__C: rkyv::validation::ArchiveContext)),
+)]
 pub enum ParamTarget {
     Named(Symbol),
     Positional(u32),
     Special(SpecialParam),
     /// Zsh nested parameter expansion (`${${(f)x}[1]}`).
-    Nested(Box<ParamExpand>),
+    Nested(#[rkyv(omit_bounds)] Box<ParamExpand>),
 }
 
 /// Single-character POSIX/Zsh special shell parameters.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum SpecialParam {
     /// `$@`
     AllAt,
@@ -248,7 +287,8 @@ pub enum SpecialParam {
 }
 
 /// Array or string subscript attached to a parameter expansion.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum Subscript {
     At,
     Star,
@@ -269,7 +309,10 @@ pub enum Subscript {
 }
 
 /// Fish-style 1-based index or `start..end` range selector.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum FishIndex {
     Single(ArithId),
     Range {
@@ -279,7 +322,8 @@ pub enum FishIndex {
 }
 
 /// Parameter expansion operator applied to the resolved value.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum ParamOp {
     None,
     Length,
@@ -322,7 +366,10 @@ pub enum ParamOp {
 }
 
 /// Which end of a string a trim operation strips (`#`/`##` vs `%`/`%%`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum TrimSide {
     Prefix,
     Suffix,
@@ -338,7 +385,10 @@ impl fmt::Display for TrimSide {
 }
 
 /// Anchor and repetition mode of `${var/pat/rep}`.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ReplaceMode {
     First,
     All,
@@ -348,7 +398,10 @@ pub enum ReplaceMode {
 }
 
 /// Case-modification operator (`^`, `^^`, `,`, `,,`, `~`, `~~`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum CaseMode {
     UpperFirst,
     UpperAll,
@@ -359,7 +412,8 @@ pub enum CaseMode {
 }
 
 /// Zsh parameter expansion flags inside `${(...)var}`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum ZshParamFlag {
     SplitLines,
     SplitOn(SmallBytes),
@@ -381,7 +435,16 @@ pub enum ZshParamFlag {
 }
 
 /// Zsh history-style trailing modifiers (`:h`, `:t`, `:r`, `:e`, `:s/.../.../`).
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    derive(Debug),
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(__D::Error: rkyv::rancor::Source),
+    bytecheck(bounds(__C: rkyv::validation::ArchiveContext)),
+)]
 pub enum ZshModifier {
     Head,
     HeadCount(u32),
@@ -398,6 +461,7 @@ pub enum ZshModifier {
     Unquote,
     Repeat {
         max: Option<u32>,
+        #[rkyv(omit_bounds)]
         inner: Box<ZshModifier>,
     },
     Substitute {
@@ -408,7 +472,8 @@ pub enum ZshModifier {
 }
 
 /// Shell arithmetic expression (`$((...))`, `((...))`, array subscripts).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum ArithExpr {
     Int(i64),
     Float(f64),
@@ -482,7 +547,10 @@ pub enum ArithExpr {
 }
 
 /// Unary arithmetic operator.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ArithUnaryOp {
     Plus,
     Neg,
@@ -491,7 +559,10 @@ pub enum ArithUnaryOp {
 }
 
 /// Binary arithmetic operator.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ArithBinOp {
     Add,
     Sub,
@@ -515,7 +586,10 @@ pub enum ArithBinOp {
 }
 
 /// Arithmetic assignment operator.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ArithAssignOp {
     Assign,
     AddAssign,
@@ -531,7 +605,8 @@ pub enum ArithAssignOp {
 }
 
 /// Conditional expression inside `[[ ... ]]`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum CondExpr {
     WordNonEmpty(WordId),
     Unary {

@@ -15,69 +15,48 @@ fn sp(s: u32, e: u32) -> Span {
 
 #[test]
 fn syntax_options_pack_round_trip() {
-    let dialects = [
+    let make = |dialect, alias_mode, v| SyntaxOptions {
+        dialect,
+        alias_mode,
+        extended_glob: v,
+        ksh_glob: v,
+        rc_quotes: v,
+        short_loops: v,
+        interactive_comments: v,
+        ignore_braces: v,
+        process_subst: v,
+        sh_glob: v,
+        posix_aliases: v,
+        posix_strings: v,
+        alias_func_def: v,
+        ignore_close_braces: v,
+        csh_junkie_loops: v,
+        csh_junkie_quotes: v,
+        short_repeat: v,
+        ksh_typeset: v,
+    };
+    for dialect in [
         DialectId::Zsh,
         DialectId::Posix,
         DialectId::Bash,
         DialectId::Fish,
-    ];
-    let aliases = [
-        AliasMode::Disabled,
-        AliasMode::CommandPosition,
-        AliasMode::GlobalAndSuffix,
-    ];
-    for &dialect in &dialects {
-        for &alias_mode in &aliases {
+    ] {
+        for alias_mode in [
+            AliasMode::Disabled,
+            AliasMode::CommandPosition,
+            AliasMode::GlobalAndSuffix,
+        ] {
             let mut opts = SyntaxOptions::for_dialect(dialect, false);
             opts.alias_mode = alias_mode;
-            let packed = pack_syntax_options(opts);
-            assert_eq!(unpack_syntax_options(packed), Ok(opts));
+            assert_eq!(unpack_syntax_options(pack_syntax_options(opts)), Ok(opts));
         }
     }
-    let all_true = SyntaxOptions {
-        dialect: DialectId::Zsh,
-        alias_mode: AliasMode::GlobalAndSuffix,
-        extended_glob: true,
-        ksh_glob: true,
-        rc_quotes: true,
-        short_loops: true,
-        interactive_comments: true,
-        ignore_braces: true,
-        process_subst: true,
-        sh_glob: true,
-        posix_aliases: true,
-        posix_strings: true,
-        alias_func_def: true,
-        ignore_close_braces: true,
-        csh_junkie_loops: true,
-        csh_junkie_quotes: true,
-        short_repeat: true,
-        ksh_typeset: true,
-    };
+    let all_true = make(DialectId::Zsh, AliasMode::GlobalAndSuffix, true);
+    let all_false = make(DialectId::Fish, AliasMode::Disabled, false);
     assert_eq!(
         unpack_syntax_options(pack_syntax_options(all_true)),
         Ok(all_true)
     );
-    let all_false = SyntaxOptions {
-        dialect: DialectId::Fish,
-        alias_mode: AliasMode::Disabled,
-        extended_glob: false,
-        ksh_glob: false,
-        rc_quotes: false,
-        short_loops: false,
-        interactive_comments: false,
-        ignore_braces: false,
-        process_subst: false,
-        sh_glob: false,
-        posix_aliases: false,
-        posix_strings: false,
-        alias_func_def: false,
-        ignore_close_braces: false,
-        csh_junkie_loops: false,
-        csh_junkie_quotes: false,
-        short_repeat: false,
-        ksh_typeset: false,
-    };
     assert_eq!(
         unpack_syntax_options(pack_syntax_options(all_false)),
         Ok(all_false)
@@ -576,19 +555,52 @@ fn round_trip_exhaustive_hir_and_symbol_remapping() {
     assert_eq!(verify_hir(&unit), Ok(()));
     let orig_sexpr = format_hir(&unit, &interner1);
 
-    let mut enc = HirEncoder::new();
-    enc.write_hir_unit(&unit);
-    let mut encoded = Vec::new();
-    enc.write_symbol_table_and_body(&mut encoded, &interner1);
+    fn round_trip_unit(
+        unit: &HirUnit,
+        src_interner: &Interner,
+        dst_interner: &mut Interner,
+        shared_source: &SmallBytes,
+        source_id: SourceId,
+        start: u32,
+        end: u32,
+    ) -> HirUnit {
+        let mut remapper = SymbolRemapper::new();
+        let (prepared, has_source) = remap_hir_unit_for_archive(unit, &mut remapper);
+        assert!(prepared.source.is_none());
+        let sym_table = remapper.into_table(src_interner);
+        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&prepared).unwrap();
+        let archived = rkyv::access::<ArchivedHirUnit, rkyv::rancor::Error>(&encoded).unwrap();
+        let mut out: HirUnit = rkyv::deserialize::<HirUnit, rkyv::rancor::Error>(archived).unwrap();
+        let local_syms: Vec<Symbol> = sym_table.iter().map(|b| dst_interner.intern(b)).collect();
+        finalize_decoded_hir_unit(
+            &mut out,
+            &local_syms,
+            source_id,
+            shared_source,
+            has_source,
+            start,
+            end,
+        )
+        .unwrap();
+        out
+    }
 
     // Decode into a fresh Interner with different pre-populated symbols so all Symbol IDs shift!
     let mut interner2 = Interner::new();
     interner2.intern_str("noise_0");
     interner2.intern_str("noise_1");
     interner2.intern_str("noise_2");
-    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(99), &mut interner2).unwrap();
-    let out = dec.read_hir_unit(source, 4, source.len() as u32).unwrap();
-    assert_eq!(dec.remaining(), 0);
+    let shared_source = SmallBytes::from_slice(source);
+    let out = round_trip_unit(
+        &unit,
+        &interner1,
+        &mut interner2,
+        &shared_source,
+        SourceId(99),
+        4,
+        source.len() as u32,
+    );
+
     assert_eq!(
         out.source.as_ref().map(SmallBytes::as_bytes),
         Some(&source[4..])
@@ -603,13 +615,16 @@ fn round_trip_exhaustive_hir_and_symbol_remapping() {
     assert_eq!(format_hir(&out, &interner2), orig_sexpr);
 
     // Re-encoding and decoding into the SAME interner2 yields exact struct equality.
-    let mut enc2 = HirEncoder::new();
-    enc2.write_hir_unit(&out);
-    let mut reencoded = Vec::new();
-    enc2.write_symbol_table_and_body(&mut reencoded, &interner2);
-    let mut dec2 = HirDecoder::from_symbol_table(&reencoded, SourceId(99), &mut interner2).unwrap();
-    let round2 = dec2.read_hir_unit(source, 4, source.len() as u32).unwrap();
-    assert_eq!(dec2.remaining(), 0);
+    let interner2_snapshot = interner2.clone();
+    let round2 = round_trip_unit(
+        &out,
+        &interner2_snapshot,
+        &mut interner2,
+        &shared_source,
+        SourceId(99),
+        4,
+        source.len() as u32,
+    );
     assert_eq!(round2, out);
 }
 
@@ -637,47 +652,52 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
     unit.source = Some(SmallBytes::from_slice(source));
     unit.set_root(root);
 
-    let mut enc = HirEncoder::new();
-    enc.write_hir_unit(&unit);
-    let mut encoded = Vec::new();
-    enc.write_symbol_table_and_body(&mut encoded, &interner);
+    let mut remapper = SymbolRemapper::new();
+    let (prepared, has_source) = remap_hir_unit_for_archive(&unit, &mut remapper);
+    let sym_table = remapper.into_table(&interner);
+    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&prepared).unwrap();
 
-    // 1. Truncation at every prefix length fails cleanly without panicking.
+    // 1. Truncation at every prefix length fails rkyv bytecheck cleanly without panicking.
     for cut in 0..encoded.len() {
-        let mut fresh = Interner::new();
-        let res = HirDecoder::from_symbol_table(&encoded[..cut], SourceId(0), &mut fresh)
-            .and_then(|mut d| d.read_hir_unit(source, 0, source.len() as u32));
-        assert!(res.is_err());
+        assert!(rkyv::access::<ArchivedHirUnit, rkyv::rancor::Error>(&encoded[..cut]).is_err());
     }
 
     // 2. Shorter source buffer than unit end_byte fails InvalidSourceRange.
+    let archived = rkyv::access::<ArchivedHirUnit, rkyv::rancor::Error>(&encoded).unwrap();
+    let mut decoded: HirUnit = rkyv::deserialize::<HirUnit, rkyv::rancor::Error>(archived).unwrap();
     let mut fresh = Interner::new();
-    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(0), &mut fresh).unwrap();
+    let local_syms: Vec<Symbol> = sym_table.iter().map(|b| fresh.intern(b)).collect();
+    let short_src = SmallBytes::from_slice(b"short");
     assert_eq!(
-        dec.read_hir_unit(b"short", 0, source.len() as u32),
+        finalize_decoded_hir_unit(
+            &mut decoded,
+            &local_syms,
+            SourceId(0),
+            &short_src,
+            has_source,
+            0,
+            source.len() as u32,
+        ),
         Err(CodecError::InvalidSourceRange)
     );
 
     // 3. Out-of-bounds local symbol ID fails InvalidSymbolId.
-    let mut bad_sym = Vec::new();
-    bad_sym.push(0); // sym_count = 0
-    // HirUnit: dialect=0, root=0, byte_base=0, line_base=0, func_line=None, has_source=false
-    bad_sym.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-    bad_sym.push(0); // arith_c_prec len = 0
-    bad_sym.push(1); // for_extra_vars len = 1
-    bad_sym.push(0); // stmt_id = 0
-    bad_sym.push(1); // syms len = 1
-    bad_sym.push(5); // local symbol id 5 (OOB since sym_count == 0)
-    let mut fresh2 = Interner::new();
-    let mut dec2 = HirDecoder::from_symbol_table(&bad_sym, SourceId(0), &mut fresh2).unwrap();
+    let mut bad_unit = prepared.clone();
+    let full_src = SmallBytes::from_slice(source);
     assert_eq!(
-        dec2.read_hir_unit(source, 0, 0),
+        finalize_decoded_hir_unit(&mut bad_unit, &[], SourceId(0), &full_src, false, 0, 0,),
         Err(CodecError::InvalidSymbolId)
     );
 }
 
+fn rkyv_roundtrip(unit: &HirUnit) -> HirUnit {
+    let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(unit).unwrap();
+    let archived = rkyv::access::<ArchivedHirUnit, rkyv::rancor::Error>(&encoded).unwrap();
+    rkyv::deserialize::<HirUnit, rkyv::rancor::Error>(archived).unwrap()
+}
+
 #[test]
-fn read_hir_unit_shared_slices_zero_copy_from_single_backing() {
+fn finalize_decoded_hir_unit_slices_zero_copy_from_single_backing() {
     let source = b"echo first_unit_line_one\necho second_unit_line_two_extra\n";
     let mut interner = Interner::new();
     let mut u1 = HirUnit::new(DialectId::Zsh);
@@ -693,19 +713,26 @@ fn read_hir_unit_shared_slices_zero_copy_from_single_backing() {
     u2.source = Some(SmallBytes::from_slice(&source[25..]));
     u2.set_root(r2);
 
-    let mut enc = HirEncoder::new();
-    enc.write_hir_unit(&u1);
-    enc.write_hir_unit(&u2);
-    let mut encoded = Vec::new();
-    enc.write_symbol_table_and_body(&mut encoded, &interner);
+    let mut remapper = SymbolRemapper::new();
+    let (p1, hs1) = remap_hir_unit_for_archive(&u1, &mut remapper);
+    let (p2, hs2) = remap_hir_unit_for_archive(&u2, &mut remapper);
+    let sym_table = remapper.into_table(&interner);
 
+    let mut d1 = rkyv_roundtrip(&p1);
+    let mut d2 = rkyv_roundtrip(&p2);
     let shared = SmallBytes::from_slice(source);
-    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(7), &mut interner).unwrap();
-    let d1 = dec.read_hir_unit_shared(&shared, 0, 25).unwrap();
-    let d2 = dec
-        .read_hir_unit_shared(&shared, 25, source.len() as u32)
-        .unwrap();
-    assert_eq!(dec.remaining(), 0);
+    let local_syms: Vec<Symbol> = sym_table.iter().map(|b| interner.intern(b)).collect();
+    finalize_decoded_hir_unit(&mut d1, &local_syms, SourceId(7), &shared, hs1, 0, 25).unwrap();
+    finalize_decoded_hir_unit(
+        &mut d2,
+        &local_syms,
+        SourceId(7),
+        &shared,
+        hs2,
+        25,
+        source.len() as u32,
+    )
+    .unwrap();
 
     let s1 = d1.source.as_ref().unwrap();
     let s2 = d2.source.as_ref().unwrap();
@@ -715,10 +742,9 @@ fn read_hir_unit_shared_slices_zero_copy_from_single_backing() {
     assert!(s2.shares_backing(&shared));
     assert!(s1.shares_backing(s2));
 
-    // Inverted or out-of-bounds range rejects cleanly.
-    let mut dec_bad = HirDecoder::from_symbol_table(&encoded, SourceId(7), &mut interner).unwrap();
+    let mut d_bad = p1;
     assert_eq!(
-        dec_bad.read_hir_unit_shared(&shared, 30, 20),
+        finalize_decoded_hir_unit(&mut d_bad, &local_syms, SourceId(7), &shared, true, 30, 20),
         Err(CodecError::InvalidSourceRange)
     );
 }

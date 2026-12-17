@@ -231,7 +231,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
         Err(BytecodeCodecError::ChecksumMismatch)
     );
 
-    // Trailing byte with recomputed checksum fails TrailingBytes.
+    // Trailing byte with recomputed checksum fails rkyv validation cleanly.
     let mut trailing = encoded.clone();
     trailing.push(0x00);
     let csum = fast_hash64(&trailing[16..]);
@@ -239,11 +239,44 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     assert_eq!(
         decode_bytecode_bundle(&trailing, None, source, SourceId(0), &mut Interner::new())
             .unwrap_err(),
-        BytecodeCodecError::TrailingBytes
+        BytecodeCodecError::InvalidArchive
     );
 
-    // Magic constant sanity.
+    // Aligned trailing zero block with recomputed checksum is rejected cleanly.
+    let mut trailing_zeros = encoded.clone();
+    trailing_zeros.extend_from_slice(&[0u8; 32]);
+    let csum_z = fast_hash64(&trailing_zeros[16..]);
+    trailing_zeros[8..16].copy_from_slice(&csum_z.to_le_bytes());
+    let trailing_err = decode_bytecode_bundle(
+        &trailing_zeros,
+        None,
+        source,
+        SourceId(0),
+        &mut Interner::new(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        trailing_err,
+        BytecodeCodecError::InvalidArchive | BytecodeCodecError::TrailingBytes
+    ));
+
+    // Unaligned input slice still decodes cleanly via aligned copy fallback.
+    let mut shifted = Vec::with_capacity(encoded.len() + 1);
+    shifted.push(0xAA);
+    shifted.extend_from_slice(&encoded);
+    let (_, shifted_chunks) = decode_bytecode_bundle(
+        &shifted[1..],
+        Some(stamp),
+        source,
+        SourceId(0),
+        &mut Interner::new(),
+    )
+    .unwrap();
+    assert_eq!(shifted_chunks.len(), 1);
+
+    // Magic and version constant sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
+    assert_eq!(BYTECODE_CACHE_VERSION, 2);
 }
 
 #[test]
@@ -309,4 +342,167 @@ fn decoded_bundle_shares_single_source_backing_across_chunks() {
     let (_, empty_decoded) =
         decode_bytecode_bundle(&empty_bytes, Some(stamp), source, SourceId(5), &mut fresh).unwrap();
     assert!(empty_decoded.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn mapped_file_decodes_bundle_zero_copy_aligned() {
+    let source = b"for x in a b; do (( 1 + 2 )); done\n";
+    let mut interner = Interner::new();
+    let sym = interner.intern_str("x");
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let sp = Span::new(SourceId(0), 0, source.len() as u32);
+    let mut args = smallvec![];
+    for i in 0..128 {
+        args.push(unit.alloc_word(WordExpr::literal(format!("arg_{i:03}_payload"), false), sp));
+    }
+    let root = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![],
+            args,
+            redirs: smallvec![],
+        }),
+        sp,
+    );
+    unit.for_extra_vars.push((root, smallvec![sym]));
+    unit.source = Some(SmallBytes::from_slice(source));
+    unit.set_root(root);
+
+    let compiled = compile_hir(Arc::new(unit)).unwrap();
+    let stamp = FileStamp {
+        size: source.len() as u64,
+        content_hash: fast_hash64(source),
+        ..FileStamp::default()
+    };
+    let entry = CachedChunkRef {
+        start_byte: 0,
+        end_byte: source.len() as u32,
+        syntax_opts: SyntaxOptions::default(),
+        alias_fingerprint: 0,
+        disabled_reswords_fp: 0,
+        chunk: &compiled,
+    };
+    let bytes = encode_bytecode_bundle(stamp, &[entry], &interner);
+    assert!(
+        bytes.len() >= 4096,
+        "bundle should exceed 4 KiB mmap threshold"
+    );
+
+    let path = std::env::temp_dir().join(format!("osh-vm-mmap-codec-{}.oshbc", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let mapped = osh_sys::MappedFile::open(&path).unwrap();
+    assert_eq!(mapped.as_ptr() as usize % 4096, 0);
+    assert_eq!(mapped[64..].as_ptr() as usize % 16, 0);
+
+    let mut fresh = Interner::new();
+    let (decoded_stamp, chunks) =
+        decode_bytecode_bundle(&mapped, Some(stamp), source, SourceId(11), &mut fresh).unwrap();
+    assert_eq!(decoded_stamp, stamp);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].chunk.unit.words.len(), 128);
+    drop(mapped);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
+    use osh_core::Fd;
+    use osh_hir::{WordExpr, WordPart};
+    use osh_sys::OsWorld;
+
+    use crate::traits::BuiltinDispatcher;
+
+    struct ZstatMockBuiltins {
+        calls: Vec<(u32, Vec<Vec<u8>>)>,
+    }
+    impl<W: OsWorld> BuiltinDispatcher<W> for ZstatMockBuiltins {
+        fn is_builtin(&self, name: &[u8], _dialect: DialectId) -> bool {
+            matches!(name, b"zstat" | b"stat")
+        }
+        fn is_special_builtin(&self, _name: &[u8], _dialect: DialectId) -> bool {
+            false
+        }
+        fn run_builtin(
+            &mut self,
+            name: &[u8],
+            args: &[SmallBytes],
+            state: &mut ShellState,
+            world: &mut W,
+            _host: &mut dyn crate::traits::EvalHost<W>,
+        ) -> Result<ExitStatus, crate::error::VmError> {
+            let mut rec = vec![name.to_vec()];
+            rec.extend(args.iter().map(|a| a.as_bytes().to_vec()));
+            self.calls.push((state.subshell_depth, rec));
+            let _ = world.write_fd(Fd::STDOUT, b"1700000000\n");
+            Ok(ExitStatus::SUCCESS)
+        }
+    }
+
+    let make_subst_unit = |argv: &[&str]| {
+        let mut unit = HirUnit::new(DialectId::Zsh);
+        let sp = Span::new(SourceId(0), 0, 1);
+        let mut words = smallvec![];
+        for arg in argv {
+            words.push(unit.alloc_word(WordExpr::literal(*arg, false), sp));
+        }
+        let body = unit.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns: smallvec![],
+                args: words,
+                redirs: smallvec![],
+            }),
+            sp,
+        );
+        let subst_word = unit.alloc_word(
+            WordExpr {
+                parts: smallvec![WordPart::CmdSubst {
+                    body,
+                    mode: osh_hir::CmdSubstMode::DollarParen,
+                }],
+                concat_override: None,
+            },
+            sp,
+        );
+        (unit, subst_word)
+    };
+
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    state.modules.load("zsh/stat");
+    let mut world = MockWorld::new();
+    let mut builtins = ZstatMockBuiltins { calls: Vec::new() };
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+
+    // 1. Pure `$(zstat -g -F %s +mtime /tmp/f)` runs in-process (subshell_level == 0, zero fork).
+    let (u1, w1) = make_subst_unit(&["zstat", "-g", "-F", "%s", "+mtime", "/tmp/f"]);
+    let mut ctx = crate::vm::ExecCtx {
+        state: &mut state,
+        world: &mut world,
+        builtins: &mut builtins,
+        host: &mut host,
+        vm: &mut vm,
+    };
+    let out = crate::expand::expand_word_scalar(&mut ctx, &u1, w1).unwrap();
+    assert_eq!(out.as_bytes(), b"1700000000");
+    assert_eq!(builtins.calls.len(), 1);
+    assert_eq!(
+        builtins.calls[0].0, 0,
+        "pure zstat must not fork a subshell"
+    );
+
+    // 2. Mutating `-H` / `-A` flags bypass pure capture and run inside an isolated subshell (level 1).
+    let (u2, w2) = make_subst_unit(&["zstat", "-H", "st", "/tmp/f"]);
+    let (u3, w3) = make_subst_unit(&["zstat", "-A", "arr", "+size", "/tmp/f"]);
+    let mut ctx = crate::vm::ExecCtx {
+        state: &mut state,
+        world: &mut world,
+        builtins: &mut builtins,
+        host: &mut host,
+        vm: &mut vm,
+    };
+    let _ = crate::expand::expand_word_scalar(&mut ctx, &u2, w2).unwrap();
+    let _ = crate::expand::expand_word_scalar(&mut ctx, &u3, w3).unwrap();
+    assert_eq!(builtins.calls.len(), 3);
+    assert_eq!(builtins.calls[1].0, 1, "zstat -H must isolate in subshell");
+    assert_eq!(builtins.calls[2].0, 1, "zstat -A must isolate in subshell");
 }

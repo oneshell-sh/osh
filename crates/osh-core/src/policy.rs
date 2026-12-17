@@ -1,5 +1,17 @@
 /// Shell dialect selected for parsing and semantic evaluation.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum DialectId {
     /// Primary target: Zsh 5.9+ semantics.
     #[default]
@@ -13,7 +25,10 @@ pub enum DialectId {
 }
 
 /// Lex-time alias expansion behavior.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum AliasMode {
     /// No lex-time alias expansion (Fish, or non-interactive Bash by default).
     Disabled,
@@ -24,7 +39,10 @@ pub enum AliasMode {
 }
 
 /// Parse-time grammar switches projected into `SyntaxView` between top-level commands.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub struct SyntaxOptions {
     pub dialect: DialectId,
     pub alias_mode: AliasMode,
@@ -172,7 +190,10 @@ pub enum ArrayBase {
 }
 
 /// How adjacent words combine with multi-element array expansions.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ConcatMode {
     /// Splice adjacent parts onto the first/last elements (Zsh default, POSIX, Bash).
     Splice,

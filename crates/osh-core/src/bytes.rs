@@ -482,6 +482,36 @@ impl From<Box<[u8]>> for SmallBytes {
     }
 }
 
+impl rkyv::Archive for SmallBytes {
+    type Archived = rkyv::vec::ArchivedVec<u8>;
+    type Resolver = rkyv::vec::VecResolver;
+
+    #[inline]
+    fn resolve(&self, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::vec::ArchivedVec::resolve_from_slice(self.as_bytes(), resolver, out);
+    }
+}
+
+impl<S> rkyv::Serialize<S> for SmallBytes
+where
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+{
+    #[inline]
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::vec::ArchivedVec::serialize_from_slice(self.as_bytes(), serializer)
+    }
+}
+
+impl<D> rkyv::Deserialize<SmallBytes, D> for rkyv::vec::ArchivedVec<u8>
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+{
+    #[inline]
+    fn deserialize(&self, _deserializer: &mut D) -> Result<SmallBytes, D::Error> {
+        Ok(SmallBytes::from_slice(self.as_slice()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +604,29 @@ mod tests {
         let sub = huge.slice(7..14);
         assert_eq!(sub.as_bytes(), b"payload");
         assert!(orig.shares_backing(&sub));
+    }
+
+    #[test]
+    fn small_bytes_rkyv_round_trip() {
+        let heap = SmallBytes::from("0123456789_hello_world_0123456789");
+        let sliced = heap.slice(11..22);
+        let cases = [
+            SmallBytes::empty(),
+            SmallBytes::from("inline_ok"),
+            SmallBytes::from(b"nul\0\xff\xfe".as_slice()),
+            heap,
+            sliced,
+        ];
+        for orig in &cases {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(orig).expect("serialize");
+            let archived = rkyv::access::<rkyv::Archived<SmallBytes>, rkyv::rancor::Error>(&bytes)
+                .expect("access");
+            assert_eq!(archived.as_slice(), orig.as_bytes());
+            let decoded: SmallBytes =
+                rkyv::deserialize::<SmallBytes, rkyv::rancor::Error>(archived)
+                    .expect("deserialize");
+            assert_eq!(&decoded, orig);
+            assert_eq!(decoded.is_inline(), orig.len() <= SMALL_BYTES_INLINE_CAP);
+        }
     }
 }

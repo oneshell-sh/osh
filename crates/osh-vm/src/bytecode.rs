@@ -1,7 +1,6 @@
 //! Single-pass Tier-1 bytecode compiler and static PC-range unwind tables.
 
 pub mod codec;
-mod codec_ops;
 mod loops;
 
 use std::sync::Arc;
@@ -21,7 +20,8 @@ static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
 pub const DEFAULT_HOTNESS_THRESHOLD: u32 = 32;
 
 /// Metadata locating a loop's HIR statement and Tier-1 condition/exit PCs for OSR.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub struct LoopMeta {
     pub stmt_id: StmtId,
     pub cond_pc: u32,
@@ -29,7 +29,8 @@ pub struct LoopMeta {
 }
 
 /// Sublist hook metadata for Zsh `DEBUG` trap (`DEBUG_BEFORE_CMD`, `ZSH_DEBUG_CMD`, `LINENO`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub struct DebugHook {
     pub stmt: StmtId,
     pub start_pc: u32,
@@ -38,7 +39,8 @@ pub struct DebugHook {
 }
 
 /// Static PC-range unwind action executed on `return`, `break`, `continue`, `exit`, or errors.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum UnwindKind {
     /// Pop and restore the innermost [`crate::redir::SavedFdFrame`].
     RestoreRedir,
@@ -55,7 +57,8 @@ pub enum UnwindKind {
 /// Half-open PC range `[start_pc, end_pc)` associated with an [`UnwindKind`].
 ///
 /// Entries are emitted in post-order (innermost regions appear before enclosing regions).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub struct UnwindEntry {
     pub start_pc: u32,
     pub end_pc: u32,
@@ -72,7 +75,8 @@ impl UnwindEntry {
 }
 
 /// Flat Tier-1 register/slot VM instruction referencing arenas in [`BytecodeChunk::unit`].
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum Op {
     /// No-op placeholder.
     Nop,

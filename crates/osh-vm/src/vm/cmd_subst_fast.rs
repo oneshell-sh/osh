@@ -1,7 +1,7 @@
 //! Zero-fork fast paths for command substitution:
 //! - `$(< file)` direct in-process file read without fork or pipe.
 //! - Pure read-only builtins (`:`, `true`, `false`, `echo`, `print`, `printf`, `pwd`,
-//!   `whence`/`type`/`which`, `command -v`/`-V`) captured in-process via a CLOEXEC pipe.
+//!   `whence`/`type`/`which`, `command -v`/`-V`, `zstat`/`stat`) captured in-process via a pipe.
 //! - Direct `posix_spawn` for simple external commands with optional scalar env overrides,
 //!   `< file`, `2> file`, and `2>&1` redirections without an intermediate `fork_subshell()`.
 
@@ -369,6 +369,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if ctx.state.disabled_builtins.contains(cmd)
         || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.state.modules.is_builtin_enabled(cmd)
     {
         return Ok(None);
     }
@@ -412,40 +413,10 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = ctx.world.close_fd(rfd);
             return Err(err);
         }
-        for action in &redirs.stderr_actions {
-            match action {
-                FdAction::Open {
-                    fd,
-                    path,
-                    flags,
-                    mode,
-                } => {
-                    let Ok(opened) = ctx.world.open_fd(path, *flags, *mode) else {
-                        let _ = saved.restore(ctx.world);
-                        let _ = ctx.world.close_fd(rfd);
-                        return Ok(None);
-                    };
-                    let dup_res = ctx.world.dup2(opened, *fd);
-                    let _ = ctx.world.close_fd(opened);
-                    if dup_res.is_err() {
-                        let _ = saved.restore(ctx.world);
-                        let _ = ctx.world.close_fd(rfd);
-                        return Ok(None);
-                    }
-                }
-                FdAction::Dup2 { from, to } => {
-                    if ctx.world.dup2(*from, *to).is_err() {
-                        let _ = saved.restore(ctx.world);
-                        let _ = ctx.world.close_fd(rfd);
-                        return Ok(None);
-                    }
-                }
-                _ => {
-                    let _ = saved.restore(ctx.world);
-                    let _ = ctx.world.close_fd(rfd);
-                    return Ok(None);
-                }
-            }
+        if !apply_inproc_stderr_actions(ctx.world, &redirs.stderr_actions) {
+            let _ = saved.restore(ctx.world);
+            let _ = ctx.world.close_fd(rfd);
+            return Ok(None);
         }
     }
 
@@ -468,6 +439,31 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state.last_status = status;
     Ok(Some(strip_trailing_newlines(raw)))
+}
+
+fn apply_inproc_stderr_actions<W: OsWorld>(world: &mut W, actions: &[FdAction]) -> bool {
+    for action in actions {
+        match action {
+            FdAction::Open {
+                fd,
+                path,
+                flags,
+                mode,
+            } => {
+                let Ok(opened) = world.open_fd(path, *flags, *mode) else {
+                    return false;
+                };
+                let ok = world.dup2(opened, *fd).is_ok();
+                let _ = world.close_fd(opened);
+                if !ok {
+                    return false;
+                }
+            }
+            FdAction::Dup2 { from, to } if world.dup2(*from, *to).is_ok() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -499,22 +495,14 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 idx += 1;
             }
-            if prompt_expand && ctx.state.get_zsh_option("prompt_subst").unwrap_or(false) {
-                // Allow `print -P '%D{%s}'` safely even under PROMPT_SUBST when no `$` or `` ` `` appears.
-                for arg in &args[idx..] {
-                    let ab = arg.as_bytes();
-                    if ab.contains(&b'$') || ab.contains(&b'`') {
-                        return false;
-                    }
-                }
-            }
-            true
+            !(prompt_expand
+                && ctx.state.get_zsh_option("prompt_subst").unwrap_or(false)
+                && args[idx..]
+                    .iter()
+                    .any(|a| a.as_bytes().contains(&b'$') || a.as_bytes().contains(&b'`')))
         }
         b"printf" => {
-            if args
-                .iter()
-                .any(|a| a.as_bytes() == b"-v" || a.as_bytes().starts_with(b"-v"))
-            {
+            if args.iter().any(|a| a.as_bytes().starts_with(b"-v")) {
                 return false;
             }
             // Reject dynamic `*` widths or multi-digit widths (>= 100) that could exceed 64 KiB pipe capacity.
@@ -540,19 +528,37 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             true
         }
-        b"whence" | b"type" | b"which" => {
-            for a in args {
+        b"whence" | b"type" | b"which" => args
+            .iter()
+            .take_while(|a| {
                 let b = a.as_bytes();
-                if b == b"--" {
+                b != b"--" && b.starts_with(b"-")
+            })
+            .all(|a| !a.as_bytes()[1..].iter().any(|&f| matches!(f, b'f' | b'm'))),
+        b"zstat" | b"stat" => {
+            if args.len() > 32 {
+                return false;
+            }
+            let mut i = 0;
+            while i < args.len() {
+                let b = args[i].as_bytes();
+                if b.starts_with(b"+") {
+                    i += 1;
+                    continue;
+                }
+                if b == b"--" || b.len() < 2 || b[0] != b'-' {
                     break;
                 }
-                if !b.starts_with(b"-") {
-                    break;
+                for (ci, &f) in b[1..].iter().enumerate() {
+                    if matches!(f, b'A' | b'H') {
+                        return false;
+                    }
+                    if f == b'F' {
+                        i += usize::from(ci + 2 == b.len());
+                        break;
+                    }
                 }
-                // `-f` / `-m` can dump large function bodies that could exceed 64 KiB pipe buffer.
-                if b[1..].iter().any(|&f| matches!(f, b'f' | b'm')) {
-                    return false;
-                }
+                i += 1;
             }
             true
         }
@@ -621,19 +627,6 @@ pub(super) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bo
 
 fn modifier_is_pure(unit: &HirUnit, modifier: &ZshModifier) -> bool {
     match modifier {
-        ZshModifier::Head
-        | ZshModifier::HeadCount(_)
-        | ZshModifier::Tail
-        | ZshModifier::TailCount(_)
-        | ZshModifier::Root
-        | ZshModifier::Extension
-        | ZshModifier::Absolute
-        | ZshModifier::Realpath
-        | ZshModifier::Physical
-        | ZshModifier::Upper
-        | ZshModifier::Lower
-        | ZshModifier::Quote
-        | ZshModifier::Unquote => true,
         ZshModifier::Repeat { inner, .. } => modifier_is_pure(unit, inner),
         ZshModifier::Substitute {
             pattern,
@@ -643,6 +636,7 @@ fn modifier_is_pure(unit: &HirUnit, modifier: &ZshModifier) -> bool {
             word_is_pure_no_side_effect(unit, *pattern)
                 && word_is_pure_no_side_effect(unit, *replacement)
         }
+        _ => true,
     }
 }
 
@@ -717,7 +711,8 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
         if shadowed
             || (!ctx.state.disabled_builtins.contains(cmd)
-                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect))
+                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+                && ctx.state.modules.is_builtin_enabled(cmd))
         {
             return None;
         }

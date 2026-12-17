@@ -6,7 +6,20 @@ use rustc_hash::FxHashMap;
 use crate::bytes::SmallBytes;
 
 /// Interned identifier valid within one [`Interner`] instance.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 #[repr(transparent)]
 pub struct Symbol(pub u32);
 
@@ -55,7 +68,20 @@ impl Error for InvalidFdError {}
 /// assert_eq!(Fd::new(3).unwrap().as_raw(), 3);
 /// assert!(Fd::new(-1).is_err());
 /// ```
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 #[repr(transparent)]
 pub struct Fd(u32);
 
@@ -106,7 +132,21 @@ impl fmt::Display for Fd {
 }
 
 /// Shell command exit status (`$?`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 #[repr(transparent)]
 pub struct ExitStatus(pub i32);
 
@@ -171,12 +211,28 @@ pub struct JobId(pub u32);
 pub struct Signal(pub i32);
 
 /// Identifier for a parsed source buffer (file, `-c` string, `eval`, or prompt line).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Ord,
+    PartialOrd,
+    Debug,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 #[repr(transparent)]
 pub struct SourceId(pub u32);
 
 /// Half-open byte range `[start, end)` within a [`SourceId`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub struct Span {
     pub source: SourceId,
     pub start: u32,

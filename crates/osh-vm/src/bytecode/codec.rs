@@ -1,25 +1,31 @@
-//! Binary `OSHB` bytecode bundle encoder and decoder for file-backed `bc-v1` and `.zwc` caches.
+//! `rkyv`-backed `OSHB` bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
 //!
-//! Persists compiled [`BytecodeChunk`] sequences (flat [`crate::bytecode::Op`] stream, delta-encoded `pc_lines`,
-//! static `unwind` table, `debug_hooks`, `redir_lists`, `loop_meta`, and verified [`osh_hir::HirUnit`]
-//! arenas) alongside a 48-byte [`FileStamp`] and a single deduplicated local symbol table so
-//! cache hits bypass lexing, parsing, HIR verification, and bytecode compilation altogether.
+//! Layout:
+//! - Fixed 64-byte header (`magic = b"OSHB"`, `version = 2`, `checksum = fast_hash64(&bytes[16..])`,
+//!   `FileStamp(48B)`).
+//! - 16-byte aligned `rkyv 0.8` archive payload containing the deduplicated file-local symbol table
+//!   and compiled [`BytecodeChunk`] records.
+//!
+//! Because `HEADER_LEN = 64` is a multiple of 16 and Unix `mmap(2)` returns page-aligned addresses,
+//! `rkyv::access` validates mapped `.oshbc` files zero-copy without allocating a scratch buffer.
 
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
+use osh_core::{Interner, SmallBytes, SourceId, Symbol, SyntaxOptions};
 use osh_hir::{
-    CodecError, HirDecoder, HirEncoder, RedirId, StmtId, pack_syntax_options, unpack_syntax_options,
+    CodecError, HirUnit, RedirId, StmtId, SymbolRemapper, finalize_decoded_hir_unit,
+    pack_syntax_options, remap_hir_unit_for_archive, unpack_syntax_options,
 };
 use osh_sys::FileMeta;
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
 use smallvec::SmallVec;
 
-use crate::bytecode::codec_ops::{decode_op, encode_op, validate_decoded_chunk};
 use crate::bytecode::{
-    BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, DebugHook, LoopMeta, NEXT_CHUNK_ID, UnwindEntry,
+    BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, DebugHook, LoopMeta, NEXT_CHUNK_ID, Op, UnwindEntry,
     UnwindKind,
 };
 
@@ -28,11 +34,16 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 
 /// Binary schema version embedded in both the bundle header and cache keys.
 ///
-/// Bump whenever [`BytecodeChunk`], [`crate::bytecode::Op`], or [`osh_hir::HirUnit`] layout changes.
-pub const BYTECODE_CACHE_VERSION: u32 = 1;
+/// Version `2` uses `rkyv 0.8` archived payloads following the 64-byte `OSHB` header.
+/// Bump whenever [`BytecodeChunk`], [`Op`], or [`HirUnit`] layout changes.
+pub const BYTECODE_CACHE_VERSION: u32 = 2;
 
 /// Fixed 64-byte header size: `magic(4) + version(4) + checksum(8) + FileStamp(48)`.
 const HEADER_LEN: usize = 64;
+
+/// Non-zero root sentinel embedded in [`WireBundle`] so trailing zero bytes cannot masquerade as
+/// a valid empty archive root.
+const WIRE_SENTINEL: u32 = u32::from_le_bytes(BYTECODE_CACHE_MAGIC);
 
 /// File identity and content fingerprint embedded in every `OSHB` bundle header.
 #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
@@ -128,7 +139,7 @@ pub enum BytecodeCodecError {
     StampMismatch,
     ChecksumMismatch,
     TrailingBytes,
-    InvalidOpTag,
+    InvalidArchive,
     InvalidChunkIndex,
     Hir(CodecError),
 }
@@ -154,7 +165,7 @@ impl fmt::Display for BytecodeCodecError {
             Self::StampMismatch => f.write_str("OSHB file stamp does not match current file"),
             Self::ChecksumMismatch => f.write_str("OSHB payload checksum mismatch"),
             Self::TrailingBytes => f.write_str("unexpected trailing bytes in OSHB bundle"),
-            Self::InvalidOpTag => f.write_str("unknown VM opcode tag in OSHB bundle"),
+            Self::InvalidArchive => f.write_str("corrupt or invalid rkyv archive in OSHB bundle"),
             Self::InvalidChunkIndex => {
                 f.write_str("out-of-bounds index inside OSHB bytecode chunk")
             }
@@ -164,6 +175,33 @@ impl fmt::Display for BytecodeCodecError {
 }
 
 impl Error for BytecodeCodecError {}
+
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct WireBundle {
+    symbols: Vec<Vec<u8>>,
+    chunks: Vec<WireChunk>,
+    sentinel: u32,
+}
+
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+struct WireChunk {
+    start_byte: u32,
+    end_byte: u32,
+    syntax_opts: [u8; 4],
+    alias_fingerprint: u64,
+    disabled_reswords_fp: u64,
+    has_source: bool,
+    unit: HirUnit,
+    ops: Vec<Op>,
+    pc_lines: Vec<u32>,
+    debug_hooks: Vec<DebugHook>,
+    unwind: Vec<UnwindEntry>,
+    redir_lists: Vec<SmallVec<[RedirId; 2]>>,
+    loop_meta: Vec<LoopMeta>,
+    loop_count: u32,
+}
 
 /// Fast deterministic 64-bit word-wise hash for file-stamp fingerprinting and payload integrity.
 #[inline]
@@ -228,18 +266,44 @@ pub fn encode_bytecode_bundle(
     chunks: &[CachedChunkRef<'_>],
     interner: &Interner,
 ) -> Vec<u8> {
-    let mut enc = HirEncoder::new();
-    enc.write_var_usize(chunks.len());
+    let mut remapper = SymbolRemapper::new();
+    let mut wire_chunks = Vec::with_capacity(chunks.len());
     for entry in chunks {
-        encode_cached_chunk(&mut enc, *entry);
+        let chunk = entry.chunk;
+        let (unit, has_source) = remap_hir_unit_for_archive(&chunk.unit, &mut remapper);
+        let mut ops = chunk.ops.clone();
+        remap_op_symbols_encode(&mut ops, &mut remapper);
+        wire_chunks.push(WireChunk {
+            start_byte: entry.start_byte,
+            end_byte: entry.end_byte,
+            syntax_opts: pack_syntax_options(entry.syntax_opts),
+            alias_fingerprint: entry.alias_fingerprint,
+            disabled_reswords_fp: entry.disabled_reswords_fp,
+            has_source,
+            unit,
+            ops,
+            pc_lines: chunk.pc_lines.clone(),
+            debug_hooks: chunk.debug_hooks.clone(),
+            unwind: chunk.unwind.clone(),
+            redir_lists: chunk.redir_lists.clone(),
+            loop_meta: chunk.loop_meta.clone(),
+            loop_count: chunk.loop_count,
+        });
     }
+    let bundle = WireBundle {
+        symbols: remapper.into_table(interner),
+        chunks: wire_chunks,
+        sentinel: WIRE_SENTINEL,
+    };
+    let payload = rkyv::to_bytes::<RkyvError>(&bundle)
+        .expect("in-memory rkyv serialization of WireBundle cannot fail");
 
-    let mut out = Vec::with_capacity(HEADER_LEN + 256);
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&BYTECODE_CACHE_MAGIC);
     out.extend_from_slice(&BYTECODE_CACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
     stamp.write_le(&mut out);
-    enc.write_symbol_table_and_body(&mut out, interner);
+    out.extend_from_slice(&payload);
 
     let checksum = fast_hash64(&out[16..]);
     out[8..16].copy_from_slice(&checksum.to_le_bytes());
@@ -285,199 +349,266 @@ pub fn decode_bytecode_bundle(
         return Err(BytecodeCodecError::ChecksumMismatch);
     }
 
-    let mut dec = HirDecoder::from_symbol_table(&bytes[HEADER_LEN..], source_id, interner)?;
-    let chunk_count = dec.read_var_usize()?;
-    let cap = dec.checked_count(chunk_count)?;
-    let mut chunks = Vec::with_capacity(cap);
+    let raw_payload = &bytes[HEADER_LEN..];
+    let aligned_storage;
+    let payload: &[u8] = if (raw_payload.as_ptr() as usize).is_multiple_of(16) {
+        raw_payload
+    } else {
+        let mut aligned = AlignedVec::<16>::with_capacity(raw_payload.len());
+        aligned.extend_from_slice(raw_payload);
+        aligned_storage = aligned;
+        &aligned_storage
+    };
+
+    let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)
+        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+    if archived.sentinel != WIRE_SENTINEL {
+        return Err(BytecodeCodecError::TrailingBytes);
+    }
+
+    let sym_count = archived.symbols.len();
+    let additional = sym_count.saturating_sub(interner.len());
+    if additional > 0 {
+        interner.reserve(additional);
+    }
+    let mut local_syms = Vec::with_capacity(sym_count);
+    for sym_bytes in archived.symbols.iter() {
+        local_syms.push(interner.intern(sym_bytes.as_slice()));
+    }
+
+    let chunk_count = archived.chunks.len();
+    let mut chunks = Vec::with_capacity(chunk_count);
     if chunk_count > 0 {
         let shared_source = SmallBytes::from_slice(source);
-        for _ in 0..chunk_count {
-            chunks.push(decode_cached_chunk(&mut dec, &shared_source)?);
+        for archived_chunk in archived.chunks.iter() {
+            let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
+                .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+            chunks.push(materialize_wire_chunk(
+                wire,
+                &local_syms,
+                source_id,
+                &shared_source,
+            )?);
         }
-    }
-    if dec.remaining() != 0 {
-        return Err(BytecodeCodecError::TrailingBytes);
     }
     Ok((stamp, chunks))
 }
 
-fn encode_cached_chunk(enc: &mut HirEncoder, entry: CachedChunkRef<'_>) {
-    enc.write_var_u32(entry.start_byte);
-    enc.write_var_u32(entry.end_byte);
-    enc.write_bytes(&pack_syntax_options(entry.syntax_opts));
-    enc.write_u64_le(entry.alias_fingerprint);
-    enc.write_u64_le(entry.disabled_reswords_fp);
-
-    let chunk = entry.chunk;
-    enc.write_hir_unit(&chunk.unit);
-
-    enc.write_var_usize(chunk.ops.len());
-    for &op in &chunk.ops {
-        encode_op(enc, op);
-    }
-
-    enc.write_var_usize(chunk.pc_lines.len());
-    let mut prev_line = 0i64;
-    for &line in &chunk.pc_lines {
-        let cur = i64::from(line);
-        enc.write_zigzag_i64(cur - prev_line);
-        prev_line = cur;
-    }
-
-    enc.write_var_usize(chunk.debug_hooks.len());
-    for &hook in &chunk.debug_hooks {
-        enc.write_var_u32(hook.stmt.0);
-        enc.write_var_u32(hook.start_pc);
-        enc.write_var_u32(hook.end_pc);
-        enc.write_var_u32(hook.lineno);
-    }
-
-    enc.write_var_usize(chunk.unwind.len());
-    for &u in &chunk.unwind {
-        enc.write_var_u32(u.start_pc);
-        enc.write_var_u32(u.end_pc);
-        match u.kind {
-            UnwindKind::RestoreRedir => enc.write_u8(0),
-            UnwindKind::PopScope => enc.write_u8(1),
-            UnwindKind::PopCase => enc.write_u8(2),
-            UnwindKind::RunAlways {
-                always_pc,
-                after_pc,
-            } => {
-                enc.write_u8(3);
-                enc.write_var_u32(always_pc);
-                enc.write_var_u32(after_pc);
-            }
-            UnwindKind::LeaveSuppressErr => enc.write_u8(4),
-        }
-    }
-
-    enc.write_var_usize(chunk.redir_lists.len());
-    for list in &chunk.redir_lists {
-        enc.write_var_usize(list.len());
-        for &r in list {
-            enc.write_var_u32(r.0);
-        }
-    }
-
-    enc.write_var_usize(chunk.loop_meta.len());
-    for &lm in &chunk.loop_meta {
-        enc.write_var_u32(lm.stmt_id.0);
-        enc.write_var_u32(lm.cond_pc);
-        enc.write_var_u32(lm.exit_pc);
-    }
-    enc.write_var_u32(chunk.loop_count);
-}
-
-fn decode_cached_chunk(
-    dec: &mut HirDecoder<'_>,
+fn materialize_wire_chunk(
+    mut wire: WireChunk,
+    local_syms: &[Symbol],
+    source_id: SourceId,
     shared_source: &SmallBytes,
 ) -> Result<CachedChunk, BytecodeCodecError> {
-    let start_byte = dec.read_var_u32()?;
-    let end_byte = dec.read_var_u32()?;
-    let raw_opts = dec.read_slice(4)?;
-    let syntax_opts = unpack_syntax_options([raw_opts[0], raw_opts[1], raw_opts[2], raw_opts[3]])?;
-    let alias_fingerprint = dec.read_u64_le()?;
-    let disabled_reswords_fp = dec.read_u64_le()?;
-
-    let unit = Arc::new(dec.read_hir_unit_shared(shared_source, start_byte, end_byte)?);
-
-    let ops_len = dec.read_var_usize()?;
-    let mut ops = Vec::with_capacity(dec.checked_count(ops_len)?);
-    for _ in 0..ops_len {
-        ops.push(decode_op(dec)?);
-    }
-
-    let lines_len = dec.read_var_usize()?;
-    let mut pc_lines = Vec::with_capacity(dec.checked_count(lines_len)?);
-    let mut prev_line = 0i64;
-    for _ in 0..lines_len {
-        let delta = dec.read_zigzag_i64()?;
-        let cur = prev_line
-            .checked_add(delta)
-            .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
-        let line = u32::try_from(cur).map_err(|_| BytecodeCodecError::InvalidChunkIndex)?;
-        pc_lines.push(line);
-        prev_line = cur;
-    }
-
-    let hooks_len = dec.read_var_usize()?;
-    let mut debug_hooks = Vec::with_capacity(dec.checked_count(hooks_len)?);
-    for _ in 0..hooks_len {
-        debug_hooks.push(DebugHook {
-            stmt: StmtId(dec.read_var_u32()?),
-            start_pc: dec.read_var_u32()?,
-            end_pc: dec.read_var_u32()?,
-            lineno: dec.read_var_u32()?,
-        });
-    }
-
-    let unwind_len = dec.read_var_usize()?;
-    let mut unwind = Vec::with_capacity(dec.checked_count(unwind_len)?);
-    for _ in 0..unwind_len {
-        let start_pc = dec.read_var_u32()?;
-        let end_pc = dec.read_var_u32()?;
-        let kind = match dec.read_u8()? {
-            0 => UnwindKind::RestoreRedir,
-            1 => UnwindKind::PopScope,
-            2 => UnwindKind::PopCase,
-            3 => UnwindKind::RunAlways {
-                always_pc: dec.read_var_u32()?,
-                after_pc: dec.read_var_u32()?,
-            },
-            4 => UnwindKind::LeaveSuppressErr,
-            _ => return Err(BytecodeCodecError::InvalidOpTag),
-        };
-        unwind.push(UnwindEntry {
-            start_pc,
-            end_pc,
-            kind,
-        });
-    }
-
-    let redir_lists_len = dec.read_var_usize()?;
-    let mut redir_lists = Vec::with_capacity(dec.checked_count(redir_lists_len)?);
-    for _ in 0..redir_lists_len {
-        let n = dec.read_var_usize()?;
-        let mut list = SmallVec::with_capacity(dec.checked_count(n)?);
-        for _ in 0..n {
-            list.push(RedirId(dec.read_var_u32()?));
-        }
-        redir_lists.push(list);
-    }
-
-    let loop_meta_len = dec.read_var_usize()?;
-    let mut loop_meta = Vec::with_capacity(dec.checked_count(loop_meta_len)?);
-    for _ in 0..loop_meta_len {
-        loop_meta.push(LoopMeta {
-            stmt_id: StmtId(dec.read_var_u32()?),
-            cond_pc: dec.read_var_u32()?,
-            exit_pc: dec.read_var_u32()?,
-        });
-    }
-    let loop_count = dec.read_var_u32()?;
+    let syntax_opts = unpack_syntax_options(wire.syntax_opts)?;
+    finalize_decoded_hir_unit(
+        &mut wire.unit,
+        local_syms,
+        source_id,
+        shared_source,
+        wire.has_source,
+        wire.start_byte,
+        wire.end_byte,
+    )?;
+    remap_op_symbols_decode(&mut wire.ops, local_syms)?;
 
     let chunk = BytecodeChunk {
         chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
-        unit,
-        ops,
-        pc_lines,
-        debug_hooks,
-        unwind,
-        redir_lists,
-        loop_meta,
-        loop_count,
+        unit: Arc::new(wire.unit),
+        ops: wire.ops,
+        pc_lines: wire.pc_lines,
+        debug_hooks: wire.debug_hooks,
+        unwind: wire.unwind,
+        redir_lists: wire.redir_lists,
+        loop_meta: wire.loop_meta,
+        loop_count: wire.loop_count,
         func_id: None,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
     };
     validate_decoded_chunk(&chunk)?;
 
     Ok(CachedChunk {
-        start_byte,
-        end_byte,
+        start_byte: wire.start_byte,
+        end_byte: wire.end_byte,
         syntax_opts,
-        alias_fingerprint,
-        disabled_reswords_fp,
+        alias_fingerprint: wire.alias_fingerprint,
+        disabled_reswords_fp: wire.disabled_reswords_fp,
         chunk: Arc::new(chunk),
     })
+}
+
+fn remap_op_symbols_encode(ops: &mut [Op], remapper: &mut SymbolRemapper) {
+    for op in ops {
+        match op {
+            Op::ForInInit { var, .. } | Op::ForInNext { var, .. } | Op::SelectNext { var, .. } => {
+                *var = remapper.intern(*var);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remap_op_symbols_decode(
+    ops: &mut [Op],
+    local_syms: &[Symbol],
+) -> Result<(), BytecodeCodecError> {
+    for op in ops {
+        match op {
+            Op::ForInInit { var, .. } | Op::ForInNext { var, .. } | Op::SelectNext { var, .. } => {
+                *var = local_syms
+                    .get(var.0 as usize)
+                    .copied()
+                    .ok_or(CodecError::InvalidSymbolId)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecError> {
+    let op_len = chunk.ops.len();
+    if op_len == 0 {
+        return Err(BytecodeCodecError::InvalidChunkIndex);
+    }
+    if !chunk.pc_lines.is_empty() && chunk.pc_lines.len() != op_len {
+        return Err(BytecodeCodecError::InvalidChunkIndex);
+    }
+    let stmts = chunk.unit.stmts.len();
+    let words = chunk.unit.words.len();
+    let redirs = chunk.unit.redirs.len();
+    let ariths = chunk.unit.ariths.len();
+    let conds = chunk.unit.conds.len();
+    let rlists = chunk.redir_lists.len();
+
+    let check_pc = |pc: u32| -> Result<(), BytecodeCodecError> {
+        if (pc as usize) <= op_len {
+            Ok(())
+        } else {
+            Err(BytecodeCodecError::InvalidChunkIndex)
+        }
+    };
+    let check_stmt = |id: StmtId| -> Result<(), BytecodeCodecError> {
+        if (id.0 as usize) < stmts {
+            Ok(())
+        } else {
+            Err(BytecodeCodecError::InvalidChunkIndex)
+        }
+    };
+
+    for &op in &chunk.ops {
+        match op {
+            Op::Nop
+            | Op::SetStatus(_)
+            | Op::PopRedirs
+            | Op::PushLexicalScope
+            | Op::PopLexicalScope
+            | Op::RecordSinglePipeStatus
+            | Op::NegateStatus
+            | Op::SuppressErrEnter
+            | Op::SuppressErrLeave
+            | Op::LoopMarkBody
+            | Op::LoopExit
+            | Op::CaseEnd
+            | Op::TryAlwaysEnd
+            | Op::Safepoint
+            | Op::ReturnFrame => {}
+            Op::PushRedirs(idx) => {
+                if (idx as usize) >= rlists {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+            }
+            Op::ExecSimple(id)
+            | Op::ExecPipeline(id)
+            | Op::ExecSubshell(id)
+            | Op::ExecAsync { stmt: id, .. }
+            | Op::ExecCoproc(id)
+            | Op::DefFunc(id)
+            | Op::CallAnonFunc(id)
+            | Op::Flow(id)
+            | Op::ForInInit { stmt: id, .. } => check_stmt(id)?,
+            Op::ExecArithCmd(id) | Op::ExecArithEval(id) => {
+                if (id.0 as usize) >= ariths {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+            }
+            Op::ExecCondCmd(id) => {
+                if (id.0 as usize) >= conds {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+            }
+            Op::Jump(pc)
+            | Op::JumpIfZero(pc)
+            | Op::JumpIfNonZero(pc)
+            | Op::ForInNext { exit_pc: pc, .. }
+            | Op::SelectNext { exit_pc: pc, .. }
+            | Op::RepeatNext { exit_pc: pc } => check_pc(pc)?,
+            Op::LoopEnter {
+                loop_id,
+                break_pc,
+                continue_pc,
+            } => {
+                if loop_id >= chunk.loop_count {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+                check_pc(break_pc)?;
+                check_pc(continue_pc)?;
+            }
+            Op::LoopBackedge { loop_id, target_pc } => {
+                if loop_id >= chunk.loop_count {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+                check_pc(target_pc)?;
+            }
+            Op::RepeatInit { count_word } | Op::CaseInit(count_word) => {
+                if (count_word.0 as usize) >= words {
+                    return Err(BytecodeCodecError::InvalidChunkIndex);
+                }
+            }
+            Op::CaseTestArm {
+                stmt, next_test_pc, ..
+            } => {
+                check_stmt(stmt)?;
+                check_pc(next_test_pc)?;
+            }
+            Op::EnterAlwaysNormal {
+                always_pc,
+                after_pc,
+            } => {
+                check_pc(always_pc)?;
+                check_pc(after_pc)?;
+            }
+        }
+    }
+
+    for list in &chunk.redir_lists {
+        for &r in list {
+            if (r.0 as usize) >= redirs {
+                return Err(BytecodeCodecError::InvalidChunkIndex);
+            }
+        }
+    }
+    for &u in &chunk.unwind {
+        check_pc(u.start_pc)?;
+        check_pc(u.end_pc)?;
+        if let UnwindKind::RunAlways {
+            always_pc,
+            after_pc,
+        } = u.kind
+        {
+            check_pc(always_pc)?;
+            check_pc(after_pc)?;
+        }
+    }
+    for &h in &chunk.debug_hooks {
+        check_stmt(h.stmt)?;
+        check_pc(h.start_pc)?;
+        check_pc(h.end_pc)?;
+    }
+    for &lm in &chunk.loop_meta {
+        check_stmt(lm.stmt_id)?;
+        check_pc(lm.cond_pc)?;
+        check_pc(lm.exit_pc)?;
+    }
+    Ok(())
 }

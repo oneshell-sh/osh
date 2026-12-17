@@ -5,7 +5,8 @@ use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::word::{ArithExpr, CondExpr, WordExpr};
 
 /// Arena-backed semantic IR unit produced by a shell frontend parser.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub struct HirUnit {
     pub dialect: DialectId,
     pub root: StmtId,
@@ -200,7 +201,8 @@ impl HirUnit {
 }
 
 /// Top-level or nested shell statement node.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum Stmt {
     Empty,
     Simple(SimpleCmd),
@@ -267,7 +269,10 @@ pub enum Stmt {
 }
 
 /// Simple command consisting of prefix assignments, argv words, and redirections.
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+#[derive(
+    Clone, Eq, PartialEq, Default, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Debug))]
 pub struct SimpleCmd {
     pub assigns: SmallVec<[Assignment; 2]>,
     pub args: SmallVec<[WordId; 4]>,
@@ -275,7 +280,8 @@ pub struct SimpleCmd {
 }
 
 /// Variable assignment inside a simple command or declaration builtin.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub struct Assignment {
     pub scope: AssignScope,
     pub target: AssignTarget,
@@ -284,7 +290,19 @@ pub struct Assignment {
 }
 
 /// Storage and visibility modifier for an assignment.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum AssignScope {
     #[default]
     Default,
@@ -300,21 +318,24 @@ pub enum AssignScope {
 }
 
 /// Left-hand side of a variable assignment.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum AssignTarget {
     Var(Symbol),
     Subscript { var: Symbol, index: WordId },
 }
 
 /// Right-hand side of a variable assignment.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum AssignRhs {
     Scalar(WordId),
     Array(SmallVec<[ArrayInitItem; 4]>),
 }
 
 /// Element inside an array initializer `(...)`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum ArrayInitItem {
     Value(WordId),
     Keyed {
@@ -325,14 +346,27 @@ pub enum ArrayInitItem {
 }
 
 /// I/O redirection attached to a command or compound statement.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub struct Redir {
     pub fd: RedirFd,
     pub kind: RedirKind,
 }
 
 /// Target file descriptor selector for a [`Redir`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum RedirFd {
     /// Implicit descriptor (`0` for input redirections, `1` for output redirections).
     #[default]
@@ -344,7 +378,8 @@ pub enum RedirFd {
 }
 
 /// Redirection operation kind.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum RedirKind {
     File {
         mode: OpenMode,
@@ -369,7 +404,10 @@ pub enum RedirKind {
 }
 
 /// File open mode for [`RedirKind::File`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum OpenMode {
     Read,
     Write,
@@ -380,14 +418,27 @@ pub enum OpenMode {
 }
 
 /// Here-document payload, either verbatim or subject to word expansion.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum HereDocBody {
     Literal(SmallBytes),
     Expanded(WordId),
 }
 
 /// Scoping rule for brace/begin compound blocks.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum BlockScopeKind {
     /// Shares the enclosing variable scope (`{ ...; }`).
     #[default]
@@ -397,7 +448,10 @@ pub enum BlockScopeKind {
 }
 
 /// Operator joining two statements in a list.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum ListOp {
     /// `;` or newline
     Seq,
@@ -412,7 +466,8 @@ pub enum ListOp {
 }
 
 /// Shell loop statement variants.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum LoopStmt {
     While {
         cond: StmtId,
@@ -452,7 +507,8 @@ pub enum LoopStmt {
 }
 
 /// Single arm inside a `case` statement.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub struct CaseArm {
     pub patterns: SmallVec<[WordId; 2]>,
     pub body: StmtId,
@@ -460,7 +516,19 @@ pub struct CaseArm {
 }
 
 /// Case-arm terminator controlling fallthrough behavior.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Hash,
+    Debug,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 pub enum CaseTerminator {
     /// `;;` — terminate the `case` statement.
     #[default]
@@ -472,7 +540,10 @@ pub enum CaseTerminator {
 }
 
 /// Function definition metadata (e.g. Zsh sticky emulation via `emulate <mode> -c`).
-#[derive(Clone, Eq, PartialEq, Hash, Default, Debug)]
+#[derive(
+    Clone, Eq, PartialEq, Hash, Default, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Debug))]
 pub struct FuncDefAttrs {
     pub sticky_emulation: Option<DialectId>,
     pub has_trailing_redirs: bool,
@@ -481,7 +552,8 @@ pub struct FuncDefAttrs {
 }
 
 /// Structured loop/function/process control transfer.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
 pub enum FlowControl {
     Return(Option<WordId>),
     Break(Option<WordId>),

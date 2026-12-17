@@ -3,12 +3,16 @@
 //! All other crates outside `osh-sys` and `osh-jit-forge` enforce `#![forbid(unsafe_code)]`
 //! and interact with the operating system strictly through [`OsWorld`].
 
+#[cfg(unix)]
+pub mod mmap;
 pub mod mock;
 pub mod signal;
 pub mod types;
 #[cfg(unix)]
 pub mod unix;
 
+#[cfg(unix)]
+pub use mmap::MappedFile;
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{

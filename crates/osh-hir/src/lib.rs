@@ -42,7 +42,10 @@ pub mod word;
 pub mod zsh_text;
 mod zsh_text_helpers;
 
-pub use codec::{CodecError, HirDecoder, HirEncoder, pack_syntax_options, unpack_syntax_options};
+pub use codec::{
+    CodecError, SymbolRemapper, finalize_decoded_hir_unit, pack_syntax_options,
+    remap_hir_unit_for_archive, unpack_syntax_options,
+};
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use print::format_hir;
 pub use stmt::{
