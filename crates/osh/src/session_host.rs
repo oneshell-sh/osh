@@ -6,7 +6,6 @@ use osh_builtins::BuiltinRegistry;
 use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
-use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
@@ -20,6 +19,7 @@ use crate::bc_cache::{
     compute_file_cache_key, disabled_reswords_fp, encode_recorded_bundle, format_file_syntax_error,
     load_zwc_or_warn, write_file_via_world, write_stderr_all,
 };
+use crate::dialect_dispatch::AnyFrontend;
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
 const MAX_POOLED_VMS: usize = 8;
@@ -27,7 +27,6 @@ const MAX_POOLED_VMS: usize = 8;
 /// Host driver implementing [`EvalHost`] for recursive `eval`, `source`, `autoload`, and `zcompile`.
 #[derive(Default, Debug)]
 pub(crate) struct SessionHost {
-    pub(crate) frontend: ZshFrontend,
     pub(crate) aliases: AliasSnapshot,
     pub(crate) bc_cache: BytecodeDiskCache,
     pub(crate) next_source_id: u32,
@@ -39,7 +38,6 @@ pub(crate) struct SessionHost {
 impl SessionHost {
     pub(crate) fn new() -> Self {
         Self {
-            frontend: ZshFrontend::new(),
             aliases: AliasSnapshot::default(),
             bc_cache: BytecodeDiskCache::new(false),
             next_source_id: 0,
@@ -248,14 +246,12 @@ impl SessionHost {
             if force_comments {
                 syntax_opts.interactive_comments = true;
             }
+            let frontend = AnyFrontend::for_dialect(syntax_opts.dialect);
             let (parsed, cur_alias_fp) =
                 if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
                     let view = SyntaxView::with_options(&syntax_opts);
                     let interner = Arc::make_mut(&mut state.interner);
-                    (
-                        self.frontend.parse_next_unit(&mut cursor, &view, interner),
-                        0,
-                    )
+                    (frontend.parse_next_unit(&mut cursor, &view, interner), 0)
                 } else {
                     self.aliases.sync(&state.aliases, &state.interner);
                     let alias_fp = self.aliases.content_fingerprint();
@@ -264,7 +260,7 @@ impl SessionHost {
                     let view = SyntaxView::new(&syntax_opts, &self.aliases);
                     let interner = Arc::make_mut(&mut state.interner);
                     (
-                        self.frontend.parse_next_unit(&mut cursor, &view, interner),
+                        frontend.parse_next_unit(&mut cursor, &view, interner),
                         alias_fp,
                     )
                 };
@@ -337,10 +333,10 @@ impl SessionHost {
         };
         let mut recorded = Vec::new();
         let interner = Arc::make_mut(&mut state.interner);
+        let frontend = AnyFrontend::for_dialect(syntax_opts.dialect);
         loop {
             let start_byte = cursor.pos() as u32;
-            let Some(u) = self
-                .frontend
+            let Some(u) = frontend
                 .parse_next_unit(&mut cursor, &view, interner)
                 .map_err(|d| {
                     let msg = match file_diag {
