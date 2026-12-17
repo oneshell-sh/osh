@@ -1,15 +1,20 @@
 use std::sync::atomic::AtomicU64;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
+use osh_core::SmallBytes;
+#[cfg(not(miri))]
+use osh_core::{DialectId, Interner, SourceId, Span};
+use osh_mir::CompiledPattern;
+#[cfg(not(miri))]
 use osh_mir::{
-    CmpOp, CompiledPattern, DeoptPoint, LocalSlotMeta, MirBuilder, MirFuncId, MirTy, TrimSide,
-    optimize_mir,
+    CmpOp, DeoptPoint, LocalSlotMeta, MirBuilder, MirFuncId, MirTy, TrimSide, optimize_mir,
 };
 use rustc_hash::FxHashMap;
 
 use super::*;
+#[cfg(not(miri))]
 use crate::{ForgeJitBackend, JitBackend, JitOptTier};
 
+#[cfg(not(miri))]
 #[test]
 fn invoke_osr_runs_specialized_prefix_and_suffix_trims_zero_alloc() {
     let mut interner = Interner::new();
@@ -144,6 +149,7 @@ fn invoke_osr_runs_specialized_prefix_and_suffix_trims_zero_alloc() {
     assert!(bytes_slots[0].shares_backing(&bytes_slots[local_slots[3] as usize]));
 }
 
+#[cfg(not(miri))]
 #[test]
 fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
     let mut interner = Interner::new();
@@ -280,6 +286,7 @@ fn invoke_osr_ext_runs_bytes_len_pattern_array_and_assoc_helpers() {
     );
 }
 
+#[cfg(not(miri))]
 #[test]
 fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() {
     let mut interner = Interner::new();
@@ -491,4 +498,215 @@ fn invoke_osr_ext_and_legacy_reject_undersized_slots_oob_handles_and_bad_ptrs() 
         invoke_osr_ext(&*compiled, &mut env).exit,
         JitExitCode::Completed
     );
+}
+
+struct MockOsrEntry {
+    req_slots: usize,
+    req_lits: usize,
+    req_pats: usize,
+    bytes_slots: Vec<u16>,
+    body: fn(&mut JitExecCtx) -> JitExitCode,
+}
+
+impl CompiledJitEntry for MockOsrEntry {
+    unsafe fn invoke(&self, ctx: &mut JitExecCtx) -> JitExitCode {
+        (self.body)(ctx)
+    }
+
+    fn code_bytes(&self) -> usize {
+        16
+    }
+
+    fn required_local_slots(&self) -> usize {
+        self.req_slots
+    }
+
+    fn required_literals(&self) -> usize {
+        self.req_lits
+    }
+
+    fn required_patterns(&self) -> usize {
+        self.req_pats
+    }
+
+    fn bytes_local_slots(&self) -> &[u16] {
+        &self.bytes_slots
+    }
+}
+
+#[test]
+fn pure_memory_extern_c_helpers_roundtrip_and_bounds_under_miri() {
+    fn run_helpers(ctx: &mut JitExecCtx) -> JitExitCode {
+        let p = ptr::from_mut(ctx);
+        // Literal 0: "foo_payload_longer_than_22_bytes_bar", Literal 1: "x", Literal 2: "k\0ey"
+        // Pattern 0: Literal("foo_"), Pattern 1: Literal("_bar"), Pattern 2: Literal("longer_pat")
+        let trimmed_pre = osh_rt_trim_lit_prefix(p, 0, 0);
+        let trimmed_both = osh_rt_trim_lit_suffix(p, trimmed_pre, 1);
+        // B2 regression: short input "x" trimmed against longer literal pattern must not underflow.
+        assert_eq!(osh_rt_trim_fast(p, 1, 2, 0, 0), 1);
+        assert_eq!(osh_rt_trim_fast(p, 1, 2, 1, 0), 1);
+        let trimmed_fast = osh_rt_trim_fast(p, 0, 0, 0, 0);
+        assert_eq!(osh_rt_bytes_eq(p, trimmed_pre, trimmed_fast), 1);
+        assert_eq!(osh_rt_bytes_eq(p, trimmed_pre, 1), 0);
+        // Out-of-bounds and negative handles never panic.
+        assert_eq!(osh_rt_bytes_eq(p, -1, 999), 0);
+        assert_eq!(osh_rt_pattern_match(p, 0, 3), 1);
+        assert_eq!(osh_rt_pattern_match(p, -5, 0), 0);
+
+        // Exercise scratch-slot wraparound (> SCRATCH_CAP = 32) and 1-based / negative / OOB array reads.
+        let mut last_elem = 0i64;
+        for i in 0..40 {
+            last_elem = osh_rt_array_get(p, 0, (i % 2) + 1, 1);
+        }
+        let neg_elem = osh_rt_array_get(p, 0, -1, 1);
+        assert_eq!(osh_rt_bytes_eq(p, last_elem, neg_elem), 1);
+        let _oob_arr = osh_rt_array_get(p, 99, 0, 0);
+        let _oob_idx = osh_rt_array_get(p, 0, 99, 0);
+
+        // Assoc set (with strip_nuls) + get (Owned origin) + trim on Owned + bytes_copy.
+        osh_rt_assoc_set(p, 0, 2, trimmed_both);
+        let got_owned = osh_rt_assoc_get(p, 0, 3); // Literal 3 is "key" (NUL stripped)
+        assert_eq!(osh_rt_bytes_eq(p, got_owned, trimmed_both), 1);
+        let copied = osh_rt_bytes_copy(p, got_owned, 0);
+        assert_eq!(osh_rt_bytes_eq(p, copied, trimmed_both), 1);
+        // Trim an Owned slice to exercise the Owned branch of `write_trimmed`.
+        let owned_trimmed = osh_rt_trim_fast(p, copied, 4, 0, 0);
+        // SAFETY: `local_slots_ptr` has 1 slot validated by `invoke_osr_ext`.
+        unsafe {
+            *ctx.local_slots_ptr = owned_trimmed as u64;
+        }
+        JitExitCode::Completed
+    }
+
+    let entry = MockOsrEntry {
+        req_slots: 1,
+        req_lits: 4,
+        req_pats: 5,
+        bytes_slots: vec![0],
+        body: run_helpers,
+    };
+    let lits = [
+        SmallBytes::from("foo_payload_longer_than_22_bytes_bar"),
+        SmallBytes::from("x"),
+        SmallBytes::from(b"k\0ey".as_slice()),
+        SmallBytes::from("key"),
+    ];
+    let pats = [
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("foo_")),
+            slot_a: 0,
+            slot_b: 0,
+        },
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("_bar")),
+            slot_a: 0,
+            slot_b: 0,
+        },
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("longer_pat")),
+            slot_a: 0,
+            slot_b: 0,
+        },
+        OsrPatternSlot {
+            pattern: CompiledPattern::SuffixWildcard {
+                prefix: SmallBytes::from("foo_"),
+            },
+            slot_a: 0,
+            slot_b: 0,
+        },
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("payload_")),
+            slot_a: 0,
+            slot_b: 0,
+        },
+    ];
+    let arr = [SmallBytes::from("first"), SmallBytes::from("second")];
+    let arrays: [&[SmallBytes]; 1] = [&arr];
+    let mut assoc_maps = vec![Box::new(FxHashMap::default())];
+    let mut local_slots = [4u64];
+    let mut bytes_vars = [SmallBytes::from("init")];
+    let pending = AtomicU64::new(0);
+    let epoch = 0u64;
+
+    let mut env = OsrRuntimeEnv {
+        local_slots: &mut local_slots,
+        literals: &lits,
+        bytes_vars: &mut bytes_vars,
+        bytes_var_local_slots: &[0],
+        patterns: &pats,
+        glob_matcher: None,
+        nocase: false,
+        strip_nuls: true,
+        arrays: &arrays,
+        assoc_maps: &mut assoc_maps,
+        pending_signals: &pending,
+        scope_epoch: &epoch,
+    };
+
+    let outcome = invoke_osr_ext(&entry, &mut env);
+    assert_eq!(outcome.exit, JitExitCode::Completed);
+    assert_eq!(bytes_vars[0].as_bytes(), b"longer_than_22_bytes");
+    assert_eq!(
+        assoc_maps[0]
+            .get(&SmallBytes::from("key"))
+            .map(SmallBytes::as_bytes),
+        Some(b"payload_longer_than_22_bytes".as_slice())
+    );
+}
+
+#[test]
+fn pure_memory_legacy_invoke_osr_trim_under_miri() {
+    fn run_legacy(ctx: &mut JitExecCtx) -> JitExitCode {
+        let p = ptr::from_mut(ctx);
+        let h1 = osh_rt_trim_lit_prefix(p, 0, 0);
+        let h2 = osh_rt_trim_lit_suffix(p, h1, 1);
+        // SAFETY: `local_slots_ptr` has 1 slot validated by `invoke_osr`.
+        unsafe {
+            *ctx.local_slots_ptr = h2 as u64;
+        }
+        JitExitCode::Completed
+    }
+
+    let entry = MockOsrEntry {
+        req_slots: 1,
+        req_lits: 1,
+        req_pats: 2,
+        bytes_slots: vec![0],
+        body: run_legacy,
+    };
+    let mut local_slots = [0u64];
+    let mut bslots = vec![
+        SmallBytes::from("pre_middle_payload_over_22_bytes_suf"),
+        SmallBytes::empty(),
+        SmallBytes::empty(),
+        SmallBytes::empty(),
+        SmallBytes::empty(),
+    ];
+    let pats = [
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("pre_")),
+            slot_a: 1,
+            slot_b: 2,
+        },
+        OsrPatternSlot {
+            pattern: CompiledPattern::Literal(SmallBytes::from("_suf")),
+            slot_a: 3,
+            slot_b: 4,
+        },
+    ];
+    let pending = AtomicU64::new(0);
+    let epoch = 0u64;
+
+    let outcome = invoke_osr(
+        &entry,
+        &mut local_slots,
+        &mut bslots,
+        &pats,
+        &pending,
+        &epoch,
+    );
+    assert_eq!(outcome.exit, JitExitCode::Completed);
+    let out_slot = local_slots[0] as usize;
+    assert_eq!(bslots[out_slot].as_bytes(), b"middle_payload_over_22_bytes");
+    assert!(bslots[0].shares_backing(&bslots[out_slot]));
 }

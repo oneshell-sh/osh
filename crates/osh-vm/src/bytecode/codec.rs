@@ -548,12 +548,15 @@ fn remap_op_symbols_decode(
     Ok(())
 }
 
-fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecError> {
+pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecError> {
     let op_len = chunk.ops.len();
     if op_len == 0 {
         return Err(BytecodeCodecError::InvalidChunkIndex);
     }
     if !chunk.pc_lines.is_empty() && chunk.pc_lines.len() != op_len {
+        return Err(BytecodeCodecError::InvalidChunkIndex);
+    }
+    if chunk.loop_meta.len() != chunk.loop_count as usize {
         return Err(BytecodeCodecError::InvalidChunkIndex);
     }
     let stmts = chunk.unit.stmts.len();
@@ -648,9 +651,15 @@ fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecErro
                 }
             }
             Op::CaseTestArm {
-                stmt, next_test_pc, ..
+                stmt,
+                arm_idx,
+                next_test_pc,
             } => {
                 check_stmt(stmt)?;
+                match chunk.unit.stmt(stmt).map(|(s, _)| s) {
+                    Some(osh_hir::Stmt::Case { arms, .. }) if (arm_idx as usize) < arms.len() => {}
+                    _ => return Err(BytecodeCodecError::InvalidChunkIndex),
+                }
                 check_pc(next_test_pc)?;
             }
             Op::EnterAlwaysNormal {
@@ -673,6 +682,9 @@ fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecErro
     for &u in &chunk.unwind {
         check_pc(u.start_pc)?;
         check_pc(u.end_pc)?;
+        if u.start_pc > u.end_pc {
+            return Err(BytecodeCodecError::InvalidChunkIndex);
+        }
         if let UnwindKind::RunAlways {
             always_pc,
             after_pc,
@@ -686,6 +698,9 @@ fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecErro
         check_stmt(h.stmt)?;
         check_pc(h.start_pc)?;
         check_pc(h.end_pc)?;
+        if h.start_pc > h.end_pc {
+            return Err(BytecodeCodecError::InvalidChunkIndex);
+        }
     }
     for &lm in &chunk.loop_meta {
         check_stmt(lm.stmt_id)?;

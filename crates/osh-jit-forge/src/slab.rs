@@ -9,8 +9,8 @@ use rustc_hash::FxHashMap;
 use crate::abi::{CompiledJitEntry, JitCompileError, JitExecCtx, JitExitCode, RuntimeHelpers};
 
 /// Maximum per-relocation tail reservation in bytes (alignment + GOT slot or indirect veneer).
-const BYTES_PER_RELOC_BUDGET: usize = 32;
-const SLAB_TAIL_SLACK: usize = 64;
+pub(crate) const BYTES_PER_RELOC_BUDGET: usize = 32;
+pub(crate) const SLAB_TAIL_SLACK: usize = 64;
 
 /// RAII guard that unmaps an in-progress RW mapping if relocation or `mprotect` fails.
 struct MmapGuard {
@@ -244,26 +244,42 @@ impl SlabPatcher {
         let target_addr = resolve_reloc_target(rel.target, decls, helpers)?;
         let target_with_addend = apply_addend(target_addr, rel.addend)?;
         let patch_off = rel.offset as usize;
-        let patch_addr = self.base.addr() + patch_off;
 
         match rel.kind {
             RelocKind::X86GotPcRel32 => {
-                self.check_patch_bounds(patch_off, 4, "X86GotPcRel32")?;
+                let patch_addr = self.checked_patch_addr(patch_off, 4, "X86GotPcRel32")?;
+                let next_pc = patch_addr
+                    .checked_add(4)
+                    .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
                 let got_off = self.intern_got_slot(target_with_addend)?;
-                let got_addr = self.base.addr() + got_off;
-                let disp = pc_rel_disp32(got_addr, patch_addr + 4, "X86GotPcRel32")?;
+                let got_addr = self
+                    .base
+                    .addr()
+                    .checked_add(got_off)
+                    .ok_or(JitCompileError::LayoutOverflow("GOT slot address"))?;
+                let disp = pc_rel_disp32(got_addr, next_pc, "X86GotPcRel32")?;
                 self.write_i32(patch_off, disp);
             }
             RelocKind::X86CallPc32 => {
-                self.check_patch_bounds(patch_off, 4, "X86CallPc32")?;
+                let patch_addr = self.checked_patch_addr(patch_off, 4, "X86CallPc32")?;
+                let next_pc = patch_addr
+                    .checked_add(4)
+                    .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
                 let stub_off = self.intern_x86_veneer(target_with_addend)?;
-                let stub_addr = self.base.addr() + stub_off;
-                let disp = pc_rel_disp32(stub_addr, patch_addr + 4, "X86CallPc32")?;
+                let stub_addr = self
+                    .base
+                    .addr()
+                    .checked_add(stub_off)
+                    .ok_or(JitCompileError::LayoutOverflow("veneer stub address"))?;
+                let disp = pc_rel_disp32(stub_addr, next_pc, "X86CallPc32")?;
                 self.write_i32(patch_off, disp);
             }
             RelocKind::X86PcRel32 => {
-                self.check_patch_bounds(patch_off, 4, "X86PcRel32")?;
-                let disp = pc_rel_disp32(target_with_addend, patch_addr + 4, "X86PcRel32")?;
+                let patch_addr = self.checked_patch_addr(patch_off, 4, "X86PcRel32")?;
+                let next_pc = patch_addr
+                    .checked_add(4)
+                    .ok_or(JitCompileError::LayoutOverflow("relocation next pc"))?;
+                let disp = pc_rel_disp32(target_with_addend, next_pc, "X86PcRel32")?;
                 self.write_i32(patch_off, disp);
             }
             RelocKind::Abs64 => {
@@ -272,11 +288,11 @@ impl SlabPatcher {
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64Call26 => {
-                self.patch_arm64_call26(patch_off, patch_addr, target_with_addend)?;
+                self.patch_arm64_call26(patch_off, target_with_addend)?;
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64GotPage21 => {
-                self.patch_arm64_got_page21(patch_off, patch_addr, target_with_addend)?;
+                self.patch_arm64_got_page21(patch_off, target_with_addend)?;
             }
             #[cfg(target_arch = "aarch64")]
             RelocKind::Arm64GotPageOff12 => {
@@ -290,6 +306,19 @@ impl SlabPatcher {
             }
         }
         Ok(())
+    }
+
+    fn checked_patch_addr(
+        &self,
+        patch_off: usize,
+        width: usize,
+        kind: &'static str,
+    ) -> Result<usize, JitCompileError> {
+        self.check_patch_bounds(patch_off, width, kind)?;
+        self.base
+            .addr()
+            .checked_add(patch_off)
+            .ok_or(JitCompileError::LayoutOverflow("relocation patch address"))
     }
 
     fn check_patch_bounds(
@@ -377,12 +406,15 @@ impl SlabPatcher {
     fn patch_arm64_call26(
         &mut self,
         patch_off: usize,
-        patch_addr: usize,
         target: usize,
     ) -> Result<(), JitCompileError> {
-        self.check_patch_bounds(patch_off, 4, "Arm64Call26")?;
+        let patch_addr = self.checked_patch_addr(patch_off, 4, "Arm64Call26")?;
         let stub_off = self.intern_arm64_veneer(target)?;
-        let stub_addr = self.base.addr() + stub_off;
+        let stub_addr = self
+            .base
+            .addr()
+            .checked_add(stub_off)
+            .ok_or(JitCompileError::LayoutOverflow("veneer stub address"))?;
         let delta = (stub_addr as isize - patch_addr as isize) >> 2;
         if !(-(1 << 25)..(1 << 25)).contains(&delta) {
             return Err(JitCompileError::Relocation {
@@ -400,12 +432,15 @@ impl SlabPatcher {
     fn patch_arm64_got_page21(
         &mut self,
         patch_off: usize,
-        patch_addr: usize,
         target: usize,
     ) -> Result<(), JitCompileError> {
-        self.check_patch_bounds(patch_off, 4, "Arm64GotPage21")?;
+        let patch_addr = self.checked_patch_addr(patch_off, 4, "Arm64GotPage21")?;
         let got_off = self.intern_got_slot(target)?;
-        let got_addr = self.base.addr() + got_off;
+        let got_addr = self
+            .base
+            .addr()
+            .checked_add(got_off)
+            .ok_or(JitCompileError::LayoutOverflow("GOT slot address"))?;
         let page_delta = ((got_addr & !0xFFF) as isize - (patch_addr & !0xFFF) as isize) >> 12;
         if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
             return Err(JitCompileError::Relocation {
@@ -430,7 +465,11 @@ impl SlabPatcher {
     ) -> Result<(), JitCompileError> {
         self.check_patch_bounds(patch_off, 4, "Arm64GotPageOff12")?;
         let got_off = self.intern_got_slot(target)?;
-        let got_addr = self.base.addr() + got_off;
+        let got_addr = self
+            .base
+            .addr()
+            .checked_add(got_off)
+            .ok_or(JitCompileError::LayoutOverflow("GOT slot address"))?;
         let scaled = ((got_addr & 0xFFF) >> 3) as u32;
         let insn = self.read_u32(patch_off);
         let patched = (insn & !(0xFFF << 10)) | ((scaled & 0xFFF) << 10);
@@ -492,7 +531,7 @@ fn resolve_reloc_target(
         })
 }
 
-fn align_up(val: usize, align: usize) -> Result<usize, JitCompileError> {
+pub(crate) fn align_up(val: usize, align: usize) -> Result<usize, JitCompileError> {
     debug_assert!(align.is_power_of_two());
     let mask = align - 1;
     val.checked_add(mask)
@@ -500,7 +539,7 @@ fn align_up(val: usize, align: usize) -> Result<usize, JitCompileError> {
         .ok_or(JitCompileError::LayoutOverflow("alignment overflow"))
 }
 
-fn apply_addend(addr: usize, addend: i64) -> Result<usize, JitCompileError> {
+pub(crate) fn apply_addend(addr: usize, addend: i64) -> Result<usize, JitCompileError> {
     let signed = i128::try_from(addr)
         .ok()
         .and_then(|base| base.checked_add(i128::from(addend)))
@@ -508,7 +547,7 @@ fn apply_addend(addr: usize, addend: i64) -> Result<usize, JitCompileError> {
     usize::try_from(signed).map_err(|_| JitCompileError::LayoutOverflow("relocation target addr"))
 }
 
-fn pc_rel_disp32(
+pub(crate) fn pc_rel_disp32(
     target: usize,
     next_pc: usize,
     kind: &'static str,
@@ -549,3 +588,40 @@ fn flush_icache(base: *mut u8, len: usize) {
 
 #[cfg(not(target_arch = "aarch64"))]
 fn flush_icache(_base: *mut u8, _len: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_math_and_patch_bounds_reject_overflow_under_miri() {
+        assert_eq!(align_up(0, 16), Ok(0));
+        assert_eq!(align_up(1, 16), Ok(16));
+        assert!(align_up(usize::MAX, 16).is_err());
+
+        assert_eq!(apply_addend(100, -40), Ok(60));
+        assert!(apply_addend(10, -20).is_err());
+        assert!(apply_addend(usize::MAX, 1).is_err());
+
+        assert_eq!(pc_rel_disp32(0x1008, 0x1004, "test"), Ok(4));
+        assert_eq!(pc_rel_disp32(0x1000, 0x1004, "test"), Ok(-4));
+        assert!(pc_rel_disp32(usize::MAX, 0, "test").is_err());
+
+        let mut buf = [0u8; 64];
+        let patcher = SlabPatcher {
+            base: buf.as_mut_ptr(),
+            code_len: 16,
+            total: 64,
+            cursor: 16,
+            got_map: FxHashMap::default(),
+            stub_map: FxHashMap::default(),
+        };
+        assert!(patcher.checked_patch_addr(12, 4, "X86PcRel32").is_ok());
+        assert!(patcher.checked_patch_addr(13, 4, "X86PcRel32").is_err());
+        assert!(
+            patcher
+                .checked_patch_addr(usize::MAX, 4, "X86PcRel32")
+                .is_err()
+        );
+    }
+}

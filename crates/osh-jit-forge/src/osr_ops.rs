@@ -167,9 +167,11 @@ pub(crate) fn trim_prefix_range(
     match pat {
         CompiledPattern::Literal(lit) => {
             let l = lit.as_bytes();
-            bytes
-                .starts_with(l)
-                .then_some((l.len(), bytes.len() - l.len()))
+            if bytes.starts_with(l) {
+                Some((l.len(), bytes.len() - l.len()))
+            } else {
+                None
+            }
         }
         CompiledPattern::PrefixWildcard { suffix } => {
             let suf = suffix.as_bytes();
@@ -223,7 +225,11 @@ pub(crate) fn trim_suffix_range(
     match pat {
         CompiledPattern::Literal(lit) => {
             let l = lit.as_bytes();
-            bytes.ends_with(l).then_some((0, bytes.len() - l.len()))
+            if bytes.ends_with(l) {
+                Some((0, bytes.len() - l.len()))
+            } else {
+                None
+            }
         }
         CompiledPattern::PrefixWildcard { suffix } => {
             let suf = suffix.as_bytes();

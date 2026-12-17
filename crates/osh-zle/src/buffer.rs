@@ -199,6 +199,13 @@ impl EditBuffer {
         self.text[..clamped].chars().count()
     }
 
+    /// Returns the raw mark byte offset inside [`Self::text`].
+    #[inline]
+    #[must_use]
+    pub const fn mark_byte(&self) -> usize {
+        self.mark_byte
+    }
+
     /// Sets `$MARK` from a 0-based character index, clamped to `BUFFER`.
     pub fn set_mark_char(&mut self, char_idx: usize) {
         self.mark_byte = char_to_byte_offset(&self.text, char_idx);
@@ -272,8 +279,13 @@ impl EditBuffer {
             return;
         }
         self.push_undo();
-        self.text.insert_str(self.cursor_byte, s);
+        let insert_pos = self.cursor_byte;
+        self.text.insert_str(insert_pos, s);
         self.cursor_byte += s.len();
+        if self.mark_byte > insert_pos {
+            self.mark_byte += s.len();
+        }
+        self.mark_byte = clamp_char_boundary(&self.text, self.mark_byte);
     }
 
     /// Inserts a single character at the cursor.
@@ -552,11 +564,22 @@ impl EditBuffer {
             )
         };
         self.push_undo();
-        let first = self.text[first_start..second_start].to_owned();
-        let second = self.text[second_start..second_end].to_owned();
-        let swapped = format!("{second}{first}");
-        self.text.replace_range(first_start..second_end, &swapped);
+        let first_len = second_start - first_start;
+        let second_len = second_end - second_start;
+        let mut swapped = [0u8; 8];
+        swapped[..second_len].copy_from_slice(&self.text.as_bytes()[second_start..second_end]);
+        swapped[second_len..second_len + first_len]
+            .copy_from_slice(&self.text.as_bytes()[first_start..second_start]);
+        let swapped_str = std::str::from_utf8(&swapped[..first_len + second_len])
+            .expect("swapped UTF-8 characters remain valid UTF-8");
+        self.text
+            .replace_range(first_start..second_end, swapped_str);
         self.cursor_byte = second_end;
+        if self.mark_byte == second_start {
+            self.mark_byte = first_start + second_len;
+        } else {
+            self.mark_byte = clamp_char_boundary(&self.text, self.mark_byte);
+        }
         true
     }
 

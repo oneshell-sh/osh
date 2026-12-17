@@ -27,7 +27,8 @@ pub(super) extern "C" fn osh_rt_trim_lit_prefix(
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
     let src_idx = src_val as usize;
     let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len || pidx >= bridge.patterns.len()
+    {
         return src_val;
     }
     // SAFETY: Bounds verified above; `fast_pats` and `fast_slices` are disjoint allocations.
@@ -61,7 +62,8 @@ pub(super) extern "C" fn osh_rt_trim_lit_suffix(
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
     let src_idx = src_val as usize;
     let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len || pidx >= bridge.patterns.len()
+    {
         return src_val;
     }
     // SAFETY: Bounds verified above; `fast_pats` and `fast_slices` are disjoint allocations.
@@ -97,7 +99,8 @@ pub(super) extern "C" fn osh_rt_trim_fast(
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
     let src_idx = src_val as usize;
     let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
+    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len || pidx >= bridge.patterns.len()
+    {
         return src_val;
     }
     // SAFETY: `src_idx < slices_len` verified above.
@@ -206,6 +209,12 @@ pub(super) extern "C" fn osh_rt_bytes_copy(
         return src_val;
     }
     let base = base_u32 as usize;
+    if base
+        .checked_add(VAR_POOL_WIDTH)
+        .is_none_or(|end| end > bridge.slices_len)
+    {
+        return bridge.empty_slot_idx as i64;
+    }
     let mut dst_idx = base;
     for candidate in base..base + VAR_POOL_WIDTH {
         if candidate != committed && candidate != src_idx {
@@ -215,7 +224,9 @@ pub(super) extern "C" fn osh_rt_bytes_copy(
     }
     if bridge.origins[src_idx] == SliceOrigin::Owned {
         let cloned = bridge.owned_slots[src_idx].clone();
-        bridge.write_owned(dst_idx, cloned);
+        if !bridge.write_owned(dst_idx, cloned) {
+            return bridge.empty_slot_idx as i64;
+        }
     } else {
         // SAFETY: `src_idx` and `dst_idx` are in bounds of `slices_ptr`.
         unsafe {
@@ -241,21 +252,24 @@ pub(super) extern "C" fn osh_rt_array_get(
     let Some(pos) = resolve_dense_read_index(index, elems.len(), one_based != 0) else {
         return bridge.empty_slot_idx as i64;
     };
-    let dst_idx = bridge.alloc_scratch_slot();
+    let (Ok(arr_idx), Ok(elem_idx)) = (u32::try_from(aidx), u32::try_from(pos)) else {
+        return bridge.empty_slot_idx as i64;
+    };
     let b = elems[pos].as_bytes();
+    let Ok(len) = u32::try_from(b.len()) else {
+        return bridge.empty_slot_idx as i64;
+    };
+    let dst_idx = bridge.alloc_scratch_slot();
     // SAFETY: `dst_idx` is inside `scratch_base..scratch_base+scratch_cap < slices_len`,
     // and `elems[pos]` is immutably borrowed for the entire `invoke_osr_ext` call.
     unsafe {
         *bridge.slices_ptr.add(dst_idx) = FastSlice {
             ptr: b.as_ptr(),
-            len: u32::try_from(b.len()).expect("OSR array element exceeds u32::MAX"),
+            len,
             _pad: 0,
         };
     }
-    bridge.origins[dst_idx] = SliceOrigin::Array {
-        arr_idx: aidx as u32,
-        elem_idx: pos as u32,
-    };
+    bridge.origins[dst_idx] = SliceOrigin::Array { arr_idx, elem_idx };
     dst_idx as i64
 }
 
@@ -277,7 +291,9 @@ pub(super) extern "C" fn osh_rt_assoc_get(
         return bridge.empty_slot_idx as i64;
     };
     let dst_idx = bridge.alloc_scratch_slot();
-    bridge.write_owned(dst_idx, val);
+    if !bridge.write_owned(dst_idx, val) {
+        return bridge.empty_slot_idx as i64;
+    }
     dst_idx as i64
 }
 

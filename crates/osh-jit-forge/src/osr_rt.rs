@@ -190,11 +190,24 @@ pub(super) struct OsrBridge<'a> {
 
 impl OsrBridge<'_> {
     #[inline]
-    pub(super) fn write_owned(&mut self, dst_idx: usize, val: SmallBytes) {
+    pub(super) fn write_owned(&mut self, dst_idx: usize, val: SmallBytes) -> bool {
+        if dst_idx >= self.slices_len
+            || dst_idx >= self.owned_slots.len()
+            || dst_idx >= self.origins.len()
+        {
+            return false;
+        }
+        let Ok(len) = u32::try_from(val.len()) else {
+            // SAFETY: `dst_idx < self.slices_len` verified above.
+            unsafe {
+                *self.slices_ptr.add(dst_idx) = FastSlice::EMPTY;
+            }
+            self.origins[dst_idx] = SliceOrigin::Empty;
+            return false;
+        };
         self.owned_slots[dst_idx] = val;
         let b = self.owned_slots[dst_idx].as_bytes();
-        let len = u32::try_from(b.len()).expect("OSR byte slice exceeds u32::MAX");
-        // SAFETY: `dst_idx < self.slices_len` is upheld by all callers; `owned_slots` is
+        // SAFETY: `dst_idx < self.slices_len` verified above; `owned_slots` is
         // fixed-length and never reallocated during `entry.invoke`, so `b.as_ptr()` stays pinned.
         unsafe {
             *self.slices_ptr.add(dst_idx) = FastSlice {
@@ -204,6 +217,7 @@ impl OsrBridge<'_> {
             };
         }
         self.origins[dst_idx] = SliceOrigin::Owned;
+        true
     }
 
     #[inline]
@@ -214,6 +228,13 @@ impl OsrBridge<'_> {
         start: usize,
         new_len: usize,
     ) {
+        if dst_idx >= self.slices_len
+            || src_idx >= self.slices_len
+            || dst_idx >= self.origins.len()
+            || src_idx >= self.origins.len()
+        {
+            return;
+        }
         if new_len == 0 {
             // SAFETY: `dst_idx < self.slices_len`.
             unsafe {
@@ -223,16 +244,31 @@ impl OsrBridge<'_> {
             return;
         }
         if self.origins[src_idx] == SliceOrigin::Owned {
-            let sliced = self.owned_slots[src_idx].slice(start..start + new_len);
-            self.write_owned(dst_idx, sliced);
+            let Some(end) = start.checked_add(new_len) else {
+                return;
+            };
+            let Some(sliced) = self.owned_slots[src_idx].try_slice(start..end) else {
+                return;
+            };
+            let _ = self.write_owned(dst_idx, sliced);
             return;
         }
-        // SAFETY: `src_idx` and `dst_idx` are in bounds and `start + new_len <= src.len`.
+        let Ok(len_u32) = u32::try_from(new_len) else {
+            return;
+        };
+        // SAFETY: `src_idx` and `dst_idx` are in bounds; verify `start + new_len <= src.len`
+        // before offsetting `src.ptr`.
         unsafe {
             let src = *self.slices_ptr.add(src_idx);
+            let Some(end) = start.checked_add(new_len) else {
+                return;
+            };
+            if end > src.len as usize {
+                return;
+            }
             *self.slices_ptr.add(dst_idx) = FastSlice {
                 ptr: src.ptr.add(start),
-                len: new_len as u32,
+                len: len_u32,
                 _pad: 0,
             };
         }
@@ -250,7 +286,7 @@ impl OsrBridge<'_> {
     }
 
     pub(super) fn materialize_slice(&self, idx: usize) -> SmallBytes {
-        if idx >= self.slices_len {
+        if idx >= self.slices_len || idx >= self.origins.len() {
             return SmallBytes::empty();
         }
         // SAFETY: `idx < self.slices_len` verified above.
@@ -260,12 +296,24 @@ impl OsrBridge<'_> {
         }
         match self.origins[idx] {
             SliceOrigin::Empty => SmallBytes::empty(),
-            SliceOrigin::Owned => self.owned_slots[idx].clone(),
-            SliceOrigin::Literal(li) => slice_from_origin(&self.literals[li as usize], fs),
-            SliceOrigin::InitVar(vi) => slice_from_origin(&self.init_bytes[vi as usize], fs),
-            SliceOrigin::Array { arr_idx, elem_idx } => {
-                slice_from_origin(&self.arrays[arr_idx as usize][elem_idx as usize], fs)
-            }
+            SliceOrigin::Owned => self
+                .owned_slots
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(SmallBytes::empty),
+            SliceOrigin::Literal(li) => self
+                .literals
+                .get(li as usize)
+                .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
+            SliceOrigin::InitVar(vi) => self
+                .init_bytes
+                .get(vi as usize)
+                .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
+            SliceOrigin::Array { arr_idx, elem_idx } => self
+                .arrays
+                .get(arr_idx as usize)
+                .and_then(|arr| arr.get(elem_idx as usize))
+                .map_or_else(SmallBytes::empty, |sb| slice_from_origin(sb, fs)),
         }
     }
 }
@@ -277,11 +325,13 @@ fn slice_from_origin(orig: &SmallBytes, fs: FastSlice) -> SmallBytes {
     let orig_bytes = orig.as_bytes();
     let base_ptr = orig_bytes.as_ptr() as usize;
     let start = (fs.ptr as usize).saturating_sub(base_ptr);
-    let end = start + fs.len as usize;
+    let Some(end) = start.checked_add(fs.len as usize) else {
+        return SmallBytes::empty();
+    };
     if start == 0 && end == orig_bytes.len() {
         orig.clone()
     } else {
-        orig.slice(start..end)
+        orig.try_slice(start..end).unwrap_or_else(SmallBytes::empty)
     }
 }
 
@@ -343,6 +393,26 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     else {
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     };
+    if u32::try_from(total_slices).is_err() || u32::try_from(env.arrays.len()).is_err() {
+        return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+    }
+    for &arr in env.arrays {
+        if u32::try_from(arr.len()).is_err() {
+            return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+        }
+        for elem in arr {
+            if u32::try_from(elem.len()).is_err() {
+                return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+            }
+        }
+    }
+    for map in env.assoc_maps.iter() {
+        for val in map.values() {
+            if u32::try_from(val.len()).is_err() {
+                return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
+            }
+        }
+    }
     let pat_base = lit_len + var_len;
     let pool_base = pat_base + pat_len * 2;
     let scratch_base = pool_base + var_len * VAR_POOL_WIDTH;
