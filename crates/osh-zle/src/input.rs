@@ -89,6 +89,16 @@ impl KeyDecoder {
         Self::default()
     }
 
+    /// Returns `true` when the next buffered byte is a printable character or CR/LF,
+    /// allowing `self-insert` redraws to coalesce without delaying control or escape widgets.
+    #[inline]
+    #[must_use]
+    pub fn next_pending_is_plain_or_enter(&self) -> bool {
+        self.pending
+            .get(self.pos)
+            .is_some_and(|&b| matches!(b, b'\r' | b'\n' | 0x20..=0x7e | 0x80..=0xff))
+    }
+
     /// Clears any buffered unread input bytes.
     pub fn clear(&mut self) {
         self.pending.clear();

@@ -169,6 +169,7 @@ impl ZleEditor {
         self.render_current(raw_guard.world_mut(), out_fd);
 
         // 4. Main key-reading and widget-dispatch loop.
+        let mut dirty_render = false;
         loop {
             let pending = raw_guard.world_mut().take_pending_signals();
             if pending.contains(SIGINT) {
@@ -237,17 +238,38 @@ impl ZleEditor {
 
             match action {
                 LoopAction::Continue => {
-                    self.invoke_lifecycle_widget(
-                        b"zle-line-pre-redraw",
-                        state,
-                        raw_guard.world_mut(),
-                        host,
-                    );
-                    self.render_current(raw_guard.world_mut(), out_fd);
+                    let coalesce_redraw = self.decoder.next_pending_is_plain_or_enter()
+                        && matches!(event.kind, KeyKind::Char(_))
+                        && self.isearch.is_none()
+                        && !self.completion.is_active()
+                        && self.buffer.postdisplay().is_empty()
+                        && self.last_widget.as_bytes() == b"self-insert";
+                    if coalesce_redraw {
+                        dirty_render = true;
+                    } else {
+                        self.invoke_lifecycle_widget(
+                            b"zle-line-pre-redraw",
+                            state,
+                            raw_guard.world_mut(),
+                            host,
+                        );
+                        self.render_current(raw_guard.world_mut(), out_fd);
+                        dirty_render = false;
+                    }
                 }
                 LoopAction::Accept => {
                     let full = self.buffer.full_line();
                     if !host.is_line_complete(full.as_bytes()) {
+                        if dirty_render {
+                            self.invoke_lifecycle_widget(
+                                b"zle-line-pre-redraw",
+                                state,
+                                raw_guard.world_mut(),
+                                host,
+                            );
+                            self.render_current(raw_guard.world_mut(), out_fd);
+                            dirty_render = false;
+                        }
                         self.buffer.commit_line_to_prebuffer();
                         self.completion.clear();
                         self.isearch = None;
@@ -265,9 +287,19 @@ impl ZleEditor {
                     }
                     let needs_clean_redraw =
                         !self.buffer.postdisplay().is_empty() || self.completion.is_active();
-                    if needs_clean_redraw {
-                        self.buffer.clear_postdisplay();
-                        self.completion.clear();
+                    if needs_clean_redraw || dirty_render {
+                        if needs_clean_redraw {
+                            self.buffer.clear_postdisplay();
+                            self.completion.clear();
+                        }
+                        if dirty_render {
+                            self.invoke_lifecycle_widget(
+                                b"zle-line-pre-redraw",
+                                state,
+                                raw_guard.world_mut(),
+                                host,
+                            );
+                        }
                         self.render_current(raw_guard.world_mut(), out_fd);
                     }
                     self.invoke_lifecycle_widget(
