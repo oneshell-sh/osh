@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `792df72b35e0ad842207641a1f466939134aa112` (verified against the real Rust sources below; note active Finding B7 on `OsrDeoptBridge`).
+- `sync_commit`: `60673fb49106ddd631f5c0fba8ee8309e07c2cf1` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites; Finding B7 closed).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
