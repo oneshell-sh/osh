@@ -1,47 +1,24 @@
-//! Binary encoder for [`CachedUnitRef`] batches with file-local symbol remapping.
+//! Binary encoder for [`HirUnit`] arenas with file-local symbol remapping.
 
 use std::collections::HashMap;
 
 use osh_core::{DialectId, Interner, SmallBytes, Span, Symbol};
 
-use crate::codec::{
-    CachedUnitRef, HIR_CACHE_MAGIC, HIR_CACHE_VERSION, fnv1a_64, pack_syntax_options,
-};
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::HirUnit;
-pub(super) fn encode_units(units: &[CachedUnitRef<'_>], interner: &Interner) -> Vec<u8> {
-    let mut enc = Encoder::new();
-    enc.write_var_usize(units.len());
-    for cu in units {
-        enc.write_cached_unit(*cu);
-    }
 
-    let mut out = Vec::with_capacity(16 + enc.sym_list.len() * 12 + enc.buf.len());
-    out.extend_from_slice(&HIR_CACHE_MAGIC);
-    out.extend_from_slice(&HIR_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-
-    write_var_usize_to(&mut out, enc.sym_list.len());
-    for sym in enc.sym_list {
-        let bytes = interner.resolve_small(sym).as_bytes();
-        write_var_usize_to(&mut out, bytes.len());
-        out.extend_from_slice(bytes);
-    }
-    out.extend_from_slice(&enc.buf);
-
-    let checksum = fnv1a_64(&out[16..]);
-    out[8..16].copy_from_slice(&checksum.to_le_bytes());
-    out
-}
-
-pub(super) struct Encoder {
+/// Streaming binary encoder collecting a deduplicated local symbol table alongside encoded bytes.
+#[derive(Default, Debug)]
+pub struct Encoder {
     buf: Vec<u8>,
     sym_map: HashMap<Symbol, u32>,
     sym_list: Vec<Symbol>,
 }
 
 impl Encoder {
-    fn new() -> Self {
+    /// Creates an empty binary IR encoder.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(256),
             sym_map: HashMap::new(),
@@ -49,23 +26,46 @@ impl Encoder {
         }
     }
 
+    /// Appends the deduplicated symbol table followed by the encoded body into `out`.
+    pub fn write_symbol_table_and_body(&self, out: &mut Vec<u8>, interner: &Interner) {
+        out.reserve(self.sym_list.len() * 12 + self.buf.len() + 8);
+        write_var_usize_to(out, self.sym_list.len());
+        for &sym in &self.sym_list {
+            let bytes = interner.resolve_small(sym).as_bytes();
+            write_var_usize_to(out, bytes.len());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(&self.buf);
+    }
+
+    /// Appends raw bytes directly to the encoded stream.
     #[inline]
-    pub(super) fn write_u8(&mut self, v: u8) {
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    pub fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }
 
     #[inline]
-    pub(super) fn write_bool(&mut self, v: bool) {
+    pub fn write_bool(&mut self, v: bool) {
         self.buf.push(u8::from(v));
     }
 
     #[inline]
-    pub(super) fn write_u64_le(&mut self, v: u64) {
+    pub fn write_u64_le(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     #[inline]
-    pub(super) fn write_var_u32(&mut self, mut v: u32) {
+    pub fn write_i64_le(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_var_u32(&mut self, mut v: u32) {
         while v >= 0x80 {
             self.buf.push((v as u8 & 0x7f) | 0x80);
             v >>= 7;
@@ -74,7 +74,7 @@ impl Encoder {
     }
 
     #[inline]
-    pub(super) fn write_var_u64(&mut self, mut v: u64) {
+    pub fn write_var_u64(&mut self, mut v: u64) {
         while v >= 0x80 {
             self.buf.push((v as u8 & 0x7f) | 0x80);
             v >>= 7;
@@ -83,18 +83,18 @@ impl Encoder {
     }
 
     #[inline]
-    pub(super) fn write_var_usize(&mut self, v: usize) {
+    pub fn write_var_usize(&mut self, v: usize) {
         write_var_usize_to(&mut self.buf, v);
     }
 
     #[inline]
-    pub(super) fn write_zigzag_i32(&mut self, v: i32) {
+    pub fn write_zigzag_i32(&mut self, v: i32) {
         let zz = ((v << 1) ^ (v >> 31)) as u32;
         self.write_var_u32(zz);
     }
 
     #[inline]
-    pub(super) fn write_zigzag_i64(&mut self, v: i64) {
+    pub fn write_zigzag_i64(&mut self, v: i64) {
         let zz = ((v << 1) ^ (v >> 63)) as u64;
         self.write_var_u64(zz);
     }
@@ -116,7 +116,7 @@ impl Encoder {
     }
 
     #[inline]
-    pub(super) fn write_sym(&mut self, sym: Symbol) {
+    pub fn write_sym(&mut self, sym: Symbol) {
         let local = match self.sym_map.get(&sym) {
             Some(&id) => id,
             None => {
@@ -185,17 +185,8 @@ impl Encoder {
         }
     }
 
-    fn write_cached_unit(&mut self, cu: CachedUnitRef<'_>) {
-        self.write_var_u32(cu.start_byte);
-        self.write_var_u32(cu.end_byte);
-        self.buf
-            .extend_from_slice(&pack_syntax_options(cu.syntax_opts));
-        self.write_u64_le(cu.alias_fingerprint);
-        self.write_u64_le(cu.disabled_reswords_fp);
-        self.write_hir_unit(cu.unit);
-    }
-
-    fn write_hir_unit(&mut self, unit: &HirUnit) {
+    /// Encodes a complete [`HirUnit`] arena into the stream.
+    pub fn write_hir_unit(&mut self, unit: &HirUnit) {
         let HirUnit {
             dialect,
             root,

@@ -1,5 +1,6 @@
 //! Unit and integration tests for `osh-vm` across `MockWorld` and `UnixWorld`.
 
+mod bc_codec_tests;
 mod eval_tests;
 mod extra_tests;
 mod flow_tests;

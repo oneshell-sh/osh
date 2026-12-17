@@ -471,7 +471,7 @@ impl ShellVm {
         unit: Arc<HirUnit>,
     ) -> Result<ExitStatus, VmError> {
         let root_chunk = compile_hir(unit)?;
-        self.run_chunk(state, world, builtins, host, root_chunk)
+        self.exec_chunk(state, world, builtins, host, root_chunk)
     }
 
     pub(super) fn get_or_compile_function(
@@ -494,7 +494,12 @@ impl ShellVm {
         Ok(compiled)
     }
 
-    fn run_chunk<W: OsWorld, B: BuiltinDispatcher<W>>(
+    /// Executes an already-compiled, validated [`BytecodeChunk`] directly (skipping `verify_hir` and `compile_hir`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on state, OS, runtime, call-depth, or `exit` events.
+    pub fn exec_chunk<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut self,
         state: &mut ShellState,
         world: &mut W,

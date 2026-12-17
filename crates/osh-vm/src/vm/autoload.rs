@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use osh_core::{AliasMode, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, FunctionEntry};
-use osh_sys::{OpenFlags, OsWorld};
+use osh_sys::{FileMeta, OpenFlags, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
 use crate::traits::BuiltinDispatcher;
@@ -38,7 +38,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         let fpath_dirs = resolve_fpath_dirs(ctx);
         read_autoload_file(ctx.world, &fpath_dirs, cmd_name)?
     };
-    let Some((raw_found_path, file_bytes)) = found else {
+    let Some((raw_found_path, found_meta, file_bytes)) = found else {
         return Ok(AutoloadOutcome::NotFound);
     };
     let found_path = absolutize_path(ctx.world, raw_found_path.as_bytes());
@@ -69,20 +69,47 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     let ksh_style = spec.ksh_style || ctx.state.hot_opt(osh_state::HotOptions::KSH_AUTOLOAD);
     let is_sole_fn_def = !ksh_style && looks_like_sole_fn_def(cmd_name, &file_bytes);
     let eval_res = if is_sole_fn_def {
-        ctx.host
-            .eval_bytes(ctx.state, ctx.world, load_dialect, &file_bytes)
+        ctx.host.eval_autoload_bytes(
+            ctx.state,
+            ctx.world,
+            load_dialect,
+            &found_path,
+            found_meta,
+            &file_bytes,
+            false,
+        )
     } else if !ksh_style {
         let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
-        ctx.host
-            .eval_bytes(ctx.state, ctx.world, load_dialect, &wrapped)
+        ctx.host.eval_autoload_bytes(
+            ctx.state,
+            ctx.world,
+            load_dialect,
+            &found_path,
+            found_meta,
+            &wrapped,
+            true,
+        )
     } else {
-        let res = ctx
-            .host
-            .eval_bytes(ctx.state, ctx.world, load_dialect, &file_bytes);
+        let res = ctx.host.eval_autoload_bytes(
+            ctx.state,
+            ctx.world,
+            load_dialect,
+            &found_path,
+            found_meta,
+            &file_bytes,
+            false,
+        );
         if res.is_ok() && !ctx.state.functions.contains(sym) {
             let wrapped = wrap_zsh_autoload_body(cmd_name, &file_bytes);
-            ctx.host
-                .eval_bytes(ctx.state, ctx.world, load_dialect, &wrapped)
+            ctx.host.eval_autoload_bytes(
+                ctx.state,
+                ctx.world,
+                load_dialect,
+                &found_path,
+                found_meta,
+                &wrapped,
+                true,
+            )
         } else {
             res
         }
@@ -166,7 +193,7 @@ fn read_autoload_file<W: OsWorld>(
     world: &mut W,
     fpath_dirs: &[SmallBytes],
     cmd_name: &[u8],
-) -> Result<Option<(SmallBytes, Vec<u8>)>, VmError> {
+) -> Result<Option<(SmallBytes, FileMeta, Vec<u8>)>, VmError> {
     if cmd_name.is_empty() || cmd_name.contains(&0) {
         return Ok(None);
     }
@@ -184,7 +211,10 @@ fn read_autoload_file<W: OsWorld>(
         let Ok(nfb) = NulFreeBytes::new(candidate) else {
             continue;
         };
-        if !world.stat(&nfb).is_ok_and(|m| m.is_file) {
+        let Ok(meta) = world.stat(&nfb) else {
+            continue;
+        };
+        if !meta.is_file {
             continue;
         }
         let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
@@ -208,7 +238,11 @@ fn read_autoload_file<W: OsWorld>(
         if let Some(err) = read_err {
             return Err(VmError::Sys(err));
         }
-        return Ok(Some((SmallBytes::from_slice(nfb.as_bytes()), content)));
+        return Ok(Some((
+            SmallBytes::from_slice(nfb.as_bytes()),
+            meta,
+            content,
+        )));
     }
     Ok(None)
 }
@@ -216,14 +250,17 @@ fn read_autoload_file<W: OsWorld>(
 fn read_single_autoload_file<W: OsWorld>(
     world: &mut W,
     path: &[u8],
-) -> Result<Option<(SmallBytes, Vec<u8>)>, VmError> {
+) -> Result<Option<(SmallBytes, FileMeta, Vec<u8>)>, VmError> {
     if path.is_empty() || path.contains(&0) {
         return Ok(None);
     }
     let Ok(nfb) = NulFreeBytes::new(path) else {
         return Ok(None);
     };
-    if !world.stat(&nfb).is_ok_and(|m| m.is_file) {
+    let Ok(meta) = world.stat(&nfb) else {
+        return Ok(None);
+    };
+    if !meta.is_file {
         return Ok(None);
     }
     let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
@@ -247,7 +284,11 @@ fn read_single_autoload_file<W: OsWorld>(
     if let Some(err) = read_err {
         return Err(VmError::Sys(err));
     }
-    Ok(Some((SmallBytes::from_slice(nfb.as_bytes()), content)))
+    Ok(Some((
+        SmallBytes::from_slice(nfb.as_bytes()),
+        meta,
+        content,
+    )))
 }
 
 fn absolutize_path<W: OsWorld>(world: &W, raw: &[u8]) -> SmallBytes {

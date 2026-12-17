@@ -14,7 +14,7 @@ use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError, expand_prompt as vm_expand_prompt};
 use osh_zle::{CompletionItem, ZleHost, default_complete_word};
 
-use crate::session::SessionHost;
+use crate::session_host::SessionHost;
 
 /// Borrowed host adapter implementing [`ZleHost`] over a live [`crate::ShellSession`].
 #[derive(Debug)]

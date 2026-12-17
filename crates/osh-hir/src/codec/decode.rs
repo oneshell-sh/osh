@@ -1,81 +1,20 @@
-//! Binary decoder for `OSHC` cached [`HirUnit`] batches (header, primitives, units).
+//! Binary decoder for [`HirUnit`] arenas with file-local symbol remapping.
 
 use std::sync::Arc;
 
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, Symbol};
 use smallvec::SmallVec;
 
-use crate::codec::{
-    CachedUnit, CodecError, HIR_CACHE_MAGIC, HIR_CACHE_VERSION, fnv1a_64, unpack_syntax_options,
-};
+use crate::codec::CodecError;
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::HirUnit;
+
 const MAX_RECURSION_DEPTH: u16 = 256;
 const MAX_PREALLOC: usize = 4096;
 
-pub(super) fn decode_units(
-    bytes: &[u8],
-    source: &[u8],
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> Result<Vec<CachedUnit>, CodecError> {
-    if bytes.len() < 16 {
-        return Err(CodecError::Truncated);
-    }
-    if bytes[0..4] != HIR_CACHE_MAGIC {
-        return Err(CodecError::InvalidMagic);
-    }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != HIR_CACHE_VERSION {
-        return Err(CodecError::VersionMismatch {
-            found: version,
-            expected: HIR_CACHE_VERSION,
-        });
-    }
-    let expected_csum = u64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    let payload = &bytes[16..];
-    if fnv1a_64(payload) != expected_csum {
-        return Err(CodecError::ChecksumMismatch);
-    }
-
-    let mut dec = Decoder {
-        bytes: payload,
-        pos: 0,
-        source_id,
-        syms: Vec::new(),
-        depth: 0,
-    };
-
-    let sym_count = dec.read_var_usize()?;
-    if sym_count > dec.remaining() {
-        return Err(CodecError::Truncated);
-    }
-    let mut syms = Vec::with_capacity(sym_count.min(MAX_PREALLOC));
-    for _ in 0..sym_count {
-        let len = dec.read_var_usize()?;
-        let slice = dec.read_slice(len)?;
-        syms.push(interner.intern(slice));
-    }
-    dec.syms = syms;
-
-    let unit_count = dec.read_var_usize()?;
-    if unit_count > dec.remaining() {
-        return Err(CodecError::Truncated);
-    }
-    let mut units = Vec::with_capacity(unit_count.min(MAX_PREALLOC));
-    for _ in 0..unit_count {
-        units.push(dec.read_cached_unit(source)?);
-    }
-
-    if dec.remaining() != 0 {
-        return Err(CodecError::TrailingBytes);
-    }
-    Ok(units)
-}
-
-pub(super) struct Decoder<'a> {
+/// Streaming binary decoder holding the interned file-local symbol table.
+#[derive(Debug)]
+pub struct Decoder<'a> {
     bytes: &'a [u8],
     pos: usize,
     source_id: SourceId,
@@ -84,8 +23,41 @@ pub(super) struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
+    /// Parses a leading symbol table produced by [`crate::HirEncoder::write_symbol_table_and_body`]
+    /// into `interner` and returns a decoder positioned at the body payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if the symbol table is truncated or has an invalid varint.
+    pub fn from_symbol_table(
+        payload: &'a [u8],
+        source_id: SourceId,
+        interner: &mut Interner,
+    ) -> Result<Self, CodecError> {
+        let mut dec = Self {
+            bytes: payload,
+            pos: 0,
+            source_id,
+            syms: Vec::new(),
+            depth: 0,
+        };
+        let sym_count = dec.read_var_usize()?;
+        if sym_count > dec.remaining() {
+            return Err(CodecError::Truncated);
+        }
+        let mut syms = Vec::with_capacity(sym_count.min(MAX_PREALLOC));
+        for _ in 0..sym_count {
+            let len = dec.read_var_usize()?;
+            let slice = dec.read_slice(len)?;
+            syms.push(interner.intern(slice));
+        }
+        dec.syms = syms;
+        Ok(dec)
+    }
+
     #[inline]
-    pub(super) fn remaining(&self) -> usize {
+    #[must_use]
+    pub fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
 
@@ -104,14 +76,14 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_u8(&mut self) -> Result<u8, CodecError> {
+    pub fn read_u8(&mut self) -> Result<u8, CodecError> {
         let b = *self.bytes.get(self.pos).ok_or(CodecError::Truncated)?;
         self.pos += 1;
         Ok(b)
     }
 
     #[inline]
-    pub(super) fn read_bool(&mut self) -> Result<bool, CodecError> {
+    pub fn read_bool(&mut self) -> Result<bool, CodecError> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -130,7 +102,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_slice(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
+    pub fn read_slice(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
         let end = self.pos.checked_add(len).ok_or(CodecError::Truncated)?;
         if end > self.bytes.len() {
             return Err(CodecError::Truncated);
@@ -141,7 +113,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_u64_le(&mut self) -> Result<u64, CodecError> {
+    pub fn read_u64_le(&mut self) -> Result<u64, CodecError> {
         let s = self.read_slice(8)?;
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
@@ -149,7 +121,15 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_var_u32(&mut self) -> Result<u32, CodecError> {
+    pub fn read_i64_le(&mut self) -> Result<i64, CodecError> {
+        let s = self.read_slice(8)?;
+        Ok(i64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline]
+    pub fn read_var_u32(&mut self) -> Result<u32, CodecError> {
         let mut result = 0u32;
         let mut shift = 0u32;
         loop {
@@ -170,7 +150,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_var_u64(&mut self) -> Result<u64, CodecError> {
+    pub fn read_var_u64(&mut self) -> Result<u64, CodecError> {
         let mut result = 0u64;
         let mut shift = 0u32;
         loop {
@@ -191,19 +171,19 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_var_usize(&mut self) -> Result<usize, CodecError> {
+    pub fn read_var_usize(&mut self) -> Result<usize, CodecError> {
         let v = self.read_var_u64()?;
         usize::try_from(v).map_err(|_| CodecError::InvalidVarint)
     }
 
     #[inline]
-    pub(super) fn read_zigzag_i32(&mut self) -> Result<i32, CodecError> {
+    pub fn read_zigzag_i32(&mut self) -> Result<i32, CodecError> {
         let zz = self.read_var_u32()?;
         Ok(((zz >> 1) as i32) ^ -((zz & 1) as i32))
     }
 
     #[inline]
-    pub(super) fn read_zigzag_i64(&mut self) -> Result<i64, CodecError> {
+    pub fn read_zigzag_i64(&mut self) -> Result<i64, CodecError> {
         let zz = self.read_var_u64()?;
         Ok(((zz >> 1) as i64) ^ -((zz & 1) as i64))
     }
@@ -216,7 +196,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    pub(super) fn read_sym(&mut self) -> Result<Symbol, CodecError> {
+    pub fn read_sym(&mut self) -> Result<Symbol, CodecError> {
         let local = self.read_var_usize()?;
         self.syms
             .get(local)
@@ -299,7 +279,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    pub(super) fn checked_count(&self, count: usize) -> Result<usize, CodecError> {
+    pub fn checked_count(&self, count: usize) -> Result<usize, CodecError> {
         if count > self.remaining() {
             return Err(CodecError::Truncated);
         }
@@ -328,26 +308,12 @@ impl<'a> Decoder<'a> {
         Ok(out)
     }
 
-    fn read_cached_unit(&mut self, source: &[u8]) -> Result<CachedUnit, CodecError> {
-        let start_byte = self.read_var_u32()?;
-        let end_byte = self.read_var_u32()?;
-        let raw_opts = self.read_slice(4)?;
-        let syntax_opts =
-            unpack_syntax_options([raw_opts[0], raw_opts[1], raw_opts[2], raw_opts[3]])?;
-        let alias_fingerprint = self.read_u64_le()?;
-        let disabled_reswords_fp = self.read_u64_le()?;
-        let unit = self.read_hir_unit(source, start_byte, end_byte)?;
-        Ok(CachedUnit {
-            start_byte,
-            end_byte,
-            syntax_opts,
-            alias_fingerprint,
-            disabled_reswords_fp,
-            unit,
-        })
-    }
-
-    fn read_hir_unit(
+    /// Decodes a [`HirUnit`] arena, reconstructing `unit.source` from `&source[start_byte..end_byte]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] on truncation, malformed tags, out-of-bounds symbol IDs, or invalid source range.
+    pub fn read_hir_unit(
         &mut self,
         source: &[u8],
         start_byte: u32,

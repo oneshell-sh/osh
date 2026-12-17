@@ -3,7 +3,7 @@
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::ShellState;
-use osh_sys::OsWorld;
+use osh_sys::{FileMeta, OsWorld};
 
 use crate::error::VmError;
 
@@ -48,6 +48,46 @@ pub trait EvalHost<W: OsWorld> {
         world: &mut W,
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError>;
+
+    /// Evaluates file-backed autoload bytes under `dialect`, enabling metadata-keyed bytecode caching.
+    ///
+    /// Default implementation delegates to [`Self::eval_bytes`] for test hosts without disk caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on syntax, state, OS, or runtime failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "autoload file context carries path, stat metadata, and wrapper tag"
+    )]
+    fn eval_autoload_bytes(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        dialect: DialectId,
+        _path: &SmallBytes,
+        _meta: FileMeta,
+        source: &[u8],
+        _wrapped: bool,
+    ) -> Result<ExitStatus, VmError> {
+        self.eval_bytes(state, world, dialect, source)
+    }
+
+    /// Compiles a source file into an `OSHB` `.zwc` bytecode bundle at `zwc_path` (`zcompile`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the source cannot be read, parsed, compiled, or written.
+    fn compile_zwc_file(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _src_path: &SmallBytes,
+        _zwc_path: &SmallBytes,
+        _unaliased: bool,
+    ) -> Result<ExitStatus, VmError> {
+        Ok(ExitStatus::SUCCESS)
+    }
 }
 
 /// Builtin command lookup and execution seam implemented by `osh-builtins`.

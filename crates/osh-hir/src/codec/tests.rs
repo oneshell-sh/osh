@@ -578,59 +578,38 @@ fn round_trip_exhaustive_hir_and_symbol_remapping() {
     assert_eq!(verify_hir(&unit), Ok(()));
     let orig_sexpr = format_hir(&unit, &interner1);
 
-    let opts = SyntaxOptions {
-        extended_glob: true,
-        rc_quotes: true,
-        ..SyntaxOptions::for_dialect(DialectId::Zsh, false)
-    };
-    let cu = CachedUnit {
-        start_byte: 4,
-        end_byte: source.len() as u32,
-        syntax_opts: opts,
-        alias_fingerprint: 0xdead_beef_cafe_babe,
-        disabled_reswords_fp: 0x0123_4567_89ab_cdef,
-        unit,
-    };
-
-    let encoded = encode_cached_units(&[cu.as_ref()], &interner1);
+    let mut enc = HirEncoder::new();
+    enc.write_hir_unit(&unit);
+    let mut encoded = Vec::new();
+    enc.write_symbol_table_and_body(&mut encoded, &interner1);
 
     // Decode into a fresh Interner with different pre-populated symbols so all Symbol IDs shift!
     let mut interner2 = Interner::new();
     interner2.intern_str("noise_0");
     interner2.intern_str("noise_1");
     interner2.intern_str("noise_2");
-    let decoded = decode_cached_units(&encoded, source, SourceId(99), &mut interner2).unwrap();
-    assert_eq!(decoded.len(), 1);
-    let out = &decoded[0];
-    assert_eq!(out.start_byte, cu.start_byte);
-    assert_eq!(out.end_byte, cu.end_byte);
-    assert_eq!(out.syntax_opts, cu.syntax_opts);
-    assert_eq!(out.alias_fingerprint, cu.alias_fingerprint);
-    assert_eq!(out.disabled_reswords_fp, cu.disabled_reswords_fp);
-    assert_eq!(out.unit.source.as_deref(), Some(&source[4..]));
-    assert_eq!(out.unit.func_line_base, Some(2));
-    assert_eq!(out.unit.source_byte_base, 4);
-    assert_eq!(out.unit.source_line_base, 2);
-    assert_eq!(out.unit.arith_c_prec, cu.unit.arith_c_prec);
-    assert!(
-        out.unit
-            .stmts
-            .iter()
-            .all(|(_, sp)| sp.source == SourceId(99))
-    );
-    assert!(
-        out.unit
-            .words
-            .iter()
-            .all(|(_, sp)| sp.source == SourceId(99))
-    );
-    assert_eq!(verify_hir(&out.unit), Ok(()));
-    assert_eq!(format_hir(&out.unit, &interner2), orig_sexpr);
+    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(99), &mut interner2).unwrap();
+    let out = dec.read_hir_unit(source, 4, source.len() as u32).unwrap();
+    assert_eq!(dec.remaining(), 0);
+    assert_eq!(out.source.as_deref(), Some(&source[4..]));
+    assert_eq!(out.func_line_base, Some(2));
+    assert_eq!(out.source_byte_base, 4);
+    assert_eq!(out.source_line_base, 2);
+    assert_eq!(out.arith_c_prec, unit.arith_c_prec);
+    assert!(out.stmts.iter().all(|(_, sp)| sp.source == SourceId(99)));
+    assert!(out.words.iter().all(|(_, sp)| sp.source == SourceId(99)));
+    assert_eq!(verify_hir(&out), Ok(()));
+    assert_eq!(format_hir(&out, &interner2), orig_sexpr);
 
     // Re-encoding and decoding into the SAME interner2 yields exact struct equality.
-    let reencoded = encode_cached_units(&[out.as_ref()], &interner2);
-    let round2 = decode_cached_units(&reencoded, source, SourceId(99), &mut interner2).unwrap();
-    assert_eq!(round2, decoded);
+    let mut enc2 = HirEncoder::new();
+    enc2.write_hir_unit(&out);
+    let mut reencoded = Vec::new();
+    enc2.write_symbol_table_and_body(&mut reencoded, &interner2);
+    let mut dec2 = HirDecoder::from_symbol_table(&reencoded, SourceId(99), &mut interner2).unwrap();
+    let round2 = dec2.read_hir_unit(source, 4, source.len() as u32).unwrap();
+    assert_eq!(dec2.remaining(), 0);
+    assert_eq!(round2, out);
 }
 
 #[test]
@@ -657,79 +636,30 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
     unit.source = Some(Arc::from(&source[..]));
     unit.set_root(root);
 
-    let cu = CachedUnit {
-        start_byte: 0,
-        end_byte: source.len() as u32,
-        syntax_opts: SyntaxOptions::default(),
-        alias_fingerprint: 0,
-        disabled_reswords_fp: 0,
-        unit,
-    };
-    let encoded = encode_cached_units(&[cu.as_ref()], &interner);
+    let mut enc = HirEncoder::new();
+    enc.write_hir_unit(&unit);
+    let mut encoded = Vec::new();
+    enc.write_symbol_table_and_body(&mut encoded, &interner);
 
     // 1. Truncation at every prefix length fails cleanly without panicking.
     for cut in 0..encoded.len() {
         let mut fresh = Interner::new();
-        assert!(decode_cached_units(&encoded[..cut], source, SourceId(0), &mut fresh).is_err());
+        let res = HirDecoder::from_symbol_table(&encoded[..cut], SourceId(0), &mut fresh)
+            .and_then(|mut d| d.read_hir_unit(source, 0, source.len() as u32));
+        assert!(res.is_err());
     }
 
-    // 2. Bad magic.
-    let mut bad_magic = encoded.clone();
-    bad_magic[0] = b'X';
+    // 2. Shorter source buffer than unit end_byte fails InvalidSourceRange.
+    let mut fresh = Interner::new();
+    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(0), &mut fresh).unwrap();
     assert_eq!(
-        decode_cached_units(&bad_magic, source, SourceId(0), &mut Interner::new()),
-        Err(CodecError::InvalidMagic)
-    );
-
-    // 3. Version mismatch.
-    let mut bad_ver = encoded.clone();
-    bad_ver[4..8].copy_from_slice(&(HIR_CACHE_VERSION + 1).to_le_bytes());
-    assert_eq!(
-        decode_cached_units(&bad_ver, source, SourceId(0), &mut Interner::new()),
-        Err(CodecError::VersionMismatch {
-            found: HIR_CACHE_VERSION + 1,
-            expected: HIR_CACHE_VERSION,
-        })
-    );
-
-    // 4. Bit flip in payload fails checksum.
-    let mut bad_csum = encoded.clone();
-    let last = bad_csum.len() - 1;
-    bad_csum[last] ^= 0x01;
-    assert_eq!(
-        decode_cached_units(&bad_csum, source, SourceId(0), &mut Interner::new()),
-        Err(CodecError::ChecksumMismatch)
-    );
-
-    // 5. Trailing garbage even with recomputed checksum fails TrailingBytes.
-    let mut trailing = encoded.clone();
-    trailing.push(0x00);
-    let csum = fnv1a_64(&trailing[16..]);
-    trailing[8..16].copy_from_slice(&csum.to_le_bytes());
-    assert_eq!(
-        decode_cached_units(&trailing, source, SourceId(0), &mut Interner::new()),
-        Err(CodecError::TrailingBytes)
-    );
-
-    // 6. Shorter source buffer than cached end_byte fails InvalidSourceRange.
-    assert_eq!(
-        decode_cached_units(&encoded, b"short", SourceId(0), &mut Interner::new()),
+        dec.read_hir_unit(b"short", 0, source.len() as u32),
         Err(CodecError::InvalidSourceRange)
     );
 
-    // 7. Out-of-bounds local symbol ID (even with valid checksum) fails InvalidSymbolId.
+    // 3. Out-of-bounds local symbol ID fails InvalidSymbolId.
     let mut bad_sym = Vec::new();
-    bad_sym.extend_from_slice(&HIR_CACHE_MAGIC);
-    bad_sym.extend_from_slice(&HIR_CACHE_VERSION.to_le_bytes());
-    bad_sym.extend_from_slice(&0u64.to_le_bytes());
-    // sym_count = 0, unit_count = 1, start=0, end=0, opts=default, alias_fp=0, dis_fp=0
-    bad_sym.push(0); // sym_count
-    bad_sym.push(1); // unit_count
-    bad_sym.push(0); // start_byte
-    bad_sym.push(0); // end_byte
-    bad_sym.extend_from_slice(&pack_syntax_options(SyntaxOptions::default()));
-    bad_sym.extend_from_slice(&0u64.to_le_bytes());
-    bad_sym.extend_from_slice(&0u64.to_le_bytes());
+    bad_sym.push(0); // sym_count = 0
     // HirUnit: dialect=0, root=0, byte_base=0, line_base=0, func_line=None, has_source=false
     bad_sym.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
     bad_sym.push(0); // arith_c_prec len = 0
@@ -737,10 +667,10 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
     bad_sym.push(0); // stmt_id = 0
     bad_sym.push(1); // syms len = 1
     bad_sym.push(5); // local symbol id 5 (OOB since sym_count == 0)
-    let csum = fnv1a_64(&bad_sym[16..]);
-    bad_sym[8..16].copy_from_slice(&csum.to_le_bytes());
+    let mut fresh2 = Interner::new();
+    let mut dec2 = HirDecoder::from_symbol_table(&bad_sym, SourceId(0), &mut fresh2).unwrap();
     assert_eq!(
-        decode_cached_units(&bad_sym, source, SourceId(0), &mut Interner::new()),
+        dec2.read_hir_unit(source, 0, 0),
         Err(CodecError::InvalidSymbolId)
     );
 }

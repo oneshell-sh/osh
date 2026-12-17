@@ -1,5 +1,7 @@
 //! Single-pass Tier-1 bytecode compiler and static PC-range unwind tables.
 
+pub mod codec;
+mod codec_ops;
 mod loops;
 
 use std::sync::Arc;

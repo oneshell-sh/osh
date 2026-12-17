@@ -51,6 +51,11 @@ pub mod vm;
 mod tests;
 
 pub use arith::{ArithVal, eval_arith, eval_math_func};
+pub use bytecode::codec::{
+    BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BytecodeCodecError, CachedChunk, CachedChunkRef,
+    FileStamp, decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
+    verify_bytecode_bundle_header,
+};
 pub use bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, LoopMeta, Op, UnwindEntry, UnwindKind, compile_hir,
     compile_hir_with_id,

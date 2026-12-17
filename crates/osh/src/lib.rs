@@ -6,10 +6,11 @@
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
 mod alias_snapshot;
+pub mod bc_cache;
 pub mod cli;
-pub mod hir_cache;
 pub mod interactive;
 pub mod session;
+mod session_host;
 mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
