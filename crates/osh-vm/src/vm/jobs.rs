@@ -170,7 +170,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .state
                     .jobs
                     .insert(Pgid(child.0), vec![child], cmd_text, true);
-                if monitor {
+                if should_emit_bg_launch_notice(ctx.state, monitor) {
                     emit_bg_launch_notice(ctx.world, id.0, &[child]);
                 }
             }
@@ -256,12 +256,23 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .jobs
             .insert(pgid, child_pids.clone(), cmd_text, true);
-        if monitor {
+        if should_emit_bg_launch_notice(ctx.state, monitor) {
             emit_bg_launch_notice(ctx.world, id.0, &child_pids);
         }
     }
     ctx.state.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
+}
+
+fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
+    monitor
+        && state.subshell_depth == 0
+        && state.current_source_file.is_none()
+        && !state
+            .scopes
+            .frames
+            .iter()
+            .any(|f| matches!(f.kind, osh_state::ScopeKind::Function { .. }))
 }
 
 fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {
