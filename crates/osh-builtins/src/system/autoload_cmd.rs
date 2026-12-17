@@ -1,9 +1,12 @@
 //! Zsh `autoload` (with explicit paths, `-r`/`-R`/`-d`/`-X`/`+X`) and `functions -M` math functions.
 
+use std::io;
+
 use osh_core::{AliasMode, DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, MathFuncSpec, ScopeKind, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
+use rustc_hash::FxHashMap;
 
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
 
@@ -114,6 +117,7 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
     }
 
     let mut status = ExitStatus::SUCCESS;
+    let mut resolver: Option<FpathResolver> = None;
     for raw_arg in names {
         let raw = raw_arg.as_bytes();
         let (fn_name, explicit) = match raw.iter().rposition(|&b| b == b'/') {
@@ -126,8 +130,15 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
         if let Some(exp) = explicit {
             entry_spec.explicit_path = Some(absolutize_path(world, exp));
         } else if resolve_now {
-            let dirs = collect_fpath(state);
-            if let Some((path, _)) = find_fpath_file_with_path(world, &dirs, fn_name) {
+            let fpath_resolver = resolver.get_or_insert_with(|| {
+                let dirs = collect_fpath(state);
+                if names.len() > 1 {
+                    FpathResolver::Indexed(FpathIndex::build(world, dirs))
+                } else {
+                    FpathResolver::Linear(dirs)
+                }
+            });
+            if let Some(path) = fpath_resolver.resolve(world, fn_name) {
                 entry_spec.explicit_path = Some(absolutize_path(world, path.as_bytes()));
             } else if resolve_strict {
                 if !spec.silent {
@@ -399,17 +410,116 @@ fn read_file_exact<W: OsWorld>(world: &mut W, path: &[u8]) -> Option<(SmallBytes
     Some((SmallBytes::from_slice(path), content))
 }
 
+enum FpathResolver {
+    Linear(Vec<SmallBytes>),
+    Indexed(FpathIndex),
+}
+
+impl FpathResolver {
+    fn resolve<W: OsWorld>(&self, world: &W, name: &[u8]) -> Option<SmallBytes> {
+        match self {
+            Self::Linear(dirs) => find_fpath_path(world, dirs, name),
+            Self::Indexed(index) => index.resolve(world, name),
+        }
+    }
+}
+
+struct FpathIndex {
+    dirs: Vec<SmallBytes>,
+    first_hit: FxHashMap<SmallBytes, usize>,
+    unlisted_dirs: Vec<usize>,
+}
+
+impl FpathIndex {
+    fn build<W: OsWorld>(world: &W, dirs: Vec<SmallBytes>) -> Self {
+        let mut first_hit = FxHashMap::default();
+        let mut unlisted_dirs = Vec::new();
+        for (dir_idx, dir) in dirs.iter().enumerate() {
+            if dir.is_empty() {
+                unlisted_dirs.push(dir_idx);
+                continue;
+            }
+            let Ok(nfb) = NulFreeBytes::new(dir.as_bytes()) else {
+                continue;
+            };
+            match world.read_dir(&nfb) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if !entry.is_dir {
+                            first_hit.entry(entry.name).or_insert(dir_idx);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let kind = err.to_io_error().kind();
+                    if !matches!(kind, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) {
+                        unlisted_dirs.push(dir_idx);
+                    }
+                }
+            }
+        }
+        Self {
+            dirs,
+            first_hit,
+            unlisted_dirs,
+        }
+    }
+
+    fn resolve<W: OsWorld>(&self, world: &W, name: &[u8]) -> Option<SmallBytes> {
+        if let Some(&dir_idx) = self.first_hit.get(name) {
+            for &u_idx in &self.unlisted_dirs {
+                if u_idx >= dir_idx {
+                    break;
+                }
+                if let Some(found) = stat_fpath_candidate(world, self.dirs[u_idx].as_bytes(), name)
+                {
+                    return Some(found);
+                }
+            }
+            if let Some(found) = stat_fpath_candidate(world, self.dirs[dir_idx].as_bytes(), name) {
+                return Some(found);
+            }
+            return find_fpath_path(world, &self.dirs[dir_idx + 1..], name);
+        }
+        for &u_idx in &self.unlisted_dirs {
+            if let Some(found) = stat_fpath_candidate(world, self.dirs[u_idx].as_bytes(), name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+fn join_fpath(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+    path.extend_from_slice(dir);
+    if !path.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+fn stat_fpath_candidate<W: OsWorld>(world: &W, dir: &[u8], name: &[u8]) -> Option<SmallBytes> {
+    let nfb = NulFreeBytes::new(join_fpath(dir, name)).ok()?;
+    world
+        .stat(&nfb)
+        .is_ok_and(|m| m.is_file)
+        .then(|| SmallBytes::from_slice(nfb.as_bytes()))
+}
+
+fn find_fpath_path<W: OsWorld>(world: &W, dirs: &[SmallBytes], name: &[u8]) -> Option<SmallBytes> {
+    dirs.iter()
+        .find_map(|dir| stat_fpath_candidate(world, dir.as_bytes(), name))
+}
+
 fn find_fpath_file_with_path<W: OsWorld>(
     world: &mut W,
     dirs: &[SmallBytes],
     name: &[u8],
 ) -> Option<(SmallBytes, Vec<u8>)> {
     for dir in dirs {
-        let mut path = dir.as_bytes().to_vec();
-        if !path.ends_with(b"/") {
-            path.push(b'/');
-        }
-        path.extend_from_slice(name);
+        let path = join_fpath(dir.as_bytes(), name);
         if let Some(found) = read_file_exact(world, &path) {
             return Some(found);
         }
@@ -451,4 +561,126 @@ fn absolutize_path<W: OsWorld>(world: &W, raw: &[u8]) -> SmallBytes {
         }
     }
     SmallBytes::from(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
+    use osh_state::ShellState;
+    use osh_sys::MockWorld;
+    use osh_vm::NoopEvalHost;
+
+    use super::builtin_autoload;
+
+    fn sb(list: &[&str]) -> Vec<SmallBytes> {
+        list.iter().map(|&s| SmallBytes::from(s)).collect()
+    }
+
+    fn registered_path(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
+        let sym = state.interner.lookup(name)?;
+        state.autoloads.get(sym)?.explicit_path.clone()
+    }
+
+    #[test]
+    fn autoload_resolve_now_multi_name_respects_fpath_precedence_and_symlinks() {
+        let mut world = MockWorld::new();
+        world.add_file("/fp1/shared", b"print first\n".to_vec());
+        world.add_file("/fp2/shared", b"print second\n".to_vec());
+        world.add_file("/fp2/second_only", b"print second_only\n".to_vec());
+        world.add_dir("/fp1/dir_shadow");
+        world.add_file("/fp2/dir_shadow", b"print file_wins\n".to_vec());
+        world.add_file("/targets/real_fn", b"print sym\n".to_vec());
+        world.add_symlink("/fp1/sym_ok", "/targets/real_fn");
+        world.add_symlink("/fp1/broken_shadow", "/targets/does_not_exist");
+        world.add_file("/fp2/broken_shadow", b"print fallback\n".to_vec());
+
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        state.fpath = sb(&["/missing_dir", "/fp1", "/fp2"]);
+        let mut host = NoopEvalHost;
+
+        let status = builtin_autoload(
+            &sb(&[
+                "-Uzr",
+                "shared",
+                "second_only",
+                "dir_shadow",
+                "sym_ok",
+                "broken_shadow",
+                "absent",
+            ]),
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("autoload -Uzr should not error");
+
+        assert_eq!(status, ExitStatus::SUCCESS);
+        assert_eq!(
+            registered_path(&state, b"shared"),
+            Some(SmallBytes::from("/fp1/shared")),
+            "earlier fpath directory must win"
+        );
+        assert_eq!(
+            registered_path(&state, b"second_only"),
+            Some(SmallBytes::from("/fp2/second_only")),
+            "later fpath directory must resolve unique entry"
+        );
+        assert_eq!(
+            registered_path(&state, b"dir_shadow"),
+            Some(SmallBytes::from("/fp2/dir_shadow")),
+            "directory entry in earlier fpath dir must not shadow file in later dir"
+        );
+        assert_eq!(
+            registered_path(&state, b"sym_ok"),
+            Some(SmallBytes::from("/fp1/sym_ok")),
+            "symlink to regular file must resolve"
+        );
+        assert_eq!(
+            registered_path(&state, b"broken_shadow"),
+            Some(SmallBytes::from("/fp2/broken_shadow")),
+            "broken symlink in earlier fpath dir must fall through to later dir"
+        );
+        assert_eq!(
+            registered_path(&state, b"absent"),
+            None,
+            "missing function under -r remains unresolved"
+        );
+    }
+
+    #[test]
+    fn autoload_resolve_strict_multi_name_reports_missing_and_registers_found() {
+        let mut world = MockWorld::new();
+        world.add_file("/fp1/present", b"print ok\n".to_vec());
+
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        state.fpath = sb(&["/fp1"]);
+        let mut host = NoopEvalHost;
+
+        let status = builtin_autoload(
+            &sb(&["-UzR", "present", "missing_fn"]),
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("autoload -UzR should not error");
+
+        assert_eq!(status, ExitStatus::FAILURE);
+        assert_eq!(
+            registered_path(&state, b"present"),
+            Some(SmallBytes::from("/fp1/present")),
+            "found function must still be registered under -R"
+        );
+        assert!(
+            state
+                .interner
+                .lookup(b"missing_fn")
+                .and_then(|sym| state.autoloads.get(sym))
+                .is_none(),
+            "missing function must not be registered under -R"
+        );
+        assert!(
+            String::from_utf8_lossy(world.stderr_bytes()).contains("missing_fn"),
+            "missing function under -R must emit stderr diagnostic"
+        );
+    }
 }
