@@ -10,20 +10,20 @@ use osh_hir::{
     AssignRhs, AssignTarget, HirUnit, OpenMode, ParamOp, Redir, RedirFd, RedirKind, SimpleCmd,
     Stmt, StmtId, Subscript, WordId, WordPart, ZshModifier, ZshParamFlag,
 };
-use osh_sys::{FdAction, OpenFlags, OsWorld, SignalSet, SpawnSpec};
+use osh_sys::{FdAction, OpenFlags, OsWorld, SpawnSpec};
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::exec::resolve_command_path;
+use crate::vm::exec::{child_reset_signals, is_safe_print_inproc, pipe_above_stdio};
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
-use crate::vm::pipeline_fast::try_exec_pipeline_capture_posix_spawn;
+use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
 
-/// Upper bound on total expanded argument bytes for in-process builtin pipe capture so output
-/// stays far below the 64 KiB OS pipe buffer and can never deadlock on a single thread.
-pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 8192;
+/// Upper bound on worst-case output bytes for in-process builtin pipe capture so writes
+/// always fit inside any POSIX/BSD/Linux OS pipe buffer without deadlocking on one thread.
+pub(super) const MAX_INPROC_BUILTIN_ARG_BYTES: usize = 4096;
 
 /// Returns `true` when `body` contains a literal command or global-alias word matching a live
 /// entry in `state.aliases`, so `$(...)` re-parses with runtime aliases (`C01 #36`, `C04 #26`, `D06 #33`).
@@ -112,35 +112,23 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return try_read_file_subst(ctx, unit, redir);
     }
 
-    if simple.args.is_empty() {
+    if simple.args.is_empty()
+        || !simple
+            .args
+            .iter()
+            .all(|&w| word_is_pure_no_side_effect(unit, w))
+        || !simple.assigns.iter().all(|a| {
+            !a.append
+                && matches!(a.target, AssignTarget::Var(_))
+                && matches!(a.rhs, AssignRhs::Scalar(w) if word_is_pure_no_side_effect(unit, w))
+        })
+    {
         return Ok(None);
-    }
-
-    // Validate all argument words and optional inline scalar env assignments are pure.
-    for &w in &simple.args {
-        if !word_is_pure_no_side_effect(unit, w) {
-            return Ok(None);
-        }
-    }
-    for assign in &simple.assigns {
-        if assign.append {
-            return Ok(None);
-        }
-        let AssignTarget::Var(_) = assign.target else {
-            return Ok(None);
-        };
-        let AssignRhs::Scalar(wid) = assign.rhs else {
-            return Ok(None);
-        };
-        if !word_is_pure_no_side_effect(unit, wid) {
-            return Ok(None);
-        }
     }
 
     let Some(parsed_redirs) = parse_fast_redirs(ctx, unit, &simple.redirs)? else {
         return Ok(None);
     };
-
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(simple.args.len());
     for &w in &simple.args {
         let Ok(fields) = expand_word_fields(ctx, unit, w) else {
@@ -164,8 +152,22 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some((program, c_argv)) = resolve_external_stage(ctx, &argv) else {
         return Ok(None);
     };
+    // Expand inline env assignments BEFORE opening any pipe so errors (e.g. `nounset`) never leak FDs.
+    let base_envp = ctx
+        .state
+        .scopes
+        .export_env_pairs_cached(&ctx.state.interner);
+    let custom_envp = if simple.assigns.is_empty() {
+        None
+    } else {
+        match build_custom_envp(ctx, unit, &simple.assigns, &base_envp)? {
+            Some(merged) => Some(merged),
+            None => return Ok(None),
+        }
+    };
+    let envp_slice: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
 
-    let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let mut fd_actions = Vec::with_capacity(parsed_redirs.stderr_actions.len() + 4);
     if let Some((path, flags)) = parsed_redirs.stdin_open {
         fd_actions.push(FdAction::Open {
@@ -184,46 +186,6 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     fd_actions.push(FdAction::Close(rfd));
     fd_actions.push(FdAction::Close(wfd));
 
-    let base_envp = ctx
-        .state
-        .scopes
-        .export_env_pairs_cached(&ctx.state.interner);
-    let custom_envp = if simple.assigns.is_empty() {
-        None
-    } else {
-        let mut merged = base_envp.to_vec();
-        for assign in &simple.assigns {
-            let AssignTarget::Var(sym) = assign.target else {
-                continue;
-            };
-            let AssignRhs::Scalar(wid) = assign.rhs else {
-                continue;
-            };
-            let val = expand_word_scalar(ctx, unit, wid)?;
-            let name = ctx.state.interner.resolve_small(sym);
-            let mut entry = Vec::with_capacity(name.as_bytes().len() + 1 + val.as_bytes().len());
-            entry.extend_from_slice(name.as_bytes());
-            entry.push(b'=');
-            entry.extend_from_slice(val.as_bytes());
-            let Ok(nfb) = NulFreeBytes::new(entry) else {
-                let _ = ctx.world.close_fd(rfd);
-                let _ = ctx.world.close_fd(wfd);
-                return Ok(None);
-            };
-            let prefix_len = name.as_bytes().len() + 1;
-            if let Some(slot) = merged
-                .iter_mut()
-                .find(|e| e.as_bytes().starts_with(&nfb.as_bytes()[..prefix_len]))
-            {
-                *slot = nfb;
-            } else {
-                merged.push(nfb);
-            }
-        }
-        Some(merged)
-    };
-    let envp_slice: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
-
     let spec = SpawnSpec {
         program,
         argv: c_argv,
@@ -231,16 +193,14 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         cwd: None,
         fd_actions,
         pgid: None,
-        reset_signals: SignalSet::EMPTY,
+        reset_signals: child_reset_signals(ctx.state),
     };
-
     match ctx.world.spawn_external_with_envp(&spec, envp_slice) {
         Ok(pid) => {
             let _ = ctx.world.close_fd(wfd);
             let raw = read_all_fd(ctx.world, rfd);
             let _ = ctx.world.close_fd(rfd);
-            let st = wait_for_exit_status(ctx.world, pid);
-            ctx.state.last_status = st;
+            ctx.state.last_status = wait_for_exit_status(ctx.world, pid);
             Ok(Some(strip_trailing_newlines(raw)))
         }
         Err(_) => {
@@ -251,9 +211,51 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+fn build_custom_envp<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[osh_hir::Assignment],
+    base_envp: &[NulFreeBytes],
+) -> Result<Option<Vec<NulFreeBytes>>, VmError> {
+    let mut merged = base_envp.to_vec();
+    for assign in assigns {
+        let (AssignTarget::Var(sym), AssignRhs::Scalar(wid)) = (&assign.target, &assign.rhs) else {
+            continue;
+        };
+        let val = expand_word_scalar(ctx, unit, *wid)?;
+        let name = ctx.state.interner.resolve_small(*sym);
+        let mut entry = Vec::with_capacity(name.as_bytes().len() + 1 + val.as_bytes().len());
+        entry.extend_from_slice(name.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(val.as_bytes());
+        let Ok(nfb) = NulFreeBytes::new(entry) else {
+            return Ok(None);
+        };
+        let prefix = &nfb.as_bytes()[..name.as_bytes().len() + 1];
+        if let Some(slot) = merged.iter_mut().find(|e| e.as_bytes().starts_with(prefix)) {
+            *slot = nfb;
+        } else {
+            merged.push(nfb);
+        }
+    }
+    Ok(Some(merged))
+}
+
 struct FastRedirs {
     stdin_open: Option<(NulFreeBytes, OpenFlags)>,
     stderr_actions: Vec<FdAction>,
+}
+
+fn expand_pure_path<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    target: WordId,
+) -> Result<Option<NulFreeBytes>, VmError> {
+    if !word_is_pure_no_side_effect(unit, target) {
+        return Ok(None);
+    }
+    let path_sb = expand_word_scalar(ctx, unit, target)?;
+    Ok(NulFreeBytes::new(path_sb.as_bytes()).ok())
 }
 
 fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -261,8 +263,8 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     redirs: &[osh_hir::RedirId],
 ) -> Result<Option<FastRedirs>, VmError> {
-    let mut stdin_open: Option<(NulFreeBytes, OpenFlags)> = None;
-    let mut stderr_actions: Vec<FdAction> = Vec::new();
+    let mut stdin_open = None;
+    let mut stderr_actions = Vec::new();
     for &rid in redirs {
         let Some((redir, _)) = unit.redir(rid) else {
             return Ok(None);
@@ -275,11 +277,7 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     target,
                 },
             ) => {
-                if !word_is_pure_no_side_effect(unit, *target) {
-                    return Ok(None);
-                }
-                let path_sb = expand_word_scalar(ctx, unit, *target)?;
-                let Ok(nfb) = NulFreeBytes::new(path_sb.as_bytes()) else {
+                let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
                     return Ok(None);
                 };
                 let mut flags = OpenFlags::READ_ONLY;
@@ -288,22 +286,13 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             (RedirFd::Explicit(Fd::STDERR), RedirKind::File { mode, target }) => {
                 let mut flags = match mode {
-                    OpenMode::Write => {
-                        if ctx.state.policy.noclobber {
-                            return Ok(None);
-                        }
-                        OpenFlags::WRITE_TRUNC
-                    }
+                    OpenMode::Write if !ctx.state.policy.noclobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     _ => return Ok(None),
                 };
                 flags.cloexec = false;
-                if !word_is_pure_no_side_effect(unit, *target) {
-                    return Ok(None);
-                }
-                let path_sb = expand_word_scalar(ctx, unit, *target)?;
-                let Ok(nfb) = NulFreeBytes::new(path_sb.as_bytes()) else {
+                let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
                     return Ok(None);
                 };
                 stderr_actions.push(FdAction::Open {
@@ -320,18 +309,15 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     move_fd: false,
                 },
             ) => {
-                if !word_is_pure_no_side_effect(unit, *target) {
+                if !word_is_pure_no_side_effect(unit, *target)
+                    || expand_word_scalar(ctx, unit, *target)?.as_bytes() != b"1"
+                {
                     return Ok(None);
                 }
-                let tgt = expand_word_scalar(ctx, unit, *target)?;
-                if tgt.as_bytes() == b"1" {
-                    stderr_actions.push(FdAction::Dup2 {
-                        from: Fd::STDOUT,
-                        to: Fd::STDERR,
-                    });
-                } else {
-                    return Ok(None);
-                }
+                stderr_actions.push(FdAction::Dup2 {
+                    from: Fd::STDOUT,
+                    to: Fd::STDERR,
+                });
             }
             _ => return Ok(None),
         }
@@ -347,26 +333,24 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: &[SmallBytes],
     redirs: &FastRedirs,
 ) -> Result<Option<SmallBytes>, VmError> {
-    let mut slice = argv;
-    let mut forced_builtin = false;
-    if slice[0].as_bytes() == b"builtin" {
-        if slice.len() < 2 {
+    let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
+        if argv.len() < 2 {
             return Ok(None);
         }
-        slice = &slice[1..];
-        forced_builtin = true;
-    }
-    let cmd = slice[0].as_bytes();
-    let args = &slice[1..];
+        (&argv[1..], true)
+    } else {
+        (argv, false)
+    };
+    let (cmd, args) = (slice[0].as_bytes(), &slice[1..]);
 
     // Respect user function / autoload shadowing unless `builtin` prefix was explicit.
-    if !forced_builtin
-        && let Some(sym) = ctx.state.interner.lookup(cmd)
-        && (ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym))
-    {
-        return Ok(None);
-    }
-    if ctx.state.disabled_builtins.contains(cmd)
+    let shadowed =
+        !forced_builtin
+            && ctx.state.interner.lookup(cmd).is_some_and(|s| {
+                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
+            });
+    if shadowed
+        || ctx.state.disabled_builtins.contains(cmd)
         || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
         || !ctx.state.modules.is_builtin_enabled(cmd)
     {
@@ -383,40 +367,38 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(SmallBytes::empty()));
     }
 
-    let arg_bytes: usize = args.iter().map(|a| a.as_bytes().len()).sum();
-    if arg_bytes > MAX_INPROC_BUILTIN_ARG_BYTES {
-        return Ok(None);
-    }
-    if !is_pure_capture_builtin(ctx, cmd, args) {
+    let est_bytes: usize = args
+        .iter()
+        .map(|a| a.as_bytes().len())
+        .sum::<usize>()
+        .saturating_add(args.len());
+    if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES
+        || !is_pure_capture_builtin(ctx, cmd, args, !redirs.stderr_actions.is_empty())
+    {
         return Ok(None);
     }
 
-    let (rfd, wfd) = ctx.world.pipe_cloexec()?;
+    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let mut saved = SavedFdFrame::new();
-    if let Err(err) = saved.save_fd(ctx.world, Fd::STDOUT) {
-        let _ = ctx.world.close_fd(rfd);
-        let _ = ctx.world.close_fd(wfd);
-        return Err(err);
-    }
-    if let Err(err) = ctx.world.dup2(wfd, Fd::STDOUT) {
+    let setup = saved
+        .save_fd(ctx.world, Fd::STDOUT)
+        .and_then(|()| ctx.world.dup2(wfd, Fd::STDOUT).map_err(VmError::Sys))
+        .and_then(|()| {
+            if redirs.stderr_actions.is_empty() {
+                Ok(true)
+            } else {
+                saved.save_fd(ctx.world, Fd::STDERR)?;
+                Ok(apply_inproc_stderr_actions(
+                    ctx.world,
+                    &redirs.stderr_actions,
+                ))
+            }
+        });
+    let _ = ctx.world.close_fd(wfd);
+    if !matches!(setup, Ok(true)) {
         let _ = saved.restore(ctx.world);
         let _ = ctx.world.close_fd(rfd);
-        let _ = ctx.world.close_fd(wfd);
-        return Err(VmError::Sys(err));
-    }
-    let _ = ctx.world.close_fd(wfd);
-
-    if !redirs.stderr_actions.is_empty() {
-        if let Err(err) = saved.save_fd(ctx.world, Fd::STDERR) {
-            let _ = saved.restore(ctx.world);
-            let _ = ctx.world.close_fd(rfd);
-            return Err(err);
-        }
-        if !apply_inproc_stderr_actions(ctx.world, &redirs.stderr_actions) {
-            let _ = saved.restore(ctx.world);
-            let _ = ctx.world.close_fd(rfd);
-            return Ok(None);
-        }
+        return setup.map(|_| None);
     }
 
     let res = ctx
@@ -426,7 +408,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let raw = read_all_fd(ctx.world, rfd);
     let _ = ctx.world.close_fd(rfd);
 
-    let status = match res {
+    ctx.state.last_status = match res {
         Ok(st) => st,
         Err(
             VmError::Exit(st)
@@ -436,7 +418,6 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         ) => st,
         Err(err) => return Err(err),
     };
-    ctx.state.last_status = status;
     Ok(Some(strip_trailing_newlines(raw)))
 }
 
@@ -452,10 +433,12 @@ fn apply_inproc_stderr_actions<W: OsWorld>(world: &mut W, actions: &[FdAction]) 
                 let Ok(opened) = world.open_fd(path, *flags, *mode) else {
                     return false;
                 };
-                let ok = world.dup2(opened, *fd).is_ok();
-                let _ = world.close_fd(opened);
-                if !ok {
-                    return false;
+                if opened != *fd {
+                    let ok = world.dup2(opened, *fd).is_ok();
+                    let _ = world.close_fd(opened);
+                    if !ok {
+                        return false;
+                    }
                 }
             }
             FdAction::Dup2 { from, to } if world.dup2(*from, *to).is_ok() => {}
@@ -469,101 +452,193 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     cmd: &[u8],
     args: &[SmallBytes],
+    merge_stderr: bool,
 ) -> bool {
     match cmd {
-        b"echo" | b"pwd" => true,
-        b"print" => {
-            let mut prompt_expand = false;
-            let mut idx = 0usize;
-            while idx < args.len() {
-                let b = args[idx].as_bytes();
-                if b == b"--" || b == b"-" {
-                    idx += 1;
-                    break;
-                }
-                if !b.starts_with(b"-") || b.len() < 2 {
-                    break;
-                }
-                for &flag in &b[1..] {
-                    match flag {
-                        // Flags that mutate shell state, write other FDs, or format unbounded tables.
-                        b'u' | b'p' | b's' | b'S' | b'z' | b'v' | b'f' => return false,
-                        b'P' => prompt_expand = true,
-                        _ => {}
-                    }
-                }
-                idx += 1;
-            }
-            !(prompt_expand
-                && ctx.state.get_zsh_option("prompt_subst").unwrap_or(false)
-                && args[idx..]
+        b"echo" => true,
+        b"pwd" => ctx
+            .world
+            .getcwd()
+            .is_ok_and(|p| p.as_bytes().len() <= MAX_INPROC_BUILTIN_ARG_BYTES),
+        b"print" => is_safe_print_inproc(args),
+        b"printf" => is_safe_printf_inproc(args, merge_stderr),
+        b"whence" | b"type" | b"which" => {
+            lookup_args_bounded(ctx.state, args)
+                && args
                     .iter()
-                    .any(|a| a.as_bytes().contains(&b'$') || a.as_bytes().contains(&b'`')))
+                    .take_while(|a| a.as_bytes() != b"--" && a.as_bytes().starts_with(b"-"))
+                    .all(|a| !a.as_bytes()[1..].iter().any(|&f| matches!(f, b'f' | b'm')))
         }
-        b"printf" => {
-            if args.iter().any(|a| a.as_bytes().starts_with(b"-v")) {
-                return false;
-            }
-            // Reject dynamic `*` widths or multi-digit widths (>= 100) that could exceed 64 KiB pipe capacity.
-            let fmt = match args.first().map(SmallBytes::as_bytes) {
-                Some(b"--") => args.get(1).map(SmallBytes::as_bytes),
-                other => other,
-            };
-            if let Some(fmt_bytes) = fmt {
-                let mut digits = 0usize;
-                for &b in fmt_bytes {
-                    if b == b'*' {
-                        return false;
-                    }
-                    if b.is_ascii_digit() {
-                        digits += 1;
-                        if digits >= 3 {
-                            return false;
-                        }
-                    } else {
-                        digits = 0;
-                    }
-                }
-            }
-            true
+        b"zstat" | b"stat" => is_safe_zstat_inproc(args),
+        b"command" => {
+            matches!(args.first().map(SmallBytes::as_bytes), Some(b"-v" | b"-V"))
+                && lookup_args_bounded(ctx.state, &args[1..])
         }
-        b"whence" | b"type" | b"which" => args
-            .iter()
-            .take_while(|a| {
-                let b = a.as_bytes();
-                b != b"--" && b.starts_with(b"-")
-            })
-            .all(|a| !a.as_bytes()[1..].iter().any(|&f| matches!(f, b'f' | b'm'))),
-        b"zstat" | b"stat" => {
-            if args.len() > 32 {
-                return false;
-            }
-            let mut i = 0;
-            while i < args.len() {
-                let b = args[i].as_bytes();
-                if b.starts_with(b"+") {
-                    i += 1;
-                    continue;
-                }
-                if b == b"--" || b.len() < 2 || b[0] != b'-' {
-                    break;
-                }
-                for (ci, &f) in b[1..].iter().enumerate() {
-                    if matches!(f, b'A' | b'H') {
-                        return false;
-                    }
-                    if f == b'F' {
-                        i += usize::from(ci + 2 == b.len());
-                        break;
-                    }
-                }
-                i += 1;
-            }
-            true
-        }
-        b"command" => matches!(args.first().map(SmallBytes::as_bytes), Some(b"-v" | b"-V")),
         _ => false,
     }
+}
+
+fn is_safe_zstat_inproc(args: &[SmallBytes]) -> bool {
+    if args.len() > 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        let b = arg.as_bytes();
+        if !b.starts_with(b"+") {
+            if b == b"--" || b.len() < 2 || b[0] != b'-' {
+                break;
+            }
+            for (ci, &f) in b[1..].iter().enumerate() {
+                if matches!(f, b'A' | b'H') {
+                    return false;
+                }
+                if f == b'F' {
+                    let fmt_len = if ci + 2 < b.len() {
+                        b.len() - (ci + 2)
+                    } else {
+                        i += 1;
+                        args.get(i).map_or(usize::MAX, |a| a.as_bytes().len())
+                    };
+                    if fmt_len > 32 {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn lookup_args_bounded(state: &osh_state::ShellState, args: &[SmallBytes]) -> bool {
+    args.len() <= 16
+        && args.iter().all(|a| {
+            let b = a.as_bytes();
+            b.starts_with(b"-")
+                || state.interner.lookup(b).is_none_or(|sym| {
+                    state
+                        .aliases
+                        .get_normal(sym)
+                        .or_else(|| state.aliases.get_global(sym))
+                        .is_none_or(|v| v.as_bytes().len() <= 256)
+                })
+        })
+}
+
+fn take_printf_num(fmt: &[u8], i: &mut usize) -> Option<usize> {
+    if fmt.get(*i) == Some(&b'*') {
+        return None;
+    }
+    let mut val = 0usize;
+    while let Some(&b) = fmt.get(*i).filter(|b| b.is_ascii_digit()) {
+        val = val.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+        if val > MAX_INPROC_BUILTIN_ARG_BYTES {
+            return None;
+        }
+        *i += 1;
+    }
+    Some(val)
+}
+
+fn scan_printf_spec(fmt: &[u8], i: &mut usize, max_arg: usize) -> Option<(usize, bool)> {
+    let skip_while = |i: &mut usize, pred: fn(u8) -> bool| {
+        while fmt.get(*i).is_some_and(|&b| pred(b)) {
+            *i += 1;
+        }
+    };
+    let pos_start = *i;
+    skip_while(i, |b| b.is_ascii_digit());
+    let has_pos = if *i > pos_start && fmt.get(*i) == Some(&b'$') {
+        if fmt[pos_start..*i].iter().all(|&d| d == b'0') {
+            return None;
+        }
+        *i += 1;
+        true
+    } else {
+        *i = pos_start;
+        false
+    };
+    skip_while(i, |b| matches!(b, b'-' | b'+' | b' ' | b'#' | b'0' | b'\''));
+    let width = take_printf_num(fmt, i)?;
+    let prec = if fmt.get(*i) == Some(&b'.') {
+        *i += 1;
+        take_printf_num(fmt, i)?
+    } else {
+        0
+    };
+    skip_while(i, |b| matches!(b, b'l' | b'h' | b'z' | b'j' | b't'));
+    let &conv = fmt.get(*i)?;
+    *i += 1;
+    // Strict allowlist of pure output conversions; rejects `%n` and unknown directives.
+    let bound = match conv {
+        b's' | b'b' => width.max(max_arg),
+        b'q' => width.max(max_arg.saturating_mul(6)),
+        b'c' => width.max(1),
+        b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => width.max(prec.saturating_add(2)).max(24),
+        b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+            width.max(prec.saturating_add(320))
+        }
+        _ => return None,
+    };
+    Some((bound, has_pos))
+}
+
+fn is_safe_printf_inproc(args: &[SmallBytes], merge_stderr: bool) -> bool {
+    let idx = match args.first().map(SmallBytes::as_bytes) {
+        Some(b"--") => 1,
+        Some(a) if a.starts_with(b"-v") => return false,
+        Some(_) => 0,
+        None => return false,
+    };
+    let Some(fmt) = args.get(idx).map(SmallBytes::as_bytes) else {
+        return false;
+    };
+    let val_args = &args[idx + 1..];
+    let max_arg = val_args
+        .iter()
+        .map(|a| a.as_bytes().len())
+        .max()
+        .unwrap_or(0);
+    let (mut i, mut lit, mut specs, mut spec_sum, mut has_pos) = (0, 0usize, 0usize, 0usize, false);
+    while i < fmt.len() {
+        match fmt[i] {
+            b'\\' => {
+                i += if i + 1 < fmt.len() { 2 } else { 1 };
+                lit = lit.saturating_add(2);
+            }
+            b'%' => {
+                i += 1;
+                if fmt.get(i) == Some(&b'%') {
+                    i += 1;
+                    lit = lit.saturating_add(1);
+                    continue;
+                }
+                let Some((bound, pos)) = scan_printf_spec(fmt, &mut i, max_arg) else {
+                    return false;
+                };
+                has_pos |= pos;
+                specs += 1;
+                spec_sum = spec_sum.saturating_add(bound);
+            }
+            _ => {
+                i += 1;
+                lit = lit.saturating_add(1);
+            }
+        }
+    }
+    let passes = if specs == 0 || val_args.is_empty() {
+        1
+    } else if has_pos {
+        val_args.len()
+    } else {
+        val_args.len().div_ceil(specs)
+    };
+    let per_pass = lit
+        .saturating_add(spec_sum)
+        .saturating_add(if merge_stderr { 128 } else { 0 });
+    passes.saturating_mul(per_pass) <= MAX_INPROC_BUILTIN_ARG_BYTES
 }
 
 fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -571,21 +646,17 @@ fn try_read_file_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     redir: &Redir,
 ) -> Result<Option<SmallBytes>, VmError> {
-    if !matches!(redir.fd, RedirFd::Default | RedirFd::Explicit(Fd::STDIN)) {
-        return Ok(None);
-    }
-    let RedirKind::File {
-        mode: OpenMode::Read,
-        target,
-    } = redir.kind
+    let (
+        RedirFd::Default | RedirFd::Explicit(Fd::STDIN),
+        RedirKind::File {
+            mode: OpenMode::Read,
+            target,
+        },
+    ) = (redir.fd, &redir.kind)
     else {
         return Ok(None);
     };
-    if !word_is_pure_no_side_effect(unit, target) {
-        return Ok(None);
-    }
-    let path_sb = expand_word_scalar(ctx, unit, target)?;
-    let Ok(nfb) = NulFreeBytes::new(path_sb.as_bytes()) else {
+    let Some(nfb) = expand_pure_path(ctx, unit, *target)? else {
         return Ok(None);
     };
     let Ok(fd) = ctx.world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
@@ -606,9 +677,7 @@ fn unwrap_simple_cmd(unit: &HirUnit, mut id: StmtId) -> Option<&SimpleCmd> {
                 negated: false,
                 timed: false,
                 ..
-            } if stages.len() == 1 => {
-                id = stages[0];
-            }
+            } if stages.len() == 1 => id = stages[0],
             _ => return None,
         }
     }
@@ -616,12 +685,11 @@ fn unwrap_simple_cmd(unit: &HirUnit, mut id: StmtId) -> Option<&SimpleCmd> {
 }
 
 pub(super) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bool {
-    let Some((word, _)) = unit.word(word_id) else {
-        return false;
-    };
-    word.parts
-        .iter()
-        .all(|part| part_is_pure_no_side_effect(unit, part))
+    unit.word(word_id).is_some_and(|(w, _)| {
+        w.parts
+            .iter()
+            .all(|part| part_is_pure_no_side_effect(unit, part))
+    })
 }
 
 fn modifier_is_pure(unit: &HirUnit, modifier: &ZshModifier) -> bool {
@@ -646,101 +714,35 @@ fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
         WordPart::Literal { .. } | WordPart::Tilde(_) | WordPart::Glob(_) => true,
         WordPart::DoubleQuoted(inner) => inner.iter().all(|p| part_is_pure_no_side_effect(unit, p)),
         WordPart::Param(p) => {
-            match &p.subscript {
-                None | Some(Subscript::At | Subscript::Star) => {}
-                Some(Subscript::Key(w)) if word_is_pure_no_side_effect(unit, *w) => {}
-                _ => return false,
-            }
-            if p.zsh_flags
-                .iter()
-                .any(|f| matches!(f, ZshParamFlag::EvalParam | ZshParamFlag::Raw(_)))
-            {
-                return false;
-            }
-            if !p.modifiers.iter().all(|m| modifier_is_pure(unit, m)) {
-                return false;
-            }
-            match &p.op {
-                ParamOp::None | ParamOp::Length | ParamOp::Keys { .. } => true,
-                ParamOp::Default { word, .. }
-                | ParamOp::Alternate { word, .. }
-                | ParamOp::Trim { pattern: word, .. } => word_is_pure_no_side_effect(unit, *word),
-                ParamOp::Replace {
-                    pattern,
-                    replacement,
-                    ..
-                } => {
-                    word_is_pure_no_side_effect(unit, *pattern)
-                        && word_is_pure_no_side_effect(unit, *replacement)
-                }
+            let sub_ok = match &p.subscript {
+                None | Some(Subscript::At | Subscript::Star) => true,
+                Some(Subscript::Key(w)) => word_is_pure_no_side_effect(unit, *w),
                 _ => false,
-            }
+            };
+            sub_ok
+                && !p
+                    .zsh_flags
+                    .iter()
+                    .any(|f| matches!(f, ZshParamFlag::EvalParam | ZshParamFlag::Raw(_)))
+                && p.modifiers.iter().all(|m| modifier_is_pure(unit, m))
+                && match &p.op {
+                    ParamOp::None | ParamOp::Length | ParamOp::Keys { .. } => true,
+                    ParamOp::Default { word, .. }
+                    | ParamOp::Alternate { word, .. }
+                    | ParamOp::Trim { pattern: word, .. } => {
+                        word_is_pure_no_side_effect(unit, *word)
+                    }
+                    ParamOp::Replace {
+                        pattern,
+                        replacement,
+                        ..
+                    } => {
+                        word_is_pure_no_side_effect(unit, *pattern)
+                            && word_is_pure_no_side_effect(unit, *replacement)
+                    }
+                    _ => false,
+                }
         }
         _ => false,
     }
-}
-
-/// Resolves an already-expanded external command `argv` into `(program, c_argv)`.
-pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    argv: &[SmallBytes],
-) -> Option<(NulFreeBytes, Vec<NulFreeBytes>)> {
-    let mut slice = argv;
-    let mut bypass_fn_builtin = false;
-    if slice.first()?.as_bytes() == b"command" {
-        let rest = &slice[1..];
-        let rest = match rest.first()?.as_bytes() {
-            b"--" => &rest[1..],
-            first if first.starts_with(b"-") => return None,
-            _ => rest,
-        };
-        if rest.is_empty() {
-            return None;
-        }
-        slice = rest;
-        bypass_fn_builtin = true;
-    }
-
-    let cmd = slice[0].as_bytes();
-    if cmd.is_empty() || is_shell_prefix_or_special(cmd) {
-        return None;
-    }
-    if !bypass_fn_builtin {
-        let shadowed =
-            ctx.state.interner.lookup(cmd).is_some_and(|s| {
-                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
-            });
-        if shadowed
-            || (!ctx.state.disabled_builtins.contains(cmd)
-                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
-                && ctx.state.modules.is_builtin_enabled(cmd))
-        {
-            return None;
-        }
-    }
-
-    let program = if cmd.contains(&b'/') {
-        let nfb = NulFreeBytes::new(cmd).ok()?;
-        match ctx.world.stat(&nfb) {
-            Ok(meta) if !meta.is_dir && (meta.mode & 0o111) != 0 => nfb,
-            _ => return None,
-        }
-    } else {
-        resolve_command_path(ctx, cmd)?
-    };
-
-    let mut c_argv = Vec::with_capacity(slice.len());
-    for arg in slice {
-        let b = arg.as_bytes();
-        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-        c_argv.push(NulFreeBytes::new(&b[..end]).ok()?);
-    }
-    Some((program, c_argv))
-}
-
-fn is_shell_prefix_or_special(cmd: &[u8]) -> bool {
-    matches!(
-        cmd,
-        b"builtin" | b"noglob" | b"nocorrect" | b"exec" | b"eval" | b"source" | b"." | b"-"
-    )
 }

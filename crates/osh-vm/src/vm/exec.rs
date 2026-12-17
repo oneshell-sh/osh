@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
@@ -20,6 +20,78 @@ use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
 use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::sticky::parse_emulate_c_sticky;
+
+const SIG_INT: Signal = Signal(2);
+const SIG_QUIT: Signal = Signal(3);
+#[cfg(target_os = "linux")]
+const SIG_TSTP: Signal = Signal(20);
+#[cfg(not(target_os = "linux"))]
+const SIG_TSTP: Signal = Signal(18);
+const SIG_TTIN: Signal = Signal(21);
+const SIG_TTOU: Signal = Signal(22);
+
+/// Returns signals to reset to `SIG_DFL` in spawned external children.
+///
+/// Interactive shells ignore job-control signals (`SIGQUIT`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`)
+/// and catch `SIGINT` for the shell itself, while POSIX requires external children to inherit
+/// `SIG_DFL` unless the user explicitly installed `trap '' SIG` (`TrapAction::Ignore`).
+pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
+    if !state.interactive {
+        return SignalSet::EMPTY;
+    }
+    let mut set = SignalSet::EMPTY;
+    for sig in [SIG_INT, SIG_QUIT, SIG_TSTP, SIG_TTIN, SIG_TTOU] {
+        if !matches!(
+            state.traps.get(TrapTrigger::Signal(sig)),
+            Some(TrapAction::Ignore)
+        ) {
+            set.insert(sig);
+        }
+    }
+    set
+}
+
+/// Opens a `FD_CLOEXEC` pipe whose descriptors are guaranteed strictly `> 2`.
+pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), VmError> {
+    let (r, w) = world.pipe_cloexec()?;
+    let min_fd = Fd::new(3).expect("fd 3 is valid");
+    let lift = |world: &mut W, fd: Fd| -> Result<Fd, VmError> {
+        if fd.as_raw() > 2 {
+            return Ok(fd);
+        }
+        let hi = world.dup_high_cloexec(fd, min_fd).map_err(VmError::Sys)?;
+        let _ = world.close_fd(fd);
+        Ok(hi)
+    };
+    let r2 = lift(world, r).inspect_err(|_| {
+        let _ = world.close_fd(r);
+        let _ = world.close_fd(w);
+    })?;
+    let w2 = lift(world, w).inspect_err(|_| {
+        let _ = world.close_fd(r2);
+        let _ = world.close_fd(w);
+    })?;
+    Ok((r2, w2))
+}
+
+/// Returns `true` when `print` arguments use only pure, non-expanding flags.
+pub(crate) fn is_safe_print_inproc(args: &[SmallBytes]) -> bool {
+    for arg in args {
+        let b = arg.as_bytes();
+        if b == b"--" || b == b"-" || b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
+            break;
+        }
+        if !b[1..].iter().all(|&f| {
+            matches!(
+                f,
+                b'r' | b'R' | b'n' | b'l' | b'N' | b'o' | b'O' | b'i' | b'm' | b'D' | b'c' | b'a'
+            )
+        }) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Result of executing a [`Stmt::Simple`] command: either completed inline or wants a tail-pushed
 /// shell function call frame on the VM's explicit heap stack.
@@ -572,7 +644,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         cwd: None,
         fd_actions: Vec::new(),
         pgid: None,
-        reset_signals: SignalSet::EMPTY,
+        reset_signals: child_reset_signals(ctx.state),
     };
 
     match ctx.world.spawn_external_with_envp(&spec, &envp) {

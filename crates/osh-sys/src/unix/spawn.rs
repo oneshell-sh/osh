@@ -6,20 +6,21 @@ use std::ptr;
 
 use osh_core::{Fd, NulFreeBytes, Pid};
 
-use crate::types::{FdAction, SpawnSpec, SysError};
+use crate::types::{FdAction, SignalSet, SpawnSpec, SysError};
 use crate::unix::raw_errno;
 
 const MULTIO_BUF_SIZE: usize = 8192;
 
-/// Spawns an external process using `posix_spawn` when no `cwd`, `pgid`, or signal reset
-/// is requested, otherwise falling back to an async-signal-safe `fork` + `execve` sequence.
+/// Spawns an external process using `posix_spawn` when no `cwd` or `pgid` change is requested
+/// (applying `fd_actions` and `reset_signals` natively via `posix_spawnattr_setsigdefault`),
+/// otherwise falling back to an async-signal-safe `fork` + `execve` sequence.
 pub(super) fn spawn_external_with_envp(
     spec: &SpawnSpec,
     envp: &[NulFreeBytes],
     argv_ptrs: &mut Vec<*mut libc::c_char>,
     envp_ptrs: &mut Vec<*mut libc::c_char>,
 ) -> Result<Pid, SysError> {
-    if spec.cwd.is_none() && spec.reset_signals.is_empty() && spec.pgid.is_none() {
+    if spec.cwd.is_none() && spec.pgid.is_none() {
         spawn_via_posix_spawn(spec, envp, argv_ptrs, envp_ptrs)
     } else {
         spawn_via_fork_exec(spec, envp, argv_ptrs, envp_ptrs)
@@ -250,6 +251,61 @@ impl Drop for SpawnFileActions {
     }
 }
 
+struct SpawnAttr(libc::posix_spawnattr_t);
+
+impl SpawnAttr {
+    fn for_reset_signals(reset: SignalSet) -> Result<Self, SysError> {
+        let mut raw = MaybeUninit::<libc::posix_spawnattr_t>::uninit();
+        // SAFETY: `raw` is valid uninitialized storage for `posix_spawnattr_init`.
+        let rc = unsafe { libc::posix_spawnattr_init(raw.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(SysError::new(rc, "posix_spawnattr_init"));
+        }
+        // SAFETY: `posix_spawnattr_init` returned 0 so `raw` is initialized.
+        let mut attr = Self(unsafe { raw.assume_init() });
+
+        let mut sigset = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `sigset` is valid uninitialized storage for `sigemptyset`.
+        if unsafe { libc::sigemptyset(sigset.as_mut_ptr()) } != 0 {
+            return Err(SysError::last_os_error("sigemptyset"));
+        }
+        // SAFETY: `sigemptyset` returned 0 so `sigset` is initialized.
+        let mut sigset = unsafe { sigset.assume_init() };
+        for sig in reset {
+            // SAFETY: `sigset` is initialized and `sig.0` is in `1..=63`.
+            let _ = unsafe { libc::sigaddset(&raw mut sigset, sig.0 as libc::c_int) };
+        }
+
+        // SAFETY: `attr.0` and `sigset` are initialized.
+        let rc = unsafe { libc::posix_spawnattr_setsigdefault(&raw mut attr.0, &raw const sigset) };
+        if rc != 0 {
+            return Err(SysError::new(rc, "posix_spawnattr_setsigdefault"));
+        }
+        // SAFETY: `attr.0` is initialized and `POSIX_SPAWN_SETSIGDEF` is a valid flag.
+        let rc = unsafe {
+            libc::posix_spawnattr_setflags(
+                &raw mut attr.0,
+                libc::POSIX_SPAWN_SETSIGDEF as libc::c_short,
+            )
+        };
+        if rc != 0 {
+            return Err(SysError::new(rc, "posix_spawnattr_setflags"));
+        }
+        Ok(attr)
+    }
+
+    fn as_ptr(&self) -> *const libc::posix_spawnattr_t {
+        &raw const self.0
+    }
+}
+
+impl Drop for SpawnAttr {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `posix_spawnattr_init`.
+        let _ = unsafe { libc::posix_spawnattr_destroy(&raw mut self.0) };
+    }
+}
+
 /// Pre-validated POD FD action allocated before `fork` so the child performs zero allocations.
 enum PreparedFdAction {
     Open {
@@ -306,18 +362,26 @@ fn spawn_via_posix_spawn(
         Some(fa)
     };
 
+    let attr = if spec.reset_signals.is_empty() {
+        None
+    } else {
+        Some(SpawnAttr::for_reset_signals(spec.reset_signals)?)
+    };
+
     let actions_ptr = actions.as_mut().map_or(ptr::null(), |fa| fa.as_ptr());
+    let attr_ptr = attr.as_ref().map_or(ptr::null(), SpawnAttr::as_ptr);
     let mut child_pid: libc::pid_t = 0;
 
     // SAFETY: `spec.program`, `argv_ptrs`, and `envp_ptrs` hold valid NUL-terminated C strings
-    // kept alive across the call, terminated by null pointers. POSIX guarantees `posix_spawn`
-    // does not mutate `argv` or `envp` string contents.
+    // kept alive across the call, terminated by null pointers. `actions_ptr` and `attr_ptr`
+    // are either null or point to initialized `posix_spawn` objects kept alive across the call.
+    // POSIX guarantees `posix_spawn` does not mutate `argv` or `envp` string contents.
     let rc = unsafe {
         libc::posix_spawn(
             &raw mut child_pid,
             spec.program.as_c_str().as_ptr(),
             actions_ptr,
-            ptr::null(),
+            attr_ptr,
             argv_ptrs.as_ptr(),
             envp_ptrs.as_ptr(),
         )

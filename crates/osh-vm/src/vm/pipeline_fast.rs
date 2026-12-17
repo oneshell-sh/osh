@@ -3,15 +3,16 @@
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
 use osh_state::{HotOptions, TrapTrigger, Value};
-use osh_sys::{FdAction, OpenFlags, OsWorld, SignalSet, SpawnSpec};
+use osh_sys::{FdAction, OpenFlags, OsWorld, SpawnSpec};
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::{SavedFdFrame, is_enosys, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::cmd_subst_fast::{
-    MAX_INPROC_BUILTIN_ARG_BYTES, resolve_external_stage, word_is_pure_no_side_effect,
+use crate::vm::cmd_subst_fast::{MAX_INPROC_BUILTIN_ARG_BYTES, word_is_pure_no_side_effect};
+use crate::vm::exec::{
+    child_reset_signals, is_safe_print_inproc, pipe_above_stdio, resolve_command_path,
 };
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
 
@@ -45,21 +46,15 @@ impl PipeSet {
     fn open<W: OsWorld>(world: &mut W, count: usize) -> Result<Self, VmError> {
         let mut set = Self(Vec::with_capacity(count));
         for _ in 0..count {
-            match world.pipe_cloexec() {
+            match pipe_above_stdio(world) {
                 Ok((r, w)) => set.0.push((Some(r), Some(w))),
                 Err(err) => {
                     set.close_all(world);
-                    return Err(VmError::Sys(err));
+                    return Err(err);
                 }
             }
         }
         Ok(set)
-    }
-
-    fn all_above_stdio(&self) -> bool {
-        self.0
-            .iter()
-            .all(|&(r, w)| r.is_some_and(|f| f.as_raw() > 2) && w.is_some_and(|f| f.as_raw() > 2))
     }
 
     fn pairs(&self) -> Vec<(Fd, Fd)> {
@@ -116,6 +111,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
+    let reset_signals = child_reset_signals(ctx.state);
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let spec = SpawnSpec {
@@ -125,7 +121,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
             cwd: None,
             fd_actions: stage.fd_actions,
             pgid: None,
-            reset_signals: SignalSet::EMPTY,
+            reset_signals,
         };
         match ctx.world.spawn_external_with_envp(&spec, &envp) {
             Ok(pid) => {
@@ -179,8 +175,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
             prepare_stage(c, unit, stage_id, i, layout)
-        })?
-        else {
+        }) else {
             return Ok(None);
         };
         prepared.push((i, stage));
@@ -250,11 +245,7 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
     }
 
     let mut pipe_set = PipeSet::open(ctx.world, n)?;
-    let result = if pipe_set.all_above_stdio() {
-        exec_pipeline_capture_with_pipes(ctx, unit, stages, pipe_stderr, &mut pipe_set)
-    } else {
-        Ok(None)
-    };
+    let result = exec_pipeline_capture_with_pipes(ctx, unit, stages, pipe_stderr, &mut pipe_set);
     pipe_set.close_all(ctx.world);
     result
 }
@@ -276,7 +267,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     let Some(stage0) =
-        with_subshell_depth(ctx, true, |c| prepare_stage0(c, unit, stages[0], layout))?
+        with_subshell_depth(ctx, true, |c| prepare_stage0(c, unit, stages[0], layout))
     else {
         return Ok(None);
     };
@@ -295,8 +286,7 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         let in_subshell = i + 1 < n || !lastpipe;
         let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
             prepare_stage(c, unit, stage_id, i, layout)
-        })?
-        else {
+        }) else {
             return Ok(None);
         };
         external_stages.push((i, stage));
@@ -425,16 +415,14 @@ fn prepare_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stage_id: StmtId,
     layout: PipeLayout<'_>,
-) -> Result<Option<Stage0Plan>, VmError> {
-    let Some((simple, argv)) = expand_pure_simple_stage(ctx, unit, stage_id) else {
-        return Ok(None);
-    };
+) -> Option<Stage0Plan> {
+    let (simple, argv) = expand_pure_simple_stage(ctx, unit, stage_id)?;
     if simple.redirs.is_empty()
         && let Some(prod) = try_match_inproc_producer(ctx, &argv)
     {
-        return Ok(Some(Stage0Plan::InProc(prod)));
+        return Some(Stage0Plan::InProc(prod));
     }
-    Ok(finish_external_stage(ctx, unit, simple, argv, 0, layout)?.map(Stage0Plan::External))
+    finish_external_stage(ctx, unit, simple, argv, 0, layout).map(Stage0Plan::External)
 }
 
 fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -474,7 +462,7 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES {
         return None;
     }
-    if cmd == b"print" && !is_safe_inproc_stage0_print(args) {
+    if cmd == b"print" && !is_safe_print_inproc(args) {
         return None;
     }
     Some(InProcProducer {
@@ -483,37 +471,14 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-fn is_safe_inproc_stage0_print(args: &[SmallBytes]) -> bool {
-    for arg in args {
-        let bytes = arg.as_bytes();
-        if bytes == b"--" || bytes == b"-" {
-            break;
-        }
-        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1].is_ascii_digit() {
-            break;
-        }
-        if !bytes[1..].iter().all(|&flag| {
-            matches!(
-                flag,
-                b'r' | b'R' | b'n' | b'l' | b'N' | b'o' | b'O' | b'i' | b'm' | b'D'
-            )
-        }) {
-            return false;
-        }
-    }
-    true
-}
-
 fn prepare_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     stage_id: StmtId,
     stage_idx: usize,
     layout: PipeLayout<'_>,
-) -> Result<Option<PreparedStage>, VmError> {
-    let Some((simple, argv)) = expand_pure_simple_stage(ctx, unit, stage_id) else {
-        return Ok(None);
-    };
+) -> Option<PreparedStage> {
+    let (simple, argv) = expand_pure_simple_stage(ctx, unit, stage_id)?;
     finish_external_stage(ctx, unit, simple, argv, stage_idx, layout)
 }
 
@@ -524,21 +489,16 @@ fn finish_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: Vec<SmallBytes>,
     stage_idx: usize,
     layout: PipeLayout<'_>,
-) -> Result<Option<PreparedStage>, VmError> {
+) -> Option<PreparedStage> {
     let last_arg = argv.last().cloned().unwrap_or_default();
-    let Some((program, c_argv)) = resolve_external_stage(ctx, &argv) else {
-        return Ok(None);
-    };
-    let Some(fd_actions) = build_stage_fd_actions(ctx, unit, &simple.redirs, stage_idx, layout)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(PreparedStage {
+    let (program, c_argv) = resolve_external_stage(ctx, &argv)?;
+    let fd_actions = build_stage_fd_actions(ctx, unit, &simple.redirs, stage_idx, layout)?;
+    Some(PreparedStage {
         program,
         argv: c_argv,
         fd_actions,
         last_arg,
-    }))
+    })
 }
 
 fn claim_fd(seen_fds: &mut u64, fd: Fd) -> bool {
@@ -574,7 +534,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
     redirs: &[osh_hir::RedirId],
     stage_idx: usize,
     layout: PipeLayout<'_>,
-) -> Result<Option<Vec<FdAction>>, VmError> {
+) -> Option<Vec<FdAction>> {
     let mut actions = Vec::with_capacity(redirs.len() + 3);
     let mut seen_fds = 0u64;
 
@@ -603,9 +563,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     for &rid in redirs {
-        let Some((redir, _)) = unit.redir(rid) else {
-            return Ok(None);
-        };
+        let (redir, _) = unit.redir(rid)?;
         match &redir.kind {
             RedirKind::File { mode, target } => {
                 let dst = match redir.fd {
@@ -617,34 +575,27 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                         }
                     }
                     RedirFd::Explicit(fd) => fd,
-                    RedirFd::VarAlloc(_) => return Ok(None),
+                    RedirFd::VarAlloc(_) => return None,
                 };
                 if !claim_fd(&mut seen_fds, dst) {
-                    return Ok(None);
+                    return None;
                 }
-
                 let mut flags = match mode {
                     OpenMode::Read => OpenFlags::READ_ONLY,
-                    OpenMode::Write if ctx.state.policy.noclobber => return Ok(None),
+                    OpenMode::Write if ctx.state.policy.noclobber => return None,
                     OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     OpenMode::ReadWrite => OpenFlags {
                         read: true,
                         write: true,
                         create: true,
-                        trunc: false,
-                        append: false,
-                        excl: false,
-                        cloexec: false,
+                        ..OpenFlags::default()
                     },
                 };
                 flags.cloexec = false;
-
-                let Some(nfb) = expand_pure_nfb(ctx, unit, *target) else {
-                    return Ok(None);
-                };
+                let nfb = expand_pure_nfb(ctx, unit, *target)?;
                 if *mode == OpenMode::Read && ctx.world.stat(&nfb).is_err() {
-                    return Ok(None);
+                    return None;
                 }
                 actions.push(FdAction::Open {
                     fd: dst,
@@ -662,12 +613,10 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if (seen_fds & both_mask) != 0
                     || (!*clobber && !*append && ctx.state.policy.noclobber)
                 {
-                    return Ok(None);
+                    return None;
                 }
                 seen_fds |= both_mask;
-                let Some(nfb) = expand_pure_nfb(ctx, unit, *target) else {
-                    return Ok(None);
-                };
+                let nfb = expand_pure_nfb(ctx, unit, *target)?;
                 let mut flags = if *append {
                     OpenFlags::WRITE_APPEND
                 } else {
@@ -687,14 +636,12 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             RedirKind::Dup { target, move_fd } => {
                 let RedirFd::Explicit(dst) = redir.fd else {
-                    return Ok(None);
+                    return None;
                 };
                 if !claim_fd(&mut seen_fds, dst) {
-                    return Ok(None);
+                    return None;
                 }
-                let Some(val) = expand_pure_scalar(ctx, unit, *target) else {
-                    return Ok(None);
-                };
+                let val = expand_pure_scalar(ctx, unit, *target)?;
                 if val.as_bytes() == b"-" {
                     actions.push(FdAction::Close(dst));
                 } else if let Some(src_num) = std::str::from_utf8(val.as_bytes())
@@ -708,21 +655,81 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                         actions.push(FdAction::Close(src));
                     }
                 } else {
-                    return Ok(None);
+                    return None;
                 }
             }
             RedirKind::Close => {
                 let RedirFd::Explicit(dst) = redir.fd else {
-                    return Ok(None);
+                    return None;
                 };
                 if !claim_fd(&mut seen_fds, dst) {
-                    return Ok(None);
+                    return None;
                 }
                 actions.push(FdAction::Close(dst));
             }
-            RedirKind::HereDoc { .. } | RedirKind::HereString(_) => return Ok(None),
+            RedirKind::HereDoc { .. } | RedirKind::HereString(_) => return None,
         }
     }
+    Some(actions)
+}
 
-    Ok(Some(actions))
+/// Resolves an already-expanded external command `argv` into `(program, c_argv)`.
+pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    argv: &[SmallBytes],
+) -> Option<(NulFreeBytes, Vec<NulFreeBytes>)> {
+    let (slice, bypass_fn_builtin) = if argv.first()?.as_bytes() == b"command" {
+        let rest = match argv.get(1)?.as_bytes() {
+            b"--" => &argv[2..],
+            first if first.starts_with(b"-") => return None,
+            _ => &argv[1..],
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        (rest, true)
+    } else {
+        (argv, false)
+    };
+    let cmd = slice[0].as_bytes();
+    if cmd.is_empty()
+        || matches!(
+            cmd,
+            b"builtin" | b"noglob" | b"nocorrect" | b"exec" | b"eval" | b"source" | b"." | b"-"
+        )
+    {
+        return None;
+    }
+    if !bypass_fn_builtin {
+        let shadowed =
+            ctx.state.interner.lookup(cmd).is_some_and(|s| {
+                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
+            });
+        if shadowed
+            || (!ctx.state.disabled_builtins.contains(cmd)
+                && ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+                && ctx.state.modules.is_builtin_enabled(cmd))
+        {
+            return None;
+        }
+    }
+    let program = if cmd.contains(&b'/') {
+        let nfb = NulFreeBytes::new(cmd).ok()?;
+        ctx.world
+            .stat(&nfb)
+            .ok()
+            .filter(|m| !m.is_dir && (m.mode & 0o111) != 0)?;
+        nfb
+    } else {
+        resolve_command_path(ctx, cmd)?
+    };
+    let c_argv = slice
+        .iter()
+        .map(|arg| {
+            let b = arg.as_bytes();
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            NulFreeBytes::new(&b[..end]).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((program, c_argv))
 }
