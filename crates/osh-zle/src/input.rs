@@ -1,6 +1,8 @@
 //! Raw terminal byte stream decoder for printable UTF-8, Ctrl/Alt keys,
 //! CSI/SS3 sequences, and bracketed paste.
 
+use std::collections::VecDeque;
+
 use osh_core::{Fd, Signal, SmallBytes};
 use osh_sys::OsWorld;
 
@@ -111,6 +113,24 @@ impl KeyDecoder {
         self.pending.clear();
         self.pos = 0;
         self.pending_resize = false;
+    }
+
+    /// Prepends queued bytes from `zle -U` (`ShellState::zle_unread_keys`) ahead of any
+    /// already-buffered type-ahead bytes so they are read before raw `STDIN`.
+    pub fn prepend_unread(&mut self, unread: &mut VecDeque<u8>) {
+        if unread.is_empty() {
+            return;
+        }
+        let remaining = self.pending.len().saturating_sub(self.pos);
+        let mut merged = Vec::with_capacity(unread.len() + remaining);
+        while let Some(b) = unread.pop_front() {
+            merged.push(b);
+        }
+        if remaining > 0 {
+            merged.extend_from_slice(&self.pending[self.pos..]);
+        }
+        self.pending = merged;
+        self.pos = 0;
     }
 
     /// Reads and decodes the next [`KeyEvent`] from `fd`.

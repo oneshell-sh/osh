@@ -16,8 +16,8 @@ pub use mmap::MappedFile;
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{
-    DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios,
-    SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
+    SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 #[cfg(unix)]
 pub use unix::{UnixWorld, os_environ_count, visit_os_environ};

@@ -14,6 +14,7 @@ pub(crate) struct WidgetContext<'a> {
     pub keys: &'a [u8],
     pub keymap: &'a [u8],
     pub pending: usize,
+    pub keys_queued: usize,
 }
 
 /// Pre-invocation snapshot used to reconcile mutually dependent ZLE variables
@@ -58,7 +59,7 @@ pub(crate) fn push_to_state(
     set_scalar(state, "KEYS", ctx.keys);
     set_scalar(state, "KEYMAP", ctx.keymap);
     set_int(state, "PENDING", ctx.pending as i64);
-    set_int(state, "KEYS_QUEUED_COUNT", 0);
+    set_int(state, "KEYS_QUEUED_COUNT", ctx.keys_queued as i64);
     set_array(state, "region_highlight", buf.region_highlight().to_vec());
 
     match buf.numeric() {

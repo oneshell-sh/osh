@@ -450,6 +450,15 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
+/// Readiness status for a single file descriptor returned by [`OsWorld::poll_readable`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PollReady {
+    pub fd: Fd,
+    pub readable: bool,
+    pub hangup: bool,
+    pub error: bool,
+}
+
 /// Sole OS syscall, FD, process, filesystem, and signal seam for `osh`.
 ///
 /// Production code uses [`crate::UnixWorld`]; deterministic parallel tests use
@@ -638,5 +647,21 @@ pub trait OsWorld {
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         let _ = (fd, saved);
         Err(SysError::new(libc::ENOTTY, "tcsetattr"))
+    }
+
+    /// Polls `fds` for read readiness, hangup, or error conditions up to `timeout_ms`
+    /// milliseconds (`-1` waits indefinitely, `0` returns immediately).
+    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
+        let _ = timeout_ms;
+        Ok(fds
+            .iter()
+            .copied()
+            .map(|fd| PollReady {
+                fd,
+                readable: true,
+                hangup: false,
+                error: false,
+            })
+            .collect())
     }
 }

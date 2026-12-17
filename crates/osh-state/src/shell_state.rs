@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -58,6 +59,18 @@ pub struct ShellState {
     pub zle_active: bool,
     pub zle_accept_line: bool,
     pub zle_send_break: bool,
+    /// Persistent `zle -F` file-descriptor watchers (`fd -> handler function name`).
+    pub zle_fd_handlers: BTreeMap<i32, SmallBytes>,
+    /// Unread key queue populated by `zle -U` (consumed front-to-back before raw stdin).
+    pub zle_unread_keys: VecDeque<u8>,
+    /// Ephemeral status message displayed below the prompt (`zle -M` / `zle -R`).
+    pub zle_status_msg: Option<SmallBytes>,
+    /// Set by `zle -I` to invalidate the current display before redrawing the prompt.
+    pub zle_invalidate_requested: bool,
+    /// Set by `zle -R` / `zle -M` to force an immediate ZLE display refresh.
+    pub zle_redraw_requested: bool,
+    /// Set by `zle -R -c` to clear any active completion list below the prompt.
+    pub zle_clear_list_requested: bool,
     pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
     pub zsh_argzero: SmallBytes,
@@ -130,6 +143,12 @@ impl ShellState {
             zle_active: false,
             zle_accept_line: false,
             zle_send_break: false,
+            zle_fd_handlers: BTreeMap::new(),
+            zle_unread_keys: VecDeque::new(),
+            zle_status_msg: None,
+            zle_invalidate_requested: false,
+            zle_redraw_requested: false,
+            zle_clear_list_requested: false,
             cmd_closed_stdout: false,
             arg0: SmallBytes::empty(),
             zsh_argzero: SmallBytes::empty(),
@@ -229,6 +248,17 @@ impl ShellState {
         if seeded {
             self.scopes.finish_bulk_env_seed();
         }
+    }
+
+    /// Resets per-prompt ephemeral ZLE flags while keeping persistent `zle -F`
+    /// file-descriptor handlers and queued `zle -U` keys intact.
+    pub fn reset_zle_ephemeral(&mut self) {
+        self.zle_accept_line = false;
+        self.zle_send_break = false;
+        self.zle_status_msg = None;
+        self.zle_invalidate_requested = false;
+        self.zle_redraw_requested = false;
+        self.zle_clear_list_requested = false;
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)

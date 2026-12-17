@@ -11,8 +11,8 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
 use crate::signal::{SignalBridge, errno_ptr};
 use crate::types::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios, SigDisp,
-    SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady, SavedTermios,
+    SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
 const GETCWD_INIT_CAP: usize = 256;
@@ -463,6 +463,53 @@ impl OsWorld for UnixWorld {
 
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         tty::raw_mode_restore(fd, saved)
+    }
+
+    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
+        if fds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pollfds: Vec<libc::pollfd> = fds
+            .iter()
+            .map(|&fd| libc::pollfd {
+                fd: fd.as_raw(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `pollfds` is a valid contiguous writable array of `pollfds.len()` `libc::pollfd` items.
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms as libc::c_int,
+            )
+        };
+        if rc < 0 {
+            return Err(SysError::last_os_error("poll"));
+        }
+        if rc == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ready = Vec::with_capacity(rc as usize);
+        for (pfd, &fd) in pollfds.iter().zip(fds.iter()) {
+            let rev = pfd.revents;
+            if rev == 0 {
+                continue;
+            }
+            let readable = (rev & libc::POLLIN) != 0;
+            let hangup = (rev & libc::POLLHUP) != 0;
+            let error = (rev & (libc::POLLERR | libc::POLLNVAL)) != 0;
+            if readable || hangup || error {
+                ready.push(PollReady {
+                    fd,
+                    readable,
+                    hangup,
+                    error,
+                });
+            }
+        }
+        Ok(ready)
     }
 }
 

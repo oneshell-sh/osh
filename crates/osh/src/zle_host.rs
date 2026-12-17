@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, WordExpr};
 use osh_parse_zsh::ZshFrontend;
-use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError, expand_prompt as vm_expand_prompt};
 use osh_zle::{CompletionItem, ZleHost, default_complete_word};
@@ -140,6 +140,34 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         args: &[SmallBytes],
     ) -> i32 {
         self.invoke_shell_function(state, world, fn_name, args)
+    }
+
+    fn invoke_fd_handler(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        handler: &[u8],
+        fd: Fd,
+        is_hup: bool,
+    ) -> i32 {
+        let saved_status = state.last_status;
+        let fd_arg = SmallBytes::from(fd.as_raw().to_string());
+        let target = if is_callable_function(state, handler) {
+            SmallBytes::from_slice(handler)
+        } else if let Some(WidgetKind::User(func_name)) = state.widgets.get(handler) {
+            func_name.clone()
+        } else {
+            SmallBytes::from_slice(handler)
+        };
+        let code = if is_hup {
+            let args = [fd_arg, SmallBytes::from("hup")];
+            self.invoke_shell_function(state, world, target.as_bytes(), &args)
+        } else {
+            let args = [fd_arg];
+            self.invoke_shell_function(state, world, target.as_bytes(), &args)
+        };
+        state.last_status = saved_status;
+        code
     }
 
     fn complete_word(

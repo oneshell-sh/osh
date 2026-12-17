@@ -222,6 +222,14 @@ impl ScreenRenderer {
         self.prev_end_row = 0;
     }
 
+    /// Clears display below the current line and resets tracked row offsets so the next
+    /// frame cleanly redraws the prompt after external output or TUI exit (`zle -I`).
+    pub(crate) fn invalidate<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd) {
+        write_all_fd(world, out_fd, b"\r\x1b[J");
+        self.prev_cursor_row = 0;
+        self.prev_end_row = 0;
+    }
+
     /// Moves the cursor to the bottom rendered row of the current frame, writes `suffix`
     /// (typically `\r\n` or `^C\r\n`), and resets row tracking for the next prompt.
     pub(crate) fn finish_line<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd, suffix: &[u8]) {
@@ -294,11 +302,10 @@ impl ScreenRenderer {
 
         if let Some(status) = frame.status_line {
             out.extend_from_slice(b"\r\n");
-            out.extend_from_slice(status.as_bytes());
-            let w = visible_width(status.as_bytes());
-            let extra_wraps = if w > 0 { (w - 1) / cols } else { 0 };
-            end_row += 1 + extra_wraps;
-            end_col = w % cols;
+            emit_with_crlf(status.as_bytes(), &mut out);
+            let (extra_rows, tail_col) = measure_ansi_text(status.as_bytes(), cols);
+            end_row += 1 + extra_rows;
+            end_col = tail_col;
         }
 
         for row in frame.menu_rows {

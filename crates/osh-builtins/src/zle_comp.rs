@@ -4,6 +4,7 @@
 //! `compgroups`, and `compctl`.
 
 mod bindkey;
+mod ops;
 
 pub(crate) use bindkey::builtin_bindkey;
 
@@ -73,7 +74,12 @@ pub(crate) fn builtin_zle<W: OsWorld>(
                 Ok(ExitStatus::FAILURE)
             }
         }
-        b"-F" | b"-I" | b"-R" | b"-M" | b"-U" | b"-f" | b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
+        b"-F" | b"-FL" | b"-LF" | b"-Fw" | b"-wF" => ops::zle_fd_handler(args, state, world),
+        b"-I" => ops::zle_invalidate(state),
+        b"-R" | b"-Rc" | b"-cR" => ops::zle_redisplay(args, state),
+        b"-M" => ops::zle_message(&args[1..], state, world),
+        b"-U" => ops::zle_unget(&args[1..], state, world),
+        b"-f" | b"-c" | b"-T" => Ok(ExitStatus::SUCCESS),
         _ => Ok(ExitStatus::FAILURE),
     }
 }

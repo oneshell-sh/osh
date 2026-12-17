@@ -7,7 +7,7 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid};
 
 #[cfg(unix)]
 use crate::UnixWorld;
-use crate::{ForkOutcome, MockWorld, OsWorld, WaitOpts, WaitStatus};
+use crate::{ForkOutcome, MockWorld, OsWorld, PollReady, WaitOpts, WaitStatus};
 
 fn nfb(s: &str) -> NulFreeBytes {
     NulFreeBytes::new(s).expect("test literal has no interior NUL")
@@ -257,4 +257,104 @@ fn mock_world_extended_file_meta_and_identity_and_tty() {
     assert!(!world.isatty(rfd));
     assert_eq!(world.term_size(rfd), None);
     assert_eq!(world.tcgetpgrp(rfd).unwrap_err().errno(), libc::EBADF);
+}
+
+#[test]
+fn mock_world_poll_readable_pipe_eof_and_invalid_fd() {
+    let mut world = MockWorld::new();
+    let (rfd, wfd) = world.pipe_cloexec().expect("pipe");
+
+    // Empty open pipe is not ready.
+    assert!(
+        world
+            .poll_readable(&[rfd], 0)
+            .expect("poll empty")
+            .is_empty()
+    );
+
+    // Writing makes it readable.
+    world.write_fd(wfd, b"hi").expect("write");
+    assert_eq!(
+        world.poll_readable(&[rfd], 0).expect("poll readable"),
+        vec![PollReady {
+            fd: rfd,
+            readable: true,
+            hangup: false,
+            error: false,
+        }]
+    );
+
+    // Draining returns to non-ready while writer is open.
+    let mut buf = [0u8; 8];
+    assert_eq!(world.read_fd(rfd, &mut buf).expect("read"), 2);
+    assert!(
+        world
+            .poll_readable(&[rfd], 0)
+            .expect("poll drained")
+            .is_empty()
+    );
+
+    // Closing write end reports hangup EOF.
+    world.close_fd(wfd).expect("close wfd");
+    assert_eq!(
+        world.poll_readable(&[rfd], 0).expect("poll hup"),
+        vec![PollReady {
+            fd: rfd,
+            readable: false,
+            hangup: true,
+            error: false,
+        }]
+    );
+
+    // Closing read end reports POLLNVAL-style error.
+    world.close_fd(rfd).expect("close rfd");
+    assert_eq!(
+        world.poll_readable(&[rfd], 0).expect("poll closed"),
+        vec![PollReady {
+            fd: rfd,
+            readable: false,
+            hangup: false,
+            error: true,
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_world_poll_readable_pipe_hup_and_nval() {
+    let mut world = UnixWorld::new();
+    let (rfd, wfd) = world.pipe_cloexec().expect("pipe");
+
+    // Empty open pipe times out immediately with timeout_ms = 0.
+    assert!(
+        world
+            .poll_readable(&[rfd], 0)
+            .expect("poll empty")
+            .is_empty()
+    );
+
+    // Write makes rfd readable.
+    assert_eq!(world.write_fd(wfd, b"ping").expect("write"), 4);
+    let ready = world.poll_readable(&[rfd], 50).expect("poll readable");
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].fd, rfd);
+    assert!(ready[0].readable);
+    assert!(!ready[0].error);
+
+    let mut buf = [0u8; 8];
+    assert_eq!(world.read_fd(rfd, &mut buf).expect("read"), 4);
+
+    // Closing write end produces hangup.
+    world.close_fd(wfd).expect("close wfd");
+    let hup = world.poll_readable(&[rfd], 50).expect("poll hup");
+    assert_eq!(hup.len(), 1);
+    assert_eq!(hup[0].fd, rfd);
+    assert!(hup[0].hangup);
+
+    // Closed fd reports error (POLLNVAL).
+    world.close_fd(rfd).expect("close rfd");
+    let invalid = world.poll_readable(&[rfd], 0).expect("poll nval");
+    assert_eq!(invalid.len(), 1);
+    assert_eq!(invalid[0].fd, rfd);
+    assert!(invalid[0].error);
 }

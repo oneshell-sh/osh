@@ -12,8 +12,8 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 use crate::mock::fs::MockFs;
 use crate::mock::proc_tty::MockProcTty;
 use crate::types::{
-    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, SavedTermios, SigDisp,
-    SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+    DirEntry, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady, SavedTermios,
+    SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 
 /// Optional callback invoked on [`OsWorld::spawn_external`] inside [`MockWorld`].
@@ -684,5 +684,50 @@ impl OsWorld for MockWorld {
     fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
         self.proc_tty
             .raw_mode_restore(fd, self.fds.contains_key(&fd), saved)
+    }
+
+    fn poll_readable(&mut self, fds: &[Fd], _timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
+        let mut ready = Vec::new();
+        for &fd in fds {
+            let Some(&slot) = self.fds.get(&fd) else {
+                ready.push(PollReady {
+                    fd,
+                    readable: false,
+                    hangup: false,
+                    error: true,
+                });
+                continue;
+            };
+            let ev = match &self.descs[slot.desc_id].desc {
+                MockDesc::PipeRead { pipe_id } => {
+                    let pipe = &self.pipes[*pipe_id];
+                    let (readable, hangup) = (!pipe.buf.is_empty(), pipe.writers == 0);
+                    (readable || hangup).then_some((readable, hangup, false))
+                }
+                MockDesc::PipeWrite { pipe_id } => {
+                    (self.pipes[*pipe_id].readers == 0).then_some((false, false, true))
+                }
+                MockDesc::File { readable: true, .. } => Some((true, false, false)),
+                MockDesc::Buffer {
+                    data,
+                    offset,
+                    readable: true,
+                    ..
+                } => {
+                    let has_bytes = *offset < data.len();
+                    Some((has_bytes, !has_bytes, false))
+                }
+                _ => None,
+            };
+            if let Some((readable, hangup, error)) = ev {
+                ready.push(PollReady {
+                    fd,
+                    readable,
+                    hangup,
+                    error,
+                });
+            }
+        }
+        Ok(ready)
     }
 }

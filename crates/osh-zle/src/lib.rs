@@ -42,6 +42,7 @@
 pub mod buffer;
 pub mod completion;
 pub mod editor;
+mod fd_watch;
 pub mod history_expand;
 pub mod history_search;
 pub mod input;
@@ -52,8 +53,10 @@ mod widgets;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ops;
 
-use osh_core::SmallBytes;
+use osh_core::{Fd, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -91,6 +94,26 @@ pub trait ZleHost<W: OsWorld> {
         fn_name: &[u8],
         args: &[SmallBytes],
     ) -> i32;
+
+    /// Invokes a `zle -F` file-descriptor watcher callback with decimal `fd` as `$1`
+    /// (and `"hup"` as `$2` when `is_hup` is `true`).
+    fn invoke_fd_handler(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        handler: &[u8],
+        fd: Fd,
+        is_hup: bool,
+    ) -> i32 {
+        let fd_arg = SmallBytes::from(fd.as_raw().to_string());
+        if is_hup {
+            let args = [fd_arg, SmallBytes::from("hup")];
+            self.invoke_widget_fn(state, world, handler, &args)
+        } else {
+            let args = [fd_arg];
+            self.invoke_widget_fn(state, world, handler, &args)
+        }
+    }
 
     /// Computes word completions at byte offset `cursor` in `line`.
     fn complete_word(
