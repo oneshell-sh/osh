@@ -42,6 +42,18 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     {
         return false;
     }
+    if layout.uses_flow_builtins {
+        for name in [b"break".as_slice(), b"continue".as_slice()] {
+            if state.disabled_builtins.contains(name) {
+                return false;
+            }
+            if let Some(sym) = state.interner.lookup(name)
+                && state.functions.get(sym).is_some()
+            {
+                return false;
+            }
+        }
+    }
     true
 }
 

@@ -168,5 +168,6 @@ pub(super) struct OsrLoopPlan {
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
+    pub(super) uses_flow_builtins: bool,
     pub(super) span: Span,
 }

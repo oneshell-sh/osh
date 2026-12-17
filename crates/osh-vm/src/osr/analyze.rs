@@ -36,6 +36,7 @@ pub(super) struct Analyzer<'a> {
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
+    pub(super) uses_flow_builtins: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -63,6 +64,7 @@ impl<'a> Analyzer<'a> {
             has_assoc_get: false,
             has_assoc_set: false,
             has_fallible_arith: false,
+            uses_flow_builtins: false,
         }
     }
 
@@ -301,6 +303,27 @@ impl<'a> Analyzer<'a> {
                 }
                 _ => None,
             },
+            Stmt::Simple(cmd)
+                if cmd.assigns.is_empty()
+                    && cmd.redirs.is_empty()
+                    && matches!(cmd.args.len(), 1 | 2) =>
+            {
+                let first = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
+                if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
+                    return None;
+                }
+                match first.as_bytes() {
+                    b"break" => {
+                        self.uses_flow_builtins = true;
+                        Some(OsrStmt::Break)
+                    }
+                    b"continue" => {
+                        self.uses_flow_builtins = true;
+                        Some(OsrStmt::Continue)
+                    }
+                    _ => None,
+                }
+            }
             Stmt::Simple(cmd) if cmd.args.is_empty() && cmd.redirs.is_empty() => {
                 let mut seq = Vec::with_capacity(cmd.assigns.len());
                 for assign in &cmd.assigns {
@@ -503,6 +526,7 @@ pub(super) fn analyze_osr_loop(
         has_assoc_get: analyzer.has_assoc_get,
         has_assoc_set: analyzer.has_assoc_set,
         has_fallible_arith: analyzer.has_fallible_arith,
+        uses_flow_builtins: analyzer.uses_flow_builtins,
         span: *span,
     })
 }

@@ -85,6 +85,13 @@ impl<W: OsWorld> ShellSession<W> {
         self.host.jit_enabled
     }
 
+    /// Returns the number of cached native Forge OSR loop entries compiled on the primary VM.
+    #[inline]
+    #[must_use]
+    pub fn osr_compiled_count(&self) -> usize {
+        self.vm.osr_compiled_count()
+    }
+
     /// Enables or disables the file-backed on-disk bytecode cache (`bc-v1`).
     #[inline]
     pub fn set_disk_cache_enabled(&mut self, enabled: bool) {

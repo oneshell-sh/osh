@@ -1,7 +1,9 @@
 //! Structured statement, condition, and expression SSA MIR lowering for Forge OSR loops.
 
 use osh_core::{ArrayBase, SmallBytes, Span, Symbol};
-use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordPart};
+use osh_hir::{
+    ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamOp, WordPart,
+};
 use osh_mir::{CmpOp, CompiledPattern, MirBlockId, MirBuilder, MirTy, MirVal};
 use rustc_hash::FxHashMap;
 
@@ -50,6 +52,7 @@ pub(super) struct MirLowerCtx<'a> {
     pub(super) int_vars: &'a [OsrIntVar],
     pub(super) int_index: &'a FxHashMap<Symbol, usize>,
     pub(super) bytes_vars: &'a [OsrBytesVar],
+    pub(super) bytes_index: &'a FxHashMap<Symbol, usize>,
     pub(super) array_base: ArrayBase,
     pub(super) has_fallible: bool,
     pub(super) has_iter: bool,
@@ -118,7 +121,7 @@ impl MirLowerCtx<'_> {
                 Some(live)
             }
             OsrStmt::Arith(arith_id) => {
-                let val = self.lower_arith_val(*arith_id, &mut live.ints)?;
+                let val = self.lower_arith_val(*arith_id, &mut live.ints, &live.bytes)?;
                 live.truth = val;
                 Some(live)
             }
@@ -291,7 +294,7 @@ impl MirLowerCtx<'_> {
     ) -> Option<(MirVal, LiveState)> {
         match cond {
             OsrCond::Arith(aid) => {
-                let flag = self.lower_arith_cond(*aid, &mut live.ints)?;
+                let flag = self.lower_arith_cond(*aid, &mut live.ints, &live.bytes)?;
                 Some((flag, live))
             }
             OsrCond::Not(inner) => {
@@ -387,7 +390,7 @@ impl MirLowerCtx<'_> {
             OsrIntExpr::Const(n) => Some((self.b.const_int(*n, self.span), live)),
             OsrIntExpr::Var(idx) => Some((live.ints[*idx], live)),
             OsrIntExpr::Arith(aid) => {
-                let v = self.lower_arith_val(*aid, &mut live.ints)?;
+                let v = self.lower_arith_val(*aid, &mut live.ints, &live.bytes)?;
                 Some((v, live))
             }
             OsrIntExpr::BytesLen(inner) => {
@@ -444,15 +447,16 @@ impl MirLowerCtx<'_> {
         &mut self,
         id: ArithId,
         cur_ints: &mut [MirVal],
+        cur_bytes: &[MirVal],
     ) -> Option<MirVal> {
         if let ArithExpr::Binary { op, lhs, rhs } = self.unit.arith(id)?.0
             && let Some(cmp) = binop_to_cmp(op)
         {
-            let l = self.lower_arith_val(lhs, cur_ints)?;
-            let r = self.lower_arith_val(rhs, cur_ints)?;
+            let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
+            let r = self.lower_arith_val(rhs, cur_ints, cur_bytes)?;
             return Some(self.b.icmp(cmp, l, r, self.span));
         }
-        let v = self.lower_arith_val(id, cur_ints)?;
+        let v = self.lower_arith_val(id, cur_ints, cur_bytes)?;
         let zero = self.b.const_int(0, self.span);
         Some(self.b.icmp(CmpOp::Ne, v, zero, self.span))
     }
@@ -461,6 +465,7 @@ impl MirLowerCtx<'_> {
         &mut self,
         id: ArithId,
         cur_ints: &mut [MirVal],
+        cur_bytes: &[MirVal],
     ) -> Option<MirVal> {
         match self.unit.arith(id)?.0 {
             ArithExpr::Int(n) => Some(self.b.const_int(n, self.span)),
@@ -487,13 +492,18 @@ impl MirLowerCtx<'_> {
                         let osh_hir::ParamTarget::Named(sym) = p.target else {
                             return None;
                         };
-                        Some(cur_ints[*self.int_index.get(&sym)?])
+                        if matches!(p.op, ParamOp::Length) {
+                            let b = cur_bytes[*self.bytes_index.get(&sym)?];
+                            Some(self.b.bytes_len(b, self.span))
+                        } else {
+                            Some(cur_ints[*self.int_index.get(&sym)?])
+                        }
                     }
                     _ => None,
                 }
             }
             ArithExpr::Unary { op, expr } => {
-                let v = self.lower_arith_val(expr, cur_ints)?;
+                let v = self.lower_arith_val(expr, cur_ints, cur_bytes)?;
                 match op {
                     ArithUnaryOp::Plus => Some(v),
                     ArithUnaryOp::Neg => {
@@ -517,7 +527,7 @@ impl MirLowerCtx<'_> {
                 rhs,
             } => {
                 let is_and = matches!(op, ArithBinOp::LogAnd);
-                let l = self.lower_arith_val(lhs, cur_ints)?;
+                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
                 let zero = self.b.const_int(0, self.span);
                 let l_true = self.b.icmp(CmpOp::Ne, l, zero, self.span);
                 let rhs_bb = self.b.create_block();
@@ -538,7 +548,7 @@ impl MirLowerCtx<'_> {
 
                 self.b.switch_to_block(rhs_bb);
                 let mut rhs_ints = cur_ints.to_vec();
-                let r = self.lower_arith_val(rhs, &mut rhs_ints)?;
+                let r = self.lower_arith_val(rhs, &mut rhs_ints, cur_bytes)?;
                 let rz = self.b.const_int(0, self.span);
                 let r_true = self.b.icmp(CmpOp::Ne, r, rz, self.span);
                 let r_i64 = self.bool_to_i64(r_true);
@@ -550,8 +560,8 @@ impl MirLowerCtx<'_> {
                 Some(res_param)
             }
             ArithExpr::Binary { op, lhs, rhs } => {
-                let l = self.lower_arith_val(lhs, cur_ints)?;
-                let r = self.lower_arith_val(rhs, cur_ints)?;
+                let l = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
+                let r = self.lower_arith_val(rhs, cur_ints, cur_bytes)?;
                 match op {
                     ArithBinOp::Add => Some(self.b.iadd(l, r, self.span)),
                     ArithBinOp::Sub => Some(self.b.isub(l, r, self.span)),
@@ -575,7 +585,7 @@ impl MirLowerCtx<'_> {
                 index: None,
                 value,
             } => {
-                let rhs = self.lower_arith_val(value, cur_ints)?;
+                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes)?;
                 let idx = *self.int_index.get(&target)?;
                 let lhs = cur_ints[idx];
                 let res = match op {
@@ -623,8 +633,8 @@ impl MirLowerCtx<'_> {
                 Some(old)
             }
             ArithExpr::Comma { lhs, rhs } => {
-                let _ = self.lower_arith_val(lhs, cur_ints)?;
-                self.lower_arith_val(rhs, cur_ints)
+                let _ = self.lower_arith_val(lhs, cur_ints, cur_bytes)?;
+                self.lower_arith_val(rhs, cur_ints, cur_bytes)
             }
             _ => None,
         }

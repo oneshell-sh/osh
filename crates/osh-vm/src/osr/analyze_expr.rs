@@ -38,6 +38,18 @@ impl Analyzer<'_> {
                         self.use_int_var(sym, true, false, false)?;
                         Some(())
                     }
+                    WordPart::Param(p)
+                        if matches!(p.op, ParamOp::Length)
+                            && p.subscript.is_none()
+                            && has_no_param_mods(p) =>
+                    {
+                        let ParamTarget::Named(sym) = p.target else {
+                            return None;
+                        };
+                        self.use_bytes_var(sym, true, false)?;
+                        self.has_bytes_len = true;
+                        Some(())
+                    }
                     _ => None,
                 }
             }
@@ -51,7 +63,9 @@ impl Analyzer<'_> {
                 self.check_arith(*expr)
             }
             ArithExpr::Binary { op, lhs, rhs } => {
-                if matches!(op, ArithBinOp::Div | ArithBinOp::Rem) {
+                if matches!(op, ArithBinOp::Div | ArithBinOp::Rem)
+                    && !self.is_safe_const_divisor(*rhs)
+                {
                     self.has_fallible_arith = true;
                 }
                 if !matches!(
@@ -81,7 +95,9 @@ impl Analyzer<'_> {
                 index: None,
                 value,
             } => {
-                if matches!(op, ArithAssignOp::DivAssign | ArithAssignOp::RemAssign) {
+                if matches!(op, ArithAssignOp::DivAssign | ArithAssignOp::RemAssign)
+                    && !self.is_safe_const_divisor(*value)
+                {
                     self.has_fallible_arith = true;
                 }
                 if !matches!(
@@ -383,6 +399,29 @@ impl Analyzer<'_> {
                 _ => None,
             },
         }
+    }
+
+    fn is_safe_const_divisor(&self, id: ArithId) -> bool {
+        let Some((expr, _)) = self.unit.arith(id) else {
+            return false;
+        };
+        let n = match expr {
+            ArithExpr::Int(n) => *n,
+            ArithExpr::Word(wid) => {
+                let Some((word, _)) = self.unit.word(*wid) else {
+                    return false;
+                };
+                let Some(lit) = extract_pure_literal(&word.parts) else {
+                    return false;
+                };
+                let Some(parsed) = parse_decimal_i64(lit.as_bytes()) else {
+                    return false;
+                };
+                parsed
+            }
+            _ => return false,
+        };
+        n != 0 && n != -1
     }
 
     fn rhs_is_literal_equality(&self, rhs: WordId) -> bool {

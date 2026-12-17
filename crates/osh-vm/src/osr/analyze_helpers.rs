@@ -197,10 +197,10 @@ pub(super) fn prescan_var_hints(
                 cond, step, body, ..
             } => {
                 if let Some(c) = cond {
-                    prescan_arith(unit, *c, forced_int);
+                    prescan_arith(unit, *c, forced_int, forced_bytes);
                 }
                 if let Some(s) = step {
-                    prescan_arith(unit, *s, forced_int);
+                    prescan_arith(unit, *s, forced_int, forced_bytes);
                 }
                 prescan_var_hints(unit, *body, forced_int, forced_bytes);
             }
@@ -236,7 +236,7 @@ pub(super) fn prescan_var_hints(
                 prescan_var_hints(unit, *eb, forced_int, forced_bytes);
             }
         }
-        Stmt::ArithCmd { expr, .. } => prescan_arith(unit, *expr, forced_int),
+        Stmt::ArithCmd { expr, .. } => prescan_arith(unit, *expr, forced_int, forced_bytes),
         Stmt::CondCmd { expr, .. } => prescan_cond(unit, *expr, forced_int, forced_bytes),
         Stmt::Simple(cmd) => {
             for assign in &cmd.assigns {
@@ -246,7 +246,7 @@ pub(super) fn prescan_var_hints(
                 {
                     match part {
                         WordPart::Arith(aid) => {
-                            prescan_arith(unit, *aid, forced_int);
+                            prescan_arith(unit, *aid, forced_int, forced_bytes);
                             if let AssignTarget::Var(sym) = assign.target {
                                 forced_int.insert(sym);
                             }
@@ -271,7 +271,7 @@ pub(super) fn prescan_var_hints(
                                             forced_bytes.insert(sym);
                                         }
                                         if let Some(Subscript::Index(aid)) = p.subscript {
-                                            prescan_arith(unit, aid, forced_int);
+                                            prescan_arith(unit, aid, forced_int, forced_bytes);
                                         }
                                     }
                                     _ => {}
@@ -287,7 +287,12 @@ pub(super) fn prescan_var_hints(
     }
 }
 
-fn prescan_arith(unit: &HirUnit, id: ArithId, forced_int: &mut FxHashSet<Symbol>) {
+fn prescan_arith(
+    unit: &HirUnit,
+    id: ArithId,
+    forced_int: &mut FxHashSet<Symbol>,
+    forced_bytes: &mut FxHashSet<Symbol>,
+) {
     let Some((expr, _)) = unit.arith(id) else {
         return;
     };
@@ -298,19 +303,28 @@ fn prescan_arith(unit: &HirUnit, id: ArithId, forced_int: &mut FxHashSet<Symbol>
         ArithExpr::Word(wid) => {
             if let Some((w, _)) = unit.word(*wid)
                 && let Some(WordPart::Param(p)) = unwrap_single_part(&w.parts)
+                && p.subscript.is_none()
                 && let ParamTarget::Named(sym) = p.target
             {
-                forced_int.insert(sym);
+                match p.op {
+                    ParamOp::None => {
+                        forced_int.insert(sym);
+                    }
+                    ParamOp::Length => {
+                        forced_bytes.insert(sym);
+                    }
+                    _ => {}
+                }
             }
         }
-        ArithExpr::Unary { expr, .. } => prescan_arith(unit, *expr, forced_int),
+        ArithExpr::Unary { expr, .. } => prescan_arith(unit, *expr, forced_int, forced_bytes),
         ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
-            prescan_arith(unit, *lhs, forced_int);
-            prescan_arith(unit, *rhs, forced_int);
+            prescan_arith(unit, *lhs, forced_int, forced_bytes);
+            prescan_arith(unit, *rhs, forced_int, forced_bytes);
         }
         ArithExpr::Assign { target, value, .. } => {
             forced_int.insert(*target);
-            prescan_arith(unit, *value, forced_int);
+            prescan_arith(unit, *value, forced_int, forced_bytes);
         }
         ArithExpr::PreInc { var, .. }
         | ArithExpr::PreDec { var, .. }
@@ -367,7 +381,7 @@ fn prescan_word_as_int(
     };
     if let Some(part) = unwrap_single_part(&w.parts) {
         match part {
-            WordPart::Arith(aid) => prescan_arith(unit, *aid, forced_int),
+            WordPart::Arith(aid) => prescan_arith(unit, *aid, forced_int, forced_bytes),
             WordPart::Param(p) if p.subscript.is_none() => {
                 if let ParamTarget::Named(sym) = p.target {
                     match p.op {

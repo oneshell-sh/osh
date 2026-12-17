@@ -29,6 +29,7 @@ pub(super) struct OsrSlotLayout {
     pub(super) has_array_index_get: bool,
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
+    pub(super) uses_flow_builtins: bool,
     pub(super) trim_pat_indices: Vec<usize>,
     pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
 }
@@ -55,12 +56,14 @@ pub(super) fn build_osr_mir(
     }
 
     let mut bytes_vars = plan.bytes_vars.clone();
-    for var in &mut bytes_vars {
+    let mut bytes_index = FxHashMap::default();
+    for (idx, var) in bytes_vars.iter_mut().enumerate() {
         var.slot = b.add_local(LocalSlotMeta {
             name: var.sym,
             speculated_ty: MirTy::Bytes,
             escapes_to_dynamic: false,
         });
+        bytes_index.insert(var.sym, idx);
     }
 
     let is_repeat = matches!(plan.kind, OsrLoopKind::Repeat);
@@ -121,6 +124,7 @@ pub(super) fn build_osr_mir(
         int_vars: &int_vars,
         int_index: &int_index,
         bytes_vars: &bytes_vars,
+        bytes_index: &bytes_index,
         array_base,
         has_fallible,
         has_iter,
@@ -212,7 +216,7 @@ pub(super) fn build_osr_mir(
         OsrLoopKind::CFor { cond, .. } => {
             let mut after_cond = active_state;
             if let Some(cid) = cond {
-                let flag = ctx.lower_arith_cond(*cid, &mut after_cond.ints)?;
+                let flag = ctx.lower_arith_cond(*cid, &mut after_cond.ints, &after_cond.bytes)?;
                 ctx.b
                     .branch(flag, body_bb, vec![], exit_bb, after_cond.to_args(false));
             } else {
@@ -264,7 +268,7 @@ pub(super) fn build_osr_mir(
         ..
     } = plan.kind
     {
-        let _ = ctx.lower_arith_val(step_id, &mut post_latch.ints)?;
+        let _ = ctx.lower_arith_val(step_id, &mut post_latch.ints, &post_latch.bytes)?;
     }
 
     if let Some(ih) = inner_header {
@@ -308,6 +312,7 @@ pub(super) fn build_osr_mir(
         has_array_index_get: plan.has_array_index_get,
         has_assoc_get: plan.has_assoc_get,
         has_assoc_set: plan.has_assoc_set,
+        uses_flow_builtins: plan.uses_flow_builtins,
         trim_pat_indices,
         match_pat_raws,
     };
