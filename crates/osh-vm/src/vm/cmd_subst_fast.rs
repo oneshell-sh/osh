@@ -10,14 +10,14 @@ use osh_hir::{
     AssignRhs, AssignTarget, HirUnit, OpenMode, ParamOp, Redir, RedirFd, RedirKind, SimpleCmd,
     Stmt, StmtId, Subscript, WordId, WordPart, ZshModifier, ZshParamFlag,
 };
-use osh_sys::{FdAction, OpenFlags, OsWorld, SpawnSpec};
+use osh_sys::{FdAction, OpenFlags, OsWorld};
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::exec::{child_reset_signals, is_safe_print_inproc, pipe_above_stdio};
+use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc, pipe_above_stdio};
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
 use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
 
@@ -186,15 +186,7 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     fd_actions.push(FdAction::Close(rfd));
     fd_actions.push(FdAction::Close(wfd));
 
-    let spec = SpawnSpec {
-        program,
-        argv: c_argv,
-        envp: Vec::new(),
-        cwd: None,
-        fd_actions,
-        pgid: None,
-        reset_signals: child_reset_signals(ctx.state),
-    };
+    let spec = build_external_spawn_spec(ctx.state, program, c_argv, Vec::new(), fd_actions, None);
     match ctx.world.spawn_external_with_envp(&spec, envp_slice) {
         Ok(pid) => {
             let _ = ctx.world.close_fd(wfd);
@@ -454,6 +446,9 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
     args: &[SmallBytes],
     merge_stderr: bool,
 ) -> bool {
+    if merge_stderr && !matches!(cmd, b"echo" | b"print") {
+        return false;
+    }
     match cmd {
         b"echo" => true,
         b"pwd" => ctx
@@ -461,7 +456,7 @@ fn is_pure_capture_builtin<W: OsWorld, B: BuiltinDispatcher<W>>(
             .getcwd()
             .is_ok_and(|p| p.as_bytes().len() <= MAX_INPROC_BUILTIN_ARG_BYTES),
         b"print" => is_safe_print_inproc(args),
-        b"printf" => is_safe_printf_inproc(args, merge_stderr),
+        b"printf" => is_safe_printf_inproc(args),
         b"whence" | b"type" | b"which" => {
             lookup_args_bounded(ctx.state, args)
                 && args
@@ -585,7 +580,7 @@ fn scan_printf_spec(fmt: &[u8], i: &mut usize, max_arg: usize) -> Option<(usize,
     Some((bound, has_pos))
 }
 
-fn is_safe_printf_inproc(args: &[SmallBytes], merge_stderr: bool) -> bool {
+fn is_safe_printf_inproc(args: &[SmallBytes]) -> bool {
     let idx = match args.first().map(SmallBytes::as_bytes) {
         Some(b"--") => 1,
         Some(a) if a.starts_with(b"-v") => return false,
@@ -635,9 +630,7 @@ fn is_safe_printf_inproc(args: &[SmallBytes], merge_stderr: bool) -> bool {
     } else {
         val_args.len().div_ceil(specs)
     };
-    let per_pass = lit
-        .saturating_add(spec_sum)
-        .saturating_add(if merge_stderr { 128 } else { 0 });
+    let per_pass = lit.saturating_add(spec_sum);
     passes.saturating_mul(per_pass) <= MAX_INPROC_BUILTIN_ARG_BYTES
 }
 

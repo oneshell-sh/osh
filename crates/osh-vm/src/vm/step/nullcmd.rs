@@ -2,14 +2,14 @@
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirKind};
-use osh_sys::{OsWorld, SignalSet, SpawnSpec};
+use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::redir::{apply_redirs, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::exec::resolve_command_path;
-use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
+use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 
 pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -119,17 +119,23 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
         let argv0 = NulFreeBytes::new(null_cmd.as_bytes())
             .map_err(|_| VmError::Runtime("nullcmd contains NUL".to_owned()))?;
-        let spec = SpawnSpec {
-            program: prog,
-            argv: vec![argv0],
-            envp: ctx.state.scopes.export_env_pairs(&ctx.state.interner),
-            cwd: None,
-            fd_actions: Vec::new(),
-            pgid: None,
-            reset_signals: SignalSet::EMPTY,
-        };
+        let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+        let spec = build_external_spawn_spec(
+            ctx.state,
+            prog,
+            vec![argv0],
+            ctx.state.scopes.export_env_pairs(&ctx.state.interner),
+            Vec::new(),
+            fg.as_ref().map(FgJobControl::next_spawn_pgid),
+        );
         match ctx.world.spawn_external(&spec) {
-            Ok(pid) => wait_for_exit_status(ctx.world, pid),
+            Ok(pid) => match fg.as_mut() {
+                Some(job) => {
+                    job.attach_child(ctx.world, pid, true);
+                    job.wait_single(ctx.state, ctx.world, pid, |_| null_cmd.clone())
+                }
+                None => wait_for_exit_status(ctx.world, pid),
+            },
             Err(_) => ExitStatus::NOT_FOUND,
         }
     } else {

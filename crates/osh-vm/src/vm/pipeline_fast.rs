@@ -3,7 +3,7 @@
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirKind, Stmt, StmtId};
 use osh_state::{HotOptions, TrapTrigger, Value};
-use osh_sys::{FdAction, OpenFlags, OsWorld, SpawnSpec};
+use osh_sys::{FdAction, OpenFlags, OsWorld};
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
@@ -12,9 +12,11 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{MAX_INPROC_BUILTIN_ARG_BYTES, word_is_pure_no_side_effect};
 use crate::vm::exec::{
-    child_reset_signals, is_safe_print_inproc, pipe_above_stdio, resolve_command_path,
+    build_external_spawn_spec, is_safe_print_inproc, pipe_above_stdio, resolve_command_path,
 };
-use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
+use crate::vm::pipeline::{
+    FgJobControl, read_all_fd, strip_trailing_newlines, wait_for_exit_status,
+};
 
 struct PreparedStage {
     program: NulFreeBytes,
@@ -61,22 +63,22 @@ impl PipeSet {
         self.0.iter().filter_map(|&(r, w)| Some((r?, w?))).collect()
     }
 
-    fn close_read<W: OsWorld>(&mut self, world: &mut W, idx: usize) {
-        if let Some(slot) = self.0.get_mut(idx) {
-            close_opt_fd(world, &mut slot.0);
-        }
-    }
-
-    fn close_write<W: OsWorld>(&mut self, world: &mut W, idx: usize) {
-        if let Some(slot) = self.0.get_mut(idx) {
-            close_opt_fd(world, &mut slot.1);
+    fn close_end<W: OsWorld>(&mut self, world: &mut W, idx: usize, write: bool) {
+        if let Some((r, w)) = self.0.get_mut(idx)
+            && let Some(fd) = if write { w.take() } else { r.take() }
+        {
+            let _ = world.close_fd(fd);
         }
     }
 
     fn close_all<W: OsWorld>(&mut self, world: &mut W) {
         for (r, w) in &mut self.0 {
-            close_opt_fd(world, r);
-            close_opt_fd(world, w);
+            if let Some(fd) = r.take() {
+                let _ = world.close_fd(fd);
+            }
+            if let Some(fd) = w.take() {
+                let _ = world.close_fd(fd);
+            }
         }
     }
 }
@@ -95,36 +97,33 @@ fn with_subshell_depth<W: OsWorld, B: BuiltinDispatcher<W>, T>(
     res
 }
 
-fn close_opt_fd<W: OsWorld>(world: &mut W, slot: &mut Option<Fd>) {
-    if let Some(fd) = slot.take() {
-        let _ = world.close_fd(fd);
-    }
-}
-
 fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     stages: Vec<(usize, PreparedStage)>,
     start_idx: usize,
+    mut fg: Option<&mut FgJobControl>,
     mut on_stage_pipes: impl FnMut(&mut W, usize),
 ) -> Option<Vec<Result<Pid, ExitStatus>>> {
     let envp = ctx
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
-    let reset_signals = child_reset_signals(ctx.state);
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
-        let spec = SpawnSpec {
-            program: stage.program,
-            argv: stage.argv,
-            envp: Vec::new(),
-            cwd: None,
-            fd_actions: stage.fd_actions,
-            pgid: None,
-            reset_signals,
-        };
+        let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);
+        let spec = build_external_spawn_spec(
+            ctx.state,
+            stage.program,
+            stage.argv,
+            Vec::new(),
+            stage.fd_actions,
+            pgid,
+        );
         match ctx.world.spawn_external_with_envp(&spec, &envp) {
             Ok(pid) => {
+                if let Some(job) = fg.as_deref_mut() {
+                    job.attach_child(ctx.world, pid, true);
+                }
                 on_stage_pipes(ctx.world, stage_idx);
                 children.push(Ok(pid));
             }
@@ -149,6 +148,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    stmt_id: StmtId,
     stages: &[StmtId],
     pipe_stderr: &[bool],
     pipes: &[(Fd, Fd)],
@@ -182,7 +182,8 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
     }
 
     let last_arg = prepared.last().map(|(_, s)| s.last_arg.clone());
-    let Some(children) = spawn_prepared_stages(ctx, prepared, 0, |world, i| {
+    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let Some(children) = spawn_prepared_stages(ctx, prepared, 0, fg.as_mut(), |world, i| {
         if i > 0 {
             let _ = world.close_fd(pipes[i - 1].0);
         }
@@ -208,13 +209,18 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         );
     }
 
-    let statuses = children
-        .into_iter()
-        .map(|entry| match entry {
-            Ok(pid) => wait_for_exit_status(ctx.world, pid),
-            Err(st) => st,
-        })
-        .collect();
+    let statuses = match fg.as_mut() {
+        Some(job) => job.wait_children(ctx.state, ctx.world, &children, false, |st| {
+            SmallBytes::from(osh_hir::format_zsh_stmt(unit, stmt_id, &st.interner))
+        }),
+        None => children
+            .into_iter()
+            .map(|entry| match entry {
+                Ok(pid) => wait_for_exit_status(ctx.world, pid),
+                Err(st) => st,
+            })
+            .collect(),
+    };
     Ok(Some(statuses))
 }
 
@@ -292,30 +298,43 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         external_stages.push((i, stage));
     }
 
+    // Spawn downstream external stages FIRST so consumers actively drain `pipe_0`'s read end
+    // before stage 0 writes in-process; if stage `start_idx` fails to spawn, fall back cleanly.
+    let Some(children) =
+        spawn_prepared_stages(ctx, external_stages, start_idx, None, |world, i| {
+            if i > 0 {
+                pipe_set.close_end(world, i - 1, false);
+            }
+            pipe_set.close_end(world, i, true);
+        })
+    else {
+        return Ok(None);
+    };
+
     let stage0_status = match inproc_stage0 {
-        Some(prod) => Some(with_subshell_depth(ctx, true, |c| {
+        Some(prod) => match with_subshell_depth(ctx, true, |c| {
             run_inproc_stage0(
                 c,
                 &prod,
                 pipe_set,
                 pipe_stderr.first().copied().unwrap_or(false),
             )
-        })?),
+        }) {
+            Ok(st) => Some(st),
+            Err(err) => {
+                pipe_set.close_all(ctx.world);
+                for pid in children.into_iter().flatten() {
+                    let _ = wait_for_exit_status(ctx.world, pid);
+                }
+                return Err(err);
+            }
+        },
         None => None,
-    };
-
-    let Some(children) = spawn_prepared_stages(ctx, external_stages, start_idx, |world, i| {
-        if i > 0 {
-            pipe_set.close_read(world, i - 1);
-        }
-        pipe_set.close_write(world, i);
-    }) else {
-        return Ok(None);
     };
 
     let capture_rfd = pipe_set.0[n - 1].0.expect("capture read pipe must be open");
     let raw = read_all_fd(ctx.world, capture_rfd);
-    pipe_set.close_read(ctx.world, n - 1);
+    pipe_set.close_end(ctx.world, n - 1, false);
 
     let mut statuses = Vec::with_capacity(n);
     if let Some(st0) = stage0_status {
@@ -364,7 +383,7 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(err);
         }
     }
-    pipe_set.close_write(ctx.world, 0);
+    pipe_set.close_end(ctx.world, 0, true);
 
     let run_res = ctx.builtins.run_builtin(
         prod.cmd.as_bytes(),
@@ -429,26 +448,18 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     argv: &[SmallBytes],
 ) -> Option<InProcProducer> {
-    let mut slice = argv;
-    let mut forced_builtin = false;
-    if slice[0].as_bytes() == b"builtin" {
-        if slice.len() < 2 {
-            return None;
-        }
-        slice = &slice[1..];
-        forced_builtin = true;
-    }
+    let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
+        (argv.get(1..).filter(|s| !s.is_empty())?, true)
+    } else {
+        (argv, false)
+    };
     let cmd = slice[0].as_bytes();
-    if !matches!(cmd, b"echo" | b"print") {
-        return None;
-    }
-    if !forced_builtin
-        && let Some(sym) = ctx.state.interner.lookup(cmd)
-        && (ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym))
-    {
-        return None;
-    }
-    if ctx.state.disabled_builtins.contains(cmd)
+    if !matches!(cmd, b"echo" | b"print")
+        || (!forced_builtin
+            && ctx.state.interner.lookup(cmd).is_some_and(|sym| {
+                ctx.state.functions.contains(sym) || ctx.state.autoloads.contains(sym)
+            }))
+        || ctx.state.disabled_builtins.contains(cmd)
         || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
     {
         return None;
@@ -459,10 +470,8 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map(|a| a.as_bytes().len())
         .sum::<usize>()
         .saturating_add(args.len());
-    if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES {
-        return None;
-    }
-    if cmd == b"print" && !is_safe_print_inproc(args) {
+    if est_bytes > MAX_INPROC_BUILTIN_ARG_BYTES || (cmd == b"print" && !is_safe_print_inproc(args))
+    {
         return None;
     }
     Some(InProcProducer {

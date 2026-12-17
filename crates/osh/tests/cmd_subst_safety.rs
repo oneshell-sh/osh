@@ -370,3 +370,275 @@ fn parse_sigign_hex(s: &str) -> Option<u64> {
     let hex = rest.split_whitespace().next()?;
     u64::from_str_radix(hex, 16).ok()
 }
+
+#[test]
+fn printf_merge_stderr_large_diag_no_pipe_deadlock() {
+    // H1: `printf` with `2>&1` can emit >200 KB of repeated diagnostics for a tiny 4 KB input;
+    // must bypass the in-process single-threaded pipe capture and complete well within 5s.
+    let script = r#"bad=$(printf 'a%.0s' {1..2000}); fmt=$(printf '%%1$d%.0s' {1..100}); r=$(printf "$fmt" "$bad" 2>&1); print -r -- $(( ${#r} > 100000 ))"#;
+    let mut child = Command::new(OSH_BIN)
+        .args(["-fc", script])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn osh for H1 printf 2>&1 test");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(_status) = child.try_wait().expect("try_wait osh") {
+            let output = child.wait_with_output().expect("collect osh output");
+            assert!(
+                output.status.success(),
+                "osh failed (rc={:?}): stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "1",
+                "expected >100000 captured bytes from printf 2>&1"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("H1 regression: printf 2>&1 command substitution deadlocked (>5s)");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn cmd_subst_fallback_closed_stdin_and_stdout_no_fd_clobber() {
+    // M2: `%*s` forces the fallback forked `exec_cmd_subst_raw` path; closing BOTH FD 0 and FD 1
+    // must not let pipe descriptors collide with stdio (`<= 2`).
+    assert_single_parity(
+        "closed_stdin_stdout_fallback_cmd_subst",
+        r#"exec 3>&1 <&- >&-; x=$(printf '%*s' 3 a); exec 1>&3 3>&-; print -r -- "[$x]""#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_pty_ctrl_z_suspends_foreground_cmd_and_pipeline() {
+    // H2: `osh -fi` on a real PTY must put foreground commands & pipelines in their own pgrp,
+    // wait with WUNTRACED, reclaim TTY on Ctrl-Z (`\x1a`), register the stopped job in `jobs`,
+    // and allow clean resume/termination.
+    let py_driver = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+osh_bin = sys.argv[1]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["PROMPT"] = "OSH> "
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [osh_bin, "-fi"],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+    preexec_fn=attach_ctty,
+)
+os.close(slave)
+buf = bytearray()
+
+def read_until(needle: bytes, timeout: float = 2.0, start_pos: int = 0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        idx = buf.find(needle, start_pos)
+        if idx != -1:
+            return idx + len(needle)
+        rem = max(0.01, deadline - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(0.1, rem))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+    raise AssertionError(f"timeout waiting for {needle!r}; transcript={bytes(buf)!r}")
+
+try:
+    pos = read_until(b"OSH> ", timeout=5.0)
+
+    # 1. Single foreground external command: `sleep 30` -> Ctrl-Z -> returns to prompt within 2s.
+    os.write(master, b"sleep 30\r")
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    os.write(master, b"\x1a")
+    pos = read_until(b"suspended", timeout=2.0, start_pos=pos)
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+    assert time.monotonic() - t0 < 2.0, "Ctrl-Z did not return to prompt within 2s"
+
+    # Verify `jobs` lists the stopped job and clean it up via kill + wait.
+    jobs_start = pos
+    os.write(master, b"jobs; print -r -- __JOBS1__\r")
+    pos = read_until(b"\r\n__JOBS1__\r\n", timeout=2.0, start_pos=pos)
+    jobs_out = bytes(buf[jobs_start:pos])
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+    assert b"suspended" in jobs_out and b"sleep 30" in jobs_out, f"unexpected jobs output: {jobs_out!r}"
+
+    os.write(master, b"kill -KILL %1 && wait %1; print -r -- __CLEAN1__\r")
+    pos = read_until(b"\r\n__CLEAN1__\r\n", timeout=2.0, start_pos=pos)
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+
+    # 2. Multi-stage foreground pipeline: `sleep 30 | cat` -> Ctrl-Z -> returns to prompt within 2s.
+    os.write(master, b"sleep 30 | cat\r")
+    time.sleep(0.2)
+    os.write(master, b"\x1a")
+    pos = read_until(b"suspended", timeout=2.0, start_pos=pos)
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+
+    jobs_start = pos
+    os.write(master, b"jobs; print -r -- __JOBS2__\r")
+    pos = read_until(b"\r\n__JOBS2__\r\n", timeout=2.0, start_pos=pos)
+    jobs_out = bytes(buf[jobs_start:pos])
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+    assert b"suspended" in jobs_out and b"sleep 30" in jobs_out, f"unexpected pipeline jobs: {jobs_out!r}"
+
+    os.write(master, b"kill -KILL %1 && wait %1; print -r -- __CLEAN2__\r")
+    pos = read_until(b"\r\n__CLEAN2__\r\n", timeout=2.0, start_pos=pos)
+    pos = read_until(b"OSH> ", timeout=2.0, start_pos=pos)
+
+    os.write(master, b"exit 0\r")
+    rc = proc.wait(timeout=5.0)
+    assert rc == 0, f"expected exit 0, got {rc}"
+finally:
+    os.close(master)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN])
+        .output()
+        .expect("run python3 PTY driver for H2");
+    assert!(
+        output.status.success(),
+        "H2 PTY Ctrl-Z test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_pty_exec_and_readnullcmd_reset_sigign() {
+    // M3: Interactive `osh` executing `exec /bin/grep ^SigIgn /proc/self/status` and external
+    // `READNULLCMD` must reset shell-ignored SIGQUIT/SIGTSTP/SIGTTIN/SIGTTOU to SIG_DFL.
+    use std::os::unix::fs::PermissionsExt;
+
+    let zdotdir = make_temp_dir("exec_sigign");
+    fs::write(zdotdir.join(".zshrc"), "PROMPT='OSH> '\n").expect("write .zshrc");
+    let probe = zdotdir.join("probe.sh");
+    fs::write(
+        &probe,
+        "#!/bin/sh\n/bin/grep '^SigIgn:' /proc/self/status\n",
+    )
+    .expect("write probe.sh");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("chmod probe.sh");
+
+    let py_driver = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+osh_bin, zdotdir = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+
+env = os.environ.copy()
+env["ZDOTDIR"] = zdotdir
+env["TERM"] = "xterm-256color"
+
+proc = subprocess.Popen(
+    [osh_bin],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+    start_new_session=True,
+)
+os.close(slave)
+buf = bytearray()
+
+def read_until(needle: bytes, timeout: float = 5.0, start_pos: int = 0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        idx = buf.find(needle, start_pos)
+        if idx != -1:
+            return idx + len(needle)
+        rem = max(0.01, deadline - time.monotonic())
+        r, _, _ = select.select([master], [], [], min(0.2, rem))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+    raise AssertionError(f"timeout waiting for {needle!r}; transcript={bytes(buf)!r}")
+
+try:
+    pos = read_until(b"OSH> ")
+    os.write(master, b'READNULLCMD="$ZDOTDIR/probe.sh"; { < /dev/null; } > "$ZDOTDIR/nullcmd.txt"; print -r -- __M1__\r')
+    pos = read_until(b"\r\n__M1__\r\n", start_pos=pos)
+    pos = read_until(b"OSH> ", start_pos=pos)
+    os.write(master, b'exec /bin/grep "^SigIgn:" /proc/self/status > "$ZDOTDIR/exec_replace.txt"\r')
+    rc = proc.wait(timeout=5.0)
+    assert rc == 0, f"expected exec exit 0, got {rc}; transcript={bytes(buf)!r}"
+finally:
+    os.close(master)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+
+    let output = Command::new("python3")
+        .args(["-c", py_driver, OSH_BIN, zdotdir.to_str().expect("utf8")])
+        .output()
+        .expect("run python3 PTY driver for M3");
+    assert!(
+        output.status.success(),
+        "M3 PTY test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bit_quit = 1u64 << (3 - 1);
+    let bit_tstp = 1u64 << (20 - 1);
+    let bit_ttin = 1u64 << (21 - 1);
+    let bit_ttou = 1u64 << (22 - 1);
+    let jobctl_mask = bit_quit | bit_tstp | bit_ttin | bit_ttou;
+
+    let exec_text =
+        fs::read_to_string(zdotdir.join("exec_replace.txt")).expect("read exec_replace");
+    let null_text = fs::read_to_string(zdotdir.join("nullcmd.txt")).expect("read nullcmd");
+    let _ = fs::remove_dir_all(&zdotdir);
+
+    let exec_mask = parse_sigign_hex(&exec_text).expect("parse exec SigIgn");
+    let null_mask = parse_sigign_hex(&null_text).expect("parse nullcmd SigIgn");
+    assert_eq!(
+        exec_mask & jobctl_mask,
+        0,
+        "interactive `exec` must reset SIGQUIT/SIGTSTP/SIGTTIN/SIGTTOU; SigIgn={exec_mask:#x}"
+    );
+    assert_eq!(
+        null_mask & jobctl_mask,
+        0,
+        "interactive `READNULLCMD` must reset SIGQUIT/SIGTSTP/SIGTTIN/SIGTTOU; SigIgn={null_mask:#x}"
+    );
+}

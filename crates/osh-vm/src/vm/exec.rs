@@ -3,11 +3,11 @@
 use std::io;
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
-use osh_sys::{OsWorld, SignalSet, SpawnSpec};
+use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob};
@@ -18,7 +18,7 @@ use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::AssignOutcome;
 use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
-use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 use crate::vm::sticky::parse_emulate_c_sticky;
 
 const SIG_INT: Signal = Signal(2);
@@ -51,6 +51,26 @@ pub(crate) fn child_reset_signals(state: &osh_state::ShellState) -> SignalSet {
     set
 }
 
+/// Builds a [`SpawnSpec`] for an external child with interactive signal resets applied.
+pub(crate) fn build_external_spawn_spec(
+    state: &osh_state::ShellState,
+    program: NulFreeBytes,
+    argv: Vec<NulFreeBytes>,
+    envp: Vec<NulFreeBytes>,
+    fd_actions: Vec<FdAction>,
+    pgid: Option<Pgid>,
+) -> SpawnSpec {
+    SpawnSpec {
+        program,
+        argv,
+        envp,
+        cwd: None,
+        fd_actions,
+        pgid,
+        reset_signals: child_reset_signals(state),
+    }
+}
+
 /// Opens a `FD_CLOEXEC` pipe whose descriptors are guaranteed strictly `> 2`.
 pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), VmError> {
     let (r, w) = world.pipe_cloexec()?;
@@ -76,17 +96,13 @@ pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), Vm
 
 /// Returns `true` when `print` arguments use only pure, non-expanding flags.
 pub(crate) fn is_safe_print_inproc(args: &[SmallBytes]) -> bool {
+    const SAFE: &[u8] = b"rRnlNoOimDca";
     for arg in args {
         let b = arg.as_bytes();
         if b == b"--" || b == b"-" || b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
             break;
         }
-        if !b[1..].iter().all(|&f| {
-            matches!(
-                f,
-                b'r' | b'R' | b'n' | b'l' | b'N' | b'o' | b'O' | b'i' | b'm' | b'D' | b'c' | b'a'
-            )
-        }) {
+        if !b[1..].iter().all(|f| SAFE.contains(f)) {
             return false;
         }
     }
@@ -235,14 +251,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // Track `$_` last argument in global scope so local `UnsetShadow` of `_` is never revived.
-    let sym_underscore = match ctx.vm.sym_underscore {
-        Some(sym) => sym,
-        None => {
-            let sym = ctx.state.intern_str("_");
-            ctx.vm.sym_underscore = Some(sym);
-            sym
-        }
-    };
+    let sym_underscore = *ctx
+        .vm
+        .sym_underscore
+        .get_or_insert_with(|| ctx.state.intern_str("_"));
     let last_arg = argv.last().cloned().unwrap_or_default();
     let _ = ctx.state.scopes.set_var(
         sym_underscore,
@@ -311,37 +323,22 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
-    if let Some(func_sym) = func_target {
+    if let Some(func_sym) = func_target
+        && let Some(entry) = ctx.state.functions.get(func_sym).cloned()
+    {
         let has_temp_env = !cmd.assigns.is_empty();
-        if has_temp_env {
-            ctx.state
-                .scopes
-                .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
-            match apply_assignments(ctx, unit, &cmd.assigns, true) {
-                Ok(AssignOutcome::Ok) => {}
-                Ok(AssignOutcome::AbortCommand) => {
-                    let _ = ctx.state.scopes.pop_frame();
-                    let _ = saved_redirs.restore(ctx.world);
-                    ctx.state.last_status = ExitStatus::FAILURE;
-                    return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
-                }
-                Err(err) => {
-                    let _ = ctx.state.scopes.pop_frame();
-                    let _ = saved_redirs.restore(ctx.world);
-                    return Err(err);
-                }
-            }
-        }
+        let Some(saved_redirs) = push_temp_env_assigns(ctx, unit, &cmd.assigns, saved_redirs)?
+        else {
+            return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+        };
         let _ = ctx.state.functions_mut().record_call(func_sym);
-        if let Some(entry) = ctx.state.functions.get(func_sym).cloned() {
-            argv.remove(0);
-            return Ok(SimpleOutcome::PushFunctionCall {
-                entry,
-                args: argv,
-                saved_redirs,
-                has_temp_env,
-            });
-        }
+        argv.remove(0);
+        return Ok(SimpleOutcome::PushFunctionCall {
+            entry,
+            args: argv,
+            saved_redirs,
+            has_temp_env,
+        });
     }
 
     // 5. Module builtin autoload check & builtin dispatch.
@@ -368,22 +365,19 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let run_res = match assign_res {
             Ok(AssignOutcome::Ok) => {
                 let cmd_name = argv[0].as_bytes();
-                let pushed_eval_ctx = if cmd_name == b"eval" {
-                    ctx.state.eval_context.push(SmallBytes::from("eval"));
-                    true
-                } else if cmd_name == b"." || cmd_name == b"source" {
-                    ctx.state.eval_context.push(SmallBytes::from("file"));
-                    true
-                } else {
-                    false
+                let eval_tag = match cmd_name {
+                    b"eval" => Some("eval"),
+                    b"." | b"source" => Some("file"),
+                    _ => None,
                 };
+                if let Some(tag) = eval_tag {
+                    ctx.state.eval_context.push(SmallBytes::from(tag));
+                }
                 let saved_lineno = (cmd_name == b"eval").then_some(ctx.state.current_lineno);
-                let saved_emulate_sticky = if cmd_name == b"emulate" {
-                    parse_emulate_c_sticky(&argv[1..], ctx.state)
-                        .map(|sticky| ctx.state.active_sticky.replace(Box::new(sticky)))
-                } else {
-                    None
-                };
+                let saved_emulate_sticky = (cmd_name == b"emulate")
+                    .then(|| parse_emulate_c_sticky(&argv[1..], ctx.state))
+                    .flatten()
+                    .map(|sticky| ctx.state.active_sticky.replace(Box::new(sticky)));
                 let prev_closed_stdout = ctx.state.cmd_closed_stdout;
                 ctx.state.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
                     unit.redir(rid).is_some_and(|(r, _)| {
@@ -402,12 +396,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                     && let Some(ref sticky) = ctx.state.active_sticky
                 {
                     let sticky_clone = (**sticky).clone();
-                    for arg in &argv[1..] {
-                        let b = arg.as_bytes();
-                        if b.starts_with(b"-") || b.starts_with(b"+") {
-                            continue;
-                        }
-                        let base = b.rsplit(|&c| c == b'/').next().unwrap_or(b);
+                    for arg in argv[1..]
+                        .iter()
+                        .map(SmallBytes::as_bytes)
+                        .filter(|b| !b.starts_with(b"-") && !b.starts_with(b"+"))
+                    {
+                        let base = arg.rsplit(|&c| c == b'/').next().unwrap_or(arg);
                         if let Some(sym) = ctx.state.interner.lookup(base)
                             && ctx.state.autoloads.contains(sym)
                         {
@@ -423,7 +417,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if let Some(ln) = saved_lineno {
                     ctx.state.current_lineno = ln;
                 }
-                if pushed_eval_ctx {
+                if eval_tag.is_some() {
                     ctx.state.eval_context.pop();
                 }
                 res
@@ -446,25 +440,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 6. External command dispatch via cached PATH lookup + `OsWorld::spawn_external`.
     let temp_env = !cmd.assigns.is_empty();
-    if temp_env {
-        ctx.state
-            .scopes
-            .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
-        match apply_assignments(ctx, unit, &cmd.assigns, true) {
-            Ok(AssignOutcome::Ok) => {}
-            Ok(AssignOutcome::AbortCommand) => {
-                let _ = ctx.state.scopes.pop_frame();
-                let _ = saved_redirs.restore(ctx.world);
-                ctx.state.last_status = ExitStatus::FAILURE;
-                return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
-            }
-            Err(err) => {
-                let _ = ctx.state.scopes.pop_frame();
-                let _ = saved_redirs.restore(ctx.world);
-                return Err(err);
-            }
-        }
-    }
+    let Some(saved_redirs) = push_temp_env_assigns(ctx, unit, &cmd.assigns, saved_redirs)? else {
+        return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+    };
 
     let spawn_res = spawn_external_command(ctx, &argv);
     if temp_env {
@@ -475,6 +453,40 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     restore_res?;
     ctx.state.last_status = status;
     Ok(SimpleOutcome::Done(status))
+}
+
+fn push_temp_env_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[osh_hir::Assignment],
+    saved_redirs: SavedFdFrame,
+) -> Result<Option<SavedFdFrame>, VmError> {
+    if assigns.is_empty() {
+        return Ok(Some(saved_redirs));
+    }
+    ctx.state
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+    match apply_assignments(ctx, unit, assigns, true) {
+        Ok(AssignOutcome::Ok) => Ok(Some(saved_redirs)),
+        Ok(AssignOutcome::AbortCommand) => {
+            let _ = ctx.state.scopes.pop_frame();
+            let _ = saved_redirs.restore(ctx.world);
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(None)
+        }
+        Err(err) => {
+            let _ = ctx.state.scopes.pop_frame();
+            let _ = saved_redirs.restore(ctx.world);
+            Err(err)
+        }
+    }
+}
+
+fn is_exec_file<W: OsWorld>(world: &W, path: &NulFreeBytes) -> bool {
+    world
+        .stat(path)
+        .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
 }
 
 /// Resolves an external executable on `$PATH` (using `state.path_cache`) or direct slash path.
@@ -488,11 +500,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
     let has_slash = cmd.contains(&b'/');
     if has_slash {
         let nfb = NulFreeBytes::new(cmd).ok()?;
-        if ctx
-            .world
-            .stat(&nfb)
-            .is_ok_and(|meta| meta.is_file && (meta.mode & 0o111) != 0)
-        {
+        if is_exec_file(ctx.world, &nfb) {
             return Some(nfb);
         }
         if cmd.starts_with(b"/")
@@ -507,10 +515,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
     let sym = (!has_slash).then(|| ctx.state.intern(cmd));
     if let Some(s) = sym
         && let Some(cached) = ctx.state.path_cache.get(&s)
-        && ctx
-            .world
-            .stat(cached)
-            .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+        && is_exec_file(ctx.world, cached)
     {
         return Some(cached.clone());
     }
@@ -536,10 +541,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         candidate.extend_from_slice(cmd);
         if let Ok(nfb) = NulFreeBytes::new(candidate)
-            && ctx
-                .world
-                .stat(&nfb)
-                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+            && is_exec_file(ctx.world, &nfb)
         {
             if let Some(s) = sym {
                 ctx.state.path_cache.insert(s, nfb.clone());
@@ -578,21 +580,19 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else if ctx.world.spawn_validates_program() {
             nfb
         } else {
-            match ctx.world.stat(&nfb) {
-                Ok(meta) if meta.is_dir => {
-                    let _ = write_stderr_msg(ctx.world, cmd, "is a directory");
-                    return Ok(ExitStatus::NOT_EXECUTABLE);
+            let err_pair = match ctx.world.stat(&nfb) {
+                Ok(m) if m.is_dir => Some(("is a directory", ExitStatus::NOT_EXECUTABLE)),
+                Ok(m) if (m.mode & 0o111) == 0 => {
+                    Some(("permission denied", ExitStatus::NOT_EXECUTABLE))
                 }
-                Ok(meta) if (meta.mode & 0o111) == 0 => {
-                    let _ = write_stderr_msg(ctx.world, cmd, "permission denied");
-                    return Ok(ExitStatus::NOT_EXECUTABLE);
-                }
-                Ok(_) => nfb,
-                Err(_) => {
-                    let _ = write_stderr_msg(ctx.world, cmd, "no such file or directory");
-                    return Ok(ExitStatus::NOT_FOUND);
-                }
+                Ok(_) => None,
+                Err(_) => Some(("no such file or directory", ExitStatus::NOT_FOUND)),
+            };
+            if let Some((msg, st)) = err_pair {
+                let _ = write_stderr_msg(ctx.world, cmd, msg);
+                return Ok(st);
             }
+            nfb
         }
     } else if let Some(found) = resolve_command_path(ctx, cmd) {
         found
@@ -603,8 +603,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             let mut invoke = b"command_not_found_handler".to_vec();
             for arg in argv {
-                invoke.push(b' ');
-                invoke.push(b'\'');
+                invoke.extend_from_slice(b" '");
                 for &b in arg.as_bytes() {
                     if b == b'\'' {
                         invoke.extend_from_slice(b"'\\''");
@@ -615,40 +614,44 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                 invoke.push(b'\'');
             }
             let dialect = ctx.state.policy.dialect;
-            let st = ctx
-                .host
-                .eval_bytes(ctx.state, ctx.world, dialect, &invoke)?;
-            return Ok(st);
+            return ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &invoke);
         }
         let _ = write_stderr_msg(ctx.world, cmd, "command not found");
         return Ok(ExitStatus::NOT_FOUND);
     };
 
-    let mut c_argv = Vec::with_capacity(argv.len());
-    for arg in argv {
-        let bytes = arg.as_bytes();
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        let nfb = NulFreeBytes::new(&bytes[..end])
-            .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))?;
-        c_argv.push(nfb);
-    }
+    let c_argv = argv
+        .iter()
+        .map(|arg| {
+            let b = arg.as_bytes();
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            NulFreeBytes::new(&b[..end])
+                .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
+    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
     let envp = ctx
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
-    let spec = SpawnSpec {
+    let spec = build_external_spawn_spec(
+        ctx.state,
         program,
-        argv: c_argv,
-        envp: Vec::new(),
-        cwd: None,
-        fd_actions: Vec::new(),
-        pgid: None,
-        reset_signals: child_reset_signals(ctx.state),
-    };
+        c_argv,
+        Vec::new(),
+        Vec::new(),
+        fg.as_ref().map(FgJobControl::next_spawn_pgid),
+    );
 
     match ctx.world.spawn_external_with_envp(&spec, &envp) {
-        Ok(pid) => Ok(wait_for_exit_status(ctx.world, pid)),
+        Ok(pid) => match fg.as_mut() {
+            Some(job) => {
+                job.attach_child(ctx.world, pid, true);
+                Ok(job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(argv)))
+            }
+            None => Ok(wait_for_exit_status(ctx.world, pid)),
+        },
         Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
             let msg = if has_slash {
                 "no such file or directory"
@@ -659,7 +662,8 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(ExitStatus::NOT_FOUND)
         }
         Err(err) if err.to_io_error().kind() == io::ErrorKind::PermissionDenied => {
-            let msg = if has_slash && ctx.world.stat(&spec.program).is_ok_and(|m| m.is_dir) {
+            let is_dir = has_slash && ctx.world.stat(&spec.program).is_ok_and(|m| m.is_dir);
+            let msg = if is_dir {
                 "is a directory"
             } else {
                 "permission denied"
@@ -706,18 +710,27 @@ fn is_env_mutating_builtin(name: &[u8]) -> bool {
     is_zsh_decl_builtin(name) || matches!(name, b"builtin" | b"unset")
 }
 
-fn is_zsh_decl_builtin(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"export"
-            | b"typeset"
-            | b"local"
-            | b"declare"
-            | b"readonly"
-            | b"integer"
-            | b"float"
-            | b"private"
+fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
+    SmallBytes::from(
+        argv.iter()
+            .map(SmallBytes::as_bytes)
+            .collect::<Vec<_>>()
+            .join(&b' '),
     )
+}
+
+fn is_zsh_decl_builtin(name: &[u8]) -> bool {
+    const DECLS: &[&[u8]] = &[
+        b"export",
+        b"typeset",
+        b"local",
+        b"declare",
+        b"readonly",
+        b"integer",
+        b"float",
+        b"private",
+    ];
+    DECLS.contains(&name)
 }
 
 fn write_stderr_msg<W: OsWorld>(
@@ -725,20 +738,13 @@ fn write_stderr_msg<W: OsWorld>(
     cmd: &[u8],
     msg: &str,
 ) -> Result<(), osh_sys::SysError> {
-    let mut line = Vec::with_capacity(cmd.len() + msg.len() + 8);
-    line.extend_from_slice(b"osh: ");
-    line.extend_from_slice(cmd);
-    line.extend_from_slice(b": ");
-    line.extend_from_slice(msg.as_bytes());
-    line.push(b'\n');
-    write_all_fd(world, Fd::STDERR, &line)
+    write_all_fd(
+        world,
+        Fd::STDERR,
+        &[b"osh: ", cmd, b": ", msg.as_bytes(), b"\n"].concat(),
+    )
 }
 
 fn write_redir_error<W: OsWorld>(world: &mut W, err: &VmError) -> Result<(), osh_sys::SysError> {
-    let msg = err.to_string();
-    let mut line = Vec::with_capacity(msg.len() + 6);
-    line.extend_from_slice(b"osh: ");
-    line.extend_from_slice(msg.as_bytes());
-    line.push(b'\n');
-    write_all_fd(world, Fd::STDERR, &line)
+    write_all_fd(world, Fd::STDERR, format!("osh: {err}\n").as_bytes())
 }

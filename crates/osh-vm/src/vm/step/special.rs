@@ -5,7 +5,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
-use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
+use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use smallvec::SmallVec;
 
 use crate::bytecode::compile_hir_subroot;
@@ -14,7 +14,7 @@ use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
-use crate::vm::exec::resolve_command_path;
+use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
@@ -294,15 +294,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         push_arg(&mut c_argv, a.as_bytes())?;
     }
 
-    let spec = SpawnSpec {
-        program,
-        argv: c_argv,
-        envp,
-        cwd: None,
-        fd_actions: Vec::new(),
-        pgid: None,
-        reset_signals: SignalSet::EMPTY,
-    };
+    let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
     let status = match ctx.world.spawn_external(&spec) {
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
         Err(_) => ExitStatus::NOT_FOUND,
