@@ -8,12 +8,14 @@ use osh_hir::{
 use osh_mir::LocalSlot;
 use osh_state::{ShellState, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::{
     compute_definitely_written, extract_pure_literal, flatten_seq, has_no_param_mods,
     is_flow_count_one, is_plain_named_param, parse_decimal_i64, prescan_var_hints,
     unwrap_single_part, word_has_subscript_flags,
 };
+use crate::osr::inline_call::try_analyze_inline_call;
 use crate::osr::plan::{
     OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrIntExpr, OsrIntVar, OsrLoopKind,
     OsrLoopPlan, OsrStmt,
@@ -40,6 +42,9 @@ pub(super) struct Analyzer<'a> {
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
     pub(super) uses_flow_builtins: bool,
+    pub(super) has_local_decl: bool,
+    pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) inlined_funcs: Vec<(Symbol, u64)>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -70,6 +75,9 @@ impl<'a> Analyzer<'a> {
             has_assoc_set: false,
             has_fallible_arith: false,
             uses_flow_builtins: false,
+            has_local_decl: false,
+            checked_builtins: SmallVec::new(),
+            inlined_funcs: Vec::new(),
         }
     }
 
@@ -135,6 +143,7 @@ impl<'a> Analyzer<'a> {
             written_as_arith: write_arith,
             written_as_scalar: write_scalar,
             read_before_write: is_read,
+            is_local: false,
         });
         Some(idx)
     }
@@ -176,8 +185,27 @@ impl<'a> Analyzer<'a> {
             conditionally_written: false,
             dirty_slot: None,
             read_before_write: is_read,
+            is_local: false,
         });
         Some(idx)
+    }
+
+    /// Allocates a private loop-local byte slot (never read from or written to `ShellState`)
+    /// used as a `BytesCopy` ping-pong pool for inlined shell-function local variables.
+    pub(super) fn alloc_private_bytes_slot(&mut self, sym: Symbol) -> usize {
+        let idx = self.bytes_vars.len();
+        self.bytes_read.push(false);
+        self.bytes_vars.push(OsrBytesVar {
+            sym,
+            slot: LocalSlot(0),
+            init_bytes_idx: idx,
+            written: true,
+            conditionally_written: false,
+            dirty_slot: None,
+            read_before_write: false,
+            is_local: true,
+        });
+        idx
     }
 
     pub(super) fn use_array_var(&mut self, sym: Symbol) -> Option<u16> {
@@ -321,25 +349,23 @@ impl<'a> Analyzer<'a> {
                 _ => None,
             },
             Stmt::Simple(cmd)
-                if cmd.assigns.is_empty()
-                    && cmd.redirs.is_empty()
-                    && matches!(cmd.args.len(), 1 | 2) =>
+                if cmd.assigns.is_empty() && cmd.redirs.is_empty() && !cmd.args.is_empty() =>
             {
                 let first = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
-                if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
-                    return None;
-                }
-                match first.as_bytes() {
-                    b"break" => {
-                        self.uses_flow_builtins = true;
-                        Some(OsrStmt::Break)
+                if matches!(cmd.args.len(), 1 | 2)
+                    && matches!(first.as_bytes(), b"break" | b"continue")
+                {
+                    if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
+                        return None;
                     }
-                    b"continue" => {
-                        self.uses_flow_builtins = true;
-                        Some(OsrStmt::Continue)
-                    }
-                    _ => None,
+                    self.uses_flow_builtins = true;
+                    return Some(if first.as_bytes() == b"break" {
+                        OsrStmt::Break
+                    } else {
+                        OsrStmt::Continue
+                    });
                 }
+                try_analyze_inline_call(self, cmd)
             }
             Stmt::Simple(cmd) if cmd.args.is_empty() && cmd.redirs.is_empty() => {
                 let mut seq = Vec::with_capacity(cmd.assigns.len());
@@ -540,13 +566,13 @@ pub(super) fn analyze_osr_loop(
         analyzer.bytes_vars.len(),
     );
     for (idx, var) in analyzer.int_vars.iter_mut().enumerate() {
-        var.conditionally_written = var.written && !def_ints[idx];
+        var.conditionally_written = !var.is_local && var.written && !def_ints[idx];
         if var.conditionally_written && analyzer.int_read[idx] {
             var.read_before_write = true;
         }
     }
     for (idx, var) in analyzer.bytes_vars.iter_mut().enumerate() {
-        var.conditionally_written = var.written && !def_bytes[idx];
+        var.conditionally_written = !var.is_local && var.written && !def_bytes[idx];
         if var.conditionally_written && analyzer.bytes_read[idx] {
             var.read_before_write = true;
         }
@@ -565,6 +591,9 @@ pub(super) fn analyze_osr_loop(
         has_assoc_set: analyzer.has_assoc_set,
         has_fallible_arith: analyzer.has_fallible_arith,
         uses_flow_builtins: analyzer.uses_flow_builtins,
+        has_local_decl: analyzer.has_local_decl,
+        checked_builtins: analyzer.checked_builtins,
+        inlined_funcs: analyzer.inlined_funcs,
         span: *span,
     })
 }

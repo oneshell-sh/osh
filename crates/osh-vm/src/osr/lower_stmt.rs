@@ -4,7 +4,9 @@ use osh_core::{ArrayBase, SmallBytes, Span, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamOp, WordPart,
 };
-use osh_mir::{CmpOp, CompiledPattern, LocalSlot, MirBlockId, MirBuilder, MirTy, MirVal};
+use osh_mir::{
+    CmpOp, CompiledPattern, DeoptPointId, LocalSlot, MirBlockId, MirBuilder, MirTy, MirVal,
+};
 use rustc_hash::FxHashMap;
 
 use crate::osr::plan::{OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar, OsrStmt};
@@ -65,6 +67,8 @@ pub(super) struct MirLowerCtx<'a> {
     pub(super) has_inner_rem: bool,
     pub(super) latch_bb: MirBlockId,
     pub(super) exit_bb: MirBlockId,
+    pub(super) expected_epoch: MirVal,
+    pub(super) deopt_header: DeoptPointId,
     pub(super) span: Span,
     pub(super) lit_dedup: FxHashMap<SmallBytes, u32>,
     pub(super) trim_pat_indices: Vec<usize>,
@@ -110,7 +114,7 @@ impl MirLowerCtx<'_> {
         }
     }
 
-    fn intern_literal(&mut self, bytes: &SmallBytes) -> u32 {
+    pub(super) fn intern_literal(&mut self, bytes: &SmallBytes) -> u32 {
         if let Some(&idx) = self.lit_dedup.get(bytes) {
             return idx;
         }
@@ -210,6 +214,9 @@ impl MirLowerCtx<'_> {
                 let args = live.to_args_with_truth(one, true);
                 self.b.jump(self.latch_bb, args);
                 None
+            }
+            OsrStmt::InlineCall(call) => {
+                crate::osr::inline_call::lower_inline_call(self, call, live)
             }
         }
     }
@@ -407,7 +414,7 @@ impl MirLowerCtx<'_> {
         Some((res_flag, merge_state))
     }
 
-    fn lower_int_expr(
+    pub(super) fn lower_int_expr(
         &mut self,
         expr: &OsrIntExpr,
         mut live: LiveState,
@@ -427,7 +434,7 @@ impl MirLowerCtx<'_> {
         }
     }
 
-    fn lower_bytes_expr(
+    pub(super) fn lower_bytes_expr(
         &mut self,
         expr: &OsrBytesExpr,
         live: LiveState,

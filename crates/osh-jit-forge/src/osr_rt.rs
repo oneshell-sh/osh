@@ -3,6 +3,7 @@
 //! Keeps all raw-pointer dereferences inside this audited crate so `osh-vm` remains
 //! `#![forbid(unsafe_code)]`.
 
+mod buf;
 mod helpers;
 #[cfg(test)]
 mod tests;
@@ -16,13 +17,16 @@ use osh_mir::CompiledPattern;
 use rustc_hash::FxHashMap;
 
 use crate::abi::{
-    CompiledJitEntry, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_GET_SYMBOL,
-    RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_PATTERN_MATCH_SYMBOL,
-    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    CompiledJitEntry, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL,
+    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
+    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
+use crate::osr_rt::buf::{SmallBytesBuf, StackOrVec};
 use crate::osr_rt::helpers::{
-    osh_rt_array_get, osh_rt_assoc_get, osh_rt_assoc_set, osh_rt_bytes_copy, osh_rt_bytes_eq,
-    osh_rt_pattern_match, osh_rt_trim_fast, osh_rt_trim_lit_prefix, osh_rt_trim_lit_suffix,
+    osh_rt_array_get, osh_rt_assoc_exists, osh_rt_assoc_get, osh_rt_assoc_set, osh_rt_bytes_copy,
+    osh_rt_bytes_eq, osh_rt_pattern_match, osh_rt_trim_fast, osh_rt_trim_lit_prefix,
+    osh_rt_trim_lit_suffix,
 };
 
 /// Number of scratch slots reserved for transient `ArrayGet` / `AssocGet` expression results.
@@ -435,6 +439,7 @@ pub fn default_runtime_helpers() -> RuntimeHelpers {
             .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
             .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
             .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
+            .register(RT_ASSOC_EXISTS_SYMBOL, osh_rt_assoc_exists as *const ())
     }
 }
 
@@ -482,18 +487,6 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         if u32::try_from(arr.len()).is_err() {
             return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
         }
-        for elem in arr {
-            if u32::try_from(elem.len()).is_err() {
-                return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-            }
-        }
-    }
-    for map in env.assoc_maps.iter() {
-        for val in map.values() {
-            if u32::try_from(val.len()).is_err() {
-                return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
-            }
-        }
     }
     let pat_base = lit_len + var_len;
     let pool_base = pat_base + pat_len * 2;
@@ -506,12 +499,15 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
 
-    let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
-    let mut origins = vec![SliceOrigin::Empty; total_slices];
+    const STACK_SLICES: usize = 64;
+    let mut fast_slices =
+        StackOrVec::<FastSlice, STACK_SLICES>::filled(FastSlice::EMPTY, total_slices);
+    let mut origins =
+        StackOrVec::<SliceOrigin, STACK_SLICES>::filled(SliceOrigin::Empty, total_slices);
     let mut owned_slots = if env.assoc_maps.is_empty() {
-        Vec::new()
+        SmallBytesBuf::<STACK_SLICES>::empty()
     } else {
-        vec![SmallBytes::empty(); total_slices]
+        SmallBytesBuf::<STACK_SLICES>::filled_empty(total_slices)
     };
 
     if !fill_tagged_slices(
@@ -530,20 +526,25 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         return OsrOutcome::deopt(JitExitCode::DeoptRuntimeError);
     }
 
-    let mut fast_pats: Vec<FastPatEntry> = env
-        .patterns
-        .iter()
-        .enumerate()
-        .map(|(idx, pat)| {
+    let empty_pat = FastPatEntry {
+        lit_ptr: ptr::dangling(),
+        lit_len: 0,
+        slot_a: 0,
+        slot_b: 0,
+        toggle: 0,
+    };
+    let mut fast_pats = StackOrVec::<FastPatEntry, 8>::from_iter_exact(
+        env.patterns.iter().enumerate().map(|(idx, pat)| {
             let slot_a = pat_base + idx * 2;
             FastPatEntry::from_pattern(&pat.pattern, slot_a, slot_a + 1)
-        })
-        .collect();
+        }),
+        empty_pat,
+    );
 
-    let slot_to_pool_base = if var_len == 0 {
-        Vec::new()
+    let mut slot_to_pool_base = if var_len == 0 {
+        StackOrVec::<u32, 32>::filled(u32::MAX, 0)
     } else {
-        let mut tbl = vec![u32::MAX; env.local_slots.len()];
+        let mut tbl = StackOrVec::<u32, 32>::filled(u32::MAX, env.local_slots.len());
         for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
             tbl[lslot as usize] = (pool_base + v * VAR_POOL_WIDTH) as u32;
         }
@@ -553,7 +554,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
     let exit;
     let deopt_id;
     let last_status;
-    let materialized: Vec<SmallBytes>;
+    let mut materialized = SmallBytesBuf::<16>::filled_empty(var_len);
     {
         let init_bytes: &[SmallBytes] = env.bytes_vars;
         let mut bridge = OsrBridge {
@@ -570,8 +571,8 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
             arrays: env.arrays,
             assoc_maps: env.assoc_maps,
             origins: &mut origins,
-            owned_slots: &mut owned_slots,
-            slot_to_pool_base: &slot_to_pool_base,
+            owned_slots: owned_slots.as_mut_slice(),
+            slot_to_pool_base: &mut slot_to_pool_base,
             scratch_base,
             scratch_cap: SCRATCH_CAP,
             scratch_cursor: 0,
@@ -596,21 +597,16 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
 
-        materialized = if var_len == 0 {
-            Vec::new()
-        } else {
-            (0..var_len)
-                .map(|v| {
-                    let lslot = env.bytes_var_local_slots[v] as usize;
-                    let handle = env.local_slots[lslot] as usize;
-                    bridge.materialize_slice(handle)
-                })
-                .collect()
-        };
+        let mat_slice = materialized.as_mut_slice();
+        for (v, dst) in mat_slice.iter_mut().enumerate() {
+            let lslot = env.bytes_var_local_slots[v] as usize;
+            let handle = env.local_slots[lslot] as usize;
+            *dst = bridge.materialize_slice(handle);
+        }
     }
 
-    for (v, sb) in materialized.into_iter().enumerate() {
-        env.bytes_vars[v] = sb;
+    for (v, sb) in materialized.as_mut_slice().iter_mut().enumerate() {
+        env.bytes_vars[v] = std::mem::take(sb);
     }
 
     OsrOutcome {

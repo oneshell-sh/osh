@@ -42,6 +42,21 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     {
         return false;
     }
+    if layout.has_local_decl && state.scopes.allexport {
+        return false;
+    }
+    if !layout.inlined_funcs.is_empty()
+        && (state.xtrace_local
+            || state.func_exit_trap.is_some()
+            || state.hot_opt(
+                HotOptions::XTRACE
+                    | HotOptions::ERR_RETURN
+                    | HotOptions::WARN_NESTED_VAR
+                    | HotOptions::WARN_CREATE_GLOBAL,
+            ))
+    {
+        return false;
+    }
     if layout.uses_flow_builtins {
         for name in [b"break".as_slice(), b"continue".as_slice()] {
             if state.disabled_builtins.contains(name) {
@@ -52,6 +67,16 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
             {
                 return false;
             }
+        }
+    }
+    for &name in &layout.checked_builtins {
+        if state.disabled_builtins.contains(name) {
+            return false;
+        }
+        if let Some(sym) = state.interner.lookup(name)
+            && state.functions.get(sym).is_some()
+        {
+            return false;
         }
     }
     true
@@ -80,6 +105,10 @@ pub(super) fn populate_and_validate_osr_inputs(
     }
 
     for var in &layout.int_vars {
+        if var.is_local {
+            local_slots[var.slot.index()] = 0;
+            continue;
+        }
         let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
             return Ok(false);
         };
@@ -130,6 +159,11 @@ pub(super) fn populate_and_validate_osr_inputs(
 
     let lit_len = compiled.literals.len();
     for var in &layout.bytes_vars {
+        if var.is_local {
+            bytes_vars[var.init_bytes_idx] = SmallBytes::empty();
+            local_slots[var.slot.index()] = (lit_len + var.init_bytes_idx) as u64;
+            continue;
+        }
         let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
             return Ok(false);
         };
@@ -255,7 +289,7 @@ pub(super) fn populate_and_validate_osr_inputs(
     Ok(true)
 }
 
-fn locate_plain_slot(
+pub(super) fn locate_plain_slot(
     scopes: &ScopeStack,
     sym: Symbol,
     mode: ScopeLookupMode,
@@ -310,7 +344,10 @@ pub(super) fn writeback_osr_outputs(
     let policy = state.policy.clone();
 
     for var in &layout.int_vars {
-        if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
+        if !var.is_local
+            && var.written
+            && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0)
+        {
             let val = local_slots[var.slot.index()] as i64;
             let keep_scalar = state
                 .scopes
@@ -331,7 +368,10 @@ pub(super) fn writeback_osr_outputs(
     }
 
     for var in &layout.bytes_vars {
-        if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
+        if !var.is_local
+            && var.written
+            && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0)
+        {
             let bytes = bytes_vars[var.init_bytes_idx].clone();
             state
                 .scopes

@@ -209,6 +209,7 @@ fn stmt_writes_int_var(unit: &HirUnit, stmt: &OsrStmt, iv: usize, iv_sym: Symbol
                 || stmt_writes_int_var(unit, second, iv, iv_sym)
         }
         OsrStmt::Not(inner) => stmt_writes_int_var(unit, inner, iv, iv_sym),
+        OsrStmt::InlineCall(call) => crate::osr::inline_call::inline_call_writes_sym(call, iv_sym),
     }
 }
 

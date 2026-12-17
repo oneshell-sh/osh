@@ -33,6 +33,9 @@ pub const RT_ASSOC_GET_SYMBOL: &str = "osh_rt_assoc_get";
 /// Imported symbol name emitted for [`osh_mir::MirInst::AssocSet`].
 pub const RT_ASSOC_SET_SYMBOL: &str = "osh_rt_assoc_set";
 
+/// Imported symbol name emitted for [`osh_mir::MirInst::AssocExists`].
+pub const RT_ASSOC_EXISTS_SYMBOL: &str = "osh_rt_assoc_exists";
+
 /// Explicit reason a Tier-2 Forge JIT function returned control to the Tier-1 VM.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]

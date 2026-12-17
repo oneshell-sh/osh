@@ -563,8 +563,12 @@ fn pure_memory_extern_c_helpers_roundtrip_and_bounds_under_miri() {
         let _oob_arr = osh_rt_array_get(p, 99, 0, 0);
         let _oob_idx = osh_rt_array_get(p, 0, 99, 0);
 
-        // Assoc set (with strip_nuls) + get (Owned origin) + trim on Owned + bytes_copy.
+        // Assoc set (with strip_nuls) + exists + get (Owned origin) + trim on Owned + bytes_copy.
+        assert_eq!(osh_rt_assoc_exists(p, 0, 3), 0);
+        assert_eq!(osh_rt_assoc_exists(p, 99, 3), 0);
+        assert_eq!(osh_rt_assoc_exists(p, 0, -1), 0);
         osh_rt_assoc_set(p, 0, 2, trimmed_both);
+        assert_eq!(osh_rt_assoc_exists(p, 0, 3), 1);
         let got_owned = osh_rt_assoc_get(p, 0, 3); // Literal 3 is "key" (NUL stripped)
         assert_eq!(osh_rt_bytes_eq(p, got_owned, trimmed_both), 1);
         let copied = osh_rt_bytes_copy(p, got_owned, 0);

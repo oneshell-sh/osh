@@ -4,10 +4,21 @@ mod analyze;
 mod analyze_expr;
 mod analyze_helpers;
 mod counted;
+mod func_analyze;
+mod func_analyze_expr;
+mod func_analyze_stmt;
+mod func_jit;
+mod func_lower;
+mod func_lower_cfg;
+mod func_lower_expr;
+mod func_plan;
+mod inline_call;
 mod lower;
 mod lower_stmt;
 mod plan;
 mod state_bridge;
+
+pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};
 
 use std::sync::Arc;
 
@@ -39,11 +50,15 @@ use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
 pub const OSR_THRESHOLD: u32 = 32;
 
-/// Cached OSR compilation status for a `(chunk_id, loop_id)` backedge.
+/// Sentinel loop ID used to key Whole-Function JIT entries inside `ShellVm::osr_cache`.
+pub(crate) const FUNC_CACHE_LOOP_ID: u32 = u32::MAX;
+
+/// Cached OSR or Whole-Function JIT compilation status in `ShellVm::osr_cache`.
 #[derive(Clone, Debug)]
 pub(crate) enum OsrCacheEntry {
     Ineligible,
     Compiled(Arc<CompiledOsrLoop>),
+    CompiledFunc(Arc<CompiledJitFunc>),
 }
 
 /// Compiled native OSR loop paired with its slot layout, literals, and precompiled patterns.
@@ -172,12 +187,15 @@ impl ShellVm {
         let key = (chunk.chunk_id, loop_id);
         let needs_compile = match self.osr_cache.get(&key) {
             None => true,
-            Some(OsrCacheEntry::Ineligible) => return Ok(OsrBackedgeOutcome::NotRun),
+            Some(OsrCacheEntry::Ineligible | OsrCacheEntry::CompiledFunc(_)) => {
+                return Ok(OsrBackedgeOutcome::NotRun);
+            }
             Some(OsrCacheEntry::Compiled(entry)) => {
                 entry.pattern_opts != current_opts
                     || entry.sh_glob != cur_sh_glob
                     || entry.glob_subst != cur_glob_subst
                     || entry.array_base != cur_array_base
+                    || !inline_call::inlined_funcs_still_valid(&entry.layout.inlined_funcs, state)
             }
         };
 
