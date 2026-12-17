@@ -9,6 +9,7 @@ use crate::types::{SavedTermios, SavedTermiosInner, SysError};
 const TTYNAME_INIT_CAP: usize = 256;
 const TTYNAME_MAX_CAP: usize = 4096;
 const HOSTNAME_CAP: usize = 256;
+const TCSETATTR_MAX_RETRIES: usize = 8;
 
 #[inline]
 pub(super) fn isatty(fd: Fd) -> bool {
@@ -125,10 +126,7 @@ pub(super) fn raw_mode_enter(fd: Fd) -> Result<SavedTermios, SysError> {
     }
     raw.c_cc[libc::VMIN] = 1;
     raw.c_cc[libc::VTIME] = 0;
-    // SAFETY: `raw` is a valid initialized `libc::termios`.
-    if unsafe { libc::tcsetattr(fd.as_raw(), libc::TCSANOW, &raw const raw) } != 0 {
-        return Err(SysError::last_os_error("tcsetattr"));
-    }
+    tcsetattr_retry(fd, &raw)?;
     Ok(SavedTermios::from_unix(orig))
 }
 
@@ -136,11 +134,21 @@ pub(super) fn raw_mode_restore(fd: Fd, saved: &SavedTermios) -> Result<(), SysEr
     let SavedTermiosInner::Unix(orig) = &saved.inner else {
         return Err(SysError::new(libc::EINVAL, "tcsetattr"));
     };
-    // SAFETY: `orig` is a valid `libc::termios` captured by `raw_mode_enter`.
-    if unsafe { libc::tcsetattr(fd.as_raw(), libc::TCSANOW, orig) } != 0 {
-        return Err(SysError::last_os_error("tcsetattr"));
+    tcsetattr_retry(fd, orig)
+}
+
+fn tcsetattr_retry(fd: Fd, termios: &libc::termios) -> Result<(), SysError> {
+    for attempt in 0..=TCSETATTR_MAX_RETRIES {
+        // SAFETY: `termios` is a valid initialized `libc::termios` reference.
+        if unsafe { libc::tcsetattr(fd.as_raw(), libc::TCSANOW, termios) } == 0 {
+            return Ok(());
+        }
+        let err = SysError::last_os_error("tcsetattr");
+        if !err.is_interrupted() || attempt == TCSETATTR_MAX_RETRIES {
+            return Err(err);
+        }
     }
-    Ok(())
+    Err(SysError::new(libc::EINTR, "tcsetattr"))
 }
 
 #[inline]

@@ -4,13 +4,18 @@
 use std::collections::VecDeque;
 
 use osh_core::{Fd, Signal, SmallBytes};
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, SignalSet};
 
 /// POSIX `SIGINT` signal number across Unix targets.
 pub(crate) const SIGINT: Signal = Signal(2);
 
 /// POSIX `SIGWINCH` signal number across Linux/macOS targets.
 pub(crate) const SIGWINCH: Signal = Signal(28);
+
+/// Signals actively consumed by ZLE (`SIGINT` and `SIGWINCH`); all other pending
+/// signals remain queued for the shell VM trap dispatcher.
+pub(crate) const ZLE_SIGNAL_MASK: SignalSet =
+    SignalSet::from_raw((1u64 << (SIGINT.0 as u32)) | (1u64 << (SIGWINCH.0 as u32)));
 
 /// Upper bound on a single bracketed-paste payload (1 MiB).
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
@@ -145,7 +150,7 @@ impl KeyDecoder {
         esc_standalone: bool,
         has_esc_binding: impl Fn(&[u8]) -> bool,
     ) -> ReadKeyOutcome {
-        let pending = world.take_pending_signals();
+        let pending = world.take_pending_signals_masked(ZLE_SIGNAL_MASK);
         if pending.contains(SIGINT) {
             return ReadKeyOutcome::Interrupted;
         }
@@ -180,7 +185,7 @@ impl KeyDecoder {
 
     /// Reads one raw byte or UTF-8 character without keymap escape decoding (`quoted-insert`).
     pub fn next_literal<W: OsWorld>(&mut self, world: &mut W, fd: Fd) -> ReadKeyOutcome {
-        let pending = world.take_pending_signals();
+        let pending = world.take_pending_signals_masked(ZLE_SIGNAL_MASK);
         if pending.contains(SIGINT) {
             return ReadKeyOutcome::Interrupted;
         }
@@ -429,7 +434,7 @@ impl KeyDecoder {
                     return FillStatus::Ready;
                 }
                 Err(e) if e.is_interrupted() => {
-                    let pending = world.take_pending_signals();
+                    let pending = world.take_pending_signals_masked(ZLE_SIGNAL_MASK);
                     if pending.contains(SIGINT) {
                         return FillStatus::Interrupted;
                     }

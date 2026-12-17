@@ -170,6 +170,18 @@ impl SignalBridge {
         SignalSet::from_raw(raw)
     }
 
+    /// Atomically drains and returns only the pending signals present in `mask`,
+    /// preserving all other pending signal bits intact.
+    #[must_use]
+    pub fn take_pending_masked(&self, mask: SignalSet) -> SignalSet {
+        let bits = mask.as_raw();
+        let prev = PENDING_MASK.fetch_and(!bits, Ordering::AcqRel);
+        if (prev & !bits) == 0 {
+            self.drain_wake_pipe();
+        }
+        SignalSet::from_raw(prev & bits)
+    }
+
     /// Returns the stable process-global pointer to `PENDING_MASK` for Forge JIT
     /// `MemFlags::VOLATILE` safepoint loads.
     #[inline]

@@ -80,6 +80,13 @@ impl SysError {
     pub const fn is_would_block(self) -> bool {
         self.errno == libc::EAGAIN || self.errno == libc::EWOULDBLOCK
     }
+
+    /// Returns `true` if `errno` is `ENOENT`.
+    #[inline]
+    #[must_use]
+    pub const fn is_not_found(self) -> bool {
+        self.errno == libc::ENOENT
+    }
 }
 
 impl From<SysError> for io::Error {
@@ -532,6 +539,12 @@ pub trait OsWorld {
     /// Atomically drains and returns all caught pending signals.
     fn take_pending_signals(&mut self) -> SignalSet;
 
+    /// Atomically drains and returns only caught pending signals present in `mask`,
+    /// leaving all other pending signal bits intact for later consumers.
+    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+        SignalSet::from_raw(self.take_pending_signals().as_raw() & mask.as_raw())
+    }
+
     /// Returns a stable pointer to the `u64` pending-signal bitmask for Forge JIT
     /// volatile safepoint loads (`MemFlags::VOLATILE`).
     fn pending_signals_ptr(&self) -> *const u64;
@@ -663,5 +676,12 @@ pub trait OsWorld {
                 error: false,
             })
             .collect())
+    }
+
+    /// Acquires an advisory BSD file lock (`flock`) on `fd` (`LOCK_EX` when `exclusive`,
+    /// `LOCK_SH` otherwise), retrying on `EINTR`. Released automatically when `fd` is closed.
+    fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
+        let _ = (fd, exclusive);
+        Ok(())
     }
 }

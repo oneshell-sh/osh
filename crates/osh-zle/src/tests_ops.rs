@@ -1,14 +1,17 @@
 //! Deterministic unit tests for ZLE runtime ops (`zle -F`, `zle -I`, `zle -R`,
 //! `zle -M`, and `zle -U`) over [`MockWorld`].
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags};
-use osh_sys::{MockWorld, OsWorld};
+use osh_sys::{
+    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
+    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+};
 
 use crate::{CompletionItem, ReadLineResult, ZleEditor, ZleHost};
 
 type WidgetHook = Box<dyn FnMut(&mut ShellState, &mut MockWorld, &[u8], &[SmallBytes]) -> i32>;
-type FdHook = Box<dyn FnMut(&mut ShellState, &mut MockWorld, &[u8], Fd, bool) -> i32>;
+type FdHook = Box<dyn FnMut(&mut ShellState, &mut MockWorld, &[u8], Fd, bool) -> ExitStatus>;
 
 #[derive(Default)]
 struct OpsHost {
@@ -57,11 +60,11 @@ impl ZleHost<MockWorld> for OpsHost {
         handler: &[u8],
         fd: Fd,
         is_hup: bool,
-    ) -> i32 {
+    ) -> ExitStatus {
         if let Some(cb) = self.on_fd.as_mut() {
             cb(state, world, handler, fd, is_hup)
         } else {
-            0
+            ExitStatus::SUCCESS
         }
     }
 
@@ -116,7 +119,7 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
             set_scalar(state, "BUFFER", &text);
             set_scalar(state, "POSTDISPLAY", " ghost");
             state.zle_status_msg = Some(SmallBytes::from("fd-updated"));
-            0
+            ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
     };
@@ -164,7 +167,7 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
             assert_eq!(fd, rfd);
             assert!(is_hup);
             hup_seen_cb.set(hup_seen_cb.get() + 1);
-            0
+            ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
     };
@@ -293,4 +296,294 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
         !out.contains("env"),
         "cleared list leaked into render: {out:?}"
     );
+}
+
+#[test]
+fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut world = mock_tty(b"hello\r");
+    world.set_term_size(Fd::STDERR, 112, 34);
+
+    let sigusr1 = Signal(10);
+    let sigwinch = Signal(28);
+    world.inject_signal(sigusr1);
+    world.inject_signal(sigwinch);
+
+    let mut host = OpsHost::default();
+    let mut editor = ZleEditor::new();
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("hello")));
+
+    // ZLE consumed SIGWINCH and updated COLUMNS/LINES, while SIGUSR1 remained pending
+    // for the shell VM's `poll_signal_traps`.
+    let col_sym = state.interner.lookup(b"COLUMNS").expect("COLUMNS set");
+    let row_sym = state.interner.lookup(b"LINES").expect("LINES set");
+    assert_eq!(
+        state
+            .scopes
+            .get(col_sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Integer(112))
+    );
+    assert_eq!(
+        state
+            .scopes
+            .get(row_sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::Integer(34))
+    );
+
+    let remaining = world.take_pending_signals();
+    assert!(
+        remaining.contains(sigusr1),
+        "ZLE swallowed SIGUSR1: {remaining:?}"
+    );
+    assert!(
+        !remaining.contains(sigwinch),
+        "SIGWINCH should have been consumed by ZLE: {remaining:?}"
+    );
+}
+
+#[test]
+fn zle_f_auto_unregisters_spinning_handlers_and_preserves_stdin_fairness() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut world = MockWorld::new();
+    let (stdin_r, stdin_w) = world.pipe_cloexec().expect("stdin pipe");
+    world.dup2(stdin_r, Fd::STDIN).expect("dup2 stdin");
+    world.close_fd(stdin_r).expect("close original stdin_r");
+    world.set_tty(Fd::STDIN, "/dev/pts/0");
+    world.set_tty(Fd::STDERR, "/dev/pts/0");
+    world.set_term_size(Fd::STDERR, 80, 24);
+
+    let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
+    let (noop_r, noop_w) = world.pipe_cloexec().expect("noop pipe");
+    world.write_fd(fail_w, b"stuck_err").expect("write fail");
+    world.write_fd(noop_w, b"stuck_noop").expect("write noop");
+
+    state
+        .zle_fd_handlers
+        .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
+    state
+        .zle_fd_handlers
+        .insert(noop_r.as_raw(), SmallBytes::from("noop_fn"));
+
+    let fail_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let noop_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let fail_cb = std::rc::Rc::clone(&fail_calls);
+    let noop_cb = std::rc::Rc::clone(&noop_calls);
+    let cap = usize::from(crate::fd_watch::MAX_CONSECUTIVE_NO_PROGRESS);
+
+    let mut host = OpsHost {
+        on_fd: Some(Box::new(move |_state, world, handler, _fd, _is_hup| {
+            let status = if handler == b"fail_fn" {
+                let n = fail_cb.get() + 1;
+                assert!(n <= cap + 2, "failing fd handler busy-spun past cap ({n})");
+                fail_cb.set(n);
+                ExitStatus::FAILURE
+            } else {
+                let n = noop_cb.get() + 1;
+                assert!(n <= cap + 2, "no-op fd handler busy-spun past cap ({n})");
+                noop_cb.set(n);
+                ExitStatus::SUCCESS
+            };
+            if fail_cb.get() == cap && noop_cb.get() == cap {
+                let _ = world.write_fd(stdin_w, b"typed_ok\r");
+            }
+            status
+        })),
+        ..OpsHost::default()
+    };
+
+    let mut editor = ZleEditor::new();
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("typed_ok")));
+    assert_eq!(fail_calls.get(), cap);
+    assert_eq!(noop_calls.get(), cap);
+    assert!(!state.zle_fd_handlers.contains_key(&fail_r.as_raw()));
+    assert!(!state.zle_fd_handlers.contains_key(&noop_r.as_raw()));
+
+    // Fairness: a noisy watched fd making progress on every poll still lets STDIN complete.
+    let (noisy_r, noisy_w) = world.pipe_cloexec().expect("noisy pipe");
+    world.write_fd(noisy_w, b"stream").expect("write noisy");
+    world.write_fd(stdin_w, b"fair\r").expect("write stdin");
+    state
+        .zle_fd_handlers
+        .insert(noisy_r.as_raw(), SmallBytes::from("noisy_fn"));
+    let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let noisy_cb = std::rc::Rc::clone(&noisy_calls);
+    let mut host2 = OpsHost {
+        on_fd: Some(Box::new(move |state, _world, _handler, _fd, _is_hup| {
+            let n = noisy_cb.get() + 1;
+            noisy_cb.set(n);
+            set_scalar(state, "POSTDISPLAY", &format!(" #{n}"));
+            ExitStatus::SUCCESS
+        })),
+        ..OpsHost::default()
+    };
+    let res2 = editor.read_line(&mut state, &mut world, &mut host2);
+    assert_eq!(res2, ReadLineResult::Line(SmallBytes::from("fair")));
+    assert!(noisy_calls.get() >= 1);
+    assert!(state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
+
+    let _ = world.close_fd(noisy_w);
+    let _ = world.close_fd(noisy_r);
+    let _ = world.close_fd(fail_w);
+    let _ = world.close_fd(fail_r);
+    let _ = world.close_fd(noop_w);
+    let _ = world.close_fd(noop_r);
+    let _ = world.close_fd(stdin_w);
+}
+
+struct FlakyRestoreWorld {
+    inner: MockWorld,
+    fail_restores_remaining: usize,
+    restore_attempts: usize,
+}
+
+impl OsWorld for FlakyRestoreWorld {
+    fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError> {
+        self.inner.pipe_cloexec()
+    }
+    fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+        self.inner.dup_high_cloexec(fd, min_fd)
+    }
+    fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
+        self.inner.open_fd(p, f, m)
+    }
+    fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+        self.inner.dup2(from, to)
+    }
+    fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+        self.inner.close_fd(fd)
+    }
+    fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+        self.inner.read_fd(fd, buf)
+    }
+    fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        self.inner.write_fd(fd, buf)
+    }
+    fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+        self.inner.spawn_external(spec)
+    }
+    fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+        self.inner.fork_subshell()
+    }
+    fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+        self.inner.exit_subshell(status)
+    }
+    fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError> {
+        self.inner.wait_pid(pid, opts)
+    }
+    fn send_signal(&mut self, target: KillTarget, sig: Signal) -> Result<(), SysError> {
+        self.inner.send_signal(target, sig)
+    }
+    fn set_signal_disposition(&mut self, sig: Signal, disp: SigDisp) -> Result<(), SysError> {
+        self.inner.set_signal_disposition(sig, disp)
+    }
+    fn take_pending_signals(&mut self) -> SignalSet {
+        self.inner.take_pending_signals()
+    }
+    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+        self.inner.take_pending_signals_masked(mask)
+    }
+    fn pending_signals_ptr(&self) -> *const u64 {
+        self.inner.pending_signals_ptr()
+    }
+    fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_tee(input, outputs)
+    }
+    fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.inner.spawn_multio_cat(inputs, output)
+    }
+    fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+        self.inner.getcwd()
+    }
+    fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
+        self.inner.chdir(path)
+    }
+    fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+        self.inner.stat(path)
+    }
+    fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
+        self.inner.lstat(path)
+    }
+    fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
+        self.inner.read_dir(path)
+    }
+    fn pid(&self) -> Pid {
+        self.inner.pid()
+    }
+    fn umask(&mut self, mask: Option<u32>) -> u32 {
+        self.inner.umask(mask)
+    }
+    fn isatty(&self, fd: Fd) -> bool {
+        self.inner.isatty(fd)
+    }
+    fn term_size(&self, fd: Fd) -> Option<(u16, u16)> {
+        self.inner.term_size(fd)
+    }
+    fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError> {
+        self.inner.raw_mode_enter(fd)
+    }
+    fn raw_mode_restore(&mut self, fd: Fd, saved: &SavedTermios) -> Result<(), SysError> {
+        self.restore_attempts += 1;
+        if self.fail_restores_remaining > 0 {
+            self.fail_restores_remaining -= 1;
+            return Err(SysError::from_io(
+                std::io::Error::from(std::io::ErrorKind::Interrupted),
+                "tcsetattr",
+            ));
+        }
+        self.inner.raw_mode_restore(fd, saved)
+    }
+    fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
+        self.inner.poll_readable(fds, timeout_ms)
+    }
+}
+
+struct NoopHost;
+
+impl ZleHost<FlakyRestoreWorld> for NoopHost {
+    fn expand_prompt(
+        &mut self,
+        _: &mut ShellState,
+        _: &mut FlakyRestoreWorld,
+        _: &[u8],
+    ) -> SmallBytes {
+        SmallBytes::from("$ ")
+    }
+    fn run_hook_list(
+        &mut self,
+        _: &mut ShellState,
+        _: &mut FlakyRestoreWorld,
+        _: &[u8],
+        _: &[SmallBytes],
+    ) {
+    }
+    fn invoke_widget_fn(
+        &mut self,
+        _: &mut ShellState,
+        _: &mut FlakyRestoreWorld,
+        _: &[u8],
+        _: &[SmallBytes],
+    ) -> i32 {
+        0
+    }
+}
+
+#[test]
+fn raw_mode_guard_retains_snapshot_and_retries_on_drop_after_failure() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut world = FlakyRestoreWorld {
+        inner: mock_tty(b"echo safe\r"),
+        fail_restores_remaining: 1,
+        restore_attempts: 0,
+    };
+    let mut host = NoopHost;
+    let mut editor = ZleEditor::new();
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("echo safe")));
+    // Explicit `restore_now()` failed once, retained `saved`, and `Drop` retried and succeeded.
+    assert_eq!(world.restore_attempts, 2);
+    assert!(!world.inner.is_raw_mode(Fd::STDIN));
 }

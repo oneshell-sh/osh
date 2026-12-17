@@ -56,7 +56,7 @@ mod tests;
 #[cfg(test)]
 mod tests_ops;
 
-use osh_core::{Fd, SmallBytes};
+use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 
@@ -96,7 +96,7 @@ pub trait ZleHost<W: OsWorld> {
     ) -> i32;
 
     /// Invokes a `zle -F` file-descriptor watcher callback with decimal `fd` as `$1`
-    /// (and `"hup"` as `$2` when `is_hup` is `true`).
+    /// (and `"hup"` as `$2` when `is_hup` is `true`) and returns its exit status.
     fn invoke_fd_handler(
         &mut self,
         state: &mut ShellState,
@@ -104,15 +104,16 @@ pub trait ZleHost<W: OsWorld> {
         handler: &[u8],
         fd: Fd,
         is_hup: bool,
-    ) -> i32 {
+    ) -> ExitStatus {
         let fd_arg = SmallBytes::from(fd.as_raw().to_string());
-        if is_hup {
+        let code = if is_hup {
             let args = [fd_arg, SmallBytes::from("hup")];
             self.invoke_widget_fn(state, world, handler, &args)
         } else {
             let args = [fd_arg];
             self.invoke_widget_fn(state, world, handler, &args)
-        }
+        };
+        ExitStatus(code)
     }
 
     /// Computes word completions at byte offset `cursor` in `line`.

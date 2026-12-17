@@ -10,8 +10,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use osh::ShellSession;
-use osh_core::{DialectId, ExitStatus, Fd};
-use osh_sys::MockWorld;
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes};
+use osh_sys::{MockWorld, OsWorld};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
@@ -83,9 +83,10 @@ def wait_and_drain(pid, master, buf, timeout=5.0):
     deadline = time.monotonic() + timeout
     status = None
     while time.monotonic() < deadline:
-        wpid, st = os.waitpid(pid, os.WNOHANG)
-        if wpid == pid:
-            status = st
+        if status is None:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                status = st
         r, _, _ = select.select([master], [], [], 0.05)
         if r:
             try:
@@ -415,4 +416,178 @@ sys.stdout.buffer.write(b"===A===\n" + bytes(buf_a) + b"\n===B===\n" + bytes(buf
         saved_lines.iter().all(|l| l.starts_with(": ")),
         "expected EXTENDED_HISTORY timestamps in {saved_lines:?}"
     );
+}
+
+#[test]
+fn pty_concurrent_share_history_append_and_exit_rewrite_preserves_all_entries() {
+    let root = make_temp_dir("concurrent");
+    let histfile = root.join("concurrent.hist");
+    fs::write(&histfile, ": 1700000001:0;echo seed_concurrent\n").expect("seed histfile");
+    write_zshrc(
+        &root,
+        "PROMPT='OSH> '\nHISTSIZE=200\nSAVEHIST=200\nsetopt share_history extended_history\n",
+    );
+
+    let body = r#"
+osh_bin, zdotdir, histfile = sys.argv[1], sys.argv[2], sys.argv[3]
+pid_a, m_a = spawn_osh_pty(osh_bin, zdotdir, histfile)
+pid_b, m_b = spawn_osh_pty(osh_bin, zdotdir, histfile)
+pid_c, m_c = spawn_osh_pty(osh_bin, zdotdir, histfile)
+buf_a, buf_b, buf_c = bytearray(), bytearray(), bytearray()
+try:
+    pos_a = read_until(m_a, buf_a, b"OSH> ")
+    pos_b = read_until(m_b, buf_b, b"OSH> ")
+    pos_c = read_until(m_c, buf_c, b"OSH> ")
+
+    # Fire interleaved commands simultaneously across A, B, and C without serializing prompts.
+    for i in range(4):
+        os.write(m_a, f"echo conc_a_{i}\r".encode())
+        os.write(m_b, f"echo conc_b_{i}\r".encode())
+        os.write(m_c, f"echo conc_c_{i}\r".encode())
+        pos_a = read_until(m_a, buf_a, f"\r\nconc_a_{i}\r\n".encode(), start_pos=pos_a)
+        pos_b = read_until(m_b, buf_b, f"\r\nconc_b_{i}\r\n".encode(), start_pos=pos_b)
+        pos_c = read_until(m_c, buf_c, f"\r\nconc_c_{i}\r\n".encode(), start_pos=pos_c)
+        pos_a = read_until(m_a, buf_a, b"OSH> ", start_pos=pos_a)
+        pos_b = read_until(m_b, buf_b, b"OSH> ", start_pos=pos_b)
+        pos_c = read_until(m_c, buf_c, b"OSH> ", start_pos=pos_c)
+
+    # Trigger concurrent exit-rewrite in A (with HIST_SAVE_NO_DUPS) while B appends and exits.
+    os.write(m_a, b"setopt hist_save_no_dups; exit 0\r")
+    os.write(m_b, b"echo conc_b_final\r")
+    pos_b = read_until(m_b, buf_b, b"\r\nconc_b_final\r\n", start_pos=pos_b)
+    pos_b = read_until(m_b, buf_b, b"OSH> ", start_pos=pos_b)
+    os.write(m_b, b"exit 0\r")
+
+    assert wait_and_drain(pid_a, m_a, buf_a) == 0
+    assert wait_and_drain(pid_b, m_b, buf_b) == 0
+
+    # Surviving session C cycles prompt and dumps its in-memory history.
+    os.write(m_c, b"\r")
+    pos_c = read_until(m_c, buf_c, b"\r\n", start_pos=pos_c)
+    pos_c = read_until(m_c, buf_c, b"OSH> ", start_pos=pos_c)
+    os.write(m_c, b"fc -l -n 1; print -r -- END_DUMP_C\r")
+    pos_c = read_until(m_c, buf_c, b"\r\nEND_DUMP_C\r\n", start_pos=pos_c)
+    pos_c = read_until(m_c, buf_c, b"OSH> ", start_pos=pos_c)
+    os.write(m_c, b"exit 0\r")
+    assert wait_and_drain(pid_c, m_c, buf_c) == 0
+finally:
+    os.close(m_a)
+    os.close(m_b)
+    os.close(m_c)
+
+sys.stdout.buffer.write(bytes(buf_c))
+"#;
+
+    let (ok, pane_c_out, stderr) =
+        run_pty_script(body, &[root.to_str().unwrap(), histfile.to_str().unwrap()]);
+    let final_hist = fs::read_to_string(&histfile).unwrap_or_default();
+    let leftovers: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".osh.tmp."))
+        .collect();
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(
+        ok,
+        "concurrent SHARE_HISTORY PTY test failed\nstderr={stderr}\nout={pane_c_out:?}"
+    );
+    assert!(
+        leftovers.is_empty(),
+        "leaked temp files after concurrent rewrite: {leftovers:?}"
+    );
+    for prefix in ["conc_a_", "conc_b_", "conc_c_"] {
+        for i in 0..4 {
+            let needle = format!("echo {prefix}{i}");
+            assert!(
+                final_hist.contains(&needle),
+                "disk $HISTFILE lost {needle:?}: {final_hist:?}"
+            );
+            assert!(
+                pane_c_out.contains(&needle),
+                "session C skipped foreign entry {needle:?}: {pane_c_out:?}"
+            );
+        }
+    }
+    assert!(
+        final_hist.contains("echo conc_b_final"),
+        "disk $HISTFILE lost concurrent append during exit rewrite: {final_hist:?}"
+    );
+    assert!(
+        pane_c_out.contains("echo conc_b_final"),
+        "session C missed conc_b_final after concurrent exit rewrite: {pane_c_out:?}"
+    );
+}
+
+#[test]
+fn unreadable_histfile_is_never_truncated_or_overwritten_on_exit() {
+    // 1. MockWorld: unreadable symlink loop (`ELOOP`, not `ENOENT`) must never be clobbered.
+    let mut mock_world = mock_tty_world(b"echo should_not_clobber\rexit 0\r");
+    mock_world.add_symlink("/loop_hist", "/loop_hist");
+    let mut sess = ShellSession::new_fast(mock_world, DialectId::Zsh, true);
+    assert_eq!(
+        sess.eval_source(
+            b"HISTFILE=/loop_hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups\n"
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
+    let loop_path = NulFreeBytes::new("/loop_hist").expect("valid path");
+    let meta = sess.world.lstat(&loop_path).expect("lstat loop_hist");
+    assert!(
+        meta.is_symlink,
+        "unreadable $HISTFILE symlink loop was overwritten!"
+    );
+
+    // 2. Real Unix filesystem: `chmod 000` $HISTFILE in a writable directory must stay
+    //    completely untouched on exit (never replaced by `atomic_rewrite` with `disk_n == 0`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let world_uid = osh_sys::UnixWorld::new().euid();
+        if world_uid != 0 {
+            let root = make_temp_dir("unreadable");
+            let histfile = root.join("protected.hist");
+            let sentinel = ": 1700000001:0;echo precious_sentinel\n";
+            fs::write(&histfile, sentinel).expect("write sentinel");
+            fs::set_permissions(&histfile, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 histfile");
+            write_zshrc(
+                &root,
+                "PROMPT='OSH> '\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups extended_history\n",
+            );
+
+            let body = r#"
+osh_bin, zdotdir, histfile = sys.argv[1], sys.argv[2], sys.argv[3]
+pid, master = spawn_osh_pty(osh_bin, zdotdir, histfile)
+buf = bytearray()
+try:
+    pos = read_until(master, buf, b"OSH> ")
+    os.write(master, b"echo intruder_cmd\r")
+    pos = read_until(master, buf, b"\r\nintruder_cmd\r\n", start_pos=pos)
+    pos = read_until(master, buf, b"OSH> ", start_pos=pos)
+    os.write(master, b"exit 0\r")
+    assert wait_and_drain(pid, master, buf) == 0
+finally:
+    os.close(master)
+"#;
+            let (ok, out, stderr) =
+                run_pty_script(body, &[root.to_str().unwrap(), histfile.to_str().unwrap()]);
+            fs::set_permissions(&histfile, fs::Permissions::from_mode(0o600))
+                .expect("restore histfile perms");
+            let after = fs::read_to_string(&histfile).expect("read histfile after exit");
+            let _ = fs::remove_dir_all(&root);
+
+            assert!(
+                ok,
+                "unreadable histfile PTY test failed\nstderr={stderr}\nout={out:?}"
+            );
+            assert_eq!(
+                after, sentinel,
+                "unreadable $HISTFILE was overwritten or truncated on exit!"
+            );
+        }
+    }
 }

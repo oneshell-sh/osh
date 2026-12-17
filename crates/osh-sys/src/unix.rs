@@ -276,6 +276,10 @@ impl OsWorld for UnixWorld {
         self.signals.take_pending()
     }
 
+    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+        self.signals.take_pending_masked(mask)
+    }
+
     fn pending_signals_ptr(&self) -> *const u64 {
         self.signals.pending_mask_ptr()
     }
@@ -510,6 +514,24 @@ impl OsWorld for UnixWorld {
             }
         }
         Ok(ready)
+    }
+
+    fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
+        let op = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            // SAFETY: `flock` operates only on an integer file descriptor and lock flag.
+            if unsafe { libc::flock(fd.as_raw(), op) } == 0 {
+                return Ok(());
+            }
+            let err = SysError::last_os_error("flock");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
     }
 }
 

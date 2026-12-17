@@ -1,6 +1,8 @@
 //! Interactive Zsh Line Editor lifecycle, RAII terminal raw-mode guard, and
 //! built-in / user widget dispatch loop.
 
+use std::collections::BTreeMap;
+
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::{OsWorld, SavedTermios};
@@ -11,7 +13,9 @@ use crate::completion::CompletionSession;
 use crate::fd_watch::FdPollStep;
 use crate::history_expand::expand_history_line;
 use crate::history_search::{HistoryNavigator, ISearchState};
-use crate::input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH};
+use crate::input::{
+    KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH, ZLE_SIGNAL_MASK,
+};
 use crate::keymap::{keymap_uses_standalone_esc, resolve_widget_kind, resolve_widget_name};
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
 use crate::sync::{WidgetContext, pull_from_state, push_to_state, read_scalar_bytes};
@@ -55,8 +59,10 @@ impl<'w, W: OsWorld> RawModeGuard<'w, W> {
     }
 
     fn restore_now(&mut self) {
-        if let Some(saved) = self.saved.take() {
-            let _ = self.world.raw_mode_restore(self.fd, &saved);
+        if let Some(saved) = self.saved.as_ref()
+            && self.world.raw_mode_restore(self.fd, saved).is_ok()
+        {
+            self.saved = None;
         }
     }
 
@@ -101,6 +107,7 @@ pub struct ZleEditor {
     prompt_expanded: SmallBytes,
     rprompt_expanded: SmallBytes,
     pub(crate) clear_next_frame: bool,
+    pub(crate) fd_no_progress: BTreeMap<i32, u8>,
 }
 
 impl ZleEditor {
@@ -147,6 +154,7 @@ impl ZleEditor {
         self.quote_next = false;
         self.pending_vi_op = None;
         self.clear_next_frame = false;
+        self.fd_no_progress.clear();
         state.reset_zle_ephemeral();
         self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
         self.last_widget = SmallBytes::empty();
@@ -172,7 +180,9 @@ impl ZleEditor {
         // 4. Main key-reading and widget-dispatch loop.
         let mut dirty_render = false;
         loop {
-            let pending = raw_guard.world_mut().take_pending_signals();
+            let pending = raw_guard
+                .world_mut()
+                .take_pending_signals_masked(ZLE_SIGNAL_MASK);
             if pending.contains(SIGINT) {
                 return self.finish_interrupted(state, &mut raw_guard, out_fd);
             }

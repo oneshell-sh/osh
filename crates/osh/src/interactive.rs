@@ -3,7 +3,7 @@
 use osh_core::{ExitStatus, Fd, Pgid, Signal};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
-use osh_sys::{OsWorld, SavedTermios, SigDisp};
+use osh_sys::{OsWorld, SavedTermios, SigDisp, SignalSet};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
 use crate::histfile::HistFileTracker;
@@ -96,6 +96,9 @@ impl<W: OsWorld> ShellSession<W> {
                     hist_tracker.on_post_command(&mut self.state, &mut self.world);
                 }
                 ReadLineResult::Interrupted => {
+                    if let Some(saved) = initial_termios.as_ref() {
+                        let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
+                    }
                     self.state.last_status = EXIT_INTERRUPTED;
                 }
                 ReadLineResult::Eof => {
@@ -104,6 +107,10 @@ impl<W: OsWorld> ShellSession<W> {
             }
         }
 
+        // Best-effort final cooked termios restore across all exit paths (EOF, `exit`, error).
+        if let Some(saved) = initial_termios.as_ref() {
+            let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
+        }
         hist_tracker.on_exit(&mut self.state, &mut self.world);
         self.state.last_status
     }
@@ -152,7 +159,9 @@ fn restore_interactive_tty<W: OsWorld>(
     if let Some(saved) = initial_termios {
         let _ = world.raw_mode_restore(Fd::STDIN, saved);
     }
-    let _ = world.take_pending_signals();
+    let _ = world.take_pending_signals_masked(SignalSet::from_raw(
+        (1u64 << (SIG_INT.0 as u32)) | (1u64 << (SIG_WINCH.0 as u32)),
+    ));
     sync_terminal_size(state, world);
 }
 
@@ -420,6 +429,28 @@ compdef _my_deploy deploy
                 "echo '!!'",
                 "exit 0"
             ]
+        );
+    }
+
+    #[test]
+    fn interactive_zle_restores_cooked_termios_on_eof_and_preserves_trapped_signals() {
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        world.set_stdin(b"echo ok\r\x03\x04");
+        let sigusr1 = Signal(10);
+        world.inject_signal(sigusr1);
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        let rc = sess.run_interactive_zle();
+        assert_eq!(rc, ExitStatus(130));
+        assert!(
+            !sess.world.is_raw_mode(Fd::STDIN),
+            "expected cooked TTY restored on EOF exit"
+        );
+        assert!(
+            sess.world.take_pending_signals().contains(sigusr1),
+            "interactive loop must not swallow non-SIGINT/SIGWINCH pending signals"
         );
     }
 }

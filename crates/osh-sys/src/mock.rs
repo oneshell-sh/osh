@@ -547,6 +547,12 @@ impl OsWorld for MockWorld {
         SignalSet::from_raw(raw)
     }
 
+    fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet {
+        let bits = mask.as_raw();
+        let prev = self.pending_signals.fetch_and(!bits, Ordering::AcqRel);
+        SignalSet::from_raw(prev & bits)
+    }
+
     fn pending_signals_ptr(&self) -> *const u64 {
         self.pending_signals.as_ptr().cast_const()
     }
@@ -729,5 +735,9 @@ impl OsWorld for MockWorld {
             }
         }
         Ok(ready)
+    }
+
+    fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {
+        Ok(())
     }
 }

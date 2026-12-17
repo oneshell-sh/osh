@@ -46,42 +46,12 @@ impl HistFileTracker {
         let Some(path) = self.resolve_path(state) else {
             return;
         };
-        let Ok(m) = world.stat(&path) else {
-            return;
-        };
-        let cur = (m.dev, m.ino, m.mtime_sec, m.mtime_nsec);
-        if !m.is_file || (self.last_file_stamp == Some(cur) && m.size == self.last_file_size) {
-            return;
+        if let Ok(fd) = open_hist_lock(world, &path, false) {
+            let mut lock = HistFileLock::from_fd(world, fd);
+            self.sync_locked(state, lock.world_mut(), &path, None);
+        } else {
+            self.sync_locked(state, world, &path, None);
         }
-        let same_ino = self
-            .last_file_stamp
-            .is_some_and(|(d, i, _, _)| d == m.dev && i == m.ino);
-        if same_ino
-            && m.size > self.last_file_size
-            && let Ok((tail, total)) = read_from_offset(world, &path, self.last_file_size)
-            && total >= self.last_file_size
-        {
-            if !tail.is_empty() {
-                self.file_entry_count += state.history.load_from_bytes(&tail);
-                self.last_saved_id = state.history.last_id();
-            }
-            self.last_file_size = total;
-            self.last_file_stamp = Some(cur);
-            return;
-        }
-        let Ok((bytes, total)) = read_from_offset(world, &path, 0) else {
-            return;
-        };
-        let mut incoming = HistoryStore::new();
-        let loaded = incoming.load_from_bytes(&bytes);
-        let skip = suffix_prefix_overlap(state.history.entries(), incoming.entries());
-        for entry in &incoming.entries()[skip..] {
-            state.history.push(entry.timestamp, entry.command.clone());
-        }
-        self.last_saved_id = state.history.last_id();
-        self.last_file_size = total;
-        self.last_file_stamp = Some(cur);
-        self.file_entry_count = loaded;
     }
 
     /// Appends newly recorded commands under `INC_APPEND_HISTORY*` or `SHARE_HISTORY`.
@@ -103,33 +73,23 @@ impl HistFileTracker {
             return;
         }
         let payload = format_entries(&unsaved, opt(state, "extendedhistory"));
-        if write_file(world, &path, OpenFlags::WRITE_APPEND, &payload).is_err() {
+        let unsaved_count = unsaved.len();
+        let prev_saved_id = self.last_saved_id;
+
+        let Ok(mut lock) = HistFileLock::acquire(world, &path) else {
+            return;
+        };
+        if share {
+            self.sync_locked(state, lock.world_mut(), &path, Some(prev_saved_id));
+        }
+        if write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &payload).is_err() {
             return;
         }
         self.last_saved_id = state.history.last_id();
-        self.file_entry_count += unsaved.len();
-        let Ok(a) = world.stat(&path) else {
-            return;
-        };
-        let same_or_new = self
-            .last_file_stamp
-            .is_none_or(|(d, i, _, _)| d == a.dev && i == a.ino);
-        let prev_size = self.last_file_size;
-        let expected = prev_size.saturating_add(payload.len() as u64);
-        self.last_file_size = a.size;
-        self.last_file_stamp = Some((a.dev, a.ino, a.mtime_sec, a.mtime_nsec));
-        if share
-            && same_or_new
-            && a.size > expected
-            && let Ok((tail, total)) = read_from_offset(world, &path, prev_size)
-        {
-            if let Some(foreign) = tail.strip_suffix(payload.as_slice())
-                && !foreign.is_empty()
-            {
-                self.file_entry_count += state.history.load_from_bytes(foreign);
-                self.last_saved_id = state.history.last_id();
-            }
-            self.last_file_size = total;
+        self.file_entry_count += unsaved_count;
+        if let Ok(a) = lock.world().stat(&path) {
+            self.last_file_size = a.size;
+            self.last_file_stamp = Some((a.dev, a.ino, a.mtime_sec, a.mtime_nsec));
         }
     }
 
@@ -148,26 +108,41 @@ impl HistFileTracker {
             || opt(state, "incappendhistory")
             || opt(state, "incappendhistorytime")
             || opt(state, "sharehistory");
+        let Ok(mut lock) = HistFileLock::acquire(world, &path) else {
+            return;
+        };
         let unsaved = unsaved_since(&state.history, self.last_saved_id);
         let mut merged = HistoryStore::new();
         let mut disk_n = 0usize;
+        let mut file_exists = false;
         if append_mode {
-            let unchanged = world.stat(&path).map_or(
-                self.last_file_stamp.is_none() && self.file_entry_count == 0,
-                |m| {
-                    m.is_file
-                        && self.last_file_stamp == Some((m.dev, m.ino, m.mtime_sec, m.mtime_nsec))
+            let unchanged = match lock.world().stat(&path) {
+                Ok(m) => {
+                    if !m.is_file {
+                        return;
+                    }
+                    file_exists = true;
+                    self.last_file_stamp == Some((m.dev, m.ino, m.mtime_sec, m.mtime_nsec))
                         && m.size == self.last_file_size
-                },
-            );
+                }
+                Err(e) if e.is_not_found() => {
+                    self.last_file_stamp.is_none() && self.file_entry_count == 0
+                }
+                Err(_) => return,
+            };
             let append_total =
                 if !no_dups && unchanged && self.file_entry_count + unsaved.len() <= savehist {
                     Some(self.file_entry_count + unsaved.len())
                 } else {
-                    if let Ok((b, _)) = read_from_offset(world, &path, 0)
-                        && !b.is_empty()
-                    {
-                        disk_n = merged.load_from_bytes(&b);
+                    match read_from_offset(lock.world_mut(), &path, 0) {
+                        Ok((b, _)) => {
+                            file_exists = true;
+                            if !b.is_empty() {
+                                disk_n = merged.load_from_bytes(&b);
+                            }
+                        }
+                        Err(e) if e.is_not_found() => {}
+                        Err(_) => return,
                     }
                     (!no_dups && disk_n > 0 && disk_n + unsaved.len() <= savehist)
                         .then_some(disk_n + unsaved.len())
@@ -175,9 +150,9 @@ impl HistFileTracker {
             if let Some(total) = append_total {
                 let data = format_entries(&unsaved, ext);
                 if !data.is_empty()
-                    && write_file(world, &path, OpenFlags::WRITE_APPEND, &data).is_ok()
+                    && write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &data).is_ok()
                 {
-                    self.finish_sync(state, world, &path, total);
+                    self.finish_sync(state, lock.world(), &path, total);
                 }
                 return;
             }
@@ -197,11 +172,69 @@ impl HistFileTracker {
             && unsaved.is_empty()
             && selected.len() == disk_n
             && source.len() == disk_n;
-        let skip =
-            unchanged_disk || (selected.is_empty() && disk_n == 0 && world.stat(&path).is_err());
-        if !skip && atomic_rewrite(world, &path, &format_entries(&selected, ext)).is_ok() {
-            self.finish_sync(state, world, &path, selected.len());
+        let skip = unchanged_disk
+            || (selected.is_empty()
+                && disk_n == 0
+                && !file_exists
+                && lock.world().stat(&path).is_err());
+        if !skip && atomic_rewrite(lock.world_mut(), &path, &format_entries(&selected, ext)).is_ok()
+        {
+            self.finish_sync(state, lock.world(), &path, selected.len());
         }
+    }
+
+    fn sync_locked<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        path: &NulFreeBytes,
+        saved_id_cutoff: Option<u64>,
+    ) {
+        let Ok(m) = world.stat(path) else {
+            return;
+        };
+        let cur = (m.dev, m.ino, m.mtime_sec, m.mtime_nsec);
+        if !m.is_file || (self.last_file_stamp == Some(cur) && m.size == self.last_file_size) {
+            return;
+        }
+        let same_ino = self
+            .last_file_stamp
+            .is_some_and(|(d, i, _, _)| d == m.dev && i == m.ino);
+        if same_ino
+            && m.size > self.last_file_size
+            && let Ok((tail, total)) = read_from_offset(world, path, self.last_file_size)
+            && total >= self.last_file_size
+        {
+            if !tail.is_empty() {
+                self.file_entry_count += state.history.load_from_bytes(&tail);
+                if saved_id_cutoff.is_none() {
+                    self.last_saved_id = state.history.last_id();
+                }
+            }
+            self.last_file_size = total;
+            self.last_file_stamp = Some(cur);
+            return;
+        }
+        let Ok((bytes, total)) = read_from_offset(world, path, 0) else {
+            return;
+        };
+        let mut incoming = HistoryStore::new();
+        let loaded = incoming.load_from_bytes(&bytes);
+        let existing = state.history.entries();
+        let compare_len = match saved_id_cutoff {
+            Some(cutoff) => existing.partition_point(|e| e.id <= cutoff),
+            None => existing.len(),
+        };
+        let skip = suffix_prefix_overlap(&existing[..compare_len], incoming.entries());
+        for entry in &incoming.entries()[skip..] {
+            state.history.push(entry.timestamp, entry.command.clone());
+        }
+        if saved_id_cutoff.is_none() {
+            self.last_saved_id = state.history.last_id();
+        }
+        self.last_file_size = total;
+        self.last_file_stamp = Some(cur);
+        self.file_entry_count = loaded;
     }
 
     fn resolve_path(&mut self, state: &ShellState) -> Option<NulFreeBytes> {
@@ -236,6 +269,79 @@ impl HistFileTracker {
             self.last_file_stamp = Some((m.dev, m.ino, m.mtime_sec, m.mtime_nsec));
         }
     }
+}
+
+struct HistFileLock<'w, W: OsWorld> {
+    world: &'w mut W,
+    fd: Option<Fd>,
+}
+
+impl<'w, W: OsWorld> HistFileLock<'w, W> {
+    fn acquire(world: &'w mut W, hist_path: &NulFreeBytes) -> Result<Self, SysError> {
+        let fd = open_hist_lock(world, hist_path, true)?;
+        Ok(Self {
+            world,
+            fd: Some(fd),
+        })
+    }
+
+    fn from_fd(world: &'w mut W, fd: Fd) -> Self {
+        Self {
+            world,
+            fd: Some(fd),
+        }
+    }
+
+    #[inline]
+    fn world(&self) -> &W {
+        self.world
+    }
+
+    #[inline]
+    fn world_mut(&mut self) -> &mut W {
+        self.world
+    }
+}
+
+impl<W: OsWorld> Drop for HistFileLock<'_, W> {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            let _ = self.world.close_fd(fd);
+        }
+    }
+}
+
+fn open_hist_lock<W: OsWorld>(
+    world: &mut W,
+    hist_path: &NulFreeBytes,
+    exclusive: bool,
+) -> Result<Fd, SysError> {
+    let mut lock_bytes = Vec::with_capacity(hist_path.len() + 9);
+    lock_bytes.extend_from_slice(hist_path.as_bytes());
+    lock_bytes.extend_from_slice(b".osh.lock");
+    let lock_path = NulFreeBytes::new(lock_bytes).map_err(|_| {
+        SysError::from_io(
+            std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            "open",
+        )
+    })?;
+    let flags = OpenFlags {
+        read: false,
+        write: true,
+        create: true,
+        trunc: false,
+        append: false,
+        excl: false,
+        cloexec: true,
+    };
+    // Dedicated sibling lockfile is intentionally never unlinked so concurrent sessions
+    // serialize on the exact same inode across atomic `$HISTFILE` renames.
+    let fd = world.open_fd(&lock_path, flags, 0o600)?;
+    if let Err(err) = world.flock_fd(fd, exclusive) {
+        let _ = world.close_fd(fd);
+        return Err(err);
+    }
+    Ok(fd)
 }
 
 fn opt(state: &ShellState, name: &str) -> bool {

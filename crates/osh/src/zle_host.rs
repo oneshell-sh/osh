@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, WordExpr};
 use osh_parse_zsh::ZshFrontend;
@@ -149,7 +149,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
         handler: &[u8],
         fd: Fd,
         is_hup: bool,
-    ) -> i32 {
+    ) -> ExitStatus {
         let saved_status = state.last_status;
         let fd_arg = SmallBytes::from(fd.as_raw().to_string());
         let target = if is_callable_function(state, handler) {
@@ -167,7 +167,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
             self.invoke_shell_function(state, world, target.as_bytes(), &args)
         };
         state.last_status = saved_status;
-        code
+        ExitStatus(code)
     }
 
     fn complete_word(
