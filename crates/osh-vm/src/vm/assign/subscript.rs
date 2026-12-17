@@ -13,7 +13,7 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::resolve_var_name_lossy;
 use crate::vm::assign::slice::{
-    SubscriptRhs, apply_dense_subscript_plan, apply_scalar_subscript_assign,
+    SubscriptRhs, apply_dense_subscript_plan, apply_scalar_subscript_assign, concat_bytes,
     resolve_dense_subscript_plan,
 };
 use crate::vm::assign::special::{
@@ -90,11 +90,8 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let rhs_scalar = rhs.into_scalar();
                 let ksym = ctx.state.intern(key.as_bytes());
                 let next_val = if assign.append {
-                    let mut buf = get_alias_entry(ctx, alias_kind, ksym)
-                        .map(|b| b.as_bytes().to_vec())
-                        .unwrap_or_default();
-                    buf.extend_from_slice(rhs_scalar.as_bytes());
-                    SmallBytes::from(buf)
+                    let existing = get_alias_entry(ctx, alias_kind, ksym).unwrap_or_default();
+                    concat_bytes(existing.as_bytes(), rhs_scalar.as_bytes())
                 } else {
                     rhs_scalar
                 };
@@ -153,20 +150,20 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             existing_kind == SubscriptTargetKind::Dense,
             strip_nuls,
         ),
-        SubscriptTargetKind::Numeric => {
+        SubscriptTargetKind::Numeric | SubscriptTargetKind::Scalar => {
             if rhs.is_array() {
                 let var_name = resolve_var_name_lossy(ctx, var);
                 return Err(VmError::Runtime(format!(
                     "{var_name}: attempt to assign array value to non-array"
                 )));
             }
-            if assign.append {
+            if existing_kind == SubscriptTargetKind::Numeric && assign.append {
                 return Err(VmError::Runtime(
                     "attempt to add to slice of a numeric variable".to_owned(),
                 ));
             }
             let key = expand_word_scalar(ctx, unit, index)?;
-            let as_str = ctx
+            let cur = ctx
                 .state
                 .scopes
                 .try_get(var, ctx.state.policy.scope_mode)?
@@ -174,43 +171,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .map(|v| v.to_scalar_bytes(b' '))
                 .unwrap_or_default();
             let var_name = resolve_var_name_lossy(ctx, var);
-            let rhs_scalar = rhs.to_scalar();
-            let updated = apply_scalar_subscript_assign(
-                ctx,
-                &var_name,
-                &as_str,
-                key.as_bytes(),
-                &rhs_scalar,
-                false,
-            )?;
-            let container = Value::Scalar(updated);
-            if !env_prefix && scope == AssignScope::Default {
-                maybe_warn_nested_var(ctx.state, ctx.world, var, &container);
-            }
-            ctx.state
-                .scopes
-                .set_var(var, container, scope, &ctx.state.policy)?;
-            Ok(())
-        }
-        SubscriptTargetKind::Scalar => {
-            if rhs.is_array() {
-                let var_name = resolve_var_name_lossy(ctx, var);
-                return Err(VmError::Runtime(format!(
-                    "{var_name}: attempt to assign array value to non-array"
-                )));
-            }
-            let key = expand_word_scalar(ctx, unit, index)?;
-            let cur = match ctx
-                .state
-                .scopes
-                .try_get(var, ctx.state.policy.scope_mode)?
-                .and_then(|s| s.value.as_ref())
-            {
-                Some(Value::Scalar(s)) => s.clone(),
-                _ => SmallBytes::empty(),
-            };
-            let var_name = resolve_var_name_lossy(ctx, var);
-            let rhs_scalar = rhs.to_scalar();
+            let rhs_scalar = rhs.into_scalar();
             let updated = apply_scalar_subscript_assign(
                 ctx,
                 &var_name,
@@ -249,10 +210,10 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let key = expand_assoc_key_word(ctx, unit, index)?;
     if rhs.is_array()
-        || key.as_bytes().starts_with(b"(I)")
-        || key.as_bytes().starts_with(b"(i)")
-        || key.as_bytes().starts_with(b"(R)")
-        || key.as_bytes().starts_with(b"(r)")
+        || matches!(
+            key.as_bytes().get(..3),
+            Some(b"(I)" | b"(i)" | b"(R)" | b"(r)")
+        )
     {
         let var_name = resolve_var_name_lossy(ctx, var);
         return Err(VmError::Runtime(format!(
@@ -316,15 +277,8 @@ fn insert_assoc_entry(
     val: SmallBytes,
     append: bool,
 ) {
-    if append {
-        if let Some(existing) = map.get_mut(&key) {
-            let mut buf = Vec::with_capacity(existing.len() + val.len());
-            buf.extend_from_slice(existing.as_bytes());
-            buf.extend_from_slice(val.as_bytes());
-            *existing = SmallBytes::from(buf);
-        } else {
-            map.insert(key, val);
-        }
+    if append && let Some(existing) = map.get_mut(&key) {
+        *existing = concat_bytes(existing.as_bytes(), val.as_bytes());
     } else {
         map.insert(key, val);
     }

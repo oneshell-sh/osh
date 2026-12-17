@@ -15,15 +15,10 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
     }
 
     fn is_double_paren_arith_ahead(&self, start: usize) -> bool {
-        let mut i = start;
-        let mut depth: usize = 0;
-        let mut in_single = false;
-        let mut in_double = false;
+        let (mut i, mut depth, mut in_single, mut in_double) = (start, 0usize, false, false);
         while let Some(b) = self.peek_raw_n(i) {
             if in_single {
-                if b == b'\'' {
-                    in_single = false;
-                }
+                in_single = b != b'\'';
                 i += 1;
                 continue;
             }
@@ -32,9 +27,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 continue;
             }
             if in_double {
-                if b == b'"' {
-                    in_double = false;
-                }
+                in_double = b != b'"';
                 i += 1;
                 continue;
             }
@@ -73,15 +66,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 "expected '((' to start arithmetic command",
             ));
         }
-        let mut body = Vec::new();
-        let mut depth: usize = 0;
-        let mut in_single = false;
-        let mut in_double = false;
+        let (mut body, mut depth, mut in_single, mut in_double) =
+            (Vec::new(), 0usize, false, false);
         while let Some(b) = self.bump_raw() {
             if in_single {
-                if b == b'\'' {
-                    in_single = false;
-                }
+                in_single = b != b'\'';
                 body.push(b);
                 continue;
             }
@@ -97,9 +86,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 continue;
             }
             if in_double {
-                if b == b'"' {
-                    in_double = false;
-                }
+                in_double = b != b'"';
                 body.push(b);
                 continue;
             }
@@ -120,12 +107,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     depth -= 1;
                     body.push(b);
                 }
-                b')' => {
-                    if self.peek_raw() == Some(b')') {
-                        self.bump_raw();
-                        return Ok((SmallBytes::from(body), self.finish_span(mark)));
-                    }
-                    body.push(b);
+                b')' if self.peek_raw() == Some(b')') => {
+                    self.bump_raw();
+                    return Ok((SmallBytes::from(body), self.finish_span(mark)));
                 }
                 _ => body.push(b),
             }
@@ -136,28 +120,71 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         ))
     }
 
+    pub(super) fn scan_backslash(&mut self, out: &mut Vec<u8>, quoted: &mut bool) -> bool {
+        self.bump_raw();
+        if self.peek_raw() == Some(b'\n') {
+            self.bump_raw();
+            return false;
+        }
+        *quoted = true;
+        out.push(b'\\');
+        if let Some(esc) = self.bump_raw() {
+            out.push(esc);
+        }
+        true
+    }
+
+    /// Scans one quote, backslash escape, `$` expansion, or backtick if present at the cursor.
+    /// Returns `Ok(Some(emitted))` if a construct was consumed (`emitted = false` for `\<nl>`).
+    pub(super) fn try_scan_shell_atom(
+        &mut self,
+        out: &mut Vec<u8>,
+        quoted: &mut bool,
+        mark: (usize, Option<Span>),
+        in_double: bool,
+        allow_single: bool,
+        allow_double: bool,
+    ) -> Result<Option<bool>, Diagnostic> {
+        match self.peek_raw() {
+            Some(b'\'') if allow_single => {
+                *quoted = true;
+                self.scan_single_quoted(out, mark)?;
+                Ok(Some(true))
+            }
+            Some(b'"') if allow_double => {
+                *quoted = true;
+                self.scan_double_quoted(out, mark)?;
+                Ok(Some(true))
+            }
+            Some(b'\\') => Ok(Some(self.scan_backslash(out, quoted))),
+            Some(b'$') => {
+                self.scan_dollar(out, quoted, mark, in_double)?;
+                Ok(Some(true))
+            }
+            Some(b'`') => {
+                self.scan_backtick(out, mark)?;
+                Ok(Some(true))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn scan_word(&mut self, in_cond: bool) -> Result<(SmallBytes, bool), Diagnostic> {
-        let mut out = Vec::new();
-        let mut quoted = false;
-        let mut has_glob = false;
-        let mut word_brace_depth: usize = 0;
+        let (mut out, mut quoted, mut has_glob, mut word_brace_depth) =
+            (Vec::new(), false, false, 0usize);
         let mark = self.mark_start();
 
         if self.starts_process_subst() {
-            let dir = self.bump_raw().expect("checked");
-            let lp = self.bump_raw().expect("checked");
-            out.push(dir);
-            out.push(lp);
+            out.push(self.bump_raw().expect("checked"));
+            out.push(self.bump_raw().expect("checked"));
             self.scan_balanced_parens_shell(&mut out, mark)?;
         }
 
         while let Some(b) = self.peek_raw() {
             if !in_cond && is_meta(b) {
                 if matches!(b, b'<' | b'>') && self.starts_process_subst() {
-                    let dir = self.bump_raw().expect("checked");
-                    let lp = self.bump_raw().expect("checked");
-                    out.push(dir);
-                    out.push(lp);
+                    out.push(self.bump_raw().expect("checked"));
+                    out.push(self.bump_raw().expect("checked"));
                     self.scan_balanced_parens_shell(&mut out, mark)?;
                     continue;
                 }
@@ -198,34 +225,19 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             if in_cond && matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 break;
             }
+            if b == b'=' && out.last() == Some(&b'=') && self.starts_process_subst() {
+                out.push(self.bump_raw().expect("="));
+                out.push(self.bump_raw().expect("("));
+                self.scan_balanced_parens_shell(&mut out, mark)?;
+                continue;
+            }
+            if self
+                .try_scan_shell_atom(&mut out, &mut quoted, mark, false, true, true)?
+                .is_some()
+            {
+                continue;
+            }
             match b {
-                b'=' if out.last() == Some(&b'=') && self.starts_process_subst() => {
-                    out.push(self.bump_raw().expect("="));
-                    out.push(self.bump_raw().expect("("));
-                    self.scan_balanced_parens_shell(&mut out, mark)?;
-                }
-                b'\'' => {
-                    quoted = true;
-                    self.scan_single_quoted(&mut out, mark)?;
-                }
-                b'"' => {
-                    quoted = true;
-                    self.scan_double_quoted(&mut out, mark)?;
-                }
-                b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    quoted = true;
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
-                }
-                b'$' => self.scan_dollar(&mut out, &mut quoted, mark, false)?,
-                b'`' => self.scan_backtick(&mut out, mark)?,
                 b'*' | b'?' => {
                     has_glob = true;
                     out.push(self.bump_raw().expect("checked"));
@@ -233,7 +245,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 b'[' => {
                     has_glob = true;
                     out.push(self.bump_raw().expect("checked"));
-                    self.scan_bracket_group(&mut out, mark)?;
+                    self.scan_bracket_group_inner(&mut out, mark, false)?;
                 }
                 _ => out.push(self.bump_raw().expect("checked")),
             }
@@ -241,12 +253,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         Ok((SmallBytes::from(out), quoted))
     }
 
-    /// Scans a shell word that begins with an already-peeked `(` (such as a Zsh glob group
-    /// `(#a1)foo(N)` or `(../)#bar` inside an array literal or `case` scrutinee).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Diagnostic`] on unterminated parens, quotes, or nested substitutions.
+    /// Scans a shell word that begins with an already-peeked `(`.
     pub(crate) fn scan_word_after_lparen(&mut self) -> Result<(SmallBytes, Span), Diagnostic> {
         let mark = self.mark_start();
         let mut out = vec![b'('];
@@ -266,29 +273,39 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         match self.peek_raw_n(1) {
             Some(b'\'') => {
                 *quoted = true;
-                self.scan_ansi_c_quoted(out, mark)
+                out.push(self.bump_raw().expect("$"));
+                self.scan_escaped_delim(out, mark, b'\'', "unterminated ANSI-C quoted string")
             }
             Some(b'{') => {
                 out.push(self.bump_raw().expect("$"));
                 out.push(self.bump_raw().expect("{"));
-                self.scan_balanced_braces(out, mark, in_double)
+                self.scan_balanced_delim(
+                    out,
+                    mark,
+                    b'{',
+                    b'}',
+                    in_double,
+                    !in_double,
+                    true,
+                    Some("unterminated '${...}' parameter expansion"),
+                )
             }
             Some(b'(') => {
                 let mut k = 2usize;
                 while self.peek_raw_n(k) == Some(b'\\') && self.peek_raw_n(k + 1) == Some(b'\n') {
                     k += 2;
                 }
-                if self.peek_raw_n(k) == Some(b'(') && self.is_double_paren_arith_ahead(k + 1) {
-                    out.push(self.bump_raw().expect("$"));
-                    out.push(self.bump_raw().expect("("));
+                let is_arith =
+                    self.peek_raw_n(k) == Some(b'(') && self.is_double_paren_arith_ahead(k + 1);
+                out.push(self.bump_raw().expect("$"));
+                out.push(self.bump_raw().expect("("));
+                if is_arith {
                     for _ in 0..(k - 2) {
                         self.bump_raw();
                     }
                     out.push(self.bump_raw().expect("("));
                     self.scan_arith_subst(out, mark)
                 } else {
-                    out.push(self.bump_raw().expect("$"));
-                    out.push(self.bump_raw().expect("("));
                     self.scan_balanced_parens_shell(out, mark)
                 }
             }
@@ -305,16 +322,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         mark: (usize, Option<Span>),
         in_double: bool,
     ) -> Result<(), Diagnostic> {
-        let mut p = 0usize;
-        let mut saw_hash = false;
+        let (mut p, mut saw_hash) = (0usize, false);
         while let Some(ch) = self.peek_raw_n(p) {
             match ch {
                 b'+' => p += 1,
                 b'=' | b'~' | b'^' => {
-                    p += 1;
-                    if self.peek_raw_n(p) == Some(ch) {
-                        p += 1;
-                    }
+                    p += 1 + usize::from(self.peek_raw_n(p + 1) == Some(ch));
                 }
                 b'#' => {
                     saw_hash = true;
@@ -336,7 +349,10 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 }
                 while self.peek_raw() == Some(b'[') && self.has_balanced_subscript_ahead(in_double)
                 {
-                    self.scan_unbraced_subscript(out, mark, in_double)?;
+                    out.push(self.bump_raw().expect("["));
+                    self.scan_balanced_delim(
+                        out, mark, b'[', b']', in_double, !in_double, !in_double, None,
+                    )?;
                 }
             }
             Some(b'*' | b'@') if saw_hash => {
@@ -353,10 +369,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         if self.peek_raw() != Some(b'[') {
             return false;
         }
-        let mut i = 1usize;
-        let mut depth = 1usize;
-        let mut paren_depth = 0usize;
-        let mut brace_depth = 0usize;
+        let (mut i, mut depth, mut paren_depth, mut brace_depth) = (1usize, 1usize, 0usize, 0usize);
         while let Some(b) = self.peek_raw_n(i) {
             if b == b'\\' {
                 i += 2;
@@ -414,49 +427,25 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         false
     }
 
-    fn scan_unbraced_subscript(
+    pub(super) fn scan_escaped_delim(
         &mut self,
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
-        in_double: bool,
+        delim: u8,
+        err_msg: &'static str,
     ) -> Result<(), Diagnostic> {
-        out.push(self.bump_raw().expect("["));
-        let mut depth = 1usize;
-        while let Some(b) = self.peek_raw() {
-            match b {
-                b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
+        out.push(self.bump_raw().expect("opening delim"));
+        while let Some(b) = self.bump_raw() {
+            out.push(b);
+            if b == b'\\' {
+                if let Some(esc) = self.bump_raw() {
+                    out.push(esc);
                 }
-                b'\'' if !in_double => self.scan_single_quoted(out, mark)?,
-                b'"' if !in_double => self.scan_double_quoted(out, mark)?,
-                b'$' => {
-                    let mut dummy = false;
-                    self.scan_dollar(out, &mut dummy, mark, in_double)?;
-                }
-                b'`' => self.scan_backtick(out, mark)?,
-                b'[' => {
-                    depth += 1;
-                    out.push(self.bump_raw().expect("["));
-                }
-                b']' => {
-                    depth -= 1;
-                    out.push(self.bump_raw().expect("]"));
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                _ => out.push(self.bump_raw().expect("checked")),
+            } else if b == delim {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(Diagnostic::new(self.finish_span(mark), err_msg))
     }
 
     pub(super) fn scan_backtick(
@@ -464,68 +453,55 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
     ) -> Result<(), Diagnostic> {
-        out.push(self.bump_raw().expect("`"));
-        while let Some(b) = self.bump_raw() {
-            out.push(b);
-            if b == b'\\' {
-                if let Some(esc) = self.bump_raw() {
-                    out.push(esc);
-                }
-            } else if b == b'`' {
-                return Ok(());
-            }
-        }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
+        self.scan_escaped_delim(
+            out,
+            mark,
+            b'`',
             "unterminated backtick command substitution",
-        ))
+        )
     }
 
-    fn scan_balanced_braces(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared balanced-delimiter scanner parameterizes quoting and error handling"
+    )]
+    fn scan_balanced_delim(
         &mut self,
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
+        open: u8,
+        close: u8,
         in_double: bool,
+        allow_single: bool,
+        allow_double: bool,
+        unterminated_err: Option<&'static str>,
     ) -> Result<(), Diagnostic> {
         let mut depth: usize = 1;
+        let mut dummy = false;
         while let Some(b) = self.peek_raw() {
-            match b {
-                b'\'' if !in_double => self.scan_single_quoted(out, mark)?,
-                b'"' => self.scan_double_quoted(out, mark)?,
-                b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
+            if self
+                .try_scan_shell_atom(out, &mut dummy, mark, in_double, allow_single, allow_double)?
+                .is_some()
+            {
+                continue;
+            }
+            if b == open && (!in_double || open != b'{') {
+                depth += 1;
+                out.push(self.bump_raw().expect("open"));
+            } else if b == close {
+                depth -= 1;
+                out.push(self.bump_raw().expect("close"));
+                if depth == 0 {
+                    return Ok(());
                 }
-                b'$' => {
-                    let mut dummy = false;
-                    self.scan_dollar(out, &mut dummy, mark, in_double)?;
-                }
-                b'`' => self.scan_backtick(out, mark)?,
-                b'{' if !in_double => {
-                    depth += 1;
-                    out.push(self.bump_raw().expect("{"));
-                }
-                b'}' => {
-                    depth -= 1;
-                    out.push(self.bump_raw().expect("}"));
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                _ => out.push(self.bump_raw().expect("checked")),
+            } else {
+                out.push(self.bump_raw().expect("checked"));
             }
         }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
-            "unterminated '${...}' parameter expansion",
-        ))
+        match unterminated_err {
+            Some(msg) => Err(Diagnostic::new(self.finish_span(mark), msg)),
+            None => Ok(()),
+        }
     }
 
     fn scan_balanced_parens(
@@ -533,27 +509,15 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
     ) -> Result<(), Diagnostic> {
-        let mut depth: usize = 1;
+        let (mut depth, mut dummy) = (1usize, false);
         while let Some(b) = self.peek_raw() {
+            if self
+                .try_scan_shell_atom(out, &mut dummy, mark, false, true, true)?
+                .is_some()
+            {
+                continue;
+            }
             match b {
-                b'\'' => self.scan_single_quoted(out, mark)?,
-                b'"' => self.scan_double_quoted(out, mark)?,
-                b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
-                }
-                b'$' => {
-                    let mut dummy = false;
-                    self.scan_dollar(out, &mut dummy, mark, false)?;
-                }
-                b'`' => self.scan_backtick(out, mark)?,
                 b'#' if self.view.options.interactive_comments
                     && out
                         .last()
@@ -591,21 +555,13 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
     ) -> Result<(), Diagnostic> {
-        let mut depth: usize = 0;
+        let (mut depth, mut dummy) = (0usize, false);
         while let Some(b) = self.peek_raw() {
             match b {
                 b'\'' => self.scan_single_quoted(out, mark)?,
                 b'"' => self.scan_double_quoted(out, mark)?,
                 b'\\' => {
-                    self.bump_raw();
-                    if self.peek_raw() == Some(b'\n') {
-                        self.bump_raw();
-                        continue;
-                    }
-                    out.push(b'\\');
-                    if let Some(esc) = self.bump_raw() {
-                        out.push(esc);
-                    }
+                    self.scan_backslash(out, &mut dummy);
                 }
                 b'(' => {
                     depth += 1;
@@ -629,17 +585,23 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         ))
     }
 
-    fn scan_bracket_group(
+    pub(super) fn scan_bracket_group_inner(
         &mut self,
         out: &mut Vec<u8>,
         mark: (usize, Option<Span>),
+        is_cond: bool,
     ) -> Result<(), Diagnostic> {
         let mut first = true;
-        let has_close_before_ws = self.has_bracket_close_before_ws();
+        let has_close_before_ws = is_cond || self.has_bracket_close_before_ws();
+        let mut dummy = false;
         while let Some(b) = self.peek_raw() {
-            if matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|')
-                || (!has_close_before_ws && matches!(b, b'<' | b'>'))
-            {
+            let stop = if is_cond {
+                matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+            } else {
+                matches!(b, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|')
+                    || (!has_close_before_ws && matches!(b, b'<' | b'>'))
+            };
+            if stop {
                 break;
             }
             if b == b'\\' {
@@ -650,24 +612,12 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 first = false;
                 continue;
             }
-            if b == b'\'' {
-                self.scan_single_quoted(out, mark)?;
-                first = false;
-                continue;
-            }
-            if b == b'"' {
-                self.scan_double_quoted(out, mark)?;
-                first = false;
-                continue;
-            }
-            if b == b'$' {
-                let mut dummy = false;
-                self.scan_dollar(out, &mut dummy, mark, false)?;
-                first = false;
-                continue;
-            }
-            if b == b'`' {
-                self.scan_backtick(out, mark)?;
+            if (!is_cond || b != b'`')
+                && matches!(b, b'\'' | b'"' | b'$' | b'`')
+                && self
+                    .try_scan_shell_atom(out, &mut dummy, mark, false, true, true)?
+                    .is_some()
+            {
                 first = false;
                 continue;
             }

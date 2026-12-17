@@ -4,10 +4,7 @@ use osh_hir::{Subscript, WordId, ZshModifier, ZshParamFlag};
 use smallvec::SmallVec;
 
 use crate::arith::parse_arith_expr;
-use crate::word::{
-    WordCtx, find_arith_end, find_matching_brace, find_matching_paren_shell, parse_backtick_part,
-    parse_dollar_part, skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
-};
+use crate::word::{WordCtx, parse_backtick_part, parse_dollar_part, try_skip_shell_atom};
 
 /// Finds the closing `)` of a Zsh parameter-expansion flag group `(...)`,
 /// respecting delimited arguments such as `(s:):)`, `(j:,:)`, and `(l:11:: :)`.
@@ -24,13 +21,13 @@ pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
         i += 1;
         match b {
             b's' | b'j' | b'I' | b'g' | b'Z' => {
-                skip_flag_delim_arg(body, &mut i)?;
+                scan_flag_delim_arg(body, &mut i)?;
             }
             b'l' | b'r' => {
-                let delim = skip_flag_delim_arg(body, &mut i)?;
+                let (delim, _) = scan_flag_delim_arg(body, &mut i)?;
                 for _ in 0..2 {
                     if body.get(i) == Some(&delim) {
-                        skip_flag_delim_arg(body, &mut i)?;
+                        scan_flag_delim_arg(body, &mut i)?;
                     } else {
                         break;
                     }
@@ -40,25 +37,6 @@ pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn skip_flag_delim_arg(raw: &[u8], pos: &mut usize) -> Option<u8> {
-    let &open = raw.get(*pos)?;
-    *pos += 1;
-    let close = matching_delim(open);
-    while *pos < raw.len() && raw[*pos] != close {
-        if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
-            *pos += 2;
-        } else {
-            *pos += 1;
-        }
-    }
-    if *pos < raw.len() && raw[*pos] == close {
-        *pos += 1;
-        Some(open)
-    } else {
-        None
-    }
 }
 
 fn matching_delim(open: u8) -> u8 {
@@ -71,12 +49,55 @@ fn matching_delim(open: u8) -> u8 {
     }
 }
 
+fn scan_escaped_until<'a>(raw: &'a [u8], pos: &mut usize, close: u8) -> &'a [u8] {
+    let start = *pos;
+    while *pos < raw.len() && raw[*pos] != close {
+        *pos += if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
+            2
+        } else {
+            1
+        };
+    }
+    &raw[start..*pos]
+}
+
+fn scan_flag_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
+    let &open = raw.get(*pos)?;
+    *pos += 1;
+    let close = matching_delim(open);
+    let slice = scan_escaped_until(raw, pos, close);
+    (raw.get(*pos) == Some(&close)).then(|| {
+        *pos += 1;
+        (open, slice)
+    })
+}
+
+fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
+    let Some(&open) = raw.get(*pos) else {
+        return SmallBytes::empty();
+    };
+    *pos += 1;
+    let close = matching_delim(open);
+    let slice = scan_escaped_until(raw, pos, close);
+    if raw.get(*pos) == Some(&close) {
+        *pos += 1;
+    }
+    SmallBytes::from_slice(slice)
+}
+
 pub(crate) fn parse_zsh_flags(
     raw: &[u8],
     full_body: &[u8],
     raw_offset_in_body: usize,
     out: &mut SmallVec<[ZshParamFlag; 2]>,
 ) -> Result<(), SmallBytes> {
+    let flag_err = |offset: usize| {
+        SmallBytes::from(format!(
+            "error in flags near position {} in '${{{}}}'",
+            3 + raw_offset_in_body + offset,
+            String::from_utf8_lossy(full_body)
+        ))
+    };
     let mut i = 0usize;
     while i < raw.len() {
         let flag_start = i;
@@ -84,42 +105,18 @@ pub(crate) fn parse_zsh_flags(
         i += 1;
         match b {
             b'f' => out.push(ZshParamFlag::SplitLines),
-            b's' => {
-                let arg = read_flag_arg(raw, &mut i);
-                out.push(ZshParamFlag::SplitOn(arg));
-            }
-            b'j' => {
-                let arg = read_flag_arg(raw, &mut i);
-                out.push(ZshParamFlag::JoinWith(arg));
-            }
+            b's' => out.push(ZshParamFlag::SplitOn(read_flag_arg(raw, &mut i))),
+            b'j' => out.push(ZshParamFlag::JoinWith(read_flag_arg(raw, &mut i))),
             b'Z' => {
-                let Some(&open) = raw.get(i) else {
-                    let pos = 3 + raw_offset_in_body + flag_start;
-                    return Err(SmallBytes::from(format!(
-                        "error in flags near position {pos} in '${{{}}}'",
-                        String::from_utf8_lossy(full_body)
-                    )));
-                };
                 let arg_start = i + 1;
-                let arg = read_flag_arg(raw, &mut i);
-                let close = matching_delim(open);
-                if i == arg_start || raw.get(i.saturating_sub(1)) != Some(&close) {
-                    let pos = 3 + raw_offset_in_body + flag_start;
-                    return Err(SmallBytes::from(format!(
-                        "error in flags near position {pos} in '${{{}}}'",
-                        String::from_utf8_lossy(full_body)
-                    )));
-                }
-                for (offset, &ch) in arg.as_bytes().iter().enumerate() {
+                let (_, slice) =
+                    scan_flag_delim_arg(raw, &mut i).ok_or_else(|| flag_err(flag_start))?;
+                for (offset, &ch) in slice.iter().enumerate() {
                     if !matches!(ch, b'c' | b'C' | b'n') {
-                        let pos = 3 + raw_offset_in_body + arg_start + offset;
-                        return Err(SmallBytes::from(format!(
-                            "error in flags near position {pos} in '${{{}}}'",
-                            String::from_utf8_lossy(full_body)
-                        )));
+                        return Err(flag_err(arg_start + offset));
                     }
                 }
-                out.push(ZshParamFlag::SplitWordsZ(arg));
+                out.push(ZshParamFlag::SplitWordsZ(SmallBytes::from_slice(slice)));
             }
             b'I' | b'g' => {
                 let _ = read_flag_arg(raw, &mut i);
@@ -157,45 +154,25 @@ pub(crate) fn parse_zsh_flags(
                 while i < raw.len() && matches!(raw[i], b'q' | b'-' | b'+') {
                     i += 1;
                 }
-                if i - start == 1 {
-                    out.push(ZshParamFlag::Quote);
+                out.push(if i - start == 1 {
+                    ZshParamFlag::Quote
                 } else {
-                    out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&raw[start..i])));
-                }
+                    ZshParamFlag::Raw(SmallBytes::from_slice(&raw[start..i]))
+                });
             }
             b'%' => {
-                if raw.get(i) == Some(&b'%') {
+                let s: &[u8] = if raw.get(i) == Some(&b'%') {
                     i += 1;
-                    out.push(ZshParamFlag::Raw(SmallBytes::from_slice(b"%%")));
+                    b"%%"
                 } else {
-                    out.push(ZshParamFlag::Raw(SmallBytes::from_slice(b"%")));
-                }
+                    b"%"
+                };
+                out.push(ZshParamFlag::Raw(SmallBytes::from_slice(s)));
             }
             other => out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&[other]))),
         }
     }
     Ok(())
-}
-
-fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
-    let Some(&open) = raw.get(*pos) else {
-        return SmallBytes::empty();
-    };
-    *pos += 1;
-    let close = matching_delim(open);
-    let start = *pos;
-    while *pos < raw.len() && raw[*pos] != close {
-        if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
-            *pos += 2;
-        } else {
-            *pos += 1;
-        }
-    }
-    let arg = SmallBytes::from_slice(&raw[start..*pos]);
-    if *pos < raw.len() && raw[*pos] == close {
-        *pos += 1;
-    }
-    arg
 }
 
 pub(crate) fn parse_subscript(
@@ -209,15 +186,12 @@ pub(crate) fn parse_subscript(
     if raw == b"*" {
         return Ok(Subscript::Star);
     }
-    // Zsh subscript flags `[(r)...]`, `[(I)...]`, `[(i)...]`, `[(w)...]`, `[(b:pos:I)...]`
     if raw.starts_with(b"(") {
         let word = parse_subscript_word(raw, span, ctx)?;
-        let word_id = ctx.unit.alloc_word(word, span);
-        return Ok(Subscript::Key(word_id));
+        return Ok(Subscript::Key(ctx.unit.alloc_word(word, span)));
     }
     if let Some(comma) = find_top_level_comma(raw) {
-        let lhs = &raw[..comma];
-        let rhs = &raw[comma + 1..];
+        let (lhs, rhs) = (&raw[..comma], &raw[comma + 1..]);
         let word = parse_subscript_word(raw, span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         if let Ok(start) = parse_arith_expr(lhs, span, ctx) {
@@ -245,13 +219,23 @@ pub(crate) fn parse_subscript(
     }
     let word = parse_subscript_word(raw, span, ctx)?;
     let word_id = ctx.unit.alloc_word(word, span);
-    if let Ok(arith_id) = parse_arith_expr(raw, span, ctx) {
-        return Ok(Subscript::IndexOrKey {
-            arith: arith_id,
+    Ok(if let Ok(arith) = parse_arith_expr(raw, span, ctx) {
+        Subscript::IndexOrKey {
+            arith,
             key: word_id,
+        }
+    } else {
+        Subscript::Key(word_id)
+    })
+}
+
+fn flush_lit(parts: &mut SmallVec<[osh_hir::WordPart; 4]>, lit: &mut Vec<u8>, quoted: bool) {
+    if !lit.is_empty() {
+        parts.push(osh_hir::WordPart::Literal {
+            bytes: SmallBytes::from(std::mem::take(lit)),
+            quoted,
         });
     }
-    Ok(Subscript::Key(word_id))
 }
 
 /// Parses a Zsh subscript `[...]` word: preserves single/double quotes literally,
@@ -261,16 +245,13 @@ pub(crate) fn parse_subscript_word(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<osh_hir::WordExpr, Diagnostic> {
-    let mut parts: SmallVec<[osh_hir::WordPart; 4]> = SmallVec::new();
-    let mut lit_buf = Vec::new();
-    let mut pos = 0usize;
-
+    let (mut parts, mut lit_buf, mut pos) = (SmallVec::new(), Vec::new(), 0usize);
     while pos < raw.len() {
         match raw[pos] {
-            b'\\' => {
-                if let Some(&next) = raw.get(pos + 1)
-                    && matches!(
-                        next,
+            b'\\'
+                if raw.get(pos + 1).is_some_and(|&n| {
+                    matches!(
+                        n,
                         b'\\'
                             | b'$'
                             | b'`'
@@ -285,41 +266,23 @@ pub(crate) fn parse_subscript_word(
                             | b'^'
                             | b'#'
                     )
-                {
-                    if !lit_buf.is_empty() {
-                        parts.push(osh_hir::WordPart::Literal {
-                            bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
-                            quoted: false,
-                        });
-                    }
-                    parts.push(osh_hir::WordPart::Literal {
-                        bytes: SmallBytes::from_slice(&[next]),
-                        quoted: true,
-                    });
-                    pos += 2;
-                    continue;
-                }
-                lit_buf.push(b'\\');
-                pos += 1;
+                }) =>
+            {
+                flush_lit(&mut parts, &mut lit_buf, false);
+                parts.push(osh_hir::WordPart::Literal {
+                    bytes: SmallBytes::from_slice(&[raw[pos + 1]]),
+                    quoted: true,
+                });
+                pos += 2;
             }
             b'$' => {
-                if !lit_buf.is_empty() {
-                    parts.push(osh_hir::WordPart::Literal {
-                        bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
-                        quoted: false,
-                    });
-                }
+                flush_lit(&mut parts, &mut lit_buf, false);
                 let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
             b'`' => {
-                if !lit_buf.is_empty() {
-                    parts.push(osh_hir::WordPart::Literal {
-                        bytes: SmallBytes::from(std::mem::take(&mut lit_buf)),
-                        quoted: false,
-                    });
-                }
+                flush_lit(&mut parts, &mut lit_buf, false);
                 let (part, next) = parse_backtick_part(raw, pos, true, span, ctx)?;
                 parts.push(part);
                 pos = next;
@@ -330,12 +293,7 @@ pub(crate) fn parse_subscript_word(
             }
         }
     }
-    if !lit_buf.is_empty() {
-        parts.push(osh_hir::WordPart::Literal {
-            bytes: SmallBytes::from(lit_buf),
-            quoted: false,
-        });
-    }
+    flush_lit(&mut parts, &mut lit_buf, false);
     Ok(osh_hir::WordExpr {
         parts,
         concat_override: None,
@@ -347,50 +305,34 @@ fn is_plain_decimal_or_ident(raw: &[u8]) -> bool {
         return false;
     };
     if first.is_ascii_digit() {
-        return (raw.len() == 1 || first != b'0') && raw.iter().all(u8::is_ascii_digit);
+        (raw.len() == 1 || first != b'0') && raw.iter().all(u8::is_ascii_digit)
+    } else {
+        (first.is_ascii_alphabetic() || first == b'_')
+            && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
     }
-    (first.is_ascii_alphabetic() || first == b'_')
-        && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub(crate) fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {
     if bytes.get(open) != Some(&b'[') {
         return None;
     }
-    let mut depth = 0usize;
-    let mut i = open;
+    let (mut depth, mut i) = (0usize, open);
     while i < bytes.len() {
+        if let Some(res) = try_skip_shell_atom(bytes, i, false, true) {
+            i = res.ok()?;
+            continue;
+        }
         match bytes[i] {
-            b'\\' => i += 2,
-            b'\'' => i = skip_single_quoted(bytes, i)?,
-            b'"' => i = skip_double_quoted(bytes, i)?,
-            b'`' => i = skip_backtick(bytes, i)?,
-            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = skip_ansi_c_quoted(bytes, i)?;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                i = find_matching_brace(bytes, i + 1)? + 1;
-            }
-            b'$' if bytes.get(i + 1) == Some(&b'(') => {
-                if bytes.get(i + 2) == Some(&b'(') {
-                    i = find_arith_end(bytes, i + 3)? + 2;
-                } else {
-                    i = find_matching_paren_shell(bytes, i + 1)? + 1;
-                }
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
+            b'[' => depth += 1,
             b']' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
                 }
-                i += 1;
             }
-            _ => i += 1,
+            _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -407,7 +349,6 @@ pub(crate) fn is_history_modifier_start(rest: &[u8]) -> bool {
                     | b'A'
                     | b'P'
                     | b'c'
-                    | b'p'
                     | b'l'
                     | b'u'
                     | b'q'
@@ -469,6 +410,24 @@ pub(crate) fn parse_unbraced_modifiers(
     Ok(pos)
 }
 
+fn read_opt_count(rest: &[u8], i: &mut usize, allow: bool) -> Option<u32> {
+    if !allow {
+        return None;
+    }
+    let start = *i;
+    while rest.get(*i).is_some_and(u8::is_ascii_digit) {
+        *i += 1;
+    }
+    (*i > start)
+        .then(|| {
+            std::str::from_utf8(&rest[start..*i])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+        .flatten()
+}
+
 fn parse_single_modifier(
     rest: &[u8],
     i: &mut usize,
@@ -481,40 +440,12 @@ fn parse_single_modifier(
     };
     *i += 1;
     match m {
-        b'h' => {
-            if allow_count {
-                let start = *i;
-                while rest.get(*i).is_some_and(u8::is_ascii_digit) {
-                    *i += 1;
-                }
-                if *i > start
-                    && let Ok(n) = std::str::from_utf8(&rest[start..*i])
-                        .unwrap_or("0")
-                        .parse::<u32>()
-                    && n > 0
-                {
-                    return Ok(Some(ZshModifier::HeadCount(n)));
-                }
-            }
-            Ok(Some(ZshModifier::Head))
-        }
-        b't' => {
-            if allow_count {
-                let start = *i;
-                while rest.get(*i).is_some_and(u8::is_ascii_digit) {
-                    *i += 1;
-                }
-                if *i > start
-                    && let Ok(n) = std::str::from_utf8(&rest[start..*i])
-                        .unwrap_or("0")
-                        .parse::<u32>()
-                    && n > 0
-                {
-                    return Ok(Some(ZshModifier::TailCount(n)));
-                }
-            }
-            Ok(Some(ZshModifier::Tail))
-        }
+        b'h' => Ok(Some(
+            read_opt_count(rest, i, allow_count).map_or(ZshModifier::Head, ZshModifier::HeadCount),
+        )),
+        b't' => Ok(Some(
+            read_opt_count(rest, i, allow_count).map_or(ZshModifier::Tail, ZshModifier::TailCount),
+        )),
         b'r' => Ok(Some(ZshModifier::Root)),
         b'e' => Ok(Some(ZshModifier::Extension)),
         b'a' => Ok(Some(ZshModifier::Absolute)),
@@ -524,7 +455,7 @@ fn parse_single_modifier(
         b'l' => Ok(Some(ZshModifier::Lower)),
         b'q' => Ok(Some(ZshModifier::Quote)),
         b'Q' => Ok(Some(ZshModifier::Unquote)),
-        b'c' | b'p' | b'&' => Ok(None),
+        b'c' | b'&' => Ok(None),
         b'w' | b'W' => {
             let sep = (m == b'W' && *i < rest.len()).then(|| read_flag_arg(rest, i));
             if *i < rest.len() && rest[*i] != b':' {
@@ -537,27 +468,18 @@ fn parse_single_modifier(
                 Ok(None)
             }
         }
-        b'f' => {
+        b'f' | b'F' => {
+            let max = (m == b'F').then(|| {
+                let arg = read_flag_arg(rest, i);
+                std::str::from_utf8(arg.as_bytes())
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0)
+            });
             if *i < rest.len() && rest[*i] != b':' {
                 let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
                 Ok(inner.map(|m| ZshModifier::Repeat {
-                    max: None,
-                    inner: Box::new(m),
-                }))
-            } else {
-                Ok(None)
-            }
-        }
-        b'F' => {
-            let arg = read_flag_arg(rest, i);
-            let max = std::str::from_utf8(arg.as_bytes())
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            if *i < rest.len() && rest[*i] != b':' {
-                let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
-                Ok(inner.map(|m| ZshModifier::Repeat {
-                    max: Some(max),
+                    max,
                     inner: Box::new(m),
                 }))
             } else {
@@ -591,63 +513,32 @@ fn parse_subst_modifier(
         return Err(Diagnostic::new(span, "missing delimiter after ':s'"));
     };
     *pos += 1;
-    let pat_start = *pos;
-    while *pos < rest.len() && rest[*pos] != delim {
-        if rest[*pos] == b'\\' && *pos + 1 < rest.len() {
-            *pos += 2;
-        } else {
-            *pos += 1;
-        }
-    }
-    let pat_slice = &rest[pat_start..*pos];
+    let pat_slice = scan_escaped_until(rest, pos, delim);
     if *pos < rest.len() {
         *pos += 1;
     }
-    let rep_start = *pos;
-    while *pos < rest.len() && rest[*pos] != delim {
-        if rest[*pos] == b'\\' && *pos + 1 < rest.len() {
-            *pos += 2;
-        } else {
-            *pos += 1;
-        }
-    }
-    let rep_slice = &rest[rep_start..*pos];
-    if *pos < rest.len() && rest[*pos] == delim {
+    let rep_slice = scan_escaped_until(rest, pos, delim);
+    if rest.get(*pos) == Some(&delim) {
         *pos += 1;
     }
-    let pat_unesc = unescape_subst_lhs(pat_slice, delim);
-    let rep_unesc = prepare_subst_rhs(rep_slice, delim);
-    let pattern = alloc_subst_word(&pat_unesc, span, ctx)?;
-    let replacement = alloc_subst_word(&rep_unesc, span, ctx)?;
+    let pat_unesc = unescape_subst(pat_slice, delim, true);
+    let rep_unesc = unescape_subst(rep_slice, delim, false);
     Ok(ZshModifier::Substitute {
-        pattern,
-        replacement,
+        pattern: alloc_subst_word(&pat_unesc, span, ctx)?,
+        replacement: alloc_subst_word(&rep_unesc, span, ctx)?,
         global,
     })
 }
 
-fn unescape_subst_lhs(raw: &[u8], delim: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
+fn unescape_subst(raw: &[u8], delim: u8, unescape_backslash: bool) -> Vec<u8> {
+    let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0usize);
     while i < raw.len() {
-        if raw[i] == b'\\' && i + 1 < raw.len() && (raw[i + 1] == delim || raw[i + 1] == b'\\') {
+        if raw[i] == b'\\'
+            && i + 1 < raw.len()
+            && ((raw[i + 1] == delim && (unescape_backslash || delim != b'\\'))
+                || (unescape_backslash && raw[i + 1] == b'\\'))
+        {
             out.push(raw[i + 1]);
-            i += 2;
-        } else {
-            out.push(raw[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn prepare_subst_rhs(raw: &[u8], delim: u8) -> Vec<u8> {
-    // Preserve `\\` and `\&` for modifiers.rs RHS ampersand substitution, unescaping only `\<delim>`.
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == delim && delim != b'\\' {
-            out.push(delim);
             i += 2;
         } else {
             out.push(raw[i]);
@@ -662,18 +553,10 @@ fn alloc_subst_word(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordId, Diagnostic> {
-    // Expand only `$` and backticks inside `:s` LHS/RHS while keeping backslashes literal.
-    let mut parts: SmallVec<[osh_hir::WordPart; 4]> = SmallVec::new();
-    let mut lit = Vec::new();
-    let mut i = 0usize;
+    let (mut parts, mut lit, mut i) = (SmallVec::new(), Vec::new(), 0usize);
     while i < raw.len() {
         if raw[i] == b'$' {
-            if !lit.is_empty() {
-                parts.push(osh_hir::WordPart::Literal {
-                    bytes: SmallBytes::from(std::mem::take(&mut lit)),
-                    quoted: true,
-                });
-            }
+            flush_lit(&mut parts, &mut lit, true);
             let (part, next) = parse_dollar_part(raw, i, true, span, ctx)?;
             parts.push(part);
             i = next;
@@ -682,12 +565,7 @@ fn alloc_subst_word(
             i += 1;
         }
     }
-    if !lit.is_empty() {
-        parts.push(osh_hir::WordPart::Literal {
-            bytes: SmallBytes::from(lit),
-            quoted: true,
-        });
-    }
+    flush_lit(&mut parts, &mut lit, true);
     Ok(ctx.unit.alloc_word(
         osh_hir::WordExpr {
             parts,
@@ -698,28 +576,21 @@ fn alloc_subst_word(
 }
 
 fn find_top_level_comma(bytes: &[u8]) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = 0usize;
+    let (mut depth, mut i) = (0usize, 0usize);
     while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'\'' => i = skip_single_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'"' => i = skip_double_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'`' => i = skip_backtick(bytes, i).unwrap_or(bytes.len()),
-            b'$' if bytes.get(i + 1) == Some(&b'\'') => {
-                i = skip_ansi_c_quoted(bytes, i).unwrap_or(bytes.len());
-            }
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b',' if depth == 0 => return Some(i),
-            _ => i += 1,
+        if (bytes[i] != b'$' || bytes.get(i + 1) == Some(&b'\''))
+            && let Some(res) = try_skip_shell_atom(bytes, i, false, false)
+        {
+            i = res.unwrap_or(bytes.len());
+            continue;
         }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
     }
     None
 }

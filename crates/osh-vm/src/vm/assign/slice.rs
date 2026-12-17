@@ -40,30 +40,6 @@ impl SubscriptRhs {
         }
     }
 
-    pub(super) fn to_scalar(&self) -> SmallBytes {
-        match self {
-            Self::Scalar(s) => s.clone(),
-            Self::Array(elems) => {
-                let mut iter = elems.iter();
-                let Some(first) = iter.next() else {
-                    return SmallBytes::empty();
-                };
-                let Some(second) = iter.next() else {
-                    return first.clone();
-                };
-                let mut out = Vec::with_capacity(first.len() + second.len() + 1);
-                out.extend_from_slice(first.as_bytes());
-                out.push(b' ');
-                out.extend_from_slice(second.as_bytes());
-                for item in iter {
-                    out.push(b' ');
-                    out.extend_from_slice(item.as_bytes());
-                }
-                SmallBytes::from(out)
-            }
-        }
-    }
-
     pub(super) fn strip_nuls(self) -> Self {
         match self {
             Self::Scalar(s) => Self::Scalar(osh_state::strip_nul_bytes(s)),
@@ -142,28 +118,14 @@ pub(super) fn apply_dense_subscript_plan(
         DenseSubscriptPlan::Slice { start, end } => {
             let len = elems.len();
             if append {
-                let end_idx = end.unwrap_or(if base == ArrayBase::OneBased {
-                    len as i64
-                } else {
-                    (len as i64) - 1
-                });
+                let end_idx = end.unwrap_or_else(|| default_end_idx(len, base));
                 match rhs {
                     SubscriptRhs::Array(rhs_elems) => {
-                        let insert_pos = resolve_after_pos(end_idx, len, base);
-                        if insert_pos > elems.len() {
-                            elems.resize(insert_pos, SmallBytes::empty());
-                        }
-                        elems.splice(insert_pos..insert_pos, rhs_elems);
+                        insert_array_after(elems, end_idx, len, base, rhs_elems);
                     }
                     SubscriptRhs::Scalar(rhs_scalar) => {
-                        let target = resolve_elem_pos_clamped(end_idx, len, base);
-                        if let Some(pos) = target {
-                            if pos >= elems.len() {
-                                elems.resize(pos + 1, SmallBytes::empty());
-                            }
-                            let mut buf = elems[pos].as_bytes().to_vec();
-                            buf.extend_from_slice(rhs_scalar.as_bytes());
-                            elems[pos] = SmallBytes::from(buf);
+                        if let Some(pos) = resolve_elem_pos_clamped(end_idx, len, base) {
+                            append_scalar_at(elems, pos, &rhs_scalar);
                         } else {
                             elems.push(rhs_scalar);
                         }
@@ -176,10 +138,7 @@ pub(super) fn apply_dense_subscript_plan(
                 elems.resize(sp_unclamped, SmallBytes::empty());
             }
             let cur_len = elems.len();
-            let ep = match end {
-                Some(e) => resolve_slice_end(e, len, base).min(cur_len),
-                None => cur_len,
-            };
+            let ep = end.map_or(cur_len, |e| resolve_slice_end(e, len, base).min(cur_len));
             let lo = sp_unclamped.min(cur_len);
             let hi = ep.max(lo).min(cur_len);
             let replacement = match rhs {
@@ -193,50 +152,36 @@ pub(super) fn apply_dense_subscript_plan(
             if append {
                 match rhs {
                     SubscriptRhs::Array(rhs_elems) => {
-                        let insert_pos = resolve_after_pos(idx, len, base);
-                        if insert_pos > elems.len() {
-                            elems.resize(insert_pos, SmallBytes::empty());
-                        }
-                        elems.splice(insert_pos..insert_pos, rhs_elems);
+                        insert_array_after(elems, idx, len, base, rhs_elems);
                     }
                     SubscriptRhs::Scalar(rhs_scalar) => {
-                        if idx < 0
-                            && usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX) > len
-                        {
+                        if is_neg_oob(idx, len) {
                             elems.insert(0, rhs_scalar);
-                            return;
+                        } else {
+                            let pos = resolve_single_pos(idx, len, base);
+                            append_scalar_at(elems, pos, &rhs_scalar);
                         }
-                        let pos = resolve_single_pos(idx, len, base);
-                        if pos >= elems.len() {
-                            elems.resize(pos + 1, SmallBytes::empty());
-                        }
-                        let mut buf = elems[pos].as_bytes().to_vec();
-                        buf.extend_from_slice(rhs_scalar.as_bytes());
-                        elems[pos] = SmallBytes::from(buf);
                     }
                 }
                 return;
             }
-            if idx < 0 && usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX) > len {
+            if is_neg_oob(idx, len) {
                 match rhs {
                     SubscriptRhs::Array(rhs_elems) => {
                         elems.splice(0..0, rhs_elems);
                     }
-                    SubscriptRhs::Scalar(rhs_scalar) => {
-                        elems.insert(0, rhs_scalar);
-                    }
+                    SubscriptRhs::Scalar(rhs_scalar) => elems.insert(0, rhs_scalar),
                 }
                 return;
             }
             let pos = resolve_single_pos(idx, len, base);
             match rhs {
+                SubscriptRhs::Array(rhs_elems) if pos < len => {
+                    elems.splice(pos..pos + 1, rhs_elems);
+                }
                 SubscriptRhs::Array(rhs_elems) => {
-                    if pos < len {
-                        elems.splice(pos..pos + 1, rhs_elems);
-                    } else {
-                        elems.resize(pos, SmallBytes::empty());
-                        elems.extend(rhs_elems);
-                    }
+                    elems.resize(pos, SmallBytes::empty());
+                    elems.extend(rhs_elems);
                 }
                 SubscriptRhs::Scalar(rhs_scalar) => {
                     if pos >= elems.len() {
@@ -249,24 +194,63 @@ pub(super) fn apply_dense_subscript_plan(
     }
 }
 
+pub(super) fn concat_bytes(a: &[u8], b: &[u8]) -> SmallBytes {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    SmallBytes::from(out)
+}
+
+fn splice_bytes(raw: &[u8], lo: usize, hi: usize, rhs: &[u8]) -> SmallBytes {
+    let mut out = Vec::with_capacity(raw.len() + rhs.len());
+    out.extend_from_slice(&raw[..lo]);
+    out.extend_from_slice(rhs);
+    out.extend_from_slice(&raw[hi..]);
+    SmallBytes::from(out)
+}
+
+#[inline]
+fn is_neg_oob(idx: i64, len: usize) -> bool {
+    idx < 0 && usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX) > len
+}
+
+#[inline]
+fn default_end_idx(len: usize, base: ArrayBase) -> i64 {
+    if base == ArrayBase::OneBased {
+        len as i64
+    } else {
+        (len as i64) - 1
+    }
+}
+
+fn insert_array_after(
+    elems: &mut Vec<SmallBytes>,
+    idx: i64,
+    len: usize,
+    base: ArrayBase,
+    rhs_elems: Vec<SmallBytes>,
+) {
+    let insert_pos = resolve_slice_end(idx, len, base);
+    if insert_pos > elems.len() {
+        elems.resize(insert_pos, SmallBytes::empty());
+    }
+    elems.splice(insert_pos..insert_pos, rhs_elems);
+}
+
+fn append_scalar_at(elems: &mut Vec<SmallBytes>, pos: usize, rhs: &SmallBytes) {
+    if pos >= elems.len() {
+        elems.resize(pos + 1, SmallBytes::empty());
+    }
+    elems[pos] = concat_bytes(elems[pos].as_bytes(), rhs.as_bytes());
+}
+
 fn resolve_single_pos(idx: i64, len: usize, base: ArrayBase) -> usize {
-    match base {
-        ArrayBase::OneBased => {
-            if idx < 0 {
-                len - (idx.unsigned_abs() as usize)
-            } else if idx == 0 {
-                0
-            } else {
-                (idx - 1) as usize
-            }
-        }
-        ArrayBase::ZeroBased => {
-            if idx < 0 {
-                len - (idx.unsigned_abs() as usize)
-            } else {
-                idx as usize
-            }
-        }
+    if idx < 0 {
+        len - (idx.unsigned_abs() as usize)
+    } else if base == ArrayBase::OneBased {
+        (idx.saturating_sub(1)) as usize
+    } else {
+        idx as usize
     }
 }
 
@@ -286,45 +270,25 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     if let Some(comma) = find_top_level_comma(key_bytes) {
         let start = coerce_scalar_to_arith(ctx, &key_bytes[..comma], 0)?.to_int();
         let rhs_s = &key_bytes[comma + 1..];
-        let end = if rhs_s.iter().all(u8::is_ascii_whitespace) {
-            None
-        } else {
-            Some(coerce_scalar_to_arith(ctx, rhs_s, 0)?.to_int())
-        };
+        let end = (!rhs_s.iter().all(u8::is_ascii_whitespace))
+            .then(|| coerce_scalar_to_arith(ctx, rhs_s, 0).map(|v| v.to_int()))
+            .transpose()?;
         if append {
-            let end_idx = end.unwrap_or(if base == ArrayBase::OneBased {
-                len as i64
-            } else {
-                (len as i64) - 1
-            });
-            let pos = resolve_after_pos(end_idx, len, base).min(len);
-            let mut out = Vec::with_capacity(len + rhs.len());
-            out.extend_from_slice(&raw[..pos]);
-            out.extend_from_slice(rhs.as_bytes());
-            out.extend_from_slice(&raw[pos..]);
-            return Ok(SmallBytes::from(out));
+            let end_idx = end.unwrap_or_else(|| default_end_idx(len, base));
+            let pos = resolve_slice_end(end_idx, len, base).min(len);
+            return Ok(splice_bytes(raw, pos, pos, rhs.as_bytes()));
         }
         let lo = resolve_start_unclamped(start, len, base).min(len);
-        let hi = match end {
-            Some(e) => resolve_slice_end(e, len, base).min(len),
-            None => len,
-        };
-        let hi = hi.max(lo);
-        let mut out = Vec::with_capacity(len + rhs.len());
-        out.extend_from_slice(&raw[..lo]);
-        out.extend_from_slice(rhs.as_bytes());
-        out.extend_from_slice(&raw[hi..]);
-        return Ok(SmallBytes::from(out));
+        let hi = end
+            .map_or(len, |e| resolve_slice_end(e, len, base).min(len))
+            .max(lo);
+        return Ok(splice_bytes(raw, lo, hi, rhs.as_bytes()));
     }
 
     let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
     if append {
-        let pos = resolve_after_pos(idx, len, base).min(len);
-        let mut out = Vec::with_capacity(len + rhs.len());
-        out.extend_from_slice(&raw[..pos]);
-        out.extend_from_slice(rhs.as_bytes());
-        out.extend_from_slice(&raw[pos..]);
-        return Ok(SmallBytes::from(out));
+        let pos = resolve_slice_end(idx, len, base).min(len);
+        return Ok(splice_bytes(raw, pos, pos, rhs.as_bytes()));
     }
 
     // Non-append single char replacement.
@@ -336,40 +300,15 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
             "{var_name}: assignment to invalid subscript range"
         )));
     }
-    if (idx < 0 && usize::try_from(idx.unsigned_abs()).unwrap_or(usize::MAX) > len)
-        || (base == ArrayBase::OneBased && idx == 0)
-    {
-        let mut out = Vec::with_capacity(len + rhs.len());
-        out.extend_from_slice(rhs.as_bytes());
-        out.extend_from_slice(raw);
-        return Ok(SmallBytes::from(out));
+    if is_neg_oob(idx, len) || (base == ArrayBase::OneBased && idx == 0) {
+        return Ok(concat_bytes(rhs.as_bytes(), raw));
     }
-    let pos = match base {
-        ArrayBase::OneBased => {
-            if idx < 0 {
-                len - (idx.unsigned_abs() as usize)
-            } else {
-                (idx - 1) as usize
-            }
-        }
-        ArrayBase::ZeroBased => {
-            if idx < 0 {
-                len - (idx.unsigned_abs() as usize)
-            } else {
-                idx as usize
-            }
-        }
-    };
-    let mut out = Vec::with_capacity(len + rhs.len());
+    let pos = resolve_single_pos(idx, len, base);
     if pos >= len {
-        out.extend_from_slice(raw);
-        out.extend_from_slice(rhs.as_bytes());
+        Ok(concat_bytes(raw, rhs.as_bytes()))
     } else {
-        out.extend_from_slice(&raw[..pos]);
-        out.extend_from_slice(rhs.as_bytes());
-        out.extend_from_slice(&raw[pos + 1..]);
+        Ok(splice_bytes(raw, pos, pos + 1, rhs.as_bytes()))
     }
-    Ok(SmallBytes::from(out))
 }
 
 fn resolve_start_unclamped(idx: i64, len: usize, base: ArrayBase) -> usize {
@@ -384,20 +323,8 @@ fn resolve_start_unclamped(idx: i64, len: usize, base: ArrayBase) -> usize {
     }
 }
 
+/// Exclusive slice end (also position immediately after element `idx` for Zsh `+=`).
 fn resolve_slice_end(idx: i64, len: usize, base: ArrayBase) -> usize {
-    if idx < 0 {
-        let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
-        len.saturating_add(1).saturating_sub(dist)
-    } else {
-        match base {
-            ArrayBase::ZeroBased => usize::try_from(idx).unwrap_or(0).saturating_add(1),
-            ArrayBase::OneBased => usize::try_from(idx).unwrap_or(0),
-        }
-    }
-}
-
-/// Position immediately AFTER element `idx` (for Zsh `+=` insertion).
-fn resolve_after_pos(idx: i64, len: usize, base: ArrayBase) -> usize {
     if idx < 0 {
         let dist = usize::try_from(idx.unsigned_abs()).unwrap_or(len + 1);
         len.saturating_add(1).saturating_sub(dist)

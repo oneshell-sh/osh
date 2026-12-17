@@ -19,8 +19,8 @@ pub(crate) struct PatternAnchors {
 }
 
 impl PatternAnchors {
-    pub(crate) fn from_node(root: &GlobNode, nocase: bool) -> Self {
-        let (min_len, max_len) = node_bounds(root);
+    pub(crate) fn from_node(root: &GlobNode, nocase: bool, multibyte: bool) -> Self {
+        let (min_len, max_len) = node_bounds(root, multibyte);
         let leading_lit = SmallBytes::from(leading_literal(root));
         let trailing_lit = SmallBytes::from(trailing_literal(root));
         let first_bytes = if min_len >= 1 {
@@ -103,10 +103,11 @@ pub(crate) fn ends_with_bytes(text: &[u8], suffix: &[u8], nocase: bool) -> bool 
     }
 }
 
-fn node_bounds(node: &GlobNode) -> (usize, Option<usize>) {
+fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
     match node {
         GlobNode::Literal(b) => (b.len(), Some(b.len())),
-        GlobNode::AnyByte | GlobNode::CharClass(_) => (1, Some(1)),
+        GlobNode::AnyByte => (1, Some(if multibyte { 4 } else { 1 })),
+        GlobNode::CharClass(_) => (1, Some(1)),
         GlobNode::Star | GlobNode::Negate(_) => (0, None),
         GlobNode::StartAnchor | GlobNode::EndAnchor => (0, Some(0)),
         GlobNode::NumericRange { .. } => (1, None),
@@ -114,7 +115,7 @@ fn node_bounds(node: &GlobNode) -> (usize, Option<usize>) {
             let mut min = 0usize;
             let mut max = Some(0usize);
             for n in nodes {
-                let (nmin, nmax) = node_bounds(n);
+                let (nmin, nmax) = node_bounds(n, multibyte);
                 min = min.saturating_add(nmin);
                 max = max.zip(nmax).and_then(|(a, b)| a.checked_add(b));
             }
@@ -124,9 +125,9 @@ fn node_bounds(node: &GlobNode) -> (usize, Option<usize>) {
             let Some((first, rest)) = branches.split_first() else {
                 return (0, None);
             };
-            let (mut min, mut max) = node_bounds(first);
+            let (mut min, mut max) = node_bounds(first, multibyte);
             for b in rest {
-                let (bmin, bmax) = node_bounds(b);
+                let (bmin, bmax) = node_bounds(b, multibyte);
                 min = min.min(bmin);
                 max = max.zip(bmax).map(|(a, c)| a.max(c));
             }
@@ -137,7 +138,7 @@ fn node_bounds(node: &GlobNode) -> (usize, Option<usize>) {
             min: rmin,
             max: rmax,
         } => {
-            let (imin, imax) = node_bounds(inner);
+            let (imin, imax) = node_bounds(inner, multibyte);
             let min = imin.saturating_mul(usize::from(*rmin));
             let max = match (imax, *rmax) {
                 (Some(0), _) | (_, Some(0)) => Some(0),
@@ -146,7 +147,7 @@ fn node_bounds(node: &GlobNode) -> (usize, Option<usize>) {
             };
             (min, max)
         }
-        GlobNode::Exclude { include, .. } => node_bounds(include),
+        GlobNode::Exclude { include, .. } => node_bounds(include, multibyte),
     }
 }
 
@@ -156,7 +157,7 @@ fn leading_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Seq(nodes) => {
             let mut out = Vec::new();
             for n in nodes {
-                if node_bounds(n).1 == Some(0) {
+                if node_bounds(n, false).1 == Some(0) {
                     continue;
                 }
                 if let GlobNode::Literal(b) = n {
@@ -206,7 +207,7 @@ fn trailing_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Seq(nodes) => {
             let mut chunks: Vec<Vec<u8>> = Vec::new();
             for n in nodes.iter().rev() {
-                if node_bounds(n).1 == Some(0) {
+                if node_bounds(n, false).1 == Some(0) {
                     continue;
                 }
                 if let GlobNode::Literal(b) = n {
@@ -289,7 +290,7 @@ fn possible_first_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             let mut acc = ByteSet::empty();
             for n in nodes {
                 acc.union_with(&possible_first_bytes(n, nocase)?);
-                if node_bounds(n).0 > 0 {
+                if node_bounds(n, false).0 > 0 {
                     break;
                 }
             }
@@ -327,7 +328,7 @@ fn possible_last_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             let mut acc = ByteSet::empty();
             for n in nodes.iter().rev() {
                 acc.union_with(&possible_last_bytes(n, nocase)?);
-                if node_bounds(n).0 > 0 {
+                if node_bounds(n, false).0 > 0 {
                     break;
                 }
             }

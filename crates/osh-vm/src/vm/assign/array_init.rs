@@ -12,6 +12,12 @@ use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::assign::slice::concat_bytes;
+
+#[inline]
+fn maybe_strip(s: SmallBytes, strip_nuls: bool) -> SmallBytes {
+    if strip_nuls { strip_nul_bytes(s) } else { s }
+}
 
 /// Validated associative-array initializer delta evaluated before mutating the target slot.
 pub(super) enum AssocInitDelta {
@@ -124,25 +130,15 @@ pub(super) fn apply_assoc_delta(
             map.reserve(flat.len() / 2);
             let mut iter = flat.into_iter();
             while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                let k = if strip_nuls { strip_nul_bytes(k) } else { k };
-                let v = if strip_nuls { strip_nul_bytes(v) } else { v };
-                map.insert(k, v);
+                map.insert(maybe_strip(k, strip_nuls), maybe_strip(v, strip_nuls));
             }
         }
         AssocInitDelta::Keyed(ops) => {
             map.reserve(ops.len());
             for (k, v, append) in ops {
-                let k = if strip_nuls { strip_nul_bytes(k) } else { k };
-                let v = if strip_nuls { strip_nul_bytes(v) } else { v };
-                if append {
-                    if let Some(existing) = map.get_mut(&k) {
-                        let mut buf = Vec::with_capacity(existing.len() + v.len());
-                        buf.extend_from_slice(existing.as_bytes());
-                        buf.extend_from_slice(v.as_bytes());
-                        *existing = SmallBytes::from(buf);
-                    } else {
-                        map.insert(k, v);
-                    }
+                let (k, v) = (maybe_strip(k, strip_nuls), maybe_strip(v, strip_nuls));
+                if append && let Some(existing) = map.get_mut(&k) {
+                    *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
                 } else {
                     map.insert(k, v);
                 }
@@ -219,25 +215,9 @@ fn apply_indexed_ops(
 ) {
     let mut next_pos = elems.len();
     for op in ops {
-        match op {
-            IndexedInitOp::Push(field) => {
-                let field = if strip_nuls {
-                    strip_nul_bytes(field)
-                } else {
-                    field
-                };
-                if next_pos >= elems.len() {
-                    elems.resize(next_pos + 1, SmallBytes::empty());
-                }
-                elems[next_pos] = field;
-                next_pos += 1;
-            }
+        let (pos, val, append) = match op {
+            IndexedInitOp::Push(field) => (next_pos, maybe_strip(field, strip_nuls), false),
             IndexedInitOp::Keyed { idx, val, append } => {
-                let val = if strip_nuls {
-                    strip_nul_bytes(val)
-                } else {
-                    val
-                };
                 let pos = if idx < 0 {
                     elems.len().saturating_sub(idx.unsigned_abs() as usize)
                 } else if base == ArrayBase::OneBased {
@@ -245,20 +225,18 @@ fn apply_indexed_ops(
                 } else {
                     idx as usize
                 };
-                if pos >= elems.len() {
-                    elems.resize(pos + 1, SmallBytes::empty());
-                }
-                if append {
-                    let mut buf = Vec::with_capacity(elems[pos].len() + val.len());
-                    buf.extend_from_slice(elems[pos].as_bytes());
-                    buf.extend_from_slice(val.as_bytes());
-                    elems[pos] = SmallBytes::from(buf);
-                } else {
-                    elems[pos] = val;
-                }
-                next_pos = pos + 1;
+                (pos, maybe_strip(val, strip_nuls), append)
             }
+        };
+        if pos >= elems.len() {
+            elems.resize(pos + 1, SmallBytes::empty());
         }
+        elems[pos] = if append {
+            concat_bytes(elems[pos].as_bytes(), val.as_bytes())
+        } else {
+            val
+        };
+        next_pos = pos + 1;
     }
 }
 

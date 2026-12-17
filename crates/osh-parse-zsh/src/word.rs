@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 pub(crate) use glob::{
     find_arith_end, find_matching_brace, find_matching_param_brace, find_matching_paren,
     find_matching_paren_shell, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
-    skip_single_quoted,
+    skip_single_quoted, try_skip_shell_atom,
 };
 use glob::{
     parse_extglob_alts, try_parse_brace, try_parse_char_class, try_parse_static_zsh_qualifiers,

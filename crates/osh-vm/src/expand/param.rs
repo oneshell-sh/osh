@@ -21,7 +21,9 @@ use crate::expand::param::slice_ops::{
     join_with_ifs, normalize_replace_anchors, resolve_indirect_p,
 };
 use crate::expand::subscript::{apply_array_filter, param_val_len};
-use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, ZshFlagContext, apply_zsh_flags};
+use crate::expand::zsh_flags::{
+    ConsumedZshFlags, ParamVal, ZshFlagContext, apply_dquote_join_before_op, apply_zsh_flags,
+};
 use crate::expand::{
     GlobMode, Segment, WordFragment, expand_word_fields_with_glob, expand_word_pattern,
     expand_word_scalar,
@@ -361,6 +363,22 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     let mut consumed = ConsumedZshFlags::default();
+    if in_double_quotes
+        && !preserves_array_in_dquotes(unit, param)
+        && matches!(param.op, ParamOp::Trim { .. } | ParamOp::Replace { .. })
+        && !ops::has_raw_flag(&param.zsh_flags, b"#")
+        && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
+    {
+        val = apply_dquote_join_before_op(
+            ctx,
+            val,
+            &param.zsh_flags,
+            wants_keys_flag,
+            wants_values_flag,
+            &mut consumed,
+        )?;
+    }
+
     val = apply_param_op(
         ctx,
         unit,
@@ -598,7 +616,8 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ksh_glob: ctx.state.syntax.ksh_glob,
                     nocase: ctx.state.policy.glob_nocase,
                 },
-            );
+            )
+            .with_multibyte(active_str_indexing(ctx).is_utf8());
             if special_trim {
                 return Ok(ops::apply_substring_trim_op(
                     val, &pat, *side, *longest, zsh_flags,
@@ -646,7 +665,8 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ksh_glob: ctx.state.syntax.ksh_glob,
                     nocase: ctx.state.policy.glob_nocase,
                 },
-            );
+            )
+            .with_multibyte(active_str_indexing(ctx).is_utf8());
             if matches!(eff_mode, osh_hir::ReplaceMode::Whole)
                 && rep_bytes.is_empty()
                 && let ParamVal::Array(elems) = val

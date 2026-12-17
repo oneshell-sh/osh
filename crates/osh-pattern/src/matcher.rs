@@ -196,9 +196,23 @@ impl GlobProgram {
     #[inline]
     fn is_match_unchecked(&self, text: &[u8]) -> bool {
         if let Some(atoms) = &self.linear {
-            return engine::match_linear(atoms, text, self.nocase);
+            return engine::match_linear(atoms, text, self.nocase, self.multibyte);
         }
-        engine::match_node(&self.root, text, self.nocase)
+        engine::match_node(&self.root, text, self.nocase, self.multibyte)
+    }
+
+    #[inline]
+    fn valid_boundary(&self, text: &[u8], pos: usize) -> bool {
+        !self.multibyte || engine::is_utf8_boundary(text, pos)
+    }
+
+    #[inline]
+    fn char_step(&self, slice: &[u8]) -> usize {
+        if self.multibyte {
+            engine::utf8_char_len(slice)
+        } else {
+            1
+        }
     }
 
     #[inline]
@@ -247,7 +261,9 @@ impl GlobProgram {
             self.longest_match_bounded(text, 0, lo, hi)
         } else {
             (lo..=hi).find(|&end| {
-                self.matches_end_anchor(&text[..end]) && self.is_match_unchecked(&text[..end])
+                self.valid_boundary(text, end)
+                    && self.matches_end_anchor(&text[..end])
+                    && self.is_match_unchecked(&text[..end])
             })
         }
     }
@@ -266,11 +282,15 @@ impl GlobProgram {
             .map_or(0, |m| text.len().saturating_sub(m));
         if longest {
             (min_start..=max_start).find(|&start| {
-                self.matches_start_anchor(&text[start..]) && self.is_match_unchecked(&text[start..])
+                self.valid_boundary(text, start)
+                    && self.matches_start_anchor(&text[start..])
+                    && self.is_match_unchecked(&text[start..])
             })
         } else {
             (min_start..=max_start).rev().find(|&start| {
-                self.matches_start_anchor(&text[start..]) && self.is_match_unchecked(&text[start..])
+                self.valid_boundary(text, start)
+                    && self.matches_start_anchor(&text[start..])
+                    && self.is_match_unchecked(&text[start..])
             })
         }
     }
@@ -305,7 +325,7 @@ impl GlobProgram {
             while search_end >= lo {
                 let rel = rfind_subslice(&text[min_search_start..search_end], tlit)?;
                 let end = min_search_start + rel + tlit.len();
-                if self.is_match_unchecked(&text[start..end]) {
+                if self.valid_boundary(text, end) && self.is_match_unchecked(&text[start..end]) {
                     return Some(end);
                 }
                 if end <= lo {
@@ -316,8 +336,27 @@ impl GlobProgram {
             return None;
         }
         (lo..=hi).rev().find(|&end| {
-            self.matches_end_anchor(&text[start..end]) && self.is_match_unchecked(&text[start..end])
+            self.valid_boundary(text, end)
+                && self.matches_end_anchor(&text[start..end])
+                && self.is_match_unchecked(&text[start..end])
         })
+    }
+
+    fn next_candidate(&self, text: &[u8], pos: usize, max_start: usize) -> Option<usize> {
+        if pos > max_start {
+            return None;
+        }
+        let llit = self.anchors.leading_lit.as_bytes();
+        if !llit.is_empty() && !self.nocase {
+            let rel = find_subslice(&text[pos..], llit)?;
+            let cand = pos + rel;
+            return (cand <= max_start).then_some(cand);
+        }
+        if let Some(bs) = &self.anchors.first_bytes {
+            let rel = text[pos..=max_start].iter().position(|&b| bs.contains(b))?;
+            return Some(pos + rel);
+        }
+        Some(pos)
     }
 
     fn replace_first(&self, text: &[u8], replacement: &[u8]) -> SmallBytes {
@@ -325,39 +364,14 @@ impl GlobProgram {
             return SmallBytes::from_slice(text);
         }
         let max_start = text.len() - self.anchors.min_len;
-        let llit = self.anchors.leading_lit.as_bytes();
-        if !llit.is_empty() && !self.nocase {
-            let mut pos = 0usize;
-            while pos <= max_start {
-                let Some(rel) = find_subslice(&text[pos..], llit) else {
-                    break;
-                };
-                let start = pos + rel;
-                if start > max_start {
-                    break;
-                }
-                if let Some(end) = self.longest_match_at(text, start) {
-                    return splice_once(&text[..start], replacement, &text[end..]);
-                }
-                pos = start + 1;
+        let mut pos = 0usize;
+        while let Some(cand) = self.next_candidate(text, pos, max_start) {
+            if self.valid_boundary(text, cand)
+                && let Some(end) = self.longest_match_at(text, cand)
+            {
+                return splice_once(&text[..cand], replacement, &text[end..]);
             }
-            return SmallBytes::from_slice(text);
-        }
-        if let Some(bs) = &self.anchors.first_bytes {
-            for start in 0..=max_start {
-                if !bs.contains(text[start]) {
-                    continue;
-                }
-                if let Some(end) = self.longest_match_at(text, start) {
-                    return splice_once(&text[..start], replacement, &text[end..]);
-                }
-            }
-            return SmallBytes::from_slice(text);
-        }
-        for start in 0..=max_start {
-            if let Some(end) = self.longest_match_at(text, start) {
-                return splice_once(&text[..start], replacement, &text[end..]);
-            }
+            pos = cand + 1;
         }
         SmallBytes::from_slice(text)
     }
@@ -373,99 +387,41 @@ impl GlobProgram {
         if text.len() < self.anchors.min_len {
             return SmallBytes::from_slice(text);
         }
-        let max_start = text.len() - self.anchors.min_len;
-        let llit = self.anchors.leading_lit.as_bytes();
-        if !llit.is_empty() && !self.nocase {
-            let mut out: Option<Vec<u8>> = None;
-            let mut copied_until = 0usize;
-            let mut pos = 0usize;
-            while pos <= max_start {
-                let Some(rel) = find_subslice(&text[pos..], llit) else {
-                    break;
-                };
-                let cand = pos + rel;
-                if cand > max_start {
-                    break;
-                }
-                if let Some(end) = self.longest_match_at(text, cand) {
-                    let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
-                    buf.extend_from_slice(&text[copied_until..cand]);
-                    buf.extend_from_slice(replacement);
-                    if end > cand {
-                        copied_until = end;
-                        pos = end;
-                    } else {
-                        buf.push(text[cand]);
-                        copied_until = cand + 1;
-                        pos = cand + 1;
-                    }
-                } else {
-                    pos = cand + 1;
-                }
-            }
-            return match out {
-                Some(mut buf) => {
-                    buf.extend_from_slice(&text[copied_until..]);
-                    SmallBytes::from(buf)
-                }
-                None => SmallBytes::from_slice(text),
-            };
-        }
-        if let Some(bs) = &self.anchors.first_bytes {
-            let mut out: Option<Vec<u8>> = None;
-            let mut copied_until = 0usize;
-            let mut pos = 0usize;
-            while pos <= max_start {
-                let Some(rel) = text[pos..=max_start].iter().position(|&b| bs.contains(b)) else {
-                    break;
-                };
-                let cand = pos + rel;
-                if let Some(end) = self.longest_match_at(text, cand) {
-                    let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
-                    buf.extend_from_slice(&text[copied_until..cand]);
-                    buf.extend_from_slice(replacement);
-                    if end > cand {
-                        copied_until = end;
-                        pos = end;
-                    } else {
-                        buf.push(text[cand]);
-                        copied_until = cand + 1;
-                        pos = cand + 1;
-                    }
-                } else {
-                    pos = cand + 1;
-                }
-            }
-            return match out {
-                Some(mut buf) => {
-                    buf.extend_from_slice(&text[copied_until..]);
-                    SmallBytes::from(buf)
-                }
-                None => SmallBytes::from_slice(text),
-            };
-        }
-        let mut out = Vec::with_capacity(text.len());
+        let max_start = text.len() - self.anchors.min_len.max(1);
+        let mut out: Option<Vec<u8>> = None;
+        let mut copied_until = 0usize;
         let mut pos = 0usize;
-        let mut matched = false;
-        while pos < text.len() {
-            if let Some(end) = self.longest_match_at(text, pos) {
-                matched = true;
-                out.extend_from_slice(replacement);
-                if end > pos {
+        while let Some(cand) = self.next_candidate(text, pos, max_start) {
+            if !self.valid_boundary(text, cand) {
+                pos = cand + 1;
+                continue;
+            }
+            if let Some(end) = self.longest_match_at(text, cand) {
+                let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+                buf.extend_from_slice(&text[copied_until..cand]);
+                buf.extend_from_slice(replacement);
+                if end > cand {
+                    copied_until = end;
                     pos = end;
+                } else if cand < text.len() {
+                    let step = self.char_step(&text[cand..]);
+                    buf.extend_from_slice(&text[cand..cand + step]);
+                    copied_until = cand + step;
+                    pos = cand + step;
                 } else {
-                    out.push(text[pos]);
-                    pos += 1;
+                    copied_until = cand;
+                    break;
                 }
             } else {
-                out.push(text[pos]);
-                pos += 1;
+                pos = cand + self.char_step(&text[cand..]);
             }
         }
-        if matched {
-            SmallBytes::from(out)
-        } else {
-            SmallBytes::from_slice(text)
+        match out {
+            Some(mut buf) => {
+                buf.extend_from_slice(&text[copied_until..]);
+                SmallBytes::from(buf)
+            }
+            None => SmallBytes::from_slice(text),
         }
     }
 

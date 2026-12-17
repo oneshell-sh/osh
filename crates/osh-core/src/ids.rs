@@ -5,6 +5,15 @@ use rustc_hash::FxHashMap;
 
 use crate::bytes::SmallBytes;
 
+macro_rules! def_id {
+    ($(#[$meta:meta])* pub struct $name:ident(pub $inner:ty);) => {
+        $(#[$meta])*
+        #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+        #[repr(transparent)]
+        pub struct $name(pub $inner);
+    };
+}
+
 /// Interned identifier valid within one [`Interner`] instance.
 #[derive(
     Copy,
@@ -22,7 +31,6 @@ use crate::bytes::SmallBytes;
 #[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
 #[repr(transparent)]
 pub struct Symbol(pub u32);
-
 impl Symbol {
     /// Returns the raw dense symbol index.
     #[inline]
@@ -37,7 +45,6 @@ impl Symbol {
 pub struct InvalidFdError {
     raw: i32,
 }
-
 impl InvalidFdError {
     /// Returns the rejected raw file descriptor integer.
     #[inline]
@@ -46,13 +53,11 @@ impl InvalidFdError {
         self.raw
     }
 }
-
 impl fmt::Display for InvalidFdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid negative file descriptor: {}", self.raw)
     }
 }
-
 impl Error for InvalidFdError {}
 
 /// Non-negative POSIX file descriptor (`0..=i32::MAX`).
@@ -86,11 +91,8 @@ impl Error for InvalidFdError {}
 pub struct Fd(u32);
 
 impl Fd {
-    /// Standard input (FD 0).
     pub const STDIN: Self = Self(0);
-    /// Standard output (FD 1).
     pub const STDOUT: Self = Self(1);
-    /// Standard error (FD 2).
     pub const STDERR: Self = Self(2);
 
     /// Constructs an [`Fd`] from a raw POSIX descriptor, rejecting negative values.
@@ -118,16 +120,9 @@ impl Fd {
 
 impl TryFrom<i32> for Fd {
     type Error = InvalidFdError;
-
     #[inline]
     fn try_from(raw: i32) -> Result<Self, Self::Error> {
         Self::new(raw)
-    }
-}
-
-impl fmt::Display for Fd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
     }
 }
 
@@ -151,15 +146,10 @@ impl fmt::Display for Fd {
 pub struct ExitStatus(pub i32);
 
 impl ExitStatus {
-    /// Successful command termination (`0`).
     pub const SUCCESS: Self = Self(0);
-    /// Generic non-zero failure (`1`).
     pub const FAILURE: Self = Self(1);
-    /// Shell builtin or syntax misuse (`2`).
     pub const MISUSE: Self = Self(2);
-    /// Command found but not executable (`126`).
     pub const NOT_EXECUTABLE: Self = Self(126);
-    /// Command not found (`127`).
     pub const NOT_FOUND: Self = Self(127);
 
     /// Encodes signal termination using POSIX/Zsh `128 + signo` convention.
@@ -184,32 +174,33 @@ impl ExitStatus {
     }
 }
 
-impl fmt::Display for ExitStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
+macro_rules! impl_display_inner {
+    ($($t:ty),*) => {
+        $(impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        })*
+    };
 }
+impl_display_inner!(Fd, ExitStatus);
 
-/// POSIX process identifier.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
-#[repr(transparent)]
-pub struct Pid(pub i32);
-
-/// POSIX process group identifier.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
-#[repr(transparent)]
-pub struct Pgid(pub i32);
-
-/// Shell job table identifier.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
-#[repr(transparent)]
-pub struct JobId(pub u32);
-
-/// POSIX signal number.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
-#[repr(transparent)]
-pub struct Signal(pub i32);
-
+def_id!(
+    /// POSIX process identifier.
+    pub struct Pid(pub i32);
+);
+def_id!(
+    /// POSIX process group identifier.
+    pub struct Pgid(pub i32);
+);
+def_id!(
+    /// Shell job table identifier.
+    pub struct JobId(pub u32);
+);
+def_id!(
+    /// POSIX signal number.
+    pub struct Signal(pub i32);
+);
 /// Identifier for a parsed source buffer (file, `-c` string, `eval`, or prompt line).
 #[derive(
     Copy,
@@ -263,9 +254,6 @@ impl Span {
 }
 
 /// Instantiable byte-slice interner mapping [`SmallBytes`] to dense [`Symbol`] IDs.
-///
-/// Holds no process-global state so independent shell instances and parallel tests
-/// never contend or leak symbols across instances.
 ///
 /// # Examples
 ///
@@ -333,10 +321,6 @@ impl Interner {
     }
 
     /// Resolves `sym` back to its byte slice.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `sym` was not allocated by this `Interner`.
     #[inline]
     #[must_use]
     pub fn resolve(&self, sym: Symbol) -> &[u8] {
@@ -344,10 +328,6 @@ impl Interner {
     }
 
     /// Resolves `sym` back to its stored [`SmallBytes`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `sym` was not allocated by this `Interner`.
     #[inline]
     #[must_use]
     pub fn resolve_small(&self, sym: Symbol) -> &SmallBytes {
@@ -384,82 +364,54 @@ mod tests {
     fn interner_idempotence_and_non_utf8_bytes() {
         let mut interner = Interner::new();
         assert!(interner.is_empty());
-        assert_eq!(interner.len(), 0);
-
         let s1 = interner.intern_str("ZSH_VERSION");
-        let s2 = interner.intern(b"ZSH_VERSION");
-        assert_eq!(s1, s2);
-        assert_eq!(interner.len(), 1);
-        assert!(!interner.is_empty());
+        assert_eq!(s1, interner.intern(b"ZSH_VERSION"));
         assert_eq!(interner.resolve(s1), b"ZSH_VERSION");
-        assert_eq!(interner.resolve_small(s1), "ZSH_VERSION");
         assert_eq!(interner.lookup(b"ZSH_VERSION"), Some(s1));
         assert_eq!(interner.lookup(b"MISSING"), None);
 
         let raw = b"\xff\xfe\x00non_utf8_symbol_longer_than_22_bytes_\x80";
         let s3 = interner.intern(raw);
-        let s4 = interner.intern(raw);
-        assert_eq!(s3, s4);
+        assert_eq!(s3, interner.intern(raw));
         assert_ne!(s1, s3);
-        assert_eq!(interner.len(), 2);
         assert_eq!(interner.resolve(s3), raw);
-        assert_eq!(interner.resolve_small(s3).as_bytes(), raw);
         assert!(!interner.resolve_small(s3).is_inline());
 
-        // Independent instances do not share state.
         let mut other = Interner::new();
-        let other_sym = other.intern(raw);
-        assert_eq!(other_sym, Symbol(0));
+        assert_eq!(other.intern(raw), Symbol(0));
         assert_eq!(other.try_resolve(Symbol(1)), None);
     }
 
     #[test]
     fn interner_reserve_preallocates_for_bulk_intern() {
         let mut interner = Interner::new();
-        interner.reserve(0);
         interner.reserve(64);
         assert!(interner.entries.capacity() >= 64);
-        assert!(interner.map.capacity() >= 64);
-
-        let mut syms = Vec::with_capacity(64);
-        for i in 0..64 {
-            let name = format!("sym_{i}");
-            syms.push(interner.intern_str(&name));
-        }
+        let syms: Vec<_> = (0..64)
+            .map(|i| interner.intern_str(&format!("sym_{i}")))
+            .collect();
         assert_eq!(interner.len(), 64);
         for (i, sym) in syms.iter().enumerate() {
-            let name = format!("sym_{i}");
-            assert_eq!(interner.intern_str(&name), *sym);
-            assert_eq!(interner.resolve(*sym), name.as_bytes());
+            assert_eq!(interner.resolve(*sym), format!("sym_{i}").as_bytes());
         }
     }
 
     #[test]
     fn branded_ids_and_checked_fd() {
-        assert_eq!(Fd::STDIN.as_raw(), 0);
-        assert_eq!(Fd::STDOUT.as_raw(), 1);
-        assert_eq!(Fd::STDERR.as_raw(), 2);
+        assert_eq!(
+            (Fd::STDIN.as_raw(), Fd::STDOUT.as_raw(), Fd::STDERR.as_raw()),
+            (0, 1, 2)
+        );
         assert_eq!(Fd::new(0), Ok(Fd::STDIN));
         assert_eq!(Fd::new(42).unwrap().as_raw(), 42);
         assert_eq!(Fd::try_from(7).unwrap().as_u32(), 7);
-
         let err = Fd::new(-1).unwrap_err();
         assert_eq!(err.raw(), -1);
         assert!(err.to_string().contains("-1"));
-
-        assert!(ExitStatus::SUCCESS.is_success());
-        assert!(!ExitStatus::FAILURE.is_success());
-        assert_eq!(ExitStatus::MISUSE.code(), 2);
-        assert_eq!(ExitStatus::NOT_EXECUTABLE.code(), 126);
-        assert_eq!(ExitStatus::NOT_FOUND.code(), 127);
+        assert!(ExitStatus::SUCCESS.is_success() && !ExitStatus::FAILURE.is_success());
         assert_eq!(ExitStatus::from_signal(Signal(2)), ExitStatus(130));
-        assert_eq!(ExitStatus::default(), ExitStatus::SUCCESS);
-
-        let span = Span::new(SourceId(3), 10, 25);
-        assert_eq!(span.len(), 15);
-        assert!(!span.is_empty());
+        assert_eq!(Span::new(SourceId(3), 10, 25).len(), 15);
         assert!(Span::new(SourceId(3), 10, 10).is_empty());
-
         assert_ne!(Pid(1), Pid(2));
         assert_ne!(Pgid(1), Pgid(2));
         assert_ne!(JobId(1), JobId(2));

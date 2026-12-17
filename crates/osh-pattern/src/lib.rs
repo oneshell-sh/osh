@@ -605,4 +605,43 @@ mod tests {
         assert!(!p_ksh.is_match(b"scramble"));
         assert!(!p_ksh.is_match(b"@(panic|scramble)"));
     }
+
+    #[test]
+    fn extended_glob_inline_nocase_and_utf8_qmark() {
+        let p_i = compile_pattern_bytes(b"(#i)foo", ext_opts());
+        assert!(p_i.is_match(b"FOO"));
+        assert!(p_i.is_match(b"FoO"));
+        assert!(p_i.is_match(b"foo"));
+
+        let p_cap_i = compile_pattern_bytes(b"(#I)foo", ext_opts());
+        assert!(p_cap_i.is_match(b"foo"));
+        assert!(!p_cap_i.is_match(b"FOO"));
+
+        let p_scoped = compile_pattern_bytes(b"((#i)foo)bar", ext_opts());
+        assert!(p_scoped.is_match(b"FOObar"));
+        assert!(!p_scoped.is_match(b"FOOBAR"));
+
+        let p_override = compile_pattern_bytes(
+            b"(#I)foo",
+            PatternOpts {
+                extended_glob: true,
+                nocase: true,
+                ..PatternOpts::default()
+            },
+        );
+        assert!(p_override.is_match(b"foo"));
+        assert!(!p_override.is_match(b"FOO"));
+
+        let q = compile_pattern_bytes(b"?", PatternOpts::default()).with_multibyte(true);
+        let e_acute = SmallBytes::from("é");
+        assert!(q.is_match(e_acute.as_bytes()));
+        assert_eq!(q.trim_prefix(&e_acute, false), "");
+        assert_eq!(q.trim_suffix(&e_acute, false), "");
+        assert_eq!(q.replace(e_acute.as_bytes(), b"X", ReplaceMode::First), "X");
+        assert_eq!(q.replace(e_acute.as_bytes(), b"X", ReplaceMode::All), "X");
+        let mixed = SmallBytes::from("aé中");
+        assert_eq!(q.trim_prefix(&mixed, false), "é中");
+        assert_eq!(q.trim_suffix(&mixed, false), "aé");
+        assert_eq!(q.replace(mixed.as_bytes(), b"X", ReplaceMode::All), "XXX");
+    }
 }

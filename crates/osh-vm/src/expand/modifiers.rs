@@ -64,29 +64,18 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
             }))
         }
         ZshModifier::Unquote => Ok(val.map_strings(|s| zsh_unquote(s.as_bytes()))),
-        ZshModifier::Absolute => {
+        ZshModifier::Absolute | ZshModifier::Realpath | ZshModifier::Physical => {
             let cwd = ctx
                 .world
                 .getcwd()
                 .map(|c| c.as_bytes().to_vec())
                 .unwrap_or_else(|_| b"/".to_vec());
-            Ok(val.map_strings(|s| make_absolute(&cwd, s.as_bytes())))
-        }
-        ZshModifier::Realpath => {
-            let cwd = ctx
-                .world
-                .getcwd()
-                .map(|c| c.as_bytes().to_vec())
-                .unwrap_or_else(|_| b"/".to_vec());
-            Ok(val.map_strings(|s| make_realpath(&cwd, s.as_bytes())))
-        }
-        ZshModifier::Physical => {
-            let cwd = ctx
-                .world
-                .getcwd()
-                .map(|c| c.as_bytes().to_vec())
-                .unwrap_or_else(|_| b"/".to_vec());
-            Ok(val.map_strings(|s| make_physical_realpath(&cwd, s.as_bytes())))
+            let f = match modifier {
+                ZshModifier::Absolute => make_absolute,
+                ZshModifier::Realpath => make_realpath,
+                _ => make_physical_realpath,
+            };
+            Ok(val.map_strings(|s| f(&cwd, s.as_bytes())))
         }
         ZshModifier::Repeat { max, inner } => {
             let mut cur = val;
@@ -210,22 +199,7 @@ fn natural_cmp_inner(a: &[u8], b: &[u8], ci: bool, signed: bool) -> Ordering {
 pub(crate) fn zsh_quote_pattern(input: &[u8]) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 8);
     for &b in input {
-        if matches!(
-            b,
-            b'\\'
-                | b'*'
-                | b'?'
-                | b'['
-                | b']'
-                | b'('
-                | b')'
-                | b'|'
-                | b'^'
-                | b'~'
-                | b'#'
-                | b'<'
-                | b'>'
-        ) {
+        if b"\\*?[]()|^~#<>".contains(&b) {
             out.push(b'\\');
         }
         out.push(b);
@@ -249,14 +223,10 @@ pub(crate) fn zsh_quote_backslash(
         if i == 0 && b == b'=' && equals_opt {
             out.extend_from_slice(b"\\=");
             i += 1;
-            continue;
-        }
-        if b < 0x20 || b == 0x7f {
+        } else if b < 0x20 || b == 0x7f {
             emit_dollar_quote_byte(b, &mut out);
             i += 1;
-            continue;
-        }
-        if b >= 0x80 {
+        } else if b >= 0x80 {
             if indexing.is_utf8()
                 && let Some(ch) = decode_valid_utf8_at(input, i)
             {
@@ -269,56 +239,41 @@ pub(crate) fn zsh_quote_backslash(
                     out.extend_from_slice(&input[i..i + clen]);
                 }
                 i += clen;
-                continue;
+            } else {
+                emit_dollar_quote_byte(b, &mut out);
+                i += 1;
             }
-            emit_dollar_quote_byte(b, &mut out);
+        } else {
+            if b" \\'\"$`*?[](){}|&;<>#~!".contains(&b) {
+                out.push(b'\\');
+            }
+            out.push(b);
             i += 1;
-            continue;
         }
-        if matches!(
-            b,
-            b' ' | b'\\'
-                | b'\''
-                | b'"'
-                | b'$'
-                | b'`'
-                | b'*'
-                | b'?'
-                | b'['
-                | b']'
-                | b'('
-                | b')'
-                | b'{'
-                | b'}'
-                | b'|'
-                | b'&'
-                | b';'
-                | b'<'
-                | b'>'
-                | b'#'
-                | b'~'
-                | b'!'
-        ) {
-            out.push(b'\\');
-        }
-        out.push(b);
-        i += 1;
     }
     SmallBytes::from(out)
 }
 
+fn common_ctrl_escape(b: u8) -> Option<&'static [u8]> {
+    Some(match b {
+        0x07 => b"\\a",
+        0x08 => b"\\b",
+        0x09 => b"\\t",
+        0x0a => b"\\n",
+        0x0b => b"\\v",
+        0x0c => b"\\f",
+        0x0d => b"\\r",
+        0x1b => b"\\e",
+        _ => return None,
+    })
+}
+
 fn emit_dollar_quote_byte(b: u8, out: &mut Vec<u8>) {
     out.extend_from_slice(b"$'");
-    match b {
-        0x07 => out.extend_from_slice(b"\\a"),
-        0x08 => out.extend_from_slice(b"\\b"),
-        0x09 => out.extend_from_slice(b"\\t"),
-        0x0a => out.extend_from_slice(b"\\n"),
-        0x0b => out.extend_from_slice(b"\\v"),
-        0x0c => out.extend_from_slice(b"\\f"),
-        0x0d => out.extend_from_slice(b"\\r"),
-        0x1b => out.extend_from_slice(b"\\e"),
-        other => out.extend_from_slice(format!("\\{other:03o}").as_bytes()),
+    if let Some(esc) = common_ctrl_escape(b) {
+        out.extend_from_slice(esc);
+    } else {
+        out.extend_from_slice(format!("\\{b:03o}").as_bytes());
     }
     out.push(b'\'');
 }
@@ -432,13 +387,9 @@ pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexin
         return SmallBytes::from(out);
     }
     let all_safe = input.first() != Some(&b'=')
-        && input.iter().all(|&b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
-                )
-        });
+        && input
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b"_-./:@,+%".contains(&b));
     if all_safe {
         return SmallBytes::from_slice(input);
     }
@@ -502,15 +453,11 @@ fn needs_dollar_quote(input: &[u8], indexing: StrIndexing) -> bool {
 }
 
 fn emit_zsh_nicechar(b: u8, out: &mut Vec<u8>) {
+    if let Some(esc) = common_ctrl_escape(b) {
+        out.extend_from_slice(esc);
+        return;
+    }
     match b {
-        0x07 => out.extend_from_slice(b"\\a"),
-        0x08 => out.extend_from_slice(b"\\b"),
-        0x09 => out.extend_from_slice(b"\\t"),
-        0x0a => out.extend_from_slice(b"\\n"),
-        0x0b => out.extend_from_slice(b"\\v"),
-        0x0c => out.extend_from_slice(b"\\f"),
-        0x0d => out.extend_from_slice(b"\\r"),
-        0x1b => out.extend_from_slice(b"\\e"),
         b'\\' => out.extend_from_slice(b"\\\\"),
         b'\'' => out.extend_from_slice(b"\\'"),
         0x00..=0x1f => {
@@ -548,31 +495,33 @@ fn apply_word_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
         if bytes.is_empty() {
             return Ok(s);
         }
+        let mut emit_word = |out: &mut Vec<u8>, slice: &[u8]| -> Result<(), VmError> {
+            let w = SmallBytes::from_slice(slice);
+            let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
+            out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+            Ok(())
+        };
         let mut out = Vec::with_capacity(bytes.len());
         match sep {
             None => {
                 let mut i = 0;
                 while i < bytes.len() {
-                    if bytes[i].is_ascii_whitespace() {
-                        let start = i;
-                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
+                    let is_ws = bytes[i].is_ascii_whitespace();
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() == is_ws {
+                        i += 1;
+                    }
+                    if is_ws {
                         out.extend_from_slice(&bytes[start..i]);
                     } else {
-                        let start = i;
-                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        let w = SmallBytes::from_slice(&bytes[start..i]);
-                        let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
-                        out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                        emit_word(&mut out, &bytes[start..i])?;
                     }
                 }
             }
             Some(sep_sb) if sep_sb.is_empty() => {
-                let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(s), inner)?;
-                return Ok(res.to_scalar(b" "));
+                return Ok(
+                    apply_single_modifier(ctx, unit, ParamVal::Scalar(s), inner)?.to_scalar(b" "),
+                );
             }
             Some(sep_sb) => {
                 let pat = sep_sb.as_bytes();
@@ -580,16 +529,12 @@ fn apply_word_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
                 while i < bytes.len() {
                     if let Some(rel) = bytes[i..].windows(pat.len()).position(|w| w == pat) {
                         if rel > 0 {
-                            let w = SmallBytes::from_slice(&bytes[i..i + rel]);
-                            let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
-                            out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                            emit_word(&mut out, &bytes[i..i + rel])?;
                         }
                         out.extend_from_slice(pat);
                         i += rel + pat.len();
                     } else {
-                        let w = SmallBytes::from_slice(&bytes[i..]);
-                        let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
-                        out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                        emit_word(&mut out, &bytes[i..])?;
                         break;
                     }
                 }
@@ -601,20 +546,18 @@ fn apply_word_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
     match val {
         ParamVal::Unset => Ok(ParamVal::Unset),
         ParamVal::Scalar(s) => Ok(ParamVal::Scalar(transform(s)?)),
-        ParamVal::Array(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(transform(e)?);
-            }
-            Ok(ParamVal::Array(out))
-        }
-        ParamVal::Assoc(pairs) => {
-            let mut out = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                out.push((k, transform(v)?));
-            }
-            Ok(ParamVal::Assoc(out))
-        }
+        ParamVal::Array(elems) => Ok(ParamVal::Array(
+            elems
+                .into_iter()
+                .map(&mut transform)
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        ParamVal::Assoc(pairs) => Ok(ParamVal::Assoc(
+            pairs
+                .into_iter()
+                .map(|(k, v)| Ok((k, transform(v)?)))
+                .collect::<Result<Vec<_>, VmError>>()?,
+        )),
     }
 }
 

@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::ir::{MirFunction, MirInst, MirTerm};
 use crate::opt::{collect_def_blocks, compute_rpo};
-use crate::types::{CompiledPattern, DeoptPoint, DeoptPointId, MirBlockId, MirVal};
+use crate::types::{BuiltinId, CompiledPattern, DeoptPoint, DeoptPointId, MirBlockId, MirVal};
 use crate::verify::dom::Dominators;
 
 /// Upgrades simple `CompiledPattern::Glob` entries in `func.patterns` into fast-path
@@ -79,7 +79,12 @@ pub(crate) fn update_local_slot_escapes(func: &mut MirFunction) -> usize {
             for (inst, _) in &func.blocks[bb.index()].insts {
                 if matches!(
                     inst,
-                    MirInst::CallShellFunc { .. } | MirInst::ExecSimple { .. }
+                    MirInst::CallShellFunc { .. }
+                        | MirInst::ExecSimple { .. }
+                        | MirInst::ExecBuiltinFast {
+                            builtin: BuiltinId::Eval | BuiltinId::Source,
+                            ..
+                        }
                 ) {
                     escapes = true;
                     break 'scan;

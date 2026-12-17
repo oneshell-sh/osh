@@ -651,9 +651,6 @@ proptest! {
         exit_code in 0u8..=7,
         failing_zlogout in any::<bool>(),
     ) {
-        // Non-interactive login `-c` (`is_login && !is_interactive`) has a confirmed `.zlogout`
-        // divergence tracked in `known_gap_noninteractive_login_c_zlogout` below.
-        let is_interactive = if is_login { true } else { is_interactive };
         let root = make_temp_dir("login-rc");
         let home = root.join("home");
         let zdot = root.join("zdot");
@@ -719,7 +716,6 @@ fn known_gap_float_17g_formatting() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: non-interactive login -osh -c runs .zlogout unlike /usr/bin/zsh"]
 fn known_gap_noninteractive_login_c_zlogout() {
     let root = make_temp_dir("gap-zlogout");
     fs::write(root.join(".zshenv"), "echo env\n").expect("write");

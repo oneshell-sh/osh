@@ -33,8 +33,9 @@ impl RcStage {
     const fn enabled_for(self, login: bool, interactive: bool) -> bool {
         match self {
             Self::Zshenv => true,
-            Self::Zprofile | Self::Zlogin | Self::Zlogout => login,
+            Self::Zprofile | Self::Zlogin => login,
             Self::Zshrc => interactive,
+            Self::Zlogout => login && interactive,
         }
     }
 }

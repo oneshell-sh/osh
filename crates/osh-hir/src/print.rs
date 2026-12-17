@@ -2,18 +2,46 @@ use std::fmt::Write as _;
 
 use osh_core::{Interner, Symbol};
 
-use crate::ids::{ArithId, RedirId, StmtId, WordId};
+use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::{
     ArrayInitItem, AssignRhs, AssignTarget, Assignment, CaseTerminator, FlowControl, HereDocBody,
     HirUnit, LoopStmt, RedirFd, RedirKind, Stmt,
 };
+use crate::word::{
+    ArithExpr, BraceExpr, CondExpr, FishIndex, GlobPart, ParamExpand, ParamOp, ParamTarget,
+    Subscript, TildePrefix, WordPart, ZshModifier,
+};
 
-mod expr;
+macro_rules! w {
+    ($p:expr, $($arg:tt)+) => {{ let _ = write!($p.out, $($arg)+); }};
+}
+
+macro_rules! sx {
+    ($p:expr, ($($hdr:tt)+) $(, $e:expr)* $(,)?) => {{
+        $p.out.push('(');
+        w!($p, $($hdr)+);
+        $($p.out.push(' '); $e;)*
+        $p.out.push(')');
+    }};
+}
+
+macro_rules! enter_arena {
+    ($self:expr, $arena:ident, $active:ident, $id:expr) => {{
+        let idx = $id.index();
+        let Some((node, _)) = $self.unit.$arena.get(idx) else {
+            w!($self, "<invalid-{}>", $id);
+            return;
+        };
+        if $self.$active[idx] {
+            w!($self, "<cycle-{}>", $id);
+            return;
+        }
+        $self.$active[idx] = true;
+        (idx, node)
+    }};
+}
 
 /// Formats `unit` into a deterministic S-expression for snapshot tests and debugging.
-///
-/// Handles out-of-bounds or cyclic arena references safely without panicking so
-/// malformed units can still be inspected.
 #[must_use]
 pub fn format_hir(unit: &HirUnit, interner: &Interner) -> String {
     let mut p = Printer {
@@ -25,32 +53,29 @@ pub fn format_hir(unit: &HirUnit, interner: &Interner) -> String {
         active_ariths: vec![false; unit.ariths.len()],
         active_conds: vec![false; unit.conds.len()],
     };
-    let _ = write!(p.out, "(hir {:?} ", unit.dialect);
-    p.stmt(unit.root);
-    p.out.push(')');
+    sx!(p, ("hir {:?}", unit.dialect), p.stmt(unit.root));
     p.out
 }
 
-pub(super) struct Printer<'a> {
-    pub(super) unit: &'a HirUnit,
-    pub(super) interner: &'a Interner,
-    pub(super) out: String,
-    pub(super) active_stmts: Vec<bool>,
-    pub(super) active_words: Vec<bool>,
-    pub(super) active_ariths: Vec<bool>,
-    pub(super) active_conds: Vec<bool>,
+struct Printer<'a> {
+    unit: &'a HirUnit,
+    interner: &'a Interner,
+    out: String,
+    active_stmts: Vec<bool>,
+    active_words: Vec<bool>,
+    active_ariths: Vec<bool>,
+    active_conds: Vec<bool>,
 }
 
 impl Printer<'_> {
-    pub(super) fn sym(&mut self, sym: Symbol) {
-        if let Some(bytes) = self.interner.try_resolve(sym) {
-            self.bytes(bytes);
-        } else {
-            let _ = write!(self.out, "sym#{}", sym.as_u32());
+    fn sym(&mut self, sym: Symbol) {
+        match self.interner.try_resolve(sym) {
+            Some(bytes) => self.bytes(bytes),
+            None => w!(self, "sym#{}", sym.as_u32()),
         }
     }
 
-    pub(super) fn bytes(&mut self, bytes: &[u8]) {
+    fn bytes(&mut self, bytes: &[u8]) {
         self.out.push('"');
         for &b in bytes {
             match b {
@@ -60,207 +85,171 @@ impl Printer<'_> {
                 b'\r' => self.out.push_str("\\r"),
                 b'\t' => self.out.push_str("\\t"),
                 0x20..=0x7e => self.out.push(char::from(b)),
-                _ => {
-                    let _ = write!(self.out, "\\x{b:02x}");
-                }
+                _ => w!(self, "\\x{b:02x}"),
             }
         }
         self.out.push('"');
     }
 
-    pub(super) fn word_group(&mut self, words: &[WordId]) {
-        self.out.push('(');
-        for (i, &w) in words.iter().enumerate() {
+    fn list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        for item in items {
+            self.out.push(' ');
+            f(self, item);
+        }
+    }
+
+    fn sep_list<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.out.push(' ');
             }
-            self.word(w);
+            f(self, item);
         }
+    }
+
+    fn word_group(&mut self, words: &[WordId]) {
+        self.out.push('(');
+        self.sep_list(words, |p, &w| p.word(w));
         self.out.push(')');
     }
 
-    pub(super) fn opt_arith(&mut self, id: Option<ArithId>) {
+    fn opt_arith(&mut self, id: Option<ArithId>) {
         match id {
             Some(a) => self.arith(a),
             None => self.out.push('_'),
         }
     }
 
-    pub(super) fn stmt(&mut self, id: StmtId) {
-        let idx = id.index();
-        let Some((stmt, _)) = self.unit.stmts.get(idx) else {
-            let _ = write!(self.out, "<invalid-{id}>");
-            return;
-        };
-        if self.active_stmts[idx] {
-            let _ = write!(self.out, "<cycle-{id}>");
-            return;
-        }
-        self.active_stmts[idx] = true;
+    fn form(&mut self, head: &str, f: impl FnOnce(&mut Self)) {
+        self.out.push('(');
+        self.out.push_str(head);
+        f(self);
+        self.out.push(')');
+    }
 
+    fn redir_form(&mut self, head: &str, redirs: &[RedirId], f: impl FnOnce(&mut Self)) {
+        self.form(head, |p| {
+            f(p);
+            p.redirs(redirs);
+        });
+    }
+
+    fn stmt(&mut self, id: StmtId) {
+        let (idx, stmt) = enter_arena!(self, stmts, active_stmts, id);
         match stmt {
             Stmt::Empty => self.out.push_str("(empty)"),
-            Stmt::Simple(cmd) => {
-                self.out.push_str("(simple");
+            Stmt::Simple(cmd) => self.redir_form("simple", &cmd.redirs, |p| {
                 if !cmd.assigns.is_empty() {
-                    self.out.push_str(" (assigns");
-                    for a in &cmd.assigns {
-                        self.out.push(' ');
-                        self.assign(a);
-                    }
-                    self.out.push(')');
+                    p.out.push(' ');
+                    p.form("assigns", |p| p.list(&cmd.assigns, Self::assign));
                 }
                 if !cmd.args.is_empty() {
-                    self.out.push_str(" (args");
-                    for &w in &cmd.args {
-                        self.out.push(' ');
-                        self.word(w);
-                    }
-                    self.out.push(')');
+                    p.out.push(' ');
+                    p.form("args", |p| p.list(&cmd.args, |p, &w| p.word(w)));
                 }
-                self.redirs(&cmd.redirs);
-                self.out.push(')');
-            }
+            }),
             Stmt::Pipeline {
                 stages,
                 pipe_stderr,
                 negated,
                 timed,
-            } => {
-                self.out.push_str("(pipeline");
+            } => self.form("pipeline", |p| {
                 if *negated {
-                    self.out.push_str(" :negated");
+                    p.out.push_str(" :negated");
                 }
                 if *timed {
-                    self.out.push_str(" :timed");
+                    p.out.push_str(" :timed");
                 }
                 if pipe_stderr.iter().any(|&v| v) {
-                    let _ = write!(self.out, " :pipe_stderr {pipe_stderr:?}");
+                    w!(p, " :pipe_stderr {pipe_stderr:?}");
                 }
-                for &s in stages {
-                    self.out.push(' ');
-                    self.stmt(s);
-                }
-                self.out.push(')');
-            }
+                p.list(stages, |p, &s| p.stmt(s));
+            }),
             Stmt::List { first, op, second } => {
-                let _ = write!(self.out, "(list {op:?} ");
-                self.stmt(*first);
-                self.out.push(' ');
-                self.stmt(*second);
-                self.out.push(')');
+                sx!(self, ("list {op:?}"), self.stmt(*first), self.stmt(*second));
             }
             Stmt::Subshell { body, redirs } => {
-                self.out.push_str("(subshell ");
-                self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
+                self.redir_form("subshell ", redirs, |p| p.stmt(*body))
             }
             Stmt::Block {
                 body,
                 scope,
                 redirs,
-            } => {
-                let _ = write!(self.out, "(block {scope:?} ");
-                self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
-            }
+            } => self.redir_form("block ", redirs, |p| {
+                w!(p, "{scope:?} ");
+                p.stmt(*body);
+            }),
             Stmt::If {
                 branches,
                 else_body,
                 redirs,
-            } => {
-                self.out.push_str("(if");
+            } => self.redir_form("if", redirs, |p| {
                 for &(cond, body) in branches {
-                    self.out.push_str(" (branch ");
-                    self.stmt(cond);
-                    self.out.push(' ');
-                    self.stmt(body);
-                    self.out.push(')');
+                    p.out.push(' ');
+                    sx!(p, ("branch"), p.stmt(cond), p.stmt(body));
                 }
                 if let Some(el) = else_body {
-                    self.out.push_str(" (else ");
-                    self.stmt(*el);
-                    self.out.push(')');
+                    p.out.push(' ');
+                    sx!(p, ("else"), p.stmt(*el));
                 }
-                self.redirs(redirs);
-                self.out.push(')');
-            }
+            }),
             Stmt::Loop(lp) => self.loop_stmt(lp),
             Stmt::Case {
                 scrutinee,
                 arms,
                 redirs,
-            } => {
-                self.out.push_str("(case ");
-                self.word(*scrutinee);
+            } => self.redir_form("case ", redirs, |p| {
+                p.word(*scrutinee);
                 for arm in arms {
-                    self.out.push_str(" (arm ");
-                    self.word_group(&arm.patterns);
-                    self.out.push(' ');
-                    self.stmt(arm.body);
-                    if arm.terminator != CaseTerminator::Break {
-                        let _ = write!(self.out, " {:?}", arm.terminator);
-                    }
-                    self.out.push(')');
+                    p.out.push(' ');
+                    p.form("arm ", |p| {
+                        p.word_group(&arm.patterns);
+                        p.out.push(' ');
+                        p.stmt(arm.body);
+                        if arm.terminator != CaseTerminator::Break {
+                            w!(p, " {:?}", arm.terminator);
+                        }
+                    });
                 }
-                self.redirs(redirs);
-                self.out.push(')');
-            }
-            Stmt::FuncDef { names, body, attrs } => {
-                self.out.push_str("(funcdef ");
-                self.word_group(names);
-                self.out.push(' ');
+            }),
+            Stmt::FuncDef { names, body, attrs } => self.form("funcdef ", |p| {
+                p.word_group(names);
+                p.out.push(' ');
                 if let Some(d) = attrs.sticky_emulation {
-                    let _ = write!(self.out, ":emulate {d:?} ");
+                    w!(p, ":emulate {d:?} ");
                 }
-                self.stmt(*body);
-                self.out.push(')');
-            }
+                p.stmt(*body);
+            }),
             Stmt::AnonFunc {
                 body, args, redirs, ..
-            } => {
-                self.out.push_str("(anonfunc ");
-                self.stmt(*body);
-                for &arg in args {
-                    self.out.push(' ');
-                    self.word(arg);
-                }
-                self.redirs(redirs);
-                self.out.push(')');
-            }
+            } => self.redir_form("anonfunc ", redirs, |p| {
+                p.stmt(*body);
+                p.list(args, |p, &w| p.word(w));
+            }),
             Stmt::ArithCmd { expr, redirs } => {
-                self.out.push_str("(arith-cmd ");
-                self.arith(*expr);
-                self.redirs(redirs);
-                self.out.push(')');
+                self.redir_form("arith-cmd ", redirs, |p| p.arith(*expr))
             }
             Stmt::CondCmd { expr, redirs } => {
-                self.out.push_str("(cond-cmd ");
-                self.cond(*expr);
-                self.redirs(redirs);
-                self.out.push(')');
+                self.redir_form("cond-cmd ", redirs, |p| p.cond(*expr))
             }
             Stmt::TryAlways {
                 try_body,
                 always_body,
             } => {
-                self.out.push_str("(try-always ");
-                self.stmt(*try_body);
-                self.out.push(' ');
-                self.stmt(*always_body);
-                self.out.push(')');
+                sx!(
+                    self,
+                    ("try-always"),
+                    self.stmt(*try_body),
+                    self.stmt(*always_body)
+                );
             }
-            Stmt::Coproc { name, body } => {
-                self.out.push_str("(coproc ");
+            Stmt::Coproc { name, body } => self.form("coproc ", |p| {
                 if let Some(sym) = name {
-                    self.sym(*sym);
-                    self.out.push(' ');
+                    p.sym(*sym);
+                    p.out.push(' ');
                 }
-                self.stmt(*body);
-                self.out.push(')');
-            }
+                p.stmt(*body);
+            }),
             Stmt::Flow(flow) => {
                 let (tag, arg) = match flow {
                     FlowControl::Return(w) => ("return", *w),
@@ -268,32 +257,31 @@ impl Printer<'_> {
                     FlowControl::Continue(w) => ("continue", *w),
                     FlowControl::Exit(w) => ("exit", *w),
                 };
-                let _ = write!(self.out, "(flow {tag}");
-                if let Some(w) = arg {
-                    self.out.push(' ');
-                    self.word(w);
-                }
-                self.out.push(')');
+                self.form("flow ", |p| {
+                    p.out.push_str(tag);
+                    if let Some(w) = arg {
+                        p.out.push(' ');
+                        p.word(w);
+                    }
+                });
             }
         }
-
         self.active_stmts[idx] = false;
     }
 
     fn loop_stmt(&mut self, lp: &LoopStmt) {
-        match lp {
+        let redirs = match lp {
             LoopStmt::While { cond, body, redirs } | LoopStmt::Until { cond, body, redirs } => {
                 let tag = if matches!(lp, LoopStmt::While { .. }) {
                     "while"
                 } else {
                     "until"
                 };
-                let _ = write!(self.out, "({tag} ");
+                w!(self, "({tag} ");
                 self.stmt(*cond);
                 self.out.push(' ');
                 self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
+                redirs
             }
             LoopStmt::ForIn {
                 var,
@@ -312,7 +300,7 @@ impl Printer<'_> {
                 } else {
                     "select"
                 };
-                let _ = write!(self.out, "({tag} ");
+                w!(self, "({tag} ");
                 self.sym(*var);
                 self.out.push(' ');
                 match items {
@@ -321,8 +309,7 @@ impl Printer<'_> {
                 }
                 self.out.push(' ');
                 self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
+                redirs
             }
             LoopStmt::CFor {
                 init,
@@ -339,8 +326,7 @@ impl Printer<'_> {
                 self.opt_arith(*step);
                 self.out.push(' ');
                 self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
+                redirs
             }
             LoopStmt::Repeat {
                 count,
@@ -351,22 +337,19 @@ impl Printer<'_> {
                 self.word(*count);
                 self.out.push(' ');
                 self.stmt(*body);
-                self.redirs(redirs);
-                self.out.push(')');
+                redirs
             }
-        }
+        };
+        self.redirs(redirs);
+        self.out.push(')');
     }
 
     fn assign(&mut self, assign: &Assignment) {
-        let _ = write!(self.out, "(assign {:?} ", assign.scope);
+        w!(self, "(assign {:?} ", assign.scope);
         match &assign.target {
             AssignTarget::Var(sym) => self.sym(*sym),
             AssignTarget::Subscript { var, index } => {
-                self.out.push_str("(sub ");
-                self.sym(*var);
-                self.out.push(' ');
-                self.word(*index);
-                self.out.push(')');
+                sx!(self, ("sub"), self.sym(*var), self.word(*index));
             }
         }
         self.out
@@ -375,23 +358,13 @@ impl Printer<'_> {
             AssignRhs::Scalar(w) => self.word(*w),
             AssignRhs::Array(items) => {
                 self.out.push_str("(array");
-                for item in items {
-                    self.out.push(' ');
-                    match item {
-                        ArrayInitItem::Value(w) => self.word(*w),
-                        ArrayInitItem::Keyed { key, value, append } => {
-                            if *append {
-                                self.out.push_str("(kv+ ");
-                            } else {
-                                self.out.push_str("(kv ");
-                            }
-                            self.word(*key);
-                            self.out.push(' ');
-                            self.word(*value);
-                            self.out.push(')');
-                        }
+                self.list(items, |p, item| match item {
+                    ArrayInitItem::Value(w) => p.word(*w),
+                    ArrayInitItem::Keyed { key, value, append } => {
+                        let tag = if *append { "kv+" } else { "kv" };
+                        sx!(p, ("{tag}"), p.word(*key), p.word(*value));
                     }
-                }
+                });
                 self.out.push(')');
             }
         }
@@ -399,28 +372,22 @@ impl Printer<'_> {
     }
 
     fn redirs(&mut self, redirs: &[RedirId]) {
-        if redirs.is_empty() {
-            return;
+        if !redirs.is_empty() {
+            self.out.push_str(" (redirs");
+            self.list(redirs, |p, &r| p.redir(r));
+            self.out.push(')');
         }
-        self.out.push_str(" (redirs");
-        for &r in redirs {
-            self.out.push(' ');
-            self.redir(r);
-        }
-        self.out.push(')');
     }
 
     fn redir(&mut self, id: RedirId) {
         let Some((redir, _)) = self.unit.redirs.get(id.index()) else {
-            let _ = write!(self.out, "<invalid-{id}>");
+            w!(self, "<invalid-{id}>");
             return;
         };
         self.out.push_str("(redir ");
         match redir.fd {
             RedirFd::Default => self.out.push_str("default"),
-            RedirFd::Explicit(fd) => {
-                let _ = write!(self.out, "fd:{fd}");
-            }
+            RedirFd::Explicit(fd) => w!(self, "fd:{fd}"),
             RedirFd::VarAlloc(sym) => {
                 self.out.push_str("var:");
                 self.sym(sym);
@@ -429,11 +396,11 @@ impl Printer<'_> {
         self.out.push(' ');
         match &redir.kind {
             RedirKind::File { mode, target } => {
-                let _ = write!(self.out, "{mode:?} ");
+                w!(self, "{mode:?} ");
                 self.word(*target);
             }
             RedirKind::Dup { target, move_fd } => {
-                let _ = write!(self.out, "dup(move={move_fd}) ");
+                w!(self, "dup(move={move_fd}) ");
                 self.word(*target);
             }
             RedirKind::Close => self.out.push_str("close"),
@@ -442,13 +409,13 @@ impl Printer<'_> {
                 clobber,
                 target,
             } => {
-                let _ = write!(self.out, "both(append={append},clobber={clobber}) ");
+                w!(self, "both(append={append},clobber={clobber}) ");
                 self.word(*target);
             }
             RedirKind::HereDoc {
                 strip_tabs, body, ..
             } => {
-                let _ = write!(self.out, "heredoc(strip={strip_tabs}) ");
+                w!(self, "heredoc(strip={strip_tabs}) ");
                 match body {
                     HereDocBody::Literal(b) => self.bytes(b.as_bytes()),
                     HereDocBody::Expanded(w) => self.word(*w),
@@ -460,5 +427,305 @@ impl Printer<'_> {
             }
         }
         self.out.push(')');
+    }
+
+    fn word(&mut self, id: WordId) {
+        let (idx, word) = enter_arena!(self, words, active_words, id);
+        self.out.push_str("(word");
+        if let Some(mode) = word.concat_override {
+            w!(self, " :concat {mode:?}");
+        }
+        self.list(&word.parts, Self::word_part);
+        self.out.push(')');
+        self.active_words[idx] = false;
+    }
+
+    fn word_part(&mut self, part: &WordPart) {
+        match part {
+            WordPart::Literal { bytes, quoted } => {
+                let tag = if *quoted { "qlit" } else { "lit" };
+                sx!(self, ("{tag}"), self.bytes(bytes.as_bytes()));
+            }
+            WordPart::DoubleQuoted(parts) => {
+                self.out.push_str("(dquote");
+                self.list(parts, Self::word_part);
+                self.out.push(')');
+            }
+            WordPart::Tilde(t) => sx!(
+                self,
+                ("tilde"),
+                match t {
+                    TildePrefix::Home => self.out.push_str("home"),
+                    TildePrefix::User(u) => self.bytes(u.as_bytes()),
+                    TildePrefix::Pwd => self.out.push_str("pwd"),
+                    TildePrefix::OldPwd => self.out.push_str("oldpwd"),
+                    TildePrefix::DirStack { offset } => w!(self, "stack:{offset}"),
+                    TildePrefix::NamedDir(sym) => self.sym(*sym),
+                }
+            ),
+            WordPart::Brace(brace) => sx!(
+                self,
+                ("brace"),
+                match brace {
+                    BraceExpr::Alternation(words) => self.word_group(words),
+                    BraceExpr::Ccl(w) => {
+                        self.out.push_str("ccl ");
+                        self.word(*w);
+                    }
+                    other => w!(self, "{other:?}"),
+                }
+            ),
+            WordPart::Param(param) => self.param(param),
+            WordPart::CmdSubst { body, mode } => {
+                sx!(self, ("cmd-subst {mode:?}"), self.stmt(*body))
+            }
+            WordPart::Arith(id) => sx!(self, ("arith"), self.arith(*id)),
+            WordPart::ProcSubst { dir, body } => {
+                sx!(self, ("proc-subst {dir:?}"), self.stmt(*body))
+            }
+            WordPart::Glob(glob) => match glob {
+                GlobPart::ExtGlob { kind, patterns } => {
+                    sx!(self, ("glob ext {kind:?}"), self.word_group(patterns));
+                }
+                GlobPart::ZshNegate(w) => sx!(self, ("glob neg"), self.word(*w)),
+                GlobPart::ZshExclude { include, exclude } => {
+                    sx!(
+                        self,
+                        ("glob excl"),
+                        self.word(*include),
+                        self.word(*exclude)
+                    );
+                }
+                GlobPart::ZshRepeat {
+                    pattern,
+                    one_or_more,
+                } => {
+                    sx!(
+                        self,
+                        ("glob repeat(plus={one_or_more})"),
+                        self.word(*pattern)
+                    );
+                }
+                other => w!(self, "(glob {other:?})"),
+            },
+        }
+    }
+
+    fn param(&mut self, param: &ParamExpand) {
+        self.out.push_str("(param ");
+        match &param.target {
+            ParamTarget::Named(sym) => self.sym(*sym),
+            ParamTarget::Positional(n) => w!(self, "${n}"),
+            ParamTarget::Special(sp) => w!(self, "{sp:?}"),
+            ParamTarget::Nested(inner) => self.param(inner),
+        }
+        if let Some(sub) = &param.subscript {
+            self.out.push_str(" [");
+            match sub {
+                Subscript::At => self.out.push('@'),
+                Subscript::Star => self.out.push('*'),
+                Subscript::Index(id) | Subscript::IndexOrKey { arith: id, .. } => self.arith(*id),
+                Subscript::Slice { start, end, .. } => {
+                    self.arith(*start);
+                    self.out.push(',');
+                    self.opt_arith(*end);
+                }
+                Subscript::Key(w) => self.word(*w),
+                Subscript::Fish(items) => self.sep_list(items, |p, item| match item {
+                    FishIndex::Single(id) => p.arith(*id),
+                    FishIndex::Range { start, end } => {
+                        p.opt_arith(*start);
+                        p.out.push_str("..");
+                        p.opt_arith(*end);
+                    }
+                }),
+            }
+            self.out.push(']');
+        }
+        match &param.op {
+            ParamOp::None => {}
+            ParamOp::Length => self.out.push_str(" :len"),
+            ParamOp::Keys { splice } => w!(self, " :keys(splice={splice})"),
+            ParamOp::Indirect => self.out.push_str(" :indirect"),
+            ParamOp::Default { colon_null, word }
+            | ParamOp::AssignDefault { colon_null, word }
+            | ParamOp::Alternate { colon_null, word } => {
+                let tag = match param.op {
+                    ParamOp::Default { .. } => "default",
+                    ParamOp::AssignDefault { .. } => "assign-default",
+                    _ => "alt",
+                };
+                w!(self, " :{tag}(colon={colon_null}) ");
+                self.word(*word);
+            }
+            ParamOp::ErrorIfUnset { colon_null, msg } => {
+                w!(self, " :err-unset(colon={colon_null})");
+                if let Some(w) = msg {
+                    self.out.push(' ');
+                    self.word(*w);
+                }
+            }
+            ParamOp::Trim {
+                side,
+                longest,
+                pattern,
+            } => {
+                w!(self, " :trim({side},longest={longest}) ");
+                self.word(*pattern);
+            }
+            ParamOp::Replace {
+                mode,
+                pattern,
+                replacement,
+            } => {
+                w!(self, " :replace({mode:?}) ");
+                self.word(*pattern);
+                self.out.push(' ');
+                self.word(*replacement);
+            }
+            ParamOp::CaseMod { mode, pattern } => {
+                w!(self, " :case({mode:?})");
+                if let Some(w) = pattern {
+                    self.out.push(' ');
+                    self.word(*w);
+                }
+            }
+            ParamOp::BadSubst(msg) => w!(self, " :bad-subst({:?})", msg.as_bytes()),
+        }
+        if !param.zsh_flags.is_empty() {
+            w!(self, " :flags {:?}", param.zsh_flags);
+        }
+        if !param.modifiers.is_empty() {
+            self.out.push_str(" :mods (");
+            self.sep_list(&param.modifiers, |p, m| match m {
+                ZshModifier::Substitute {
+                    pattern,
+                    replacement,
+                    global,
+                } => {
+                    sx!(
+                        p,
+                        ("sub global={global}"),
+                        p.word(*pattern),
+                        p.word(*replacement)
+                    );
+                }
+                other => w!(p, "{other:?}"),
+            });
+            self.out.push(')');
+        }
+        if param.exists_test {
+            self.out.push_str(" :exists");
+        }
+        self.out.push(')');
+    }
+
+    fn arith(&mut self, id: ArithId) {
+        let (idx, expr) = enter_arena!(self, ariths, active_ariths, id);
+        match expr {
+            ArithExpr::Int(n) => w!(self, "{n}"),
+            ArithExpr::Float(v) => w!(self, "{v}"),
+            ArithExpr::Var(sym) => self.sym(*sym),
+            ArithExpr::Subscript { var, index } => {
+                sx!(self, ("aref"), self.sym(*var), self.arith(*index));
+            }
+            ArithExpr::Word(w) | ArithExpr::Dynamic(w) => self.word(*w),
+            ArithExpr::Unary { op, expr } => sx!(self, ("{op:?}"), self.arith(*expr)),
+            ArithExpr::Binary { op, lhs, rhs } => {
+                sx!(self, ("{op:?}"), self.arith(*lhs), self.arith(*rhs));
+            }
+            ArithExpr::Assign {
+                op,
+                target,
+                index,
+                value,
+            } => {
+                w!(self, "({op:?} ");
+                self.sym(*target);
+                if let Some(i) = index {
+                    self.out.push('[');
+                    self.arith(*i);
+                    self.out.push(']');
+                }
+                self.out.push(' ');
+                self.arith(*value);
+                self.out.push(')');
+            }
+            ArithExpr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                sx!(
+                    self,
+                    ("?:"),
+                    self.arith(*cond),
+                    self.arith(*then_expr),
+                    self.arith(*else_expr)
+                );
+            }
+            ArithExpr::Comma { lhs, rhs } => {
+                sx!(self, (","), self.arith(*lhs), self.arith(*rhs));
+            }
+            ArithExpr::PreInc { var, .. }
+            | ArithExpr::PreDec { var, .. }
+            | ArithExpr::PostInc { var, .. }
+            | ArithExpr::PostDec { var, .. } => {
+                let tag = match expr {
+                    ArithExpr::PreInc { .. } => "++pre",
+                    ArithExpr::PreDec { .. } => "--pre",
+                    ArithExpr::PostInc { .. } => "++post",
+                    _ => "--post",
+                };
+                sx!(self, ("{tag}"), self.sym(*var));
+            }
+            ArithExpr::Call { name, args, .. } => {
+                self.out.push_str("(call ");
+                self.sym(*name);
+                self.list(args, |p, &a| p.arith(a));
+                self.out.push(')');
+            }
+            ArithExpr::CharCode(sym) => {
+                self.out.push('#');
+                self.sym(*sym);
+            }
+            ArithExpr::LeadingZeroInt(raw) => {
+                w!(self, "{}", String::from_utf8_lossy(raw.as_bytes()))
+            }
+            ArithExpr::Format { expr, .. } => sx!(self, ("fmt"), self.arith(*expr)),
+            ArithExpr::Error(msg) => {
+                w!(self, "(err {:?})", String::from_utf8_lossy(msg.as_bytes()))
+            }
+        }
+        self.active_ariths[idx] = false;
+    }
+
+    fn cond(&mut self, id: CondId) {
+        let (idx, expr) = enter_arena!(self, conds, active_conds, id);
+        match expr {
+            CondExpr::WordNonEmpty(w) => sx!(self, ("non-empty"), self.word(*w)),
+            CondExpr::Unary { op, arg } => {
+                sx!(self, ("unary"), self.bytes(op.as_bytes()), self.word(*arg));
+            }
+            CondExpr::Binary { op, lhs, rhs } => {
+                sx!(
+                    self,
+                    ("binary"),
+                    self.bytes(op.as_bytes()),
+                    self.word(*lhs),
+                    self.word(*rhs)
+                );
+            }
+            CondExpr::Not(inner) => sx!(self, ("not"), self.cond(*inner)),
+            CondExpr::And(lhs, rhs) | CondExpr::Or(lhs, rhs) => {
+                let tag = if matches!(expr, CondExpr::And(..)) {
+                    "and"
+                } else {
+                    "or"
+                };
+                sx!(self, ("{tag}"), self.cond(*lhs), self.cond(*rhs));
+            }
+        }
+        self.active_conds[idx] = false;
     }
 }

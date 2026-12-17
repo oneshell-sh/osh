@@ -107,13 +107,42 @@ enum State {
     Visited,
 }
 
+struct ArenaCheck(Vec<State>);
+
+impl ArenaCheck {
+    fn new(len: usize) -> Self {
+        Self(vec![State::Unvisited; len])
+    }
+
+    fn enter<E>(
+        &mut self,
+        idx: usize,
+        on_oob: impl FnOnce(usize) -> E,
+        on_cycle: impl FnOnce() -> E,
+    ) -> Result<bool, E> {
+        match self.0.get(idx).copied() {
+            None => Err(on_oob(self.0.len())),
+            Some(State::Visited) => Ok(false),
+            Some(State::Visiting) => Err(on_cycle()),
+            Some(State::Unvisited) => {
+                self.0[idx] = State::Visiting;
+                Ok(true)
+            }
+        }
+    }
+
+    fn finish(&mut self, idx: usize) {
+        self.0[idx] = State::Visited;
+    }
+}
+
 struct Verifier<'a> {
     unit: &'a HirUnit,
-    stmts: Vec<State>,
-    words: Vec<State>,
-    redirs: Vec<State>,
-    ariths: Vec<State>,
-    conds: Vec<State>,
+    stmts: ArenaCheck,
+    words: ArenaCheck,
+    redirs: ArenaCheck,
+    ariths: ArenaCheck,
+    conds: ArenaCheck,
 }
 
 /// Verifies all arena handles, root validity, and acyclicity across `unit`.
@@ -130,16 +159,14 @@ pub fn verify_hir(unit: &HirUnit) -> Result<(), HirVerifyError> {
             stmt_count: unit.stmts.len(),
         });
     }
-
     let mut v = Verifier {
         unit,
-        stmts: vec![State::Unvisited; unit.stmts.len()],
-        words: vec![State::Unvisited; unit.words.len()],
-        redirs: vec![State::Unvisited; unit.redirs.len()],
-        ariths: vec![State::Unvisited; unit.ariths.len()],
-        conds: vec![State::Unvisited; unit.conds.len()],
+        stmts: ArenaCheck::new(unit.stmts.len()),
+        words: ArenaCheck::new(unit.words.len()),
+        redirs: ArenaCheck::new(unit.redirs.len()),
+        ariths: ArenaCheck::new(unit.ariths.len()),
+        conds: ArenaCheck::new(unit.conds.len()),
     };
-
     v.stmt(unit.root)?;
     for i in 0..unit.stmts.len() {
         v.stmt(StmtId(i as u32))?;
@@ -161,17 +188,11 @@ pub fn verify_hir(unit: &HirUnit) -> Result<(), HirVerifyError> {
 
 impl Verifier<'_> {
     fn words(&mut self, ids: &[WordId]) -> Result<(), HirVerifyError> {
-        for &w in ids {
-            self.word(w)?;
-        }
-        Ok(())
+        ids.iter().try_for_each(|&w| self.word(w))
     }
 
     fn redirs(&mut self, ids: &[RedirId]) -> Result<(), HirVerifyError> {
-        for &r in ids {
-            self.redir(r)?;
-        }
-        Ok(())
+        ids.iter().try_for_each(|&r| self.redir(r))
     }
 
     fn opt_word(&mut self, id: Option<WordId>) -> Result<(), HirVerifyError> {
@@ -184,19 +205,13 @@ impl Verifier<'_> {
 
     fn stmt(&mut self, id: StmtId) -> Result<(), HirVerifyError> {
         let idx = id.index();
-        match self.stmts.get(idx).copied() {
-            None => {
-                return Err(HirVerifyError::InvalidStmtId {
-                    id,
-                    stmt_count: self.unit.stmts.len(),
-                });
-            }
-            Some(State::Visited) => return Ok(()),
-            Some(State::Visiting) => return Err(HirVerifyError::StmtCycle { id }),
-            Some(State::Unvisited) => {}
+        if !self.stmts.enter(
+            idx,
+            |stmt_count| HirVerifyError::InvalidStmtId { id, stmt_count },
+            || HirVerifyError::StmtCycle { id },
+        )? {
+            return Ok(());
         }
-        self.stmts[idx] = State::Visiting;
-
         match &self.unit.stmts[idx].0 {
             Stmt::Empty => {}
             Stmt::Simple(cmd) => {
@@ -218,9 +233,7 @@ impl Verifier<'_> {
                         pipe_stderr: pipe_stderr.len(),
                     });
                 }
-                for &s in stages {
-                    self.stmt(s)?;
-                }
+                stages.iter().try_for_each(|&s| self.stmt(s))?;
             }
             Stmt::List { first, second, .. } => {
                 self.stmt(*first)?;
@@ -284,18 +297,14 @@ impl Verifier<'_> {
                 self.stmt(*always_body)?;
             }
             Stmt::Coproc { body, .. } => self.stmt(*body)?,
-            Stmt::Flow(flow) => {
-                let arg = match flow {
-                    FlowControl::Return(w)
-                    | FlowControl::Break(w)
-                    | FlowControl::Continue(w)
-                    | FlowControl::Exit(w) => *w,
-                };
-                self.opt_word(arg)?;
-            }
+            Stmt::Flow(
+                FlowControl::Return(w)
+                | FlowControl::Break(w)
+                | FlowControl::Continue(w)
+                | FlowControl::Exit(w),
+            ) => self.opt_word(*w)?,
         }
-
-        self.stmts[idx] = State::Visited;
+        self.stmts.finish(idx);
         Ok(())
     }
 
@@ -355,88 +364,64 @@ impl Verifier<'_> {
         }
         match &assign.rhs {
             AssignRhs::Scalar(w) => self.word(*w),
-            AssignRhs::Array(items) => {
-                for item in items {
-                    match item {
-                        ArrayInitItem::Value(w) => self.word(*w)?,
-                        ArrayInitItem::Keyed { key, value, .. } => {
-                            self.word(*key)?;
-                            self.word(*value)?;
-                        }
-                    }
+            AssignRhs::Array(items) => items.iter().try_for_each(|item| match item {
+                ArrayInitItem::Value(w) => self.word(*w),
+                ArrayInitItem::Keyed { key, value, .. } => {
+                    self.word(*key)?;
+                    self.word(*value)
                 }
-                Ok(())
-            }
+            }),
         }
     }
 
     fn redir(&mut self, id: RedirId) -> Result<(), HirVerifyError> {
         let idx = id.index();
-        match self.redirs.get(idx).copied() {
-            None => {
-                return Err(HirVerifyError::InvalidRedirId {
-                    id,
-                    redir_count: self.unit.redirs.len(),
-                });
-            }
-            Some(State::Visited) => return Ok(()),
-            Some(State::Visiting) => return Err(HirVerifyError::RedirCycle { id }),
-            Some(State::Unvisited) => {}
+        if !self.redirs.enter(
+            idx,
+            |redir_count| HirVerifyError::InvalidRedirId { id, redir_count },
+            || HirVerifyError::RedirCycle { id },
+        )? {
+            return Ok(());
         }
-        self.redirs[idx] = State::Visiting;
-
         match &self.unit.redirs[idx].0.kind {
             RedirKind::File { target, .. }
             | RedirKind::Dup { target, .. }
             | RedirKind::BothOut { target, .. }
-            | RedirKind::HereString(target) => self.word(*target)?,
-            RedirKind::HereDoc {
-                body: HereDocBody::Expanded(w),
+            | RedirKind::HereString(target)
+            | RedirKind::HereDoc {
+                body: HereDocBody::Expanded(target),
                 ..
-            } => self.word(*w)?,
+            } => self.word(*target)?,
             RedirKind::Close
             | RedirKind::HereDoc {
                 body: HereDocBody::Literal(_),
                 ..
             } => {}
         }
-
-        self.redirs[idx] = State::Visited;
+        self.redirs.finish(idx);
         Ok(())
     }
 
     fn word(&mut self, id: WordId) -> Result<(), HirVerifyError> {
         let idx = id.index();
-        match self.words.get(idx).copied() {
-            None => {
-                return Err(HirVerifyError::InvalidWordId {
-                    id,
-                    word_count: self.unit.words.len(),
-                });
-            }
-            Some(State::Visited) => return Ok(()),
-            Some(State::Visiting) => return Err(HirVerifyError::WordCycle { id }),
-            Some(State::Unvisited) => {}
+        if !self.words.enter(
+            idx,
+            |word_count| HirVerifyError::InvalidWordId { id, word_count },
+            || HirVerifyError::WordCycle { id },
+        )? {
+            return Ok(());
         }
-        self.words[idx] = State::Visiting;
-
         for part in &self.unit.words[idx].0.parts {
             self.word_part(part)?;
         }
-
-        self.words[idx] = State::Visited;
+        self.words.finish(idx);
         Ok(())
     }
 
     fn word_part(&mut self, part: &WordPart) -> Result<(), HirVerifyError> {
         match part {
             WordPart::Literal { .. } | WordPart::Tilde(_) => Ok(()),
-            WordPart::DoubleQuoted(inner) => {
-                for p in inner {
-                    self.word_part(p)?;
-                }
-                Ok(())
-            }
+            WordPart::DoubleQuoted(inner) => inner.iter().try_for_each(|p| self.word_part(p)),
             WordPart::Brace(BraceExpr::Alternation(words)) => self.words(words),
             WordPart::Brace(BraceExpr::Ccl(w)) => self.word(*w),
             WordPart::Brace(_) => Ok(()),
@@ -474,9 +459,7 @@ impl Verifier<'_> {
                 } => {
                     self.arith(*start)?;
                     self.opt_arith(*end)?;
-                    if let Some(w) = raw_key {
-                        self.word(*w)?;
-                    }
+                    self.opt_word(*raw_key)?;
                 }
                 Subscript::Key(w) => self.word(*w)?,
                 Subscript::Fish(indices) => {
@@ -514,10 +497,10 @@ impl Verifier<'_> {
                 self.word(*replacement)?;
             }
         }
-        for modifier in &param.modifiers {
-            self.verify_modifier(modifier)?;
-        }
-        Ok(())
+        param
+            .modifiers
+            .iter()
+            .try_for_each(|m| self.verify_modifier(m))
     }
 
     fn verify_modifier(&mut self, modifier: &ZshModifier) -> Result<(), HirVerifyError> {
@@ -528,31 +511,24 @@ impl Verifier<'_> {
                 ..
             } => {
                 self.word(*pattern)?;
-                self.word(*replacement)?;
+                self.word(*replacement)
             }
             ZshModifier::Repeat { inner, .. } | ZshModifier::WordApply { inner, .. } => {
-                self.verify_modifier(inner)?;
+                self.verify_modifier(inner)
             }
-            _ => {}
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn arith(&mut self, id: ArithId) -> Result<(), HirVerifyError> {
         let idx = id.index();
-        match self.ariths.get(idx).copied() {
-            None => {
-                return Err(HirVerifyError::InvalidArithId {
-                    id,
-                    arith_count: self.unit.ariths.len(),
-                });
-            }
-            Some(State::Visited) => return Ok(()),
-            Some(State::Visiting) => return Err(HirVerifyError::ArithCycle { id }),
-            Some(State::Unvisited) => {}
+        if !self.ariths.enter(
+            idx,
+            |arith_count| HirVerifyError::InvalidArithId { id, arith_count },
+            || HirVerifyError::ArithCycle { id },
+        )? {
+            return Ok(());
         }
-        self.ariths[idx] = State::Visiting;
-
         match &self.unit.ariths[idx].0 {
             ArithExpr::Int(_)
             | ArithExpr::Float(_)
@@ -562,15 +538,9 @@ impl Verifier<'_> {
             | ArithExpr::Error(_) => {}
             ArithExpr::Subscript { index, .. }
             | ArithExpr::Unary { expr: index, .. }
-            | ArithExpr::Format { expr: index, .. } => {
-                self.arith(*index)?;
-            }
+            | ArithExpr::Format { expr: index, .. } => self.arith(*index)?,
             ArithExpr::Word(w) | ArithExpr::Dynamic(w) => self.word(*w)?,
-            ArithExpr::Call { args, .. } => {
-                for &a in args {
-                    self.arith(a)?;
-                }
-            }
+            ArithExpr::Call { args, .. } => args.iter().try_for_each(|&a| self.arith(a))?,
             ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
                 self.arith(*lhs)?;
                 self.arith(*rhs)?;
@@ -593,26 +563,19 @@ impl Verifier<'_> {
             | ArithExpr::PostInc { index, .. }
             | ArithExpr::PostDec { index, .. } => self.opt_arith(*index)?,
         }
-
-        self.ariths[idx] = State::Visited;
+        self.ariths.finish(idx);
         Ok(())
     }
 
     fn cond(&mut self, id: CondId) -> Result<(), HirVerifyError> {
         let idx = id.index();
-        match self.conds.get(idx).copied() {
-            None => {
-                return Err(HirVerifyError::InvalidCondId {
-                    id,
-                    cond_count: self.unit.conds.len(),
-                });
-            }
-            Some(State::Visited) => return Ok(()),
-            Some(State::Visiting) => return Err(HirVerifyError::CondCycle { id }),
-            Some(State::Unvisited) => {}
+        if !self.conds.enter(
+            idx,
+            |cond_count| HirVerifyError::InvalidCondId { id, cond_count },
+            || HirVerifyError::CondCycle { id },
+        )? {
+            return Ok(());
         }
-        self.conds[idx] = State::Visiting;
-
         match &self.unit.conds[idx].0 {
             CondExpr::WordNonEmpty(w) | CondExpr::Unary { arg: w, .. } => self.word(*w)?,
             CondExpr::Binary { lhs, rhs, .. } => {
@@ -625,8 +588,7 @@ impl Verifier<'_> {
                 self.cond(*rhs)?;
             }
         }
-
-        self.conds[idx] = State::Visited;
+        self.conds.finish(idx);
         Ok(())
     }
 }

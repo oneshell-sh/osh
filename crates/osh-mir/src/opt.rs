@@ -5,7 +5,6 @@
 //! `GuardEpoch` hoisting, static `LocalSlot` promotion, and pattern specialization.
 
 pub mod const_fold;
-pub mod effects;
 pub mod loop_opt;
 
 #[cfg(test)]
@@ -79,12 +78,10 @@ pub fn optimize_mir(func: &mut MirFunction) -> OptStats {
     stats.patterns_specialized += loop_opt::specialize_patterns(func);
 
     if func.blocks.is_empty() {
-        effects::analyze_effects_local(func);
         return stats;
     }
 
     stats.merge(const_fold::run(func));
-    stats.subshells_inlined += effects::analyze_effects_local(func);
 
     let (hoisted, eliminated) = loop_opt::hoist_and_dedup_epoch_guards(func);
     stats.guards_hoisted += hoisted;

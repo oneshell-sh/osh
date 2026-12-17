@@ -31,9 +31,6 @@ impl Error for NulByteError {}
 
 /// Validated NUL-free byte string guaranteed safe for POSIX `open`, `execve`, and `envp`.
 ///
-/// Internally maintains a trailing NUL terminator so both raw slices and C strings
-/// are available in O(1) without reallocation.
-///
 /// # Examples
 ///
 /// ```
@@ -57,49 +54,42 @@ impl NulFreeBytes {
         })
     }
 
-    /// Returns the byte slice without the trailing NUL terminator.
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
 
-    /// Returns the NUL-terminated byte slice including the trailing `0u8`.
     #[inline]
     #[must_use]
     pub fn as_c_bytes(&self) -> &[u8] {
         self.0.as_bytes_with_nul()
     }
 
-    /// Borrows this value as a [`CStr`].
     #[inline]
     #[must_use]
     pub fn as_c_str(&self) -> &CStr {
         self.0.as_c_str()
     }
 
-    /// Consumes this value and returns the underlying [`CString`].
     #[inline]
     #[must_use]
     pub fn into_c_string(self) -> CString {
         self.0
     }
 
-    /// Consumes this value and returns the byte vector without the trailing NUL.
     #[inline]
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0.into_bytes()
     }
 
-    /// Returns the byte length excluding the trailing NUL.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.as_bytes().len()
     }
 
-    /// Returns `true` if there are zero bytes before the trailing NUL.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -135,34 +125,20 @@ impl Borrow<[u8]> for NulFreeBytes {
     }
 }
 
-impl TryFrom<&[u8]> for NulFreeBytes {
-    type Error = NulByteError;
-
-    fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
+macro_rules! impl_try_from_nfb {
+    ($($t:ty => |$v:ident| $conv:expr),* $(,)?) => {
+        $(impl TryFrom<$t> for NulFreeBytes {
+            type Error = NulByteError;
+            fn try_from($v: $t) -> Result<Self, Self::Error> {
+                Self::new($conv)
+            }
+        })*
+    };
 }
 
-impl TryFrom<&str> for NulFreeBytes {
-    type Error = NulByteError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<Vec<u8>> for NulFreeBytes {
-    type Error = NulByteError;
-
-    fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl TryFrom<&SmallBytes> for NulFreeBytes {
-    type Error = NulByteError;
-
-    fn try_from(value: &SmallBytes) -> Result<Self, Self::Error> {
-        Self::new(value.as_bytes())
-    }
+impl_try_from_nfb! {
+    &[u8] => |v| v,
+    &str => |v| v,
+    Vec<u8> => |v| v,
+    &SmallBytes => |v| v.as_bytes(),
 }

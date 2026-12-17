@@ -684,7 +684,8 @@ pub(super) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
             ksh_glob: ctx.state.syntax.ksh_glob,
             nocase: ctx.state.policy.glob_nocase,
         },
-    );
+    )
+    .with_multibyte(active_str_indexing(ctx).is_utf8());
 
     let filtered = match val {
         ParamVal::Unset => ParamVal::Unset,

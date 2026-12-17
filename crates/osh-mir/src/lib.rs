@@ -9,7 +9,7 @@
 //!
 //! ```
 //! use osh_core::{DialectId, Interner, SourceId, Span};
-//! use osh_mir::{MirBuilder, format_mir, verify_mir};
+//! use osh_mir::{MirBuilder, verify_mir};
 //!
 //! let mut interner = Interner::new();
 //! let name = interner.intern_str("zero");
@@ -27,24 +27,19 @@
 //! let mut func = b.build_verified().expect("valid MIR");
 //! let stats = osh_mir::optimize_mir(&mut func);
 //! assert!(stats.consts_folded >= 1);
-//! assert!(func.effects.pure_arith);
 //! assert_eq!(verify_mir(&func), Ok(()));
-//! assert!(format_mir(&func, &interner).contains("fn @zero"));
 //! ```
 
 mod builder;
 pub mod ir;
 pub mod opt;
-pub mod print;
 pub mod types;
 pub mod verify;
 
 pub use builder::MirBuilder;
 pub use ir::{MirBlock, MirFunction, MirInst, MirTerm};
-pub use opt::effects::analyze_effects;
 pub use opt::{OptStats, optimize_mir};
 pub use osh_hir::TrimSide;
-pub use print::format_mir;
 pub use types::{
     BuiltinId, CmpOp, CompiledPattern, DeoptPoint, DeoptPointId, EffectSummary, LocalSlot,
     LocalSlotMeta, MirBlockId, MirFuncId, MirTy, MirUnwindKind, MirUnwindRegion, MirVal,
@@ -141,13 +136,9 @@ mod tests {
 
         let func = b.build_verified().expect("valid SSA loop");
         assert_eq!(verify_mir(&func), Ok(()));
-
-        let printed = format_mir(&func, &interner);
-        assert!(printed.contains("fn @sum_and_trim (dialect=Zsh)"));
-        assert!(printed.contains("bb1(v0: i64, v1: i64) [loop_header]:"));
-        assert!(printed.contains("safepoint deopt0"));
-        assert!(printed.contains("trim.fast"));
-        assert!(printed.contains("loop.tick loop#0, deopt0"));
+        assert_eq!(func.name, Some(fn_name));
+        assert!(func.blocks[header.index()].is_loop_header);
+        assert_eq!(func.blocks[header.index()].params.len(), 2);
     }
 
     #[test]
@@ -415,15 +406,8 @@ mod tests {
         let mut func = b.build_verified().expect("valid extended MIR");
         let _ = optimize_mir(&mut func);
         assert_eq!(verify_mir(&func), Ok(()));
-        assert!(func.effects.jit_eligible);
-        assert!(!func.effects.pure_arith);
-
-        let text = format_mir(&func, &interner);
-        assert!(text.contains("array.get"));
-        assert!(text.contains("bytes.copy"));
-        assert!(text.contains("bytes.len"));
-        assert!(text.contains("assoc.set"));
-        assert!(text.contains("assoc.get"));
+        let dbg = format!("{func:?}");
+        assert!(dbg.contains("ArrayGet") && dbg.contains("BytesCopy") && dbg.contains("AssocSet"));
     }
 
     #[test]

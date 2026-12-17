@@ -14,11 +14,77 @@ use crate::vm::assign::array_init::{
     apply_assoc_delta, apply_indexed_delta, eval_assoc_array_delta, eval_indexed_array_delta,
     promote_existing_to_dense,
 };
+use crate::vm::assign::slice::concat_bytes;
 use crate::vm::assign::special::{
     AssignOutcome, check_uid_assign, ensure_special_tied_on_assign, maybe_warn_nested_var,
     maybe_warn_nested_var_kind,
 };
 use crate::vm::assign::{PathVarKind, clear_numeric_flags, sync_path_after_assign};
+
+fn prepare_in_place_append<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+    scope: AssignScope,
+    env_prefix: bool,
+    kind_label: &str,
+    tied_name: Option<&'static [u8]>,
+) {
+    if !env_prefix && scope == AssignScope::Default {
+        maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, kind_label);
+        if ctx.state.policy.dialect == osh_core::DialectId::Zsh
+            && let Some(name_bytes) = tied_name
+        {
+            ensure_special_tied_on_assign(ctx.state, name_bytes);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fallback array append commit carries target symbol, scope, and special-var metadata"
+)]
+fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    sym: Symbol,
+    val: Value,
+    scope: AssignScope,
+    env_prefix: bool,
+    uid_name: Option<&'static [u8]>,
+    path_kind: PathVarKind,
+    demoted: bool,
+) -> Result<AssignOutcome, VmError> {
+    if let Some(uid_bytes) = uid_name
+        && !check_uid_assign(ctx.world, uid_bytes, &val)
+    {
+        return Ok(AssignOutcome::AbortCommand);
+    }
+    if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
+        maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
+    }
+    if demoted {
+        clear_numeric_flags(ctx, sym);
+    }
+    ctx.state
+        .scopes
+        .set_var(sym, val, scope, &ctx.state.policy)?;
+    sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+    Ok(AssignOutcome::Ok)
+}
+
+fn append_scalar_to_dense(elems: &mut Vec<SmallBytes>, s: SmallBytes, ksh_arrays: bool) {
+    if ksh_arrays && !elems.is_empty() {
+        elems[0] = concat_bytes(elems[0].as_bytes(), s.as_bytes());
+    } else {
+        elems.push(s);
+    }
+}
+
+fn prepend_scalar_to_dense(head: SmallBytes, tail: Vec<SmallBytes>) -> Vec<SmallBytes> {
+    let mut out = Vec::with_capacity(1 + tail.len());
+    out.push(head);
+    out.extend(tail);
+    out
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -44,16 +110,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     if is_assoc {
         let mut delta = Some(eval_assoc_array_delta(ctx, unit, items)?);
         if uid_name.is_none() {
-            if !env_prefix && scope == AssignScope::Default {
-                maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, "association");
-            }
-            if !env_prefix
-                && scope == AssignScope::Default
-                && ctx.state.policy.dialect == osh_core::DialectId::Zsh
-                && let Some(name_bytes) = tied_name
-            {
-                ensure_special_tied_on_assign(ctx.state, name_bytes);
-            }
+            prepare_in_place_append(ctx, sym, scope, env_prefix, "association", tied_name);
             let outcome =
                 ctx.state
                     .scopes
@@ -83,35 +140,22 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let Some(d) = delta {
             apply_assoc_delta(&mut map, d, false);
         }
-        let val = Value::AssocArray(Box::new(map));
-        if let Some(uid_bytes) = uid_name
-            && !check_uid_assign(ctx.world, uid_bytes, &val)
-        {
-            return Ok(AssignOutcome::AbortCommand);
-        }
-        if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
-            maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
-        }
-        ctx.state
-            .scopes
-            .set_var(sym, val, scope, &ctx.state.policy)?;
-        sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
-        return Ok(AssignOutcome::Ok);
+        return commit_array_append_fallback(
+            ctx,
+            sym,
+            Value::AssocArray(Box::new(map)),
+            scope,
+            env_prefix,
+            uid_name,
+            path_kind,
+            false,
+        );
     }
 
     let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?);
     let base = ctx.state.policy.array_base;
     if uid_name.is_none() {
-        if !env_prefix && scope == AssignScope::Default {
-            maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, "array");
-        }
-        if !env_prefix
-            && scope == AssignScope::Default
-            && ctx.state.policy.dialect == osh_core::DialectId::Zsh
-            && let Some(name_bytes) = tied_name
-        {
-            ensure_special_tied_on_assign(ctx.state, name_bytes);
-        }
+        prepare_in_place_append(ctx, sym, scope, env_prefix, "array", tied_name);
         let outcome =
             ctx.state
                 .scopes
@@ -141,23 +185,16 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(d) = delta {
         apply_indexed_delta(&mut elems, d, base, false);
     }
-    let val = Value::DenseArray(elems);
-    if let Some(uid_bytes) = uid_name
-        && !check_uid_assign(ctx.world, uid_bytes, &val)
-    {
-        return Ok(AssignOutcome::AbortCommand);
-    }
-    if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
-        maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
-    }
-    if demoted {
-        clear_numeric_flags(ctx, sym);
-    }
-    ctx.state
-        .scopes
-        .set_var(sym, val, scope, &ctx.state.policy)?;
-    sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
-    Ok(AssignOutcome::Ok)
+    commit_array_append_fallback(
+        ctx,
+        sym,
+        Value::DenseArray(elems),
+        scope,
+        env_prefix,
+        uid_name,
+        path_kind,
+        demoted,
+    )
 }
 
 pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -187,16 +224,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    if !env_prefix && scope == AssignScope::Default {
-        maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, kind_label);
-    }
-    if !env_prefix
-        && scope == AssignScope::Default
-        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
-        && let Some(name_bytes) = tied_name
-    {
-        ensure_special_tied_on_assign(ctx.state, name_bytes);
-    }
+    prepare_in_place_append(ctx, sym, scope, env_prefix, kind_label, tied_name);
 
     let ksh_arrays = ctx.state.policy.array_base == osh_core::ArrayBase::ZeroBased;
     let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
@@ -206,28 +234,14 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
         .mutate_var_in_place(sym, scope, &ctx.state.policy, |val| match val {
             Value::DenseArray(a) => {
                 match std::mem::take(rhs) {
-                    Value::DenseArray(b) => {
-                        if strip_nuls {
-                            a.extend(b.into_iter().map(strip_nul_bytes));
-                        } else {
-                            a.extend(b);
-                        }
+                    Value::DenseArray(b) if strip_nuls => {
+                        a.extend(b.into_iter().map(strip_nul_bytes));
                     }
+                    Value::DenseArray(b) => a.extend(b),
                     other => {
                         let s = other.to_scalar_bytes(b' ');
                         let s = if strip_nuls { strip_nul_bytes(s) } else { s };
-                        if ksh_arrays {
-                            if a.is_empty() {
-                                a.push(s);
-                            } else {
-                                let mut buf = Vec::with_capacity(a[0].len() + s.len());
-                                buf.extend_from_slice(a[0].as_bytes());
-                                buf.extend_from_slice(s.as_bytes());
-                                a[0] = SmallBytes::from(buf);
-                            }
-                        } else {
-                            a.push(s);
-                        }
+                        append_scalar_to_dense(a, s, ksh_arrays);
                     }
                 }
                 true
@@ -242,29 +256,22 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                     add
                 };
                 if !add.is_empty() {
-                    let mut buf = Vec::with_capacity(cur.len() + add.len());
-                    buf.extend_from_slice(cur.as_bytes());
-                    buf.extend_from_slice(add.as_bytes());
-                    *cur = SmallBytes::from(buf);
+                    *cur = concat_bytes(cur.as_bytes(), add.as_bytes());
                 }
                 true
             }
             Value::AssocArray(a) => {
                 match std::mem::take(rhs) {
-                    Value::AssocArray(b) => {
-                        if strip_nuls {
-                            a.extend(
-                                (*b).into_iter()
-                                    .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v))),
-                            );
-                        } else {
-                            a.extend(*b);
-                        }
+                    Value::AssocArray(b) if strip_nuls => {
+                        a.extend(
+                            (*b).into_iter()
+                                .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v))),
+                        );
                     }
+                    Value::AssocArray(b) => a.extend(*b),
                     other => {
                         let s = other.to_scalar_bytes(b' ');
-                        let s = if strip_nuls { strip_nul_bytes(s) } else { s };
-                        *val = Value::Scalar(s);
+                        *val = Value::Scalar(if strip_nuls { strip_nul_bytes(s) } else { s });
                     }
                 }
                 true
@@ -301,18 +308,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (Value::DenseArray(a), other) => {
             let mut out = a.clone();
-            let s = other.to_scalar_bytes(b' ');
-            if ksh_arrays {
-                if out.is_empty() {
-                    out.push(s);
-                } else {
-                    let mut buf = out[0].as_bytes().to_vec();
-                    buf.extend_from_slice(s.as_bytes());
-                    out[0] = SmallBytes::from(buf);
-                }
-            } else {
-                out.push(s);
-            }
+            append_scalar_to_dense(&mut out, other.to_scalar_bytes(b' '), ksh_arrays);
             Ok((Value::DenseArray(out), false))
         }
         (Value::AssocArray(a), Value::AssocArray(b)) => {
@@ -321,24 +317,18 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok((Value::AssocArray(Box::new(out)), false))
         }
         (Value::AssocArray(_), other) => Ok((Value::Scalar(other.to_scalar_bytes(b' ')), false)),
-        (Value::Integer(n), Value::DenseArray(b)) => {
-            let mut out = Vec::with_capacity(1 + b.len());
-            out.push(SmallBytes::from(n.to_string()));
-            out.extend(b);
-            Ok((Value::DenseArray(out), true))
-        }
-        (Value::Float(f), Value::DenseArray(b)) => {
-            let mut out = Vec::with_capacity(1 + b.len());
-            out.push(SmallBytes::from(format!("{f}")));
-            out.extend(b);
-            Ok((Value::DenseArray(out), true))
-        }
-        (Value::Scalar(s), Value::DenseArray(b)) => {
-            let mut out = Vec::with_capacity(1 + b.len());
-            out.push(s.clone());
-            out.extend(b);
-            Ok((Value::DenseArray(out), false))
-        }
+        (Value::Integer(n), Value::DenseArray(b)) => Ok((
+            Value::DenseArray(prepend_scalar_to_dense(SmallBytes::from(n.to_string()), b)),
+            true,
+        )),
+        (Value::Float(f), Value::DenseArray(b)) => Ok((
+            Value::DenseArray(prepend_scalar_to_dense(SmallBytes::from(format!("{f}")), b)),
+            true,
+        )),
+        (Value::Scalar(s), Value::DenseArray(b)) => Ok((
+            Value::DenseArray(prepend_scalar_to_dense(s.clone(), b)),
+            false,
+        )),
         (Value::Integer(n), other) => {
             let n = *n;
             let rhs_bytes = other.to_scalar_bytes(b' ');
@@ -354,10 +344,10 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         (old_scalar, new_scalar) => {
             let a = old_scalar.to_scalar_bytes(b' ');
             let b = new_scalar.to_scalar_bytes(b' ');
-            let mut out = Vec::with_capacity(a.len() + b.len());
-            out.extend_from_slice(a.as_bytes());
-            out.extend_from_slice(b.as_bytes());
-            Ok((Value::Scalar(SmallBytes::from(out)), false))
+            Ok((
+                Value::Scalar(concat_bytes(a.as_bytes(), b.as_bytes())),
+                false,
+            ))
         }
     }
 }

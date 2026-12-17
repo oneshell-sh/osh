@@ -1,5 +1,7 @@
 //! Zsh glob qualifier mode-spec (`f:g+w:`, `f+020`), delimited-arg, and path-modifier helpers.
 
+use std::cmp::Ordering;
+
 use osh_core::SmallBytes;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,17 +20,11 @@ pub(super) struct ModeClause {
 
 pub(super) fn eval_mode_clauses(mode: u32, clauses: &[ModeClause]) -> bool {
     let perms = mode & 0o7777;
-    for clause in clauses {
-        let matched = match clause.op {
-            ModeOp::Plus => (perms & clause.bits) == clause.bits,
-            ModeOp::Minus => (perms & clause.bits) == 0,
-            ModeOp::Equal => (perms & clause.mask) == clause.bits,
-        };
-        if !matched {
-            return false;
-        }
-    }
-    true
+    clauses.iter().all(|c| match c.op {
+        ModeOp::Plus => (perms & c.bits) == c.bits,
+        ModeOp::Minus => (perms & c.bits) == 0,
+        ModeOp::Equal => (perms & c.mask) == c.bits,
+    })
 }
 
 pub(super) fn parse_f_qualifier_arg(bytes: &[u8], pos: &mut usize) -> Option<Vec<ModeClause>> {
@@ -63,8 +59,7 @@ pub(super) fn parse_f_qualifier_arg(bytes: &[u8], pos: &mut usize) -> Option<Vec
             bits,
         }]);
     }
-    let spec = parse_delimited_arg(bytes, pos)?;
-    parse_symbolic_mode_spec(spec)
+    parse_symbolic_mode_spec(parse_delimited_arg(bytes, pos)?)
 }
 
 fn parse_symbolic_mode_spec(spec: &[u8]) -> Option<Vec<ModeClause>> {
@@ -86,19 +81,19 @@ fn parse_symbolic_mode_spec(spec: &[u8]) -> Option<Vec<ModeClause>> {
             continue;
         }
         let mut idx = 0usize;
-        let (mut who_u, mut who_g, mut who_o) = (false, false, false);
-        while idx < part.len() {
-            match part[idx] {
-                b'u' => who_u = true,
-                b'g' => who_g = true,
-                b'o' => who_o = true,
-                b'a' => (who_u, who_g, who_o) = (true, true, true),
+        let mut mask = 0u32;
+        while let Some(&b) = part.get(idx) {
+            mask |= match b {
+                b'u' => 0o4700,
+                b'g' => 0o2070,
+                b'o' => 0o1007,
+                b'a' => 0o7777,
                 _ => break,
-            }
+            };
             idx += 1;
         }
-        if !who_u && !who_g && !who_o {
-            (who_u, who_g, who_o) = (true, true, true);
+        if mask == 0 {
+            mask = 0o7777;
         }
         let op = match *part.get(idx)? {
             b'+' => ModeOp::Plus,
@@ -107,64 +102,16 @@ fn parse_symbolic_mode_spec(spec: &[u8]) -> Option<Vec<ModeClause>> {
             _ => return None,
         };
         idx += 1;
-        let mut mask = 0u32;
-        if who_u {
-            mask |= 0o4700;
-        }
-        if who_g {
-            mask |= 0o2070;
-        }
-        if who_o {
-            mask |= 0o1007;
-        }
         let mut bits = 0u32;
-        while idx < part.len() {
-            match part[idx] {
-                b'r' => {
-                    if who_u {
-                        bits |= 0o400;
-                    }
-                    if who_g {
-                        bits |= 0o040;
-                    }
-                    if who_o {
-                        bits |= 0o004;
-                    }
-                }
-                b'w' => {
-                    if who_u {
-                        bits |= 0o200;
-                    }
-                    if who_g {
-                        bits |= 0o020;
-                    }
-                    if who_o {
-                        bits |= 0o002;
-                    }
-                }
-                b'x' => {
-                    if who_u {
-                        bits |= 0o100;
-                    }
-                    if who_g {
-                        bits |= 0o010;
-                    }
-                    if who_o {
-                        bits |= 0o001;
-                    }
-                }
-                b's' => {
-                    if who_u {
-                        bits |= 0o4000;
-                    }
-                    if who_g {
-                        bits |= 0o2000;
-                    }
-                }
-                b't' => bits |= 0o1000,
+        for &ch in &part[idx..] {
+            bits |= match ch {
+                b'r' => 0o0444 & mask,
+                b'w' => 0o0222 & mask,
+                b'x' => 0o0111 & mask,
+                b's' => 0o6000 & mask,
+                b't' => 0o1000,
                 _ => return None,
-            }
-            idx += 1;
+            };
         }
         clauses.push(ModeClause { mask, op, bits });
     }
@@ -185,15 +132,9 @@ pub(super) fn parse_delimited_arg<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
     };
     *pos += 1;
     let start = *pos;
-    while *pos < bytes.len() && bytes[*pos] != close {
-        *pos += 1;
-    }
-    if *pos >= bytes.len() {
-        return None;
-    }
-    let arg = &bytes[start..*pos];
-    *pos += 1;
-    Some(arg)
+    let rel = bytes[start..].iter().position(|&b| b == close)?;
+    *pos = start + rel + 1;
+    Some(&bytes[start..start + rel])
 }
 
 #[derive(Clone, Debug)]
@@ -228,40 +169,39 @@ pub(super) fn unescape_glob_arg(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+fn read_pos_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let start = *pos;
+    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+    (*pos > start)
+        .then(|| {
+            std::str::from_utf8(&bytes[start..*pos])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+        .flatten()
+}
+
+fn scan_escaped_until(bytes: &[u8], pos: &mut usize, delim: u8) -> Vec<u8> {
+    let start = *pos;
+    while *pos < bytes.len() && bytes[*pos] != delim {
+        *pos += if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
+            2
+        } else {
+            1
+        };
+    }
+    unescape_glob_arg(&bytes[start..*pos])
+}
+
 pub(super) fn parse_glob_modifier(bytes: &[u8], pos: &mut usize) -> Option<GlobPathMod> {
     let m = *bytes.get(*pos)?;
     *pos += 1;
     match m {
-        b'h' => {
-            let start = *pos;
-            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-                *pos += 1;
-            }
-            if *pos > start
-                && let Ok(n) = std::str::from_utf8(&bytes[start..*pos])
-                    .unwrap_or("0")
-                    .parse::<u32>()
-                && n > 0
-            {
-                return Some(GlobPathMod::HeadN(n));
-            }
-            Some(GlobPathMod::Head)
-        }
-        b't' => {
-            let start = *pos;
-            while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-                *pos += 1;
-            }
-            if *pos > start
-                && let Ok(n) = std::str::from_utf8(&bytes[start..*pos])
-                    .unwrap_or("0")
-                    .parse::<u32>()
-                && n > 0
-            {
-                return Some(GlobPathMod::TailN(n));
-            }
-            Some(GlobPathMod::Tail)
-        }
+        b'h' => Some(read_pos_u32(bytes, pos).map_or(GlobPathMod::Head, GlobPathMod::HeadN)),
+        b't' => Some(read_pos_u32(bytes, pos).map_or(GlobPathMod::Tail, GlobPathMod::TailN)),
         b'r' => Some(GlobPathMod::Root),
         b'e' => Some(GlobPathMod::Ext),
         b'l' => Some(GlobPathMod::Lower),
@@ -272,40 +212,22 @@ pub(super) fn parse_glob_modifier(bytes: &[u8], pos: &mut usize) -> Option<GlobP
             global: false,
         }),
         b's' | b'g' => {
-            let global = if m == b'g' {
+            let global = m == b'g';
+            if global {
                 if bytes.get(*pos) != Some(&b's') {
                     return None;
                 }
                 *pos += 1;
-                true
-            } else {
-                false
-            };
+            }
             let delim = *bytes.get(*pos)?;
             *pos += 1;
-            let p_start = *pos;
-            while *pos < bytes.len() && bytes[*pos] != delim {
-                if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
-                    *pos += 2;
-                } else {
-                    *pos += 1;
-                }
-            }
+            let pat = scan_escaped_until(bytes, pos, delim);
             if *pos >= bytes.len() {
                 return None;
             }
-            let pat = unescape_glob_arg(&bytes[p_start..*pos]);
             *pos += 1;
-            let r_start = *pos;
-            while *pos < bytes.len() && bytes[*pos] != delim {
-                if bytes[*pos] == b'\\' && *pos + 1 < bytes.len() {
-                    *pos += 2;
-                } else {
-                    *pos += 1;
-                }
-            }
-            let rep = unescape_glob_arg(&bytes[r_start..*pos]);
-            if *pos < bytes.len() && bytes[*pos] == delim {
+            let rep = scan_escaped_until(bytes, pos, delim);
+            if bytes.get(*pos) == Some(&delim) {
                 *pos += 1;
             }
             Some(GlobPathMod::Subst { pat, rep, global })
@@ -323,101 +245,93 @@ pub(super) fn apply_path_modifiers(
     }
     matches
         .into_iter()
-        .map(|mut path| {
-            for m in modifiers {
-                path = apply_one_glob_mod(path, m);
-            }
-            path
-        })
+        .map(|p| modifiers.iter().fold(p, apply_one_glob_mod))
         .collect()
+}
+
+fn trim_slashes(s: &[u8]) -> &[u8] {
+    let mut end = s.len();
+    while end > 1 && s[end - 1] == b'/' {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn apply_one_glob_mod(path: SmallBytes, m: &GlobPathMod) -> SmallBytes {
     let b = path.as_bytes();
+    let split_ext = |s: &[u8]| {
+        let base = s.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
+        s[base..]
+            .iter()
+            .rposition(|&c| c == b'.')
+            .filter(|&dot| dot > 0)
+            .map(|dot| base + dot)
+    };
     match m {
         GlobPathMod::Tail => {
-            let trimmed = trim_slashes(b);
-            match trimmed.iter().rposition(|&c| c == b'/') {
-                Some(pos) => SmallBytes::from_slice(&trimmed[pos + 1..]),
-                None => SmallBytes::from_slice(trimmed),
-            }
-        }
-        GlobPathMod::TailN(n) => {
-            let trimmed = trim_slashes(b);
-            if trimmed.is_empty() {
-                return path;
-            }
-            let is_abs = trimmed[0] == b'/';
-            let parts: Vec<&[u8]> = trimmed
-                .split(|&c| c == b'/')
-                .filter(|p| !p.is_empty())
-                .collect();
-            let keep = *n as usize;
-            if keep >= parts.len() + usize::from(is_abs) || (keep > parts.len() && is_abs) {
-                return SmallBytes::from_slice(trimmed);
-            }
-            let start = parts.len().saturating_sub(keep);
-            SmallBytes::from(parts[start..].join(&b'/'))
+            let t = trim_slashes(b);
+            SmallBytes::from_slice(
+                t.iter()
+                    .rposition(|&c| c == b'/')
+                    .map_or(t, |p| &t[p + 1..]),
+            )
         }
         GlobPathMod::Head => {
-            let trimmed = trim_slashes(b);
-            match trimmed.iter().rposition(|&c| c == b'/') {
+            let t = trim_slashes(b);
+            match t.iter().rposition(|&c| c == b'/') {
                 Some(0) => SmallBytes::from_slice(b"/"),
-                Some(pos) => SmallBytes::from_slice(&trimmed[..pos]),
+                Some(pos) => SmallBytes::from_slice(&t[..pos]),
                 None => SmallBytes::from_slice(b"."),
             }
         }
-        GlobPathMod::HeadN(n) => {
-            let trimmed = trim_slashes(b);
-            if trimmed.is_empty() {
+        GlobPathMod::TailN(n) => {
+            let t = trim_slashes(b);
+            if t.is_empty() {
                 return path;
             }
-            let is_abs = trimmed[0] == b'/';
-            let mut parts: Vec<&[u8]> = trimmed
-                .split(|&c| c == b'/')
-                .filter(|p| !p.is_empty())
-                .collect();
-            let total = parts.len() + usize::from(is_abs);
-            let keep = (*n as usize).min(total);
+            let is_abs = t[0] == b'/';
+            let parts: Vec<&[u8]> = t.split(|&c| c == b'/').filter(|p| !p.is_empty()).collect();
+            let keep = *n as usize;
+            if keep >= parts.len() + usize::from(is_abs) || (keep > parts.len() && is_abs) {
+                return SmallBytes::from_slice(t);
+            }
+            SmallBytes::from(parts[parts.len().saturating_sub(keep)..].join(&b'/'))
+        }
+        GlobPathMod::HeadN(n) => {
+            let t = trim_slashes(b);
+            if t.is_empty() {
+                return path;
+            }
+            let is_abs = t[0] == b'/';
+            let mut parts: Vec<&[u8]> = t.split(|&c| c == b'/').filter(|p| !p.is_empty()).collect();
+            let keep = (*n as usize).min(parts.len() + usize::from(is_abs));
             if is_abs {
                 if keep <= 1 {
                     return SmallBytes::from_slice(b"/");
                 }
                 parts.truncate(keep - 1);
-                let mut out = Vec::new();
-                for p in parts {
-                    out.push(b'/');
-                    out.extend_from_slice(p);
-                }
+                let mut out = vec![b'/'];
+                out.extend_from_slice(&parts.join(&b'/'));
                 SmallBytes::from(out)
             } else {
                 parts.truncate(keep);
                 SmallBytes::from(parts.join(&b'/'))
             }
         }
-        GlobPathMod::Root => {
-            let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
-            match b[base_start..].iter().rposition(|&c| c == b'.') {
-                Some(dot) if dot > 0 => SmallBytes::from_slice(&b[..base_start + dot]),
-                _ => path,
-            }
-        }
-        GlobPathMod::Ext => {
-            let base_start = b.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
-            match b[base_start..].iter().rposition(|&c| c == b'.') {
-                Some(dot) if dot > 0 => SmallBytes::from_slice(&b[base_start + dot + 1..]),
-                _ => SmallBytes::empty(),
-            }
-        }
+        GlobPathMod::Root => match split_ext(b) {
+            Some(dot) => SmallBytes::from_slice(&b[..dot]),
+            None => path,
+        },
+        GlobPathMod::Ext => split_ext(b).map_or_else(SmallBytes::empty, |dot| {
+            SmallBytes::from_slice(&b[dot + 1..])
+        }),
         GlobPathMod::Lower => SmallBytes::from(b.to_ascii_lowercase()),
         GlobPathMod::Upper => SmallBytes::from(b.to_ascii_uppercase()),
         GlobPathMod::Subst { pat, rep, global } => {
             if pat.is_empty() {
                 return path;
             }
-            let mut out = Vec::with_capacity(b.len());
-            let mut i = 0usize;
-            let mut done = false;
+            let (mut out, mut i, mut done) = (Vec::with_capacity(b.len()), 0usize, false);
             while i < b.len() {
                 if (!done || *global) && b[i..].starts_with(pat) {
                     out.extend_from_slice(rep);
@@ -433,43 +347,31 @@ fn apply_one_glob_mod(path: SmallBytes, m: &GlobPathMod) -> SmallBytes {
     }
 }
 
-fn trim_slashes(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    &bytes[..end]
-}
-
 /// Compares two byte slices numerically on embedded ASCII digit runs (`NUMERIC_GLOB_SORT`).
-pub(super) fn natural_cmp_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    let mut ia = 0usize;
-    let mut ib = 0usize;
+pub(super) fn natural_cmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut ia, mut ib) = (0usize, 0usize);
     while ia < a.len() && ib < b.len() {
         if a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
-            let sa = ia;
+            let (sa, sb) = (ia, ib);
             while ia < a.len() && a[ia].is_ascii_digit() {
                 ia += 1;
             }
-            let sb = ib;
             while ib < b.len() && b[ib].is_ascii_digit() {
                 ib += 1;
             }
-            let na = std::str::from_utf8(&a[sa..ia])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
-            let nb = std::str::from_utf8(&b[sb..ib])
-                .ok()
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
-            let ord = na.cmp(&nb);
-            if ord != std::cmp::Ordering::Equal {
+            let parse = |s: &[u8]| {
+                std::str::from_utf8(s)
+                    .ok()
+                    .and_then(|t| t.parse::<u128>().ok())
+                    .unwrap_or(0)
+            };
+            let ord = parse(&a[sa..ia]).cmp(&parse(&b[sb..ib]));
+            if ord != Ordering::Equal {
                 return ord;
             }
         } else {
             let ord = a[ia].cmp(&b[ib]);
-            if ord != std::cmp::Ordering::Equal {
+            if ord != Ordering::Equal {
                 return ord;
             }
             ia += 1;

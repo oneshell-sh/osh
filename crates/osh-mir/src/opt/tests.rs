@@ -2,8 +2,8 @@ use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
 use smallvec::smallvec;
 
 use crate::{
-    BuiltinId, CmpOp, CompiledPattern, DeoptPoint, EffectSummary, LocalSlotMeta, MirBuilder,
-    MirInst, MirTerm, MirTy, TrimSide, analyze_effects, optimize_mir, verify_mir,
+    BuiltinId, CmpOp, CompiledPattern, DeoptPoint, LocalSlotMeta, MirBuilder, MirInst, MirTerm,
+    MirTy, optimize_mir, verify_mir,
 };
 
 fn span() -> Span {
@@ -193,104 +193,6 @@ fn dce_preserves_safepoint_loop_tick_guards_stores_and_calls() {
             .iter()
             .any(|(i, _)| matches!(i, MirInst::CallShellFunc { .. }))
     );
-}
-
-#[test]
-fn effect_analysis_distinguishes_pure_arith_pure_inprocess_and_impure() {
-    let sp = span();
-
-    // 1. Pure arithmetic function.
-    let mut b_arith = MirBuilder::new(None, DialectId::Zsh);
-    let bb = b_arith.create_block();
-    b_arith.switch_to_block(bb);
-    let x = b_arith.const_int(3, sp);
-    let y = b_arith.const_int(4, sp);
-    let sum = b_arith.iadd(x, y, sp);
-    let st = b_arith.int_to_status(sum, sp);
-    b_arith.ret(st);
-    let mut fn_arith = b_arith.build_verified().expect("valid pure_arith");
-    analyze_effects(&mut fn_arith);
-    assert_eq!(
-        fn_arith.effects,
-        EffectSummary {
-            pure_arith: true,
-            pure_inprocess: true,
-            spawns_external: false,
-            mutates_process_state: false,
-            dynamic_eval: false,
-            jit_eligible: true,
-        }
-    );
-
-    // 2. Pure in-process function (TrimFast + echo builtin) nested inside a parent ExecSubshell.
-    let mut b_sub = MirBuilder::new(None, DialectId::Zsh);
-    let sb = b_sub.create_block();
-    let lit = b_sub.add_literal("foo_bar");
-    let pat = b_sub.add_pattern(CompiledPattern::Literal(SmallBytes::from("foo_")));
-    b_sub.switch_to_block(sb);
-    let s = b_sub.const_bytes(lit, sp);
-    let _trimmed = b_sub.trim_fast(s, pat, TrimSide::Prefix, false, sp);
-    let argv = b_sub.word_build(0, MirTy::Fields, sp);
-    let echo_st = b_sub.exec_builtin_fast(BuiltinId::Echo, argv, sp);
-    b_sub.ret(echo_st);
-    let sub_pure = b_sub.build_verified().expect("valid pure subshell");
-
-    // Impure child subshell containing ExecSimple.
-    let mut b_impure_sub = MirBuilder::new(None, DialectId::Zsh);
-    let isb = b_impure_sub.create_block();
-    b_impure_sub.switch_to_block(isb);
-    let imp_argv = b_impure_sub.word_build(0, MirTy::Fields, sp);
-    let imp_st = b_impure_sub.exec_simple(None, imp_argv, None, sp);
-    b_impure_sub.ret(imp_st);
-    let sub_impure = b_impure_sub
-        .build_verified()
-        .expect("valid impure subshell");
-
-    // Parent invoking pure subshell -> ExecSubshell::inprocess_pure becomes true.
-    let mut b_parent_pure = MirBuilder::new(None, DialectId::Zsh);
-    let sub_id = b_parent_pure.add_sub_func(sub_pure);
-    let pb = b_parent_pure.create_block();
-    b_parent_pure.switch_to_block(pb);
-    let res = b_parent_pure.exec_subshell(sub_id, false, None, sp);
-    b_parent_pure.ret(res);
-    let mut fn_parent_pure = b_parent_pure.build_verified().expect("valid parent");
-    let stats = optimize_mir(&mut fn_parent_pure);
-    assert_eq!(verify_mir(&fn_parent_pure), Ok(()));
-    assert_eq!(stats.subshells_inlined, 1);
-    assert!(fn_parent_pure.sub_funcs[0].effects.pure_inprocess);
-    assert!(!fn_parent_pure.sub_funcs[0].effects.pure_arith);
-    assert!(fn_parent_pure.effects.pure_inprocess);
-    assert!(!fn_parent_pure.effects.spawns_external);
-    assert!(matches!(
-        fn_parent_pure.blocks[0].insts[0].0,
-        MirInst::ExecSubshell {
-            inprocess_pure: true,
-            ..
-        }
-    ));
-
-    // Parent invoking impure subshell -> stays inprocess_pure = false, spawns_external = true.
-    let mut b_parent_impure = MirBuilder::new(None, DialectId::Zsh);
-    let imp_id = b_parent_impure.add_sub_func(sub_impure);
-    let ipb = b_parent_impure.create_block();
-    b_parent_impure.switch_to_block(ipb);
-    let imp_res = b_parent_impure.exec_subshell(imp_id, false, None, sp);
-    b_parent_impure.ret(imp_res);
-    let mut fn_parent_impure = b_parent_impure
-        .build_verified()
-        .expect("valid impure parent");
-    analyze_effects(&mut fn_parent_impure);
-    assert!(!fn_parent_impure.effects.pure_inprocess);
-    assert!(fn_parent_impure.effects.spawns_external);
-    assert!(fn_parent_impure.sub_funcs[0].effects.spawns_external);
-    assert!(fn_parent_impure.sub_funcs[0].effects.mutates_process_state);
-    assert!(matches!(
-        fn_parent_impure.blocks[0].insts[0].0,
-        MirInst::ExecSubshell {
-            inprocess_pure: false,
-            ..
-        }
-    ));
 }
 
 #[test]
@@ -521,10 +423,6 @@ fn dead_impure_branch_folded_enables_pure_arith_and_opt_is_idempotent() {
     let stats1 = optimize_mir(&mut func);
     assert_eq!(verify_mir(&func), Ok(()));
     assert_eq!(stats1.branches_folded, 1);
-    assert!(func.effects.pure_arith);
-    assert!(func.effects.pure_inprocess);
-    assert!(func.effects.jit_eligible);
-    assert!(!func.effects.spawns_external);
     assert!(!func.local_slots[0].escapes_to_dynamic);
 
     // Running optimize_mir a second time must be a strict no-op (idempotent).
@@ -573,7 +471,5 @@ fn guard_epoch_preserved_after_store_dyn_var_and_eval_marks_dynamic_eval() {
         .filter(|(i, _)| matches!(i, MirInst::GuardEpoch { .. }))
         .count();
     assert_eq!(remaining_guards, 3);
-    assert!(func.effects.dynamic_eval);
-    assert!(!func.effects.pure_inprocess);
     assert!(func.local_slots[0].escapes_to_dynamic);
 }

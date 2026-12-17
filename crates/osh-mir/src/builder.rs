@@ -18,9 +18,6 @@ struct PendingBlock {
 }
 
 /// Ergonomic SSA builder for constructing [`MirFunction`] instances.
-///
-/// Allocates typed [`MirVal`] handles automatically and ensures every basic block
-/// has an explicit terminator when finalized via [`Self::build_verified`].
 #[derive(Clone, Debug)]
 pub struct MirBuilder {
     name: Option<Symbol>,
@@ -36,6 +33,28 @@ pub struct MirBuilder {
     switch_tables: Vec<SwitchTable>,
     sub_funcs: Vec<MirFunction>,
     current: Option<MirBlockId>,
+}
+
+macro_rules! def_emit_val {
+    ($(pub fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $res_ty:expr => $variant:ident { $($field:ident),* };)*) => {
+        $(
+            pub fn $name(&mut self $(, $arg: $ty)*, span: Span) -> MirVal {
+                let dst = self.alloc_val($res_ty);
+                self.emit(MirInst::$variant { dst $(, $field)* }, span);
+                dst
+            }
+        )*
+    };
+}
+
+macro_rules! def_emit_void {
+    ($(pub fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) => $variant:ident { $($field:ident),* };)*) => {
+        $(
+            pub fn $name(&mut self $(, $arg: $ty)*, span: Span) {
+                self.emit(MirInst::$variant { $($field),* }, span);
+            }
+        )*
+    };
 }
 
 impl MirBuilder {
@@ -174,118 +193,46 @@ impl MirBuilder {
         self.blocks[bb.index()].insts.push((inst, span));
     }
 
-    pub fn const_int(&mut self, val: i64, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::ConstInt { dst, val }, span);
-        dst
+    def_emit_val! {
+        pub fn const_int(&mut self, val: i64) -> MirTy::Int64 => ConstInt { val };
+        pub fn const_float(&mut self, val: f64) -> MirTy::Float64 => ConstFloat { val };
+        pub fn const_bytes(&mut self, lit: u32) -> MirTy::Bytes => ConstBytes { lit };
+        pub fn iadd(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IAdd { lhs, rhs };
+        pub fn isub(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => ISub { lhs, rhs };
+        pub fn imul(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IMul { lhs, rhs };
+        pub fn idiv(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IDiv { lhs, rhs };
+        pub fn icmp(&mut self, op: CmpOp, lhs: MirVal, rhs: MirVal) -> MirTy::Bool => ICmp { op, lhs, rhs };
+        pub fn bool_not(&mut self, src: MirVal) -> MirTy::Bool => BoolNot { src };
+        pub fn int_to_status(&mut self, src: MirVal) -> MirTy::Status => IntToStatus { src };
+        pub fn load_local_int(&mut self, slot: LocalSlot) -> MirTy::Int64 => LoadLocalInt { slot };
+        pub fn load_local_bytes(&mut self, slot: LocalSlot) -> MirTy::Bytes => LoadLocalBytes { slot };
+        pub fn load_dyn_var(&mut self, name: Symbol, cache_slot: u16) -> MirTy::DynVal => LoadDynVar { name, cache_slot };
+        pub fn bytes_len(&mut self, src: MirVal) -> MirTy::Int64 => BytesLen { src };
+        pub fn bytes_eq(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Bool => BytesEq { lhs, rhs };
+        pub fn pattern_match(&mut self, src: MirVal, pat: u32) -> MirTy::Bool => PatternMatch { src, pat };
+        pub fn bytes_copy(&mut self, src: MirVal, slot: LocalSlot) -> MirTy::Bytes => BytesCopy { src, slot };
+        pub fn array_get(&mut self, arr_slot: u16, index: MirVal, one_based: bool) -> MirTy::Bytes => ArrayGet { arr_slot, index, one_based };
+        pub fn trim_fast(&mut self, src: MirVal, pat: u32, side: TrimSide, longest: bool) -> MirTy::Bytes => TrimFast { src, pat, side, longest };
+        pub fn replace_fast(&mut self, src: MirVal, pat: u32, rep: MirVal, all: bool) -> MirTy::Bytes => ReplaceFast { src, pat, rep, all };
+        pub fn assoc_get(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bytes => AssocGet { var, key, cache_slot };
+        pub fn assoc_exists(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bool => AssocExists { var, key, cache_slot };
+        pub fn param_expand_general(&mut self, spec: u32, quoted: bool) -> MirTy::DynVal => ParamExpandGeneral { spec, quoted };
+        pub fn word_build(&mut self, plan: u32, ty: MirTy) -> ty => WordBuild { plan };
+        pub fn exec_builtin_fast(&mut self, builtin: BuiltinId, argv: MirVal) -> MirTy::Status => ExecBuiltinFast { builtin, argv };
+        pub fn exec_simple(&mut self, assigns: Option<MirVal>, argv: MirVal, redirs: Option<MirVal>) -> MirTy::Status => ExecSimple { assigns, argv, redirs };
+        pub fn exec_pipeline(&mut self, stages: u32, negated: bool) -> MirTy::Status => ExecPipeline { stages, negated };
+        pub fn exec_subshell(&mut self, sub: u32, inprocess_pure: bool, redirs: Option<MirVal>) -> MirTy::Status => ExecSubshell { sub, inprocess_pure, redirs };
+        pub fn call_shell_func(&mut self, target: Symbol, argv: MirVal) -> MirTy::Status => CallShellFunc { target, argv };
     }
 
-    pub fn const_float(&mut self, val: f64, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Float64);
-        self.emit(MirInst::ConstFloat { dst, val }, span);
-        dst
-    }
-
-    pub fn const_bytes(&mut self, lit: u32, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(MirInst::ConstBytes { dst, lit }, span);
-        dst
-    }
-
-    pub fn iadd(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::IAdd { dst, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn isub(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::ISub { dst, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn imul(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::IMul { dst, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn idiv(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::IDiv { dst, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn icmp(&mut self, op: CmpOp, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bool);
-        self.emit(MirInst::ICmp { dst, op, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn bool_not(&mut self, src: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bool);
-        self.emit(MirInst::BoolNot { dst, src }, span);
-        dst
-    }
-
-    pub fn int_to_status(&mut self, src: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(MirInst::IntToStatus { dst, src }, span);
-        dst
-    }
-
-    pub fn load_local_int(&mut self, slot: LocalSlot, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::LoadLocalInt { dst, slot }, span);
-        dst
-    }
-
-    pub fn store_local_int(&mut self, slot: LocalSlot, val: MirVal, span: Span) {
-        self.emit(MirInst::StoreLocalInt { slot, val }, span);
-    }
-
-    pub fn load_local_bytes(&mut self, slot: LocalSlot, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(MirInst::LoadLocalBytes { dst, slot }, span);
-        dst
-    }
-
-    pub fn store_local_bytes(&mut self, slot: LocalSlot, val: MirVal, span: Span) {
-        self.emit(MirInst::StoreLocalBytes { slot, val }, span);
-    }
-
-    pub fn load_dyn_var(&mut self, name: Symbol, cache_slot: u16, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::DynVal);
-        self.emit(
-            MirInst::LoadDynVar {
-                dst,
-                name,
-                cache_slot,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn store_dyn_var(&mut self, name: Symbol, val: MirVal, cache_slot: u16, span: Span) {
-        self.emit(
-            MirInst::StoreDynVar {
-                name,
-                val,
-                cache_slot,
-            },
-            span,
-        );
-    }
-
-    pub fn guard_epoch(&mut self, expected_epoch_val: MirVal, deopt: DeoptPointId, span: Span) {
-        self.emit(
-            MirInst::GuardEpoch {
-                expected_epoch_val,
-                deopt,
-            },
-            span,
-        );
+    def_emit_void! {
+        pub fn store_local_int(&mut self, slot: LocalSlot, val: MirVal) => StoreLocalInt { slot, val };
+        pub fn store_local_bytes(&mut self, slot: LocalSlot, val: MirVal) => StoreLocalBytes { slot, val };
+        pub fn store_dyn_var(&mut self, name: Symbol, val: MirVal, cache_slot: u16) => StoreDynVar { name, val, cache_slot };
+        pub fn guard_epoch(&mut self, expected_epoch_val: MirVal, deopt: DeoptPointId) => GuardEpoch { expected_epoch_val, deopt };
+        pub fn assoc_set(&mut self, var: Symbol, key: MirVal, val: MirVal, cache_slot: u16) => AssocSet { var, key, val, cache_slot };
+        pub fn safepoint(&mut self, deopt: DeoptPointId) => Safepoint { deopt };
+        pub fn loop_backedge_tick(&mut self, loop_id: u16, deopt: DeoptPointId) => LoopBackedgeTick { loop_id, deopt };
     }
 
     pub fn guard_int(&mut self, val: MirVal, deopt: DeoptPointId, span: Span) -> MirVal {
@@ -299,232 +246,6 @@ impl MirBuilder {
             span,
         );
         dst_int
-    }
-
-    pub fn bytes_len(&mut self, src: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Int64);
-        self.emit(MirInst::BytesLen { dst, src }, span);
-        dst
-    }
-
-    pub fn bytes_eq(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bool);
-        self.emit(MirInst::BytesEq { dst, lhs, rhs }, span);
-        dst
-    }
-
-    pub fn pattern_match(&mut self, src: MirVal, pat: u32, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bool);
-        self.emit(MirInst::PatternMatch { dst, src, pat }, span);
-        dst
-    }
-
-    pub fn bytes_copy(&mut self, src: MirVal, slot: LocalSlot, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(MirInst::BytesCopy { dst, src, slot }, span);
-        dst
-    }
-
-    pub fn array_get(
-        &mut self,
-        arr_slot: u16,
-        index: MirVal,
-        one_based: bool,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(
-            MirInst::ArrayGet {
-                dst,
-                arr_slot,
-                index,
-                one_based,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn trim_fast(
-        &mut self,
-        src: MirVal,
-        pat: u32,
-        side: TrimSide,
-        longest: bool,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(
-            MirInst::TrimFast {
-                dst,
-                src,
-                pat,
-                side,
-                longest,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn replace_fast(
-        &mut self,
-        src: MirVal,
-        pat: u32,
-        rep: MirVal,
-        all: bool,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(
-            MirInst::ReplaceFast {
-                dst,
-                src,
-                pat,
-                rep,
-                all,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn assoc_get(&mut self, var: Symbol, key: MirVal, cache_slot: u16, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bytes);
-        self.emit(
-            MirInst::AssocGet {
-                dst,
-                var,
-                key,
-                cache_slot,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn assoc_set(
-        &mut self,
-        var: Symbol,
-        key: MirVal,
-        val: MirVal,
-        cache_slot: u16,
-        span: Span,
-    ) {
-        self.emit(
-            MirInst::AssocSet {
-                var,
-                key,
-                val,
-                cache_slot,
-            },
-            span,
-        );
-    }
-
-    pub fn assoc_exists(
-        &mut self,
-        var: Symbol,
-        key: MirVal,
-        cache_slot: u16,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Bool);
-        self.emit(
-            MirInst::AssocExists {
-                dst,
-                var,
-                key,
-                cache_slot,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn param_expand_general(&mut self, spec: u32, quoted: bool, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::DynVal);
-        self.emit(MirInst::ParamExpandGeneral { dst, spec, quoted }, span);
-        dst
-    }
-
-    pub fn word_build(&mut self, plan: u32, ty: MirTy, span: Span) -> MirVal {
-        let dst = self.alloc_val(ty);
-        self.emit(MirInst::WordBuild { dst, plan }, span);
-        dst
-    }
-
-    pub fn exec_builtin_fast(&mut self, builtin: BuiltinId, argv: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(MirInst::ExecBuiltinFast { dst, builtin, argv }, span);
-        dst
-    }
-
-    pub fn exec_simple(
-        &mut self,
-        assigns: Option<MirVal>,
-        argv: MirVal,
-        redirs: Option<MirVal>,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(
-            MirInst::ExecSimple {
-                dst,
-                assigns,
-                argv,
-                redirs,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn exec_pipeline(&mut self, stages: u32, negated: bool, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(
-            MirInst::ExecPipeline {
-                dst,
-                stages,
-                negated,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn exec_subshell(
-        &mut self,
-        sub: u32,
-        inprocess_pure: bool,
-        redirs: Option<MirVal>,
-        span: Span,
-    ) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(
-            MirInst::ExecSubshell {
-                dst,
-                sub,
-                inprocess_pure,
-                redirs,
-            },
-            span,
-        );
-        dst
-    }
-
-    pub fn call_shell_func(&mut self, target: Symbol, argv: MirVal, span: Span) -> MirVal {
-        let dst = self.alloc_val(MirTy::Status);
-        self.emit(MirInst::CallShellFunc { dst, target, argv }, span);
-        dst
-    }
-
-    pub fn safepoint(&mut self, deopt: DeoptPointId, span: Span) {
-        self.emit(MirInst::Safepoint { deopt }, span);
-    }
-
-    pub fn loop_backedge_tick(&mut self, loop_id: u16, deopt: DeoptPointId, span: Span) {
-        self.emit(MirInst::LoopBackedgeTick { loop_id, deopt }, span);
     }
 
     fn set_term(&mut self, term: MirTerm) {

@@ -398,11 +398,8 @@ proptest! {
                 String::from("unset maybe")
             };
             let multi = arr.join("\n");
-            // Exclude `?` on non-ASCII strings here (tracked verbatim in
-            // `known_gap_utf8_qmark_pattern` below so the bug is preserved, not hidden).
-            let eff_pat = if pat == "?" && !text.is_ascii() { "a*" } else { pat };
             let snippet = format!(
-                "local s={}\n{set_stmt}\nlocal -a arr=({})\nlocal ml={}\nprint -r -- \"${{#s}}|${{+maybe}}|${{s#{eff_pat}}}|${{s##{eff_pat}}}|${{s%{eff_pat}}}|${{s%%{eff_pat}}}\"\nprint -r -- \"${{s/{eff_pat}/{rep}}}|${{s//{eff_pat}/{rep}}}|${{(j:,:)${{(@)arr:/{pat}/{rep}}}}}\"\nlocal -a lines=(${{(f)ml}})\nlocal -a sp=(${{(s:_:)s}})\nprint -r -- \"${{#lines}}|${{(j:|:)arr}}|${{#sp}}|${{(q)s}}|${{s[{a},{b}]}}\"",
+                "local s={}\n{set_stmt}\nlocal -a arr=({})\nlocal ml={}\nprint -r -- \"${{#s}}|${{+maybe}}|${{s#{pat}}}|${{s##{pat}}}|${{s%{pat}}}|${{s%%{pat}}}\"\nprint -r -- \"${{s/{pat}/{rep}}}|${{s//{pat}/{rep}}}|${{(j:,:)${{(@)arr:/{pat}/{rep}}}}}\"\nlocal -a lines=(${{(f)ml}})\nlocal -a sp=(${{(s:_:)s}})\nprint -r -- \"${{#lines}}|${{(j:|:)arr}}|${{#sp}}|${{(q)s}}|${{s[{a},{b}]}}\"",
                 sq(&text),
                 qarr.join(" "),
                 sq(&multi),
@@ -707,7 +704,6 @@ proptest! {
 // ===========================================================================
 
 #[test]
-#[ignore = "KNOWN_GAP: (j:sep:) applies after :#pat and :/pat/rep in osh, unlike zsh 5.9.2"]
 fn known_gap_join_before_filter_and_replace() {
     let script = "local -a a=('a' 'a0') b=('' ''); print -r -- \"${(j:,:)a:#*0*}|${(j:,:)b:/?/X}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
@@ -716,7 +712,6 @@ fn known_gap_join_before_filter_and_replace() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: ? glob in ${s#?}/${s%?}/${s/?/X} matches raw bytes instead of UTF-8 chars"]
 fn known_gap_utf8_qmark_pattern() {
     let script = "local s='é'; print -r -- \"${#s}|${s#?}|${s%?}|${s/?/X}|${s//?/X}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
@@ -736,7 +731,6 @@ fn known_gap_locale_collate_sort() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: osh strips :p as a modifier on unbraced $0:p instead of keeping literal :p"]
 fn known_gap_unbraced_colon_p_modifier() {
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", "print -r -- \"$0:p\"", "my0"]);
     let (o_out, _, o_rc) = run_shell_args(OSH_BIN, &["-fc", "print -r -- \"$0:p\"", "my0"]);

@@ -270,17 +270,26 @@ pub struct GlobProgram {
     pub(crate) linear: Option<Vec<LinearAtom>>,
     pub(crate) anchors: Box<PatternAnchors>,
     pub(crate) nocase: bool,
+    pub(crate) multibyte: bool,
 }
 
 impl GlobProgram {
     pub(crate) fn from_node(root: GlobNode, nocase: bool) -> Self {
         let linear = extract_linear(&root);
-        let anchors = Box::new(PatternAnchors::from_node(&root, nocase));
+        let anchors = Box::new(PatternAnchors::from_node(&root, nocase, false));
         Self {
             root,
             linear,
             anchors,
             nocase,
+            multibyte: false,
+        }
+    }
+
+    pub(crate) fn set_multibyte(&mut self, multibyte: bool) {
+        if self.multibyte != multibyte {
+            self.multibyte = multibyte;
+            *self.anchors = PatternAnchors::from_node(&self.root, self.nocase, multibyte);
         }
     }
 
@@ -309,6 +318,20 @@ pub enum Pattern {
 
 /// Alias matching the MIR specification name (`osh_pattern::CompiledPattern`).
 pub type CompiledPattern = Pattern;
+
+impl Pattern {
+    /// Enables or disables UTF-8 multibyte semantics for `?` matching and split boundaries.
+    #[must_use]
+    pub fn with_multibyte(self, multibyte: bool) -> Self {
+        match self {
+            Self::Glob(mut prog) if multibyte => {
+                prog.set_multibyte(true);
+                Self::Glob(prog)
+            }
+            other => other,
+        }
+    }
+}
 
 /// Compiles raw pattern bytes into a [`Pattern`], classifying literal, prefix,
 /// suffix, and contains patterns into specialized fast-path variants.

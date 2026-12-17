@@ -34,6 +34,7 @@ pub(crate) struct ConsumedZshFlags {
     pub(crate) word_count: bool,
     pub(crate) char_count: bool,
     pub(crate) hash_count: bool,
+    pub(crate) joined: bool,
 }
 
 /// Intermediate parameter expansion value preserving scalar vs array shape.
@@ -112,23 +113,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut assoc_kv_handled = false;
 
     if matches!(val, ParamVal::Assoc(_)) && (has_keys_flag || has_values_flag) {
-        val = match val {
-            ParamVal::Assoc(pairs) => {
-                if has_keys_flag && has_values_flag {
-                    let mut interleaved = Vec::with_capacity(pairs.len() * 2);
-                    for (k, v) in pairs {
-                        interleaved.push(k);
-                        interleaved.push(v);
-                    }
-                    ParamVal::Array(interleaved)
-                } else if has_keys_flag {
-                    ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
-                } else {
-                    ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
-                }
-            }
-            other => other,
-        };
+        val = extract_assoc_kv(val, has_keys_flag, has_values_flag);
         assoc_kv_handled = true;
     }
 
@@ -156,44 +141,46 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                 | ZshParamFlag::SplitWordsZ(_)
         )
     });
-    let mut join_done = false;
+    let mut join_done = consumed.joined;
     let mut tilde_active = false;
-    for flag in flags {
-        match flag {
-            ZshParamFlag::Raw(r) if r.as_bytes() == b"~" => {
-                tilde_active = !tilde_active;
-            }
-            ZshParamFlag::JoinWith(raw_sep) => {
-                let sep = expand_flag_sep(ctx, raw_sep, has_p_flag)?;
-                if tilde_active && !has_split_flag && !in_double_quotes && !base_glob_eligible {
-                    let elems = val.clone().into_elements();
-                    let mut segs = Vec::with_capacity(elems.len() * 2);
-                    for (idx, elem) in elems.into_iter().enumerate() {
-                        if idx > 0 {
+    if !join_done {
+        for flag in flags {
+            match flag {
+                ZshParamFlag::Raw(r) if r.as_bytes() == b"~" => {
+                    tilde_active = !tilde_active;
+                }
+                ZshParamFlag::JoinWith(raw_sep) => {
+                    let sep = expand_flag_sep(ctx, raw_sep, has_p_flag)?;
+                    if tilde_active && !has_split_flag && !in_double_quotes && !base_glob_eligible {
+                        let elems = val.clone().into_elements();
+                        let mut segs = Vec::with_capacity(elems.len() * 2);
+                        for (idx, elem) in elems.into_iter().enumerate() {
+                            if idx > 0 {
+                                segs.push(Segment {
+                                    bytes: sep.clone(),
+                                    quoted: false,
+                                    split_eligible: base_split_eligible,
+                                    glob_eligible: true,
+                                });
+                            }
                             segs.push(Segment {
-                                bytes: sep.clone(),
+                                bytes: elem,
                                 quoted: false,
                                 split_eligible: base_split_eligible,
-                                glob_eligible: true,
+                                glob_eligible: false,
                             });
                         }
-                        segs.push(Segment {
-                            bytes: elem,
-                            quoted: false,
-                            split_eligible: base_split_eligible,
-                            glob_eligible: false,
-                        });
+                        mixed_glob_segments = Some(segs);
                     }
-                    mixed_glob_segments = Some(segs);
+                    val = ParamVal::Scalar(val.to_scalar(sep.as_bytes()));
+                    join_done = true;
                 }
-                val = ParamVal::Scalar(val.to_scalar(sep.as_bytes()));
-                join_done = true;
+                ZshParamFlag::Raw(r) if r.as_bytes() == b"F" => {
+                    val = ParamVal::Scalar(val.to_scalar(b"\n"));
+                    join_done = true;
+                }
+                _ => {}
             }
-            ZshParamFlag::Raw(r) if r.as_bytes() == b"F" => {
-                val = ParamVal::Scalar(val.to_scalar(b"\n"));
-                join_done = true;
-            }
-            _ => {}
         }
     }
 
@@ -355,7 +342,62 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-fn expand_flag_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn extract_assoc_kv(val: ParamVal, keys: bool, values: bool) -> ParamVal {
+    let ParamVal::Assoc(pairs) = val else {
+        return val;
+    };
+    if keys && values {
+        let mut interleaved = Vec::with_capacity(pairs.len() * 2);
+        for (k, v) in pairs {
+            interleaved.push(k);
+            interleaved.push(v);
+        }
+        ParamVal::Array(interleaved)
+    } else if keys {
+        ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect())
+    } else {
+        ParamVal::Array(pairs.into_iter().map(|(_, v)| v).collect())
+    }
+}
+
+/// Zsh Rule 5 (Double-Quoted Joining): joins an array/assoc into a scalar (honoring
+/// `(k)`/`(v)`, `(j:sep:)`, `(F)`, or `IFS`) before Rule 7 pattern ops (`#`, `%`, `:#`, `/`, `:/`).
+pub(crate) fn apply_dquote_join_before_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    mut val: ParamVal,
+    flags: &[ZshParamFlag],
+    wants_keys: bool,
+    wants_values: bool,
+    consumed: &mut ConsumedZshFlags,
+) -> Result<ParamVal, VmError> {
+    if matches!(val, ParamVal::Assoc(_)) && (wants_keys || wants_values) {
+        val = extract_assoc_kv(val, wants_keys, wants_values);
+        consumed.keys = true;
+    }
+    let has_p = has_raw_flag(flags, b"p");
+    let mut custom_sep: Option<SmallBytes> = None;
+    for flag in flags {
+        match flag {
+            ZshParamFlag::JoinWith(raw_sep) => {
+                custom_sep = Some(expand_flag_sep(ctx, raw_sep, has_p)?);
+            }
+            ZshParamFlag::Raw(r) if r.as_bytes() == b"F" => {
+                custom_sep = Some(SmallBytes::from_slice(b"\n"));
+            }
+            _ => {}
+        }
+    }
+    let joined = match custom_sep {
+        Some(sep) => {
+            consumed.joined = true;
+            val.to_scalar(sep.as_bytes())
+        }
+        None => join_with_ifs(ctx, &val),
+    };
+    Ok(ParamVal::Scalar(joined))
+}
+
+pub(crate) fn expand_flag_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw_sep: &SmallBytes,
     has_p: bool,

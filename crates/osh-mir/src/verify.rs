@@ -21,25 +21,28 @@ pub fn verify_mir(func: &MirFunction) -> Result<(), MirVerifyError> {
     let def_pos = collect_definitions(func)?;
     verify_unwind_regions(func)?;
     let dom = Dominators::compute(func);
+    let ctx = VerifyCtx {
+        func,
+        def_pos: &def_pos,
+        dom: &dom,
+    };
 
     for (bi, block) in func.blocks.iter().enumerate() {
         let bb = MirBlockId(bi as u32);
         for (ii, (inst, _)) in block.insts.iter().enumerate() {
-            verify_inst(func, bb, ii + 1, inst, &def_pos, &dom)?;
+            ctx.verify_inst(bb, ii + 1, inst)?;
         }
-        verify_term(func, bb, &block.term, &def_pos, &dom)?;
+        ctx.verify_term(bb, &block.term)?;
     }
 
     for deopt in &func.deopt_points {
         for &(_, val) in &deopt.live_mappings {
-            check_defined(func, MirBlockId(0), val, &def_pos)?;
+            ctx.check_defined(MirBlockId(0), val)?;
         }
     }
-
     for sub in &func.sub_funcs {
         verify_mir(sub)?;
     }
-
     Ok(())
 }
 
@@ -67,12 +70,10 @@ fn collect_definitions(
                     table_ty,
                 });
             }
-            if def_pos[val.index()].is_some() {
+            if def_pos[val.index()].replace((bb, 0)).is_some() {
                 return Err(MirVerifyError::DuplicateDefinition { block: bb, val });
             }
-            def_pos[val.index()] = Some((bb, 0));
         }
-
         for (ii, (inst, _)) in block.insts.iter().enumerate() {
             if let Some(dst) = inst.def() {
                 if dst.index() >= val_count {
@@ -82,13 +83,12 @@ fn collect_definitions(
                         val_count,
                     });
                 }
-                if def_pos[dst.index()].is_some() {
+                if def_pos[dst.index()].replace((bb, ii + 1)).is_some() {
                     return Err(MirVerifyError::DuplicateDefinition {
                         block: bb,
                         val: dst,
                     });
                 }
-                def_pos[dst.index()] = Some((bb, ii + 1));
             }
         }
     }
@@ -98,14 +98,7 @@ fn collect_definitions(
 fn verify_unwind_regions(func: &MirFunction) -> Result<(), MirVerifyError> {
     let block_count = func.blocks.len();
     for (ri, region) in func.unwind_regions.iter().enumerate() {
-        if region.handler.index() >= block_count {
-            return Err(MirVerifyError::InvalidUnwindBlock {
-                region: ri,
-                block: region.handler,
-                block_count,
-            });
-        }
-        for &bb in &region.try_blocks {
+        for bb in std::iter::once(region.handler).chain(region.try_blocks.iter().copied()) {
             if bb.index() >= block_count {
                 return Err(MirVerifyError::InvalidUnwindBlock {
                     region: ri,
@@ -118,446 +111,388 @@ fn verify_unwind_regions(func: &MirFunction) -> Result<(), MirVerifyError> {
     Ok(())
 }
 
-fn check_defined(
-    func: &MirFunction,
-    block: MirBlockId,
-    val: MirVal,
-    def_pos: &[Option<(MirBlockId, usize)>],
-) -> Result<(MirBlockId, usize, MirTy), MirVerifyError> {
-    let Some(&ty) = func.val_types.get(val.index()) else {
-        return Err(MirVerifyError::InvalidValId {
-            block,
-            val,
-            val_count: func.val_types.len(),
-        });
-    };
-    let Some((def_bb, pos)) = def_pos[val.index()] else {
-        return Err(MirVerifyError::UndefinedValue { block, val });
-    };
-    Ok((def_bb, pos, ty))
+struct VerifyCtx<'a> {
+    func: &'a MirFunction,
+    def_pos: &'a [Option<(MirBlockId, usize)>],
+    dom: &'a Dominators,
 }
 
-fn check_use(
-    func: &MirFunction,
-    use_bb: MirBlockId,
-    use_pos: usize,
-    val: MirVal,
-    def_pos: &[Option<(MirBlockId, usize)>],
-    dom: &Dominators,
-) -> Result<MirTy, MirVerifyError> {
-    let (def_bb, pos, ty) = check_defined(func, use_bb, val, def_pos)?;
-    if def_bb == use_bb {
-        if pos >= use_pos {
+impl VerifyCtx<'_> {
+    fn check_defined(
+        &self,
+        block: MirBlockId,
+        val: MirVal,
+    ) -> Result<(MirBlockId, usize, MirTy), MirVerifyError> {
+        let Some(&ty) = self.func.val_types.get(val.index()) else {
+            return Err(MirVerifyError::InvalidValId {
+                block,
+                val,
+                val_count: self.func.val_types.len(),
+            });
+        };
+        let Some((def_bb, pos)) = self.def_pos[val.index()] else {
+            return Err(MirVerifyError::UndefinedValue { block, val });
+        };
+        Ok((def_bb, pos, ty))
+    }
+
+    fn check_use(
+        &self,
+        use_bb: MirBlockId,
+        use_pos: usize,
+        val: MirVal,
+    ) -> Result<MirTy, MirVerifyError> {
+        let (def_bb, pos, ty) = self.check_defined(use_bb, val)?;
+        if (def_bb == use_bb && pos >= use_pos)
+            || (def_bb != use_bb
+                && self.dom.is_reachable(use_bb)
+                && !self.dom.dominates(def_bb, use_bb))
+        {
             return Err(MirVerifyError::DominanceViolation {
                 use_block: use_bb,
                 def_block: def_bb,
                 val,
             });
         }
-    } else if dom.is_reachable(use_bb) && !dom.dominates(def_bb, use_bb) {
-        return Err(MirVerifyError::DominanceViolation {
-            use_block: use_bb,
-            def_block: def_bb,
-            val,
-        });
+        Ok(ty)
     }
-    Ok(ty)
-}
 
-fn expect_ty(
-    block: MirBlockId,
-    val: MirVal,
-    expected: MirTy,
-    actual: MirTy,
-) -> Result<(), MirVerifyError> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(MirVerifyError::TypeMismatch {
-            block,
-            val,
-            expected,
-            actual,
-        })
-    }
-}
-
-fn check_slot(
-    func: &MirFunction,
-    block: MirBlockId,
-    slot: LocalSlot,
-) -> Result<MirTy, MirVerifyError> {
-    if let Some(meta) = func.local_slots.get(slot.index()) {
-        Ok(meta.speculated_ty)
-    } else {
-        Err(MirVerifyError::InvalidLocalSlot {
-            block,
-            slot,
-            slot_count: func.local_slots.len(),
-        })
-    }
-}
-
-fn check_deopt(
-    func: &MirFunction,
-    block: MirBlockId,
-    use_pos: usize,
-    deopt: DeoptPointId,
-    def_pos: &[Option<(MirBlockId, usize)>],
-    dom: &Dominators,
-) -> Result<(), MirVerifyError> {
-    let Some(point) = func.deopt_points.get(deopt.index()) else {
-        return Err(MirVerifyError::InvalidDeoptPoint {
-            block,
-            deopt,
-            deopt_count: func.deopt_points.len(),
-        });
-    };
-    for &(_, val) in &point.live_mappings {
-        check_use(func, block, use_pos, val, def_pos, dom)?;
-    }
-    Ok(())
-}
-
-fn verify_inst(
-    func: &MirFunction,
-    bb: MirBlockId,
-    use_pos: usize,
-    inst: &MirInst,
-    def_pos: &[Option<(MirBlockId, usize)>],
-    dom: &Dominators,
-) -> Result<(), MirVerifyError> {
-    let dst_ty = |v: MirVal| func.val_types[v.index()];
-
-    match *inst {
-        MirInst::ConstInt { dst, .. } => expect_ty(bb, dst, MirTy::Int64, dst_ty(dst))?,
-        MirInst::ConstFloat { dst, .. } => expect_ty(bb, dst, MirTy::Float64, dst_ty(dst))?,
-        MirInst::ConstBytes { dst, lit } => {
-            if (lit as usize) >= func.literals.len() {
-                return Err(MirVerifyError::InvalidLiteral {
-                    block: bb,
-                    lit,
-                    lit_count: func.literals.len(),
-                });
-            }
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
-        }
-        MirInst::IAdd { dst, lhs, rhs }
-        | MirInst::ISub { dst, lhs, rhs }
-        | MirInst::IMul { dst, lhs, rhs }
-        | MirInst::IDiv { dst, lhs, rhs } => {
-            let lt = check_use(func, bb, use_pos, lhs, def_pos, dom)?;
-            let rt = check_use(func, bb, use_pos, rhs, def_pos, dom)?;
-            expect_ty(bb, lhs, MirTy::Int64, lt)?;
-            expect_ty(bb, rhs, MirTy::Int64, rt)?;
-            expect_ty(bb, dst, MirTy::Int64, dst_ty(dst))?;
-        }
-        MirInst::ICmp { dst, lhs, rhs, .. } => {
-            let lt = check_use(func, bb, use_pos, lhs, def_pos, dom)?;
-            let rt = check_use(func, bb, use_pos, rhs, def_pos, dom)?;
-            expect_ty(bb, lhs, MirTy::Int64, lt)?;
-            expect_ty(bb, rhs, MirTy::Int64, rt)?;
-            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
-        }
-        MirInst::BoolNot { dst, src } => {
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bool, st)?;
-            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
-        }
-        MirInst::IntToStatus { dst, src } => {
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Int64, st)?;
-            expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?;
-        }
-        MirInst::LoadLocalInt { dst, slot } => {
-            let slot_ty = check_slot(func, bb, slot)?;
-            let dt = dst_ty(dst);
-            expect_ty(bb, dst, MirTy::Int64, dt)?;
-            expect_ty(bb, dst, slot_ty, dt)?;
-        }
-        MirInst::StoreLocalInt { slot, val } => {
-            let slot_ty = check_slot(func, bb, slot)?;
-            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
-            expect_ty(bb, val, MirTy::Int64, vt)?;
-            expect_ty(bb, val, slot_ty, vt)?;
-        }
-        MirInst::LoadLocalBytes { dst, slot } => {
-            let slot_ty = check_slot(func, bb, slot)?;
-            let dt = dst_ty(dst);
-            expect_ty(bb, dst, MirTy::Bytes, dt)?;
-            expect_ty(bb, dst, slot_ty, dt)?;
-        }
-        MirInst::StoreLocalBytes { slot, val } => {
-            let slot_ty = check_slot(func, bb, slot)?;
-            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
-            expect_ty(bb, val, MirTy::Bytes, vt)?;
-            expect_ty(bb, val, slot_ty, vt)?;
-        }
-        MirInst::LoadDynVar { dst, .. } => expect_ty(bb, dst, MirTy::DynVal, dst_ty(dst))?,
-        MirInst::StoreDynVar { val, .. } => {
-            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
-            if !matches!(
-                vt,
-                MirTy::DynVal | MirTy::Int64 | MirTy::Float64 | MirTy::Bytes
-            ) {
-                return Err(MirVerifyError::TypeMismatch {
-                    block: bb,
-                    val,
-                    expected: MirTy::DynVal,
-                    actual: vt,
-                });
-            }
-        }
-        MirInst::GuardEpoch {
-            expected_epoch_val,
-            deopt,
-        } => {
-            let et = check_use(func, bb, use_pos, expected_epoch_val, def_pos, dom)?;
-            expect_ty(bb, expected_epoch_val, MirTy::Int64, et)?;
-            check_deopt(func, bb, use_pos, deopt, def_pos, dom)?;
-        }
-        MirInst::GuardInt {
-            val,
-            dst_int,
-            deopt,
-        } => {
-            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
-            expect_ty(bb, val, MirTy::DynVal, vt)?;
-            expect_ty(bb, dst_int, MirTy::Int64, dst_ty(dst_int))?;
-            check_deopt(func, bb, use_pos, deopt, def_pos, dom)?;
-        }
-        MirInst::BytesLen { dst, src } => {
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bytes, st)?;
-            expect_ty(bb, dst, MirTy::Int64, dst_ty(dst))?;
-        }
-        MirInst::BytesEq { dst, lhs, rhs } => {
-            let lt = check_use(func, bb, use_pos, lhs, def_pos, dom)?;
-            let rt = check_use(func, bb, use_pos, rhs, def_pos, dom)?;
-            expect_ty(bb, lhs, MirTy::Bytes, lt)?;
-            expect_ty(bb, rhs, MirTy::Bytes, rt)?;
-            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
-        }
-        MirInst::PatternMatch { dst, src, pat } => {
-            if (pat as usize) >= func.patterns.len() {
-                return Err(MirVerifyError::InvalidPattern {
-                    block: bb,
-                    pat,
-                    pat_count: func.patterns.len(),
-                });
-            }
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bytes, st)?;
-            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
-        }
-        MirInst::BytesCopy { dst, src, slot } => {
-            let slot_ty = check_slot(func, bb, slot)?;
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bytes, st)?;
-            let dt = dst_ty(dst);
-            expect_ty(bb, dst, MirTy::Bytes, dt)?;
-            expect_ty(bb, dst, slot_ty, dt)?;
-        }
-        MirInst::ArrayGet { dst, index, .. } => {
-            let it = check_use(func, bb, use_pos, index, def_pos, dom)?;
-            expect_ty(bb, index, MirTy::Int64, it)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
-        }
-        MirInst::TrimFast { dst, src, pat, .. } => {
-            if (pat as usize) >= func.patterns.len() {
-                return Err(MirVerifyError::InvalidPattern {
-                    block: bb,
-                    pat,
-                    pat_count: func.patterns.len(),
-                });
-            }
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bytes, st)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
-        }
-        MirInst::ReplaceFast {
-            dst, src, pat, rep, ..
-        } => {
-            if (pat as usize) >= func.patterns.len() {
-                return Err(MirVerifyError::InvalidPattern {
-                    block: bb,
-                    pat,
-                    pat_count: func.patterns.len(),
-                });
-            }
-            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
-            let rt = check_use(func, bb, use_pos, rep, def_pos, dom)?;
-            expect_ty(bb, src, MirTy::Bytes, st)?;
-            expect_ty(bb, rep, MirTy::Bytes, rt)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
-        }
-        MirInst::AssocGet { dst, key, .. } => {
-            let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;
-            expect_ty(bb, key, MirTy::Bytes, kt)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
-        }
-        MirInst::AssocSet { key, val, .. } => {
-            let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;
-            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
-            expect_ty(bb, key, MirTy::Bytes, kt)?;
-            expect_ty(bb, val, MirTy::Bytes, vt)?;
-        }
-        MirInst::AssocExists { dst, key, .. } => {
-            let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;
-            expect_ty(bb, key, MirTy::Bytes, kt)?;
-            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
-        }
-        MirInst::ParamExpandGeneral { dst, .. } => {
-            expect_ty(bb, dst, MirTy::DynVal, dst_ty(dst))?;
-        }
-        MirInst::WordBuild { dst, .. } => {
-            let dt = dst_ty(dst);
-            if !matches!(dt, MirTy::Fields | MirTy::Bytes) {
-                return Err(MirVerifyError::TypeMismatch {
-                    block: bb,
-                    val: dst,
-                    expected: MirTy::Fields,
-                    actual: dt,
-                });
-            }
-        }
-        MirInst::ExecBuiltinFast { dst, argv, .. } | MirInst::CallShellFunc { dst, argv, .. } => {
-            let at = check_use(func, bb, use_pos, argv, def_pos, dom)?;
-            expect_ty(bb, argv, MirTy::Fields, at)?;
-            expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?;
-        }
-        MirInst::ExecSimple {
-            dst,
-            assigns,
-            argv,
-            redirs,
-        } => {
-            if let Some(a) = assigns {
-                let at = check_use(func, bb, use_pos, a, def_pos, dom)?;
-                if !matches!(at, MirTy::Fields | MirTy::DynVal) {
-                    return Err(MirVerifyError::TypeMismatch {
-                        block: bb,
-                        val: a,
-                        expected: MirTy::Fields,
-                        actual: at,
-                    });
-                }
-            }
-            let at = check_use(func, bb, use_pos, argv, def_pos, dom)?;
-            expect_ty(bb, argv, MirTy::Fields, at)?;
-            if let Some(r) = redirs {
-                let rt = check_use(func, bb, use_pos, r, def_pos, dom)?;
-                expect_ty(bb, r, MirTy::RedirPlan, rt)?;
-            }
-            expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?;
-        }
-        MirInst::ExecPipeline { dst, .. } => expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?,
-        MirInst::ExecSubshell {
-            dst, sub, redirs, ..
-        } => {
-            if (sub as usize) >= func.sub_funcs.len() {
-                return Err(MirVerifyError::InvalidSubFunc {
-                    block: bb,
-                    sub,
-                    sub_count: func.sub_funcs.len(),
-                });
-            }
-            if let Some(r) = redirs {
-                let rt = check_use(func, bb, use_pos, r, def_pos, dom)?;
-                expect_ty(bb, r, MirTy::RedirPlan, rt)?;
-            }
-            expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?;
-        }
-        MirInst::Safepoint { deopt } | MirInst::LoopBackedgeTick { deopt, .. } => {
-            check_deopt(func, bb, use_pos, deopt, def_pos, dom)?;
+    fn expect_ty(
+        block: MirBlockId,
+        val: MirVal,
+        expected: MirTy,
+        actual: MirTy,
+    ) -> Result<(), MirVerifyError> {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(MirVerifyError::TypeMismatch {
+                block,
+                val,
+                expected,
+                actual,
+            })
         }
     }
-    Ok(())
-}
 
-fn verify_edge(
-    func: &MirFunction,
-    from: MirBlockId,
-    target: MirBlockId,
-    args: &[MirVal],
-    def_pos: &[Option<(MirBlockId, usize)>],
-    dom: &Dominators,
-) -> Result<(), MirVerifyError> {
-    let Some(target_block) = func.blocks.get(target.index()) else {
-        return Err(MirVerifyError::InvalidBlockId {
-            from,
-            target,
-            block_count: func.blocks.len(),
-        });
-    };
-    if args.len() != target_block.params.len() {
-        return Err(MirVerifyError::BranchArgCountMismatch {
-            from,
-            target,
-            expected: target_block.params.len(),
-            actual: args.len(),
-        });
+    fn use_ty(
+        &self,
+        bb: MirBlockId,
+        use_pos: usize,
+        val: MirVal,
+        expected: MirTy,
+    ) -> Result<(), MirVerifyError> {
+        let actual = self.check_use(bb, use_pos, val)?;
+        Self::expect_ty(bb, val, expected, actual)
     }
-    for (idx, (&arg, &(_, expected_ty))) in args.iter().zip(target_block.params.iter()).enumerate()
-    {
-        let actual_ty = check_use(func, from, usize::MAX, arg, def_pos, dom)?;
-        if actual_ty != expected_ty {
-            return Err(MirVerifyError::BranchArgTypeMismatch {
-                from,
-                target,
-                arg_index: idx,
-                expected: expected_ty,
-                actual: actual_ty,
+
+    fn def_ty(&self, bb: MirBlockId, dst: MirVal, expected: MirTy) -> Result<(), MirVerifyError> {
+        Self::expect_ty(bb, dst, expected, self.func.val_types[dst.index()])
+    }
+
+    fn check_slot(&self, block: MirBlockId, slot: LocalSlot) -> Result<MirTy, MirVerifyError> {
+        self.func
+            .local_slots
+            .get(slot.index())
+            .map(|m| m.speculated_ty)
+            .ok_or(MirVerifyError::InvalidLocalSlot {
+                block,
+                slot,
+                slot_count: self.func.local_slots.len(),
+            })
+    }
+
+    fn check_pat(&self, block: MirBlockId, pat: u32) -> Result<(), MirVerifyError> {
+        if (pat as usize) >= self.func.patterns.len() {
+            return Err(MirVerifyError::InvalidPattern {
+                block,
+                pat,
+                pat_count: self.func.patterns.len(),
             });
         }
+        Ok(())
     }
-    Ok(())
-}
 
-fn verify_term(
-    func: &MirFunction,
-    bb: MirBlockId,
-    term: &MirTerm,
-    def_pos: &[Option<(MirBlockId, usize)>],
-    dom: &Dominators,
-) -> Result<(), MirVerifyError> {
-    match term {
-        MirTerm::Jump { target, args } => verify_edge(func, bb, *target, args, def_pos, dom),
-        MirTerm::Branch {
-            cond,
-            then_bb,
-            then_args,
-            else_bb,
-            else_args,
-        } => {
-            let ct = check_use(func, bb, usize::MAX, *cond, def_pos, dom)?;
-            expect_ty(bb, *cond, MirTy::Bool, ct)?;
-            verify_edge(func, bb, *then_bb, then_args, def_pos, dom)?;
-            verify_edge(func, bb, *else_bb, else_args, def_pos, dom)
+    fn check_deopt(
+        &self,
+        block: MirBlockId,
+        use_pos: usize,
+        deopt: DeoptPointId,
+    ) -> Result<(), MirVerifyError> {
+        let Some(point) = self.func.deopt_points.get(deopt.index()) else {
+            return Err(MirVerifyError::InvalidDeoptPoint {
+                block,
+                deopt,
+                deopt_count: self.func.deopt_points.len(),
+            });
+        };
+        for &(_, val) in &point.live_mappings {
+            self.check_use(block, use_pos, val)?;
         }
-        MirTerm::SwitchBytes {
-            scrutinee,
-            table,
-            default_bb,
-        } => {
-            let st = check_use(func, bb, usize::MAX, *scrutinee, def_pos, dom)?;
-            expect_ty(bb, *scrutinee, MirTy::Bytes, st)?;
-            let Some(tbl) = func.switch_tables.get(*table as usize) else {
-                return Err(MirVerifyError::InvalidSwitchTable {
-                    block: bb,
-                    table: *table,
-                    table_count: func.switch_tables.len(),
-                });
-            };
-            verify_edge(func, bb, *default_bb, &[], def_pos, dom)?;
-            for &(_, arm_bb) in &tbl.arms {
-                verify_edge(func, bb, arm_bb, &[], def_pos, dom)?;
+        Ok(())
+    }
+
+    fn verify_inst(
+        &self,
+        bb: MirBlockId,
+        pos: usize,
+        inst: &MirInst,
+    ) -> Result<(), MirVerifyError> {
+        match *inst {
+            MirInst::ConstInt { dst, .. } => self.def_ty(bb, dst, MirTy::Int64)?,
+            MirInst::ConstFloat { dst, .. } => self.def_ty(bb, dst, MirTy::Float64)?,
+            MirInst::ConstBytes { dst, lit } => {
+                if (lit as usize) >= self.func.literals.len() {
+                    return Err(MirVerifyError::InvalidLiteral {
+                        block: bb,
+                        lit,
+                        lit_count: self.func.literals.len(),
+                    });
+                }
+                self.def_ty(bb, dst, MirTy::Bytes)?;
             }
-            Ok(())
+            MirInst::IAdd { dst, lhs, rhs }
+            | MirInst::ISub { dst, lhs, rhs }
+            | MirInst::IMul { dst, lhs, rhs }
+            | MirInst::IDiv { dst, lhs, rhs } => {
+                self.use_ty(bb, pos, lhs, MirTy::Int64)?;
+                self.use_ty(bb, pos, rhs, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Int64)?;
+            }
+            MirInst::ICmp { dst, lhs, rhs, .. } => {
+                self.use_ty(bb, pos, lhs, MirTy::Int64)?;
+                self.use_ty(bb, pos, rhs, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Bool)?;
+            }
+            MirInst::BoolNot { dst, src } => {
+                self.use_ty(bb, pos, src, MirTy::Bool)?;
+                self.def_ty(bb, dst, MirTy::Bool)?;
+            }
+            MirInst::IntToStatus { dst, src } => {
+                self.use_ty(bb, pos, src, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Status)?;
+            }
+            MirInst::LoadLocalInt { dst, slot } | MirInst::LoadLocalBytes { dst, slot } => {
+                let req = if matches!(inst, MirInst::LoadLocalInt { .. }) {
+                    MirTy::Int64
+                } else {
+                    MirTy::Bytes
+                };
+                let slot_ty = self.check_slot(bb, slot)?;
+                self.def_ty(bb, dst, req)?;
+                self.def_ty(bb, dst, slot_ty)?;
+            }
+            MirInst::StoreLocalInt { slot, val } | MirInst::StoreLocalBytes { slot, val } => {
+                let req = if matches!(inst, MirInst::StoreLocalInt { .. }) {
+                    MirTy::Int64
+                } else {
+                    MirTy::Bytes
+                };
+                let slot_ty = self.check_slot(bb, slot)?;
+                let vt = self.check_use(bb, pos, val)?;
+                Self::expect_ty(bb, val, req, vt)?;
+                Self::expect_ty(bb, val, slot_ty, vt)?;
+            }
+            MirInst::LoadDynVar { dst, .. } | MirInst::ParamExpandGeneral { dst, .. } => {
+                self.def_ty(bb, dst, MirTy::DynVal)?;
+            }
+            MirInst::StoreDynVar { val, .. } => {
+                let vt = self.check_use(bb, pos, val)?;
+                if !matches!(
+                    vt,
+                    MirTy::DynVal | MirTy::Int64 | MirTy::Float64 | MirTy::Bytes
+                ) {
+                    return Self::expect_ty(bb, val, MirTy::DynVal, vt);
+                }
+            }
+            MirInst::GuardEpoch {
+                expected_epoch_val,
+                deopt,
+            } => {
+                self.use_ty(bb, pos, expected_epoch_val, MirTy::Int64)?;
+                self.check_deopt(bb, pos, deopt)?;
+            }
+            MirInst::GuardInt {
+                val,
+                dst_int,
+                deopt,
+            } => {
+                self.use_ty(bb, pos, val, MirTy::DynVal)?;
+                self.def_ty(bb, dst_int, MirTy::Int64)?;
+                self.check_deopt(bb, pos, deopt)?;
+            }
+            MirInst::BytesLen { dst, src } => {
+                self.use_ty(bb, pos, src, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Int64)?;
+            }
+            MirInst::BytesEq { dst, lhs, rhs } => {
+                self.use_ty(bb, pos, lhs, MirTy::Bytes)?;
+                self.use_ty(bb, pos, rhs, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bool)?;
+            }
+            MirInst::PatternMatch { dst, src, pat } => {
+                self.check_pat(bb, pat)?;
+                self.use_ty(bb, pos, src, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bool)?;
+            }
+            MirInst::BytesCopy { dst, src, slot } => {
+                let slot_ty = self.check_slot(bb, slot)?;
+                self.use_ty(bb, pos, src, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+                self.def_ty(bb, dst, slot_ty)?;
+            }
+            MirInst::ArrayGet { dst, index, .. } => {
+                self.use_ty(bb, pos, index, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
+            MirInst::TrimFast { dst, src, pat, .. } => {
+                self.check_pat(bb, pat)?;
+                self.use_ty(bb, pos, src, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
+            MirInst::ReplaceFast {
+                dst, src, pat, rep, ..
+            } => {
+                self.check_pat(bb, pat)?;
+                self.use_ty(bb, pos, src, MirTy::Bytes)?;
+                self.use_ty(bb, pos, rep, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
+            MirInst::AssocGet { dst, key, .. } => {
+                self.use_ty(bb, pos, key, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
+            MirInst::AssocSet { key, val, .. } => {
+                self.use_ty(bb, pos, key, MirTy::Bytes)?;
+                self.use_ty(bb, pos, val, MirTy::Bytes)?;
+            }
+            MirInst::AssocExists { dst, key, .. } => {
+                self.use_ty(bb, pos, key, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bool)?;
+            }
+            MirInst::WordBuild { dst, .. } => {
+                let dt = self.func.val_types[dst.index()];
+                if !matches!(dt, MirTy::Fields | MirTy::Bytes) {
+                    return Self::expect_ty(bb, dst, MirTy::Fields, dt);
+                }
+            }
+            MirInst::ExecBuiltinFast { dst, argv, .. }
+            | MirInst::CallShellFunc { dst, argv, .. } => {
+                self.use_ty(bb, pos, argv, MirTy::Fields)?;
+                self.def_ty(bb, dst, MirTy::Status)?;
+            }
+            MirInst::ExecSimple {
+                dst,
+                assigns,
+                argv,
+                redirs,
+            } => {
+                if let Some(a) = assigns {
+                    let at = self.check_use(bb, pos, a)?;
+                    if !matches!(at, MirTy::Fields | MirTy::DynVal) {
+                        return Self::expect_ty(bb, a, MirTy::Fields, at);
+                    }
+                }
+                self.use_ty(bb, pos, argv, MirTy::Fields)?;
+                if let Some(r) = redirs {
+                    self.use_ty(bb, pos, r, MirTy::RedirPlan)?;
+                }
+                self.def_ty(bb, dst, MirTy::Status)?;
+            }
+            MirInst::ExecPipeline { dst, .. } => self.def_ty(bb, dst, MirTy::Status)?,
+            MirInst::ExecSubshell {
+                dst, sub, redirs, ..
+            } => {
+                if (sub as usize) >= self.func.sub_funcs.len() {
+                    return Err(MirVerifyError::InvalidSubFunc {
+                        block: bb,
+                        sub,
+                        sub_count: self.func.sub_funcs.len(),
+                    });
+                }
+                if let Some(r) = redirs {
+                    self.use_ty(bb, pos, r, MirTy::RedirPlan)?;
+                }
+                self.def_ty(bb, dst, MirTy::Status)?;
+            }
+            MirInst::Safepoint { deopt } | MirInst::LoopBackedgeTick { deopt, .. } => {
+                self.check_deopt(bb, pos, deopt)?;
+            }
         }
-        MirTerm::Return { status } => {
-            let st = check_use(func, bb, usize::MAX, *status, def_pos, dom)?;
-            expect_ty(bb, *status, MirTy::Status, st)
+        Ok(())
+    }
+
+    fn verify_edge(
+        &self,
+        from: MirBlockId,
+        target: MirBlockId,
+        args: &[MirVal],
+    ) -> Result<(), MirVerifyError> {
+        let Some(target_block) = self.func.blocks.get(target.index()) else {
+            return Err(MirVerifyError::InvalidBlockId {
+                from,
+                target,
+                block_count: self.func.blocks.len(),
+            });
+        };
+        if args.len() != target_block.params.len() {
+            return Err(MirVerifyError::BranchArgCountMismatch {
+                from,
+                target,
+                expected: target_block.params.len(),
+                actual: args.len(),
+            });
+        }
+        for (idx, (&arg, &(_, expected))) in args.iter().zip(target_block.params.iter()).enumerate()
+        {
+            let actual = self.check_use(from, usize::MAX, arg)?;
+            if actual != expected {
+                return Err(MirVerifyError::BranchArgTypeMismatch {
+                    from,
+                    target,
+                    arg_index: idx,
+                    expected,
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_term(&self, bb: MirBlockId, term: &MirTerm) -> Result<(), MirVerifyError> {
+        match term {
+            MirTerm::Jump { target, args } => self.verify_edge(bb, *target, args),
+            MirTerm::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                self.use_ty(bb, usize::MAX, *cond, MirTy::Bool)?;
+                self.verify_edge(bb, *then_bb, then_args)?;
+                self.verify_edge(bb, *else_bb, else_args)
+            }
+            MirTerm::SwitchBytes {
+                scrutinee,
+                table,
+                default_bb,
+            } => {
+                self.use_ty(bb, usize::MAX, *scrutinee, MirTy::Bytes)?;
+                let Some(tbl) = self.func.switch_tables.get(*table as usize) else {
+                    return Err(MirVerifyError::InvalidSwitchTable {
+                        block: bb,
+                        table: *table,
+                        table_count: self.func.switch_tables.len(),
+                    });
+                };
+                self.verify_edge(bb, *default_bb, &[])?;
+                for &(_, arm_bb) in &tbl.arms {
+                    self.verify_edge(bb, arm_bb, &[])?;
+                }
+                Ok(())
+            }
+            MirTerm::Return { status } => self.use_ty(bb, usize::MAX, *status, MirTy::Status),
         }
     }
 }
