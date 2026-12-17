@@ -1,180 +1,22 @@
 //! `ShellSession` composition root, `AliasAdapter`, and `EvalHost` implementation for `osh`.
 
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, ExitStatus, Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
-use osh_frontend::{AliasLookup, DialectFrontend, SourceCursor, SyntaxView};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, SourceId};
+use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
-use osh_state::{AliasChangeKind, AliasTable, ShellState, TrapAction, TrapTrigger};
+use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
-/// Read-only adapter exposing [`AliasTable`] through [`AliasLookup`] for `osh-frontend`.
-#[derive(Debug)]
-pub struct AliasAdapter<'a> {
-    table: &'a AliasTable,
-    interner: &'a Interner,
-}
-
-impl<'a> AliasAdapter<'a> {
-    /// Creates an [`AliasAdapter`] borrowing `table` and `interner`.
-    #[inline]
-    #[must_use]
-    pub const fn new(table: &'a AliasTable, interner: &'a Interner) -> Self {
-        Self { table, interner }
-    }
-}
-
-impl AliasLookup for AliasAdapter<'_> {
-    #[inline]
-    fn lookup_normal(&self, name: &[u8]) -> Option<&[u8]> {
-        let sym = self.interner.lookup(name)?;
-        self.table.get_normal(sym).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn lookup_global(&self, name: &[u8]) -> Option<&[u8]> {
-        let sym = self.interner.lookup(name)?;
-        self.table.get_global(sym).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn lookup_suffix(&self, ext: &[u8]) -> Option<&[u8]> {
-        let sym = self.interner.lookup(ext)?;
-        self.table.get_suffix(sym).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn fingerprint(&self) -> u64 {
-        self.table.fingerprint()
-    }
-}
-
-/// Fingerprint- and delta-cached owned alias snapshot so parsing can borrow `&dyn AliasLookup`
-/// simultaneously with `&mut Interner` in O(1) amortized time per alias definition.
-#[derive(Default, Debug)]
-struct AliasSnapshot {
-    fingerprint: u64,
-    sync_epoch: u64,
-    sync_cursor: usize,
-    initialized: bool,
-    normal: HashMap<SmallBytes, SmallBytes>,
-    global: HashMap<SmallBytes, SmallBytes>,
-    suffix: HashMap<SmallBytes, SmallBytes>,
-    disabled_reswords: std::collections::HashSet<SmallBytes>,
-}
-
-impl AliasSnapshot {
-    fn sync(&mut self, table: &AliasTable, interner: &Interner) {
-        let fp = table.fingerprint();
-        let (epoch, cursor) = table.sync_cursor();
-        if self.initialized
-            && self.fingerprint == fp
-            && self.sync_epoch == epoch
-            && self.sync_cursor == cursor
-        {
-            return;
-        }
-        if self.initialized
-            && let Some(changes) = table.changes_since(self.sync_epoch, self.sync_cursor)
-        {
-            for (kind, sym) in changes {
-                let Some(name) = interner.try_resolve(sym) else {
-                    continue;
-                };
-                match kind {
-                    AliasChangeKind::Normal => match table.get_normal(sym) {
-                        Some(val) => {
-                            self.normal
-                                .insert(SmallBytes::from_slice(name), val.clone());
-                        }
-                        None => {
-                            self.normal.remove(name);
-                        }
-                    },
-                    AliasChangeKind::Global => match table.get_global(sym) {
-                        Some(val) => {
-                            self.global
-                                .insert(SmallBytes::from_slice(name), val.clone());
-                        }
-                        None => {
-                            self.global.remove(name);
-                        }
-                    },
-                    AliasChangeKind::Suffix => match table.get_suffix(sym) {
-                        Some(val) => {
-                            self.suffix
-                                .insert(SmallBytes::from_slice(name), val.clone());
-                        }
-                        None => {
-                            self.suffix.remove(name);
-                        }
-                    },
-                }
-            }
-            self.fingerprint = fp;
-            self.sync_epoch = epoch;
-            self.sync_cursor = cursor;
-            return;
-        }
-
-        self.normal.clear();
-        self.global.clear();
-        self.suffix.clear();
-        for (&sym, val) in &table.normal {
-            if let Some(name) = interner.try_resolve(sym) {
-                self.normal
-                    .insert(SmallBytes::from_slice(name), val.clone());
-            }
-        }
-        for (&sym, val) in &table.global {
-            if let Some(name) = interner.try_resolve(sym) {
-                self.global
-                    .insert(SmallBytes::from_slice(name), val.clone());
-            }
-        }
-        for (&sym, val) in &table.suffix {
-            if let Some(name) = interner.try_resolve(sym) {
-                self.suffix
-                    .insert(SmallBytes::from_slice(name), val.clone());
-            }
-        }
-        self.fingerprint = fp;
-        self.sync_epoch = epoch;
-        self.sync_cursor = cursor;
-        self.initialized = true;
-    }
-}
-
-impl AliasLookup for AliasSnapshot {
-    #[inline]
-    fn lookup_normal(&self, name: &[u8]) -> Option<&[u8]> {
-        self.normal.get(name).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn lookup_global(&self, name: &[u8]) -> Option<&[u8]> {
-        self.global.get(name).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn lookup_suffix(&self, ext: &[u8]) -> Option<&[u8]> {
-        self.suffix.get(ext).map(SmallBytes::as_bytes)
-    }
-
-    #[inline]
-    fn fingerprint(&self) -> u64 {
-        self.fingerprint
-    }
-
-    #[inline]
-    fn is_resword_disabled(&self, name: &[u8]) -> bool {
-        self.disabled_reswords.contains(name)
-    }
-}
+pub use crate::alias_snapshot::AliasAdapter;
+use crate::alias_snapshot::AliasSnapshot;
+use crate::hir_cache::{
+    CacheMode, HirDiskCache, RecordedUnit, compute_cache_key, disabled_reswords_fp,
+};
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
 const MAX_POOLED_VMS: usize = 8;
@@ -184,6 +26,7 @@ const MAX_POOLED_VMS: usize = 8;
 pub(crate) struct SessionHost {
     frontend: ZshFrontend,
     aliases: AliasSnapshot,
+    hir_cache: HirDiskCache,
     next_source_id: u32,
     jit_enabled: bool,
     vm_pool: Vec<ShellVm>,
@@ -211,6 +54,16 @@ impl SessionHost {
         }
     }
 
+    #[inline]
+    fn current_alias_content_fp(&mut self, state: &ShellState) -> u64 {
+        if state.aliases.is_empty() {
+            0
+        } else {
+            self.aliases.sync(&state.aliases, &state.interner);
+            self.aliases.content_fingerprint()
+        }
+    }
+
     pub(crate) fn eval_incremental<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -224,30 +77,94 @@ impl SessionHost {
         let mut cursor = SourceCursor::new(source_id, source);
         let mut last_status = state.last_status;
 
+        let mut cache_miss_key: Option<String> = None;
+        if self.hir_cache.is_eligible(source.len()) {
+            let mut init_opts = state.syntax;
+            if force_comments {
+                init_opts.interactive_comments = true;
+            }
+            let init_alias_fp = self.current_alias_content_fp(state);
+            let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+            let key = compute_cache_key(
+                CacheMode::Incremental,
+                source,
+                init_opts,
+                init_alias_fp,
+                init_dis_fp,
+                force_comments,
+            );
+            if let Some(cached_units) =
+                self.hir_cache
+                    .load(&key, source, source_id, Arc::make_mut(&mut state.interner))
+            {
+                let mut fallback_pos: Option<usize> = None;
+                let mut last_end_and_comments: Option<(u32, bool)> = None;
+                for cu in cached_units {
+                    let mut cur_opts = state.syntax;
+                    if force_comments {
+                        cur_opts.interactive_comments = true;
+                    }
+                    let cur_alias_fp = self.current_alias_content_fp(state);
+                    let cur_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+                    if cur_opts == cu.syntax_opts
+                        && cur_alias_fp == cu.alias_fingerprint
+                        && cur_dis_fp == cu.disabled_reswords_fp
+                    {
+                        last_end_and_comments =
+                            Some((cu.end_byte, cu.syntax_opts.interactive_comments));
+                        last_status =
+                            vm.exec_hir_arc(state, world, builtins, self, Arc::new(cu.unit))?;
+                        state.last_status = last_status;
+                    } else {
+                        fallback_pos = Some(cu.start_byte as usize);
+                        break;
+                    }
+                }
+                if fallback_pos.is_none()
+                    && let Some((end_byte, prev_comments)) = last_end_and_comments
+                    && (end_byte as usize) < source.len()
+                {
+                    let cur_comments = force_comments || state.syntax.interactive_comments;
+                    if cur_comments != prev_comments {
+                        fallback_pos = Some(end_byte as usize);
+                    }
+                }
+                match fallback_pos {
+                    None => return Ok(last_status),
+                    Some(pos) => cursor.set_pos(pos),
+                }
+            } else {
+                cache_miss_key = Some(key);
+            }
+        }
+
+        let mut recorded: Vec<RecordedUnit> = Vec::new();
         loop {
+            let start_byte = cursor.pos() as u32;
             let mut syntax_opts = state.syntax;
             if force_comments {
                 syntax_opts.interactive_comments = true;
             }
-            let parsed = if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
-                let view = SyntaxView::with_options(&syntax_opts);
-                let interner = Arc::make_mut(&mut state.interner);
-                self.frontend.parse_next_unit(&mut cursor, &view, interner)
-            } else {
-                self.aliases.sync(&state.aliases, &state.interner);
-                if self.aliases.disabled_reswords.len() != state.disabled_reswords.len()
-                    || !state
-                        .disabled_reswords
-                        .iter()
-                        .all(|k| self.aliases.disabled_reswords.contains(k))
-                {
-                    self.aliases.disabled_reswords =
-                        state.disabled_reswords.iter().cloned().collect();
-                }
-                let view = SyntaxView::new(&syntax_opts, &self.aliases);
-                let interner = Arc::make_mut(&mut state.interner);
-                self.frontend.parse_next_unit(&mut cursor, &view, interner)
-            };
+            let (parsed, cur_alias_fp) =
+                if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
+                    let view = SyntaxView::with_options(&syntax_opts);
+                    let interner = Arc::make_mut(&mut state.interner);
+                    (
+                        self.frontend.parse_next_unit(&mut cursor, &view, interner),
+                        0,
+                    )
+                } else {
+                    self.aliases.sync(&state.aliases, &state.interner);
+                    let alias_fp = self.aliases.content_fingerprint();
+                    self.aliases
+                        .sync_disabled_reswords(&state.disabled_reswords);
+                    let view = SyntaxView::new(&syntax_opts, &self.aliases);
+                    let interner = Arc::make_mut(&mut state.interner);
+                    (
+                        self.frontend.parse_next_unit(&mut cursor, &view, interner),
+                        alias_fp,
+                    )
+                };
 
             let unit = match parsed {
                 Ok(Some(u)) => u,
@@ -255,8 +172,26 @@ impl SessionHost {
                 Err(diag) => return Err(VmError::SyntaxError(diag.to_string())),
             };
 
-            last_status = vm.exec_hir_arc(state, world, builtins, self, Arc::new(unit))?;
+            let unit_arc = Arc::new(unit);
+            if cache_miss_key.is_some() {
+                let end_byte = cursor.pos().max(start_byte as usize) as u32;
+                recorded.push(RecordedUnit {
+                    start_byte,
+                    end_byte,
+                    syntax_opts,
+                    alias_fingerprint: cur_alias_fp,
+                    disabled_reswords_fp: disabled_reswords_fp(&state.disabled_reswords),
+                    unit: Arc::clone(&unit_arc),
+                });
+            }
+
+            last_status = vm.exec_hir_arc(state, world, builtins, self, unit_arc)?;
             state.last_status = last_status;
+        }
+
+        if let Some(key) = cache_miss_key {
+            self.hir_cache
+                .store_recorded(&key, &recorded, &state.interner);
         }
         Ok(last_status)
     }
@@ -278,40 +213,83 @@ impl SessionHost {
         if force_comments {
             syntax_opts.interactive_comments = true;
         }
-        let mut units = Vec::new();
-        if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
-            let view = SyntaxView::with_options(&syntax_opts);
-            let interner = Arc::make_mut(&mut state.interner);
-            while let Some(u) = self
-                .frontend
-                .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| VmError::SyntaxError(d.to_string()))?
+
+        let mut cache_miss_key: Option<String> = None;
+        let mut init_alias_fp = 0u64;
+        let mut init_dis_fp = 0u64;
+        if self.hir_cache.is_eligible(source.len()) {
+            init_alias_fp = self.current_alias_content_fp(state);
+            init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+            let key = compute_cache_key(
+                CacheMode::Batch,
+                source,
+                syntax_opts,
+                init_alias_fp,
+                init_dis_fp,
+                force_comments,
+            );
+            if let Some(cached_units) =
+                self.hir_cache
+                    .load(&key, source, source_id, Arc::make_mut(&mut state.interner))
             {
-                units.push(u);
+                let mut last_status = state.last_status;
+                for cu in cached_units {
+                    last_status =
+                        vm.exec_hir_arc(state, world, builtins, self, Arc::new(cu.unit))?;
+                    state.last_status = last_status;
+                }
+                return Ok(last_status);
             }
-        } else {
-            self.aliases.sync(&state.aliases, &state.interner);
-            if self.aliases.disabled_reswords.len() != state.disabled_reswords.len()
-                || !state
-                    .disabled_reswords
-                    .iter()
-                    .all(|k| self.aliases.disabled_reswords.contains(k))
-            {
-                self.aliases.disabled_reswords = state.disabled_reswords.iter().cloned().collect();
-            }
-            let view = SyntaxView::new(&syntax_opts, &self.aliases);
-            let interner = Arc::make_mut(&mut state.interner);
-            while let Some(u) = self
-                .frontend
-                .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| VmError::SyntaxError(d.to_string()))?
-            {
-                units.push(u);
-            }
+            cache_miss_key = Some(key);
         }
+
+        let mut units: Vec<Arc<HirUnit>> = Vec::new();
+        let mut recorded: Vec<RecordedUnit> = Vec::new();
+        let record = cache_miss_key.is_some();
+        let use_aliases = !state.aliases.is_empty() || !state.disabled_reswords.is_empty();
+        if use_aliases {
+            self.aliases.sync(&state.aliases, &state.interner);
+            self.aliases
+                .sync_disabled_reswords(&state.disabled_reswords);
+        }
+        let view = if use_aliases {
+            SyntaxView::new(&syntax_opts, &self.aliases)
+        } else {
+            SyntaxView::with_options(&syntax_opts)
+        };
+        let interner = Arc::make_mut(&mut state.interner);
+        loop {
+            let start_byte = cursor.pos() as u32;
+            let Some(u) = self
+                .frontend
+                .parse_next_unit(&mut cursor, &view, interner)
+                .map_err(|d| VmError::SyntaxError(d.to_string()))?
+            else {
+                break;
+            };
+            let arc = Arc::new(u);
+            if record {
+                let end_byte = cursor.pos().max(start_byte as usize) as u32;
+                recorded.push(RecordedUnit {
+                    start_byte,
+                    end_byte,
+                    syntax_opts,
+                    alias_fingerprint: init_alias_fp,
+                    disabled_reswords_fp: init_dis_fp,
+                    unit: Arc::clone(&arc),
+                });
+            }
+            units.push(arc);
+        }
+
+        if let Some(key) = cache_miss_key {
+            self.hir_cache
+                .store_recorded(&key, &recorded, &state.interner);
+        }
+
         let mut last_status = state.last_status;
         for unit in units {
-            last_status = vm.exec_hir_arc(state, world, builtins, self, Arc::new(unit))?;
+            last_status = vm.exec_hir_arc(state, world, builtins, self, unit)?;
             state.last_status = last_status;
         }
         Ok(last_status)
@@ -436,6 +414,7 @@ impl<W: OsWorld> ShellSession<W> {
             host: SessionHost {
                 frontend: ZshFrontend::new(),
                 aliases: AliasSnapshot::default(),
+                hir_cache: HirDiskCache::new(false),
                 next_source_id: 0,
                 jit_enabled: true,
                 vm_pool: Vec::new(),
@@ -462,6 +441,7 @@ impl<W: OsWorld> ShellSession<W> {
             host: SessionHost {
                 frontend: ZshFrontend::new(),
                 aliases: AliasSnapshot::default(),
+                hir_cache: HirDiskCache::new(false),
                 next_source_id: 0,
                 jit_enabled: true,
                 vm_pool: Vec::new(),
@@ -492,6 +472,17 @@ impl<W: OsWorld> ShellSession<W> {
     #[must_use]
     pub const fn jit_enabled(&self) -> bool {
         self.host.jit_enabled
+    }
+
+    /// Enables or disables the content-addressed on-disk HIR cache.
+    #[inline]
+    pub fn set_disk_cache_enabled(&mut self, enabled: bool) {
+        self.host.hir_cache.set_enabled(enabled);
+    }
+
+    /// Overrides the on-disk HIR cache directory and enables disk caching.
+    pub fn set_disk_cache_dir(&mut self, dir: PathBuf) {
+        self.host.hir_cache.set_override_dir(dir);
     }
 
     /// Sets `$0` and positional parameters `$1..$N`.

@@ -5,7 +5,9 @@
 //! Wires `osh-state`, `osh-parse-zsh`, `osh-vm`, `osh-builtins`, and `osh-sys` into
 //! [`ShellSession`] with zero process-global shell state and sub-millisecond cold startup.
 
+mod alias_snapshot;
 pub mod cli;
+pub mod hir_cache;
 pub mod interactive;
 pub mod session;
 mod zle_host;

@@ -41,6 +41,7 @@ fn main() {
     };
     let mut session = ShellSession::new_fast(world, config.dialect, interactive);
     session.set_jit_enabled(config.jit_enabled);
+    session.set_disk_cache_enabled(true);
     {
         let mut rc_zdotdir: Option<Vec<u8>> = None;
         let mut rc_home: Option<Vec<u8>> = None;
