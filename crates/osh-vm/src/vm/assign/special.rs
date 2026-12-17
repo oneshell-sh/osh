@@ -219,6 +219,22 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     sym: Symbol,
     assigned_val: &Value,
 ) {
+    let kind_label = match assigned_val {
+        Value::DenseArray(_) | Value::SparseArray(_) => "array",
+        Value::AssocArray(_) => "association",
+        Value::Integer(_) => "integer",
+        Value::Float(_) => "float",
+        Value::Scalar(_) => "scalar",
+    };
+    maybe_warn_nested_var_kind(state, world, sym, kind_label);
+}
+
+pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    sym: Symbol,
+    kind_label: &str,
+) {
     let warn_nested_opt = state.hot_opt(osh_state::HotOptions::WARN_NESTED_VAR);
     let warn_global = state.hot_opt(osh_state::HotOptions::WARN_CREATE_GLOBAL);
     if !warn_nested_opt && !warn_global && !state.functions.has_warn_nested() {
@@ -275,13 +291,6 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
         .try_resolve(fn_sym)
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_else(|| "(anon)".to_owned());
-    let kind_label = match assigned_val {
-        Value::DenseArray(_) | Value::SparseArray(_) => "array",
-        Value::AssocArray(_) => "association",
-        Value::Integer(_) => "integer",
-        Value::Float(_) => "float",
-        Value::Scalar(_) => "scalar",
-    };
     if exists_in_enclosing {
         if warn_nested {
             let msg = format!(

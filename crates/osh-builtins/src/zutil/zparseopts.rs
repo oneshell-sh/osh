@@ -543,7 +543,7 @@ fn commit_results<W: OsWorld>(
                     .get(sym, state.policy.scope_mode)
                     .and_then(|s| s.value.clone())
                 {
-                    Some(Value::AssocArray(m)) => m,
+                    Some(Value::AssocArray(m)) => *m,
                     _ => FxHashMap::default(),
                 }
             } else {
@@ -554,7 +554,7 @@ fn commit_results<W: OsWorld>(
             }
             state.scopes.set_var(
                 sym,
-                Value::AssocArray(merged),
+                Value::AssocArray(Box::new(merged)),
                 AssignScope::Default,
                 &policy,
             )?;

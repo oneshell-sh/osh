@@ -447,7 +447,7 @@ fn enable_module_param<W: OsWorld>(
                 SmallBytes::from("ppid"),
                 SmallBytes::from(world.ppid().0.to_string()),
             );
-            Value::AssocArray(map)
+            Value::AssocArray(Box::new(map))
         }
         b"epochtime" => {
             let (secs, nsecs) = world.realtime_now();

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use osh_core::{Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SmallBytes, Symbol};
+use osh_core::{
+    Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
+};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -10,6 +12,19 @@ use crate::scope::{
 use crate::value::{
     Value, VarFlags, dedup_small_bytes_in_place, join_small_bytes, split_small_bytes,
 };
+
+/// Result of attempting to mutate an existing variable slot in place without cloning its [`Value`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum InPlaceOutcome {
+    /// The existing target slot's value was mutated in place and all scope invariants
+    /// (`READONLY`, scope flags, `UNIQUE`, `tied_peer`, export invalidation) were enforced.
+    Mutated,
+    /// No existing `ScopeCell::Slot` with a compatible `Some(Value)` was found in the assignment
+    /// target frame (for example, unset variable, `UnsetShadow`, numeric coercion, or
+    /// `AssignScope::Local` shadowing an outer frame); caller should fall back to
+    /// [`ScopeStack::set_var`].
+    Fallback,
+}
 
 impl ScopeStack {
     /// Maximum number of recycled frame slot buffers retained in [`ScopeStack::frame_storage_pool`].
@@ -111,6 +126,130 @@ impl ScopeStack {
     pub(crate) fn finish_bulk_env_seed(&mut self) {
         self.bump_epoch_pub();
         self.mark_export_change(GLOBAL_FRAME_IDX);
+    }
+
+    /// Mutates an existing variable's [`Value`] in place in its assignment target frame without
+    /// cloning the container (`DenseArray`, `SparseArray`, `AssocArray`).
+    ///
+    /// Enforces `READONLY` (including tied peers), scope flags, `allexport`, `UNIQUE`,
+    /// `tied_peer` synchronization, and export cache invalidation identically to
+    /// [`Self::set_var`].
+    ///
+    /// Returns [`InPlaceOutcome::Fallback`] without mutating the slot when the target frame has
+    /// no initialized `Slot`, when numeric coercion flags (`INTEGER`/`FLOAT`) apply, or when
+    /// `mutate` returns `false`. Callers are responsible for honoring `policy.nul_in_scalar` on
+    /// any newly inserted bytes so existing container elements are not rescanned.
+    pub fn mutate_var_in_place<F>(
+        &mut self,
+        name: Symbol,
+        scope: AssignScope,
+        policy: &SemanticsPolicy,
+        mutate: F,
+    ) -> Result<InPlaceOutcome, StateError>
+    where
+        F: FnOnce(&mut Value) -> bool,
+    {
+        let mode = policy.scope_mode;
+        let (target_name, target_frame, Some(idx)) =
+            self.locate_assign_target(name, scope, mode)?
+        else {
+            return Ok(InPlaceOutcome::Fallback);
+        };
+        let (old_flags, tied_peer) = match &self.frames[target_frame].slots[idx] {
+            ScopeCell::Slot(slot) if slot.value.is_some() => (slot.flags, slot.tied_peer),
+            _ => return Ok(InPlaceOutcome::Fallback),
+        };
+        if old_flags.contains(VarFlags::READONLY) {
+            return Err(StateError::ReadonlyVariable { name: target_name });
+        }
+        if let Some((peer_sym, _)) = tied_peer
+            && self.is_readonly_in_scope(peer_sym, target_frame, mode)
+        {
+            return Err(StateError::ReadonlyVariable { name: peer_sym });
+        }
+
+        let mut new_flags = old_flags;
+        apply_scope_flags(&mut new_flags, scope, target_frame);
+        if self.allexport {
+            new_flags |= VarFlags::EXPORT;
+        }
+        if new_flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT) {
+            return Ok(InPlaceOutcome::Fallback);
+        }
+
+        let mutated = {
+            let ScopeCell::Slot(ref mut slot) = self.frames[target_frame].slots[idx] else {
+                return Ok(InPlaceOutcome::Fallback);
+            };
+            let Some(ref mut val) = slot.value else {
+                return Ok(InPlaceOutcome::Fallback);
+            };
+            if !mutate(val) {
+                return Ok(InPlaceOutcome::Fallback);
+            }
+            if matches!(val, Value::Scalar(_) | Value::Integer(_) | Value::Float(_))
+                && scope != AssignScope::Array
+            {
+                new_flags.remove(VarFlags::ARRAY | VarFlags::ASSOC);
+            }
+            if scope == AssignScope::Array && !val.is_array() {
+                *val = Value::DenseArray(vec![val.to_scalar_bytes(b' ')]);
+            }
+            if new_flags.contains(VarFlags::UNIQUE) {
+                val.apply_unique();
+            }
+            slot.flags = new_flags;
+            true
+        };
+        if !mutated {
+            return Ok(InPlaceOutcome::Fallback);
+        }
+        if new_flags.contains(VarFlags::PRIVATE) {
+            self.has_private_vars = true;
+        }
+        if new_flags.contains(VarFlags::EXPORT)
+            || old_flags.contains(VarFlags::EXPORT)
+            || (target_frame > GLOBAL_FRAME_IDX
+                && self.has_exported_ancestor(target_frame, target_name))
+        {
+            self.mark_export_change(target_frame);
+        }
+
+        if let Some((peer_sym, sep)) = tied_peer {
+            let peer_unique = self
+                .find_peer_flags(peer_sym, target_frame, mode)
+                .is_some_and(|f| f.contains(VarFlags::UNIQUE));
+            let dedup = new_flags.contains(VarFlags::UNIQUE) || peer_unique;
+            let primary_is_scalar = new_flags.contains(VarFlags::PATH_SPLIT);
+            let peer_val = {
+                let ScopeCell::Slot(ref mut slot) = self.frames[target_frame].slots[idx] else {
+                    return Ok(InPlaceOutcome::Mutated);
+                };
+                let Some(ref mut val) = slot.value else {
+                    return Ok(InPlaceOutcome::Mutated);
+                };
+                if primary_is_scalar {
+                    let raw = val.to_scalar_bytes(sep);
+                    let mut elems = split_small_bytes(raw.as_bytes(), sep);
+                    if dedup {
+                        dedup_small_bytes_in_place(&mut elems);
+                    }
+                    *val = Value::Scalar(join_small_bytes(elems.iter(), sep));
+                    Value::DenseArray(elems)
+                } else {
+                    if !matches!(val, Value::DenseArray(_)) {
+                        *val = Value::DenseArray(val.as_slice_elements());
+                    }
+                    if dedup {
+                        val.apply_unique();
+                    }
+                    Value::Scalar(val.to_scalar_bytes(sep))
+                }
+            };
+            self.sync_tied_peer(target_frame, peer_sym, peer_val, target_name, sep, mode);
+        }
+
+        Ok(InPlaceOutcome::Mutated)
     }
 
     /// Ties a scalar variable and an array variable with separator `sep` (`typeset -T`).

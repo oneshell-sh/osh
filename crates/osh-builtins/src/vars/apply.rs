@@ -6,7 +6,6 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
-use rustc_hash::FxHashMap;
 
 use super::format::{
     FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, collect_visible_slots, encode_float_fmt,
@@ -439,7 +438,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
 
         let initial_val = match val_opt {
             Some(v) => Some(if opts.assoc {
-                Value::AssocArray(FxHashMap::default())
+                Value::AssocArray(Box::default())
             } else if opts.array || is_local_special_arr {
                 if is_local_special_arr && v.is_empty() {
                     Value::DenseArray(Vec::new())
@@ -471,7 +470,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     if existing_is_assoc || typeset_to_unset {
                         None
                     } else {
-                        Some(Value::AssocArray(FxHashMap::default()))
+                        Some(Value::AssocArray(Box::default()))
                     }
                 } else if opts.array {
                     if existing_is_arr || typeset_to_unset {

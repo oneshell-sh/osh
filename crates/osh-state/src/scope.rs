@@ -463,15 +463,20 @@ impl ScopeStack {
         }
         let existing_slot = self.frames[frame_idx].find_slot(name);
         let (merged_flags, tied_peer, old_val, justify_width) = if let Some(idx) = existing_slot
-            && let ScopeCell::Slot(ref slot) = self.frames[frame_idx].slots[idx]
+            && let ScopeCell::Slot(ref mut slot) = self.frames[frame_idx].slots[idx]
         {
             if slot.flags.contains(VarFlags::READONLY) && value.is_some() {
                 return Err(StateError::ReadonlyVariable { name });
             }
+            let existing_val = if value.is_some() {
+                None
+            } else {
+                slot.value.take()
+            };
             (
                 slot.flags | flags,
                 slot.tied_peer,
-                slot.value.clone(),
+                existing_val,
                 slot.justify_width,
             )
         } else {
@@ -675,7 +680,7 @@ impl ScopeStack {
         *self.scope_epoch = self.scope_epoch.wrapping_add(1);
     }
 
-    fn locate_assign_target(
+    pub(crate) fn locate_assign_target(
         &self,
         name: Symbol,
         scope: AssignScope,

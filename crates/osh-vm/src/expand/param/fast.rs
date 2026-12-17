@@ -75,7 +75,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
         if wants_k || wants_v {
             let out = if wants_k && wants_v {
                 let mut interleaved = Vec::with_capacity(map.len() * 2);
-                for (k, v) in map {
+                for (k, v) in map.iter() {
                     interleaved.push(k.clone());
                     interleaved.push(v.clone());
                 }

@@ -65,9 +65,11 @@ pub enum Value {
     Integer(i64),
     Float(f64),
     DenseArray(Vec<SmallBytes>),
-    SparseArray(BTreeMap<usize, SmallBytes>),
-    AssocArray(FxHashMap<SmallBytes, SmallBytes>),
+    SparseArray(Box<BTreeMap<usize, SmallBytes>>),
+    AssocArray(Box<FxHashMap<SmallBytes, SmallBytes>>),
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() <= 32);
 
 impl Default for Value {
     #[inline]
@@ -242,7 +244,7 @@ impl Value {
         } else {
             let mut m = FxHashMap::default();
             m.insert(key, val);
-            *self = Self::AssocArray(m);
+            *self = Self::AssocArray(Box::new(m));
         }
     }
 
@@ -291,12 +293,12 @@ impl Value {
             Self::Integer(n) => Self::Integer(*n),
             Self::Float(f) => Self::Float(*f),
             Self::DenseArray(v) => Self::DenseArray(v.iter().map(transform).collect()),
-            Self::SparseArray(m) => {
-                Self::SparseArray(m.iter().map(|(&k, v)| (k, transform(v))).collect())
-            }
-            Self::AssocArray(m) => {
-                Self::AssocArray(m.iter().map(|(k, v)| (k.clone(), transform(v))).collect())
-            }
+            Self::SparseArray(m) => Self::SparseArray(Box::new(
+                m.iter().map(|(&k, v)| (k, transform(v))).collect(),
+            )),
+            Self::AssocArray(m) => Self::AssocArray(Box::new(
+                m.iter().map(|(k, v)| (k.clone(), transform(v))).collect(),
+            )),
         }
     }
 
@@ -306,16 +308,16 @@ impl Value {
         match self {
             Self::Scalar(s) => Self::Scalar(strip_nul_bytes(s)),
             Self::DenseArray(v) => Self::DenseArray(v.into_iter().map(strip_nul_bytes).collect()),
-            Self::SparseArray(m) => Self::SparseArray(
-                m.into_iter()
+            Self::SparseArray(m) => Self::SparseArray(Box::new(
+                (*m).into_iter()
                     .map(|(k, v)| (k, strip_nul_bytes(v)))
                     .collect(),
-            ),
-            Self::AssocArray(m) => Self::AssocArray(
-                m.into_iter()
+            )),
+            Self::AssocArray(m) => Self::AssocArray(Box::new(
+                (*m).into_iter()
                     .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v)))
                     .collect(),
-            ),
+            )),
             other @ (Self::Integer(_) | Self::Float(_)) => other,
         }
     }
@@ -458,7 +460,9 @@ fn transform_case(input: &SmallBytes, to_lower: bool) -> SmallBytes {
     }
 }
 
-fn strip_nul_bytes(input: SmallBytes) -> SmallBytes {
+/// Strips embedded NUL bytes from a scalar byte string, returning `input` unchanged if none exist.
+#[must_use]
+pub fn strip_nul_bytes(input: SmallBytes) -> SmallBytes {
     let bytes = input.as_bytes();
     if !bytes.contains(&0) {
         return input;

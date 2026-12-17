@@ -121,14 +121,14 @@ pub(crate) fn format_slot_value(
             ParamVal::Array(mapped)
         }
         Value::SparseArray(m) => {
-            let mapped = m
+            let mapped = (*m)
                 .into_values()
                 .map(|s| apply_case_bytes(s, flags))
                 .collect();
             ParamVal::Array(mapped)
         }
         Value::AssocArray(m) => {
-            let mut pairs: Vec<(SmallBytes, SmallBytes)> = m
+            let mut pairs: Vec<(SmallBytes, SmallBytes)> = (*m)
                 .into_iter()
                 .map(|(k, v)| (k, apply_case_bytes(v, flags)))
                 .collect();

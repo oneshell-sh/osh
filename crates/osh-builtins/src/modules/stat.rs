@@ -143,9 +143,12 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         }
         let sym = state.intern(hash_name.as_bytes());
         let policy = state.policy.clone();
-        state
-            .scopes
-            .set_var(sym, Value::AssocArray(map), AssignScope::Default, &policy)?;
+        state.scopes.set_var(
+            sym,
+            Value::AssocArray(Box::new(map)),
+            AssignScope::Default,
+            &policy,
+        )?;
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -207,7 +210,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
                 let v = iter.next().unwrap_or_default();
                 map.insert(k, v);
             }
-            Value::AssocArray(map)
+            Value::AssocArray(Box::new(map))
         } else {
             Value::DenseArray(arr_out)
         };

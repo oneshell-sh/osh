@@ -71,10 +71,10 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
         Some("epsilon".into())
     );
 
-    let mut sparse = Value::SparseArray(BTreeMap::from([
+    let mut sparse = Value::SparseArray(Box::new(BTreeMap::from([
         (2, SmallBytes::from("two")),
         (10, SmallBytes::from("ten")),
-    ]));
+    ])));
     assert_eq!(
         sparse.get_indexed(2, ArrayBase::ZeroBased),
         Some("two".into())
@@ -95,7 +95,7 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
     let mut map = FxHashMap::default();
     map.insert(SmallBytes::from("b"), SmallBytes::from("World"));
     map.insert(SmallBytes::from("a"), SmallBytes::from("Hello"));
-    let assoc = Value::AssocArray(map);
+    let assoc = Value::AssocArray(Box::new(map));
     assert_eq!(assoc.get_assoc(b"a"), Some("Hello".into()));
     assert_eq!(assoc.to_scalar_bytes(b','), "Hello,World");
     assert_eq!(
@@ -644,4 +644,84 @@ fn export_env_pairs_cached_hits_on_non_export_and_invalidates_on_export_changes(
     let _ = sh.scopes.pop_frame();
     let e5 = sh.scopes.export_env_pairs_cached(&sh.interner);
     assert_eq!(e5[0].as_bytes(), b"FOO=2");
+}
+
+#[test]
+fn value_size_and_mutate_var_in_place_invariants() {
+    assert_eq!(std::mem::size_of::<Value>(), 32);
+
+    let mut sh = ShellState::new(DialectId::Zsh, false);
+    let policy = sh.policy.clone();
+    let sym_comps = sh.intern_str("_comps");
+    let sym_ro = sh.intern_str("RO_ARR");
+    let sym_fn = sh.intern_str("f");
+
+    sh.scopes
+        .set_var(
+            sym_comps,
+            Value::AssocArray(Box::default()),
+            AssignScope::Assoc,
+            &policy,
+        )
+        .unwrap();
+    let epoch_before = sh.scopes.scope_epoch();
+    let outcome = sh
+        .scopes
+        .mutate_var_in_place(sym_comps, AssignScope::Default, &policy, |val| {
+            val.set_assoc(SmallBytes::from("git"), SmallBytes::from("_git"));
+            true
+        })
+        .unwrap();
+    assert_eq!(outcome, InPlaceOutcome::Mutated);
+    assert_eq!(sh.scopes.scope_epoch(), epoch_before);
+    assert_eq!(
+        sh.scopes
+            .get(sym_comps, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| v.get_assoc(b"git")),
+        Some(SmallBytes::from("_git"))
+    );
+
+    // Readonly rejection must never invoke closure or mutate slot.
+    sh.scopes
+        .set_var(
+            sym_ro,
+            Value::DenseArray(vec![SmallBytes::from("a")]),
+            AssignScope::Readonly,
+            &policy,
+        )
+        .unwrap();
+    let err = sh
+        .scopes
+        .mutate_var_in_place(sym_ro, AssignScope::Default, &policy, |val| {
+            if let Value::DenseArray(v) = val {
+                v.push(SmallBytes::from("mutated"));
+            }
+            true
+        });
+    assert_eq!(err, Err(StateError::ReadonlyVariable { name: sym_ro }));
+    assert_eq!(
+        sh.scopes
+            .get(sym_ro, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref()),
+        Some(&Value::DenseArray(vec![SmallBytes::from("a")]))
+    );
+
+    // `AssignScope::Local` in a function frame must not mutate an outer frame slot.
+    sh.push_function_frame(sym_fn, DialectId::Zsh, vec![]);
+    let local_outcome = sh
+        .scopes
+        .mutate_var_in_place(sym_comps, AssignScope::Local, &policy, |val| {
+            val.set_assoc(SmallBytes::from("bad"), SmallBytes::from("leaked"));
+            true
+        })
+        .unwrap();
+    assert_eq!(local_outcome, InPlaceOutcome::Fallback);
+    assert_eq!(
+        sh.scopes
+            .get(sym_comps, ScopeLookupMode::Dynamic)
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| v.get_assoc(b"bad")),
+        None
+    );
 }

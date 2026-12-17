@@ -64,6 +64,7 @@ pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
     VarSlot,
 };
+pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{
     DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
 };
@@ -72,7 +73,7 @@ pub use tables::{
     JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
     ZshHookKind, ZshHookTable,
 };
-pub use value::{Value, VarFlags};
+pub use value::{Value, VarFlags, strip_nul_bytes};
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable,
     MathFuncSpec, WidgetKind, WidgetTable, ZStyleRule, ZStyleTable,

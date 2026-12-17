@@ -248,7 +248,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
         .scopes
         .set_var(
             sym_pats,
-            Value::AssocArray(pat_map),
+            Value::AssocArray(Box::new(pat_map)),
             AssignScope::Assoc,
             &policy,
         )
@@ -404,7 +404,7 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
         .scopes
         .set_var(
             sym_m,
-            Value::AssocArray(assoc),
+            Value::AssocArray(Box::new(assoc)),
             AssignScope::Global,
             &policy,
         )
