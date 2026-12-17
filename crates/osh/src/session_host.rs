@@ -3,18 +3,20 @@
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes, SourceId};
+use osh_core::{
+    AliasMode, DialectId, ExitStatus, NulFreeBytes, SmallBytes, SourceId, SyntaxOptions,
+};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
-use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir};
+use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
 use crate::alias_snapshot::AliasSnapshot;
 use crate::bc_cache::{
-    BytecodeDiskCache, CacheMode, FileCacheCtx, RecordedChunk, compute_file_cache_key,
-    disabled_reswords_fp, encode_recorded_bundle, try_load_zwc,
+    BytecodeDiskCache, CacheMode, FileCacheCtx, RecordedChunk, compute_eval_cache_key,
+    compute_file_cache_key, disabled_reswords_fp, encode_recorded_bundle, try_load_zwc,
 };
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
@@ -234,29 +236,23 @@ impl SessionHost {
         Ok(last_status)
     }
 
-    /// Parses all top-level statements in `source` up front using the current `SyntaxView`
-    /// before executing them (matching Zsh `execstring` for `-c` and `eval`).
-    ///
-    /// Anonymous `-c` / `eval` strings intentionally bypass the disk cache so dynamic hooks
-    /// (e.g. `mise hook-env`) never pollute `~/.cache/osh/bc-v1/`.
-    pub(crate) fn eval_batch<W: OsWorld>(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batch parse+compile helper carries fixed syntax and cache fingerprints"
+    )]
+    fn parse_compile_batch(
         &mut self,
         state: &mut ShellState,
-        world: &mut W,
-        vm: &mut ShellVm,
-        builtins: &mut BuiltinRegistry,
+        source_id: SourceId,
         source: &[u8],
-        force_comments: bool,
-    ) -> Result<ExitStatus, VmError> {
-        let source_id = self.alloc_source_id();
+        syntax_opts: SyntaxOptions,
+        alias_fp: u64,
+        dis_fp: u64,
+        allow_aliases: bool,
+    ) -> Result<Vec<RecordedChunk>, VmError> {
         let mut cursor = SourceCursor::new(source_id, source);
-        let mut syntax_opts = state.syntax;
-        if force_comments {
-            syntax_opts.interactive_comments = true;
-        }
-
-        let mut units: Vec<Arc<HirUnit>> = Vec::new();
-        let use_aliases = !state.aliases.is_empty() || !state.disabled_reswords.is_empty();
+        let use_aliases =
+            allow_aliases && (!state.aliases.is_empty() || !state.disabled_reswords.is_empty());
         if use_aliases {
             self.aliases.sync(&state.aliases, &state.interner);
             self.aliases
@@ -267,8 +263,10 @@ impl SessionHost {
         } else {
             SyntaxView::with_options(&syntax_opts)
         };
+        let mut recorded = Vec::new();
         let interner = Arc::make_mut(&mut state.interner);
         loop {
+            let start_byte = cursor.pos() as u32;
             let Some(u) = self
                 .frontend
                 .parse_next_unit(&mut cursor, &view, interner)
@@ -276,12 +274,107 @@ impl SessionHost {
             else {
                 break;
             };
-            units.push(Arc::new(u));
+            let chunk = compile_hir(Arc::new(u))?;
+            let end_byte = cursor.pos().max(start_byte as usize) as u32;
+            recorded.push(RecordedChunk {
+                start_byte,
+                end_byte,
+                syntax_opts,
+                alias_fingerprint: alias_fp,
+                disabled_reswords_fp: dis_fp,
+                chunk,
+            });
+        }
+        Ok(recorded)
+    }
+
+    /// Parses all top-level statements in `source` up front using the current `SyntaxView`
+    /// before executing them (matching Zsh `execstring` for `-c` and `eval`).
+    ///
+    /// Large batches (`>= 2048` bytes) use 2-hit admission via `eval_seen.bin` so static init
+    /// payloads promote to `bc-v1` on the second observation while dynamic hooks never write
+    /// `.oshbc` files.
+    pub(crate) fn eval_batch<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        vm: &mut ShellVm,
+        builtins: &mut BuiltinRegistry,
+        source: &[u8],
+        force_comments: bool,
+    ) -> Result<ExitStatus, VmError> {
+        let source_id = self.alloc_source_id();
+        let mut syntax_opts = state.syntax;
+        if force_comments {
+            syntax_opts.interactive_comments = true;
+        }
+
+        let cache_miss = if self.bc_cache.is_eligible(source.len()) {
+            let init_alias_fp = self.current_alias_content_fp(state);
+            let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
+            let content_hash = fast_hash64(source);
+            let (eval_fp, key) = compute_eval_cache_key(
+                content_hash,
+                source.len(),
+                syntax_opts,
+                init_alias_fp,
+                init_dis_fp,
+                force_comments,
+            );
+            let stamp = FileStamp {
+                dev: 0,
+                ino: 0,
+                size: source.len() as u64,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                content_hash,
+            };
+            if let Some(chunks) = self.bc_cache.load(
+                &key,
+                stamp,
+                source,
+                source_id,
+                Arc::make_mut(&mut state.interner),
+            ) && chunks.iter().all(|c| {
+                c.syntax_opts == syntax_opts
+                    && c.alias_fingerprint == init_alias_fp
+                    && c.disabled_reswords_fp == init_dis_fp
+            }) {
+                let mut last_status = state.last_status;
+                for cc in chunks {
+                    last_status = vm.exec_chunk(state, world, builtins, self, cc.chunk)?;
+                    state.last_status = last_status;
+                }
+                return Ok(last_status);
+            }
+            Some((eval_fp, key, stamp, init_alias_fp, init_dis_fp))
+        } else {
+            None
+        };
+
+        let (alias_fp, dis_fp) = cache_miss
+            .as_ref()
+            .map_or((0, 0), |&(_, _, _, afp, dfp)| (afp, dfp));
+        let recorded = self.parse_compile_batch(
+            state,
+            source_id,
+            source,
+            syntax_opts,
+            alias_fp,
+            dis_fp,
+            true,
+        )?;
+
+        if let Some((eval_fp, key, stamp, _, _)) = cache_miss
+            && self.bc_cache.check_or_record_eval_seen(eval_fp)
+        {
+            self.bc_cache
+                .store_recorded(&key, stamp, &recorded, &state.interner);
         }
 
         let mut last_status = state.last_status;
-        for unit in units {
-            last_status = vm.exec_hir_arc(state, world, builtins, self, unit)?;
+        for rec in recorded {
+            last_status = vm.exec_chunk(state, world, builtins, self, rec.chunk)?;
             state.last_status = last_status;
         }
         Ok(last_status)
@@ -370,40 +463,15 @@ impl SessionHost {
             }
         }
 
-        let mut cursor = SourceCursor::new(source_id, source);
-        let mut recorded: Vec<RecordedChunk> = Vec::new();
-        let use_aliases = !state.aliases.is_empty() || !state.disabled_reswords.is_empty();
-        if use_aliases {
-            self.aliases.sync(&state.aliases, &state.interner);
-            self.aliases
-                .sync_disabled_reswords(&state.disabled_reswords);
-        }
-        let view = if use_aliases {
-            SyntaxView::new(&syntax_opts, &self.aliases)
-        } else {
-            SyntaxView::with_options(&syntax_opts)
-        };
-        let interner = Arc::make_mut(&mut state.interner);
-        loop {
-            let start_byte = cursor.pos() as u32;
-            let Some(u) = self
-                .frontend
-                .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| VmError::SyntaxError(d.to_string()))?
-            else {
-                break;
-            };
-            let chunk = compile_hir(Arc::new(u))?;
-            let end_byte = cursor.pos().max(start_byte as usize) as u32;
-            recorded.push(RecordedChunk {
-                start_byte,
-                end_byte,
-                syntax_opts,
-                alias_fingerprint: init_alias_fp,
-                disabled_reswords_fp: init_dis_fp,
-                chunk,
-            });
-        }
+        let recorded = self.parse_compile_batch(
+            state,
+            source_id,
+            source,
+            syntax_opts,
+            init_alias_fp,
+            init_dis_fp,
+            true,
+        )?;
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
                 .store_recorded(&key, stamp, &recorded, &state.interner);
@@ -567,7 +635,6 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             ..FileMeta::default()
         });
         let source_id = self.alloc_source_id();
-        let mut cursor = SourceCursor::new(source_id, &bytes);
         let mut syntax_opts = state.syntax;
         syntax_opts.interactive_comments = true;
         if unaliased {
@@ -579,40 +646,15 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             self.current_alias_content_fp(state)
         };
         let dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-        let use_aliases =
-            !unaliased && (!state.aliases.is_empty() || !state.disabled_reswords.is_empty());
-        if use_aliases {
-            self.aliases.sync(&state.aliases, &state.interner);
-            self.aliases
-                .sync_disabled_reswords(&state.disabled_reswords);
-        }
-        let view = if use_aliases {
-            SyntaxView::new(&syntax_opts, &self.aliases)
-        } else {
-            SyntaxView::with_options(&syntax_opts)
-        };
-        let mut recorded = Vec::new();
-        let interner = Arc::make_mut(&mut state.interner);
-        loop {
-            let start_byte = cursor.pos() as u32;
-            let Some(u) = self
-                .frontend
-                .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| VmError::SyntaxError(d.to_string()))?
-            else {
-                break;
-            };
-            let chunk = compile_hir(Arc::new(u))?;
-            let end_byte = cursor.pos().max(start_byte as usize) as u32;
-            recorded.push(RecordedChunk {
-                start_byte,
-                end_byte,
-                syntax_opts,
-                alias_fingerprint: alias_fp,
-                disabled_reswords_fp: dis_fp,
-                chunk,
-            });
-        }
+        let recorded = self.parse_compile_batch(
+            state,
+            source_id,
+            &bytes,
+            syntax_opts,
+            alias_fp,
+            dis_fp,
+            !unaliased,
+        )?;
         let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
         let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;

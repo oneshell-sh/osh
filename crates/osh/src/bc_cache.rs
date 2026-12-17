@@ -1,12 +1,14 @@
 //! File-metadata-keyed on-disk `OSHB` bytecode cache (`bc-v1`) and `.zwc` loader.
 //!
-//! Only file-backed scripts (`source` / `.`, startup RC files, `run_file`, `$fpath` autoloads,
-//! and explicit `zcompile` `.zwc` bundles) touch disk. Anonymous `eval` strings and `-c`
-//! commands never write cache entries, eliminating churn from dynamic session hooks.
+//! File-backed scripts (`source` / `.`, startup RC files, `run_file`, `$fpath` autoloads,
+//! and explicit `zcompile` `.zwc` bundles) cache directly on first compilation. Anonymous
+//! `eval` / `-c` batches use a fixed 512-byte 2-hit admission filter (`eval_seen.bin`) so
+//! repeated static init scripts promote cleanly while dynamic hooks never write `.oshbc` files.
 
 use std::collections::HashSet;
 use std::hash::BuildHasher;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -31,12 +33,22 @@ pub const DEFAULT_MAX_CACHE_FILES: usize = 128;
 /// Default maximum total size (16 MiB) of `.oshbc` artifacts retained in the cache directory.
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// File-backed evaluation mode discriminator folded into the 64-bit cache key.
+/// Number of 64-bit fingerprints tracked in the 2-hit `eval` admission ring (`eval_seen.bin`).
+const EVAL_SEEN_SLOTS: usize = 64;
+
+/// Fixed on-disk size in bytes of `eval_seen.bin` (`64 * u64` LE).
+const EVAL_SEEN_BYTES: usize = EVAL_SEEN_SLOTS * 8;
+
+/// Filename of the fixed-size 2-hit `eval` admission filter inside the `bc-v1` cache directory.
+const EVAL_SEEN_FILE: &str = "eval_seen.bin";
+
+/// Evaluation mode discriminator folded into the 64-bit cache key.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum CacheMode {
     FileIncremental = 0,
     AutoloadRaw = 1,
     AutoloadWrapped = 2,
+    EvalBatch = 3,
 }
 
 /// File identity passed into `eval_incremental` / `eval_autoload` for disk-cache lookup.
@@ -64,7 +76,7 @@ enum CacheDirState {
     Ready(PathBuf),
 }
 
-/// Per-session file-backed on-disk bytecode cache handle (`~/.cache/osh/bc-v1/`).
+/// Per-session on-disk bytecode cache handle (`~/.cache/osh/bc-v1/`).
 #[derive(Debug)]
 pub(crate) struct BytecodeDiskCache {
     enabled: bool,
@@ -73,6 +85,7 @@ pub(crate) struct BytecodeDiskCache {
     tmp_seq: u32,
     max_files: usize,
     max_bytes: u64,
+    eval_seen: Option<Box<[u64; EVAL_SEEN_SLOTS]>>,
 }
 
 impl Default for BytecodeDiskCache {
@@ -93,6 +106,7 @@ impl BytecodeDiskCache {
             tmp_seq: 0,
             max_files: DEFAULT_MAX_CACHE_FILES,
             max_bytes: DEFAULT_MAX_CACHE_BYTES,
+            eval_seen: None,
         }
     }
 
@@ -107,6 +121,7 @@ impl BytecodeDiskCache {
         self.enabled = true;
         self.dir_state = CacheDirState::Ready(dir);
         self.dir_created = false;
+        self.eval_seen = None;
     }
 
     /// Overrides the maximum retained `.oshbc` file count (used in bounded-eviction tests).
@@ -194,6 +209,77 @@ impl BytecodeDiskCache {
         }
         evict_if_needed(&dir, &final_name, self.max_files, self.max_bytes);
     }
+
+    /// Two-hit admission filter for anonymous `eval` / `-c` batches backed by `eval_seen.bin`.
+    ///
+    /// Reads `eval_seen.bin` at most once per session. Returns `true` when `fingerprint` was
+    /// previously observed (admitting the batch for `.oshbc` storage), or `false` on first
+    /// observation after rotating `fingerprint` into the fixed 512-byte ring buffer.
+    pub(crate) fn check_or_record_eval_seen(&mut self, fingerprint: u64) -> bool {
+        let Some(dir) = self.resolve_dir().cloned() else {
+            return false;
+        };
+        // Reserve `0` exclusively for unfilled ring slots.
+        let fp = if fingerprint == 0 { 1 } else { fingerprint };
+        let slots = self
+            .eval_seen
+            .get_or_insert_with(|| Box::new(read_eval_seen(&dir)));
+        if slots.contains(&fp) {
+            return true;
+        }
+        slots.rotate_right(1);
+        slots[0] = fp;
+        let snapshot = **slots;
+        self.write_eval_seen(&dir, &snapshot);
+        false
+    }
+
+    fn write_eval_seen(&mut self, dir: &Path, slots: &[u64; EVAL_SEEN_SLOTS]) {
+        if !self.dir_created {
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
+            }
+            self.dir_created = true;
+        }
+        let mut buf = [0u8; EVAL_SEEN_BYTES];
+        let (chunks, _) = buf.as_chunks_mut::<8>();
+        for (slot, dst) in slots.iter().zip(chunks) {
+            *dst = slot.to_le_bytes();
+        }
+        let pid = std::process::id();
+        let seq = self.tmp_seq;
+        self.tmp_seq = self.tmp_seq.wrapping_add(1);
+        let tmp_path = dir.join(format!("eval_seen.tmp.{pid}.{seq}"));
+        let final_path = dir.join(EVAL_SEEN_FILE);
+        if std::fs::write(&tmp_path, buf).is_ok() {
+            if std::fs::rename(&tmp_path, &final_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn read_eval_seen(dir: &Path) -> [u64; EVAL_SEEN_SLOTS] {
+    let mut slots = [0u64; EVAL_SEEN_SLOTS];
+    let Ok(file) = std::fs::File::open(dir.join(EVAL_SEEN_FILE)) else {
+        return slots;
+    };
+    let mut bytes = Vec::with_capacity(EVAL_SEEN_BYTES);
+    if file
+        .take((EVAL_SEEN_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() != EVAL_SEEN_BYTES
+    {
+        return slots;
+    }
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for (slot, &chunk) in slots.iter_mut().zip(chunks) {
+        *slot = u64::from_le_bytes(chunk);
+    }
+    slots
 }
 
 /// Encodes recorded compiled chunks into an `OSHB` byte vector (shared by `bc-v1` and `zcompile`).
@@ -351,6 +437,24 @@ pub(crate) fn disabled_reswords_fp<S: BuildHasher>(set: &HashSet<SmallBytes, S>)
     fp
 }
 
+fn hash_cache_prefix(
+    mode: CacheMode,
+    initial_syntax_opts: SyntaxOptions,
+    initial_alias_fp: u64,
+    initial_disabled_rw_fp: u64,
+    force_comments: bool,
+) -> u64 {
+    let packed = pack_syntax_options(initial_syntax_opts);
+    let mut h = mix64(u64::from(BYTECODE_CACHE_VERSION));
+    h ^= mix64(
+        u64::from(mode as u8)
+            | (u64::from(u8::from(force_comments)) << 8)
+            | (u64::from(u32::from_le_bytes(packed)) << 16),
+    );
+    h = mix64(h ^ initial_alias_fp);
+    mix64(h ^ initial_disabled_rw_fp)
+}
+
 /// Computes a compact 16-hex-character key from file path and initial parse-time context.
 ///
 /// Keying by path (not file content) means editing a script atomically replaces its single
@@ -365,15 +469,35 @@ pub(crate) fn compute_file_cache_key(
     initial_disabled_rw_fp: u64,
     force_comments: bool,
 ) -> String {
-    let packed = pack_syntax_options(initial_syntax_opts);
-    let mut h = mix64(u64::from(BYTECODE_CACHE_VERSION));
-    h ^= mix64(
-        u64::from(mode as u8)
-            | (u64::from(u8::from(force_comments)) << 8)
-            | (u64::from(u32::from_le_bytes(packed)) << 16),
+    let mut h = hash_cache_prefix(
+        mode,
+        initial_syntax_opts,
+        initial_alias_fp,
+        initial_disabled_rw_fp,
+        force_comments,
     );
-    h = mix64(h ^ initial_alias_fp);
-    h = mix64(h ^ initial_disabled_rw_fp);
     h = mix64(h ^ fast_hash64(path));
     format!("{h:016x}")
+}
+
+/// Computes the 64-bit admission fingerprint and 16-hex-character cache key for an `eval` batch.
+#[must_use]
+pub(crate) fn compute_eval_cache_key(
+    content_hash: u64,
+    source_len: usize,
+    initial_syntax_opts: SyntaxOptions,
+    initial_alias_fp: u64,
+    initial_disabled_rw_fp: u64,
+    force_comments: bool,
+) -> (u64, String) {
+    let mut h = hash_cache_prefix(
+        CacheMode::EvalBatch,
+        initial_syntax_opts,
+        initial_alias_fp,
+        initial_disabled_rw_fp,
+        force_comments,
+    );
+    h = mix64(h ^ content_hash);
+    h = mix64(h ^ (source_len as u64));
+    (h, format!("{h:016x}"))
 }

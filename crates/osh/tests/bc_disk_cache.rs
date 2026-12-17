@@ -1,5 +1,5 @@
-//! End-to-end tests for the file-metadata-keyed `bc-v1` bytecode disk cache, `eval` exclusion,
-//! `$fpath` autoload caching, `zcompile` `.zwc` bundles, and bounded cache eviction.
+//! End-to-end tests for the file-metadata-keyed `bc-v1` bytecode disk cache, 2-hit `eval`
+//! admission, `$fpath` autoload caching, `zcompile` `.zwc` bundles, and bounded cache eviction.
 
 #![cfg(unix)]
 
@@ -169,6 +169,86 @@ fn dynamic_eval_and_dash_c_never_pollute_disk_cache() {
         count_oshbc_files(&cache_dir),
         0,
         "anonymous -c and dynamic eval strings must never create disk cache files"
+    );
+    let seen_path = cache_dir.join("eval_seen.bin");
+    if seen_path.exists() {
+        assert_eq!(
+            fs::metadata(&seen_path).unwrap().len(),
+            512,
+            "eval_seen.bin must remain fixed at 512 bytes"
+        );
+    }
+}
+
+#[test]
+fn static_eval_promotes_on_second_observation_and_hits_on_third() {
+    let tmp = TempDir::new("eval-static-2hit");
+    let cache_dir = tmp.path.join("bc-v1");
+    let bin = env!("CARGO_BIN_EXE_osh");
+
+    let static_payload = pad_to_cache_threshold(
+        r#"
+static_eval_fn() {
+    local x=$1
+    (( x = x * 5 + 2 ))
+    print -r -- "static:$x:$LINENO"
+}
+static_eval_fn 6
+"#,
+        2400,
+    );
+
+    let run_eval = || {
+        let out = Command::new(bin)
+            .args(["-fc", "eval \"$OSH_STATIC_PAYLOAD\""])
+            .env("OSH_STATIC_PAYLOAD", &static_payload)
+            .env("OSH_CACHE_DIR", &cache_dir)
+            .env_remove("OSH_NO_CACHE")
+            .output()
+            .expect("spawn osh");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Run 1: first observation records fingerprint in eval_seen.bin with 0 .oshbc files.
+    let out1 = run_eval();
+    assert_eq!(out1, "static:32:3\n");
+    assert_eq!(
+        count_oshbc_files(&cache_dir),
+        0,
+        "1st observation of static eval must not write an .oshbc file"
+    );
+    let seen_meta = fs::metadata(cache_dir.join("eval_seen.bin")).expect("eval_seen.bin exists");
+    assert_eq!(seen_meta.len(), 512);
+
+    // Run 2: second observation promotes compiled bytecode into 1 .oshbc file with OSHB magic.
+    let out2 = run_eval();
+    assert_eq!(out2, out1);
+    assert_eq!(
+        count_oshbc_files(&cache_dir),
+        1,
+        "2nd observation of identical static eval must promote to 1 .oshbc file"
+    );
+    let oshbc = fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "oshbc"))
+        .unwrap()
+        .path();
+    let raw = fs::read(&oshbc).unwrap();
+    assert_eq!(&raw[0..4], &BYTECODE_CACHE_MAGIC);
+
+    // Run 3: third observation hits cached .oshbc cleanly with identical output and still 1 file.
+    let out3 = run_eval();
+    assert_eq!(out3, out1);
+    assert_eq!(
+        count_oshbc_files(&cache_dir),
+        1,
+        "3rd observation must hit existing .oshbc without creating duplicates"
     );
 }
 
