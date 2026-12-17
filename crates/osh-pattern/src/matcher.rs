@@ -5,7 +5,7 @@ mod engine;
 use osh_core::SmallBytes;
 use osh_hir::ReplaceMode;
 
-use crate::compiled::{GlobProgram, Pattern};
+use crate::compiled::{GlobProgram, Pattern, ends_with_bytes, starts_with_bytes};
 
 impl Pattern {
     /// Returns `true` if the entire `text` matches this compiled pattern.
@@ -187,36 +187,286 @@ impl GlobProgram {
     /// Returns `true` if this compiled glob program matches all of `text`.
     #[must_use]
     pub fn is_match(&self, text: &[u8]) -> bool {
+        if !self.anchors.quick_check(text, self.nocase) {
+            return false;
+        }
+        self.is_match_unchecked(text)
+    }
+
+    #[inline]
+    fn is_match_unchecked(&self, text: &[u8]) -> bool {
         if let Some(atoms) = &self.linear {
             return engine::match_linear(atoms, text, self.nocase);
         }
         engine::match_node(&self.root, text, self.nocase)
     }
 
+    #[inline]
+    fn matches_start_anchor(&self, slice: &[u8]) -> bool {
+        if !self.anchors.leading_lit.is_empty()
+            && !starts_with_bytes(slice, self.anchors.leading_lit.as_bytes(), self.nocase)
+        {
+            return false;
+        }
+        if let Some(bs) = &self.anchors.first_bytes
+            && !bs.contains(slice[0])
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_end_anchor(&self, slice: &[u8]) -> bool {
+        if !self.anchors.trailing_lit.is_empty()
+            && !ends_with_bytes(slice, self.anchors.trailing_lit.as_bytes(), self.nocase)
+        {
+            return false;
+        }
+        if let Some(bs) = &self.anchors.last_bytes
+            && !bs.contains(slice[slice.len() - 1])
+        {
+            return false;
+        }
+        true
+    }
+
     fn find_prefix_end(&self, text: &[u8], longest: bool) -> Option<usize> {
+        if text.len() < self.anchors.min_len {
+            return None;
+        }
+        if !self.matches_start_anchor(text) {
+            return None;
+        }
+        let lo = self.anchors.min_len;
+        let hi = self
+            .anchors
+            .max_len
+            .map_or(text.len(), |m| m.min(text.len()));
         if longest {
-            (0..=text.len())
-                .rev()
-                .find(|&end| self.is_match(&text[..end]))
+            self.longest_match_bounded(text, 0, lo, hi)
         } else {
-            (0..=text.len()).find(|&end| self.is_match(&text[..end]))
+            (lo..=hi).find(|&end| {
+                self.matches_end_anchor(&text[..end]) && self.is_match_unchecked(&text[..end])
+            })
         }
     }
 
     fn find_suffix_start(&self, text: &[u8], longest: bool) -> Option<usize> {
+        if text.len() < self.anchors.min_len {
+            return None;
+        }
+        if !self.matches_end_anchor(text) {
+            return None;
+        }
+        let max_start = text.len() - self.anchors.min_len;
+        let min_start = self
+            .anchors
+            .max_len
+            .map_or(0, |m| text.len().saturating_sub(m));
         if longest {
-            (0..=text.len()).find(|&start| self.is_match(&text[start..]))
+            (min_start..=max_start).find(|&start| {
+                self.matches_start_anchor(&text[start..]) && self.is_match_unchecked(&text[start..])
+            })
         } else {
-            (0..=text.len())
-                .rev()
-                .find(|&start| self.is_match(&text[start..]))
+            (min_start..=max_start).rev().find(|&start| {
+                self.matches_start_anchor(&text[start..]) && self.is_match_unchecked(&text[start..])
+            })
         }
     }
 
     fn longest_match_at(&self, text: &[u8], start: usize) -> Option<usize> {
-        (start..=text.len())
-            .rev()
-            .find(|&end| self.is_match(&text[start..end]))
+        let rem = text.len() - start;
+        if rem < self.anchors.min_len {
+            return None;
+        }
+        if !self.matches_start_anchor(&text[start..]) {
+            return None;
+        }
+        let lo = start + self.anchors.min_len;
+        let hi = self
+            .anchors
+            .max_len
+            .map_or(text.len(), |m| start.saturating_add(m).min(text.len()));
+        self.longest_match_bounded(text, start, lo, hi)
+    }
+
+    fn longest_match_bounded(
+        &self,
+        text: &[u8],
+        start: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Option<usize> {
+        let tlit = self.anchors.trailing_lit.as_bytes();
+        if !tlit.is_empty() && !self.nocase {
+            let mut search_end = hi;
+            let min_search_start = lo.saturating_sub(tlit.len()).max(start);
+            while search_end >= lo {
+                let rel = rfind_subslice(&text[min_search_start..search_end], tlit)?;
+                let end = min_search_start + rel + tlit.len();
+                if self.is_match_unchecked(&text[start..end]) {
+                    return Some(end);
+                }
+                if end <= lo {
+                    return None;
+                }
+                search_end = end - 1;
+            }
+            return None;
+        }
+        (lo..=hi).rev().find(|&end| {
+            self.matches_end_anchor(&text[start..end]) && self.is_match_unchecked(&text[start..end])
+        })
+    }
+
+    fn replace_first(&self, text: &[u8], replacement: &[u8]) -> SmallBytes {
+        if text.len() < self.anchors.min_len {
+            return SmallBytes::from_slice(text);
+        }
+        let max_start = text.len() - self.anchors.min_len;
+        let llit = self.anchors.leading_lit.as_bytes();
+        if !llit.is_empty() && !self.nocase {
+            let mut pos = 0usize;
+            while pos <= max_start {
+                let Some(rel) = find_subslice(&text[pos..], llit) else {
+                    break;
+                };
+                let start = pos + rel;
+                if start > max_start {
+                    break;
+                }
+                if let Some(end) = self.longest_match_at(text, start) {
+                    return splice_once(&text[..start], replacement, &text[end..]);
+                }
+                pos = start + 1;
+            }
+            return SmallBytes::from_slice(text);
+        }
+        if let Some(bs) = &self.anchors.first_bytes {
+            for start in 0..=max_start {
+                if !bs.contains(text[start]) {
+                    continue;
+                }
+                if let Some(end) = self.longest_match_at(text, start) {
+                    return splice_once(&text[..start], replacement, &text[end..]);
+                }
+            }
+            return SmallBytes::from_slice(text);
+        }
+        for start in 0..=max_start {
+            if let Some(end) = self.longest_match_at(text, start) {
+                return splice_once(&text[..start], replacement, &text[end..]);
+            }
+        }
+        SmallBytes::from_slice(text)
+    }
+
+    fn replace_all(&self, text: &[u8], replacement: &[u8]) -> SmallBytes {
+        if text.is_empty() {
+            return if self.is_match(b"") {
+                SmallBytes::from_slice(replacement)
+            } else {
+                SmallBytes::empty()
+            };
+        }
+        if text.len() < self.anchors.min_len {
+            return SmallBytes::from_slice(text);
+        }
+        let max_start = text.len() - self.anchors.min_len;
+        let llit = self.anchors.leading_lit.as_bytes();
+        if !llit.is_empty() && !self.nocase {
+            let mut out: Option<Vec<u8>> = None;
+            let mut copied_until = 0usize;
+            let mut pos = 0usize;
+            while pos <= max_start {
+                let Some(rel) = find_subslice(&text[pos..], llit) else {
+                    break;
+                };
+                let cand = pos + rel;
+                if cand > max_start {
+                    break;
+                }
+                if let Some(end) = self.longest_match_at(text, cand) {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+                    buf.extend_from_slice(&text[copied_until..cand]);
+                    buf.extend_from_slice(replacement);
+                    if end > cand {
+                        copied_until = end;
+                        pos = end;
+                    } else {
+                        buf.push(text[cand]);
+                        copied_until = cand + 1;
+                        pos = cand + 1;
+                    }
+                } else {
+                    pos = cand + 1;
+                }
+            }
+            return match out {
+                Some(mut buf) => {
+                    buf.extend_from_slice(&text[copied_until..]);
+                    SmallBytes::from(buf)
+                }
+                None => SmallBytes::from_slice(text),
+            };
+        }
+        if let Some(bs) = &self.anchors.first_bytes {
+            let mut out: Option<Vec<u8>> = None;
+            let mut copied_until = 0usize;
+            let mut pos = 0usize;
+            while pos <= max_start {
+                let Some(rel) = text[pos..=max_start].iter().position(|&b| bs.contains(b)) else {
+                    break;
+                };
+                let cand = pos + rel;
+                if let Some(end) = self.longest_match_at(text, cand) {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+                    buf.extend_from_slice(&text[copied_until..cand]);
+                    buf.extend_from_slice(replacement);
+                    if end > cand {
+                        copied_until = end;
+                        pos = end;
+                    } else {
+                        buf.push(text[cand]);
+                        copied_until = cand + 1;
+                        pos = cand + 1;
+                    }
+                } else {
+                    pos = cand + 1;
+                }
+            }
+            return match out {
+                Some(mut buf) => {
+                    buf.extend_from_slice(&text[copied_until..]);
+                    SmallBytes::from(buf)
+                }
+                None => SmallBytes::from_slice(text),
+            };
+        }
+        let mut out = Vec::with_capacity(text.len());
+        let mut pos = 0usize;
+        let mut matched = false;
+        while pos < text.len() {
+            if let Some(end) = self.longest_match_at(text, pos) {
+                matched = true;
+                out.extend_from_slice(replacement);
+                if end > pos {
+                    pos = end;
+                } else {
+                    out.push(text[pos]);
+                    pos += 1;
+                }
+            } else {
+                out.push(text[pos]);
+                pos += 1;
+            }
+        }
+        if matched {
+            SmallBytes::from(out)
+        } else {
+            SmallBytes::from_slice(text)
+        }
     }
 
     fn replace(&self, text: &[u8], replacement: &[u8], mode: ReplaceMode) -> SmallBytes {
@@ -236,46 +486,8 @@ impl GlobProgram {
                 Some(start) => splice_once(&text[..start], replacement, b""),
                 None => SmallBytes::from_slice(text),
             },
-            ReplaceMode::First => {
-                for start in 0..=text.len() {
-                    if let Some(end) = self.longest_match_at(text, start) {
-                        return splice_once(&text[..start], replacement, &text[end..]);
-                    }
-                }
-                SmallBytes::from_slice(text)
-            }
-            ReplaceMode::All => {
-                if text.is_empty() {
-                    return if self.is_match(b"") {
-                        SmallBytes::from_slice(replacement)
-                    } else {
-                        SmallBytes::empty()
-                    };
-                }
-                let mut out = Vec::with_capacity(text.len());
-                let mut pos = 0usize;
-                let mut matched = false;
-                while pos < text.len() {
-                    if let Some(end) = self.longest_match_at(text, pos) {
-                        matched = true;
-                        out.extend_from_slice(replacement);
-                        if end > pos {
-                            pos = end;
-                        } else {
-                            out.push(text[pos]);
-                            pos += 1;
-                        }
-                    } else {
-                        out.push(text[pos]);
-                        pos += 1;
-                    }
-                }
-                if matched {
-                    SmallBytes::from(out)
-                } else {
-                    SmallBytes::from_slice(text)
-                }
-            }
+            ReplaceMode::First => self.replace_first(text, replacement),
+            ReplaceMode::All => self.replace_all(text, replacement),
         }
     }
 }

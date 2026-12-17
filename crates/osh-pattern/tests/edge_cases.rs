@@ -148,3 +148,74 @@ fn glob_fs_nocase_extended_ksh_sort_slice_and_nul_error() {
         vec![SmallBytes::from("beta.rs"), SmallBytes::from("notes.txt")]
     );
 }
+
+#[test]
+fn anchored_replace_handles_large_inputs_false_starts_and_overlaps() {
+    let ext = PatternOpts {
+        extended_glob: true,
+        ..PatternOpts::default()
+    };
+    let pat = compile_pattern_bytes(b"builtin[[:space:]]##compadd", ext);
+    let mut big = Vec::with_capacity(12_000);
+    big.extend_from_slice(b"builtin echo start; ");
+    for _ in 0..300 {
+        big.extend_from_slice(b"local x=1; builtin typeset y=2; ");
+    }
+    big.extend_from_slice(b"builtin   \tcompadd -a foo; ");
+    for _ in 0..100 {
+        big.extend_from_slice(b"compadd bar; builtin nope; ");
+    }
+    big.extend_from_slice(b"builtin compadd -Q baz");
+
+    let out = pat.replace(&big, b"-ftb-compadd", ReplaceMode::All);
+    assert!(out.as_bytes().starts_with(b"builtin echo start; "));
+    assert!(
+        out.as_bytes()
+            .windows(b"-ftb-compadd -a foo; ".len())
+            .any(|w| w == b"-ftb-compadd -a foo; ")
+    );
+    assert!(out.as_bytes().ends_with(b"-ftb-compadd -Q baz"));
+    assert!(
+        !out.as_bytes()
+            .windows(b"builtin compadd".len())
+            .any(|w| w == b"builtin compadd")
+    );
+
+    // Self-overlapping trailing literal (`aa` inside `aaa`).
+    let overlap = compile_pattern_bytes(b"x[0-9]##aa", ext);
+    assert_eq!(
+        overlap
+            .replace(b"x12aaa y x3aa", b"Z", ReplaceMode::All)
+            .as_bytes(),
+        b"Za y Z"
+    );
+
+    // Nocase and first_bytes-anchored patterns.
+    let nocase_ext = PatternOpts {
+        extended_glob: true,
+        nocase: true,
+        ..PatternOpts::default()
+    };
+    let nc = compile_pattern_bytes(b"builtin[[:space:]]##compadd", nocase_ext);
+    assert_eq!(
+        nc.replace(b"BUILTIN  CompAdd ok", b"REPL", ReplaceMode::First)
+            .as_bytes(),
+        b"REPL ok"
+    );
+
+    let ws_pat = compile_pattern_bytes(b"[[:space:]]##foo", ext);
+    assert_eq!(
+        ws_pat
+            .replace(b"bar   foo baz\tfoo!", b"_F", ReplaceMode::All)
+            .as_bytes(),
+        b"bar_F baz_F!"
+    );
+
+    let alt_pat = compile_pattern_bytes(b"(foo|foobar)[0-9]##end", ext);
+    assert_eq!(
+        alt_pat
+            .replace(b"foo nope foobar99end foo1end", b"X", ReplaceMode::All)
+            .as_bytes(),
+        b"foo nope X X"
+    );
+}

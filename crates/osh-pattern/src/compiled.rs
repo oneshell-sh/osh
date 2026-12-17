@@ -1,6 +1,9 @@
 //! Compiled pattern representation with zero-allocation fast paths and Zsh/Ksh glob compiler.
 
+mod anchors;
 mod parser;
+
+pub(crate) use anchors::{PatternAnchors, ends_with_bytes, starts_with_bytes};
 
 use osh_core::SmallBytes;
 use osh_hir::{CharClassItem, ExtGlobKind, GlobPart, HirUnit, WordExpr, WordId, WordPart};
@@ -109,6 +112,39 @@ impl ByteSet {
     #[inline]
     pub(crate) const fn contains(&self, byte: u8) -> bool {
         (self.0[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn union_with(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_full(&self) -> bool {
+        self.0[0] == u64::MAX
+            && self.0[1] == u64::MAX
+            && self.0[2] == u64::MAX
+            && self.0[3] == u64::MAX
+    }
+
+    #[inline]
+    pub(crate) fn singleton(byte: u8, nocase: bool) -> Self {
+        let mut set = Self::empty();
+        set.insert(byte);
+        if nocase && byte.is_ascii_alphabetic() {
+            set.insert(byte.to_ascii_lowercase());
+            set.insert(byte.to_ascii_uppercase());
+        }
+        set
+    }
+
+    #[inline]
+    pub(crate) fn ascii_digits() -> Self {
+        let mut set = Self::empty();
+        set.insert_range(b'0', b'9');
+        set
     }
 
     pub(crate) fn fold_ascii_case(&mut self) {
@@ -232,15 +268,18 @@ pub(crate) enum GlobNode {
 pub struct GlobProgram {
     pub(crate) root: GlobNode,
     pub(crate) linear: Option<Vec<LinearAtom>>,
+    pub(crate) anchors: Box<PatternAnchors>,
     pub(crate) nocase: bool,
 }
 
 impl GlobProgram {
     pub(crate) fn from_node(root: GlobNode, nocase: bool) -> Self {
         let linear = extract_linear(&root);
+        let anchors = Box::new(PatternAnchors::from_node(&root, nocase));
         Self {
             root,
             linear,
+            anchors,
             nocase,
         }
     }
