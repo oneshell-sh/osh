@@ -92,8 +92,9 @@ pub(crate) fn format_function_entry(
         out.extend_from_slice(b"# traced\n");
     }
 
+    let hir = entry.hir();
     let has_trailing_redirs = matches!(
-        entry.hir.stmt(entry.root),
+        hir.stmt(entry.root),
         Some((
             Stmt::Block {
                 scope: BlockScopeKind::Shared,
@@ -104,8 +105,7 @@ pub(crate) fn format_function_entry(
         )) if !redirs.is_empty()
     );
     if has_trailing_redirs {
-        let block =
-            format_zsh_stmt_with_indent(&entry.hir, entry.root, &state.interner, &indent, 0);
+        let block = format_zsh_stmt_with_indent(hir, entry.root, &state.interner, &indent, 0);
         let rest = block
             .strip_prefix(b"{\n")
             .or_else(|| block.strip_prefix(b"{"))
@@ -115,7 +115,7 @@ pub(crate) fn format_function_entry(
             out.push(b'\n');
         }
     } else {
-        let body = format_zsh_func_body(&entry.hir, entry.root, &state.interner, &indent);
+        let body = format_zsh_func_body(hir, entry.root, &state.interner, &indent);
         if !body.is_empty() {
             out.extend_from_slice(&body);
             if !out.ends_with(b"\n") {

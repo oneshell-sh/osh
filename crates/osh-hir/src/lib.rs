@@ -35,6 +35,7 @@
 
 pub mod codec;
 pub mod ids;
+pub mod lazy;
 pub mod print;
 pub mod stmt;
 pub mod verify;
@@ -43,10 +44,11 @@ pub mod zsh_text;
 mod zsh_text_helpers;
 
 pub use codec::{
-    CodecError, SymbolRemapper, finalize_decoded_hir_unit, pack_syntax_options,
-    remap_hir_unit_for_archive, unpack_syntax_options,
+    CodecError, SymbolRemapper, finalize_decoded_hir_unit, finalize_decoded_hir_unit_with_source,
+    pack_syntax_options, remap_hir_unit_for_archive, unpack_syntax_options,
 };
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
+pub use lazy::{LazyHirArchive, encode_hir_unit_aligned};
 pub use print::format_hir;
 pub use stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,

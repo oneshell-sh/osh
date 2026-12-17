@@ -31,6 +31,7 @@ pub enum CodecError {
     InvalidFd,
     InvalidSymbolId,
     InvalidSourceRange,
+    InvalidArchive,
 }
 
 impl fmt::Display for CodecError {
@@ -40,6 +41,7 @@ impl fmt::Display for CodecError {
             Self::InvalidFd => f.write_str("invalid file descriptor in HIR payload"),
             Self::InvalidSymbolId => f.write_str("out-of-bounds local symbol ID in HIR payload"),
             Self::InvalidSourceRange => f.write_str("unit byte range exceeds source buffer bounds"),
+            Self::InvalidArchive => f.write_str("corrupt or invalid archived HIR payload"),
         }
     }
 }
@@ -167,7 +169,7 @@ pub fn finalize_decoded_hir_unit(
     start_byte: u32,
     end_byte: u32,
 ) -> Result<(), CodecError> {
-    unit.source = if has_source {
+    let source = if has_source {
         let start = start_byte as usize;
         let end = end_byte as usize;
         let slice = shared_source
@@ -177,6 +179,24 @@ pub fn finalize_decoded_hir_unit(
     } else {
         None
     };
+    finalize_decoded_hir_unit_with_source(unit, local_syms, source_id, source)
+}
+
+/// Finalizes a deserialized [`HirUnit`] in-place with an already-validated optional `source`
+/// slice, rewriting every `Span.source` to `source_id`, validating file descriptors, and
+/// remapping local [`Symbol`] IDs through `local_syms`.
+///
+/// # Errors
+///
+/// Returns [`CodecError::InvalidFd`] if an explicit redirection FD exceeds `i32::MAX`, or
+/// [`CodecError::InvalidSymbolId`] if any local symbol ID is out of bounds.
+pub fn finalize_decoded_hir_unit_with_source(
+    unit: &mut HirUnit,
+    local_syms: &[Symbol],
+    source_id: SourceId,
+    source: Option<SmallBytes>,
+) -> Result<(), CodecError> {
+    unit.source = source;
 
     for (_, span) in &mut unit.stmts {
         span.source = source_id;

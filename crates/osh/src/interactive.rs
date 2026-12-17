@@ -45,8 +45,6 @@ impl<W: OsWorld> ShellSession<W> {
         sync_terminal_size(&mut self.state, &self.world);
 
         let mut hist_tracker = HistFileTracker::default();
-        hist_tracker.on_startup(&mut self.state, &mut self.world);
-
         let mut editor = ZleEditor::new();
 
         loop {
@@ -59,7 +57,8 @@ impl<W: OsWorld> ShellSession<W> {
 
             let read_result = {
                 let mut zle_host =
-                    SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
+                    SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host)
+                        .with_hist_tracker(&mut hist_tracker);
                 editor.read_line(&mut self.state, &mut self.world, &mut zle_host)
             };
 
@@ -451,6 +450,60 @@ compdef _my_deploy deploy
         assert!(
             sess.world.take_pending_signals().contains(sigusr1),
             "interactive loop must not swallow non-SIGINT/SIGWINCH pending signals"
+        );
+    }
+
+    #[test]
+    fn deferred_histfile_loads_after_prompt_render_and_before_first_command() {
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        world.add_file(
+            "/home/u/.zsh_history",
+            b"echo seed_one\necho seed_two\n".to_vec(),
+        );
+        world.set_stdin(b"print -r -- \"CMD_HIST=$(fc -l 1)\"\rexit 0\r");
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        let rc = sess.eval_source(
+            br#"
+HISTFILE=/home/u/.zsh_history
+HISTSIZE=100
+SAVEHIST=0
+PROMPT='DEFER> '
+on_precmd() {
+    if (( ! _seen_precmd )); then
+        _seen_precmd=1
+        print -r -- "PRECMD1_HIST=[$(fc -l 1)]"
+    fi
+}
+precmd_functions+=(on_precmd)
+"#,
+        );
+        assert_eq!(rc, ExitStatus::SUCCESS);
+        assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
+
+        let stdout = String::from_utf8_lossy(sess.world.stdout_bytes());
+        assert!(
+            stdout.contains("PRECMD1_HIST=[]"),
+            "histfile must not load before first prompt renders; stdout={stdout:?}"
+        );
+        assert!(
+            stdout.contains("echo seed_one") && stdout.contains("echo seed_two"),
+            "histfile must be loaded before first command runs; stdout={stdout:?}"
+        );
+        assert!(
+            sess.state.history.entries().len() >= 3,
+            "histfile entries + interactive commands must be loaded after prompt #1: {:?}",
+            sess.state.history.entries()
+        );
+        assert_eq!(
+            sess.state.history.entries()[0].command.as_bytes(),
+            b"echo seed_one"
+        );
+        assert_eq!(
+            sess.state.history.entries()[1].command.as_bytes(),
+            b"echo seed_two"
         );
     }
 }

@@ -39,11 +39,20 @@ pub(crate) struct HistFileTracker {
     tracked_path: Option<SmallBytes>,
     file_entry_count: usize,
     startup_read_failed: bool,
+    started: bool,
 }
 
 impl HistFileTracker {
+    /// Lazily runs [`Self::on_startup`] once, deferring `$HISTFILE` I/O until after prompt #1.
+    pub(crate) fn ensure_started<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        if !self.started {
+            self.on_startup(state, world);
+        }
+    }
+
     /// Applies `$HISTSIZE` and loads existing `$HISTFILE` entries once at startup.
     pub(crate) fn on_startup<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        self.started = true;
         sync_histsize(state);
         let Some(path) = self.resolve_path(state) else {
             return;
@@ -74,6 +83,9 @@ impl HistFileTracker {
 
     /// Imports foreign entries appended to `$HISTFILE` before prompting under `SHARE_HISTORY`.
     pub(crate) fn on_pre_prompt<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        if !self.started {
+            return;
+        }
         sync_histsize(state);
         if !opt(state, "sharehistory") {
             return;
@@ -93,6 +105,7 @@ impl HistFileTracker {
 
     /// Appends newly recorded commands under `INC_APPEND_HISTORY*` or `SHARE_HISTORY`.
     pub(crate) fn on_post_command<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        self.ensure_started(state, world);
         sync_histsize(state);
         if state.history.last_id() <= self.last_persisted_id {
             return;
@@ -147,6 +160,9 @@ impl HistFileTracker {
 
     /// Persists remaining entries on exit, enforcing `$SAVEHIST` and `HIST_SAVE_NO_DUPS`.
     pub(crate) fn on_exit<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        if !self.started && state.history.last_id() == 0 {
+            return;
+        }
         sync_histsize(state);
         let Some(savehist) = lookup_usize(state, b"SAVEHIST").filter(|&n| n > 0) else {
             return;

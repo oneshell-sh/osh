@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
-use osh_hir::{HirUnit, StmtId};
+use osh_hir::{HirUnit, LazyHirArchive, StmtId};
 use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
@@ -212,17 +212,39 @@ pub struct StickyEmulation {
     pub option_overrides: Vec<(SmallBytes, bool)>,
 }
 
+/// Backing HIR storage for a [`FunctionEntry`]: eagerly loaded or lazily deserialized on first use.
+#[derive(Clone, Debug)]
+enum FuncBody {
+    Loaded(Arc<HirUnit>),
+    Lazy(Arc<LazyHirArchive>),
+}
+
+impl FuncBody {
+    #[inline]
+    fn hir(&self) -> &Arc<HirUnit> {
+        match self {
+            Self::Loaded(hir) => hir,
+            Self::Lazy(archive) => archive.get(),
+        }
+    }
+
+    #[inline]
+    fn is_lazy_unloaded(&self) -> bool {
+        matches!(self, Self::Lazy(archive) if !archive.is_loaded())
+    }
+}
+
 /// Authoritative shell function definition storing HIR, optional lowered MIR, and hotness counter.
 #[derive(Debug)]
 pub struct FunctionEntry {
     pub id: u64,
     pub name: Symbol,
     pub dialect: DialectId,
-    pub hir: Arc<HirUnit>,
-    /// Root statement inside `hir` representing this function's body (allows O(1) `Arc::clone`
+    body: FuncBody,
+    /// Root statement inside `hir()` representing this function's body (allows O(1) `Arc::clone`
     /// sharing of the enclosing script's [`HirUnit`] with zero deep-cloning).
     pub root: StmtId,
-    /// Optional 1-based function header line in `hir.source` for function-relative `LINENO`.
+    /// Optional 1-based function header line in `hir().source` for function-relative `LINENO`.
     pub func_line_base: Option<u32>,
     pub mir: Option<Arc<MirFunction>>,
     pub call_count: AtomicU32,
@@ -243,7 +265,7 @@ impl Clone for FunctionEntry {
             id: self.id,
             name: self.name,
             dialect: self.dialect,
-            hir: Arc::clone(&self.hir),
+            body: self.body.clone(),
             root: self.root,
             func_line_base: self.func_line_base,
             mir: self.mir.clone(),
@@ -261,6 +283,56 @@ impl Clone for FunctionEntry {
 }
 
 impl FunctionEntry {
+    /// Constructs an eagerly loaded [`FunctionEntry`] with default source/trace metadata.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "standalone function entry construction carries core HIR and span metadata"
+    )]
+    #[must_use]
+    pub fn new_loaded(
+        id: u64,
+        name: Symbol,
+        dialect: DialectId,
+        hir: Arc<HirUnit>,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_text: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            dialect,
+            body: FuncBody::Loaded(hir),
+            root,
+            func_line_base,
+            mir: None,
+            call_count: AtomicU32::new(0),
+            defined_at,
+            source_text,
+            source_file: None,
+            source_line: 0,
+            traced: false,
+            trace_local: false,
+            warn_nested_var: false,
+            sticky_emulation: None,
+        }
+    }
+
+    /// Returns the materialized [`HirUnit`] for this function, lazily decoding it once on first use.
+    #[inline]
+    #[must_use]
+    pub fn hir(&self) -> &Arc<HirUnit> {
+        self.body.hir()
+    }
+
+    /// Returns `true` if this entry is backed by a not-yet-deserialized lazy `.oshbc` archive.
+    #[inline]
+    #[must_use]
+    pub fn is_lazy_unloaded(&self) -> bool {
+        self.body.is_lazy_unloaded()
+    }
+
     /// Atomically increments the call counter (saturating) with zero `Arc::make_mut` cloning.
     #[inline]
     pub fn record_call(&self) -> u32 {
@@ -380,18 +452,57 @@ impl FuncTable {
         trace_local: bool,
         sticky_emulation: Option<Box<StickyEmulation>>,
     ) -> Arc<FunctionEntry> {
-        self.next_id = self.next_id.checked_add(1).expect("function id overflow");
-        let entry = Arc::new(FunctionEntry {
-            id: self.next_id,
+        let mut entry = FunctionEntry::new_loaded(
+            self.alloc_id(),
             name,
             dialect,
             hir,
             root,
             func_line_base,
+            defined_at,
+            source_text,
+        );
+        entry.source_file = source_file;
+        entry.source_line = source_line;
+        entry.traced = traced;
+        entry.trace_local = trace_local;
+        entry.sticky_emulation = sticky_emulation;
+        let arc = Arc::new(entry);
+        self.entries.insert(name, Arc::clone(&arc));
+        arc
+    }
+
+    /// Registers a lazy `.oshbc`-backed function with zero [`HirUnit`] allocation or decoding.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fused lazy function registration constructs FunctionEntry in one allocation"
+    )]
+    pub fn define_lazy(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        archive: Arc<LazyHirArchive>,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_file: Option<SmallBytes>,
+        source_line: u32,
+        traced: bool,
+        trace_local: bool,
+        sticky_emulation: Option<Box<StickyEmulation>>,
+    ) -> Arc<FunctionEntry> {
+        let id = self.alloc_id();
+        let arc = Arc::new(FunctionEntry {
+            id,
+            name,
+            dialect,
+            body: FuncBody::Lazy(archive),
+            root,
+            func_line_base,
             mir: None,
             call_count: AtomicU32::new(0),
             defined_at,
-            source_text,
+            source_text: None,
             source_file,
             source_line,
             traced,
@@ -399,8 +510,8 @@ impl FuncTable {
             warn_nested_var: false,
             sticky_emulation,
         });
-        self.entries.insert(name, Arc::clone(&entry));
-        entry
+        self.entries.insert(name, Arc::clone(&arc));
+        arc
     }
 
     /// Looks up a function entry by interned symbol.
@@ -587,52 +698,34 @@ impl ModuleRegistry {
     }
 
     /// Returns `true` if builtin `name` is currently enabled under loaded module feature rules.
-    ///
-    /// Core `zsh/main` builtins take the O(1) fast path and return `true`. Module-owned builtins
-    /// consult loaded feature lists (when loaded) or default-autoload policy (when unloaded).
     #[inline]
     #[must_use]
     pub fn is_builtin_enabled(&self, name: &[u8]) -> bool {
-        let Some((mod_name, default_autoload)) = module_for_builtin(name) else {
-            return true;
-        };
-        if self.is_loaded(mod_name) {
-            return match self.features.enabled_features(mod_name) {
-                Some(list) => list
-                    .iter()
-                    .any(|f| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name),
-                None => true,
-            };
-        }
-        if !default_autoload {
-            return false;
-        }
-        if let Some(autoloads) = self.features.autoload_features(mod_name)
-            && let Some((_, enabled)) = autoloads
-                .iter()
-                .find(|(f, _)| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name)
-        {
-            return *enabled;
-        }
-        true
+        self.is_feature_enabled(ModuleFeatureKind::Builtin, name, module_for_builtin(name))
     }
 
     /// Returns `true` if special parameter `name` is currently enabled under loaded module feature rules.
-    ///
-    /// Non-module parameters take the O(1) fast path and return `true`. Loadable module parameters
-    /// such as `EPOCHSECONDS`/`EPOCHREALTIME`/`epochtime` require their owning module to be loaded
-    /// with the parameter feature enabled.
     #[inline]
     #[must_use]
     pub fn is_param_feature_enabled(&self, name: &[u8]) -> bool {
-        let Some((mod_name, default_autoload)) = module_for_param(name) else {
+        self.is_feature_enabled(ModuleFeatureKind::Param, name, module_for_param(name))
+    }
+
+    #[inline]
+    fn is_feature_enabled(
+        &self,
+        kind: ModuleFeatureKind,
+        name: &[u8],
+        resolved: Option<(&'static [u8], bool)>,
+    ) -> bool {
+        let Some((mod_name, default_autoload)) = resolved else {
             return true;
         };
         if self.is_loaded(mod_name) {
             return match self.features.enabled_features(mod_name) {
                 Some(list) => list
                     .iter()
-                    .any(|f| f.kind == ModuleFeatureKind::Param && f.name.as_bytes() == name),
+                    .any(|f| f.kind == kind && f.name.as_bytes() == name),
                 None => true,
             };
         }
@@ -642,7 +735,7 @@ impl ModuleRegistry {
         if let Some(autoloads) = self.features.autoload_features(mod_name)
             && let Some((_, enabled)) = autoloads
                 .iter()
-                .find(|(f, _)| f.kind == ModuleFeatureKind::Param && f.name.as_bytes() == name)
+                .find(|(f, _)| f.kind == kind && f.name.as_bytes() == name)
         {
             return *enabled;
         }

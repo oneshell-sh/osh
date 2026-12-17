@@ -150,7 +150,7 @@ pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 entry.source_file.clone().unwrap_or_default()
             } else {
                 SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                    &entry.hir,
+                    entry.hir(),
                     entry.root,
                     &ctx.state.interner,
                     b"\t",

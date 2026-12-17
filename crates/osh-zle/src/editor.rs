@@ -182,6 +182,7 @@ impl ZleEditor {
         self.invoke_lifecycle_widget(b"zle-line-pre-redraw", state, raw_guard.world_mut(), host);
         let _ = self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
         self.render_current(state, raw_guard.world_mut(), out_fd);
+        host.on_prompt_rendered(state, raw_guard.world_mut());
 
         // 4. Main key-reading and widget-dispatch loop.
         let mut dirty_render = false;

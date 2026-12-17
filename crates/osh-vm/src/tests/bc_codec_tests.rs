@@ -262,16 +262,18 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
         Err(BytecodeCodecError::ChecksumMismatch)
     );
 
-    // Trailing byte with recomputed checksum fails rkyv validation cleanly.
+    // Trailing byte with recomputed checksum fails validation cleanly.
     let mut trailing = encoded.clone();
     trailing.push(0x00);
     let csum = fast_hash64(&trailing[24..]);
     trailing[16..24].copy_from_slice(&csum.to_le_bytes());
-    assert_eq!(
+    let trailing_one_err =
         decode_bytecode_bundle(&trailing, None, source, SourceId(0), &mut Interner::new())
-            .unwrap_err(),
-        BytecodeCodecError::InvalidArchive
-    );
+            .unwrap_err();
+    assert!(matches!(
+        trailing_one_err,
+        BytecodeCodecError::InvalidArchive | BytecodeCodecError::TrailingBytes
+    ));
 
     // Aligned trailing zero block with recomputed checksum is rejected cleanly.
     let mut trailing_zeros = encoded.clone();
@@ -305,12 +307,13 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     .unwrap();
     assert_eq!(shifted_chunks.len(), 1);
 
-    // Magic, version, schema hash, and reserved header field sanity.
+    // Magic, version, schema hash, and wire_bundle_len header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 3);
+    assert_eq!(BYTECODE_CACHE_VERSION, 4);
     assert_ne!(BYTECODE_SCHEMA_HASH, 0);
     assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
-    assert_eq!(&encoded[72..80], &0u64.to_le_bytes());
+    let wire_len = u64::from_le_bytes(encoded[72..80].try_into().unwrap()) as usize;
+    assert_eq!(80 + wire_len, encoded.len());
 }
 
 #[test]
@@ -579,4 +582,166 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
         Some(SmallBytes::from("1")),
         "mutating zstat -H/-A must isolate state mutations in subshell"
     );
+}
+
+#[test]
+fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identically() {
+    use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, FuncDefAttrs};
+
+    use crate::bytecode::codec::{
+        CachedEntry, decode_bytecode_bundle_lazy, exec_cached_entry, read_aligned_bundle,
+    };
+
+    let source = b"my_lazy_fn() { lazy_out=ok; }\n";
+    let mut interner1 = Interner::new();
+    let var_sym = interner1.intern_str("lazy_out");
+    let sp = Span::new(SourceId(1), 0, source.len() as u32);
+
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    unit.source_byte_base = 0;
+    unit.source_line_base = 1;
+    unit.source = Some(SmallBytes::from_slice(source));
+    let val_w = unit.alloc_word(WordExpr::literal("ok", false), sp);
+    let body = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![Assignment {
+                scope: AssignScope::Default,
+                target: AssignTarget::Var(var_sym),
+                append: false,
+                rhs: AssignRhs::Scalar(val_w),
+            }],
+            args: smallvec![],
+            redirs: smallvec![],
+        }),
+        sp,
+    );
+    let name_w = unit.alloc_word(WordExpr::literal("my_lazy_fn", false), sp);
+    let root = unit.alloc_stmt(
+        Stmt::FuncDef {
+            names: smallvec![name_w],
+            body,
+            attrs: FuncDefAttrs::default(),
+        },
+        sp,
+    );
+    unit.set_root(root);
+
+    let compiled = compile_hir(Arc::new(unit)).unwrap();
+    let stamp = FileStamp {
+        size: source.len() as u64,
+        content_hash: fast_hash64(source),
+        ..FileStamp::default()
+    };
+    let entry = CachedChunkRef {
+        start_byte: 0,
+        end_byte: source.len() as u32,
+        syntax_opts: SyntaxOptions::default(),
+        alias_fingerprint: 0,
+        disabled_reswords_fp: 0,
+        chunk: &compiled,
+    };
+    let bytes = encode_bytecode_bundle(stamp, &[entry], &interner1);
+
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let aligned = read_aligned_bundle(&mut cursor, bytes.len(), bytes.len() + 64)
+        .unwrap()
+        .unwrap();
+
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    let _ = Arc::make_mut(&mut state.interner).intern_str("pad_shift");
+    let (dec_stamp, entries) = decode_bytecode_bundle_lazy(
+        Arc::new(aligned),
+        Some(stamp),
+        source,
+        SourceId(7),
+        Arc::make_mut(&mut state.interner),
+    )
+    .unwrap();
+    assert_eq!(dec_stamp, stamp);
+    assert_eq!(entries.len(), 1);
+    assert!(matches!(entries[0], CachedEntry::LazyFunc(_)));
+
+    let mut world = MockWorld::new();
+    let (mut builtins, mut host, mut vm) = (NoopBuiltins, NoopEvalHost, ShellVm::new(None));
+    let st = exec_cached_entry(
+        &mut vm,
+        &mut state,
+        &mut world,
+        &mut builtins,
+        &mut host,
+        entries.into_iter().next().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st, ExitStatus::SUCCESS);
+
+    let fn_sym = state.interner.lookup(b"my_lazy_fn").unwrap();
+    assert!(state.functions.get(fn_sym).unwrap().is_lazy_unloaded());
+
+    // Invoke `my_lazy_fn` and verify it lazily decodes and runs cleanly.
+    let mut call_unit = HirUnit::new(DialectId::Zsh);
+    let call_w = call_unit.alloc_word(WordExpr::literal("my_lazy_fn", false), sp);
+    let call_root = call_unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![],
+            args: smallvec![call_w],
+            redirs: smallvec![],
+        }),
+        sp,
+    );
+    call_unit.set_root(call_root);
+    assert_eq!(
+        vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &call_unit)
+            .unwrap(),
+        ExitStatus::SUCCESS
+    );
+    assert!(!state.functions.get(fn_sym).unwrap().is_lazy_unloaded());
+    let out_sym = state.interner.lookup(b"lazy_out").unwrap();
+    let out_val = state
+        .scopes
+        .get(out_sym, state.policy.scope_mode)
+        .and_then(|s| s.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b' '));
+    assert_eq!(out_val, Some(SmallBytes::from("ok")));
+
+    // Legacy eager `decode_bytecode_bundle` also materializes lazy func groups cleanly.
+    let (_, eager_chunks) = decode_bytecode_bundle(
+        &bytes,
+        Some(stamp),
+        source,
+        SourceId(8),
+        &mut Interner::new(),
+    )
+    .unwrap();
+    assert_eq!(eager_chunks.len(), 1);
+
+    // `TRAP*` definitions stay eager so `trap` listing keeps `source_text`.
+    let mut trap_u = HirUnit::new(DialectId::Zsh);
+    let tn = trap_u.alloc_word(WordExpr::literal("TRAPINT", false), sp);
+    let tb = trap_u.alloc_stmt(Stmt::Empty, sp);
+    let tr = trap_u.alloc_stmt(
+        Stmt::FuncDef {
+            names: smallvec![tn],
+            body: tb,
+            attrs: FuncDefAttrs::default(),
+        },
+        sp,
+    );
+    trap_u.set_root(tr);
+    let tc = compile_hir(Arc::new(trap_u)).unwrap();
+    let tref = CachedChunkRef {
+        start_byte: 0,
+        end_byte: 0,
+        syntax_opts: SyntaxOptions::default(),
+        alias_fingerprint: 0,
+        disabled_reswords_fp: 0,
+        chunk: &tc,
+    };
+    let tb_bytes = encode_bytecode_bundle(FileStamp::default(), &[tref], &interner1);
+    let t_al = read_aligned_bundle(&mut std::io::Cursor::new(&tb_bytes), tb_bytes.len(), 4096)
+        .unwrap()
+        .unwrap();
+    let (_, t_ent) =
+        decode_bytecode_bundle_lazy(Arc::new(t_al), None, b"", SourceId(9), &mut Interner::new())
+            .unwrap();
+    assert!(matches!(t_ent.as_slice(), [CachedEntry::Chunk(_)]));
 }

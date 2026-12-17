@@ -1,14 +1,24 @@
-//! `rkyv`-backed `OSHB` bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
+//! `rkyv`-backed `OSHB` v4 bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
 //!
 //! Layout:
-//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 3`, `schema_hash = BYTECODE_SCHEMA_HASH`,
-//!   `checksum = fast_hash64(&bytes[24..])`, `FileStamp(48B)`, `reserved = 0u64`).
-//! - 16-byte aligned `rkyv 0.8` archive payload containing the deduplicated file-local symbol table
-//!   and compiled [`BytecodeChunk`] records.
+//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 4`, `schema_hash = BYTECODE_SCHEMA_HASH`,
+//!   `checksum = fast_hash64(&bytes[24..])`, `FileStamp(48B)`, `wire_bundle_len: u64`).
+//! - 16-byte aligned `rkyv 0.8` `WireBundle` payload at `bytes[80..80 + wire_bundle_len]` holding
+//!   the deduplicated file-local symbol table, execution order, eager [`BytecodeChunk`] records,
+//!   and lightweight lazy function-definition descriptors.
+//! - Optional 0..15 zero padding bytes followed by a 16-byte aligned trailing `body_blob`
+//!   containing standalone `rkyv 0.8` [`HirUnit`] archives for deferred function bodies.
 //!
-//! Because `HEADER_LEN = 80` is a multiple of 16, reading `.oshbc` bundles into a 16-byte-aligned
-//! private snapshot ([`read_aligned_bundle`]) lets `rkyv::access` validate the payload zero-copy
-//! without allocating a second scratch buffer or relying on file-backed mappings.
+//! Because `HEADER_LEN = 80` and `body_blob_start` are both multiples of 16, reading `.oshbc`
+//! bundles into an `Arc<AlignedVec<16>>` ([`read_aligned_bundle`]) lets both `WireBundle` and
+//! every deferred function body be accessed zero-copy without allocating or validating uncalled
+//! function bodies at startup.
+
+#[path = "codec_lazy.rs"]
+mod lazy;
+
+pub(crate) use lazy::validate_decoded_chunk;
+pub use lazy::{CachedEntry, CachedLazyFuncGroup, CachedLazyFuncItem, exec_cached_entry};
 
 use std::error::Error;
 use std::fmt;
@@ -18,17 +28,20 @@ use std::sync::atomic::Ordering;
 
 use osh_core::{Interner, SmallBytes, SourceId, Symbol, SyntaxOptions};
 use osh_hir::{
-    CodecError, HirUnit, RedirId, StmtId, SymbolRemapper, finalize_decoded_hir_unit,
-    pack_syntax_options, remap_hir_unit_for_archive, unpack_syntax_options,
+    CodecError, HirUnit, RedirId, SymbolRemapper, finalize_decoded_hir_unit, pack_syntax_options,
+    remap_hir_unit_for_archive, unpack_syntax_options,
 };
 use osh_sys::FileMeta;
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use smallvec::SmallVec;
 
+use crate::bytecode::codec::lazy::{
+    WireLazyFuncGroup, decode_lazy_func_group, materialize_lazy_func_group,
+    try_encode_lazy_func_group,
+};
 use crate::bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, DebugHook, LoopMeta, NEXT_CHUNK_ID, Op, UnwindEntry,
-    UnwindKind,
 };
 
 /// Four-byte file magic identifying a compiled `osh` bytecode bundle (`.oshbc` / `.zwc`).
@@ -36,9 +49,9 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 
 /// Binary schema version embedded in both the bundle header and cache keys.
 ///
-/// Version `3` uses an 80-byte `OSHB` header carrying an automatic compile-time
-/// [`BYTECODE_SCHEMA_HASH`] followed by a 16-byte aligned `rkyv 0.8` archive payload.
-pub const BYTECODE_CACHE_VERSION: u32 = 3;
+/// Version `4` extends the 80-byte `OSHB` header with `wire_bundle_len` (`bytes[72..80]`) and a
+/// 16-byte aligned trailing `body_blob` for lazy function-body deserialization.
+pub const BYTECODE_CACHE_VERSION: u32 = 4;
 
 /// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
 ///
@@ -47,7 +60,7 @@ pub const BYTECODE_CACHE_VERSION: u32 = 3;
 pub const BYTECODE_SCHEMA_HASH: u64 = parse_hex_u64(env!("OSH_BYTECODE_SCHEMA_HASH"));
 
 /// Fixed 80-byte header size:
-/// `magic(4) + version(4) + schema_hash(8) + checksum(8) + FileStamp(48) + reserved(8)`.
+/// `magic(4) + version(4) + schema_hash(8) + checksum(8) + FileStamp(48) + wire_bundle_len(8)`.
 const HEADER_LEN: usize = 80;
 
 const fn parse_hex_u64(s: &str) -> u64 {
@@ -69,6 +82,14 @@ const fn parse_hex_u64(s: &str) -> u64 {
         i += 1;
     }
     acc
+}
+
+#[inline]
+pub(super) const fn align16(len: usize) -> Option<usize> {
+    let Some(sum) = len.checked_add(15) else {
+        return None;
+    };
+    Some(sum & !15)
 }
 
 /// Non-zero root sentinel embedded in [`WireBundle`] so trailing zero bytes cannot masquerade as
@@ -213,11 +234,21 @@ impl fmt::Display for BytecodeCodecError {
 
 impl Error for BytecodeCodecError {}
 
+#[derive(Copy, Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Copy, Clone, Debug))]
+enum WireEntryRef {
+    Chunk(u32),
+    LazyFunc(u32),
+}
+
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 struct WireBundle {
     symbols: Vec<Vec<u8>>,
+    order: Vec<WireEntryRef>,
     chunks: Vec<WireChunk>,
+    lazy_funcs: Vec<WireLazyFuncGroup>,
+    body_blob_len: u64,
     sentinel: u32,
 }
 
@@ -270,136 +301,15 @@ pub fn fast_hash64(bytes: &[u8]) -> u64 {
     acc ^ (acc >> 31)
 }
 
-/// Validates the header, version, schema hash, and payload checksum of an `OSHB` artifact
-/// (used by `zcompile -t`).
-///
-/// # Errors
-///
-/// Returns [`BytecodeCodecError`] if the buffer is truncated, has bad magic/version/schema hash,
-/// or fails checksum.
-pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, BytecodeCodecError> {
-    if bytes.len() < HEADER_LEN {
-        return Err(BytecodeCodecError::Truncated);
-    }
-    if bytes[0..4] != BYTECODE_CACHE_MAGIC {
-        return Err(BytecodeCodecError::InvalidMagic);
-    }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != BYTECODE_CACHE_VERSION {
-        return Err(BytecodeCodecError::VersionMismatch {
-            found: version,
-            expected: BYTECODE_CACHE_VERSION,
-        });
-    }
-    let schema_hash = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
-    if schema_hash != BYTECODE_SCHEMA_HASH {
-        return Err(BytecodeCodecError::SchemaMismatch {
-            found: schema_hash,
-            expected: BYTECODE_SCHEMA_HASH,
-        });
-    }
-    let expected_csum = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
-    if fast_hash64(&bytes[24..]) != expected_csum {
-        return Err(BytecodeCodecError::ChecksumMismatch);
-    }
-    Ok(FileStamp::read_le(&bytes[24..72]))
-}
-
-/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB`.
-#[must_use]
-pub fn encode_bytecode_bundle(
+struct DecodedHeader {
     stamp: FileStamp,
-    chunks: &[CachedChunkRef<'_>],
-    interner: &Interner,
-) -> Vec<u8> {
-    let mut remapper = SymbolRemapper::new();
-    let mut wire_chunks = Vec::with_capacity(chunks.len());
-    for entry in chunks {
-        let chunk = entry.chunk;
-        let (unit, has_source) = remap_hir_unit_for_archive(&chunk.unit, &mut remapper);
-        let mut ops = chunk.ops.clone();
-        remap_op_symbols_encode(&mut ops, &mut remapper);
-        wire_chunks.push(WireChunk {
-            start_byte: entry.start_byte,
-            end_byte: entry.end_byte,
-            syntax_opts: pack_syntax_options(entry.syntax_opts),
-            alias_fingerprint: entry.alias_fingerprint,
-            disabled_reswords_fp: entry.disabled_reswords_fp,
-            has_source,
-            unit,
-            ops,
-            pc_lines: chunk.pc_lines.clone(),
-            debug_hooks: chunk.debug_hooks.clone(),
-            unwind: chunk.unwind.clone(),
-            redir_lists: chunk.redir_lists.clone(),
-            loop_meta: chunk.loop_meta.clone(),
-            loop_count: chunk.loop_count,
-        });
-    }
-    let bundle = WireBundle {
-        symbols: remapper.into_table(interner),
-        chunks: wire_chunks,
-        sentinel: WIRE_SENTINEL,
-    };
-    let payload = rkyv::to_bytes::<RkyvError>(&bundle)
-        .expect("in-memory rkyv serialization of WireBundle cannot fail");
-
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-    out.extend_from_slice(&BYTECODE_CACHE_MAGIC);
-    out.extend_from_slice(&BYTECODE_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&BYTECODE_SCHEMA_HASH.to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    stamp.write_le(&mut out);
-    out.extend_from_slice(&0u64.to_le_bytes());
-    debug_assert_eq!(out.len(), HEADER_LEN);
-    out.extend_from_slice(&payload);
-
-    let checksum = fast_hash64(&out[24..]);
-    out[16..24].copy_from_slice(&checksum.to_le_bytes());
-    out
+    wire_end: usize,
 }
 
-/// Reads a bounded private 16-byte-aligned snapshot of an `OSHB` bundle from `reader`.
-///
-/// Pre-sizes an [`AlignedVec`] from `size_hint` (clamped to `max_bytes`) and caps total bytes read
-/// at `max_bytes + 1`, returning `Ok(None)` when the stream exceeds `max_bytes`. Because
-/// `HEADER_LEN = 80` is a multiple of 16, `&snapshot[80..]` is 16-byte aligned for direct
-/// zero-copy `rkyv::access` without mapping the underlying file.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] if reading from `reader` fails.
-pub fn read_aligned_bundle(
-    reader: &mut impl Read,
-    size_hint: usize,
-    max_bytes: usize,
-) -> io::Result<Option<AlignedVec<16>>> {
-    let mut buf = AlignedVec::<16>::with_capacity(size_hint.min(max_bytes));
-    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
-    buf.extend_from_reader(&mut limited)?;
-    if buf.len() > max_bytes {
-        return Ok(None);
-    }
-    Ok(Some(buf))
-}
-
-/// Decodes and validates an `OSHB` bytecode bundle into ready-to-execute [`CachedChunk`] entries.
-///
-/// Version and [`BYTECODE_SCHEMA_HASH`] mismatches are rejected before touching `rkyv::access`.
-/// When `expected_stamp` is `Some`, a stamp mismatch is rejected immediately at byte 72 before
-/// checksumming, symbol interning, or chunk allocation.
-///
-/// # Errors
-///
-/// Returns [`BytecodeCodecError`] on header, schema, stamp, checksum, or structural validation
-/// failure.
-pub fn decode_bytecode_bundle(
+fn parse_and_verify_header(
     bytes: &[u8],
     expected_stamp: Option<FileStamp>,
-    source: &[u8],
-    source_id: SourceId,
-    interner: &mut Interner,
-) -> Result<(FileStamp, Vec<CachedChunk>), BytecodeCodecError> {
+) -> Result<DecodedHeader, BytecodeCodecError> {
     if bytes.len() < HEADER_LEN {
         return Err(BytecodeCodecError::Truncated);
     }
@@ -430,8 +340,258 @@ pub fn decode_bytecode_bundle(
     if fast_hash64(&bytes[24..]) != expected_csum {
         return Err(BytecodeCodecError::ChecksumMismatch);
     }
+    let wire_len_u64 = u64::from_le_bytes(bytes[72..80].try_into().unwrap_or([0; 8]));
+    let wire_len = usize::try_from(wire_len_u64).map_err(|_| BytecodeCodecError::Truncated)?;
+    let wire_end = HEADER_LEN
+        .checked_add(wire_len)
+        .filter(|&end| end <= bytes.len())
+        .ok_or(BytecodeCodecError::Truncated)?;
+    Ok(DecodedHeader { stamp, wire_end })
+}
 
-    let raw_payload = &bytes[HEADER_LEN..];
+/// Validates the header, version, schema hash, and payload checksum of an `OSHB` artifact
+/// (used by `zcompile -t`).
+///
+/// # Errors
+///
+/// Returns [`BytecodeCodecError`] if the buffer is truncated, has bad magic/version/schema hash,
+/// or fails checksum.
+pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, BytecodeCodecError> {
+    parse_and_verify_header(bytes, None).map(|hdr| hdr.stamp)
+}
+
+/// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB` v4.
+#[must_use]
+pub fn encode_bytecode_bundle(
+    stamp: FileStamp,
+    chunks: &[CachedChunkRef<'_>],
+    interner: &Interner,
+) -> Vec<u8> {
+    let mut remapper = SymbolRemapper::new();
+    let mut order = Vec::with_capacity(chunks.len());
+    let mut wire_chunks = Vec::new();
+    let mut lazy_funcs = Vec::new();
+    let mut body_blob = Vec::new();
+
+    for entry in chunks {
+        let syntax_opts = pack_syntax_options(entry.syntax_opts);
+        if let Some(group) =
+            try_encode_lazy_func_group(entry, syntax_opts, &mut remapper, &mut body_blob)
+        {
+            let idx = u32::try_from(lazy_funcs.len())
+                .expect("bundle exceeded u32::MAX lazy function groups");
+            lazy_funcs.push(group);
+            order.push(WireEntryRef::LazyFunc(idx));
+            continue;
+        }
+        let chunk = entry.chunk;
+        let (unit, has_source) = remap_hir_unit_for_archive(&chunk.unit, &mut remapper);
+        let mut ops = chunk.ops.clone();
+        remap_op_symbols_encode(&mut ops, &mut remapper);
+        let idx = u32::try_from(wire_chunks.len()).expect("bundle exceeded u32::MAX chunks");
+        wire_chunks.push(WireChunk {
+            start_byte: entry.start_byte,
+            end_byte: entry.end_byte,
+            syntax_opts,
+            alias_fingerprint: entry.alias_fingerprint,
+            disabled_reswords_fp: entry.disabled_reswords_fp,
+            has_source,
+            unit,
+            ops,
+            pc_lines: chunk.pc_lines.clone(),
+            debug_hooks: chunk.debug_hooks.clone(),
+            unwind: chunk.unwind.clone(),
+            redir_lists: chunk.redir_lists.clone(),
+            loop_meta: chunk.loop_meta.clone(),
+            loop_count: chunk.loop_count,
+        });
+        order.push(WireEntryRef::Chunk(idx));
+    }
+
+    let body_blob_len = body_blob.len() as u64;
+    let bundle = WireBundle {
+        symbols: remapper.into_table(interner),
+        order,
+        chunks: wire_chunks,
+        lazy_funcs,
+        body_blob_len,
+        sentinel: WIRE_SENTINEL,
+    };
+    let payload = rkyv::to_bytes::<RkyvError>(&bundle)
+        .expect("in-memory rkyv serialization of WireBundle cannot fail");
+    let wire_end = HEADER_LEN + payload.len();
+    let body_blob_start = if body_blob.is_empty() {
+        wire_end
+    } else {
+        align16(wire_end).expect("OSHB bundle size overflow")
+    };
+
+    let mut out = Vec::with_capacity(body_blob_start + body_blob.len());
+    out.extend_from_slice(&BYTECODE_CACHE_MAGIC);
+    out.extend_from_slice(&BYTECODE_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&BYTECODE_SCHEMA_HASH.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    stamp.write_le(&mut out);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    debug_assert_eq!(out.len(), HEADER_LEN);
+    out.extend_from_slice(&payload);
+    if !body_blob.is_empty() {
+        out.resize(body_blob_start, 0);
+        out.extend_from_slice(&body_blob);
+    }
+
+    let checksum = fast_hash64(&out[24..]);
+    out[16..24].copy_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Reads a bounded private 16-byte-aligned snapshot of an `OSHB` bundle from `reader`.
+///
+/// Pre-sizes an [`AlignedVec`] from `size_hint` (clamped to `max_bytes`) and caps total bytes read
+/// at `max_bytes + 1`, returning `Ok(None)` when the stream exceeds `max_bytes`. Because
+/// `HEADER_LEN = 80` is a multiple of 16, `&snapshot[80..]` and the trailing `body_blob` are both
+/// 16-byte aligned for direct zero-copy `rkyv::access`.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if reading from `reader` fails.
+pub fn read_aligned_bundle(
+    reader: &mut impl Read,
+    size_hint: usize,
+    max_bytes: usize,
+) -> io::Result<Option<AlignedVec<16>>> {
+    let mut buf = AlignedVec::<16>::with_capacity(size_hint.min(max_bytes));
+    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
+    buf.extend_from_reader(&mut limited)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn validate_body_blob_bounds(
+    bytes: &[u8],
+    wire_end: usize,
+    archived: &ArchivedWireBundle,
+) -> Result<(usize, usize), BytecodeCodecError> {
+    if archived.sentinel != WIRE_SENTINEL {
+        return Err(BytecodeCodecError::TrailingBytes);
+    }
+    let body_blob_len = usize::try_from(archived.body_blob_len.to_native())
+        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+    let (body_blob_start, expected_total) = if body_blob_len == 0 {
+        (wire_end, wire_end)
+    } else {
+        let start = align16(wire_end).ok_or(BytecodeCodecError::InvalidArchive)?;
+        if start > bytes.len() || bytes[wire_end..start].iter().any(|&b| b != 0) {
+            return Err(BytecodeCodecError::InvalidArchive);
+        }
+        let total = start
+            .checked_add(body_blob_len)
+            .ok_or(BytecodeCodecError::InvalidArchive)?;
+        (start, total)
+    };
+    if bytes.len() != expected_total {
+        return Err(BytecodeCodecError::TrailingBytes);
+    }
+    Ok((body_blob_start, body_blob_len))
+}
+
+fn intern_bundle_symbols(archived: &ArchivedWireBundle, interner: &mut Interner) -> Vec<Symbol> {
+    let sym_count = archived.symbols.len();
+    let additional = sym_count.saturating_sub(interner.len());
+    if additional > 0 {
+        interner.reserve(additional);
+    }
+    let mut local_syms = Vec::with_capacity(sym_count);
+    for sym_bytes in archived.symbols.iter() {
+        local_syms.push(interner.intern(sym_bytes.as_slice()));
+    }
+    local_syms
+}
+
+/// Decodes and validates an `OSHB` v4 bundle from an `Arc<AlignedVec<16>>`, keeping pure top-level
+/// function bodies deferred inside zero-copy [`osh_hir::LazyHirArchive`] handles.
+///
+/// # Errors
+///
+/// Returns [`BytecodeCodecError`] on header, schema, stamp, checksum, alignment, or structural
+/// validation failure.
+pub fn decode_bytecode_bundle_lazy(
+    buf: Arc<AlignedVec<16>>,
+    expected_stamp: Option<FileStamp>,
+    source: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> Result<(FileStamp, Vec<CachedEntry>), BytecodeCodecError> {
+    let bytes = buf.as_slice();
+    let hdr = parse_and_verify_header(bytes, expected_stamp)?;
+    let payload = &bytes[HEADER_LEN..hdr.wire_end];
+    let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)
+        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+    let (body_blob_start, body_blob_len) =
+        validate_body_blob_bounds(bytes, hdr.wire_end, archived)?;
+
+    let local_syms: Arc<[Symbol]> = intern_bundle_symbols(archived, interner).into();
+    let entry_count = archived.order.len();
+    let mut entries = Vec::with_capacity(entry_count);
+    if entry_count > 0 {
+        let shared_source = SmallBytes::from_slice(source);
+        for entry_ref in archived.order.iter() {
+            match entry_ref {
+                ArchivedWireEntryRef::Chunk(idx) => {
+                    let archived_chunk = archived
+                        .chunks
+                        .get(idx.to_native() as usize)
+                        .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
+                    let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
+                        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+                    entries.push(CachedEntry::Chunk(materialize_wire_chunk(
+                        wire,
+                        &local_syms,
+                        source_id,
+                        &shared_source,
+                    )?));
+                }
+                ArchivedWireEntryRef::LazyFunc(idx) => {
+                    let archived_group = archived
+                        .lazy_funcs
+                        .get(idx.to_native() as usize)
+                        .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
+                    let group = decode_lazy_func_group(
+                        archived_group,
+                        &buf,
+                        body_blob_start,
+                        body_blob_len,
+                        &local_syms,
+                        source_id,
+                        &shared_source,
+                        interner,
+                    )?;
+                    entries.push(CachedEntry::LazyFunc(group));
+                }
+            }
+        }
+    }
+    Ok((hdr.stamp, entries))
+}
+
+/// Decodes and validates an `OSHB` v4 bytecode bundle into eager ready-to-execute [`CachedChunk`]
+/// entries (used by `.zwc` loading and slice-based unit tests).
+///
+/// # Errors
+///
+/// Returns [`BytecodeCodecError`] on header, schema, stamp, checksum, or structural validation
+/// failure.
+pub fn decode_bytecode_bundle(
+    bytes: &[u8],
+    expected_stamp: Option<FileStamp>,
+    source: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> Result<(FileStamp, Vec<CachedChunk>), BytecodeCodecError> {
+    let hdr = parse_and_verify_header(bytes, expected_stamp)?;
+    let raw_payload = &bytes[HEADER_LEN..hdr.wire_end];
     let aligned_storage;
     let payload: &[u8] = if (raw_payload.as_ptr() as usize).is_multiple_of(16) {
         raw_payload
@@ -444,36 +604,48 @@ pub fn decode_bytecode_bundle(
 
     let archived = rkyv::access::<ArchivedWireBundle, RkyvError>(payload)
         .map_err(|_| BytecodeCodecError::InvalidArchive)?;
-    if archived.sentinel != WIRE_SENTINEL {
-        return Err(BytecodeCodecError::TrailingBytes);
-    }
+    let (body_blob_start, body_blob_len) =
+        validate_body_blob_bounds(bytes, hdr.wire_end, archived)?;
+    let body_blob = &bytes[body_blob_start..body_blob_start + body_blob_len];
 
-    let sym_count = archived.symbols.len();
-    let additional = sym_count.saturating_sub(interner.len());
-    if additional > 0 {
-        interner.reserve(additional);
-    }
-    let mut local_syms = Vec::with_capacity(sym_count);
-    for sym_bytes in archived.symbols.iter() {
-        local_syms.push(interner.intern(sym_bytes.as_slice()));
-    }
-
-    let chunk_count = archived.chunks.len();
-    let mut chunks = Vec::with_capacity(chunk_count);
-    if chunk_count > 0 {
+    let local_syms = intern_bundle_symbols(archived, interner);
+    let entry_count = archived.order.len();
+    let mut chunks = Vec::with_capacity(entry_count);
+    if entry_count > 0 {
         let shared_source = SmallBytes::from_slice(source);
-        for archived_chunk in archived.chunks.iter() {
-            let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
-                .map_err(|_| BytecodeCodecError::InvalidArchive)?;
-            chunks.push(materialize_wire_chunk(
-                wire,
-                &local_syms,
-                source_id,
-                &shared_source,
-            )?);
+        for entry_ref in archived.order.iter() {
+            match entry_ref {
+                ArchivedWireEntryRef::Chunk(idx) => {
+                    let archived_chunk = archived
+                        .chunks
+                        .get(idx.to_native() as usize)
+                        .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
+                    let wire: WireChunk = rkyv::deserialize::<WireChunk, RkyvError>(archived_chunk)
+                        .map_err(|_| BytecodeCodecError::InvalidArchive)?;
+                    chunks.push(materialize_wire_chunk(
+                        wire,
+                        &local_syms,
+                        source_id,
+                        &shared_source,
+                    )?);
+                }
+                ArchivedWireEntryRef::LazyFunc(idx) => {
+                    let archived_group = archived
+                        .lazy_funcs
+                        .get(idx.to_native() as usize)
+                        .ok_or(BytecodeCodecError::InvalidChunkIndex)?;
+                    chunks.push(materialize_lazy_func_group(
+                        archived_group,
+                        body_blob,
+                        &local_syms,
+                        source_id,
+                        &shared_source,
+                    )?);
+                }
+            }
         }
     }
-    Ok((stamp, chunks))
+    Ok((hdr.stamp, chunks))
 }
 
 fn materialize_wire_chunk(
@@ -544,168 +716,6 @@ fn remap_op_symbols_decode(
             }
             _ => {}
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), BytecodeCodecError> {
-    let op_len = chunk.ops.len();
-    if op_len == 0 {
-        return Err(BytecodeCodecError::InvalidChunkIndex);
-    }
-    if !chunk.pc_lines.is_empty() && chunk.pc_lines.len() != op_len {
-        return Err(BytecodeCodecError::InvalidChunkIndex);
-    }
-    if chunk.loop_meta.len() != chunk.loop_count as usize {
-        return Err(BytecodeCodecError::InvalidChunkIndex);
-    }
-    let stmts = chunk.unit.stmts.len();
-    let words = chunk.unit.words.len();
-    let redirs = chunk.unit.redirs.len();
-    let ariths = chunk.unit.ariths.len();
-    let conds = chunk.unit.conds.len();
-    let rlists = chunk.redir_lists.len();
-
-    let check_pc = |pc: u32| -> Result<(), BytecodeCodecError> {
-        if (pc as usize) <= op_len {
-            Ok(())
-        } else {
-            Err(BytecodeCodecError::InvalidChunkIndex)
-        }
-    };
-    let check_stmt = |id: StmtId| -> Result<(), BytecodeCodecError> {
-        if (id.0 as usize) < stmts {
-            Ok(())
-        } else {
-            Err(BytecodeCodecError::InvalidChunkIndex)
-        }
-    };
-
-    for &op in &chunk.ops {
-        match op {
-            Op::Nop
-            | Op::SetStatus(_)
-            | Op::PopRedirs
-            | Op::PushLexicalScope
-            | Op::PopLexicalScope
-            | Op::RecordSinglePipeStatus
-            | Op::NegateStatus
-            | Op::SuppressErrEnter
-            | Op::SuppressErrLeave
-            | Op::LoopMarkBody
-            | Op::LoopExit
-            | Op::CaseEnd
-            | Op::TryAlwaysEnd
-            | Op::Safepoint
-            | Op::ReturnFrame => {}
-            Op::PushRedirs(idx) => {
-                if (idx as usize) >= rlists {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-            }
-            Op::ExecSimple(id)
-            | Op::ExecPipeline(id)
-            | Op::ExecSubshell(id)
-            | Op::ExecAsync { stmt: id, .. }
-            | Op::ExecCoproc(id)
-            | Op::DefFunc(id)
-            | Op::CallAnonFunc(id)
-            | Op::Flow(id)
-            | Op::ForInInit { stmt: id, .. } => check_stmt(id)?,
-            Op::ExecArithCmd(id) | Op::ExecArithEval(id) => {
-                if (id.0 as usize) >= ariths {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-            }
-            Op::ExecCondCmd(id) => {
-                if (id.0 as usize) >= conds {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-            }
-            Op::Jump(pc)
-            | Op::JumpIfZero(pc)
-            | Op::JumpIfNonZero(pc)
-            | Op::ForInNext { exit_pc: pc, .. }
-            | Op::SelectNext { exit_pc: pc, .. }
-            | Op::RepeatNext { exit_pc: pc } => check_pc(pc)?,
-            Op::LoopEnter {
-                loop_id,
-                break_pc,
-                continue_pc,
-            } => {
-                if loop_id >= chunk.loop_count {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-                check_pc(break_pc)?;
-                check_pc(continue_pc)?;
-            }
-            Op::LoopBackedge { loop_id, target_pc } => {
-                if loop_id >= chunk.loop_count {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-                check_pc(target_pc)?;
-            }
-            Op::RepeatInit { count_word } | Op::CaseInit(count_word) => {
-                if (count_word.0 as usize) >= words {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
-            }
-            Op::CaseTestArm {
-                stmt,
-                arm_idx,
-                next_test_pc,
-            } => {
-                check_stmt(stmt)?;
-                match chunk.unit.stmt(stmt).map(|(s, _)| s) {
-                    Some(osh_hir::Stmt::Case { arms, .. }) if (arm_idx as usize) < arms.len() => {}
-                    _ => return Err(BytecodeCodecError::InvalidChunkIndex),
-                }
-                check_pc(next_test_pc)?;
-            }
-            Op::EnterAlwaysNormal {
-                always_pc,
-                after_pc,
-            } => {
-                check_pc(always_pc)?;
-                check_pc(after_pc)?;
-            }
-        }
-    }
-
-    for list in &chunk.redir_lists {
-        for &r in list {
-            if (r.0 as usize) >= redirs {
-                return Err(BytecodeCodecError::InvalidChunkIndex);
-            }
-        }
-    }
-    for &u in &chunk.unwind {
-        check_pc(u.start_pc)?;
-        check_pc(u.end_pc)?;
-        if u.start_pc > u.end_pc {
-            return Err(BytecodeCodecError::InvalidChunkIndex);
-        }
-        if let UnwindKind::RunAlways {
-            always_pc,
-            after_pc,
-        } = u.kind
-        {
-            check_pc(always_pc)?;
-            check_pc(after_pc)?;
-        }
-    }
-    for &h in &chunk.debug_hooks {
-        check_stmt(h.stmt)?;
-        check_pc(h.start_pc)?;
-        check_pc(h.end_pc)?;
-        if h.start_pc > h.end_pc {
-            return Err(BytecodeCodecError::InvalidChunkIndex);
-        }
-    }
-    for &lm in &chunk.loop_meta {
-        check_stmt(lm.stmt_id)?;
-        check_pc(lm.cond_pc)?;
-        check_pc(lm.exit_pc)?;
     }
     Ok(())
 }

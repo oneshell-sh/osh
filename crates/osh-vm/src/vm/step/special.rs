@@ -540,25 +540,22 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         let sym = state.intern(name.as_bytes());
         if name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps {
             let entry_id = state.functions_mut().alloc_id();
-            let entry = Arc::new(osh_state::FunctionEntry {
-                id: entry_id,
-                name: sym,
+            let mut entry = osh_state::FunctionEntry::new_loaded(
+                entry_id,
+                sym,
                 dialect,
-                hir: Arc::clone(unit),
-                root: body_root,
+                Arc::clone(unit),
+                body_root,
                 func_line_base,
-                mir: None,
-                call_count: std::sync::atomic::AtomicU32::new(0),
-                defined_at: *span,
-                source_text: source_text.clone(),
-                source_file: state.current_source_file.clone(),
-                source_line: state.current_lineno,
-                traced: attrs.traced,
-                trace_local: attrs.traced,
-                warn_nested_var: false,
-                sticky_emulation: state.active_sticky.clone(),
-            });
-            state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(entry));
+                *span,
+                source_text.clone(),
+            );
+            entry.source_file = state.current_source_file.clone();
+            entry.source_line = state.current_lineno;
+            entry.traced = attrs.traced;
+            entry.trace_local = attrs.traced;
+            entry.sticky_emulation = state.active_sticky.clone();
+            state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(Arc::new(entry)));
             continue;
         }
         if let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes()) {

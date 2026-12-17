@@ -133,4 +133,8 @@ pub trait ZleHost<W: OsWorld> {
         let _ = line;
         true
     }
+
+    /// Invoked once per [`ZleEditor::read_line`] call immediately after the initial prompt
+    /// frame has been written to the terminal and before waiting for keyboard or fd-watch input.
+    fn on_prompt_rendered(&mut self, _state: &mut ShellState, _world: &mut W) {}
 }

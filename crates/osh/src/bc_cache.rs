@@ -22,10 +22,10 @@ use std::sync::Arc;
 use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_hir::pack_syntax_options;
 use osh_sys::{FileMeta, TrustedDir};
-use osh_vm::bytecode::codec::read_aligned_bundle;
+use osh_vm::bytecode::codec::{CachedEntry, decode_bytecode_bundle_lazy, read_aligned_bundle};
 use osh_vm::{
-    BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunk, CachedChunkRef, FileStamp,
-    decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
+    BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunkRef, FileStamp, encode_bytecode_bundle,
+    fast_hash64,
 };
 
 use crate::alias_snapshot::mix64;
@@ -230,7 +230,7 @@ impl BytecodeDiskCache {
         source: &[u8],
         source_id: SourceId,
         interner: &mut Interner,
-    ) -> Option<Vec<CachedChunk>> {
+    ) -> Option<Vec<CachedEntry>> {
         let dir = self.dir_state.open_existing()?;
         let mut name_buf = [0u8; 32];
         let file_name_str: &str = if key_hex.len() + 6 <= name_buf.len() {
@@ -247,9 +247,15 @@ impl BytecodeDiskCache {
         let size_hint = usize::try_from(len).unwrap_or(max_bytes);
         let snapshot = read_aligned_bundle(&mut file, size_hint, max_bytes).ok()??;
         drop(file);
-        decode_bytecode_bundle(&snapshot, Some(expected_stamp), source, source_id, interner)
-            .ok()
-            .map(|(_, chunks)| chunks)
+        decode_bytecode_bundle_lazy(
+            Arc::new(snapshot),
+            Some(expected_stamp),
+            source,
+            source_id,
+            interner,
+        )
+        .ok()
+        .map(|(_, entries)| entries)
     }
 
     /// Encodes and atomically persists `recorded` compiled chunks under `key_hex`, pruning old

@@ -9,6 +9,7 @@ use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
+use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
 use osh_vm::vm::SharedChunkCache;
 use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
@@ -98,6 +99,22 @@ impl SessionHost {
         Ok(last_status)
     }
 
+    fn exec_cached_entries<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        vm: &mut ShellVm,
+        builtins: &mut BuiltinRegistry,
+        entries: impl IntoIterator<Item = CachedEntry>,
+    ) -> Result<ExitStatus, VmError> {
+        let mut last_status = state.last_status;
+        for entry in entries {
+            last_status = exec_cached_entry(vm, state, world, builtins, self, entry)?;
+            state.last_status = last_status;
+        }
+        Ok(last_status)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "file cache probe carries file identity, syntax, and fingerprint keys"
@@ -114,10 +131,7 @@ impl SessionHost {
         dis_fp: u64,
         force_comments: bool,
         state: &mut ShellState,
-    ) -> (
-        Option<Vec<osh_vm::CachedChunk>>,
-        Option<(String, FileStamp)>,
-    ) {
+    ) -> (Option<Vec<CachedEntry>>, Option<(String, FileStamp)>) {
         if !self.bc_cache.is_eligible(source.len()) {
             return (None, None);
         }
@@ -164,8 +178,9 @@ impl SessionHost {
                 source,
                 source_id,
                 Arc::make_mut(&mut state.interner),
-            );
-            let cached_chunks = if zwc_hit.is_some() {
+            )
+            .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect());
+            let cached_entries = if zwc_hit.is_some() {
                 zwc_hit
             } else {
                 let mut init_opts = state.syntax;
@@ -190,26 +205,23 @@ impl SessionHost {
                 hit
             };
 
-            if let Some(cached_chunks) = cached_chunks {
+            if let Some(cached_entries) = cached_entries {
                 let mut fallback_pos: Option<usize> = None;
                 let mut last_end_and_comments: Option<(u32, bool)> = None;
-                for cc in cached_chunks {
+                for entry in cached_entries {
                     let mut cur_opts = state.syntax;
                     if force_comments {
                         cur_opts.interactive_comments = true;
                     }
                     let cur_alias_fp = self.current_alias_content_fp(state);
                     let cur_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-                    if cur_opts == cc.syntax_opts
-                        && cur_alias_fp == cc.alias_fingerprint
-                        && cur_dis_fp == cc.disabled_reswords_fp
-                    {
+                    if entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp) {
                         last_end_and_comments =
-                            Some((cc.end_byte, cc.syntax_opts.interactive_comments));
-                        last_status = vm.exec_chunk(state, world, builtins, self, cc.chunk)?;
+                            Some((entry.end_byte(), entry.syntax_opts().interactive_comments));
+                        last_status = exec_cached_entry(vm, state, world, builtins, self, entry)?;
                         state.last_status = last_status;
                     } else {
-                        fallback_pos = Some(cc.start_byte as usize);
+                        fallback_pos = Some(entry.start_byte() as usize);
                         break;
                     }
                 }
@@ -398,24 +410,17 @@ impl SessionHost {
                 mtime_nsec: 0,
                 content_hash,
             };
-            if let Some(chunks) = self.bc_cache.load(
+            if let Some(entries) = self.bc_cache.load(
                 &key,
                 stamp,
                 source,
                 source_id,
                 Arc::make_mut(&mut state.interner),
-            ) && chunks.iter().all(|c| {
-                c.syntax_opts == syntax_opts
-                    && c.alias_fingerprint == init_alias_fp
-                    && c.disabled_reswords_fp == init_dis_fp
-            }) {
-                return self.exec_chunks(
-                    state,
-                    world,
-                    vm,
-                    builtins,
-                    chunks.into_iter().map(|c| c.chunk),
-                );
+            ) && entries
+                .iter()
+                .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
+            {
+                return self.exec_cached_entries(state, world, vm, builtins, entries);
             }
             Some((eval_fp, key, stamp, init_alias_fp, init_dis_fp))
         } else {
@@ -491,6 +496,7 @@ impl SessionHost {
                         source_id,
                         Arc::make_mut(&mut state.interner),
                     )
+                    .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect())
                 })
                 .flatten();
             let cached = if zwc_hit.is_some() {
@@ -512,20 +518,12 @@ impl SessionHost {
                 hit
             };
 
-            if let Some(chunks) = cached
-                && chunks.iter().all(|c| {
-                    c.syntax_opts == syntax_opts
-                        && c.alias_fingerprint == init_alias_fp
-                        && c.disabled_reswords_fp == init_dis_fp
-                })
+            if let Some(entries) = cached
+                && entries
+                    .iter()
+                    .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
             {
-                return self.exec_chunks(
-                    state,
-                    world,
-                    vm,
-                    builtins,
-                    chunks.into_iter().map(|c| c.chunk),
-                );
+                return self.exec_cached_entries(state, world, vm, builtins, entries);
             }
         }
 

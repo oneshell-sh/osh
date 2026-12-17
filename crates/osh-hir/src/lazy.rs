@@ -1,0 +1,238 @@
+//! Lazy 16-byte-aligned `rkyv` archive handle for deferred [`HirUnit`] deserialization.
+
+use std::sync::{Arc, OnceLock};
+
+use osh_core::{DialectId, SmallBytes, SourceId, Symbol};
+use rkyv::rancor::Error as RkyvError;
+use rkyv::util::AlignedVec;
+
+use crate::codec::{
+    CodecError, SymbolRemapper, finalize_decoded_hir_unit_with_source, remap_hir_unit_for_archive,
+};
+use crate::stmt::{ArchivedHirUnit, HirUnit};
+use crate::verify::verify_hir;
+
+/// Lazily deserialized [`HirUnit`] backed by a 16-byte-aligned slice inside a shared bundle buffer.
+///
+/// Uncalled functions keep only this lightweight handle and pay zero `rkyv::access` validation
+/// or heap `HirUnit` arena allocation until first accessed via [`Self::get`].
+#[derive(Debug)]
+pub struct LazyHirArchive {
+    buf: Arc<AlignedVec<16>>,
+    offset: usize,
+    len: usize,
+    source_id: SourceId,
+    sym_map: Arc<[Symbol]>,
+    source: Option<SmallBytes>,
+    decoded: OnceLock<Arc<HirUnit>>,
+}
+
+impl LazyHirArchive {
+    /// Constructs a bounds- and alignment-checked lazy archive handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::InvalidSourceRange`] if `offset` is not 16-byte aligned,
+    /// `len == 0`, or `offset + len` exceeds `buf.len()`.
+    pub fn new(
+        buf: Arc<AlignedVec<16>>,
+        offset: usize,
+        len: usize,
+        source_id: SourceId,
+        sym_map: Arc<[Symbol]>,
+        source: Option<SmallBytes>,
+    ) -> Result<Self, CodecError> {
+        if !offset.is_multiple_of(16)
+            || len == 0
+            || offset.checked_add(len).is_none_or(|end| end > buf.len())
+        {
+            return Err(CodecError::InvalidSourceRange);
+        }
+        Ok(Self {
+            buf,
+            offset,
+            len,
+            source_id,
+            sym_map,
+            source,
+            decoded: OnceLock::new(),
+        })
+    }
+
+    /// Returns `true` if the archived [`HirUnit`] has already been deserialized into memory.
+    #[inline]
+    #[must_use]
+    pub fn is_loaded(&self) -> bool {
+        self.decoded.get().is_some()
+    }
+
+    /// Returns the materialized [`HirUnit`], decoding and finalizing it once on first call.
+    ///
+    /// Fast path is a single atomic `OnceLock::get()` load.
+    #[inline]
+    #[must_use]
+    pub fn get(&self) -> &Arc<HirUnit> {
+        if let Some(unit) = self.decoded.get() {
+            return unit;
+        }
+        self.get_slow()
+    }
+
+    #[cold]
+    fn get_slow(&self) -> &Arc<HirUnit> {
+        self.decoded.get_or_init(|| {
+            self.decode_now()
+                .unwrap_or_else(|_| Arc::new(HirUnit::new(DialectId::Zsh)))
+        })
+    }
+
+    /// Decodes, finalizes, and structurally verifies the archived [`HirUnit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if `rkyv` validation/deserialization, symbol/FD finalization,
+    /// or HIR verification fails.
+    pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
+        let slice = &self.buf[self.offset..self.offset + self.len];
+        let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
+            .map_err(|_| CodecError::InvalidArchive)?;
+        let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(archived)
+            .map_err(|_| CodecError::InvalidArchive)?;
+        finalize_decoded_hir_unit_with_source(
+            &mut unit,
+            &self.sym_map,
+            self.source_id,
+            self.source.clone(),
+        )?;
+        verify_hir(&unit).map_err(|_| CodecError::InvalidArchive)?;
+        Ok(Arc::new(unit))
+    }
+}
+
+/// Remaps symbols, strips `unit.source`, and serializes `unit` into a standalone
+/// 16-byte-aligned `rkyv` archive buffer.
+///
+/// Returns `(aligned_bytes, had_source)`.
+#[must_use]
+pub fn encode_hir_unit_aligned(
+    unit: &HirUnit,
+    remapper: &mut SymbolRemapper,
+) -> (AlignedVec<16>, bool) {
+    let (remapped, has_source) = remap_hir_unit_for_archive(unit, remapper);
+    let bytes = rkyv::to_bytes::<RkyvError>(&remapped)
+        .expect("in-memory rkyv serialization of HirUnit cannot fail");
+    (bytes, has_source)
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{Interner, Span};
+    use smallvec::smallvec;
+
+    use super::*;
+    use crate::stmt::{SimpleCmd, Stmt};
+    use crate::word::{ParamExpand, WordExpr, WordPart};
+
+    #[test]
+    fn lazy_archive_defers_deserialization_and_remaps_symbols() {
+        let mut interner1 = Interner::new();
+        let sym_x1 = interner1.intern_str("lazy_var");
+        let span = Span::new(SourceId(1), 0, 14);
+        let mut unit = HirUnit::new(DialectId::Zsh);
+        unit.source = Some(SmallBytes::from("echo $lazy_var"));
+        let cmd = unit.alloc_word(WordExpr::literal("echo", false), span);
+        let arg = unit.alloc_word(
+            WordExpr {
+                parts: smallvec![WordPart::Param(Box::new(ParamExpand::named(sym_x1)))],
+                concat_override: None,
+            },
+            span,
+        );
+        let root = unit.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns: smallvec![],
+                args: smallvec![cmd, arg],
+                redirs: smallvec![],
+            }),
+            span,
+        );
+        unit.set_root(root);
+
+        let mut remapper = SymbolRemapper::new();
+        let (encoded, has_source) = encode_hir_unit_aligned(&unit, &mut remapper);
+        assert!(has_source);
+        let sym_table = remapper.into_table(&interner1);
+
+        let mut interner2 = Interner::new();
+        let _ = interner2.intern_str("shift_0");
+        let _ = interner2.intern_str("shift_1");
+        let sym_map: Arc<[Symbol]> = sym_table
+            .iter()
+            .map(|b| interner2.intern(b))
+            .collect::<Vec<_>>()
+            .into();
+
+        // Place archive at a non-zero 16-byte-aligned offset inside a larger AlignedVec.
+        let mut buf = AlignedVec::<16>::new();
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&encoded);
+        let lazy = LazyHirArchive::new(
+            Arc::new(buf),
+            32,
+            encoded.len(),
+            SourceId(42),
+            sym_map,
+            Some(SmallBytes::from("echo $lazy_var")),
+        )
+        .unwrap();
+
+        assert!(!lazy.is_loaded());
+        let decoded = lazy.get();
+        assert!(lazy.is_loaded());
+        assert_eq!(decoded.stmts[0].1.source, SourceId(42));
+        assert_eq!(
+            decoded.source.as_ref().map(SmallBytes::as_bytes),
+            Some(b"echo $lazy_var".as_slice())
+        );
+        // Second call hits OnceLock fast path and returns the identical Arc.
+        assert!(Arc::ptr_eq(decoded, lazy.get()));
+    }
+
+    #[test]
+    fn lazy_archive_rejects_misaligned_empty_or_oob_slices() {
+        let mut buf = AlignedVec::<16>::new();
+        buf.extend_from_slice(&[0u8; 32]);
+        let buf = Arc::new(buf);
+        let syms: Arc<[Symbol]> = Vec::new().into();
+
+        assert_eq!(
+            LazyHirArchive::new(
+                Arc::clone(&buf),
+                8,
+                16,
+                SourceId(0),
+                Arc::clone(&syms),
+                None
+            )
+            .unwrap_err(),
+            CodecError::InvalidSourceRange
+        );
+        assert_eq!(
+            LazyHirArchive::new(Arc::clone(&buf), 0, 0, SourceId(0), Arc::clone(&syms), None)
+                .unwrap_err(),
+            CodecError::InvalidSourceRange
+        );
+        assert_eq!(
+            LazyHirArchive::new(
+                Arc::clone(&buf),
+                16,
+                32,
+                SourceId(0),
+                Arc::clone(&syms),
+                None
+            )
+            .unwrap_err(),
+            CodecError::InvalidSourceRange
+        );
+    }
+}

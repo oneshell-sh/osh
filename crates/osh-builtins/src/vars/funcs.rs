@@ -177,7 +177,7 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         let _ = state.functions_mut().define_with_root(
             dst_sym,
             entry.dialect,
-            entry.hir.clone(),
+            entry.hir().clone(),
             entry.root,
             entry.func_line_base,
             entry.defined_at,

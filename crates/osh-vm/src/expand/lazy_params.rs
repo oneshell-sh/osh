@@ -579,7 +579,7 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
                             e.source_file.clone().unwrap_or_default()
                         } else {
                             SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                                &e.hir,
+                                e.hir(),
                                 e.root,
                                 &ctx.state.interner,
                                 b"\t",

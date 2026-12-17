@@ -14,6 +14,11 @@ pub(crate) mod pipeline_fast;
 mod step;
 pub(crate) mod sticky;
 mod traps;
+
+#[inline]
+pub(crate) fn vm_has_debug_trap(state: &ShellState) -> bool {
+    traps::has_debug_trap(state)
+}
 mod unwind;
 pub(crate) mod xtrace;
 
@@ -554,7 +559,7 @@ impl ShellVm {
             return Ok(hit);
         }
         let compiled = crate::bytecode::compile_hir_subroot(
-            Arc::clone(&entry.hir),
+            Arc::clone(entry.hir()),
             entry.root,
             entry.func_line_base,
             Some(func_id),
