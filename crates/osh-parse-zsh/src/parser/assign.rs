@@ -157,7 +157,7 @@ impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
         let mut items = SmallVec::new();
         loop {
-            self.skip_newlines()?;
+            self.skip_newlines_raw()?;
             match self.peek(false)?.kind {
                 TokenKind::Semi => {
                     let _ = self.next_tok(false)?;

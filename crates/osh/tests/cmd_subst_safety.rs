@@ -33,6 +33,10 @@ fn make_temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn printf_large_output_no_pipe_deadlock() {
+    assert_single_parity(
+        "printf_2000_args_99s_brace_array",
+        r#"args=({1..2000}); r=$(printf '%99s' "${args[@]}"); print -r -- "${#args}:${#r}""#,
+    );
     let start = Instant::now();
     assert_single_parity(
         "printf_99s_2000_args",
