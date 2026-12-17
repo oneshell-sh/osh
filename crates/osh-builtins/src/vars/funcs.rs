@@ -169,10 +169,12 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
     }
     if let Some(entry) = state.functions.get(src_sym).cloned() {
         let dst_sym = state.intern(rest[1].as_bytes());
-        let _ = state.functions_mut().define(
+        let _ = state.functions_mut().define_with_root(
             dst_sym,
             entry.dialect,
             entry.hir.clone(),
+            entry.root,
+            entry.func_line_base,
             entry.defined_at,
             entry.source_text.clone(),
         );

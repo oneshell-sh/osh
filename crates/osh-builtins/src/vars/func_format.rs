@@ -53,7 +53,7 @@ pub(crate) fn format_function_entry(
     }
 
     let unit = &entry.hir;
-    let (inner_root, trailing_redirs): (StmtId, &[RedirId]) = match unit.stmt(unit.root) {
+    let (inner_root, trailing_redirs): (StmtId, &[RedirId]) = match unit.stmt(entry.root) {
         Some((
             Stmt::Block {
                 body,
@@ -62,7 +62,7 @@ pub(crate) fn format_function_entry(
             },
             _,
         )) => (*body, redirs.as_slice()),
-        _ => (unit.root, &[]),
+        _ => (entry.root, &[]),
     };
 
     let mut fmt = ZshFormatter {

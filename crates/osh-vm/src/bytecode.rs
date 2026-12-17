@@ -218,13 +218,47 @@ pub fn compile_hir_with_id(
     unit: Arc<HirUnit>,
     func_id: Option<u64>,
 ) -> Result<Arc<BytecodeChunk>, VmError> {
-    verify_hir(&unit)?;
+    let root = unit.root;
+    let func_line_base = unit.func_line_base;
+    compile_hir_subroot(unit, root, func_line_base, func_id)
+}
+
+/// Compiles a statement subtree `root` inside `unit` into a [`BytecodeChunk`] without cloning
+/// `unit`.
+///
+/// When `root == unit.root`, runs full [`verify_hir`]; for sub-statements extracted from an
+/// already-verified enclosing unit (named/anonymous functions), validates `root` bounds in O(1).
+///
+/// # Errors
+///
+/// Returns [`VmError::HirVerify`] if verification or root bounds checking fails.
+pub fn compile_hir_subroot(
+    unit: Arc<HirUnit>,
+    root: StmtId,
+    func_line_base: Option<u32>,
+    func_id: Option<u64>,
+) -> Result<Arc<BytecodeChunk>, VmError> {
+    let is_full_unit = root == unit.root;
+    if is_full_unit {
+        verify_hir(&unit)?;
+    } else if (root.0 as usize) >= unit.stmts.len() {
+        return Err(VmError::HirVerify(osh_hir::HirVerifyError::InvalidRoot {
+            root,
+            stmt_count: unit.stmts.len(),
+        }));
+    }
     let has_lines = unit.source_line_base > 0;
+    let init_cap = if is_full_unit {
+        unit.stmts.len().saturating_mul(2).max(8)
+    } else {
+        16
+    };
     let mut compiler = Compiler {
         unit: &unit,
-        ops: Vec::with_capacity(unit.stmts.len().saturating_mul(2).max(8)),
+        func_line_base,
+        ops: Vec::with_capacity(init_cap),
         pc_lines: if has_lines {
-            Vec::with_capacity(unit.stmts.len().saturating_mul(2).max(8))
+            Vec::with_capacity(init_cap)
         } else {
             Vec::new()
         },
@@ -238,7 +272,6 @@ pub fn compile_hir_with_id(
         loop_meta: Vec::new(),
         loop_count: 0,
     };
-    let root = unit.root;
     // Unwrap a function definition's outer `{ ... }` block so DEBUG traps fire per statement
     // inside the function body rather than once on the function wrapper block.
     if func_id.is_some()
@@ -287,6 +320,7 @@ pub fn compile_hir_with_id(
 
 pub(super) struct Compiler<'a> {
     pub(super) unit: &'a HirUnit,
+    pub(super) func_line_base: Option<u32>,
     pub(super) ops: Vec<Op>,
     pub(super) pc_lines: Vec<u32>,
     pub(super) debug_hooks: Vec<DebugHook>,
@@ -326,7 +360,7 @@ impl Compiler<'_> {
                 self.line_scan_file_line
             }
         };
-        Some(match self.unit.func_line_base {
+        Some(match self.func_line_base {
             Some(base) => file_line.saturating_sub(base),
             None => file_line,
         })

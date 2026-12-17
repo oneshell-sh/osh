@@ -114,17 +114,13 @@ impl ShellVm {
                 match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
                     SimpleOutcome::Done(_st) => check_err_action(state, world, host),
                     SimpleOutcome::PushFunctionCall {
-                        func_id,
-                        func_name,
-                        func_dialect,
-                        func_traced,
-                        func_trace_local,
-                        sticky_emulation,
-                        hir,
+                        entry,
                         args,
                         saved_redirs,
                         has_temp_env,
                     } => {
+                        let func_name = entry.name;
+                        let func_dialect = entry.dialect;
                         let depth = frames.iter().filter(|f| f.is_function).count();
                         let max_depth = effective_funcnest(state);
                         if depth >= max_depth {
@@ -148,15 +144,15 @@ impl ShellVm {
                             state.last_status = ExitStatus::FAILURE;
                             return Ok(ControlFlow::Normal);
                         }
-                        let fn_chunk = self.get_or_compile_function(func_id, &hir)?;
-                        if is_empty_stmt(&hir, hir.root) {
+                        let fn_chunk = self.get_or_compile_function(&entry)?;
+                        if is_empty_stmt(&entry.hir, entry.root) {
                             state.last_status = ExitStatus::SUCCESS;
                         }
                         let prev_xtrace = state.hot_opt(osh_state::HotOptions::XTRACE);
                         let prev_local = state.xtrace_local;
-                        let saved_xtrace = if func_traced {
+                        let saved_xtrace = if entry.traced {
                             let _ = state.set_zsh_option("xtrace", true);
-                            state.xtrace_local = func_trace_local;
+                            state.xtrace_local = entry.trace_local;
                             Some((prev_xtrace, prev_local))
                         } else if prev_local {
                             let _ = state.set_zsh_option("xtrace", false);
@@ -181,7 +177,7 @@ impl ShellVm {
                         let saved_sticky = crate::vm::sticky::apply_func_emulation(
                             state,
                             func_dialect,
-                            sticky_emulation.as_deref(),
+                            entry.sticky_emulation.as_deref(),
                         );
                         if func_dialect == DialectId::Zsh
                             && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
@@ -193,10 +189,9 @@ impl ShellVm {
                             );
                         }
                         let prev_lineno = state.current_lineno;
-                        let saved_source_file = state
-                            .functions
-                            .get(func_name)
-                            .and_then(|e| e.source_file.clone())
+                        let saved_source_file = entry
+                            .source_file
+                            .clone()
                             .map(|sf| state.current_source_file.replace(sf));
                         let mut call_frame =
                             CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);

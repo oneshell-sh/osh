@@ -510,7 +510,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let kname = ctx.state.interner.try_resolve(k)?;
                     let body = SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
                         &entry.hir,
-                        entry.hir.root,
+                        entry.root,
                         &ctx.state.interner,
                         b"\t",
                     ));
@@ -661,7 +661,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if let Some(entry) = ctx.state.functions.get(s) {
                     Some(SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
                         &entry.hir,
-                        entry.hir.root,
+                        entry.root,
                         &ctx.state.interner,
                         b"\t",
                     )))

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::zsh_ext::ModuleFeatureKind;
-use osh_state::{ScopeFrame, ScopeKind, StickyEmulation, TrapAction, TrapTrigger, Value};
+use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec};
 
 use crate::error::VmError;
@@ -26,13 +26,7 @@ use crate::vm::sticky::parse_emulate_c_sticky;
 pub(crate) enum SimpleOutcome {
     Done(ExitStatus),
     PushFunctionCall {
-        func_id: u64,
-        func_name: osh_core::Symbol,
-        func_dialect: DialectId,
-        func_traced: bool,
-        func_trace_local: bool,
-        sticky_emulation: Option<Box<StickyEmulation>>,
-        hir: Arc<HirUnit>,
+        entry: Arc<osh_state::FunctionEntry>,
         args: Vec<SmallBytes>,
         saved_redirs: SavedFdFrame,
         has_temp_env: bool,
@@ -51,26 +45,14 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let psubs = ctx.vm.pop_proc_sub_scope();
     match res {
         Ok(SimpleOutcome::PushFunctionCall {
-            func_id,
-            func_name,
-            func_dialect,
-            func_traced,
-            func_trace_local,
-            sticky_emulation,
-            hir,
+            entry,
             args,
             mut saved_redirs,
             has_temp_env,
         }) => {
             saved_redirs.extend_proc_subs(psubs);
             Ok(SimpleOutcome::PushFunctionCall {
-                func_id,
-                func_name,
-                func_dialect,
-                func_traced,
-                func_trace_local,
-                sticky_emulation,
-                hir,
+                entry,
                 args,
                 saved_redirs,
                 has_temp_env,
@@ -201,24 +183,13 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
         && (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
             || argv[0].as_bytes() == b"times");
-    let mut func_target = if is_posix_special {
+    let mut func_target: Option<osh_core::Symbol> = if is_posix_special {
         None
     } else {
         ctx.state
             .interner
             .lookup(argv[0].as_bytes())
-            .and_then(|sym| ctx.state.functions.get(sym))
-            .map(|e| {
-                (
-                    e.id,
-                    e.name,
-                    e.dialect,
-                    e.traced,
-                    e.trace_local,
-                    e.sticky_emulation.clone(),
-                    Arc::clone(&e.hir),
-                )
-            })
+            .filter(|sym| ctx.state.functions.contains(*sym))
     };
 
     // 2b. Lazy `$fpath` autoload dispatch (`autoload -Uz`).
@@ -230,15 +201,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let cmd_name = argv[0].clone();
         match load_autoloaded_function(ctx, sym, cmd_name.as_bytes(), &spec)? {
             AutoloadOutcome::Loaded(entry) => {
-                func_target = Some((
-                    entry.id,
-                    entry.name,
-                    entry.dialect,
-                    entry.traced,
-                    entry.trace_local,
-                    entry.sticky_emulation.clone(),
-                    Arc::clone(&entry.hir),
-                ));
+                func_target = Some(entry.name);
             }
             AutoloadOutcome::Returned(st) => {
                 ctx.state.last_status = st;
@@ -276,16 +239,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
-    if let Some((
-        func_id,
-        func_name,
-        func_dialect,
-        func_traced,
-        func_trace_local,
-        sticky_emulation,
-        hir,
-    )) = func_target
-    {
+    if let Some(func_sym) = func_target {
         let has_temp_env = !cmd.assigns.is_empty();
         if has_temp_env {
             ctx.state
@@ -306,20 +260,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
         }
-        let _ = ctx.state.functions_mut().record_call(func_name);
-        argv.remove(0);
-        return Ok(SimpleOutcome::PushFunctionCall {
-            func_id,
-            func_name,
-            func_dialect,
-            func_traced,
-            func_trace_local,
-            sticky_emulation,
-            hir,
-            args: argv,
-            saved_redirs,
-            has_temp_env,
-        });
+        let _ = ctx.state.functions_mut().record_call(func_sym);
+        if let Some(entry) = ctx.state.functions.get(func_sym).cloned() {
+            argv.remove(0);
+            return Ok(SimpleOutcome::PushFunctionCall {
+                entry,
+                args: argv,
+                saved_redirs,
+                has_temp_env,
+            });
+        }
     }
 
     // 5. Module builtin autoload check & builtin dispatch.

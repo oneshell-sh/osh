@@ -26,7 +26,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
-use crate::bytecode::{BytecodeChunk, compile_hir, compile_hir_with_id};
+use crate::bytecode::{BytecodeChunk, compile_hir};
 use crate::error::{ControlFlow, VmError};
 use crate::osr::OsrCacheEntry;
 use crate::redir::SavedFdFrame;
@@ -476,9 +476,9 @@ impl ShellVm {
 
     pub(super) fn get_or_compile_function(
         &mut self,
-        func_id: u64,
-        hir: &Arc<HirUnit>,
+        entry: &osh_state::FunctionEntry,
     ) -> Result<Arc<BytecodeChunk>, VmError> {
+        let func_id = entry.id;
         if let Some((cached_id, ref chunk)) = self.last_func_chunk
             && cached_id == func_id
         {
@@ -488,7 +488,12 @@ impl ShellVm {
             self.last_func_chunk = Some((func_id, Arc::clone(chunk)));
             return Ok(Arc::clone(chunk));
         }
-        let compiled = compile_hir_with_id(Arc::clone(hir), Some(func_id))?;
+        let compiled = crate::bytecode::compile_hir_subroot(
+            Arc::clone(&entry.hir),
+            entry.root,
+            entry.func_line_base,
+            Some(func_id),
+        )?;
         self.chunk_cache.insert(func_id, Arc::clone(&compiled));
         self.last_func_chunk = Some((func_id, Arc::clone(&compiled)));
         Ok(compiled)

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
-use osh_hir::HirUnit;
+use osh_hir::{HirUnit, StmtId};
 use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
@@ -218,6 +218,11 @@ pub struct FunctionEntry {
     pub name: Symbol,
     pub dialect: DialectId,
     pub hir: Arc<HirUnit>,
+    /// Root statement inside `hir` representing this function's body (allows O(1) `Arc::clone`
+    /// sharing of the enclosing script's [`HirUnit`] with zero deep-cloning).
+    pub root: StmtId,
+    /// Optional 1-based function header line in `hir.source` for function-relative `LINENO`.
+    pub func_line_base: Option<u32>,
     pub mir: Option<Arc<MirFunction>>,
     pub call_count: u32,
     pub defined_at: Span,
@@ -255,12 +260,43 @@ impl FuncTable {
         defined_at: Span,
         source_text: Option<Arc<str>>,
     ) -> Arc<FunctionEntry> {
+        let root = hir.root;
+        let func_line_base = hir.func_line_base;
+        self.define_with_root(
+            name,
+            dialect,
+            hir,
+            root,
+            func_line_base,
+            defined_at,
+            source_text,
+        )
+    }
+
+    /// Defines or redefines a shell function sharing `hir` at an explicit body `root` statement
+    /// and header `func_line_base` (O(1) `Arc::clone`, zero [`HirUnit`] deep-cloning).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "function registration carries shared HIR, body root, line base, span, and source text"
+    )]
+    pub fn define_with_root(
+        &mut self,
+        name: Symbol,
+        dialect: DialectId,
+        hir: Arc<HirUnit>,
+        root: StmtId,
+        func_line_base: Option<u32>,
+        defined_at: Span,
+        source_text: Option<Arc<str>>,
+    ) -> Arc<FunctionEntry> {
         self.next_id = self.next_id.checked_add(1).expect("function id overflow");
         let entry = Arc::new(FunctionEntry {
             id: self.next_id,
             name,
             dialect,
             hir,
+            root,
+            func_line_base,
             mir: None,
             call_count: 0,
             defined_at,

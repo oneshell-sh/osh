@@ -8,14 +8,14 @@ use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
 use smallvec::SmallVec;
 
-use crate::bytecode::compile_hir;
+use crate::bytecode::compile_hir_subroot;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
 use crate::vm::exec::resolve_command_path;
-use crate::vm::pipeline::{sub_unit_for_stmt, wait_for_exit_status};
+use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
@@ -544,11 +544,8 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     };
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
-    let mut fn_unit = (**unit).clone();
-    fn_unit.dialect = dialect;
-    fn_unit.func_line_base = unit.file_line_at_offset(span.start);
-    fn_unit.set_root(*body);
-    let fn_hir = Arc::new(fn_unit);
+    let body_root = *body;
+    let func_line_base = unit.file_line_at_offset(span.start);
 
     let mut expanded_names = Vec::with_capacity(names.len());
     {
@@ -582,7 +579,9 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 id: entry_id,
                 name: sym,
                 dialect,
-                hir: Arc::clone(&fn_hir),
+                hir: Arc::clone(unit),
+                root: body_root,
+                func_line_base,
                 mir: None,
                 call_count: 0,
                 defined_at: *span,
@@ -610,10 +609,12 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )
             })
             .map(|e| (e.traced, e.trace_local));
-        let _ = state.functions_mut().define(
+        let _ = state.functions_mut().define_with_root(
             sym,
             dialect,
-            Arc::clone(&fn_hir),
+            Arc::clone(unit),
+            body_root,
+            func_line_base,
             *span,
             source_text.clone(),
         );
@@ -695,8 +696,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         None
     };
-    let anon_unit = sub_unit_for_stmt(unit, *body);
-    let anon_chunk = compile_hir(anon_unit)?;
+    let anon_chunk = compile_hir_subroot(Arc::clone(unit), *body, None, None)?;
     let caller_label = crate::vm::sticky::current_caller_label(state);
     let call_line = state.current_lineno;
     let anon_last_arg = expanded_args.last().cloned().unwrap_or_default();
