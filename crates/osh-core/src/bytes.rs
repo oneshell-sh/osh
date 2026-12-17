@@ -10,10 +10,14 @@ pub use crate::nul_free::{NulByteError, NulFreeBytes};
 /// Maximum byte length stored inline on the stack inside [`SmallBytes`].
 pub const SMALL_BYTES_INLINE_CAP: usize = 22;
 
+/// Maximum `start` or `len` packed inline inside [`Repr::Slice`] (28 bits = 256 MiB - 1).
+const PACKED_SLICE_LIMIT: usize = (1 << 28) - 1;
+const PACKED_SLICE_MASK: u32 = (1 << 28) - 1;
+
 const _: () = assert!(std::mem::size_of::<SmallBytes>() == 24);
 
 /// 24-byte binary-safe byte string: inline up to 22 bytes, or O(1) copy-on-write
-/// slice over a shared heap buffer (`Arc<Box<[u8]>>`).
+/// view over a single-allocation shared heap buffer (`Arc<[u8]>`).
 ///
 /// Preserves embedded NUL bytes and arbitrary non-UTF-8 byte sequences for Zsh
 /// scalars and Unix filenames.
@@ -36,16 +40,49 @@ const _: () = assert!(std::mem::size_of::<SmallBytes>() == 24);
 pub struct SmallBytes(Repr);
 
 #[derive(Clone)]
+struct SliceBacking {
+    arc: Arc<[u8]>,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone)]
 enum Repr {
     Inline {
         len: u8,
         buf: [u8; SMALL_BYTES_INLINE_CAP],
     },
+    Heap(Arc<[u8]>),
     Slice {
-        arc: Arc<Box<[u8]>>,
-        start: u32,
-        len: u32,
+        arc: Arc<[u8]>,
+        /// Low 28 bits store `len`; high 4 bits store `start[24..28]`.
+        len_packed: u32,
+        /// Low 16 bits of `start`.
+        start_lo: u16,
+        /// Bits `16..24` of `start`.
+        start_mid: u8,
     },
+    HugeSlice(Arc<SliceBacking>),
+}
+
+#[inline]
+const fn pack_slice_fields(start: usize, len: usize) -> (u32, u16, u8) {
+    let s = start as u32;
+    let l = len as u32;
+    (l | ((s >> 24) << 28), s as u16, (s >> 16) as u8)
+}
+
+#[inline]
+const fn unpack_slice_len(len_packed: u32) -> usize {
+    (len_packed & PACKED_SLICE_MASK) as usize
+}
+
+#[inline]
+const fn unpack_slice_start(len_packed: u32, start_lo: u16, start_mid: u8) -> usize {
+    let hi = (len_packed >> 28) << 24;
+    let mid = (start_mid as u32) << 16;
+    let lo = start_lo as u32;
+    (hi | mid | lo) as usize
 }
 
 impl SmallBytes {
@@ -72,13 +109,38 @@ impl SmallBytes {
                 buf,
             })
         } else {
-            let len = u32::try_from(bytes.len()).expect("SmallBytes length exceeds u32::MAX");
-            let boxed: Box<[u8]> = bytes.into();
+            Self(Repr::Heap(Arc::from(bytes)))
+        }
+    }
+
+    #[inline]
+    fn from_arc_slice(arc: Arc<[u8]>, start: usize, len: usize) -> Self {
+        if start == 0 && len == arc.len() {
+            Self(Repr::Heap(arc))
+        } else if start <= PACKED_SLICE_LIMIT && len <= PACKED_SLICE_LIMIT {
+            let (len_packed, start_lo, start_mid) = pack_slice_fields(start, len);
             Self(Repr::Slice {
-                arc: Arc::new(boxed),
-                start: 0,
-                len,
+                arc,
+                len_packed,
+                start_lo,
+                start_mid,
             })
+        } else {
+            Self::huge_slice(arc, start, len)
+        }
+    }
+
+    #[cold]
+    fn huge_slice(arc: Arc<[u8]>, start: usize, len: usize) -> Self {
+        Self(Repr::HugeSlice(Arc::new(SliceBacking { arc, start, len })))
+    }
+
+    #[inline]
+    fn backing_arc(&self) -> Option<&Arc<[u8]>> {
+        match &self.0 {
+            Repr::Inline { .. } => None,
+            Repr::Heap(arc) | Repr::Slice { arc, .. } => Some(arc),
+            Repr::HugeSlice(inner) => Some(&inner.arc),
         }
     }
 
@@ -88,10 +150,18 @@ impl SmallBytes {
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
             Repr::Inline { len, buf } => &buf[..usize::from(*len)],
-            Repr::Slice { arc, start, len } => {
-                let s = *start as usize;
-                &arc[s..s + *len as usize]
+            Repr::Heap(arc) => arc,
+            Repr::Slice {
+                arc,
+                len_packed,
+                start_lo,
+                start_mid,
+            } => {
+                let start = unpack_slice_start(*len_packed, *start_lo, *start_mid);
+                let len = unpack_slice_len(*len_packed);
+                &arc[start..start + len]
             }
+            Repr::HugeSlice(inner) => &inner.arc[inner.start..inner.start + inner.len],
         }
     }
 
@@ -101,7 +171,9 @@ impl SmallBytes {
     pub fn len(&self) -> usize {
         match &self.0 {
             Repr::Inline { len, .. } => usize::from(*len),
-            Repr::Slice { len, .. } => *len as usize,
+            Repr::Heap(arc) => arc.len(),
+            Repr::Slice { len_packed, .. } => unpack_slice_len(*len_packed),
+            Repr::HugeSlice(inner) => inner.len,
         }
     }
 
@@ -119,12 +191,12 @@ impl SmallBytes {
         matches!(self.0, Repr::Inline { .. })
     }
 
-    /// Returns `true` when both values are heap slices backed by the same `Arc` allocation.
+    /// Returns `true` when both values are heap-backed and share the same `Arc` allocation.
     #[inline]
     #[must_use]
     pub fn shares_backing(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Repr::Slice { arc: a, .. }, Repr::Slice { arc: b, .. }) => Arc::ptr_eq(a, b),
+        match (self.backing_arc(), other.backing_arc()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -164,13 +236,19 @@ impl SmallBytes {
                     buf: out,
                 })
             }
+            Repr::Heap(arc) => Self::from_arc_slice(Arc::clone(arc), start, new_len),
             Repr::Slice {
-                arc, start: base, ..
-            } => Self(Repr::Slice {
-                arc: Arc::clone(arc),
-                start: *base + start as u32,
-                len: new_len as u32,
-            }),
+                arc,
+                len_packed,
+                start_lo,
+                start_mid,
+            } => {
+                let base = unpack_slice_start(*len_packed, *start_lo, *start_mid);
+                Self::from_arc_slice(Arc::clone(arc), base + start, new_len)
+            }
+            Repr::HugeSlice(inner) => {
+                Self::from_arc_slice(Arc::clone(&inner.arc), inner.start + start, new_len)
+            }
         })
     }
 
@@ -195,6 +273,9 @@ impl SmallBytes {
             return None;
         }
         let n = prefix.len();
+        if n == 0 {
+            return Some(self.clone());
+        }
         Some(match &self.0 {
             Repr::Inline { len, buf } => {
                 let orig_len = usize::from(*len);
@@ -206,11 +287,20 @@ impl SmallBytes {
                     buf: out,
                 })
             }
-            Repr::Slice { arc, start, len } => Self(Repr::Slice {
-                arc: Arc::clone(arc),
-                start: *start + n as u32,
-                len: *len - n as u32,
-            }),
+            Repr::Heap(arc) => Self::from_arc_slice(Arc::clone(arc), n, arc.len() - n),
+            Repr::Slice {
+                arc,
+                len_packed,
+                start_lo,
+                start_mid,
+            } => {
+                let base = unpack_slice_start(*len_packed, *start_lo, *start_mid);
+                let cur_len = unpack_slice_len(*len_packed);
+                Self::from_arc_slice(Arc::clone(arc), base + n, cur_len - n)
+            }
+            Repr::HugeSlice(inner) => {
+                Self::from_arc_slice(Arc::clone(&inner.arc), inner.start + n, inner.len - n)
+            }
         })
     }
 
@@ -224,6 +314,9 @@ impl SmallBytes {
             return None;
         }
         let n = suffix.len();
+        if n == 0 {
+            return Some(self.clone());
+        }
         Some(match &self.0 {
             Repr::Inline { len, buf } => {
                 let new_len = usize::from(*len) - n;
@@ -234,11 +327,20 @@ impl SmallBytes {
                     buf: out,
                 })
             }
-            Repr::Slice { arc, start, len } => Self(Repr::Slice {
-                arc: Arc::clone(arc),
-                start: *start,
-                len: *len - n as u32,
-            }),
+            Repr::Heap(arc) => Self::from_arc_slice(Arc::clone(arc), 0, arc.len() - n),
+            Repr::Slice {
+                arc,
+                len_packed,
+                start_lo,
+                start_mid,
+            } => {
+                let base = unpack_slice_start(*len_packed, *start_lo, *start_mid);
+                let cur_len = unpack_slice_len(*len_packed);
+                Self::from_arc_slice(Arc::clone(arc), base, cur_len - n)
+            }
+            Repr::HugeSlice(inner) => {
+                Self::from_arc_slice(Arc::clone(&inner.arc), inner.start, inner.len - n)
+            }
         })
     }
 }
@@ -358,12 +460,7 @@ impl From<Vec<u8>> for SmallBytes {
         if vec.len() <= SMALL_BYTES_INLINE_CAP {
             Self::from_slice(&vec)
         } else {
-            let len = u32::try_from(vec.len()).expect("SmallBytes length exceeds u32::MAX");
-            Self(Repr::Slice {
-                arc: Arc::new(vec.into_boxed_slice()),
-                start: 0,
-                len,
-            })
+            Self(Repr::Heap(Arc::from(vec)))
         }
     }
 }
@@ -380,12 +477,7 @@ impl From<Box<[u8]>> for SmallBytes {
         if boxed.len() <= SMALL_BYTES_INLINE_CAP {
             Self::from_slice(&boxed)
         } else {
-            let len = u32::try_from(boxed.len()).expect("SmallBytes length exceeds u32::MAX");
-            Self(Repr::Slice {
-                arc: Arc::new(boxed),
-                start: 0,
-                len,
-            })
+            Self(Repr::Heap(Arc::from(boxed)))
         }
     }
 }
@@ -397,22 +489,90 @@ mod tests {
     #[test]
     fn heap_strip_and_slice_keep_identical_arc_ptr() {
         let orig = SmallBytes::from("foo_middle_payload_exceeding_22_bytes_baz");
+        let full = orig.slice(..);
         let p = orig.strip_prefix_bytes(b"foo_").expect("prefix matches");
         let ps = p.strip_suffix_bytes(b"_baz").expect("suffix matches");
         let sub = ps.slice(7..14);
 
-        match (&orig.0, &p.0, &ps.0, &sub.0) {
+        match (&orig.0, &full.0, &p.0, &ps.0, &sub.0) {
             (
-                Repr::Slice { arc: a0, .. },
+                Repr::Heap(a0),
+                Repr::Heap(af),
                 Repr::Slice { arc: a1, .. },
                 Repr::Slice { arc: a2, .. },
                 Repr::Slice { arc: a3, .. },
             ) => {
+                assert!(Arc::ptr_eq(a0, af));
                 assert!(Arc::ptr_eq(a0, a1));
                 assert!(Arc::ptr_eq(a0, a2));
                 assert!(Arc::ptr_eq(a0, a3));
             }
-            _ => panic!("expected heap slice variants"),
+            _ => panic!("expected Heap for full views and Slice for subviews"),
         }
+        assert!(orig.shares_backing(&full));
+        assert!(orig.shares_backing(&p));
+        assert!(orig.shares_backing(&ps));
+        assert!(orig.shares_backing(&sub));
+        assert!(p.shares_backing(&sub));
+
+        let twin = SmallBytes::from("foo_middle_payload_exceeding_22_bytes_baz");
+        assert_eq!(orig, twin);
+        assert!(!orig.shares_backing(&twin));
+    }
+
+    #[test]
+    fn packed_slice_bit_boundaries_round_trip() {
+        let cases = [
+            (0usize, 0usize),
+            (1, 23),
+            (0xFFFF, 0xFFFF),
+            (0x1_0000, 0x1_0000),
+            (0xFF_FFFF, 0xFF_FFFF),
+            (0x100_0000, 0x100_0000),
+            (0x0ABC_DEF1, 0x0123_4567),
+            (PACKED_SLICE_LIMIT, PACKED_SLICE_LIMIT),
+            (PACKED_SLICE_LIMIT, 0),
+            (0, PACKED_SLICE_LIMIT),
+        ];
+        for (start, len) in cases {
+            let (len_packed, start_lo, start_mid) = pack_slice_fields(start, len);
+            assert_eq!(
+                unpack_slice_start(len_packed, start_lo, start_mid),
+                start,
+                "start mismatch for ({start:#x}, {len:#x})"
+            );
+            assert_eq!(
+                unpack_slice_len(len_packed),
+                len,
+                "len mismatch for ({start:#x}, {len:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn huge_slice_representation_shares_backing_and_slices() {
+        let orig = SmallBytes::from("prefix_middle_payload_exceeding_22_bytes_suffix");
+        let Repr::Heap(arc) = &orig.0 else {
+            panic!("expected Heap");
+        };
+        let huge = SmallBytes::huge_slice(Arc::clone(arc), 7, 33);
+        assert!(matches!(huge.0, Repr::HugeSlice(_)));
+        assert_eq!(huge.len(), 33);
+        assert_eq!(huge.as_bytes(), b"middle_payload_exceeding_22_bytes");
+        assert!(orig.shares_backing(&huge));
+        assert!(huge.shares_backing(&orig));
+
+        let trimmed = huge.strip_prefix_bytes(b"middle_").expect("prefix matches");
+        assert_eq!(trimmed.as_bytes(), b"payload_exceeding_22_bytes");
+        assert!(orig.shares_backing(&trimmed));
+        assert!(huge.shares_backing(&trimmed));
+
+        let no_op = huge.strip_suffix_bytes(b"").expect("empty suffix");
+        assert_eq!(no_op, huge);
+        assert!(orig.shares_backing(&no_op));
+
+        let sub = huge.slice(7..14);
+        assert_eq!(sub.as_bytes(), b"payload");
+        assert!(orig.shares_backing(&sub));
     }
 }

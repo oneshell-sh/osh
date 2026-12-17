@@ -1,17 +1,25 @@
 //! Binary encoder for [`HirUnit`] arenas with file-local symbol remapping.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use osh_core::{DialectId, Interner, SmallBytes, Span, Symbol};
 
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::HirUnit;
 
+/// Sentinel in [`Encoder::sym_direct`] marking a global symbol ID not yet assigned a local ID.
+const UNMAPPED_SYM: u32 = u32::MAX;
+
+/// Maximum global [`Symbol`] ID stored in the direct lookup table before falling back to
+/// [`Encoder::sym_overflow`] (caps direct table memory at 256 KiB).
+const DIRECT_SYM_CAP: usize = 65_536;
+
 /// Streaming binary encoder collecting a deduplicated local symbol table alongside encoded bytes.
 #[derive(Default, Debug)]
 pub struct Encoder {
     buf: Vec<u8>,
-    sym_map: HashMap<Symbol, u32>,
+    sym_direct: Vec<u32>,
+    sym_overflow: BTreeMap<Symbol, u32>,
     sym_list: Vec<Symbol>,
 }
 
@@ -21,7 +29,8 @@ impl Encoder {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(256),
-            sym_map: HashMap::new(),
+            sym_direct: Vec::new(),
+            sym_overflow: BTreeMap::new(),
             sym_list: Vec::new(),
         }
     }
@@ -117,17 +126,42 @@ impl Encoder {
 
     #[inline]
     pub fn write_sym(&mut self, sym: Symbol) {
-        let local = match self.sym_map.get(&sym) {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(self.sym_list.len())
-                    .expect("local symbol table exceeded u32::MAX");
-                self.sym_list.push(sym);
-                self.sym_map.insert(sym, id);
-                id
+        let idx = sym.0 as usize;
+        let local = if idx < DIRECT_SYM_CAP {
+            if let Some(&id) = self.sym_direct.get(idx) {
+                if id != UNMAPPED_SYM {
+                    id
+                } else {
+                    let id = alloc_local_sym(&mut self.sym_list, sym);
+                    self.sym_direct[idx] = id;
+                    id
+                }
+            } else {
+                self.insert_direct_sym(idx, sym)
             }
+        } else {
+            self.write_overflow_sym(sym)
         };
         self.write_var_u32(local);
+    }
+
+    #[cold]
+    fn insert_direct_sym(&mut self, idx: usize, sym: Symbol) -> u32 {
+        self.sym_direct.resize(idx + 1, UNMAPPED_SYM);
+        let id = alloc_local_sym(&mut self.sym_list, sym);
+        self.sym_direct[idx] = id;
+        id
+    }
+
+    #[cold]
+    fn write_overflow_sym(&mut self, sym: Symbol) -> u32 {
+        if let Some(&id) = self.sym_overflow.get(&sym) {
+            id
+        } else {
+            let id = alloc_local_sym(&mut self.sym_list, sym);
+            self.sym_overflow.insert(sym, id);
+            id
+        }
     }
 
     #[inline]
@@ -294,10 +328,58 @@ impl Encoder {
 }
 
 #[inline]
+fn alloc_local_sym(sym_list: &mut Vec<Symbol>, sym: Symbol) -> u32 {
+    let id = u32::try_from(sym_list.len())
+        .ok()
+        .filter(|&n| n != UNMAPPED_SYM)
+        .expect("local symbol table exceeded u32::MAX - 1");
+    sym_list.push(sym);
+    id
+}
+
+#[inline]
 fn write_var_usize_to(buf: &mut Vec<u8>, mut v: usize) {
     while v >= 0x80 {
         buf.push((v as u8 & 0x7f) | 0x80);
         v >>= 7;
     }
     buf.push(v as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_sym_deduplicates_dense_and_sparse_ids() {
+        let mut enc = Encoder::new();
+        let seq = [
+            Symbol(5),
+            Symbol(0),
+            Symbol(5),
+            Symbol(DIRECT_SYM_CAP as u32 - 1),
+            Symbol(DIRECT_SYM_CAP as u32),
+            Symbol(u32::MAX),
+            Symbol(0),
+            Symbol(DIRECT_SYM_CAP as u32),
+            Symbol(u32::MAX),
+            Symbol(DIRECT_SYM_CAP as u32 - 1),
+        ];
+        for sym in seq {
+            enc.write_sym(sym);
+        }
+
+        assert_eq!(
+            enc.sym_list,
+            vec![
+                Symbol(5),
+                Symbol(0),
+                Symbol(DIRECT_SYM_CAP as u32 - 1),
+                Symbol(DIRECT_SYM_CAP as u32),
+                Symbol(u32::MAX),
+            ]
+        );
+        assert_eq!(enc.sym_direct.len(), DIRECT_SYM_CAP);
+        assert_eq!(enc.buf, vec![0, 1, 0, 2, 3, 4, 1, 3, 4, 2]);
+    }
 }
