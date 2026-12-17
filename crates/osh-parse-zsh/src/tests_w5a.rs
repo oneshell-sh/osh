@@ -2,8 +2,9 @@ use osh_core::{AliasMode, Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::{AliasLookup, SyntaxView};
 use osh_hir::zsh_text::{format_zsh_func_body, format_zsh_stmt_with_indent};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, CondExpr, HirUnit, ParamOp, SimpleCmd, Stmt, Subscript, TildePrefix,
-    WordPart, ZshModifier, ZshParamFlag, verify_hir,
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, BraceExpr, CmdSubstMode, CondExpr,
+    HereDocBody, HirUnit, ListOp, ParamOp, RedirKind, SimpleCmd, Stmt, Subscript, TildePrefix,
+    WordId, WordPart, ZshModifier, ZshParamFlag, verify_hir,
 };
 
 use crate::parse_zsh_all;
@@ -354,5 +355,388 @@ fn canonical_zsh_text_formatting_matches_zsh_text_c() {
         String::from_utf8(format_zsh_stmt_with_indent(&u, u.root, &interner, b"  ", 0))
             .expect("utf8"),
         "print a b"
+    );
+}
+
+fn word_single_literal(unit: &HirUnit, wid: WordId) -> &[u8] {
+    let (word, _) = unit.word(wid).expect("word exists");
+    assert_eq!(word.parts.len(), 1, "expected single-part literal word");
+    match &word.parts[0] {
+        WordPart::Literal { bytes, .. } => bytes.as_bytes(),
+        other => panic!("expected Literal word part, got {other:?}"),
+    }
+}
+
+fn item_word(item: &ArrayInitItem) -> WordId {
+    match *item {
+        ArrayInitItem::Value(wid) => wid,
+        ArrayInitItem::Keyed { .. } => panic!("expected Value array item, got Keyed"),
+    }
+}
+
+fn root_array_items(unit: &HirUnit) -> &[ArrayInitItem] {
+    let Some((Stmt::Simple(SimpleCmd { assigns, .. }), _)) = unit.stmt(unit.root) else {
+        panic!("expected root SimpleCmd");
+    };
+    assert_eq!(assigns.len(), 1);
+    let AssignRhs::Array(items) = &assigns[0].rhs else {
+        panic!("expected Array assignment RHS");
+    };
+    items.as_slice()
+}
+
+#[test]
+fn array_literal_parses_brace_ranges_and_alternations() {
+    let opts = SyntaxOptions::default();
+
+    let (u1, _) = parse_with_opts(b"args=({1..2000})", &opts);
+    let items1 = root_array_items(&u1);
+    assert_eq!(items1.len(), 1);
+    let (w, _) = u1.word(item_word(&items1[0])).expect("word");
+    assert_eq!(
+        w.parts.as_slice(),
+        &[WordPart::Brace(BraceExpr::IntSeq {
+            start: 1,
+            end: 2000,
+            step: None,
+            pad_width: 0,
+        })]
+    );
+
+    let (u2, _) = parse_with_opts(b"a=({a,b} {1..3})", &opts);
+    let items2 = root_array_items(&u2);
+    assert_eq!(items2.len(), 2);
+    let (w_alt, _) = u2.word(item_word(&items2[0])).expect("alt word");
+    assert_eq!(w_alt.parts.len(), 1);
+    let WordPart::Brace(BraceExpr::Alternation(alts)) = &w_alt.parts[0] else {
+        panic!("expected BraceExpr::Alternation, got {:?}", w_alt.parts[0]);
+    };
+    assert_eq!(alts.len(), 2);
+    assert_eq!(word_single_literal(&u2, alts[0]), b"a");
+    assert_eq!(word_single_literal(&u2, alts[1]), b"b");
+
+    let (w_seq, _) = u2.word(item_word(&items2[1])).expect("seq word");
+    assert_eq!(
+        w_seq.parts.as_slice(),
+        &[WordPart::Brace(BraceExpr::IntSeq {
+            start: 1,
+            end: 3,
+            step: None,
+            pad_width: 0,
+        })]
+    );
+}
+
+#[test]
+fn array_literal_normal_vs_global_alias_expansion() {
+    let aliases = MapAliases {
+        normal: &[(b"foo", b"NORMAL_FOO"), (b"baz", b"NORM_BAZ")],
+        global: &[(b"bar", b"GLOBAL_BAR"), (b"baz", b"GLOB_BAZ")],
+    };
+
+    // With global aliases enabled (Zsh default when `alias -g` exists):
+    // - normal-only `foo` must NOT expand inside `a=(...)`
+    // - global-only `bar` DOES expand
+    // - same-name `baz` expands via the global alias (never the normal alias)
+    let global_opts = SyntaxOptions {
+        alias_mode: AliasMode::GlobalAndSuffix,
+        ..SyntaxOptions::default()
+    };
+    let view = SyntaxView::new(&global_opts, &aliases);
+    for src in [
+        b"a=(foo bar baz)".as_slice(),
+        b"a=(\n  foo\n  bar\n  baz\n)",
+    ] {
+        let mut interner = Interner::new();
+        let units = parse_zsh_all(src, SourceId(0), &view, &mut interner).expect("parse ok");
+        assert_eq!(units.len(), 1);
+        assert_eq!(verify_hir(&units[0]), Ok(()));
+        let items = root_array_items(&units[0]);
+        assert_eq!(items.len(), 3);
+        let lits: Vec<&[u8]> = items
+            .iter()
+            .map(|item| match *item {
+                ArrayInitItem::Value(w) => word_single_literal(&units[0], w),
+                ArrayInitItem::Keyed { .. } => panic!("unexpected keyed item"),
+            })
+            .collect();
+        assert_eq!(lits, vec![b"foo".as_slice(), b"GLOBAL_BAR", b"GLOB_BAZ"]);
+    }
+
+    // With command-position aliases only, neither normal nor global aliases expand inside arrays.
+    let cmd_only_opts = SyntaxOptions {
+        alias_mode: AliasMode::CommandPosition,
+        ..SyntaxOptions::default()
+    };
+    let view_cmd = SyntaxView::new(&cmd_only_opts, &aliases);
+    let mut interner = Interner::new();
+    let units =
+        parse_zsh_all(b"a=(foo bar baz)", SourceId(0), &view_cmd, &mut interner).expect("parse ok");
+    assert_eq!(units.len(), 1);
+    assert_eq!(verify_hir(&units[0]), Ok(()));
+    let items = root_array_items(&units[0]);
+    let lits: Vec<&[u8]> = items
+        .iter()
+        .map(|item| match *item {
+            ArrayInitItem::Value(w) => word_single_literal(&units[0], w),
+            ArrayInitItem::Keyed { .. } => panic!("unexpected keyed item"),
+        })
+        .collect();
+    assert_eq!(lits, vec![b"foo".as_slice(), b"bar", b"baz"]);
+}
+
+#[test]
+fn array_literal_multiline_blank_lines_comments_and_semicolons() {
+    let opts = SyntaxOptions {
+        interactive_comments: true,
+        ..SyntaxOptions::default()
+    };
+    let src = b"a=(\n  # leading comment\n\n  alpha ; beta ;\n  # mid comment\n\n  {1..3}\n  gamma ; ; \n)\n";
+    let (unit, _) = parse_with_opts(src, &opts);
+    let items = root_array_items(&unit);
+    assert_eq!(items.len(), 4);
+    assert_eq!(word_single_literal(&unit, item_word(&items[0])), b"alpha");
+    assert_eq!(word_single_literal(&unit, item_word(&items[1])), b"beta");
+    assert_eq!(
+        unit.word(item_word(&items[2]))
+            .expect("w2")
+            .0
+            .parts
+            .as_slice(),
+        &[WordPart::Brace(BraceExpr::IntSeq {
+            start: 1,
+            end: 3,
+            step: None,
+            pad_width: 0,
+        })]
+    );
+    assert_eq!(word_single_literal(&unit, item_word(&items[3])), b"gamma");
+}
+
+#[test]
+fn array_literal_typeset_indexed_and_assoc_keyed() {
+    let opts = SyntaxOptions::default();
+
+    // `typeset -a` indexed array literal with brace sequence.
+    let (u_arr, interner_a) = parse_with_opts(b"typeset -a arr=(x {1..2})", &opts);
+    let Some((Stmt::Simple(SimpleCmd { assigns, args, .. }), _)) = u_arr.stmt(u_arr.root) else {
+        panic!("expected SimpleCmd for typeset -a");
+    };
+    assert!(args.is_empty());
+    assert_eq!(assigns.len(), 1);
+    assert_eq!(assigns[0].scope, AssignScope::Local);
+    assert!(matches!(
+        assigns[0].target,
+        AssignTarget::Var(sym) if interner_a.try_resolve(sym) == Some(b"arr".as_slice())
+    ));
+    let AssignRhs::Array(arr_items) = &assigns[0].rhs else {
+        panic!("expected Array RHS");
+    };
+    assert_eq!(arr_items.len(), 2);
+    assert_eq!(word_single_literal(&u_arr, item_word(&arr_items[0])), b"x");
+    assert_eq!(
+        u_arr
+            .word(item_word(&arr_items[1]))
+            .expect("ab")
+            .0
+            .parts
+            .as_slice(),
+        &[WordPart::Brace(BraceExpr::IntSeq {
+            start: 1,
+            end: 2,
+            step: None,
+            pad_width: 0,
+        })]
+    );
+
+    // `typeset -A` predeclares associative `m`, then assigns keyed & keyed-append items.
+    let (u_assoc, interner_m) = parse_with_opts(b"typeset -A m=(\n  [k]=v\n  [k2]+=v2\n)", &opts);
+    let Some((
+        Stmt::List {
+            first: decl_id,
+            op: ListOp::And,
+            second: assign_id,
+        },
+        _,
+    )) = u_assoc.stmt(u_assoc.root)
+    else {
+        panic!("expected predeclare List::And for typeset -A");
+    };
+    let Some((Stmt::Simple(decl_cmd), _)) = u_assoc.stmt(*decl_id) else {
+        panic!("expected SimpleCmd predeclare");
+    };
+    let decl_words: Vec<&[u8]> = decl_cmd
+        .args
+        .iter()
+        .map(|&w| word_single_literal(&u_assoc, w))
+        .collect();
+    assert_eq!(decl_words, vec![b"typeset".as_slice(), b"-A", b"m"]);
+    let Some((Stmt::Simple(SimpleCmd { assigns, args, .. }), _)) = u_assoc.stmt(*assign_id) else {
+        panic!("expected SimpleCmd array assign for typeset -A");
+    };
+    assert!(args.is_empty());
+    assert_eq!(assigns.len(), 1);
+    assert_eq!(assigns[0].scope, AssignScope::Default);
+    assert!(matches!(
+        assigns[0].target,
+        AssignTarget::Var(sym) if interner_m.try_resolve(sym) == Some(b"m".as_slice())
+    ));
+    let AssignRhs::Array(m_items) = &assigns[0].rhs else {
+        panic!("expected Array RHS");
+    };
+    assert_eq!(m_items.len(), 2);
+    assert!(matches!(
+        m_items[0],
+        ArrayInitItem::Keyed { key, value, append: false }
+            if word_single_literal(&u_assoc, key) == b"k"
+                && word_single_literal(&u_assoc, value) == b"v"
+    ));
+    assert!(matches!(
+        m_items[1],
+        ArrayInitItem::Keyed { key, value, append: true }
+            if word_single_literal(&u_assoc, key) == b"k2"
+                && word_single_literal(&u_assoc, value) == b"v2"
+    ));
+}
+
+#[test]
+fn array_literal_nested_parens_cmd_subst_and_heredoc() {
+    let opts = SyntaxOptions::default();
+
+    // 1. Nested parens (including `((...))` that must NOT trigger ArithCmd) and `$(...)`.
+    let (u_nested, _) =
+        parse_with_opts(b"a=((foo|bar) ((x)) $(print hi) \"$(print 'a b')\")", &opts);
+    let items = root_array_items(&u_nested);
+    assert_eq!(items.len(), 4);
+    assert!(
+        !u_nested
+            .word(item_word(&items[0]))
+            .expect("w0")
+            .0
+            .parts
+            .is_empty(),
+        "nested paren glob word must parse"
+    );
+    assert!(
+        !u_nested
+            .word(item_word(&items[1]))
+            .expect("w1")
+            .0
+            .parts
+            .is_empty(),
+        "double-paren word inside array must not be mis-lexed as ArithCmd"
+    );
+    assert!(matches!(
+        u_nested
+            .word(item_word(&items[2]))
+            .expect("w2")
+            .0
+            .parts
+            .as_slice(),
+        [WordPart::CmdSubst {
+            mode: CmdSubstMode::DollarParen,
+            ..
+        }]
+    ));
+    assert!(matches!(
+        u_nested.word(item_word(&items[3])).expect("w3").0.parts.as_slice(),
+        [WordPart::DoubleQuoted(inner)]
+            if matches!(
+                inner.as_slice(),
+                [WordPart::CmdSubst {
+                    mode: CmdSubstMode::DollarParen,
+                    ..
+                }]
+            )
+    ));
+
+    // 2. Heredoc command followed on next line by an array literal.
+    let mut interner = Interner::new();
+    let view = SyntaxView::with_options(&opts);
+    let units = parse_zsh_all(
+        b"cat <<EOF\nhello\nEOF\na=(one two)\n",
+        SourceId(0),
+        &view,
+        &mut interner,
+    )
+    .expect("heredoc + array parses");
+    assert_eq!(units.len(), 2);
+    for u in &units {
+        assert_eq!(verify_hir(u), Ok(()));
+    }
+    let Some((Stmt::Simple(cat_cmd), _)) = units[0].stmt(units[0].root) else {
+        panic!("expected SimpleCmd for cat");
+    };
+    let (redir, _) = units[0].redir(cat_cmd.redirs[0]).expect("heredoc redir");
+    assert!(matches!(
+        &redir.kind,
+        RedirKind::HereDoc {
+            delimiter,
+            body: HereDocBody::Expanded(w),
+            ..
+        } if delimiter.as_bytes() == b"EOF" && word_single_literal(&units[0], *w) == b"hello\n"
+    ));
+    let arr_after = root_array_items(&units[1]);
+    assert_eq!(arr_after.len(), 2);
+    assert_eq!(
+        word_single_literal(&units[1], item_word(&arr_after[0])),
+        b"one"
+    );
+    assert_eq!(
+        word_single_literal(&units[1], item_word(&arr_after[1])),
+        b"two"
+    );
+
+    // 3. Pending heredoc drained by `skip_newlines_raw` inside a multiline array literal.
+    let (u_inline, _) = parse_with_opts(b"cat <<EOF; a=(\nhello\nEOF\none {1..2}\n)\n", &opts);
+    let Some((
+        Stmt::List {
+            first,
+            op: ListOp::Seq,
+            second,
+        },
+        _,
+    )) = u_inline.stmt(u_inline.root)
+    else {
+        panic!("expected Seq list");
+    };
+    let Some((Stmt::Simple(first_cmd), _)) = u_inline.stmt(*first) else {
+        panic!("expected cat SimpleCmd");
+    };
+    let (r_inline, _) = u_inline
+        .redir(first_cmd.redirs[0])
+        .expect("inline heredoc redir");
+    assert!(matches!(
+        &r_inline.kind,
+        RedirKind::HereDoc {
+            delimiter,
+            body: HereDocBody::Expanded(w),
+            ..
+        } if delimiter.as_bytes() == b"EOF" && word_single_literal(&u_inline, *w) == b"hello\n"
+    ));
+    let Some((Stmt::Simple(second_cmd), _)) = u_inline.stmt(*second) else {
+        panic!("expected array SimpleCmd");
+    };
+    let AssignRhs::Array(inline_items) = &second_cmd.assigns[0].rhs else {
+        panic!("expected Array RHS");
+    };
+    assert_eq!(inline_items.len(), 2);
+    assert_eq!(
+        word_single_literal(&u_inline, item_word(&inline_items[0])),
+        b"one"
+    );
+    assert_eq!(
+        u_inline
+            .word(item_word(&inline_items[1]))
+            .expect("i1")
+            .0
+            .parts
+            .as_slice(),
+        &[WordPart::Brace(BraceExpr::IntSeq {
+            start: 1,
+            end: 2,
+            step: None,
+            pad_width: 0,
+        })]
     );
 }

@@ -425,4 +425,135 @@ mod tests {
         assert!(text.contains("assoc.set"));
         assert!(text.contains("assoc.get"));
     }
+
+    #[test]
+    fn verify_rejects_local_slot_type_mismatches() {
+        let mut interner = Interner::new();
+        let sym_i = interner.intern_str("i");
+        let sym_s = interner.intern_str("s");
+        let span = test_span();
+
+        // 1. StoreLocalInt writing MirTy::Int64 into a MirTy::Bytes slot.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let bytes_slot = b.add_local(LocalSlotMeta {
+            name: sym_s,
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let n = b.const_int(999, span);
+        b.store_local_int(bytes_slot, n, span);
+        let st = b.int_to_status(n, span);
+        b.ret(st);
+        let func = b.try_finish().expect("terminated");
+        assert_eq!(
+            verify_mir(&func),
+            Err(MirVerifyError::TypeMismatch {
+                block: entry,
+                val: n,
+                expected: MirTy::Bytes,
+                actual: MirTy::Int64,
+            })
+        );
+
+        // 2. StoreLocalBytes writing MirTy::Bytes into a MirTy::Int64 slot.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let int_slot = b.add_local(LocalSlotMeta {
+            name: sym_i,
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let lit = b.add_literal("abc");
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let raw = b.const_bytes(lit, span);
+        b.store_local_bytes(int_slot, raw, span);
+        let zero = b.const_int(0, span);
+        let st = b.int_to_status(zero, span);
+        b.ret(st);
+        let func = b.try_finish().expect("terminated");
+        assert_eq!(
+            verify_mir(&func),
+            Err(MirVerifyError::TypeMismatch {
+                block: entry,
+                val: raw,
+                expected: MirTy::Int64,
+                actual: MirTy::Bytes,
+            })
+        );
+
+        // 3. LoadLocalInt reading from a MirTy::Bytes slot.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let bytes_slot = b.add_local(LocalSlotMeta {
+            name: sym_s,
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let bad_int = b.load_local_int(bytes_slot, span);
+        let st = b.int_to_status(bad_int, span);
+        b.ret(st);
+        let func = b.try_finish().expect("terminated");
+        assert_eq!(
+            verify_mir(&func),
+            Err(MirVerifyError::TypeMismatch {
+                block: entry,
+                val: bad_int,
+                expected: MirTy::Bytes,
+                actual: MirTy::Int64,
+            })
+        );
+
+        // 4. LoadLocalBytes reading from a MirTy::Int64 slot.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let int_slot = b.add_local(LocalSlotMeta {
+            name: sym_i,
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let bad_bytes = b.load_local_bytes(int_slot, span);
+        let len = b.bytes_len(bad_bytes, span);
+        let st = b.int_to_status(len, span);
+        b.ret(st);
+        let func = b.try_finish().expect("terminated");
+        assert_eq!(
+            verify_mir(&func),
+            Err(MirVerifyError::TypeMismatch {
+                block: entry,
+                val: bad_bytes,
+                expected: MirTy::Int64,
+                actual: MirTy::Bytes,
+            })
+        );
+
+        // 5. BytesCopy targeting a MirTy::Int64 slot.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let int_slot = b.add_local(LocalSlotMeta {
+            name: sym_i,
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let lit = b.add_literal("payload");
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let raw = b.const_bytes(lit, span);
+        let copied = b.bytes_copy(raw, int_slot, span);
+        let len = b.bytes_len(copied, span);
+        let st = b.int_to_status(len, span);
+        b.ret(st);
+        let func = b.try_finish().expect("terminated");
+        assert_eq!(
+            verify_mir(&func),
+            Err(MirVerifyError::TypeMismatch {
+                block: entry,
+                val: copied,
+                expected: MirTy::Int64,
+                actual: MirTy::Bytes,
+            })
+        );
+    }
 }

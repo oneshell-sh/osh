@@ -124,7 +124,10 @@ fn collect_rs_files(
 }
 
 fn is_schema_rs_file(name: &str) -> bool {
-    name.ends_with(".rs") && name != "tests.rs" && !name.contains("test")
+    name.ends_with(".rs")
+        && name != "tests.rs"
+        && !name.starts_with("tests_")
+        && !name.ends_with("_tests.rs")
 }
 
 fn extract_lock_pkg_versions(lock_text: &str, pkg_name: &str) -> Vec<String> {

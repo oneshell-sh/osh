@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use forge_codegen::{CodegenContext, TargetIsa, Triple};
 #[cfg(feature = "opt-o2")]
 use forge_opt::OptLevel;
-use osh_mir::{MirFuncId, MirFunction, MirTy};
+use osh_mir::{MirFuncId, MirFunction, MirTy, verify_mir};
 
 use crate::abi::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier, RuntimeHelpers};
 use crate::lower::lower_mir_to_forge;
@@ -91,6 +91,8 @@ impl JitBackend for ForgeJitBackend {
         mir: &MirFunction,
         opt_tier: JitOptTier,
     ) -> Result<Arc<dyn CompiledJitEntry>, JitCompileError> {
+        verify_mir(mir)?;
+
         #[cfg(feature = "opt-o2")]
         let (mut module, func_id) = lower_mir_to_forge(mir, &self.helpers)?;
         #[cfg(not(feature = "opt-o2"))]
@@ -126,12 +128,13 @@ impl JitBackend for ForgeJitBackend {
             .local_slots
             .iter()
             .enumerate()
-            .filter_map(|(idx, meta)| {
-                matches!(meta.speculated_ty, MirTy::Bytes)
-                    .then(|| u16::try_from(idx).ok())
-                    .flatten()
+            .filter(|(_, meta)| matches!(meta.speculated_ty, MirTy::Bytes))
+            .map(|(idx, _)| {
+                u16::try_from(idx)
+                    .map_err(|_| JitCompileError::LayoutOverflow("local slot index exceeds u16"))
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?
+            .into_boxed_slice();
         let meta = JitSlabMeta {
             required_local_slots: mir.local_slots.len(),
             required_literals: mir.literals.len(),

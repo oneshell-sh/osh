@@ -540,4 +540,104 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn compile_function_rejects_local_slot_type_mismatch_and_tracks_bytes_slots() {
+        let mut interner = Interner::new();
+        let span = test_span();
+        let mut backend = ForgeJitBackend::new_with_runtime().expect("host ISA");
+
+        // 1. StoreLocalInt targeting a MirTy::Bytes slot must fail verification before codegen.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let slot_s = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("s"),
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let evil = b.const_int(999_999, span);
+        b.store_local_int(slot_s, evil, span);
+        let st = b.int_to_status(evil, span);
+        b.ret(st);
+        let bad_mir = b.try_finish().expect("terminated");
+        let err = backend
+            .compile_function(MirFuncId(8), &bad_mir, JitOptTier::Optimizing)
+            .expect_err("type-mismatched LocalSlot must be rejected");
+        assert!(matches!(
+            err,
+            JitCompileError::MirVerify(osh_mir::MirVerifyError::TypeMismatch {
+                expected: MirTy::Bytes,
+                actual: MirTy::Int64,
+                ..
+            })
+        ));
+
+        // 2. BytesCopy targeting a MirTy::Int64 slot must fail verification before codegen.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let slot_i = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("i"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let lit = b.add_literal("hello");
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let raw = b.const_bytes(lit, span);
+        let copied = b.bytes_copy(raw, slot_i, span);
+        let len = b.bytes_len(copied, span);
+        let st = b.int_to_status(len, span);
+        b.ret(st);
+        let bad_copy_mir = b.try_finish().expect("terminated");
+        let err = backend
+            .compile_function(MirFuncId(9), &bad_copy_mir, JitOptTier::FastOsr)
+            .expect_err("BytesCopy into Int64 slot must be rejected");
+        assert!(matches!(
+            err,
+            JitCompileError::MirVerify(osh_mir::MirVerifyError::TypeMismatch {
+                expected: MirTy::Int64,
+                actual: MirTy::Bytes,
+                ..
+            })
+        ));
+
+        // 3. Verified MIR exposes exact MirTy::Bytes slot indices in JitSlabMeta::bytes_local_slots.
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let slot0 = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("i0"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let slot1 = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("s1"),
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let _slot2 = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("i2"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let slot3 = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("s3"),
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let lit = b.add_literal("ok");
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let one = b.const_int(1, span);
+        let raw = b.const_bytes(lit, span);
+        b.store_local_int(slot0, one, span);
+        b.store_local_bytes(slot1, raw, span);
+        let copied = b.bytes_copy(raw, slot3, span);
+        b.store_local_bytes(slot3, copied, span);
+        let st = b.int_to_status(one, span);
+        b.ret(st);
+        let ok_mir = b.build_verified().expect("valid mixed-slot MIR");
+        let compiled = backend
+            .compile_function(MirFuncId(10), &ok_mir, JitOptTier::FastOsr)
+            .expect("compile mixed slots");
+        assert_eq!(compiled.bytes_local_slots(), &[1, 3]);
+    }
 }

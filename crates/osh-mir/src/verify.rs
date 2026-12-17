@@ -186,9 +186,9 @@ fn check_slot(
     func: &MirFunction,
     block: MirBlockId,
     slot: LocalSlot,
-) -> Result<(), MirVerifyError> {
-    if slot.index() < func.local_slots.len() {
-        Ok(())
+) -> Result<MirTy, MirVerifyError> {
+    if let Some(meta) = func.local_slots.get(slot.index()) {
+        Ok(meta.speculated_ty)
     } else {
         Err(MirVerifyError::InvalidLocalSlot {
             block,
@@ -270,22 +270,28 @@ fn verify_inst(
             expect_ty(bb, dst, MirTy::Status, dst_ty(dst))?;
         }
         MirInst::LoadLocalInt { dst, slot } => {
-            check_slot(func, bb, slot)?;
-            expect_ty(bb, dst, MirTy::Int64, dst_ty(dst))?;
+            let slot_ty = check_slot(func, bb, slot)?;
+            let dt = dst_ty(dst);
+            expect_ty(bb, dst, MirTy::Int64, dt)?;
+            expect_ty(bb, dst, slot_ty, dt)?;
         }
         MirInst::StoreLocalInt { slot, val } => {
-            check_slot(func, bb, slot)?;
+            let slot_ty = check_slot(func, bb, slot)?;
             let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
             expect_ty(bb, val, MirTy::Int64, vt)?;
+            expect_ty(bb, val, slot_ty, vt)?;
         }
         MirInst::LoadLocalBytes { dst, slot } => {
-            check_slot(func, bb, slot)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
+            let slot_ty = check_slot(func, bb, slot)?;
+            let dt = dst_ty(dst);
+            expect_ty(bb, dst, MirTy::Bytes, dt)?;
+            expect_ty(bb, dst, slot_ty, dt)?;
         }
         MirInst::StoreLocalBytes { slot, val } => {
-            check_slot(func, bb, slot)?;
+            let slot_ty = check_slot(func, bb, slot)?;
             let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
             expect_ty(bb, val, MirTy::Bytes, vt)?;
+            expect_ty(bb, val, slot_ty, vt)?;
         }
         MirInst::LoadDynVar { dst, .. } => expect_ty(bb, dst, MirTy::DynVal, dst_ty(dst))?,
         MirInst::StoreDynVar { val, .. } => {
@@ -345,10 +351,12 @@ fn verify_inst(
             expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
         }
         MirInst::BytesCopy { dst, src, slot } => {
-            check_slot(func, bb, slot)?;
+            let slot_ty = check_slot(func, bb, slot)?;
             let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
             expect_ty(bb, src, MirTy::Bytes, st)?;
-            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
+            let dt = dst_ty(dst);
+            expect_ty(bb, dst, MirTy::Bytes, dt)?;
+            expect_ty(bb, dst, slot_ty, dt)?;
         }
         MirInst::ArrayGet { dst, index, .. } => {
             let it = check_use(func, bb, use_pos, index, def_pos, dom)?;
