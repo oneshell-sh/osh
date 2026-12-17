@@ -6,37 +6,33 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_all_fd, write_stderr};
 
 const MAX_STRFTIME_WIDTH: usize = 256;
 
+#[rustfmt::skip]
 const WEEKDAY_SHORT: &[&str] = &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+#[rustfmt::skip]
 const WEEKDAY_LONG: &[&str] = &[
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
 ];
+#[rustfmt::skip]
 const MONTH_SHORT: &[&str] = &[
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+#[rustfmt::skip]
 const MONTH_LONG: &[&str] = &[
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
 ];
+
+fn fail_strftime<W: OsWorld>(world: &mut W, quiet: bool, msg: &str) -> Result<ExitStatus, VmError> {
+    if !quiet {
+        write_stderr(world, "strftime", msg);
+    }
+    Ok(ExitStatus::FAILURE)
+}
 
 /// `strftime [-q] [-n] [-r] [-s var] format [epochtime [nanoseconds]]`
 pub(crate) fn builtin_strftime<W: OsWorld>(
@@ -49,107 +45,61 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
     let mut quiet = false;
     let mut no_newline = false;
     let mut target_var: Option<SmallBytes> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'r' => reverse = true,
-                b'q' => quiet = true,
-                b'n' => no_newline = true,
-                b's' => {
-                    let var = if ci + 1 < b.len() {
-                        Some(SmallBytes::from_slice(&b[ci + 1..]))
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        Some(next.clone())
-                    } else {
-                        None
-                    };
-                    let Some(var) = var else {
-                        if !quiet {
-                            write_stderr(world, "strftime", "option requires an argument: -s");
-                        }
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    target_var = Some(var);
-                    break;
-                }
-                _ => {
-                    if !quiet {
-                        write_stderr(
-                            world,
-                            "strftime",
-                            &format!("bad option: {}", String::from_utf8_lossy(b)),
-                        );
-                    }
-                    return Ok(ExitStatus::FAILURE);
-                }
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' => reverse = true,
+            b'q' => quiet = true,
+            b'n' => no_newline = true,
+            b's' => {
+                let Some(v) = fp.take_arg() else {
+                    return fail_strftime(world, quiet, "option requires an argument: -s");
+                };
+                target_var = Some(SmallBytes::from_slice(v));
             }
-            ci += 1;
+            _ => {
+                return if quiet {
+                    Ok(ExitStatus::FAILURE)
+                } else {
+                    Ok(fp.bad_option(world, "strftime", c))
+                };
+            }
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     let Some(fmt) = rest.first() else {
-        if !quiet {
-            write_stderr(world, "strftime", "not enough arguments");
-        }
-        return Ok(ExitStatus::FAILURE);
+        return fail_strftime(world, quiet, "not enough arguments");
     };
 
     let result_bytes: Vec<u8> = if reverse {
         let Some(timestr) = rest.get(1) else {
-            if !quiet {
-                write_stderr(world, "strftime", "missing timestring for -r");
-            }
-            return Ok(ExitStatus::FAILURE);
+            return fail_strftime(world, quiet, "missing timestring for -r");
         };
         let Some(epoch) = parse_epoch_utc(fmt.as_bytes(), timestr.as_bytes()) else {
-            if !quiet {
-                write_stderr(world, "strftime", "failed to parse time string");
-            }
-            return Ok(ExitStatus::FAILURE);
+            return fail_strftime(world, quiet, "failed to parse time string");
         };
         epoch.to_string().into_bytes()
     } else {
         let (epoch, nsecs) = match rest.get(1) {
             Some(arg) => {
                 let s = String::from_utf8_lossy(arg.as_bytes());
-                let trimmed = s.trim();
-                let int_part = trimmed.split('.').next().unwrap_or("");
+                let int_part = s.trim().split('.').next().unwrap_or("");
                 let Ok(ep) = int_part.parse::<i64>() else {
-                    if !quiet {
-                        write_stderr(world, "strftime", &format!("invalid epoch time: {s}"));
-                    }
-                    return Ok(ExitStatus::FAILURE);
+                    return fail_strftime(world, quiet, &format!("invalid epoch time: {s}"));
                 };
                 let ns = match rest.get(2) {
                     Some(ns_arg) => match parse_nanoseconds(ns_arg.as_bytes()) {
                         Some(v) => v,
                         None => {
-                            if !quiet {
-                                write_stderr(
-                                    world,
-                                    "strftime",
-                                    &format!(
-                                        "invalid nanoseconds: {}",
-                                        String::from_utf8_lossy(ns_arg.as_bytes())
-                                    ),
-                                );
-                            }
-                            return Ok(ExitStatus::FAILURE);
+                            return fail_strftime(
+                                world,
+                                quiet,
+                                &format!(
+                                    "invalid nanoseconds: {}",
+                                    String::from_utf8_lossy(ns_arg.as_bytes())
+                                ),
+                            );
                         }
                     },
                     None => 0,
@@ -160,21 +110,13 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
         };
         match format_epoch_utc_bytes(fmt.as_bytes(), epoch, nsecs) {
             Ok(bytes) => bytes,
-            Err(msg) => {
-                if !quiet {
-                    write_stderr(world, "strftime", msg);
-                }
-                return Ok(ExitStatus::FAILURE);
-            }
+            Err(msg) => return fail_strftime(world, quiet, msg),
         }
     };
 
     if let Some(ref var_name) = target_var {
         if !is_valid_ident(var_name.as_bytes()) {
-            if !quiet {
-                write_stderr(world, "strftime", "invalid parameter name");
-            }
-            return Ok(ExitStatus::FAILURE);
+            return fail_strftime(world, quiet, "invalid parameter name");
         }
         let sym = state.intern(var_name.as_bytes());
         let policy = state.policy.clone();
@@ -334,6 +276,11 @@ fn format_epoch_utc_bytes(fmt: &[u8], epoch: i64, nsecs: u32) -> Result<Vec<u8>,
 }
 
 fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: FmtMods) -> String {
+    let h12 = if dt.hour.is_multiple_of(12) {
+        12
+    } else {
+        dt.hour % 12
+    };
     let (mut s, is_num) = match spec {
         b'%' => ("%".to_owned(), false),
         b'Y' => (format!("{:04}", dt.year), true),
@@ -345,22 +292,8 @@ fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: F
         b'f' => (dt.day.to_string(), true),
         b'H' => (format_num_default(dt.hour, 2, '0', mods), true),
         b'K' => (dt.hour.to_string(), true),
-        b'I' => {
-            let h12 = if dt.hour.is_multiple_of(12) {
-                12
-            } else {
-                dt.hour % 12
-            };
-            (format_num_default(h12, 2, '0', mods), true)
-        }
-        b'L' => {
-            let h12 = if dt.hour.is_multiple_of(12) {
-                12
-            } else {
-                dt.hour % 12
-            };
-            (h12.to_string(), true)
-        }
+        b'I' => (format_num_default(h12, 2, '0', mods), true),
+        b'L' => (h12.to_string(), true),
         b'M' => (format_num_default(dt.minute, 2, '0', mods), true),
         b'S' => (format_num_default(dt.second, 2, '0', mods), true),
         b's' => (epoch.to_string(), true),
@@ -410,37 +343,20 @@ fn format_specifier(spec: u8, dt: CivilDateTime, epoch: i64, nsecs: u32, mods: F
         };
     }
 
-    if let Some(width) = mods.width
-        && s.len() < width
-    {
-        let pad_ch = if mods.space_pad || (!is_num && !mods.zero_pad) {
-            ' '
-        } else {
-            '0'
-        };
-        let mut padded = String::with_capacity(width);
-        for _ in 0..(width - s.len()) {
-            padded.push(pad_ch);
+    match mods.width {
+        Some(width) => {
+            let pad_ch = if mods.space_pad || (!is_num && !mods.zero_pad) {
+                ' '
+            } else {
+                '0'
+            };
+            pad_left(s, width, pad_ch)
         }
-        padded.push_str(&s);
-        return padded;
+        None => s,
     }
-    s
 }
 
-fn format_num_default(val: u32, default_width: usize, default_pad: char, mods: FmtMods) -> String {
-    if mods.no_pad {
-        return val.to_string();
-    }
-    let width = mods.width.unwrap_or(default_width);
-    let pad = if mods.space_pad {
-        ' '
-    } else if mods.zero_pad {
-        '0'
-    } else {
-        default_pad
-    };
-    let raw = val.to_string();
+fn pad_left(raw: String, width: usize, pad: char) -> String {
     if raw.len() >= width {
         return raw;
     }
@@ -450,6 +366,21 @@ fn format_num_default(val: u32, default_width: usize, default_pad: char, mods: F
     }
     out.push_str(&raw);
     out
+}
+
+fn format_num_default(val: u32, default_width: usize, default_pad: char, mods: FmtMods) -> String {
+    let raw = val.to_string();
+    if mods.no_pad {
+        return raw;
+    }
+    let pad = if mods.space_pad {
+        ' '
+    } else if mods.zero_pad {
+        '0'
+    } else {
+        default_pad
+    };
+    pad_left(raw, mods.width.unwrap_or(default_width), pad)
 }
 
 fn format_subseconds(nsecs: u32, width: Option<usize>) -> String {
@@ -522,30 +453,16 @@ fn parse_epoch_utc(fmt: &[u8], input: &[u8]) -> Option<i64> {
                 direct_epoch = Some(if neg { -val } else { val });
             }
             b'F' => {
-                year = parse_digits_i64(input, &mut ii, 4)?;
-                if ii >= input.len() || input[ii] != b'-' {
-                    return None;
-                }
-                ii += 1;
-                month = parse_digits_u32(input, &mut ii, 2)?;
-                if ii >= input.len() || input[ii] != b'-' {
-                    return None;
-                }
-                ii += 1;
-                day = parse_digits_u32(input, &mut ii, 2)?;
+                let (y, m, d) = parse_sep_triplet(input, &mut ii, 4, b'-')?;
+                year = y;
+                month = u32::try_from(m).ok()?;
+                day = u32::try_from(d).ok()?;
             }
             b'T' => {
-                hour = parse_digits_u32(input, &mut ii, 2)?;
-                if ii >= input.len() || input[ii] != b':' {
-                    return None;
-                }
-                ii += 1;
-                minute = parse_digits_u32(input, &mut ii, 2)?;
-                if ii >= input.len() || input[ii] != b':' {
-                    return None;
-                }
-                ii += 1;
-                second = parse_digits_u32(input, &mut ii, 2)?;
+                let (h, m, s) = parse_sep_triplet(input, &mut ii, 2, b':')?;
+                hour = u32::try_from(h).ok()?;
+                minute = u32::try_from(m).ok()?;
+                second = u32::try_from(s).ok()?;
             }
             _ => return None,
         }
@@ -577,6 +494,26 @@ fn parse_digits_i64(input: &[u8], pos: &mut usize, max_len: usize) -> Option<i64
         return None;
     }
     std::str::from_utf8(&input[start..*pos]).ok()?.parse().ok()
+}
+
+fn parse_sep_triplet(
+    input: &[u8],
+    pos: &mut usize,
+    first_w: usize,
+    sep: u8,
+) -> Option<(i64, i64, i64)> {
+    let a = parse_digits_i64(input, pos, first_w)?;
+    if input.get(*pos) != Some(&sep) {
+        return None;
+    }
+    *pos += 1;
+    let b = parse_digits_i64(input, pos, 2)?;
+    if input.get(*pos) != Some(&sep) {
+        return None;
+    }
+    *pos += 1;
+    let c = parse_digits_i64(input, pos, 2)?;
+    Some((a, b, c))
 }
 
 fn parse_digits_u32(input: &[u8], pos: &mut usize, max_len: usize) -> Option<u32> {

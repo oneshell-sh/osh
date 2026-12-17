@@ -18,8 +18,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
-use osh_core::{ExitStatus, Fd, Pid, SmallBytes, Symbol};
-use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
+use osh_core::{ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol, SyntaxOptions};
+use osh_hir::{ArithId, CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
 use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
 use osh_state::ShellState;
@@ -230,6 +230,10 @@ impl CallFrame {
     }
 }
 
+/// Function pointer type for canonical frontend arithmetic string parsing.
+pub type ArithParserFn =
+    fn(&mut Interner, &SyntaxOptions, &[u8]) -> Result<(HirUnit, ArithId), String>;
+
 /// Tier-1 register/slot bytecode virtual machine with explicit heap frames and Tier-2 JIT hook.
 pub struct ShellVm {
     jit: Option<Box<dyn JitBackend>>,
@@ -246,6 +250,8 @@ pub struct ShellVm {
     pub(crate) sym_underscore: Option<Symbol>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
+    pub(crate) arith_parser: Option<ArithParserFn>,
+    pub(crate) arith_str_depth: u8,
     rng_state: u64,
     start_instant: Instant,
 }
@@ -288,6 +294,8 @@ impl ShellVm {
             sym_underscore: None,
             cmd_subst_ran: false,
             autoload_sticky: FxHashMap::default(),
+            arith_parser: None,
+            arith_str_depth: 0,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
         }
@@ -297,24 +305,15 @@ impl ShellVm {
     /// an OSR-eligible loop crosses [`crate::OSR_THRESHOLD`]).
     #[must_use]
     pub fn new_lazy_jit(jit_enabled: bool) -> Self {
-        Self {
-            jit: None,
-            jit_enabled,
-            chunk_cache: FxHashMap::default(),
-            last_func_chunk: None,
-            compiled_jit: FxHashMap::default(),
-            osr_cache: FxHashMap::default(),
-            loop_hotness: FxHashMap::default(),
-            proc_sub_scopes: Vec::new(),
-            detached_proc_subs: Vec::new(),
-            pipe_multio_in: false,
-            pipe_multio_out: false,
-            sym_underscore: None,
-            cmd_subst_ran: false,
-            autoload_sticky: FxHashMap::default(),
-            rng_state: 0x9e37_79b9_7f4a_7c15,
-            start_instant: Instant::now(),
-        }
+        let mut vm = Self::new(None);
+        vm.jit_enabled = jit_enabled;
+        vm
+    }
+
+    /// Registers the canonical frontend arithmetic parser used for dynamic arithmetic strings.
+    #[inline]
+    pub fn set_arith_parser(&mut self, parser: ArithParserFn) {
+        self.arith_parser = Some(parser);
     }
 
     /// Enables or disables lazy Tier-2 OSR compilation (`--no-jit`).
@@ -360,12 +359,6 @@ impl ShellVm {
                 }
             }
         }
-        self.jit.as_deref_mut()
-    }
-
-    /// Borrows the attached [`JitBackend`], if any.
-    #[inline]
-    pub fn jit_backend_mut(&mut self) -> Option<&mut (dyn JitBackend + 'static)> {
         self.jit.as_deref_mut()
     }
 

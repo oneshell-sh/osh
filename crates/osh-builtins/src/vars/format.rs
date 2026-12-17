@@ -118,7 +118,7 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
         .scopes
         .frames
         .iter()
-        .skip(2)
+        .skip(1)
         .any(|f| matches!(f.kind, ScopeKind::Function { .. }));
 
     let mut entries: Vec<(&[u8], &VarSlot)> = Vec::new();
@@ -310,7 +310,7 @@ fn format_export_readonly_p(
     out: &mut Vec<u8>,
 ) {
     let is_arr = match slot.value {
-        Some(Value::DenseArray(_) | Value::SparseArray(_)) => true,
+        Some(Value::DenseArray(_)) => true,
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ARRAY),
     };
@@ -366,42 +366,20 @@ pub(super) fn format_var_value_rhs(
         Value::DenseArray(elems) => {
             if elems.is_empty() {
                 out.extend_from_slice(b"()");
-            } else if one_per_line {
-                out.extend_from_slice(b"(\n");
-                for elem in elems {
-                    out.extend_from_slice(b"  ");
-                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                    out.push(b'\n');
-                }
-                out.push(b')');
-            } else {
-                out.extend_from_slice(b"( ");
-                for elem in elems {
-                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                    out.push(b' ');
-                }
-                out.push(b')');
+                return;
             }
-        }
-        Value::SparseArray(map) => {
-            if map.is_empty() {
-                out.extend_from_slice(b"()");
-            } else if one_per_line {
-                out.extend_from_slice(b"(\n");
-                for elem in map.values() {
-                    out.extend_from_slice(b"  ");
-                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                    out.push(b'\n');
-                }
-                out.push(b')');
+            let (open, pre, sep): (&[u8], &[u8], u8) = if one_per_line {
+                (b"(\n", b"  ", b'\n')
             } else {
-                out.extend_from_slice(b"( ");
-                for elem in map.values() {
-                    out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
-                    out.push(b' ');
-                }
-                out.push(b')');
+                (b"( ", b"", b' ')
+            };
+            out.extend_from_slice(open);
+            for elem in elems {
+                out.extend_from_slice(pre);
+                out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
+                out.push(sep);
             }
+            out.push(b')');
         }
         Value::AssocArray(map) => {
             if map.is_empty() {
@@ -410,27 +388,20 @@ pub(super) fn format_var_value_rhs(
             }
             let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
             pairs.sort_unstable_by_key(|(k, _)| *k);
-            if one_per_line {
-                out.extend_from_slice(b"(\n");
-                for (k, v) in pairs {
-                    out.extend_from_slice(b"  [");
-                    out.extend_from_slice(&quote_zsh_minimal(k.as_bytes()));
-                    out.extend_from_slice(b"]=");
-                    out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
-                    out.push(b'\n');
-                }
-                out.push(b')');
+            let (open, pre, sep): (&[u8], &[u8], u8) = if one_per_line {
+                (b"(\n", b"  [", b'\n')
             } else {
-                out.extend_from_slice(b"( ");
-                for (k, v) in pairs {
-                    out.push(b'[');
-                    out.extend_from_slice(&quote_zsh_minimal(k.as_bytes()));
-                    out.extend_from_slice(b"]=");
-                    out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
-                    out.push(b' ');
-                }
-                out.push(b')');
+                (b"( ", b"[", b' ')
+            };
+            out.extend_from_slice(open);
+            for (k, v) in pairs {
+                out.extend_from_slice(pre);
+                out.extend_from_slice(&quote_zsh_minimal(k.as_bytes()));
+                out.extend_from_slice(b"]=");
+                out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
+                out.push(sep);
             }
+            out.push(b')');
         }
     }
 }
@@ -467,10 +438,8 @@ fn format_var_type_words(
         }
     } else if slot.flags.contains(VarFlags::FLOAT) {
         words.push("float".to_owned());
-    } else if matches!(
-        slot.value,
-        Some(Value::DenseArray(_) | Value::SparseArray(_))
-    ) || (slot.value.is_none() && slot.flags.contains(VarFlags::ARRAY))
+    } else if matches!(slot.value, Some(Value::DenseArray(_)))
+        || (slot.value.is_none() && slot.flags.contains(VarFlags::ARRAY))
     {
         words.push("array".to_owned());
     } else if matches!(slot.value, Some(Value::AssocArray(_)))
@@ -481,27 +450,26 @@ fn format_var_type_words(
     if in_fn && slot.flags.contains(VarFlags::LOCAL) {
         words.push("local".to_owned());
     }
-    if slot.flags.contains(VarFlags::READONLY) {
-        words.push("readonly".to_owned());
-    }
-    if slot.flags.contains(VarFlags::UNIQUE) {
-        words.push("unique".to_owned());
-    }
-    if slot.flags.contains(VarFlags::UPPERCASE) {
-        words.push("uppercase".to_owned());
-    }
-    if slot.flags.contains(VarFlags::LOWERCASE) {
-        words.push("lowercase".to_owned());
-    }
-    if slot.flags.contains(VarFlags::LEFT_JUSTIFY) {
-        words.push("left justified".to_owned());
-        if slot.justify_width > 0 {
-            words.push(slot.justify_width.to_string());
+    for (flag, label) in [
+        (VarFlags::READONLY, "readonly"),
+        (VarFlags::UNIQUE, "unique"),
+        (VarFlags::UPPERCASE, "uppercase"),
+        (VarFlags::LOWERCASE, "lowercase"),
+    ] {
+        if slot.flags.contains(flag) {
+            words.push(label.to_owned());
         }
-    } else if slot.flags.contains(VarFlags::RIGHT_JUSTIFY) {
-        words.push("right justified".to_owned());
-        if slot.justify_width > 0 {
-            words.push(slot.justify_width.to_string());
+    }
+    for (flag, label) in [
+        (VarFlags::LEFT_JUSTIFY, "left justified"),
+        (VarFlags::RIGHT_JUSTIFY, "right justified"),
+    ] {
+        if slot.flags.contains(flag) {
+            words.push(label.to_owned());
+            if slot.justify_width > 0 {
+                words.push(slot.justify_width.to_string());
+            }
+            break;
         }
     }
     if slot.flags.contains(VarFlags::TAGGED) {
@@ -542,7 +510,7 @@ fn format_typeset_p_line(
 ) {
     let mut flag_str = String::new();
     let is_arr = match slot.value {
-        Some(Value::DenseArray(_) | Value::SparseArray(_)) => true,
+        Some(Value::DenseArray(_)) => true,
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ARRAY),
     };
@@ -552,7 +520,7 @@ fn format_typeset_p_line(
         None => slot.flags.contains(VarFlags::ASSOC),
     };
     let active_local = state.scopes.active_local_frame_idx();
-    let in_current_frame = active_local > 1
+    let in_current_frame = active_local > 0
         && state.scopes.frames[active_local]
             .find_slot(slot.name)
             .is_some();
@@ -573,32 +541,27 @@ fn format_typeset_p_line(
     } else if is_assoc {
         flag_str.push('A');
     }
-    if slot.flags.contains(VarFlags::READONLY) {
-        flag_str.push('r');
-    }
-    if slot.flags.contains(VarFlags::UNIQUE) {
-        flag_str.push('U');
-    }
-    if slot.flags.contains(VarFlags::LOWERCASE) {
-        flag_str.push('l');
-    }
-    if slot.flags.contains(VarFlags::UPPERCASE) {
-        flag_str.push('u');
-    }
-    if slot.flags.contains(VarFlags::LEFT_JUSTIFY) {
-        flag_str.push('L');
-        if slot.justify_width > 0 {
-            flag_str.push_str(&slot.justify_width.to_string());
+    for (flag, ch) in [
+        (VarFlags::READONLY, 'r'),
+        (VarFlags::UNIQUE, 'U'),
+        (VarFlags::LOWERCASE, 'l'),
+        (VarFlags::UPPERCASE, 'u'),
+    ] {
+        if slot.flags.contains(flag) {
+            flag_str.push(ch);
         }
-    } else if slot.flags.contains(VarFlags::RIGHT_JUSTIFY) {
-        flag_str.push('R');
-        if slot.justify_width > 0 {
-            flag_str.push_str(&slot.justify_width.to_string());
-        }
-    } else if slot.flags.contains(VarFlags::ZERO_FILL) {
-        flag_str.push('Z');
-        if slot.justify_width > 0 {
-            flag_str.push_str(&slot.justify_width.to_string());
+    }
+    for (flag, ch) in [
+        (VarFlags::LEFT_JUSTIFY, 'L'),
+        (VarFlags::RIGHT_JUSTIFY, 'R'),
+        (VarFlags::ZERO_FILL, 'Z'),
+    ] {
+        if slot.flags.contains(flag) {
+            flag_str.push(ch);
+            if slot.justify_width > 0 {
+                flag_str.push_str(&slot.justify_width.to_string());
+            }
+            break;
         }
     }
 

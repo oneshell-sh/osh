@@ -6,10 +6,7 @@ use std::sync::atomic::Ordering;
 use osh_core::{Fd, Pgid, Pid, Signal, SmallBytes};
 
 use crate::mock::{MockSpawnHook, MockWorld};
-use crate::types::{
-    KillTarget, SavedTermios, SavedTermiosInner, SigDisp, SignalSet, SpawnSpec, SysError,
-    WaitStatus,
-};
+use crate::types::{SavedTermios, SavedTermiosInner, SigDisp, SignalSet, SpawnSpec, SysError};
 
 #[derive(Clone, Debug)]
 pub(super) struct MockProcTty {
@@ -216,21 +213,10 @@ impl MockWorld {
             .unwrap_or(SigDisp::Default)
     }
 
-    /// Returns all signals sent via [`crate::OsWorld::send_signal`].
-    #[must_use]
-    pub fn sent_signals(&self) -> &[(KillTarget, Signal)] {
-        &self.sent_signals
-    }
-
     /// Returns all [`SpawnSpec`] requests recorded by [`crate::OsWorld::spawn_external`].
     #[must_use]
     pub fn spawned(&self) -> &[SpawnSpec] {
         &self.spawned
-    }
-
-    /// Queues a [`WaitStatus`] returned for the next [`crate::OsWorld::spawn_external`] call.
-    pub fn queue_spawn_status(&mut self, status: WaitStatus) {
-        self.queued_spawn_statuses.push_back(status);
     }
 
     /// Installs a custom hook invoked on every [`crate::OsWorld::spawn_external`] call.
@@ -268,13 +254,6 @@ impl MockWorld {
         self.proc_tty
             .tty_names
             .insert(fd, SmallBytes::from_slice(name.as_ref()));
-    }
-
-    /// Removes virtual terminal status from `fd`.
-    pub fn clear_tty(&mut self, fd: Fd) {
-        self.proc_tty.tty_names.remove(&fd);
-        self.proc_tty.fg_pgrps.remove(&fd);
-        self.proc_tty.raw_fds.remove(&fd);
     }
 
     /// Configures the virtual terminal window size `(cols, rows)` returned by

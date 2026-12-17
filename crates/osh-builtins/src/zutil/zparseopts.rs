@@ -7,6 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_stderr};
 
 type OptEntry = (Vec<u8>, Option<SmallBytes>, bool);
@@ -51,63 +52,34 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut flags = ZParseFlags::default();
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" || b == b"-" {
-            idx += 1;
+    let mut fp = FlagParser::new(args).with_single_dash();
+    while fp.peek_raw().is_none_or(|b| {
+        b == b"--"
+            || b == b"-"
+            || (b.len() >= 2 && b[0] == b'-' && is_zparseopts_flag_cluster(&b[1..]))
+    }) {
+        let Some((_, c)) = fp.next_flag() else {
             break;
+        };
+        match c {
+            b'D' => flags.delete_matched = true,
+            b'E' => flags.keep_unknown = true,
+            b'K' => flags.keep_defaults = true,
+            b'M' => flags.map_equiv = true,
+            b'F' => flags.fail_unknown = true,
+            b'A' => match fp.take_arg_or_err(world, "zparseopts", b'A') {
+                Ok(v) => flags.default_assoc = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'a' => match fp.take_arg_or_err(world, "zparseopts", b'a') {
+                Ok(v) => flags.default_array = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            _ => break,
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        if !is_zparseopts_flag_cluster(&b[1..]) {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'D' => flags.delete_matched = true,
-                b'E' => flags.keep_unknown = true,
-                b'K' => flags.keep_defaults = true,
-                b'M' => flags.map_equiv = true,
-                b'F' => flags.fail_unknown = true,
-                b'A' => {
-                    let name = if ci + 1 < b.len() {
-                        SmallBytes::from_slice(&b[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.clone()
-                    } else {
-                        write_stderr(world, "zparseopts", "option requires an argument: -A");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    flags.default_assoc = Some(name);
-                    break;
-                }
-                b'a' => {
-                    let name = if ci + 1 < b.len() {
-                        SmallBytes::from_slice(&b[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.clone()
-                    } else {
-                        write_stderr(world, "zparseopts", "option requires an argument: -a");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    flags.default_array = Some(name);
-                    break;
-                }
-                _ => break,
-            }
-            ci += 1;
-        }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let raw_specs = &args[idx..];
+    let raw_specs = fp.rest();
     let mut specs: Vec<OptSpec> = Vec::with_capacity(raw_specs.len());
     for raw in raw_specs {
         if let Some(spec) = parse_opt_spec(raw.as_bytes()) {

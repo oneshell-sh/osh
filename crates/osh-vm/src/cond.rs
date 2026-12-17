@@ -426,17 +426,6 @@ fn check_var_set<W: OsWorld, B: BuiltinDispatcher<W>>(
             Value::DenseArray(elems) => {
                 check_array_subscript_set(elems, key, ctx.state.policy.array_base, popts)
             }
-            Value::SparseArray(map) => {
-                let Ok(idx) = std::str::from_utf8(key)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i64>().ok())
-                    .ok_or(())
-                else {
-                    return false;
-                };
-                val.get_indexed(idx, ctx.state.policy.array_base).is_some()
-                    || map.contains_key(&(idx as usize))
-            }
             // Zsh: `[[ -v scalar[idx] ]]` is always false for scalars/numbers.
             Value::Scalar(_) | Value::Integer(_) | Value::Float(_) => false,
         };

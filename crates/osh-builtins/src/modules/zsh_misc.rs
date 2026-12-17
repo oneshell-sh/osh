@@ -8,6 +8,7 @@ use osh_state::{AutoloadSpec, JobState, ShellState, Value};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, single_quote_bytes, write_all_fd, write_stderr};
 
 /// `functions [-UzkutTm+] [name ...]`
@@ -29,91 +30,63 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     let mut set_trace_cap_t: Option<bool> = None;
     let mut set_warn_nested: Option<bool> = None;
     let mut tab_spaces: Option<usize> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"+" {
+    let mut fp = FlagParser::new(args).with_plus();
+    loop {
+        if fp.take_raw_if(|b| b == b"+").is_some() {
             names_only = true;
-            idx += 1;
             continue;
         }
-        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
+        let Some((is_plus, c)) = fp.next_flag() else {
             break;
-        }
-        let is_plus = b[0] == b'+';
-        if is_plus && !b[1..].iter().any(|c| matches!(c, b't' | b'T' | b'W')) {
+        };
+        if is_plus && !matches!(c, b't' | b'T' | b'W') {
             names_only = true;
         }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'u' => autoload_flag = !is_plus,
-                b'U' => {
-                    spec.unaliased = !is_plus;
-                    autoload_flag = true;
-                }
-                b'z' => spec.zsh_style = !is_plus,
-                b'k' => spec.ksh_style = !is_plus,
-                b'm' => pattern_mode = true,
-                b'c' => copy_mode = !is_plus,
-                b't' => set_trace_t = Some(!is_plus),
-                b'T' => set_trace_cap_t = Some(!is_plus),
-                b'M' => {
-                    math_mode = true;
-                    math_remove = is_plus;
-                }
-                b's' => math_string_arg = !is_plus,
-                b'x' => {
-                    let num_bytes = if ci + 1 < b.len() {
-                        &b[ci + 1..]
-                    } else if idx + 1 < args.len() {
-                        consumed_next = true;
-                        args[idx + 1].as_bytes()
-                    } else {
-                        write_stderr(world, "functions", "number expected after -x");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    let Ok(n) = std::str::from_utf8(num_bytes)
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .ok_or(())
-                    else {
-                        write_stderr(
-                            world,
-                            "functions",
-                            &format!(
-                                "number expected after -x: {}",
-                                String::from_utf8_lossy(num_bytes)
-                            ),
-                        );
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    tab_spaces = Some(n);
-                    break;
-                }
-                b'w' | b'X' => {}
-                b'W' => set_warn_nested = Some(!is_plus),
-                _ => {
+        match c {
+            b'u' => autoload_flag = !is_plus,
+            b'U' => {
+                spec.unaliased = !is_plus;
+                autoload_flag = true;
+            }
+            b'z' => spec.zsh_style = !is_plus,
+            b'k' => spec.ksh_style = !is_plus,
+            b'm' => pattern_mode = true,
+            b'c' => copy_mode = !is_plus,
+            b't' => set_trace_t = Some(!is_plus),
+            b'T' => set_trace_cap_t = Some(!is_plus),
+            b'M' => {
+                math_mode = true;
+                math_remove = is_plus;
+            }
+            b's' => math_string_arg = !is_plus,
+            b'x' => {
+                let Some(num_bytes) = fp.take_arg() else {
+                    write_stderr(world, "functions", "number expected after -x");
+                    return Ok(ExitStatus::FAILURE);
+                };
+                let Some(n) = std::str::from_utf8(num_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
                     write_stderr(
                         world,
                         "functions",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
+                        &format!(
+                            "number expected after -x: {}",
+                            String::from_utf8_lossy(num_bytes)
+                        ),
                     );
                     return Ok(ExitStatus::FAILURE);
-                }
+                };
+                tab_spaces = Some(n);
             }
-            ci += 1;
+            b'w' | b'X' => {}
+            b'W' => set_warn_nested = Some(!is_plus),
+            _ => return Ok(fp.bad_option(world, "functions", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if math_mode {
         return crate::system::autoload_cmd::handle_functions_math(
             rest,
@@ -248,35 +221,16 @@ fn toggle_disabled<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut reswords = false;
     let mut patterns = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' => reswords = true,
+            b'p' => patterns = true,
+            b'a' | b'f' | b'm' | b's' => {}
+            _ => return Ok(fp.bad_option(world, cmd_name, c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'r' => reswords = true,
-                b'p' => patterns = true,
-                b'a' | b'f' | b'm' | b's' => {}
-                _ => {
-                    write_stderr(
-                        world,
-                        cmd_name,
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
-
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.is_empty() {
         if patterns {
             if !state.disabled_patterns.is_empty() {
@@ -357,17 +311,11 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut all = false;
-    let mut idx = 0usize;
-    while idx < args.len() && args[idx].as_bytes().starts_with(b"-") {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.contains(&b'a') {
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        if c == b'a' {
             all = true;
         }
-        idx += 1;
     }
     if all {
         let ids: Vec<JobId> = state.jobs.iter().map(|(&id, _)| id).collect();
@@ -376,10 +324,9 @@ pub(crate) fn builtin_disown<W: OsWorld>(
         }
         return Ok(ExitStatus::SUCCESS);
     }
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.is_empty() {
-        let Some(cur) = state.jobs.current() else {
-            write_stderr(world, "disown", "no current job");
+        let Some(cur) = resolve_job_or_err("disown", None, state, world) else {
             return Ok(ExitStatus::FAILURE);
         };
         let _ = state.jobs.remove(cur);
@@ -387,14 +334,9 @@ pub(crate) fn builtin_disown<W: OsWorld>(
     }
     let mut status = ExitStatus::SUCCESS;
     for spec in rest {
-        if let Some(id) = resolve_job_spec(state, spec.as_bytes()) {
+        if let Some(id) = resolve_job_or_err("disown", Some(spec.as_bytes()), state, world) {
             let _ = state.jobs.remove(id);
         } else {
-            write_stderr(
-                world,
-                "disown",
-                &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
-            );
             status = ExitStatus::FAILURE;
         }
     }
@@ -428,8 +370,7 @@ pub(crate) fn builtin_bg<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
-        let Some(id) = state.jobs.current() else {
-            write_stderr(world, "bg", "no current job");
+        let Some(id) = resolve_job_or_err("bg", None, state, world) else {
             return Ok(ExitStatus::FAILURE);
         };
         return resume_bg_job(id, state, world);
@@ -437,12 +378,7 @@ pub(crate) fn builtin_bg<W: OsWorld>(
 
     let mut status = ExitStatus::SUCCESS;
     for spec in args {
-        let Some(id) = resolve_job_spec(state, spec.as_bytes()) else {
-            write_stderr(
-                world,
-                "bg",
-                &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
-            );
+        let Some(id) = resolve_job_or_err("bg", Some(spec.as_bytes()), state, world) else {
             status = ExitStatus::FAILURE;
             continue;
         };
@@ -451,6 +387,16 @@ pub(crate) fn builtin_bg<W: OsWorld>(
         }
     }
     Ok(status)
+}
+
+fn emit_job_continued<W: OsWorld>(state: &ShellState, id: JobId, cmd: &[u8], world: &mut W) {
+    let marker = job_marker(state, id);
+    let msg = format!(
+        "[{}]  {marker} continued  {}\n",
+        id.0,
+        String::from_utf8_lossy(cmd)
+    );
+    let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
 }
 
 fn resume_bg_job<W: OsWorld>(
@@ -464,13 +410,7 @@ fn resume_bg_job<W: OsWorld>(
     };
     let _ = world.send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
     state.jobs.update_state(id, JobState::Running);
-    let marker = job_marker(state, id);
-    let msg = format!(
-        "[{}]  {marker} continued  {}\n",
-        id.0,
-        String::from_utf8_lossy(entry.command.as_bytes())
-    );
-    let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
+    emit_job_continued(state, id, entry.command.as_bytes(), world);
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -481,38 +421,16 @@ pub(crate) fn builtin_fg<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let id = match args.first() {
-        Some(spec) => {
-            let Some(found) = resolve_job_spec(state, spec.as_bytes()) else {
-                write_stderr(
-                    world,
-                    "fg",
-                    &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
-                );
-                return Ok(ExitStatus::FAILURE);
-            };
-            found
-        }
-        None => {
-            let Some(cur) = state.jobs.current() else {
-                write_stderr(world, "fg", "no current job");
-                return Ok(ExitStatus::FAILURE);
-            };
-            cur
-        }
+    let Some(id) = resolve_job_or_err("fg", args.first().map(SmallBytes::as_bytes), state, world)
+    else {
+        return Ok(ExitStatus::FAILURE);
     };
     let Some(entry) = state.jobs.get(id).cloned() else {
         write_stderr(world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
 
-    let marker = job_marker(state, id);
-    let notice = format!(
-        "[{}]  {marker} continued  {}\n",
-        id.0,
-        String::from_utf8_lossy(entry.command.as_bytes())
-    );
-    let _ = write_all_fd(world, Fd::STDERR, notice.as_bytes());
+    emit_job_continued(state, id, entry.command.as_bytes(), world);
 
     let shell_pgid = if world.isatty(Fd::STDIN) {
         world
@@ -590,6 +508,28 @@ fn job_marker(state: &ShellState, id: JobId) -> char {
     }
 }
 
+fn resolve_job_or_err<W: OsWorld>(
+    cmd: &str,
+    spec: Option<&[u8]>,
+    state: &ShellState,
+    world: &mut W,
+) -> Option<JobId> {
+    match spec {
+        Some(raw) => resolve_job_spec(state, raw).or_else(|| {
+            write_stderr(
+                world,
+                cmd,
+                &format!("no such job: {}", String::from_utf8_lossy(raw)),
+            );
+            None
+        }),
+        None => state.jobs.current().or_else(|| {
+            write_stderr(world, cmd, "no current job");
+            None
+        }),
+    }
+}
+
 fn resolve_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
     let s = String::from_utf8_lossy(raw);
     if let Some(rest) = s.strip_prefix('%') {
@@ -620,48 +560,19 @@ pub(crate) fn builtin_vared<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut prompt: Option<SmallBytes> = None;
     let mut create = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'c' => create = true,
-                b'e' | b'h' | b'a' => {}
-                b'p' => {
-                    prompt = if ci + 1 < b.len() {
-                        Some(SmallBytes::from_slice(&b[ci + 1..]))
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        Some(next.clone())
-                    } else {
-                        None
-                    };
-                    break;
-                }
-                b'r' | b'M' | b'm' | b'i' | b'f' => {
-                    if ci + 1 == b.len() && args.get(idx + 1).is_some() {
-                        consumed_next = true;
-                    }
-                    break;
-                }
-                _ => {}
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'c' => create = true,
+            b'p' => prompt = fp.take_arg().map(SmallBytes::from_slice),
+            b'r' | b'M' | b'm' | b'i' | b'f' => {
+                let _ = fp.take_arg();
             }
-            ci += 1;
+            _ => {}
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let Some(var) = args.get(idx) else {
+    let Some(var) = fp.rest().first() else {
         write_stderr(world, "vared", "missing variable name");
         return Ok(ExitStatus::FAILURE);
     };

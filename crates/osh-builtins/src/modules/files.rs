@@ -9,6 +9,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::write_stderr;
 
 /// `zf_rm [-frRd] file...`
@@ -20,28 +21,16 @@ pub(crate) fn builtin_zf_rm<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut force = false;
     let mut recursive = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'f' => force = true,
+            b'r' | b'R' => recursive = true,
+            _ => {}
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'f' => force = true,
-                b'r' | b'R' => recursive = true,
-                b'd' | b'i' | b's' => {}
-                _ => {}
-            }
-        }
-        idx += 1;
     }
     let mut status = ExitStatus::SUCCESS;
-    for arg in &args[idx..] {
+    for arg in fp.rest() {
         let path_str = String::from_utf8_lossy(arg.as_bytes());
         let p = Path::new(path_str.as_ref());
         let res = if recursive && p.is_dir() && !p.is_symlink() {
@@ -68,15 +57,9 @@ pub(crate) fn builtin_zf_mv<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
-    while idx < args.len() && args[idx].as_bytes().starts_with(b"-") {
-        if args[idx].as_bytes() == b"--" {
-            idx += 1;
-            break;
-        }
-        idx += 1;
-    }
-    let rest = &args[idx..];
+    let mut fp = FlagParser::new(args);
+    while fp.next_flag().is_some() {}
+    let rest = fp.rest();
     if rest.len() < 2 {
         write_stderr(world, "zf_mv", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
@@ -111,27 +94,18 @@ pub(crate) fn builtin_zf_mkdir<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut parents = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'p' => parents = true,
+            b'm' => {
+                let _ = fp.take_arg();
+            }
+            _ => {}
         }
-        if b == b"-m" {
-            idx += 2;
-            continue;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        if b.contains(&b'p') {
-            parents = true;
-        }
-        idx += 1;
     }
     let mut status = ExitStatus::SUCCESS;
-    for arg in &args[idx..] {
+    for arg in fp.rest() {
         let dir_s = String::from_utf8_lossy(arg.as_bytes());
         let res = if parents {
             fs::create_dir_all(dir_s.as_ref())
@@ -173,26 +147,15 @@ pub(crate) fn builtin_zf_ln<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut symbolic = false;
     let mut force = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b's' => symbolic = true,
+            b'f' => force = true,
+            _ => {}
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b's' => symbolic = true,
-                b'f' => force = true,
-                _ => {}
-            }
-        }
-        idx += 1;
     }
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.len() < 2 {
         write_stderr(world, "zf_ln", "not enough arguments");
         return Ok(ExitStatus::FAILURE);

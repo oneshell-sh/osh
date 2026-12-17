@@ -12,6 +12,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError, expand_prompt_with_host};
 
+use crate::flags::FlagParser;
 use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
@@ -97,148 +98,70 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut target_var: Option<SmallBytes> = None;
     let mut to_buffer_stack = false;
     let mut to_history = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let bytes = args[idx].as_bytes();
-        if bytes == b"--" || bytes == b"-" {
-            idx += 1;
-            break;
-        }
-        if bytes.len() < 2 || bytes[0] != b'-' || bytes[1].is_ascii_digit() {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        let mut valid_cluster = true;
-        while ci < bytes.len() {
-            match bytes[ci] {
-                b'r' | b'R' => raw = true,
-                b'n' => no_newline = true,
-                b'l' => per_line = true,
-                b'N' => nul_sep = true,
-                b'P' => prompt_expand = true,
-                b'o' => {
-                    sort_asc = true;
-                    sort_desc = false;
-                }
-                b'O' => {
-                    sort_desc = true;
-                    sort_asc = false;
-                }
-                b'i' => sort_ci = true,
-                b'm' => filter_match = true,
-                b'D' => dir_replace = true,
-                b'z' => to_buffer_stack = true,
-                b's' => to_history = true,
-                b'u' => {
-                    let fd_bytes = if ci + 1 < bytes.len() {
-                        &bytes[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        write_stderr(world, "print", "option requires an argument: -u");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    let Some(fd_num) = parse_int_arg(fd_bytes)
-                        .and_then(|n| i32::try_from(n).ok())
-                        .and_then(|n| Fd::new(n).ok())
-                    else {
-                        write_stderr(world, "print", "bad file descriptor");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    out_fd = fd_num;
-                    break;
-                }
-                b'f' => {
-                    let fmt_val = if ci + 1 < bytes.len() {
-                        SmallBytes::from_slice(&bytes[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.clone()
-                    } else {
-                        write_stderr(world, "print", "option requires an argument: -f");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    printf_fmt = Some(fmt_val);
-                    break;
-                }
-                b'v' => {
-                    let var_val = if ci + 1 < bytes.len() {
-                        SmallBytes::from_slice(&bytes[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.clone()
-                    } else {
-                        write_stderr(world, "print", "option requires an argument: -v");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    target_var = Some(var_val);
-                    break;
-                }
-                b'C' => {
-                    let num_b = if ci + 1 < bytes.len() {
-                        &bytes[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1)
-                        && !next.is_empty()
-                        && next.as_bytes().iter().all(u8::is_ascii_digit)
-                    {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        b"1"
-                    };
-                    columns = parse_int_arg(num_b).map(|n| n.max(1) as usize);
-                    break;
-                }
-                b'x' | b'X' => {
-                    let all_tabs = bytes[ci] == b'X';
-                    let num_b = if ci + 1 < bytes.len() {
-                        &bytes[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        write_stderr(world, "print", "option requires an argument");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    let tab = parse_int_arg(num_b).unwrap_or(0).max(0) as usize;
-                    tab_expand = Some((tab, all_tabs));
-                    break;
-                }
-                b'a' => across = true,
-                b'p' => {
-                    let Some((_, write_fd)) = state.coproc_fds else {
-                        write_stderr(world, "print", "no coprocess");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    out_fd = write_fd;
-                }
-                b'c' => {}
-                _ => {
-                    valid_cluster = false;
-                    break;
-                }
+    let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' | b'R' => raw = true,
+            b'n' => no_newline = true,
+            b'l' => per_line = true,
+            b'N' => nul_sep = true,
+            b'P' => prompt_expand = true,
+            b'o' => {
+                sort_asc = true;
+                sort_desc = false;
             }
-            ci += 1;
+            b'O' => {
+                sort_desc = true;
+                sort_asc = false;
+            }
+            b'i' => sort_ci = true,
+            b'm' => filter_match = true,
+            b'D' => dir_replace = true,
+            b'z' => to_buffer_stack = true,
+            b's' => to_history = true,
+            b'u' => match fp.take_fd(world, "print", b'u') {
+                Ok(fd_num) => out_fd = fd_num,
+                Err(st) => return Ok(st),
+            },
+            b'f' => match fp.take_arg_or_err(world, "print", b'f') {
+                Ok(v) => printf_fmt = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'v' => match fp.take_arg_or_err(world, "print", b'v') {
+                Ok(v) => target_var = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'C' => {
+                let num_b = fp
+                    .take_opt_arg_if(|b| !b.is_empty() && b.iter().all(u8::is_ascii_digit))
+                    .unwrap_or(b"1");
+                columns = parse_int_arg(num_b).map(|n| n.max(1) as usize);
+            }
+            b'x' | b'X' => match fp.take_arg_or_err(world, "print", c) {
+                Ok(num_b) => {
+                    tab_expand =
+                        Some((parse_int_arg(num_b).unwrap_or(0).max(0) as usize, c == b'X'));
+                }
+                Err(st) => return Ok(st),
+            },
+            b'a' => across = true,
+            b'p' => {
+                let Some((_, write_fd)) = state.coproc_fds else {
+                    write_stderr(world, "print", "no coprocess");
+                    return Ok(ExitStatus::FAILURE);
+                };
+                out_fd = write_fd;
+            }
+            b'c' => {}
+            _ => return Ok(fp.bad_option(world, "print", c)),
         }
-        if !valid_cluster {
-            write_stderr(
-                world,
-                "print",
-                &format!("bad option: {}", String::from_utf8_lossy(bytes)),
-            );
-            return Ok(ExitStatus::FAILURE);
-        }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
     if to_history {
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let mut items: Vec<SmallBytes> = args[idx..].to_vec();
+    let mut items: Vec<SmallBytes> = fp.rest().to_vec();
     if filter_match {
         if items.is_empty() {
             return Ok(ExitStatus::SUCCESS);

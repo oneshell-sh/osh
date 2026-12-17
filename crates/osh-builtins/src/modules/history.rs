@@ -6,6 +6,7 @@ use osh_state::{HistoryEntry, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
 
@@ -45,58 +46,31 @@ fn run_fc<W: OsWorld>(
     let mut push_local = false;
     let mut pop_local = false;
     let mut match_pat: Option<SmallBytes> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        // Negative numbers like `-5` are history offsets, not flags.
-        if b.len() < 2 || b[0] != b'-' || b[1].is_ascii_digit() {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'l' => list_mode = true,
-                b'n' => no_numbers = true,
-                b'r' => reverse = true,
-                b'd' => show_time = Some(b"%H:%M"),
-                b'f' => show_time = Some(b"%m/%d/%Y %H:%M"),
-                b'E' => show_time = Some(b"%d.%m.%Y %H:%M"),
-                b'i' => show_time = Some(b"%Y-%m-%d %H:%M"),
-                b'R' => read_file = true,
-                b'W' => write_file = true,
-                b'A' => append_file = true,
-                b'p' => push_local = true,
-                b'P' => pop_local = true,
-                b'D' | b'I' | b'L' | b'a' | b's' => {}
-                b'm' => {
-                    match_pat = take_opt_val(args, idx, b, ci, &mut consumed_next);
-                    break;
-                }
-                b'e' | b't' => {
-                    let _ = take_opt_val(args, idx, b, ci, &mut consumed_next);
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "fc",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
+    let mut fp = FlagParser::new(args).skip_dash_digit();
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'l' => list_mode = true,
+            b'n' => no_numbers = true,
+            b'r' => reverse = true,
+            b'd' => show_time = Some(b"%H:%M"),
+            b'f' => show_time = Some(b"%m/%d/%Y %H:%M"),
+            b'E' => show_time = Some(b"%d.%m.%Y %H:%M"),
+            b'i' => show_time = Some(b"%Y-%m-%d %H:%M"),
+            b'R' => read_file = true,
+            b'W' => write_file = true,
+            b'A' => append_file = true,
+            b'p' => push_local = true,
+            b'P' => pop_local = true,
+            b'D' | b'I' | b'L' | b'a' | b's' => {}
+            b'm' => match_pat = fp.take_arg().map(SmallBytes::from_slice),
+            b'e' | b't' => {
+                let _ = fp.take_arg();
             }
-            ci += 1;
+            _ => return Ok(fp.bad_option(world, "fc", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if pop_local {
         return Ok(ExitStatus::SUCCESS);
     }
@@ -280,22 +254,5 @@ fn resolve_history_range(
         (start, end)
     } else {
         (end, start)
-    }
-}
-
-fn take_opt_val(
-    args: &[SmallBytes],
-    idx: usize,
-    b: &[u8],
-    ci: usize,
-    consumed_next: &mut bool,
-) -> Option<SmallBytes> {
-    if ci + 1 < b.len() {
-        Some(SmallBytes::from_slice(&b[ci + 1..]))
-    } else if let Some(next) = args.get(idx + 1) {
-        *consumed_next = true;
-        Some(next.clone())
-    } else {
-        None
     }
 }

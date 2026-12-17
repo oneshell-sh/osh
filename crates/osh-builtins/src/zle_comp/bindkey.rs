@@ -5,6 +5,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_stderr};
 
 /// `bindkey [-ev] [-a] [-M keymap] [-N new [old]] [-A old new] [-D keymap] [-lL] [-rs] [key [widget]]`
@@ -26,77 +27,39 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
     let mut delete_km = false;
     let mut select_mode: Option<&'static str> = None;
     let mut prefix_filter: Option<Vec<u8>> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'e' => select_mode = Some("emacs"),
-                b'v' => select_mode = Some("viins"),
-                b'a' => {
-                    keymap = SmallBytes::from("vicmd");
-                    explicit_keymap = true;
-                }
-                b'l' => list_keymaps = true,
-                b'L' => as_commands = true,
-                b'r' => remove_mode = true,
-                b's' => string_mode = true,
-                b'N' => new_km = true,
-                b'A' => link_km = true,
-                b'D' => delete_km = true,
-                b'R' | b'm' => {}
-                b'M' => {
-                    let km = if ci + 1 < b.len() {
-                        SmallBytes::from_slice(&b[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.clone()
-                    } else {
-                        write_stderr(world, "bindkey", "option requires an argument: -M");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    keymap = km;
-                    explicit_keymap = true;
-                    break;
-                }
-                b'p' => {
-                    let pfx = if ci + 1 < b.len() {
-                        &b[ci + 1..]
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        next.as_bytes()
-                    } else {
-                        write_stderr(world, "bindkey", "option requires an argument: -p");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    prefix_filter = Some(decode_bindkey_seq(pfx));
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "bindkey",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'e' => select_mode = Some("emacs"),
+            b'v' => select_mode = Some("viins"),
+            b'a' => {
+                keymap = SmallBytes::from("vicmd");
+                explicit_keymap = true;
             }
-            ci += 1;
+            b'l' => list_keymaps = true,
+            b'L' => as_commands = true,
+            b'r' => remove_mode = true,
+            b's' => string_mode = true,
+            b'N' => new_km = true,
+            b'A' => link_km = true,
+            b'D' => delete_km = true,
+            b'R' | b'm' => {}
+            b'M' => match fp.take_arg_or_err(world, "bindkey", b'M') {
+                Ok(km) => {
+                    keymap = SmallBytes::from_slice(km);
+                    explicit_keymap = true;
+                }
+                Err(st) => return Ok(st),
+            },
+            b'p' => match fp.take_arg_or_err(world, "bindkey", b'p') {
+                Ok(pfx) => prefix_filter = Some(decode_bindkey_seq(pfx)),
+                Err(st) => return Ok(st),
+            },
+            _ => return Ok(fp.bad_option(world, "bindkey", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
 
     if let Some(target) = select_mode {
         state.keymaps.select_main(target);

@@ -12,369 +12,94 @@ pub(crate) struct ModuleCatalogEntry {
     pub default_autoload: bool,
 }
 
-const DATETIME_FEATURES: &[&str] = &[
-    "b:strftime",
-    "p:EPOCHSECONDS",
-    "p:EPOCHREALTIME",
-    "p:epochtime",
-];
-
-const SYSTEM_FEATURES: &[&str] = &[
-    "b:syserror",
-    "b:sysread",
-    "b:syswrite",
-    "b:sysopen",
-    "b:sysseek",
-    "b:zsystem",
-    "f:systell",
-    "p:errnos",
-    "p:sysparams",
-];
-
+#[rustfmt::skip]
 const PARAMETER_FEATURES: &[&str] = &[
-    "p:aliases",
-    "p:builtins",
-    "p:commands",
-    "p:dirstack",
-    "p:dis_aliases",
-    "p:dis_builtins",
-    "p:dis_functions",
-    "p:dis_functions_source",
-    "p:dis_galiases",
-    "p:dis_patchars",
-    "p:dis_reswords",
-    "p:dis_saliases",
-    "p:funcfiletrace",
-    "p:funcsourcetrace",
-    "p:funcstack",
-    "p:functions",
-    "p:functions_source",
-    "p:functrace",
-    "p:galiases",
-    "p:history",
-    "p:historywords",
-    "p:jobdirs",
-    "p:jobstates",
-    "p:jobtexts",
-    "p:modules",
-    "p:nameddirs",
-    "p:options",
-    "p:parameters",
-    "p:patchars",
-    "p:reswords",
-    "p:saliases",
-    "p:userdirs",
+    "p:aliases", "p:builtins", "p:commands", "p:dirstack", "p:dis_aliases", "p:dis_builtins",
+    "p:dis_functions", "p:dis_functions_source", "p:dis_galiases", "p:dis_patchars",
+    "p:dis_reswords", "p:dis_saliases", "p:funcfiletrace", "p:funcsourcetrace", "p:funcstack",
+    "p:functions", "p:functions_source", "p:functrace", "p:galiases", "p:history",
+    "p:historywords", "p:jobdirs", "p:jobstates", "p:jobtexts", "p:modules", "p:nameddirs",
+    "p:options", "p:parameters", "p:patchars", "p:reswords", "p:saliases", "p:userdirs",
     "p:usergroups",
 ];
 
-const ZUTIL_FEATURES: &[&str] = &["b:zformat", "b:zparseopts", "b:zregexparse", "b:zstyle"];
-
-const STAT_FEATURES: &[&str] = &["b:stat", "b:zstat"];
-
+#[rustfmt::skip]
 const FILES_FEATURES: &[&str] = &[
-    "b:chgrp",
-    "b:chmod",
-    "b:chown",
-    "b:ln",
-    "b:mkdir",
-    "b:mv",
-    "b:rm",
-    "b:rmdir",
-    "b:sync",
-    "b:zf_chgrp",
-    "b:zf_chmod",
-    "b:zf_chown",
-    "b:zf_ln",
-    "b:zf_mkdir",
-    "b:zf_mv",
-    "b:zf_rm",
-    "b:zf_rmdir",
-    "b:zf_sync",
+    "b:chgrp", "b:chmod", "b:chown", "b:ln", "b:mkdir", "b:mv", "b:rm", "b:rmdir", "b:sync",
+    "b:zf_chgrp", "b:zf_chmod", "b:zf_chown", "b:zf_ln", "b:zf_mkdir", "b:zf_mv", "b:zf_rm",
+    "b:zf_rmdir", "b:zf_sync",
 ];
 
-const PRIVATE_FEATURES: &[&str] = &["b:private"];
-
+#[rustfmt::skip]
 const MATHFUNC_FEATURES: &[&str] = &[
-    "f:abs",
-    "f:acos",
-    "f:acosh",
-    "f:asin",
-    "f:asinh",
-    "f:atan",
-    "f:atanh",
-    "f:cbrt",
-    "f:ceil",
-    "f:copysign",
-    "f:cos",
-    "f:cosh",
-    "f:erf",
-    "f:erfc",
-    "f:exp",
-    "f:expm1",
-    "f:fabs",
-    "f:float",
-    "f:floor",
-    "f:fmod",
-    "f:gamma",
-    "f:hypot",
-    "f:ilogb",
-    "f:int",
-    "f:j0",
-    "f:j1",
-    "f:jn",
-    "f:ldexp",
-    "f:lgamma",
-    "f:log",
-    "f:log10",
-    "f:log1p",
-    "f:log2",
-    "f:logb",
-    "f:nextafter",
-    "f:rand48",
-    "f:rint",
-    "f:scalb",
-    "f:signgam",
-    "f:sin",
-    "f:sinh",
-    "f:sqrt",
-    "f:tan",
-    "f:tanh",
-    "f:y0",
-    "f:y1",
-    "f:yn",
+    "f:abs", "f:acos", "f:acosh", "f:asin", "f:asinh", "f:atan", "f:atanh", "f:cbrt", "f:ceil",
+    "f:copysign", "f:cos", "f:cosh", "f:erf", "f:erfc", "f:exp", "f:expm1", "f:fabs", "f:float",
+    "f:floor", "f:fmod", "f:gamma", "f:hypot", "f:ilogb", "f:int", "f:j0", "f:j1", "f:jn",
+    "f:ldexp", "f:lgamma", "f:log", "f:log10", "f:log1p", "f:log2", "f:logb", "f:nextafter",
+    "f:rand48", "f:rint", "f:scalb", "f:signgam", "f:sin", "f:sinh", "f:sqrt", "f:tan", "f:tanh",
+    "f:y0", "f:y1", "f:yn",
 ];
 
-const PCRE_FEATURES: &[&str] = &[
-    "b:pcre_compile",
-    "b:pcre_study",
-    "b:pcre_match",
-    "C:pcre-match",
+#[rustfmt::skip]
+const SYSTEM_FEATURES: &[&str] = &[
+    "b:syserror", "b:sysread", "b:syswrite", "b:sysopen", "b:sysseek", "b:zsystem", "f:systell",
+    "p:errnos", "p:sysparams",
 ];
-const REGEX_FEATURES: &[&str] = &["C:regex-match"];
-const ZFTP_FEATURES: &[&str] = &["b:zftp"];
-const MAPFILE_FEATURES: &[&str] = &["p:mapfile"];
-const ZPTY_FEATURES: &[&str] = &["b:zpty"];
-const ZSELECT_FEATURES: &[&str] = &["b:zselect"];
-const ZLE_FEATURES: &[&str] = &["b:bindkey", "b:vared", "b:zle"];
-const COMPLETE_FEATURES: &[&str] = &["b:compadd", "b:compset"];
+
+#[rustfmt::skip]
 const COMPUTIL_FEATURES: &[&str] = &[
-    "b:comparguments",
-    "b:compdescribe",
-    "b:compfiles",
-    "b:compgroups",
-    "b:compquote",
-    "b:comptags",
-    "b:comptry",
-    "b:compvalues",
+    "b:comparguments", "b:compdescribe", "b:compfiles", "b:compgroups", "b:compquote",
+    "b:comptags", "b:comptry", "b:compvalues",
 ];
-const EXAMPLE_FEATURES: &[&str] = &[
-    "b:example",
-    "c:ex",
-    "C:ex",
-    "p:exint",
-    "p:exstr",
-    "p:exarr",
-    "f:sum",
-];
-const EMPTY_FEATURES: &[&str] = &[];
+
+macro_rules! catalog {
+    ($(($name:literal, $feats:expr, $auto:expr)),* $(,)?) => {
+        &[$(ModuleCatalogEntry { name: $name, features: $feats, default_autoload: $auto }),*]
+    };
+}
 
 /// Sorted `.rodata` catalog of standard Zsh 5.9 modules.
-pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = &[
-    ModuleCatalogEntry {
-        name: "zsh/attr",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/cap",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/clone",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/compctl",
-        features: Some(&["b:compctl"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/complete",
-        features: Some(COMPLETE_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/complist",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/computil",
-        features: Some(COMPUTIL_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/curses",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/datetime",
-        features: Some(DATETIME_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/db/gdbm",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/deltochar",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/example",
-        features: Some(EXAMPLE_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/files",
-        features: Some(FILES_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/langinfo",
-        features: Some(&["p:langinfo"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/main",
-        features: None,
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/mapfile",
-        features: Some(MAPFILE_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/mathfunc",
-        features: Some(MATHFUNC_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/nearcolor",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/net/socket",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/net/tcp",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/newuser",
-        features: Some(EMPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/param/private",
-        features: Some(PRIVATE_FEATURES),
-        default_autoload: true,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/parameter",
-        features: Some(PARAMETER_FEATURES),
-        default_autoload: true,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/pcre",
-        features: Some(PCRE_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/regex",
-        features: Some(REGEX_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/rlimits",
-        features: Some(&["b:limit", "b:ulimit", "b:unlimit"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/sched",
-        features: Some(&["b:sched"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/stat",
-        features: Some(STAT_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/system",
-        features: Some(SYSTEM_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/termcap",
-        features: Some(&["b:echotc", "p:termcap"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/terminfo",
-        features: Some(&["b:echoti", "p:terminfo"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/watch",
-        features: Some(&["b:log"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zftp",
-        features: Some(ZFTP_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zle",
-        features: Some(ZLE_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zleparameter",
-        features: Some(&["p:keymaps", "p:widgets"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zprof",
-        features: Some(&["b:zprof"]),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zpty",
-        features: Some(ZPTY_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zselect",
-        features: Some(ZSELECT_FEATURES),
-        default_autoload: false,
-    },
-    ModuleCatalogEntry {
-        name: "zsh/zutil",
-        features: Some(ZUTIL_FEATURES),
-        default_autoload: false,
-    },
+#[rustfmt::skip]
+pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
+    ("zsh/attr", Some(&[]), false),
+    ("zsh/cap", Some(&[]), false),
+    ("zsh/clone", Some(&[]), false),
+    ("zsh/compctl", Some(&["b:compctl"]), false),
+    ("zsh/complete", Some(&["b:compadd", "b:compset"]), false),
+    ("zsh/complist", Some(&[]), false),
+    ("zsh/computil", Some(COMPUTIL_FEATURES), false),
+    ("zsh/curses", Some(&[]), false),
+    ("zsh/datetime", Some(&["b:strftime", "p:EPOCHSECONDS", "p:EPOCHREALTIME", "p:epochtime"]), false),
+    ("zsh/db/gdbm", Some(&[]), false),
+    ("zsh/deltochar", Some(&[]), false),
+    ("zsh/example", Some(&["b:example", "c:ex", "C:ex", "p:exint", "p:exstr", "p:exarr", "f:sum"]), false),
+    ("zsh/files", Some(FILES_FEATURES), false),
+    ("zsh/langinfo", Some(&["p:langinfo"]), false),
+    ("zsh/main", None, false),
+    ("zsh/mapfile", Some(&["p:mapfile"]), false),
+    ("zsh/mathfunc", Some(MATHFUNC_FEATURES), false),
+    ("zsh/nearcolor", Some(&[]), false),
+    ("zsh/net/socket", Some(&[]), false),
+    ("zsh/net/tcp", Some(&[]), false),
+    ("zsh/newuser", Some(&[]), false),
+    ("zsh/param/private", Some(&["b:private"]), true),
+    ("zsh/parameter", Some(PARAMETER_FEATURES), true),
+    ("zsh/pcre", Some(&["b:pcre_compile", "b:pcre_study", "b:pcre_match", "C:pcre-match"]), false),
+    ("zsh/regex", Some(&["C:regex-match"]), false),
+    ("zsh/rlimits", Some(&["b:limit", "b:ulimit", "b:unlimit"]), false),
+    ("zsh/sched", Some(&["b:sched"]), false),
+    ("zsh/stat", Some(&["b:stat", "b:zstat"]), false),
+    ("zsh/system", Some(SYSTEM_FEATURES), false),
+    ("zsh/termcap", Some(&["b:echotc", "p:termcap"]), false),
+    ("zsh/terminfo", Some(&["b:echoti", "p:terminfo"]), false),
+    ("zsh/watch", Some(&["b:log"]), false),
+    ("zsh/zftp", Some(&["b:zftp"]), false),
+    ("zsh/zle", Some(&["b:bindkey", "b:vared", "b:zle"]), false),
+    ("zsh/zleparameter", Some(&["p:keymaps", "p:widgets"]), false),
+    ("zsh/zprof", Some(&["b:zprof"]), false),
+    ("zsh/zpty", Some(&["b:zpty"]), false),
+    ("zsh/zselect", Some(&["b:zselect"]), false),
+    ("zsh/zutil", Some(&["b:zformat", "b:zparseopts", "b:zregexparse", "b:zstyle"]), false),
 ];
 
 /// Looks up a standard module in [`MODULE_CATALOG`] via binary search.
@@ -389,9 +114,10 @@ pub(crate) fn lookup_module(name: &[u8]) -> Option<&'static ModuleCatalogEntry> 
 /// Converts a static feature list (`&["b:strftime", ...]`) into typed [`ModuleFeature`] values.
 #[must_use]
 pub(crate) fn catalog_features(entry: &ModuleCatalogEntry) -> Option<Vec<ModuleFeature>> {
-    let raw = entry.features?;
     Some(
-        raw.iter()
+        entry
+            .features?
+            .iter()
             .filter_map(|s| ModuleFeature::parse_spec(s.as_bytes()).map(|(_, f)| f))
             .collect(),
     )
@@ -410,44 +136,10 @@ pub(crate) const POSIX_ERRNOS: &[&str] = &[
 pub(crate) fn is_vm_lazy_param(name: &[u8]) -> bool {
     matches!(
         name,
-        b"EPOCHSECONDS"
-            | b"EPOCHREALTIME"
-            | b"aliases"
-            | b"builtins"
-            | b"commands"
-            | b"dirstack"
-            | b"dis_aliases"
-            | b"dis_builtins"
-            | b"dis_functions"
-            | b"dis_functions_source"
-            | b"dis_galiases"
-            | b"dis_patchars"
-            | b"dis_reswords"
-            | b"dis_saliases"
-            | b"funcfiletrace"
-            | b"funcsourcetrace"
-            | b"funcstack"
-            | b"functions"
-            | b"functions_source"
-            | b"functrace"
-            | b"galiases"
-            | b"history"
-            | b"historywords"
-            | b"jobdirs"
-            | b"jobstates"
-            | b"jobtexts"
-            | b"modules"
-            | b"nameddirs"
-            | b"options"
-            | b"parameters"
-            | b"patchars"
-            | b"reswords"
-            | b"saliases"
-            | b"userdirs"
-            | b"usergroups"
-            | b"widgets"
-            | b"keymaps"
-    )
+        b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"widgets" | b"keymaps"
+    ) || PARAMETER_FEATURES
+        .iter()
+        .any(|f| f.as_bytes().strip_prefix(b"p:") == Some(name))
 }
 
 /// Human-readable kind label matching Zsh `zmodload -ub/-uc/-up/-uf` error messages.
@@ -467,9 +159,6 @@ pub(crate) fn canonicalize_module_name(raw: &[u8]) -> SmallBytes {
     if raw.contains(&b'/') {
         SmallBytes::from_slice(raw)
     } else {
-        let mut full = Vec::with_capacity(4 + raw.len());
-        full.extend_from_slice(b"zsh/");
-        full.extend_from_slice(raw);
-        SmallBytes::from(full)
+        SmallBytes::from([b"zsh/", raw].concat())
     }
 }

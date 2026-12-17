@@ -241,10 +241,6 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some(first) => coerce_scalar_to_arith(ctx, first.as_bytes(), depth),
             None => Ok(ArithVal::Int(0)),
         },
-        Value::SparseArray(ref map) => match map.values().next() {
-            Some(first) => coerce_scalar_to_arith(ctx, first.as_bytes(), depth),
-            None => Ok(ArithVal::Int(0)),
-        },
         Value::AssocArray(_) => Ok(ArithVal::Int(0)),
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use osh_core::{
@@ -6,7 +5,6 @@ use osh_core::{
     SemanticsPolicy, Signal, SmallBytes, SourceId, Span,
 };
 use osh_hir::{AssignScope, HirUnit};
-use osh_mir::MirBuilder;
 use rustc_hash::FxHashMap;
 
 use super::*;
@@ -70,27 +68,6 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
         arr.get_indexed(5, ArrayBase::OneBased),
         Some("epsilon".into())
     );
-
-    let mut sparse = Value::SparseArray(Box::new(BTreeMap::from([
-        (2, SmallBytes::from("two")),
-        (10, SmallBytes::from("ten")),
-    ])));
-    assert_eq!(
-        sparse.get_indexed(2, ArrayBase::ZeroBased),
-        Some("two".into())
-    );
-    assert_eq!(
-        sparse.get_indexed(-1, ArrayBase::ZeroBased),
-        Some("ten".into())
-    );
-    assert_eq!(
-        sparse.get_indexed(-9, ArrayBase::ZeroBased),
-        Some("two".into())
-    );
-    assert_eq!(sparse.get_indexed(-2, ArrayBase::ZeroBased), None);
-    sparse.set_indexed(4, ArrayBase::ZeroBased, SmallBytes::from("two"));
-    sparse.apply_unique();
-    assert_eq!(sparse.len_elements(), 2);
 
     let mut map = FxHashMap::default();
     map.insert(SmallBytes::from("b"), SmallBytes::from("World"));
@@ -549,13 +526,6 @@ fn alias_fingerprint_func_job_hook_and_module_tables() {
     assert!(f2.id > f1.id);
     assert_eq!(sh.functions_mut().record_call(a), Some(1));
     assert_eq!(sh.functions_mut().record_call(a), Some(2));
-    let mir = Arc::new(
-        MirBuilder::new(Some(a), DialectId::Zsh)
-            .try_finish()
-            .unwrap(),
-    );
-    assert!(sh.functions_mut().set_mir(a, mir));
-    assert!(sh.functions.get(a).unwrap().mir.is_some());
 
     let j1 = sh
         .jobs

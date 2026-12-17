@@ -256,7 +256,7 @@ fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
     let _ = state
         .scopes
         .set_var(sym, Value::Scalar(encoded), AssignScope::Global, &policy);
-    if let Some(fi) = state.scopes.frames.get_mut(1)
+    if let Some(fi) = state.scopes.frames.first_mut()
         && let Some(si) = fi.find_slot(sym)
         && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
     {

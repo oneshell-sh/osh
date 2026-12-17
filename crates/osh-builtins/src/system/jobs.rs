@@ -5,6 +5,7 @@ use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{SIGNALS, parse_int_arg, parse_signal, signal_name, write_all_fd, write_stderr};
 
 /// `jobs [-lprs] [job ...]`
@@ -18,38 +19,24 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     let mut long_fmt = false;
     let mut running_only = false;
     let mut stopped_only = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'p' => pids_only = true,
+            b'l' => long_fmt = true,
+            b'r' => running_only = true,
+            b's' => stopped_only = true,
+            b'd' | b'Z' => {}
+            _ => return Ok(fp.bad_option(world, "jobs", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'p' => pids_only = true,
-                b'l' => long_fmt = true,
-                b'r' => running_only = true,
-                b's' => stopped_only = true,
-                b'd' | b'Z' => {}
-                _ => {
-                    write_stderr(world, "jobs", &format!("bad option: -{}", char::from(c)));
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
 
     poll_job_states(state, world);
 
-    let filter_ids: Option<Vec<JobId>> = if idx < args.len() {
-        let mut ids = Vec::with_capacity(args.len() - idx);
-        for spec in &args[idx..] {
+    let rest = fp.rest();
+    let filter_ids: Option<Vec<JobId>> = if !rest.is_empty() {
+        let mut ids = Vec::with_capacity(rest.len());
+        for spec in rest {
             let Some(id) = resolve_jobs_spec(state, spec.as_bytes()) else {
                 write_stderr(
                     world,

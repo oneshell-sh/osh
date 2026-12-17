@@ -7,6 +7,7 @@ use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{eval_shift_count, is_valid_ident, write_all_fd, write_stderr};
 use crate::vars::print_vars_matching;
 
@@ -29,33 +30,14 @@ fn run_unset<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut funcs = default_funcs;
     let mut pattern_mode = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'f' => funcs = true,
+            b'v' => funcs = false,
+            b'm' => pattern_mode = true,
+            _ => return Ok(fp.bad_option(world, cmd_name, c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'f' => funcs = true,
-                b'v' => funcs = false,
-                b'm' => pattern_mode = true,
-                _ => {
-                    write_stderr(
-                        world,
-                        cmd_name,
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
 
     let mut status = ExitStatus::SUCCESS;
@@ -67,27 +49,22 @@ fn run_unset<W: OsWorld>(
     let strict_unfunc = state.policy.dialect == DialectId::Zsh
         && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
 
-    for arg in &args[idx..] {
+    for arg in fp.rest() {
         let raw = arg.as_bytes();
         if funcs {
             if pattern_mode {
                 let pat = compile_pattern_bytes(raw, opts);
-                let matching: Vec<Symbol> = state
-                    .functions
-                    .iter()
-                    .filter_map(|(&sym, _)| {
-                        let name = state.interner.try_resolve(sym)?;
-                        pat.is_match(name).then_some(sym)
+                let collect_syms = |iter: &mut dyn Iterator<Item = Symbol>| -> Vec<Symbol> {
+                    iter.filter(|&sym| {
+                        state
+                            .interner
+                            .try_resolve(sym)
+                            .is_some_and(|n| pat.is_match(n))
                     })
-                    .collect();
-                let auto_matching: Vec<Symbol> = state
-                    .autoloads
-                    .iter()
-                    .filter_map(|(&sym, _)| {
-                        let name = state.interner.try_resolve(sym)?;
-                        pat.is_match(name).then_some(sym)
-                    })
-                    .collect();
+                    .collect()
+                };
+                let matching = collect_syms(&mut state.functions.iter().map(|(&s, _)| s));
+                let auto_matching = collect_syms(&mut state.autoloads.iter().map(|(&s, _)| s));
                 if matching.is_empty() && auto_matching.is_empty() && strict_unfunc {
                     status = ExitStatus::FAILURE;
                 }
@@ -218,30 +195,16 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut pop_end = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"-p" {
+    let mut fp = FlagParser::new(args).skip_dash_digit();
+    while let Some((_, c)) = fp.next_flag() {
+        if c == b'p' {
             pop_end = true;
-            idx += 1;
-            continue;
+        } else {
+            return Ok(fp.bad_option(world, "shift", c));
         }
-        if b.len() >= 2 && b[0] == b'-' && !b[1].is_ascii_digit() {
-            write_stderr(
-                world,
-                "shift",
-                &format!("bad option: {}", String::from_utf8_lossy(b)),
-            );
-            return Ok(ExitStatus::FAILURE);
-        }
-        break;
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     let (count, targets): (usize, &[SmallBytes]) = if rest.is_empty() {
         (1, &[])
     } else if let Some(n) = eval_shift_count(rest[0].as_bytes(), state, world, host)? {
@@ -271,20 +234,15 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     let policy = state.policy.clone();
     for arr_arg in targets {
-        let arr_name = arr_arg.as_bytes();
-        let Some(sym) = state.interner.lookup(arr_name) else {
-            status = ExitStatus::FAILURE;
-            continue;
-        };
-        let Some(mut val) = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.clone())
+        let Some((sym, Value::DenseArray(mut elems))) =
+            state.interner.lookup(arr_arg.as_bytes()).and_then(|sym| {
+                state
+                    .scopes
+                    .get(sym, state.policy.scope_mode)
+                    .and_then(|s| s.value.clone())
+                    .map(|v| (sym, v))
+            })
         else {
-            status = ExitStatus::FAILURE;
-            continue;
-        };
-        let Value::DenseArray(ref mut elems) = val else {
             status = ExitStatus::FAILURE;
             continue;
         };
@@ -299,7 +257,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         }
         state
             .scopes
-            .set_var(sym, val, AssignScope::Default, &policy)?;
+            .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
     }
     Ok(status)
 }
@@ -314,113 +272,77 @@ pub(crate) fn builtin_set<W: OsWorld>(
     if args.is_empty() {
         return print_vars_matching(state, world, VarFlags::empty(), None, "");
     }
-    let mut idx = 0usize;
     let mut set_positional = false;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
+    let mut fp = FlagParser::new(args).with_plus();
+    loop {
+        if fp.take_raw_if(|b| b == b"--").is_some() {
             set_positional = true;
             break;
         }
-        if b == b"-" {
-            idx += 1;
-            if idx < args.len() {
+        if fp.take_raw_if(|b| b == b"-").is_some() {
+            set_positional = !fp.rest().is_empty();
+            break;
+        }
+        let Some((is_plus, c)) = fp.next_flag() else {
+            if !fp.rest().is_empty() {
                 set_positional = true;
             }
             break;
-        }
-        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
-            set_positional = true;
-            break;
-        }
-        let enable = b[0] == b'-';
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'A' => {
-                    let (arr_name, vals_start) = if ci + 1 < b.len() {
-                        (Some(&b[ci + 1..]), idx + 1)
-                    } else if let Some(next) = args.get(idx + 1) {
-                        (Some(next.as_bytes()), idx + 2)
-                    } else {
-                        (None, idx + 1)
-                    };
-                    let Some(name_bytes) = arr_name else {
-                        return Ok(ExitStatus::SUCCESS);
-                    };
-                    return apply_set_array(
-                        name_bytes,
-                        enable,
-                        &args[vals_start.min(args.len())..],
-                        state,
-                        world,
-                    );
-                }
-                b'e' => {
-                    let _ = state.set_zsh_option("errexit", enable);
-                }
-                b'u' => state.policy_mut().nounset = enable,
-                b'f' => state.policy_mut().glob_on_expansion = !enable,
-                b'C' => {
-                    let _ = state.set_zsh_option("clobber", !enable);
-                }
-                b'n' => state.no_exec = enable,
-                b'x' => {
-                    let _ = state.set_zsh_option("xtrace", enable);
-                }
-                b'a' => {
-                    let _ = state.set_zsh_option("allexport", enable);
-                }
-                b'v' | b'h' | b'm' => {}
-                b'o' => {
-                    let opt_name = if ci + 1 < b.len() {
-                        Some(&b[ci + 1..])
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        Some(next.as_bytes())
-                    } else {
-                        None
-                    };
-                    match opt_name {
-                        None => {
-                            let mut out = Vec::new();
-                            for (opt, on) in state.list_zsh_options() {
-                                let raw_name = String::from_utf8_lossy(opt.as_bytes());
-                                let (disp_name, disp_on) =
-                                    format_set_o_option(&raw_name, on, state);
-                                let line = format!(
-                                    "{disp_name:<22}{}\n",
-                                    if disp_on { "on" } else { "off" }
-                                );
-                                out.extend_from_slice(line.as_bytes());
-                            }
-                            write_all_fd(world, Fd::STDOUT, &out)?;
-                        }
-                        Some(name_b) => {
-                            let name = String::from_utf8_lossy(name_b);
-                            if let Err(err) = state.set_zsh_option(&name, enable) {
-                                write_stderr(world, "set", &err.to_string());
-                                return Ok(ExitStatus::FAILURE);
-                            }
-                        }
-                    }
-                    break;
-                }
-                other => {
-                    write_stderr(world, "set", &format!("unknown option: -{}", other as char));
-                    return Ok(ExitStatus::FAILURE);
-                }
+        };
+        let enable = !is_plus;
+        match c {
+            b'A' => {
+                let Some(name_bytes) = fp.take_arg() else {
+                    return Ok(ExitStatus::SUCCESS);
+                };
+                return apply_set_array(name_bytes, enable, fp.rest(), state, world);
             }
-            ci += 1;
+            b'e' => {
+                let _ = state.set_zsh_option("errexit", enable);
+            }
+            b'u' => state.policy_mut().nounset = enable,
+            b'f' => state.policy_mut().glob_on_expansion = !enable,
+            b'C' => {
+                let _ = state.set_zsh_option("clobber", !enable);
+            }
+            b'n' => state.no_exec = enable,
+            b'x' => {
+                let _ = state.set_zsh_option("xtrace", enable);
+            }
+            b'a' => {
+                let _ = state.set_zsh_option("allexport", enable);
+            }
+            b'v' | b'h' | b'm' => {}
+            b'o' => match fp.take_arg() {
+                None => {
+                    let mut out = Vec::new();
+                    for (opt, on) in state.list_zsh_options() {
+                        let raw_name = String::from_utf8_lossy(opt.as_bytes());
+                        let (disp_name, disp_on) = format_set_o_option(&raw_name, on, state);
+                        out.extend_from_slice(
+                            format!("{disp_name:<22}{}\n", if disp_on { "on" } else { "off" })
+                                .as_bytes(),
+                        );
+                    }
+                    write_all_fd(world, Fd::STDOUT, &out)?;
+                }
+                Some(name_b) => {
+                    if let Err(err) = state.set_zsh_option(&String::from_utf8_lossy(name_b), enable)
+                    {
+                        write_stderr(world, "set", &err.to_string());
+                        return Ok(ExitStatus::FAILURE);
+                    }
+                }
+            },
+            other => {
+                write_stderr(world, "set", &format!("unknown option: -{}", other as char));
+                return Ok(ExitStatus::FAILURE);
+            }
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
     if set_positional {
-        state.scopes.set_positional_params(args[idx..].to_vec());
+        state.scopes.set_positional_params(fp.rest().to_vec());
     }
     Ok(ExitStatus::SUCCESS)
 }

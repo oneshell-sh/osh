@@ -128,53 +128,29 @@ pub(crate) fn unescape_bytes(
         }
         i += 1;
         match input[i] {
-            b'a' => {
-                out.push(0x07);
-                i += 1;
-            }
-            b'b' => {
-                out.push(0x08);
-                i += 1;
-            }
             b'c' => return true,
-            b'e' | b'E' => {
-                out.push(0x1b);
+            b'a' | b'b' | b'e' | b'E' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' => {
+                out.push(match input[i] {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'e' | b'E' => 0x1b,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    _ => b'\\',
+                });
                 i += 1;
             }
-            b'f' => {
-                out.push(0x0c);
+            b'\'' | b'"' if allow_bare_octal => {
+                out.push(input[i]);
                 i += 1;
             }
-            b'n' => {
-                out.push(b'\n');
-                i += 1;
-            }
-            b'r' => {
-                out.push(b'\r');
-                i += 1;
-            }
-            b't' => {
-                out.push(b'\t');
-                i += 1;
-            }
-            b'v' => {
-                out.push(0x0b);
-                i += 1;
-            }
-            b'\\' => {
-                out.push(b'\\');
-                i += 1;
-            }
-            b'\'' if allow_bare_octal => {
-                out.push(b'\'');
-                i += 1;
-            }
-            b'"' if allow_bare_octal => {
-                out.push(b'"');
-                i += 1;
-            }
-            b'0' => {
-                i += 1;
+            b'0' | b'1'..=b'7' if input[i] == b'0' || allow_bare_octal => {
+                if input[i] == b'0' {
+                    i += 1;
+                }
                 let mut val = 0u32;
                 let mut digits = 0;
                 while i < input.len() && digits < 3 && (b'0'..=b'7').contains(&input[i]) {
@@ -184,58 +160,24 @@ pub(crate) fn unescape_bytes(
                 }
                 out.push((val & 0xff) as u8);
             }
-            b'1'..=b'7' if allow_bare_octal => {
-                let mut val = 0u32;
-                let mut digits = 0;
-                while i < input.len() && digits < 3 && (b'0'..=b'7').contains(&input[i]) {
-                    val = (val << 3) | u32::from(input[i] - b'0');
-                    i += 1;
-                    digits += 1;
-                }
-                out.push((val & 0xff) as u8);
-            }
-            b'x' => {
-                i += 1;
-                let mut val = 0u32;
-                let mut digits = 0;
-                while i < input.len() && digits < 2 {
-                    if let Some(d) = hex_val(input[i]) {
-                        val = (val << 4) | d;
-                        i += 1;
-                        digits += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if digits > 0 {
-                    out.push((val & 0xff) as u8);
-                } else {
-                    out.extend_from_slice(b"\\x");
-                }
-            }
-            b'u' | b'U' => {
-                let max_digits = if input[i] == b'u' { 4 } else { 8 };
+            b'x' | b'u' | b'U' => {
                 let esc = input[i];
+                let max_digits = match esc {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
                 i += 1;
-                let mut val = 0u32;
-                let mut digits = 0;
-                while i < input.len() && digits < max_digits {
-                    if let Some(d) = hex_val(input[i]) {
-                        val = (val << 4) | d;
-                        i += 1;
-                        digits += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if digits > 0
-                    && let Some(ch) = char::from_u32(val)
-                {
+                let (val, digits) = scan_hex_digits(input, &mut i, max_digits);
+                if digits == 0 {
+                    out.extend_from_slice(&[b'\\', esc]);
+                } else if esc == b'x' {
+                    out.push((val & 0xff) as u8);
+                } else if let Some(ch) = char::from_u32(val) {
                     let mut enc = [0u8; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
                 } else {
-                    out.push(b'\\');
-                    out.push(esc);
+                    out.extend_from_slice(&[b'\\', esc]);
                 }
             }
             other => {
@@ -250,13 +192,17 @@ pub(crate) fn unescape_bytes(
     false
 }
 
-fn hex_val(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some(u32::from(b - b'0')),
-        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
-        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
-        _ => None,
+fn scan_hex_digits(input: &[u8], i: &mut usize, max_digits: usize) -> (u32, usize) {
+    let (mut val, mut digits) = (0u32, 0usize);
+    while *i < input.len() && digits < max_digits {
+        let Some(d) = (input[*i] as char).to_digit(16) else {
+            break;
+        };
+        val = (val << 4) | d;
+        *i += 1;
+        digits += 1;
     }
+    (val, digits)
 }
 
 /// Shell-quotes `bytes` using Zsh backslash-quoting style (matches `printf '%q'`).
@@ -362,20 +308,26 @@ pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallByt
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b':'))
 }
 
-/// Resolves an external executable on `path_override` or `$PATH`.
-pub(crate) fn resolve_path_exec<W: OsWorld>(
+fn scan_path_execs<W: OsWorld>(
     state: &ShellState,
     world: &W,
     cmd: &[u8],
     path_override: Option<&[u8]>,
-) -> Option<NulFreeBytes> {
+    stop_first: bool,
+) -> Vec<NulFreeBytes> {
+    let mut out = Vec::new();
     if cmd.is_empty() || cmd.contains(&0) {
-        return None;
+        return out;
     }
     if cmd.contains(&b'/') {
-        let nfb = NulFreeBytes::new(cmd).ok()?;
-        let meta = world.stat(&nfb).ok()?;
-        return (meta.is_file && (meta.mode & 0o111) != 0).then_some(nfb);
+        if let Ok(nfb) = NulFreeBytes::new(cmd)
+            && world
+                .stat(&nfb)
+                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+        {
+            out.push(nfb);
+        }
+        return out;
     }
     let path_owned;
     let path_bytes = match path_override {
@@ -389,11 +341,7 @@ pub(crate) fn resolve_path_exec<W: OsWorld>(
     };
     for dir in path_bytes.split(|&b| b == b':') {
         let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());
-        if dir.is_empty() {
-            cand.push(b'.');
-        } else {
-            cand.extend_from_slice(dir);
-        }
+        cand.extend_from_slice(if dir.is_empty() { b"." } else { dir });
         if !cand.ends_with(b"/") {
             cand.push(b'/');
         }
@@ -402,11 +350,27 @@ pub(crate) fn resolve_path_exec<W: OsWorld>(
             && world
                 .stat(&nfb)
                 .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+            && (stop_first || !out.contains(&nfb))
         {
-            return Some(nfb);
+            out.push(nfb);
+            if stop_first {
+                break;
+            }
         }
     }
-    None
+    out
+}
+
+/// Resolves an external executable on `path_override` or `$PATH`.
+pub(crate) fn resolve_path_exec<W: OsWorld>(
+    state: &ShellState,
+    world: &W,
+    cmd: &[u8],
+    path_override: Option<&[u8]>,
+) -> Option<NulFreeBytes> {
+    scan_path_execs(state, world, cmd, path_override, true)
+        .into_iter()
+        .next()
 }
 
 /// Resolves every matching executable on `$PATH` (for `whence -a`).
@@ -415,74 +379,17 @@ pub(crate) fn resolve_all_path_execs<W: OsWorld>(
     world: &W,
     cmd: &[u8],
 ) -> Vec<NulFreeBytes> {
-    let mut out = Vec::new();
-    if cmd.is_empty() || cmd.contains(&0) {
-        return out;
-    }
-    if cmd.contains(&b'/') {
-        if let Some(p) = resolve_path_exec(state, world, cmd, None) {
-            out.push(p);
-        }
-        return out;
-    }
-    let path_val = get_var_scalar(state, b"path")
-        .or_else(|| get_var_scalar(state, b"PATH"))
-        .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
-    for dir in path_val.as_bytes().split(|&b| b == b':') {
-        let mut cand = Vec::with_capacity(dir.len() + 1 + cmd.len());
-        if dir.is_empty() {
-            cand.push(b'.');
-        } else {
-            cand.extend_from_slice(dir);
-        }
-        if !cand.ends_with(b"/") {
-            cand.push(b'/');
-        }
-        cand.extend_from_slice(cmd);
-        if let Ok(nfb) = NulFreeBytes::new(cand)
-            && world
-                .stat(&nfb)
-                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
-            && !out.contains(&nfb)
-        {
-            out.push(nfb);
-        }
-    }
-    out
+    scan_path_execs(state, world, cmd, None, false)
 }
 
 /// Static Linux POSIX signal table `(number, short_name)`.
+#[rustfmt::skip]
 pub(crate) const SIGNALS: &[(i32, &str)] = &[
-    (1, "HUP"),
-    (2, "INT"),
-    (3, "QUIT"),
-    (4, "ILL"),
-    (5, "TRAP"),
-    (6, "ABRT"),
-    (7, "BUS"),
-    (8, "FPE"),
-    (9, "KILL"),
-    (10, "USR1"),
-    (11, "SEGV"),
-    (12, "USR2"),
-    (13, "PIPE"),
-    (14, "ALRM"),
-    (15, "TERM"),
-    (17, "CHLD"),
-    (18, "CONT"),
-    (19, "STOP"),
-    (20, "TSTP"),
-    (21, "TTIN"),
-    (22, "TTOU"),
-    (23, "URG"),
-    (24, "XCPU"),
-    (25, "XFSZ"),
-    (26, "VTALRM"),
-    (27, "PROF"),
-    (28, "WINCH"),
-    (29, "IO"),
-    (30, "PWR"),
-    (31, "SYS"),
+    (1, "HUP"), (2, "INT"), (3, "QUIT"), (4, "ILL"), (5, "TRAP"), (6, "ABRT"),
+    (7, "BUS"), (8, "FPE"), (9, "KILL"), (10, "USR1"), (11, "SEGV"), (12, "USR2"),
+    (13, "PIPE"), (14, "ALRM"), (15, "TERM"), (17, "CHLD"), (18, "CONT"), (19, "STOP"),
+    (20, "TSTP"), (21, "TTIN"), (22, "TTOU"), (23, "URG"), (24, "XCPU"), (25, "XFSZ"),
+    (26, "VTALRM"), (27, "PROF"), (28, "WINCH"), (29, "IO"), (30, "PWR"), (31, "SYS"),
 ];
 
 /// Parses a POSIX signal specification (number or name with optional `SIG` prefix).

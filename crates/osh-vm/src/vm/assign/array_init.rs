@@ -269,16 +269,6 @@ pub(super) fn promote_existing_to_dense(existing: Option<&Value>) -> (Vec<SmallB
         Some(Value::Scalar(s)) => (vec![s.clone()], false),
         Some(Value::Integer(n)) => (vec![SmallBytes::from(n.to_string())], true),
         Some(Value::Float(f)) => (vec![SmallBytes::from(format!("{f}"))], true),
-        Some(Value::SparseArray(map)) => {
-            let max_idx = map.keys().copied().max().unwrap_or(0);
-            let mut v = vec![SmallBytes::empty(); max_idx];
-            for (&k, val) in map.iter() {
-                if k > 0 {
-                    v[k - 1] = val.clone();
-                }
-            }
-            (v, false)
-        }
         _ => (Vec::new(), false),
     }
 }

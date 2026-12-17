@@ -14,6 +14,13 @@ pub(crate) const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
     .union(VarFlags::RIGHT_JUSTIFY)
     .union(VarFlags::ZERO_FILL);
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum NumKind {
+    Scalar,
+    Integer,
+    Float,
+}
+
 /// Formats a borrowed [`Value`] into a [`ParamVal`] without cloning `VarSlot` or rebuilding
 /// an intermediate `FxHashMap` for associative arrays.
 #[must_use]
@@ -24,125 +31,53 @@ pub(crate) fn format_borrowed_slot_value(
     c_bases: bool,
     octal_zeroes: bool,
 ) -> ParamVal {
-    if !flags.intersects(FORMAT_FLAGS) {
-        return match val {
-            Value::Scalar(s) => ParamVal::Scalar(s.clone()),
-            Value::DenseArray(v) => ParamVal::Array(v.clone()),
-            Value::AssocArray(m) => {
-                ParamVal::Assoc(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            }
-            Value::SparseArray(m) => ParamVal::Array(m.values().cloned().collect()),
-            Value::Integer(n) => format_slot_value(
-                Value::Integer(*n),
-                flags,
-                justify_width,
-                c_bases,
-                octal_zeroes,
-            ),
-            Value::Float(f) => format_slot_value(
-                Value::Float(*f),
-                flags,
-                justify_width,
-                c_bases,
-                octal_zeroes,
-            ),
-        };
-    }
+    let has_fmt = flags.intersects(FORMAT_FLAGS);
     match val {
         Value::Scalar(s) => {
+            if !has_fmt {
+                return ParamVal::Scalar(s.clone());
+            }
             let cased = apply_case_bytes(s.clone(), flags);
             ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Scalar))
         }
-        Value::Integer(n) => format_slot_value(
-            Value::Integer(*n),
-            flags,
-            justify_width,
-            c_bases,
-            octal_zeroes,
-        ),
-        Value::Float(f) => format_slot_value(
-            Value::Float(*f),
-            flags,
-            justify_width,
-            c_bases,
-            octal_zeroes,
-        ),
-        Value::DenseArray(v) => ParamVal::Array(
+        Value::Integer(n) => {
+            let formatted =
+                crate::arith::mathfunc::format_var_int(*n, flags, c_bases, octal_zeroes);
+            let cased = apply_case_bytes(formatted, flags);
+            ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Integer))
+        }
+        Value::Float(f) => {
+            let formatted = crate::arith::mathfunc::format_var_float(*f, flags);
+            let cased = apply_case_bytes(formatted, flags);
+            ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Float))
+        }
+        Value::DenseArray(v) => ParamVal::Array(if !has_fmt {
+            v.clone()
+        } else {
             v.iter()
                 .map(|s| apply_case_bytes(s.clone(), flags))
-                .collect(),
-        ),
-        Value::SparseArray(m) => ParamVal::Array(
-            m.values()
-                .map(|s| apply_case_bytes(s.clone(), flags))
-                .collect(),
-        ),
+                .collect()
+        }),
         Value::AssocArray(m) => {
             let mut pairs: Vec<(SmallBytes, SmallBytes)> = m
                 .iter()
-                .map(|(k, v)| (k.clone(), apply_case_bytes(v.clone(), flags)))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        if has_fmt {
+                            apply_case_bytes(v.clone(), flags)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
                 .collect();
-            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if has_fmt {
+                pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
             ParamVal::Assoc(pairs)
         }
     }
-}
-
-/// Converts a stored variable [`Value`] into an expanded [`ParamVal`], applying
-/// integer/float formatting, `-u`/`-l` case conversion, and `-L`/`-R`/`-Z` justification.
-#[must_use]
-pub(crate) fn format_slot_value(
-    val: Value,
-    flags: VarFlags,
-    justify_width: u16,
-    c_bases: bool,
-    octal_zeroes: bool,
-) -> ParamVal {
-    match val {
-        Value::Scalar(s) => {
-            let cased = apply_case_bytes(s, flags);
-            let justified = apply_justify(cased, flags, justify_width, NumKind::Scalar);
-            ParamVal::Scalar(justified)
-        }
-        Value::Integer(n) => {
-            let formatted = crate::arith::mathfunc::format_var_int(n, flags, c_bases, octal_zeroes);
-            let cased = apply_case_bytes(formatted, flags);
-            let justified = apply_justify(cased, flags, justify_width, NumKind::Integer);
-            ParamVal::Scalar(justified)
-        }
-        Value::Float(f) => {
-            let formatted = crate::arith::mathfunc::format_var_float(f, flags);
-            let cased = apply_case_bytes(formatted, flags);
-            let justified = apply_justify(cased, flags, justify_width, NumKind::Float);
-            ParamVal::Scalar(justified)
-        }
-        Value::DenseArray(v) => {
-            let mapped = v.into_iter().map(|s| apply_case_bytes(s, flags)).collect();
-            ParamVal::Array(mapped)
-        }
-        Value::SparseArray(m) => {
-            let mapped = (*m)
-                .into_values()
-                .map(|s| apply_case_bytes(s, flags))
-                .collect();
-            ParamVal::Array(mapped)
-        }
-        Value::AssocArray(m) => {
-            let mut pairs: Vec<(SmallBytes, SmallBytes)> = (*m)
-                .into_iter()
-                .map(|(k, v)| (k, apply_case_bytes(v, flags)))
-                .collect();
-            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            ParamVal::Assoc(pairs)
-        }
-    }
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum NumKind {
-    Scalar,
-    Integer,
-    Float,
 }
 
 fn apply_case_bytes(input: SmallBytes, flags: VarFlags) -> SmallBytes {
@@ -152,12 +87,11 @@ fn apply_case_bytes(input: SmallBytes, flags: VarFlags) -> SmallBytes {
         return input;
     }
     if let Ok(s) = input.as_str() {
-        let converted = if to_lower {
+        SmallBytes::from(if to_lower {
             s.to_lowercase()
         } else {
             s.to_uppercase()
-        };
-        SmallBytes::from(converted)
+        })
     } else {
         let mut bytes = input.as_bytes().to_vec();
         if to_lower {
@@ -167,6 +101,14 @@ fn apply_case_bytes(input: SmallBytes, flags: VarFlags) -> SmallBytes {
         }
         SmallBytes::from(bytes)
     }
+}
+
+fn pad_with_prefix(raw: &[u8], w: usize, prefix_len: usize, fill: u8) -> SmallBytes {
+    let mut out = Vec::with_capacity(w);
+    out.extend_from_slice(&raw[..prefix_len]);
+    out.resize(prefix_len + (w - raw.len()), fill);
+    out.extend_from_slice(&raw[prefix_len..]);
+    SmallBytes::from(out)
 }
 
 fn apply_justify(input: SmallBytes, flags: VarFlags, width: u16, kind: NumKind) -> SmallBytes {
@@ -180,11 +122,10 @@ fn apply_justify(input: SmallBytes, flags: VarFlags, width: u16, kind: NumKind) 
     let raw = input.as_bytes();
 
     if left {
-        // Strip leading spaces/tabs; if `-Z` is also set, strip leading '0's before digits.
-        let mut start = 0usize;
-        while start < raw.len() && matches!(raw[start], b' ' | b'\t') {
-            start += 1;
-        }
+        let start = raw
+            .iter()
+            .position(|&b| !matches!(b, b' ' | b'\t'))
+            .unwrap_or(raw.len());
         let mut trimmed = &raw[start..];
         if zero && trimmed.starts_with(b"0") {
             let mut z = 0usize;
@@ -208,62 +149,28 @@ fn apply_justify(input: SmallBytes, flags: VarFlags, width: u16, kind: NumKind) 
     if w == 0 {
         return input;
     }
-
+    if raw.len() >= w {
+        return SmallBytes::from_slice(&raw[raw.len() - w..]);
+    }
     if zero {
         match kind {
-            NumKind::Integer => {
-                if raw.len() >= w {
-                    return SmallBytes::from_slice(&raw[raw.len() - w..]);
-                }
-                let prefix_len = integer_zero_prefix_len(raw);
-                let mut out = Vec::with_capacity(w);
-                out.extend_from_slice(&raw[..prefix_len]);
-                out.resize(prefix_len + (w - raw.len()), b'0');
-                out.extend_from_slice(&raw[prefix_len..]);
-                return SmallBytes::from(out);
-            }
+            NumKind::Integer => return pad_with_prefix(raw, w, integer_zero_prefix_len(raw), b'0'),
             NumKind::Float => {
-                if raw.len() >= w {
-                    return SmallBytes::from_slice(&raw[raw.len() - w..]);
-                }
-                let prefix_len = usize::from(raw.starts_with(b"-") || raw.starts_with(b"+"));
-                let mut out = Vec::with_capacity(w);
-                out.extend_from_slice(&raw[..prefix_len]);
-                out.resize(prefix_len + (w - raw.len()), b'0');
-                out.extend_from_slice(&raw[prefix_len..]);
-                return SmallBytes::from(out);
+                let prefix = usize::from(raw.starts_with(b"-") || raw.starts_with(b"+"));
+                return pad_with_prefix(raw, w, prefix, b'0');
             }
             NumKind::Scalar => {
-                if raw.len() >= w {
-                    return SmallBytes::from_slice(&raw[raw.len() - w..]);
-                }
                 let first_non_ws = raw
                     .iter()
                     .position(|&b| !matches!(b, b' ' | b'\t'))
                     .unwrap_or(raw.len());
                 if raw.get(first_non_ws).is_some_and(u8::is_ascii_digit) {
-                    let mut out = Vec::with_capacity(w);
-                    out.extend_from_slice(&raw[..first_non_ws]);
-                    out.resize(first_non_ws + (w - raw.len()), b'0');
-                    out.extend_from_slice(&raw[first_non_ws..]);
-                    return SmallBytes::from(out);
+                    return pad_with_prefix(raw, w, first_non_ws, b'0');
                 }
-                let mut out = Vec::with_capacity(w);
-                out.resize(w - raw.len(), b' ');
-                out.extend_from_slice(raw);
-                return SmallBytes::from(out);
             }
         }
     }
-
-    // `-R n`: right-justify with spaces (keep rightmost `w` bytes on overflow).
-    if raw.len() >= w {
-        return SmallBytes::from_slice(&raw[raw.len() - w..]);
-    }
-    let mut out = Vec::with_capacity(w);
-    out.resize(w - raw.len(), b' ');
-    out.extend_from_slice(raw);
-    SmallBytes::from(out)
+    pad_with_prefix(raw, w, 0, b' ')
 }
 
 fn integer_zero_prefix_len(raw: &[u8]) -> usize {

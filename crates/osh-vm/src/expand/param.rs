@@ -259,7 +259,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
                             .scopes
                             .get(sym, ctx.state.policy.scope_mode)
                             .and_then(|s| s.value.as_ref()),
-                        Some(osh_state::Value::DenseArray(_) | osh_state::Value::SparseArray(_))
+                        Some(osh_state::Value::DenseArray(_))
                     )
             )
         {

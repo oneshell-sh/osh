@@ -9,6 +9,7 @@ use osh_state::{ScopeCell, ScopeKind, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_stderr};
 use crate::vars;
 
@@ -71,64 +72,33 @@ pub(crate) fn builtin_private<W: OsWorld>(
     let mut hide = false;
     let mut print_mode = false;
     let mut plus_mode = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"+" {
+    let mut fp = FlagParser::new(args).with_plus();
+    loop {
+        if fp.take_raw_if(|b| b == b"+").is_some() {
             plus_mode = true;
-            idx += 1;
             continue;
         }
-        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
+        let Some((is_plus, c)) = fp.next_flag() else {
             break;
-        }
-        let adding = b[0] == b'-';
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'h' => hide = adding,
-                b'p' => print_mode = adding,
-                b'm' => {
-                    if !adding {
-                        plus_mode = true;
-                    }
-                }
-                b'g' => {
-                    write_stderr(world, "private", "bad option: -g");
-                    return Ok(ExitStatus::FAILURE);
-                }
-                b'a' | b'A' | b'x' | b'r' | b'U' | b'l' | b'u' | b'H' | b't' => {}
-                b'i' | b'F' | b'E' | b'L' | b'R' | b'Z' => {
-                    if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                        break;
-                    }
-                    if args.get(idx + 1).is_some_and(|n| {
-                        !n.is_empty() && n.as_bytes().iter().all(u8::is_ascii_digit)
-                    }) {
-                        consumed_next = true;
-                    }
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "private",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
+        };
+        let adding = !is_plus;
+        match c {
+            b'h' => hide = adding,
+            b'p' => print_mode = adding,
+            b'm' if !adding => plus_mode = true,
+            b'm' | b'a' | b'A' | b'x' | b'r' | b'U' | b'l' | b'u' | b'H' | b't' => {}
+            b'g' => {
+                write_stderr(world, "private", "bad option: -g");
+                return Ok(ExitStatus::FAILURE);
             }
-            ci += 1;
+            b'i' | b'F' | b'E' | b'L' | b'R' | b'Z' => {
+                let _ = fp.take_opt_num(0, i64::MAX);
+            }
+            _ => return Ok(fp.bad_option(world, "private", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let operands = &args[idx..];
+    let operands = fp.rest();
     if operands.is_empty() || print_mode || plus_mode {
         return vars::builtin_local(args, state, world, host);
     }

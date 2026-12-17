@@ -8,6 +8,7 @@ use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::flags::FlagParser;
 use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
 
 /// `autoload [-UzkqXdRr+] [name ...]`
@@ -23,67 +24,40 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
     let mut resolve_now = false;
     let mut resolve_strict = false;
     let mut wordcode_mode = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
-            break;
-        }
-        let is_plus = b[0] == b'+';
-        for &c in &b[1..] {
-            match c {
-                b'U' => spec.unaliased = !is_plus,
-                b'z' => {
-                    spec.zsh_style = !is_plus;
-                    if spec.zsh_style {
-                        spec.ksh_style = false;
-                    }
-                }
-                b'k' => {
-                    spec.ksh_style = !is_plus;
-                    if spec.ksh_style {
-                        spec.zsh_style = false;
-                    }
-                }
-                b'q' => spec.silent = !is_plus,
-                b'd' => spec.resolve_default_fpath = !is_plus,
-                b'r' => resolve_now = !is_plus,
-                b'R' => {
-                    resolve_now = !is_plus;
-                    resolve_strict = !is_plus;
-                }
-                b'X' => {
-                    if is_plus {
-                        load_eager = true;
-                    } else {
-                        load_and_exec = true;
-                    }
-                }
-                b'w' => wordcode_mode = true,
-                b't' | b'T' | b'M' | b'c' | b'm' | b'p' | b'C' | b'D' | b'W' | b'u' => {}
-                _ => {
-                    write_stderr(
-                        world,
-                        "autoload",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
+    let mut fp = FlagParser::new(args).with_plus();
+    while let Some((is_plus, c)) = fp.next_flag() {
+        match c {
+            b'U' => spec.unaliased = !is_plus,
+            b'z' => {
+                spec.zsh_style = !is_plus;
+                if spec.zsh_style {
+                    spec.ksh_style = false;
                 }
             }
+            b'k' => {
+                spec.ksh_style = !is_plus;
+                if spec.ksh_style {
+                    spec.zsh_style = false;
+                }
+            }
+            b'q' => spec.silent = !is_plus,
+            b'd' => spec.resolve_default_fpath = !is_plus,
+            b'r' => resolve_now = !is_plus,
+            b'R' => {
+                resolve_now = !is_plus;
+                resolve_strict = !is_plus;
+            }
+            b'X' if is_plus => load_eager = true,
+            b'X' => load_and_exec = true,
+            b'w' => wordcode_mode = true,
+            b't' | b'T' | b'M' | b'c' | b'm' | b'p' | b'C' | b'D' | b'W' | b'u' => {}
+            _ => return Ok(fp.bad_option(world, "autoload", c)),
         }
-        idx += 1;
     }
-
     if wordcode_mode {
         return Ok(ExitStatus::SUCCESS);
     }
-
-    let names = &args[idx..];
+    let names = fp.rest();
 
     // `autoload -X [dir]` inside a function body loads and executes the enclosing function.
     if load_and_exec {
@@ -99,18 +73,7 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
         entries.sort_unstable_by_key(|(n, _)| *n);
         let mut out = Vec::new();
         for (name, sp) in entries {
-            out.extend_from_slice(name);
-            out.extend_from_slice(b" () {\n\t# undefined\n\tbuiltin autoload -X");
-            if sp.unaliased {
-                out.push(b'U');
-            }
-            if sp.zsh_style {
-                out.push(b'z');
-            }
-            if sp.ksh_style {
-                out.push(b'k');
-            }
-            out.extend_from_slice(b"\n}\n");
+            crate::vars::format::format_autoload_entry(name, &sp, None, state, &mut out);
         }
         write_all_fd(world, Fd::STDOUT, &out)?;
         return Ok(ExitStatus::SUCCESS);

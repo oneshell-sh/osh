@@ -657,7 +657,7 @@ pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> Sma
         Value::Scalar(_) => "scalar",
         Value::Integer(_) => "integer",
         Value::Float(_) => "float",
-        Value::DenseArray(_) | Value::SparseArray(_) => "array",
+        Value::DenseArray(_) => "array",
         Value::AssocArray(_) => "association",
     });
     if flags.contains(VarFlags::LOCAL) {

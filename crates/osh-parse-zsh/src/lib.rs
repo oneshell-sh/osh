@@ -35,9 +35,9 @@ mod tests;
 #[cfg(test)]
 mod tests_w5a;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId};
+use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::HirUnit;
+use osh_hir::{ArithId, HirUnit};
 
 use crate::parser::ZshParser;
 
@@ -109,4 +109,27 @@ pub fn parse_zsh_all(
         units.push(unit);
     }
     Ok(units)
+}
+
+/// Parses an already-expanded Zsh arithmetic expression string into a standalone [`HirUnit`].
+///
+/// # Errors
+///
+/// Returns an error message when `input` is not a valid arithmetic expression.
+pub fn parse_arith_str(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    input: &[u8],
+) -> Result<(HirUnit, ArithId), String> {
+    let view = SyntaxView::with_options(opts);
+    let mut unit = HirUnit::new(opts.dialect);
+    let span = Span::new(SourceId(0), 0, input.len() as u32);
+    let mut wctx = word::WordCtx {
+        source_id: SourceId(0),
+        view: &view,
+        interner,
+        unit: &mut unit,
+    };
+    let aid = arith::parse_arith_expr_mode(input, span, &mut wctx, false).map_err(|d| d.message)?;
+    Ok((unit, aid))
 }

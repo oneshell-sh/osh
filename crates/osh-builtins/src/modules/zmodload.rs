@@ -8,6 +8,7 @@ use osh_state::{ModuleState, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_stderr};
 use crate::zmodload_catalog::{
     canonicalize_module_name, catalog_features, feature_kind_error_label, lookup_module,
@@ -45,67 +46,33 @@ pub(crate) fn builtin_zmodload<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut opts = ZmodloadOpts::default();
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'e' => opts.query_loaded = true,
+            b'i' => opts.ignore_errors = true,
+            b'u' => opts.unload = true,
+            b'F' => opts.feature_mode = true,
+            b'l' => opts.list_features = true,
+            b'L' => opts.list_commands = true,
+            b'a' => opts.autoload = true,
+            b'A' => opts.alias_mode = true,
+            b'R' => opts.remove_alias = true,
+            b'd' => opts.dep_mode = true,
+            b'I' => opts.infix_cond = true,
+            b'b' => opts.kind_builtin = true,
+            b'c' => opts.kind_cond = true,
+            b'p' => opts.kind_param = true,
+            b'f' => opts.kind_mathfunc = true,
+            b'P' => match fp.take_arg_or_err(world, "zmodload", b'P') {
+                Ok(v) => opts.array_param = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            _ => return Ok(fp.bad_option(world, "zmodload", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'e' => opts.query_loaded = true,
-                b'i' => opts.ignore_errors = true,
-                b'u' => opts.unload = true,
-                b'F' => opts.feature_mode = true,
-                b'l' => opts.list_features = true,
-                b'L' => opts.list_commands = true,
-                b'a' => opts.autoload = true,
-                b'A' => opts.alias_mode = true,
-                b'R' => opts.remove_alias = true,
-                b'd' => opts.dep_mode = true,
-                b'I' => opts.infix_cond = true,
-                b'b' => opts.kind_builtin = true,
-                b'c' => opts.kind_cond = true,
-                b'p' => opts.kind_param = true,
-                b'f' => opts.kind_mathfunc = true,
-                b'P' => {
-                    let val = if ci + 1 < b.len() {
-                        Some(SmallBytes::from_slice(&b[ci + 1..]))
-                    } else if let Some(next) = args.get(idx + 1) {
-                        consumed_next = true;
-                        Some(next.clone())
-                    } else {
-                        None
-                    };
-                    let Some(var) = val else {
-                        write_stderr(world, "zmodload", "option requires an argument: -P");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    opts.array_param = Some(var);
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "zmodload",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-            ci += 1;
-        }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
 
     if opts.alias_mode {
         return handle_aliases(&opts, rest, state, world);

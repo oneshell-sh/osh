@@ -4,8 +4,6 @@
 //! and interact with the operating system strictly through [`OsWorld`].
 
 pub mod dir_trust;
-#[cfg(unix)]
-pub mod mmap;
 pub mod mock;
 pub mod signal;
 pub mod types;
@@ -13,8 +11,6 @@ pub mod types;
 pub mod unix;
 
 pub use dir_trust::{TrustedDir, TrustedDirEntry};
-#[cfg(unix)]
-pub use mmap::MappedFile;
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{

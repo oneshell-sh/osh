@@ -26,18 +26,12 @@ pub(crate) struct ZSplitOpts {
     pub(crate) interactive_comments: bool,
 }
 
-/// Grammatical position state of the Zsh word lexer.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum LexPhase {
-    /// Command position: recognizes `((...))`, `name=(`, `for`, `repeat`, subshell `(`.
     CmdPos,
-    /// Immediately after `for` in command position: recognizes `for (( init; cond; step ))`.
     AfterFor,
-    /// Immediately after `repeat` in command position: next word is the count, then `CmdPos`.
     AfterRepeat,
-    /// Inside `name=( ... )` array assignment until matching `)`.
     InArrayAssign,
-    /// Ordinary command argument position.
     ArgPos,
 }
 
@@ -48,7 +42,6 @@ pub(crate) fn zsh_split_words(input: &[u8], opts: ZSplitOpts) -> Vec<SmallBytes>
         pos: 0,
         opts,
         phase: LexPhase::CmdPos,
-        in_subshell: 0,
         out: Vec::new(),
     };
     lex.run();
@@ -60,19 +53,19 @@ struct ZshWordLexer<'a> {
     pos: usize,
     opts: ZSplitOpts,
     phase: LexPhase,
-    in_subshell: usize,
     out: Vec<SmallBytes>,
 }
 
 impl<'a> ZshWordLexer<'a> {
     fn run(&mut self) {
+        let cj = self.opts.csh_junkie_quotes;
         while self.pos < self.src.len() {
-            self.skip_hws();
-            if self.pos >= self.src.len() {
-                break;
+            while self.pos < self.src.len() && matches!(self.src[self.pos], b' ' | b'\t' | b'\r') {
+                self.pos += 1;
             }
-            let b = self.src[self.pos];
-
+            let Some(&b) = self.src.get(self.pos) else {
+                break;
+            };
             if b == b'\n' {
                 self.pos += 1;
                 if !self.opts.newline_as_ws
@@ -86,8 +79,7 @@ impl<'a> ZshWordLexer<'a> {
                 }
                 continue;
             }
-
-            if b == b'#' && self.comments_enabled() {
+            if b == b'#' && self.opts.comments != ZCommentMode::Default {
                 let start = self.pos;
                 while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
                     self.pos += 1;
@@ -98,86 +90,69 @@ impl<'a> ZshWordLexer<'a> {
                 }
                 continue;
             }
-
-            // `for (( init ; cond ; step ))` arithmetic loop header.
             if self.phase == LexPhase::AfterFor && self.src[self.pos..].starts_with(b"((") {
                 self.lex_for_arith_header();
                 self.phase = LexPhase::CmdPos;
                 continue;
             }
-
-            // `(( ... ))` arithmetic command in command position vs nested subshell `((...) ...)`.
             if self.phase == LexPhase::CmdPos && self.src[self.pos..].starts_with(b"((") {
-                if let Some(end) = self.scan_math_command_end(self.pos) {
+                if let Some(end) = scan_math_command_end(self.src, self.pos, cj) {
                     self.out
                         .push(SmallBytes::from_slice(&self.src[self.pos..end]));
                     self.pos = end;
                     self.phase = LexPhase::ArgPos;
                     continue;
                 }
-                if !self.has_matching_single_paren(self.pos + 1) {
-                    // Incomplete math expression: consume to EOF as a single word.
+                if scan_balanced(self.src, self.pos + 1, b'(', b')', cj, false).is_none() {
                     self.out.push(SmallBytes::from_slice(&self.src[self.pos..]));
                     self.pos = self.src.len();
                     break;
                 }
-                // Nested subshell `((...) ...)`: emit first `(` and stay in CmdPos.
                 self.out.push(SmallBytes::from("("));
                 self.pos += 1;
-                self.in_subshell += 1;
-                self.phase = LexPhase::CmdPos;
                 continue;
             }
-
-            // Standalone `(` or `)` tokens.
             if b == b'(' {
                 self.out.push(SmallBytes::from("("));
                 self.pos += 1;
-                self.in_subshell += 1;
                 self.phase = LexPhase::CmdPos;
                 continue;
             }
             if b == b')' {
                 self.out.push(SmallBytes::from(")"));
                 self.pos += 1;
-                if self.phase == LexPhase::InArrayAssign {
-                    self.phase = LexPhase::CmdPos;
+                self.phase = if self.phase == LexPhase::InArrayAssign {
+                    LexPhase::CmdPos
                 } else {
-                    self.in_subshell = self.in_subshell.saturating_sub(1);
-                    self.phase = LexPhase::ArgPos;
-                }
+                    LexPhase::ArgPos
+                };
                 continue;
             }
-
-            // Shell control and redirection operators.
             if let Some(op_len) = match_shell_operator(&self.src[self.pos..]) {
                 let op = &self.src[self.pos..self.pos + op_len];
                 self.out.push(SmallBytes::from_slice(op));
                 self.pos += op_len;
-                if is_command_separator_op(op) {
+                if is_cmd_sep(op) {
                     self.phase = LexPhase::CmdPos;
                 }
                 continue;
             }
-
-            // Normal word (or `name=(` / `name+=(` array assignment start in CmdPos).
             let word = self.lex_word();
             if word.is_empty() {
                 continue;
             }
-            let next_phase = match self.phase {
+            let w = word.as_bytes();
+            self.phase = match self.phase {
                 LexPhase::InArrayAssign => LexPhase::InArrayAssign,
                 LexPhase::AfterRepeat => LexPhase::CmdPos,
                 LexPhase::CmdPos => {
-                    if word.as_bytes().ends_with(b"=(") && is_array_assign_prefix(word.as_bytes()) {
+                    if is_array_assign_prefix(w) {
                         LexPhase::InArrayAssign
-                    } else if word.as_bytes() == b"for" {
+                    } else if w == b"for" {
                         LexPhase::AfterFor
-                    } else if word.as_bytes() == b"repeat" {
+                    } else if w == b"repeat" {
                         LexPhase::AfterRepeat
-                    } else if is_cmd_prefix_resword(word.as_bytes())
-                        || is_scalar_assign(word.as_bytes())
-                    {
+                    } else if is_cmd_prefix_resword(w) || is_scalar_assign(w) {
                         LexPhase::CmdPos
                     } else {
                         LexPhase::ArgPos
@@ -186,35 +161,22 @@ impl<'a> ZshWordLexer<'a> {
                 LexPhase::AfterFor | LexPhase::ArgPos => LexPhase::ArgPos,
             };
             self.out.push(word);
-            self.phase = next_phase;
-        }
-    }
-
-    fn comments_enabled(&self) -> bool {
-        self.opts.comments != ZCommentMode::Default
-    }
-
-    fn skip_hws(&mut self) {
-        while self.pos < self.src.len() && matches!(self.src[self.pos], b' ' | b'\t' | b'\r') {
-            self.pos += 1;
         }
     }
 
     fn last_was_separator(&self) -> bool {
-        self.out.last().is_some_and(|w| {
-            matches!(
-                w.as_bytes(),
-                b";" | b";;" | b";&" | b";|" | b"|" | b"||" | b"&&" | b"|&" | b"&" | b"("
-            )
-        })
+        self.out
+            .last()
+            .is_some_and(|w| is_cmd_sep(w.as_bytes()) || w.as_bytes() == b"(")
     }
 
     fn has_more_non_ws(&self) -> bool {
         let mut p = self.pos;
+        let strip_comments = self.opts.comments == ZCommentMode::Strip;
         while p < self.src.len() {
             match self.src[p] {
                 b' ' | b'\t' | b'\r' | b'\n' => p += 1,
-                b'#' if self.comments_enabled() && self.opts.comments != ZCommentMode::Keep => {
+                b'#' if strip_comments => {
                     while p < self.src.len() && self.src[p] != b'\n' {
                         p += 1;
                     }
@@ -225,76 +187,15 @@ impl<'a> ZshWordLexer<'a> {
         false
     }
 
-    /// Scans a `(( ... ))` arithmetic command starting at `start`, returning its exclusive end
-    /// offset only when the opening `((` is closed by a matching `))`.
-    fn scan_math_command_end(&self, start: usize) -> Option<usize> {
-        let mut i = start + 2;
-        let mut depth = 0usize;
-        while i < self.src.len() {
-            match self.src[i] {
-                b'\\' => i = (i + 2).min(self.src.len()),
-                b'\'' => i = scan_single_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'"' => i = scan_double_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    if depth == 0 {
-                        if self.src.get(i + 1) == Some(&b')') {
-                            return Some(i + 2);
-                        }
-                        return None;
-                    }
-                    depth -= 1;
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        None
-    }
-
-    fn has_matching_single_paren(&self, open_idx: usize) -> bool {
-        let mut i = open_idx + 1;
-        let mut depth = 1usize;
-        while i < self.src.len() {
-            match self.src[i] {
-                b'\\' => i = (i + 2).min(self.src.len()),
-                b'\'' => i = scan_single_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'"' => i = scan_double_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return true;
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        false
-    }
-
     fn lex_for_arith_header(&mut self) {
+        let cj = self.opts.csh_junkie_quotes;
         self.out.push(SmallBytes::from("(("));
         self.pos += 2;
         let mut seg_start = self.pos;
         let mut depth = 0usize;
         while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            match b {
-                b'\\' => self.pos = (self.pos + 2).min(self.src.len()),
-                b'\'' => {
-                    self.pos = scan_single_quote(self.src, self.pos, self.opts.csh_junkie_quotes);
-                }
-                b'"' => {
-                    self.pos = scan_double_quote(self.src, self.pos, self.opts.csh_junkie_quotes);
-                }
+            match self.src[self.pos] {
+                b'\\' | b'\'' | b'"' => self.pos = step_quote(self.src, self.pos, cj, false),
                 b'(' => {
                     depth += 1;
                     self.pos += 1;
@@ -304,85 +205,60 @@ impl<'a> ZshWordLexer<'a> {
                     self.pos += 1;
                 }
                 b')' if self.src.get(self.pos + 1) == Some(&b')') => {
-                    let piece = trim_leading_hws(&self.src[seg_start..self.pos]);
-                    if !piece.is_empty() {
-                        self.out.push(SmallBytes::from_slice(piece));
-                    }
+                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
                     self.out.push(SmallBytes::from("))"));
                     self.pos += 2;
                     return;
                 }
                 b';' if depth == 0 => {
                     self.pos += 1;
-                    let piece = trim_leading_hws(&self.src[seg_start..self.pos]);
-                    if !piece.is_empty() {
-                        self.out.push(SmallBytes::from_slice(piece));
-                    }
+                    push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
                     seg_start = self.pos;
                 }
                 _ => self.pos += 1,
             }
         }
-        let tail = trim_leading_hws(&self.src[seg_start..self.pos]);
-        if !tail.is_empty() {
-            self.out.push(SmallBytes::from_slice(tail));
-        }
+        push_trimmed(&mut self.out, &self.src[seg_start..self.pos]);
     }
 
     fn lex_word(&mut self) -> SmallBytes {
+        let cj = self.opts.csh_junkie_quotes;
         let start = self.pos;
         let mut paren_depth = 0usize;
         while self.pos < self.src.len() {
             let b = self.src[self.pos];
             if paren_depth == 0 {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                if matches!(
+                    b,
+                    b' ' | b'\t' | b'\r' | b'\n' | b')' | b';' | b'|' | b'&' | b'<' | b'>'
+                ) {
                     break;
                 }
-                if b == b')' {
-                    break;
-                }
-                if matches!(b, b';' | b'|' | b'&' | b'<' | b'>') {
-                    break;
-                }
-                // Check for array assignment `name=(` or `name+=(` in command position.
-                if b == b'(' && self.phase == LexPhase::CmdPos {
-                    let candidate = &self.src[start..=self.pos];
-                    if is_array_assign_prefix(candidate) {
-                        self.pos += 1;
-                        return SmallBytes::from_slice(&self.src[start..self.pos]);
-                    }
+                if b == b'('
+                    && self.phase == LexPhase::CmdPos
+                    && is_array_assign_prefix(&self.src[start..=self.pos])
+                {
+                    self.pos += 1;
+                    return SmallBytes::from_slice(&self.src[start..self.pos]);
                 }
             }
-
             match b {
-                b'\\' => self.pos = (self.pos + 2).min(self.src.len()),
-                b'\'' => {
-                    self.pos = scan_single_quote(self.src, self.pos, self.opts.csh_junkie_quotes);
-                }
-                b'"' => {
-                    self.pos = scan_double_quote(self.src, self.pos, self.opts.csh_junkie_quotes);
-                }
-                b'`' => {
-                    self.pos = scan_backtick(self.src, self.pos, self.opts.csh_junkie_quotes);
-                }
-                b'$' => {
-                    if self.src.get(self.pos + 1) == Some(&b'\'') {
-                        self.pos = scan_ansi_c_quote(self.src, self.pos + 1);
-                    } else if self.src.get(self.pos + 1) == Some(&b'{') {
-                        self.pos =
-                            scan_brace_param(self.src, self.pos + 1, self.opts.csh_junkie_quotes);
-                    } else if self.src.get(self.pos + 1) == Some(&b'(') {
-                        if let Some(next) = self.scan_dollar_paren(self.pos) {
-                            self.pos = next;
-                        } else {
-                            // Unclosed or syntactically invalid `$(...)`: consume rest of input.
+                b'\\' | b'\'' | b'"' | b'`' => self.pos = step_quote(self.src, self.pos, cj, true),
+                b'$' => match self.src.get(self.pos + 1) {
+                    Some(b'\'') => self.pos = scan_ansi_c_quote(self.src, self.pos + 1),
+                    Some(b'{') => {
+                        self.pos = scan_balanced(self.src, self.pos + 1, b'{', b'}', cj, true)
+                            .unwrap_or(self.src.len());
+                    }
+                    Some(b'(') => match scan_dollar_paren(self.src, self.pos, cj) {
+                        Some(next) => self.pos = next,
+                        None => {
                             self.pos = self.src.len();
                             break;
                         }
-                    } else {
-                        self.pos += 1;
-                    }
-                }
+                    },
+                    _ => self.pos += 1,
+                },
                 b'(' => {
                     paren_depth += 1;
                     self.pos += 1;
@@ -396,64 +272,120 @@ impl<'a> ZshWordLexer<'a> {
         }
         SmallBytes::from_slice(&self.src[start..self.pos])
     }
+}
 
-    /// Scans `$((...))` or `$(...)` starting at `$`. Returns `None` on unclosed or invalid
-    /// command substitution syntax (e.g. `$(|||)`), matching Zsh's `bufferwords` fallback.
-    fn scan_dollar_paren(&self, dollar_pos: usize) -> Option<usize> {
-        if self.src[dollar_pos..].starts_with(b"$((")
-            && let Some(end) = self.scan_math_command_end(dollar_pos + 1)
-        {
-            return Some(end);
-        }
-        let open = dollar_pos + 1;
-        let mut i = open + 1;
-        let mut depth = 1usize;
-        let mut prev_pipe = false;
-        while i < self.src.len() {
-            let b = self.src[i];
-            if b == b'|' {
-                if prev_pipe && self.src.get(i + 1) == Some(&b'|') {
-                    // `|||` is an invalid token sequence in command substitution.
-                    return None;
-                }
-                prev_pipe = true;
-                i += 1;
-                continue;
-            }
-            prev_pipe = false;
-            match b {
-                b'\\' => i = (i + 2).min(self.src.len()),
-                b'\'' => i = scan_single_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'"' => i = scan_double_quote(self.src, i, self.opts.csh_junkie_quotes),
-                b'`' => i = scan_backtick(self.src, i, self.opts.csh_junkie_quotes),
-                b'$' if self.src.get(i + 1) == Some(&b'{') => {
-                    i = scan_brace_param(self.src, i + 1, self.opts.csh_junkie_quotes);
-                }
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    i += 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-        None
+fn step_quote(src: &[u8], i: usize, cj: bool, allow_bt: bool) -> usize {
+    match src[i] {
+        b'\\' => (i + 2).min(src.len()),
+        b'\'' => scan_single_quote(src, i, cj),
+        b'"' => scan_double_quote(src, i, cj),
+        b'`' if allow_bt => scan_backtick(src, i, cj),
+        _ => i + 1,
     }
 }
 
-fn scan_single_quote(src: &[u8], open: usize, csh_junkie: bool) -> usize {
+fn scan_math_command_end(src: &[u8], start: usize, cj: bool) -> Option<usize> {
+    let mut i = start + 2;
+    let mut depth = 0usize;
+    while i < src.len() {
+        match src[i] {
+            b'\\' | b'\'' | b'"' => i = step_quote(src, i, cj, false),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' if depth == 0 => return (src.get(i + 1) == Some(&b')')).then_some(i + 2),
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Scans a balanced `open_ch..close_ch` span starting at `open`, returning the exclusive end
+/// offset on a match or `None` if unclosed.
+fn scan_balanced(
+    src: &[u8],
+    open: usize,
+    open_ch: u8,
+    close_ch: u8,
+    cj: bool,
+    allow_bt: bool,
+) -> Option<usize> {
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < src.len() {
+        let b = src[i];
+        if matches!(b, b'\\' | b'\'' | b'"') || (allow_bt && b == b'`') {
+            i = step_quote(src, i, cj, allow_bt);
+        } else if b == open_ch {
+            depth += 1;
+            i += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            i += 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn scan_dollar_paren(src: &[u8], dollar_pos: usize, cj: bool) -> Option<usize> {
+    if src[dollar_pos..].starts_with(b"$((")
+        && let Some(end) = scan_math_command_end(src, dollar_pos + 1, cj)
+    {
+        return Some(end);
+    }
+    let mut i = dollar_pos + 2;
+    let mut depth = 1usize;
+    let mut prev_pipe = false;
+    while i < src.len() {
+        let b = src[i];
+        if b == b'|' {
+            if prev_pipe && src.get(i + 1) == Some(&b'|') {
+                return None;
+            }
+            prev_pipe = true;
+            i += 1;
+            continue;
+        }
+        prev_pipe = false;
+        match b {
+            b'\\' | b'\'' | b'"' | b'`' => i = step_quote(src, i, cj, true),
+            b'$' if src.get(i + 1) == Some(&b'{') => {
+                i = scan_balanced(src, i + 1, b'{', b'}', cj, true).unwrap_or(src.len());
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_single_quote(src: &[u8], open: usize, cj: bool) -> usize {
     let mut i = open + 1;
     while i < src.len() {
         if src[i] == b'\'' {
             return i + 1;
         }
-        if csh_junkie && src[i] == b'\n' {
+        if cj && src[i] == b'\n' {
             return i;
         }
         i += 1;
@@ -464,45 +396,28 @@ fn scan_single_quote(src: &[u8], open: usize, csh_junkie: bool) -> usize {
 fn scan_ansi_c_quote(src: &[u8], open: usize) -> usize {
     let mut i = open + 1;
     while i < src.len() {
-        if src[i] == b'\\' {
-            i = (i + 2).min(src.len());
-        } else if src[i] == b'\'' {
-            return i + 1;
-        } else {
-            i += 1;
+        match src[i] {
+            b'\\' => i = (i + 2).min(src.len()),
+            b'\'' => return i + 1,
+            _ => i += 1,
         }
     }
     src.len()
 }
 
-fn scan_double_quote(src: &[u8], open: usize, csh_junkie: bool) -> usize {
+fn scan_double_quote(src: &[u8], open: usize, cj: bool) -> usize {
     let mut i = open + 1;
     while i < src.len() {
         match src[i] {
             b'\\' => i = (i + 2).min(src.len()),
             b'"' => return i + 1,
-            b'\n' if csh_junkie => return i,
-            b'`' => i = scan_backtick(src, i, csh_junkie),
-            b'$' if src.get(i + 1) == Some(&b'{') => i = scan_brace_param(src, i + 1, csh_junkie),
+            b'\n' if cj => return i,
+            b'`' => i = scan_backtick(src, i, cj),
+            b'$' if src.get(i + 1) == Some(&b'{') => {
+                i = scan_balanced(src, i + 1, b'{', b'}', cj, true).unwrap_or(src.len());
+            }
             b'$' if src.get(i + 1) == Some(&b'(') => {
-                let mut d = 1usize;
-                i += 2;
-                while i < src.len() && d > 0 {
-                    match src[i] {
-                        b'\\' => i = (i + 2).min(src.len()),
-                        b'\'' => i = scan_single_quote(src, i, csh_junkie),
-                        b'"' => i = scan_double_quote(src, i, csh_junkie),
-                        b'(' => {
-                            d += 1;
-                            i += 1;
-                        }
-                        b')' => {
-                            d -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
+                i = scan_balanced(src, i + 1, b'(', b')', cj, false).unwrap_or(src.len());
             }
             _ => i += 1,
         }
@@ -510,76 +425,31 @@ fn scan_double_quote(src: &[u8], open: usize, csh_junkie: bool) -> usize {
     src.len()
 }
 
-fn scan_backtick(src: &[u8], open: usize, csh_junkie: bool) -> usize {
+fn scan_backtick(src: &[u8], open: usize, cj: bool) -> usize {
     let mut i = open + 1;
     while i < src.len() {
         match src[i] {
             b'\\' => i = (i + 2).min(src.len()),
             b'`' => return i + 1,
-            b'\n' if csh_junkie => return i,
+            b'\n' if cj => return i,
             _ => i += 1,
         }
     }
     src.len()
 }
 
-fn scan_brace_param(src: &[u8], open: usize, csh_junkie: bool) -> usize {
-    let mut i = open + 1;
-    let mut depth = 1usize;
-    while i < src.len() && depth > 0 {
-        match src[i] {
-            b'\\' => i = (i + 2).min(src.len()),
-            b'\'' => i = scan_single_quote(src, i, csh_junkie),
-            b'"' => i = scan_double_quote(src, i, csh_junkie),
-            b'`' => i = scan_backtick(src, i, csh_junkie),
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    i
-}
-
 fn match_shell_operator(rest: &[u8]) -> Option<usize> {
-    for op in [
-        b"<<-".as_slice(),
-        b"<<<",
-        b"&>>",
-        b">>&",
-        b">>|",
-        b">&|",
-        b";;",
-        b";&",
-        b";|",
-        b"&&",
-        b"||",
-        b"|&",
-        b"<<",
-        b">>",
-        b">&",
-        b"<&",
-        b"<>",
-        b">|",
-        b">!",
-        b"&>",
-    ] {
-        if rest.starts_with(op) {
-            return Some(op.len());
-        }
+    const OPS: &[&[u8]] = &[
+        b"<<-", b"<<<", b"&>>", b">>&", b">>|", b">&|", b";;", b";&", b";|", b"&&", b"||", b"|&",
+        b"<<", b">>", b">&", b"<&", b"<>", b">|", b">!", b"&>",
+    ];
+    if let Some(op) = OPS.iter().find(|op| rest.starts_with(op)) {
+        return Some(op.len());
     }
-    if matches!(rest.first(), Some(b';' | b'|' | b'&' | b'<' | b'>')) {
-        return Some(1);
-    }
-    None
+    matches!(rest.first(), Some(b';' | b'|' | b'&' | b'<' | b'>')).then_some(1)
 }
 
-fn is_command_separator_op(op: &[u8]) -> bool {
+fn is_cmd_sep(op: &[u8]) -> bool {
     matches!(
         op,
         b";" | b";;" | b";&" | b";|" | b"|" | b"||" | b"&&" | b"|&" | b"&"
@@ -608,41 +478,31 @@ fn is_cmd_prefix_resword(w: &[u8]) -> bool {
     )
 }
 
-fn is_array_assign_prefix(word: &[u8]) -> bool {
-    let Some(stem) = word.strip_suffix(b"=(") else {
-        return false;
-    };
-    let name = stem.strip_suffix(b"+").unwrap_or(stem);
-    let Some(&first) = name.first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
+fn is_ident(name: &[u8]) -> bool {
+    name.first()
+        .is_some_and(|&f| f.is_ascii_alphabetic() || f == b'_')
         && name[1..]
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_array_assign_prefix(word: &[u8]) -> bool {
+    word.strip_suffix(b"=(")
+        .is_some_and(|s| is_ident(s.strip_suffix(b"+").unwrap_or(s)))
 }
 
 fn is_scalar_assign(word: &[u8]) -> bool {
-    let Some(eq) = word.iter().position(|&b| b == b'=') else {
-        return false;
-    };
-    let name = word[..eq].strip_suffix(b"+").unwrap_or(&word[..eq]);
-    let Some(&first) = name.first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && name[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    word.iter()
+        .position(|&b| b == b'=')
+        .is_some_and(|eq| is_ident(word[..eq].strip_suffix(b"+").unwrap_or(&word[..eq])))
 }
 
-fn trim_leading_hws(mut b: &[u8]) -> &[u8] {
-    while let Some(&first) = b.first() {
-        if matches!(first, b' ' | b'\t') {
-            b = &b[1..];
-        } else {
-            break;
-        }
+fn push_trimmed(out: &mut Vec<SmallBytes>, slice: &[u8]) {
+    let start = slice
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(slice.len());
+    if start < slice.len() {
+        out.push(SmallBytes::from_slice(&slice[start..]));
     }
-    b
 }

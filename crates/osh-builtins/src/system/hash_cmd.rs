@@ -6,6 +6,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{quote_zsh_minimal, resolve_path_exec, write_all_fd, write_stderr};
 
 /// `hash [-drfLmv] [name[=value] ...]`
@@ -20,31 +21,16 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     let mut list_cmd = false;
     let mut pattern_mode = false;
     let mut verbose = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" || b == b"-" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args).with_single_dash();
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'd' => dir_mode = true,
+            b'r' | b'f' => clear_table = true,
+            b'L' => list_cmd = true,
+            b'm' => pattern_mode = true,
+            b'v' => verbose = true,
+            _ => return Ok(fp.bad_option(world, "hash", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'd' => dir_mode = true,
-                b'r' | b'f' => clear_table = true,
-                b'L' => list_cmd = true,
-                b'm' => pattern_mode = true,
-                b'v' => verbose = true,
-                _ => {
-                    write_stderr(world, "hash", &format!("bad option: -{}", char::from(c)));
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
 
     if clear_table {
@@ -55,7 +41,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
         }
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.is_empty() {
         if clear_table && !list_cmd {
             return Ok(ExitStatus::SUCCESS);
@@ -205,28 +191,14 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut dir_mode = false;
     let mut pattern_mode = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" || b == b"-" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args).with_single_dash();
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'd' => dir_mode = true,
+            b'm' => pattern_mode = true,
+            b'a' | b'f' | b's' => {}
+            _ => return Ok(fp.bad_option(world, "unhash", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'd' => dir_mode = true,
-                b'm' => pattern_mode = true,
-                b'a' | b'f' | b's' => {}
-                _ => {
-                    write_stderr(world, "unhash", &format!("bad option: -{}", char::from(c)));
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
 
     let opts = PatternOpts {
@@ -235,7 +207,7 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
         nocase: state.policy.glob_nocase,
     };
 
-    for arg in &args[idx..] {
+    for arg in fp.rest() {
         let raw = arg.as_bytes();
         if dir_mode {
             if pattern_mode {

@@ -87,12 +87,12 @@ pub(crate) fn builtin_return<W: OsWorld>(
     Err(VmError::Control(ControlFlow::Return(code)))
 }
 
-/// `break [n]`
-pub(crate) fn builtin_break<W: OsWorld>(
+fn run_loop_flow<W: OsWorld>(
+    cmd: &str,
     args: &[SmallBytes],
+    is_break: bool,
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let levels = match args.first() {
         None => 1u32,
@@ -101,7 +101,7 @@ pub(crate) fn builtin_break<W: OsWorld>(
             _ => {
                 write_stderr(
                     world,
-                    "break",
+                    cmd,
                     &format!(
                         "argument is not positive: {}",
                         String::from_utf8_lossy(arg.as_bytes())
@@ -113,7 +113,21 @@ pub(crate) fn builtin_break<W: OsWorld>(
         },
     };
     state.last_status = ExitStatus::SUCCESS;
-    Err(VmError::Control(ControlFlow::Break(levels)))
+    Err(VmError::Control(if is_break {
+        ControlFlow::Break(levels)
+    } else {
+        ControlFlow::Continue(levels)
+    }))
+}
+
+/// `break [n]`
+pub(crate) fn builtin_break<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    run_loop_flow("break", args, true, state, world)
 }
 
 /// `continue [n]`
@@ -123,26 +137,7 @@ pub(crate) fn builtin_continue<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let levels = match args.first() {
-        None => 1u32,
-        Some(arg) => match parse_int_arg(arg.as_bytes()) {
-            Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
-            _ => {
-                write_stderr(
-                    world,
-                    "continue",
-                    &format!(
-                        "argument is not positive: {}",
-                        String::from_utf8_lossy(arg.as_bytes())
-                    ),
-                );
-                state.last_status = ExitStatus::FAILURE;
-                return Err(VmError::Exit(ExitStatus::FAILURE));
-            }
-        },
-    };
-    state.last_status = ExitStatus::SUCCESS;
-    Err(VmError::Control(ControlFlow::Continue(levels)))
+    run_loop_flow("continue", args, false, state, world)
 }
 
 /// `eval [arg ...]`
@@ -269,38 +264,28 @@ fn resolve_source_path<W: OsWorld>(
         let nfb = NulFreeBytes::new(file).ok()?;
         return world.stat(&nfb).ok().map(|_| SmallBytes::from_slice(file));
     }
-    if cwd_first
-        && let Ok(nfb) = NulFreeBytes::new(file)
-        && world.stat(&nfb).is_ok_and(|m| m.is_file)
-    {
+    let is_file = |p: &[u8]| {
+        NulFreeBytes::new(p)
+            .ok()
+            .is_some_and(|n| world.stat(&n).is_ok_and(|m| m.is_file))
+    };
+    if cwd_first && is_file(file) {
         return Some(SmallBytes::from_slice(file));
     }
     if let Some(path_val) = get_var_scalar(state, b"PATH") {
         for dir in path_val.as_bytes().split(|&b| b == b':') {
             let mut cand = Vec::with_capacity(dir.len() + 1 + file.len());
-            if dir.is_empty() {
-                cand.push(b'.');
-            } else {
-                cand.extend_from_slice(dir);
-            }
+            cand.extend_from_slice(if dir.is_empty() { b"." } else { dir });
             if !cand.ends_with(b"/") {
                 cand.push(b'/');
             }
             cand.extend_from_slice(file);
-            if let Ok(nfb) = NulFreeBytes::new(cand.as_slice())
-                && world.stat(&nfb).is_ok_and(|m| m.is_file)
-            {
+            if is_file(&cand) {
                 return Some(SmallBytes::from(cand));
             }
         }
     }
-    if !cwd_first
-        && let Ok(nfb) = NulFreeBytes::new(file)
-        && world.stat(&nfb).is_ok_and(|m| m.is_file)
-    {
-        return Some(SmallBytes::from_slice(file));
-    }
-    None
+    (!cwd_first && is_file(file)).then(|| SmallBytes::from_slice(file))
 }
 
 /// `trap [action] [signal ...]`
@@ -385,21 +370,10 @@ pub(crate) fn builtin_trap<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         };
         if trigger == TrapTrigger::Exit && in_fn && !posix_traps {
-            match action_opt {
-                None => state.func_exit_trap = None,
-                Some(b"") => {
-                    state.func_exit_trap = Some(osh_state::FuncExitTrap::Cmd {
-                        source: SmallBytes::empty(),
-                        dialect: state.policy.dialect,
-                    });
-                }
-                Some(code) => {
-                    state.func_exit_trap = Some(osh_state::FuncExitTrap::Cmd {
-                        source: SmallBytes::from_slice(code),
-                        dialect: state.policy.dialect,
-                    });
-                }
-            }
+            state.func_exit_trap = action_opt.map(|code| osh_state::FuncExitTrap::Cmd {
+                source: SmallBytes::from_slice(code),
+                dialect: state.policy.dialect,
+            });
             continue;
         }
         let trap_fn_name = format!("TRAP{}", format_trigger(trigger));
@@ -407,18 +381,14 @@ pub(crate) fn builtin_trap<W: OsWorld>(
             state.functions_mut().remove(sym);
             state.unrecord_trap_fn(sym);
         }
-        match action_opt {
+        let disp = match action_opt {
             None => {
                 state.traps.remove(trigger);
-                if let TrapTrigger::Signal(sig) = trigger {
-                    let _ = world.set_signal_disposition(sig, SigDisp::Default);
-                }
+                SigDisp::Default
             }
             Some(b"") => {
                 state.traps.set(trigger, TrapAction::Ignore);
-                if let TrapTrigger::Signal(sig) = trigger {
-                    let _ = world.set_signal_disposition(sig, SigDisp::Ignore);
-                }
+                SigDisp::Ignore
             }
             Some(code) => {
                 state.traps.set(
@@ -428,10 +398,11 @@ pub(crate) fn builtin_trap<W: OsWorld>(
                         dialect: state.policy.dialect,
                     },
                 );
-                if let TrapTrigger::Signal(sig) = trigger {
-                    let _ = world.set_signal_disposition(sig, SigDisp::Catch);
-                }
+                SigDisp::Catch
             }
+        };
+        if let TrapTrigger::Signal(sig) = trigger {
+            let _ = world.set_signal_disposition(sig, disp);
         }
     }
     Ok(ExitStatus::SUCCESS)

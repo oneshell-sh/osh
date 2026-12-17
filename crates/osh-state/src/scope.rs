@@ -20,11 +20,8 @@ pub const MAX_NAMEREF_HOPS: usize = 16;
 /// Slot count threshold above which a [`ScopeFrame`] builds its lazy hash index.
 const LINEAR_SCAN_LIMIT: usize = 8;
 
-/// Index of the persistent universal scope frame (Fish universal variables).
-const UNIVERSAL_FRAME_IDX: usize = 0;
-
 /// Index of the shell-global scope frame.
-pub(crate) const GLOBAL_FRAME_IDX: usize = 1;
+pub(crate) const GLOBAL_FRAME_IDX: usize = 0;
 
 /// Errors produced by variable, scope, and shell-option operations.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -117,7 +114,6 @@ pub enum FuncExitTrap {
 /// Kind of lexical or dynamic scope frame on [`ScopeStack`].
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
-    Universal,
     Global,
     Function {
         name: Symbol,
@@ -258,14 +254,11 @@ impl Default for ScopeStack {
 }
 
 impl ScopeStack {
-    /// Creates a new scope stack containing the root `Universal` and `Global` frames.
+    /// Creates a new scope stack containing the root `Global` frame.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            frames: vec![
-                ScopeFrame::new(ScopeKind::Universal),
-                ScopeFrame::new(ScopeKind::Global),
-            ],
+            frames: vec![ScopeFrame::new(ScopeKind::Global)],
             scope_epoch: Box::new(0),
             global_positional: Vec::new(),
             export_epoch: 0,
@@ -307,13 +300,6 @@ impl ScopeStack {
         std::ptr::from_ref(&*self.scope_epoch)
     }
 
-    /// Borrows the root universal variable frame.
-    #[inline]
-    #[must_use]
-    pub fn universal_frame(&self) -> &ScopeFrame {
-        &self.frames[UNIVERSAL_FRAME_IDX]
-    }
-
     /// Borrows the shell-global variable frame.
     #[inline]
     #[must_use]
@@ -333,7 +319,7 @@ impl ScopeStack {
 
     /// Pops the topmost non-root scope frame and increments `scope_epoch`.
     ///
-    /// Returns `None` when only the base `Universal` and `Global` frames remain.
+    /// Returns `None` when only the base `Global` frame remains.
     pub fn pop_frame(&mut self) -> Option<ScopeFrame> {
         if self.frames.len() <= GLOBAL_FRAME_IDX + 1 {
             return None;

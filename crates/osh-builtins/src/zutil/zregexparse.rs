@@ -9,6 +9,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_stderr};
 
 const ZREGEX_PATTERN_OPTS: PatternOpts = PatternOpts {
@@ -458,30 +459,18 @@ pub(crate) fn builtin_zregexparse<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     state.modules.load("zsh/zutil");
 
-    let mut idx = 0usize;
     let mut comp_mode = false;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"-c" {
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        if c == b'c' {
             comp_mode = true;
-            idx += 1;
-        } else if b.starts_with(b"-") && b.len() > 1 {
-            write_stderr(
-                world,
-                "zregexparse",
-                &format!("bad option: {}", String::from_utf8_lossy(b)),
-            );
-            return Ok(ExitStatus(3));
         } else {
-            break;
+            let _ = fp.bad_option(world, "zregexparse", c);
+            return Ok(ExitStatus(3));
         }
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.len() < 3 {
         write_stderr(world, "zregexparse", "not enough arguments");
         return Ok(ExitStatus(3));

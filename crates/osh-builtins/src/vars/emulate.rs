@@ -10,6 +10,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_stderr};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -89,61 +90,36 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     let mut mode: Option<&[u8]> = None;
     let mut eval_code: Option<SmallBytes> = None;
     let mut extra_opts: Vec<(SmallBytes, bool)> = Vec::new();
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            if mode.is_none() && idx < args.len() {
-                mode = Some(args[idx].as_bytes());
-            }
-            break;
+    let mut fp = FlagParser::new(args).with_plus();
+    loop {
+        if mode.is_none()
+            && let Some(m) =
+                fp.take_raw_if(|b| b != b"--" && (b.len() < 2 || !matches!(b[0], b'-' | b'+')))
+        {
+            mode = Some(m);
+            continue;
         }
-        if b.len() >= 2 && (b[0] == b'-' || b[0] == b'+') {
-            let enable = b[0] == b'-';
-            let mut ci = 1usize;
-            let mut consumed_next = false;
-            while ci < b.len() {
-                match b[ci] {
-                    b'L' => local_mode = true,
-                    b'R' => reset_all = true,
-                    b'o' => {
-                        let opt = if ci + 1 < b.len() {
-                            SmallBytes::from_slice(&b[ci + 1..])
-                        } else if let Some(next) = args.get(idx + 1) {
-                            consumed_next = true;
-                            next.clone()
-                        } else {
-                            write_stderr(world, "emulate", "option requires an argument: -o");
-                            return Ok(ExitStatus::FAILURE);
-                        };
-                        extra_opts.push((opt, enable));
-                        break;
-                    }
-                    b'c' => {
-                        let code = if ci + 1 < b.len() {
-                            SmallBytes::from_slice(&b[ci + 1..])
-                        } else if let Some(next) = args.get(idx + 1) {
-                            consumed_next = true;
-                            next.clone()
-                        } else {
-                            write_stderr(world, "emulate", "option requires an argument: -c");
-                            return Ok(ExitStatus::FAILURE);
-                        };
-                        eval_code = Some(code);
-                        break;
-                    }
-                    _ => {}
-                }
-                ci += 1;
+        let Some((is_plus, c)) = fp.next_flag() else {
+            if mode.is_none()
+                && let Some(first) = fp.rest().first()
+            {
+                mode = Some(first.as_bytes());
             }
-            idx += if consumed_next { 2 } else { 1 };
-        } else if mode.is_none() {
-            mode = Some(b);
-            idx += 1;
-        } else {
             break;
+        };
+        let enable = !is_plus;
+        match c {
+            b'L' => local_mode = true,
+            b'R' => reset_all = true,
+            b'o' => match fp.take_arg_or_err(world, "emulate", b'o') {
+                Ok(v) => extra_opts.push((SmallBytes::from_slice(v), enable)),
+                Err(st) => return Ok(st),
+            },
+            b'c' => match fp.take_arg_or_err(world, "emulate", b'c') {
+                Ok(v) => eval_code = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            _ => {}
         }
     }
 

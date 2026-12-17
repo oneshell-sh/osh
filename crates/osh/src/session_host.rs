@@ -52,10 +52,11 @@ impl SessionHost {
     }
 
     fn take_vm(&mut self) -> ShellVm {
-        let mut vm = self
-            .vm_pool
-            .pop()
-            .unwrap_or_else(|| ShellVm::new_lazy_jit(self.jit_enabled));
+        let mut vm = self.vm_pool.pop().unwrap_or_else(|| {
+            let mut v = ShellVm::new_lazy_jit(self.jit_enabled);
+            v.set_arith_parser(osh_parse_zsh::parse_arith_str);
+            v
+        });
         vm.set_jit_enabled(self.jit_enabled);
         vm
     }

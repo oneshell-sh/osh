@@ -31,10 +31,12 @@ impl<W: OsWorld> ShellSession<W> {
     /// Creates a fast, minimal session with no environment scan and lazy JIT initialization.
     #[must_use]
     pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
+        let mut vm = ShellVm::new_lazy_jit(true);
+        vm.set_arith_parser(osh_parse_zsh::parse_arith_str);
         Self {
             state: ShellState::new(dialect, interactive),
             world,
-            vm: ShellVm::new_lazy_jit(true),
+            vm,
             builtins: BuiltinRegistry::new(),
             host: SessionHost::new(),
             exit_requested: false,
@@ -51,10 +53,12 @@ impl<W: OsWorld> ShellSession<W> {
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
         state.init_zsh_defaults();
+        let mut vm = ShellVm::new_lazy_jit(true);
+        vm.set_arith_parser(osh_parse_zsh::parse_arith_str);
         Self {
             state,
             world,
-            vm: ShellVm::new_lazy_jit(true),
+            vm,
             builtins: BuiltinRegistry::new(),
             host: SessionHost::new(),
             exit_requested: false,

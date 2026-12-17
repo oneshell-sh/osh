@@ -7,6 +7,8 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
+use super::strip_double_dash;
+use crate::flags::FlagParser;
 use crate::util::{shell_quote_zsh, write_all_fd, write_stderr};
 
 /// `zle -F [-L | -w] [--] [fd [handler]]`
@@ -17,38 +19,17 @@ pub(super) fn zle_fd_handler<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut list_as_cmd = false;
     let mut widget_mode = false;
-    if let Some(first) = args.first() {
-        for &b in &first.as_bytes()[1..] {
-            match b {
-                b'L' => list_as_cmd = true,
-                b'w' => widget_mode = true,
-                b'F' => {}
-                _ => return Ok(ExitStatus::FAILURE),
-            }
+    let mut fp = FlagParser::new(args).skip_dash_digit();
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'L' => list_as_cmd = true,
+            b'w' => widget_mode = true,
+            b'F' => {}
+            _ => return Ok(ExitStatus::FAILURE),
         }
     }
 
-    let mut idx = 1usize;
-    while let Some(arg) = args.get(idx) {
-        let b = arg.as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() >= 2 && b[0] == b'-' && b[1..].iter().all(|&c| c == b'L' || c == b'w') {
-            if b[1..].contains(&b'L') {
-                list_as_cmd = true;
-            }
-            if b[1..].contains(&b'w') {
-                widget_mode = true;
-            }
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if list_as_cmd || (rest.is_empty() && !widget_mode) {
         return list_fd_handlers(rest, list_as_cmd, state, world);
     }
@@ -57,15 +38,7 @@ pub(super) fn zle_fd_handler<W: OsWorld>(
         write_stderr(world, "zle", "not enough arguments for -F");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(fd) = parse_non_negative_fd(fd_arg.as_bytes()) else {
-        write_stderr(
-            world,
-            "zle",
-            &format!(
-                "invalid file descriptor: {}",
-                String::from_utf8_lossy(fd_arg.as_bytes())
-            ),
-        );
+    let Some(fd) = parse_fd_or_err(fd_arg.as_bytes(), world) else {
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -89,15 +62,7 @@ fn list_fd_handlers<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut filter_fds = Vec::with_capacity(filter.len());
     for arg in filter {
-        let Some(fd) = parse_non_negative_fd(arg.as_bytes()) else {
-            write_stderr(
-                world,
-                "zle",
-                &format!(
-                    "invalid file descriptor: {}",
-                    String::from_utf8_lossy(arg.as_bytes())
-                ),
-            );
+        let Some(fd) = parse_fd_or_err(arg.as_bytes(), world) else {
             return Ok(ExitStatus::FAILURE);
         };
         filter_fds.push(fd);
@@ -147,29 +112,19 @@ pub(super) fn zle_redisplay(
     if !state.zle_active {
         return Ok(ExitStatus::FAILURE);
     }
-    let mut clear_list = args
-        .first()
-        .is_some_and(|a| a.as_bytes()[1..].contains(&b'c'));
-    let mut idx = 1usize;
-    while let Some(arg) = args.get(idx) {
-        let b = arg.as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"-c" {
+    let mut clear_list = false;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        if c == b'c' {
             clear_list = true;
-            idx += 1;
-            continue;
         }
-        break;
     }
 
     state.zle_redraw_requested = true;
     if clear_list {
         state.zle_clear_list_requested = true;
     }
-    if let Some(msg) = args.get(idx) {
+    if let Some(msg) = fp.rest().first() {
         if msg.is_empty() {
             state.zle_status_msg = None;
         } else {
@@ -219,21 +174,24 @@ pub(super) fn zle_unget<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-fn strip_double_dash(args: &[SmallBytes]) -> &[SmallBytes] {
-    if args.first().is_some_and(|a| a.as_bytes() == b"--") {
-        &args[1..]
-    } else {
-        args
+fn parse_fd_or_err<W: OsWorld>(bytes: &[u8], world: &mut W) -> Option<i32> {
+    if !bytes.is_empty()
+        && bytes.iter().all(u8::is_ascii_digit)
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Ok(fd) = text.parse::<i32>()
+        && fd >= 0
+    {
+        return Some(fd);
     }
-}
-
-fn parse_non_negative_fd(bytes: &[u8]) -> Option<i32> {
-    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let fd = text.parse::<i32>().ok()?;
-    (fd >= 0).then_some(fd)
+    write_stderr(
+        world,
+        "zle",
+        &format!(
+            "invalid file descriptor: {}",
+            String::from_utf8_lossy(bytes)
+        ),
+    );
+    None
 }
 
 #[cfg(test)]

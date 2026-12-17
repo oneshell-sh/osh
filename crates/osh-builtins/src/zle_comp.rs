@@ -14,6 +14,7 @@ use osh_state::{ShellState, Value, WidgetKind};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{shell_quote_zsh, write_all_fd, write_stderr};
 
 /// `zle [-N widget [func] | -C widget builtin func | -A old new | -D widget... | -l[aL] | ...]`
@@ -93,45 +94,29 @@ fn zle_invoke_widget<W: OsWorld>(
     if !state.zle_active {
         return Ok(ExitStatus::FAILURE);
     }
-    let mut idx = 0usize;
+    let mut fp_pre = FlagParser::new(args);
     let mut set_widget_name = false;
-    while let Some(arg) = args.get(idx) {
-        match arg.as_bytes() {
-            b"-w" => {
-                set_widget_name = true;
-                idx += 1;
-            }
-            b"--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
+    while let Some((_, c)) = fp_pre.next_flag() {
+        if c == b'w' {
+            set_widget_name = true;
         }
     }
-    let Some(widget) = args.get(idx) else {
+    let after_pre = fp_pre.rest();
+    let Some(widget) = after_pre.first() else {
         return Ok(ExitStatus::FAILURE);
     };
-    let mut rest = &args[idx + 1..];
     // Parse Zsh post-widget options: `zle widget [-f flag] [-n num] [-K keymap] [-N] [-w] [--] [args...]`
-    while let Some(opt) = rest.first() {
-        let b = opt.as_bytes();
-        if b == b"--" {
-            rest = &rest[1..];
-            break;
-        }
-        if b == b"-f" || b == b"-n" || b == b"-K" {
-            rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
-            continue;
-        }
-        if b.len() >= 2 && b[0] == b'-' && b[1..].iter().all(|&c| c == b'N' || c == b'w') {
-            if b[1..].contains(&b'w') {
-                set_widget_name = true;
+    let mut fp_post = FlagParser::new(&after_pre[1..]);
+    while let Some((_, c)) = fp_post.next_flag() {
+        match c {
+            b'f' | b'n' | b'K' => {
+                let _ = fp_post.take_arg();
             }
-            rest = &rest[1..];
-            continue;
+            b'w' => set_widget_name = true,
+            _ => {}
         }
-        break;
     }
+    let rest = fp_post.rest();
 
     let raw_name = widget.as_bytes();
     if let Some(builtin_name) = raw_name.strip_prefix(b".") {
@@ -280,34 +265,20 @@ fn write_zle_lr(state: &mut ShellState, lbuf: &str, rbuf: &str) {
     full.push_str(rbuf);
     let cursor = lbuf.chars().count() as i64;
     let policy = std::sync::Arc::clone(&state.policy);
-    let sym_l = state.intern(b"LBUFFER");
-    let sym_r = state.intern(b"RBUFFER");
-    let sym_b = state.intern(b"BUFFER");
-    let sym_c = state.intern(b"CURSOR");
-    let _ = state.scopes.set_var(
-        sym_l,
-        Value::Scalar(SmallBytes::from(lbuf)),
-        AssignScope::Default,
-        &policy,
-    );
-    let _ = state.scopes.set_var(
-        sym_r,
-        Value::Scalar(SmallBytes::from(rbuf)),
-        AssignScope::Default,
-        &policy,
-    );
-    let _ = state.scopes.set_var(
-        sym_b,
-        Value::Scalar(SmallBytes::from(full)),
-        AssignScope::Default,
-        &policy,
-    );
-    let _ = state
-        .scopes
-        .set_var(sym_c, Value::Integer(cursor), AssignScope::Default, &policy);
+    for (name, val) in [
+        (b"LBUFFER".as_slice(), Value::Scalar(SmallBytes::from(lbuf))),
+        (b"RBUFFER".as_slice(), Value::Scalar(SmallBytes::from(rbuf))),
+        (b"BUFFER".as_slice(), Value::Scalar(SmallBytes::from(full))),
+        (b"CURSOR".as_slice(), Value::Integer(cursor)),
+    ] {
+        let sym = state.intern(name);
+        let _ = state
+            .scopes
+            .set_var(sym, val, AssignScope::Default, &policy);
+    }
 }
 
-fn strip_double_dash(args: &[SmallBytes]) -> &[SmallBytes] {
+pub(super) fn strip_double_dash(args: &[SmallBytes]) -> &[SmallBytes] {
     if args.first().is_some_and(|a| a.as_bytes() == b"--") {
         &args[1..]
     } else {
@@ -442,29 +413,16 @@ pub(crate) fn builtin_compdef<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut delete_mode = false;
     let mut no_overwrite = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'd' => delete_mode = true,
+            b'n' => no_overwrite = true,
+            _ => {}
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'd' => delete_mode = true,
-                b'n' => no_overwrite = true,
-                b'a' | b'p' | b'P' | b'k' | b'K' | b'v' | b'e' | b'q' => {}
-                _ => {}
-            }
-        }
-        idx += 1;
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if delete_mode {
         for cmd in rest {
             let _ = state.compdefs.remove(cmd.as_bytes());
@@ -532,16 +490,10 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
-    while idx < args.len() && args[idx].as_bytes().starts_with(b"-") {
-        if args[idx].as_bytes() == b"--" {
-            idx += 1;
-            break;
-        }
-        idx += 1;
-    }
+    let mut fp = FlagParser::new(args);
+    while fp.next_flag().is_some() {}
     let policy = state.policy.clone();
-    for name in &args[idx..] {
+    for name in fp.rest() {
         let Some(sym) = state.interner.lookup(name.as_bytes()) else {
             continue;
         };
@@ -589,28 +541,18 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
     let mut test_only = false;
     let mut unaliased = false;
     let mut func_mode = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, flag)) = fp.next_flag() {
+        match flag {
+            b't' => test_only = true,
+            b'U' => unaliased = true,
+            b'c' | b'a' => func_mode = true,
+            _ => {}
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &flag in &b[1..] {
-            match flag {
-                b't' => test_only = true,
-                b'U' => unaliased = true,
-                b'c' | b'a' => func_mode = true,
-                _ => {}
-            }
-        }
-        idx += 1;
     }
+    let rest = fp.rest();
     if test_only {
-        let Some(file) = args.get(idx) else {
+        let Some(file) = rest.first() else {
             return Ok(ExitStatus::FAILURE);
         };
         let Ok(nfb) = osh_core::NulFreeBytes::new(file.as_bytes()) else {
@@ -642,10 +584,10 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
             },
         );
     }
-    if func_mode || args.len().saturating_sub(idx) != 1 {
+    if func_mode || rest.len() != 1 {
         return Ok(ExitStatus::SUCCESS);
     }
-    let src_path = &args[idx];
+    let src_path = &rest[0];
     let mut zwc_bytes = Vec::with_capacity(src_path.as_bytes().len() + 4);
     zwc_bytes.extend_from_slice(src_path.as_bytes());
     if !zwc_bytes.ends_with(b".zwc") {

@@ -5,7 +5,6 @@ mod apply;
 mod emulate;
 pub(crate) mod format;
 mod func_format;
-mod func_format_aux;
 mod funcs;
 mod opts;
 mod tied;
@@ -15,9 +14,7 @@ pub(crate) use opts::{
     builtin_set, builtin_setopt, builtin_shift, builtin_unfunction, builtin_unset, builtin_unsetopt,
 };
 
-use apply::{
-    GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pattern_decl, parse_opt_num,
-};
+use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pattern_decl};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
 use osh_core::{ExitStatus, SmallBytes};
@@ -26,6 +23,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use tied::{ensure_special_tied_initialized, handle_tied_typeset};
 
+use crate::flags::FlagParser;
 use crate::util::write_stderr;
 
 /// `export [-pnap...] [name[=value] ...]`
@@ -126,206 +124,138 @@ fn run_typeset<W: OsWorld>(
         force_local,
         ..TypesetOpts::default()
     };
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b == b"+" {
+    let mut fp = FlagParser::new(args).with_plus();
+    loop {
+        if fp.take_raw_if(|b| b == b"+").is_some() {
             opts.pattern_plus = true;
-            idx += 1;
             continue;
         }
-        if b.len() < 2 || (b[0] != b'-' && b[0] != b'+') {
+        let Some((is_plus, c)) = fp.next_flag() else {
             break;
-        }
-        let adding = b[0] == b'-';
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'g' => {
-                    opts.global_flag = Some(adding);
-                    opts.has_attr_flags = true;
-                }
-                b'x' if opts.functions => {
-                    if let Some(n) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 0, 1024) {
-                        opts.func_tab_spaces = Some(n as usize);
-                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                            break;
-                        }
-                    }
-                }
-                b'x' => {
-                    set_flag(&mut opts, VarFlags::EXPORT, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'r' => {
-                    set_flag(&mut opts, VarFlags::READONLY, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'i' => {
-                    set_flag(&mut opts, VarFlags::INTEGER, adding);
-                    opts.has_attr_flags = true;
-                    if adding {
-                        opts.remove_flags |= VarFlags::FLOAT;
-                    }
-                    if let Some(base) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 2, 36) {
-                        if adding {
-                            opts.int_base = Some(base as u8);
-                        }
-                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                            break;
-                        }
-                    }
-                }
-                b'F' | b'E' => {
-                    let is_fixed = b[ci] == b'F';
-                    set_flag(&mut opts, VarFlags::FLOAT, adding);
-                    opts.has_attr_flags = true;
-                    if adding {
-                        opts.remove_flags |= VarFlags::INTEGER;
-                        opts.float_fixed = Some(is_fixed);
-                    }
-                    if let Some(p) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 0, 63) {
-                        if adding {
-                            opts.float_prec = Some(p as u8);
-                        }
-                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                            break;
-                        }
-                    }
-                }
-                b'a' => {
-                    opts.array = adding;
-                    set_flag(&mut opts, VarFlags::ARRAY, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'A' => {
-                    opts.assoc = adding;
-                    set_flag(&mut opts, VarFlags::ASSOC, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'U' => {
-                    set_flag(&mut opts, VarFlags::UNIQUE, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'l' => {
-                    set_flag(&mut opts, VarFlags::LOWERCASE, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'u' => {
-                    set_flag(&mut opts, VarFlags::UPPERCASE, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'H' => {
-                    set_flag(&mut opts, VarFlags::HIDE, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'h' => {
-                    set_flag(&mut opts, VarFlags::HIDE_SPECIAL, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'P' if state.modules.is_loaded(b"zsh/param/private") => {
-                    set_flag(&mut opts, VarFlags::PRIVATE, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'T' => {
-                    if opts.functions {
-                        opts.func_trace_local = Some(adding);
-                    } else if adding {
-                        opts.tied = true;
-                    } else {
-                        opts.untie_error = true;
-                    }
-                }
-                b'n' => {
-                    if cmd_name == "export" {
-                        opts.unexport = adding;
-                        if adding {
-                            opts.add_flags.remove(VarFlags::EXPORT);
-                            opts.remove_flags |= VarFlags::EXPORT;
-                        }
-                    } else {
-                        opts.nameref = adding;
-                    }
-                }
-                b'p' => {
-                    opts.print_mode = adding;
-                    if adding
-                        && let Some(n) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 1, 1)
-                    {
-                        opts.print_one_per_line = n == 1;
-                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                            break;
-                        }
-                    }
-                }
-                b'f' => {
-                    if cmd_name != "export" {
-                        opts.functions = true;
-                        if !adding {
-                            opts.functions_names_only = true;
-                        }
-                    }
-                }
-                b'm' => {
-                    opts.pattern_mode = true;
-                    if !adding {
-                        opts.pattern_plus = true;
-                    }
-                }
-                b't' if opts.functions => {
-                    opts.func_trace = Some(adding);
-                }
-                b'W' if opts.functions => {
-                    opts.func_warn_nested = Some(adding);
-                }
-                b't' => {
-                    set_flag(&mut opts, VarFlags::TAGGED, adding);
-                    opts.has_attr_flags = true;
-                }
-                b'L' | b'R' | b'Z' => {
-                    let flag = match b[ci] {
-                        b'L' => VarFlags::LEFT_JUSTIFY,
-                        b'R' => VarFlags::RIGHT_JUSTIFY,
-                        _ => VarFlags::ZERO_FILL,
-                    };
-                    set_flag(&mut opts, flag, adding);
-                    opts.has_attr_flags = true;
-                    if adding && flag == VarFlags::LEFT_JUSTIFY {
-                        opts.remove_flags |= VarFlags::RIGHT_JUSTIFY;
-                    } else if adding && flag == VarFlags::RIGHT_JUSTIFY {
-                        opts.remove_flags |= VarFlags::LEFT_JUSTIFY;
-                    }
-                    if let Some(w) = parse_opt_num(b, ci, args, idx, &mut consumed_next, 0, 65535) {
-                        if adding {
-                            opts.justify_width = Some(w as u16);
-                        }
-                        if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    let sign = if adding { '-' } else { '+' };
-                    write_stderr(
-                        world,
-                        cmd_name,
-                        &format!("bad option: {sign}{}", b[ci] as char),
-                    );
-                    return Ok(ExitStatus::FAILURE);
+        };
+        let adding = !is_plus;
+        match c {
+            b'g' => {
+                opts.global_flag = Some(adding);
+                opts.has_attr_flags = true;
+            }
+            b'x' if opts.functions => {
+                if let Some(n) = fp.take_opt_num(0, 1024) {
+                    opts.func_tab_spaces = Some(n as usize);
                 }
             }
-            ci += 1;
+            b'x' | b'r' | b'U' | b'l' | b'u' | b'H' | b'h' => {
+                let flag = match c {
+                    b'x' => VarFlags::EXPORT,
+                    b'r' => VarFlags::READONLY,
+                    b'U' => VarFlags::UNIQUE,
+                    b'l' => VarFlags::LOWERCASE,
+                    b'u' => VarFlags::UPPERCASE,
+                    b'H' => VarFlags::HIDE,
+                    _ => VarFlags::HIDE_SPECIAL,
+                };
+                set_flag(&mut opts, flag, adding);
+                opts.has_attr_flags = true;
+            }
+            b'i' => {
+                set_flag(&mut opts, VarFlags::INTEGER, adding);
+                opts.has_attr_flags = true;
+                if adding {
+                    opts.remove_flags |= VarFlags::FLOAT;
+                }
+                if let Some(base) = fp.take_opt_num(2, 36)
+                    && adding
+                {
+                    opts.int_base = Some(base as u8);
+                }
+            }
+            b'F' | b'E' => {
+                set_flag(&mut opts, VarFlags::FLOAT, adding);
+                opts.has_attr_flags = true;
+                if adding {
+                    opts.remove_flags |= VarFlags::INTEGER;
+                    opts.float_fixed = Some(c == b'F');
+                }
+                if let Some(p) = fp.take_opt_num(0, 63)
+                    && adding
+                {
+                    opts.float_prec = Some(p as u8);
+                }
+            }
+            b'a' => {
+                opts.array = adding;
+                set_flag(&mut opts, VarFlags::ARRAY, adding);
+                opts.has_attr_flags = true;
+            }
+            b'A' => {
+                opts.assoc = adding;
+                set_flag(&mut opts, VarFlags::ASSOC, adding);
+                opts.has_attr_flags = true;
+            }
+            b'P' if state.modules.is_loaded(b"zsh/param/private") => {
+                set_flag(&mut opts, VarFlags::PRIVATE, adding);
+                opts.has_attr_flags = true;
+            }
+            b'T' if opts.functions => opts.func_trace_local = Some(adding),
+            b'T' if adding => opts.tied = true,
+            b'T' => opts.untie_error = true,
+            b'n' if cmd_name == "export" => {
+                opts.unexport = adding;
+                if adding {
+                    opts.add_flags.remove(VarFlags::EXPORT);
+                    opts.remove_flags |= VarFlags::EXPORT;
+                }
+            }
+            b'n' => opts.nameref = adding,
+            b'p' => {
+                opts.print_mode = adding;
+                if adding && let Some(n) = fp.take_opt_num(1, 1) {
+                    opts.print_one_per_line = n == 1;
+                }
+            }
+            b'f' if cmd_name != "export" => {
+                opts.functions = true;
+                if !adding {
+                    opts.functions_names_only = true;
+                }
+            }
+            b'f' => {}
+            b'm' => {
+                opts.pattern_mode = true;
+                if !adding {
+                    opts.pattern_plus = true;
+                }
+            }
+            b't' if opts.functions => opts.func_trace = Some(adding),
+            b'W' if opts.functions => opts.func_warn_nested = Some(adding),
+            b't' => {
+                set_flag(&mut opts, VarFlags::TAGGED, adding);
+                opts.has_attr_flags = true;
+            }
+            b'L' | b'R' | b'Z' => {
+                let flag = match c {
+                    b'L' => VarFlags::LEFT_JUSTIFY,
+                    b'R' => VarFlags::RIGHT_JUSTIFY,
+                    _ => VarFlags::ZERO_FILL,
+                };
+                set_flag(&mut opts, flag, adding);
+                opts.has_attr_flags = true;
+                if adding && flag == VarFlags::LEFT_JUSTIFY {
+                    opts.remove_flags |= VarFlags::RIGHT_JUSTIFY;
+                } else if adding && flag == VarFlags::RIGHT_JUSTIFY {
+                    opts.remove_flags |= VarFlags::LEFT_JUSTIFY;
+                }
+                if let Some(w) = fp.take_opt_num(0, 65535)
+                    && adding
+                {
+                    opts.justify_width = Some(w as u16);
+                }
+            }
+            _ => return Ok(fp.bad_option(world, cmd_name, c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if opts.functions {
         if (opts.func_trace.is_some()
             || opts.func_trace_local.is_some()

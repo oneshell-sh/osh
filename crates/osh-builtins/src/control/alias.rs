@@ -7,6 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::flags::FlagParser;
 use crate::util::{single_quote_bytes, write_all_fd, write_stderr};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -34,34 +35,18 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     let mut scope = AliasScope::Default;
     let mut reusable = false;
     let mut pattern_mode = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'g' => scope = AliasScope::Global,
+            b's' => scope = AliasScope::Suffix,
+            b'r' => scope = AliasScope::Normal,
+            b'L' => reusable = true,
+            b'm' => pattern_mode = true,
+            _ => return Ok(fp.bad_option(world, "alias", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'g' => scope = AliasScope::Global,
-                b's' => scope = AliasScope::Suffix,
-                b'r' => scope = AliasScope::Normal,
-                b'L' => reusable = true,
-                b'm' => pattern_mode = true,
-                _ => {
-                    write_stderr(world, "alias", &format!("bad option: -{}", c as char));
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
-
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.is_empty() {
         return print_aliases(state, world, scope, None, reusable);
     }
@@ -285,32 +270,16 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
     let mut all = false;
     let mut pattern_mode = false;
     let mut suffix_only = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'a' => all = true,
+            b'm' => pattern_mode = true,
+            b's' => suffix_only = true,
+            _ => return Ok(fp.bad_option(world, "unalias", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'a' => all = true,
-                b'm' => pattern_mode = true,
-                b's' => suffix_only = true,
-                _ => {
-                    write_stderr(world, "unalias", &format!("bad option: -{}", c as char));
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
-
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if all {
         if !rest.is_empty() {
             write_stderr(world, "unalias", "-a: too many arguments");

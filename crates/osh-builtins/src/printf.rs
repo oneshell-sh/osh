@@ -8,6 +8,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
+use crate::flags::FlagParser;
 use crate::printf::spec::{
     ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, parse_spec, quote_printf_q,
 };
@@ -20,42 +21,29 @@ pub(crate) fn run_printf<W: OsWorld>(
     world: &mut W,
     out_fd: Fd,
 ) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
     let mut target_var: Option<&[u8]> = None;
-
-    while idx < args.len() {
-        let a = args[idx].as_bytes();
-        if a == b"--" {
-            idx += 1;
+    let mut fp = FlagParser::new(args);
+    while fp
+        .peek_raw()
+        .is_none_or(|a| a == b"--" || a.starts_with(b"-v"))
+    {
+        let Some((_, c)) = fp.next_flag() else {
             break;
+        };
+        if c == b'v' {
+            match fp.take_arg_or_err(world, "printf", b'v') {
+                Ok(v) => target_var = Some(v),
+                Err(st) => return Ok(st),
+            }
         }
-        if a == b"-v" {
-            idx += 1;
-            let Some(v) = args.get(idx) else {
-                write_stderr(world, "printf", "option requires an argument: -v");
-                return Ok(ExitStatus::FAILURE);
-            };
-            target_var = Some(v.as_bytes());
-            idx += 1;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix(b"-v")
-            && !rest.is_empty()
-        {
-            target_var = Some(rest);
-            idx += 1;
-            continue;
-        }
-        break;
     }
 
-    if idx >= args.len() {
+    let rest = fp.rest();
+    let Some((fmt_arg, val_args)) = rest.split_first() else {
         write_stderr(world, "printf", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
-    }
-
-    let fmt_bytes = args[idx].as_bytes();
-    let val_args = &args[idx + 1..];
+    };
+    let fmt_bytes = fmt_arg.as_bytes();
     let mut status = ExitStatus::SUCCESS;
     let mut pass_outputs: Vec<Vec<u8>> = Vec::new();
 

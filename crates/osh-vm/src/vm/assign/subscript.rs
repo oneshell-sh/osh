@@ -6,7 +6,6 @@ use osh_state::{InPlaceOutcome, Value, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
-use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
@@ -26,7 +25,6 @@ use crate::vm::assign::special::{
 enum SubscriptTargetKind {
     Assoc,
     Dense,
-    Sparse,
     Scalar,
     Numeric,
     NewAssoc,
@@ -117,7 +115,6 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         match existing_slot.and_then(|s| s.value.as_ref()) {
             Some(Value::AssocArray(_)) => SubscriptTargetKind::Assoc,
             Some(Value::DenseArray(_)) => SubscriptTargetKind::Dense,
-            Some(Value::SparseArray(_)) => SubscriptTargetKind::Sparse,
             Some(Value::Scalar(_)) => SubscriptTargetKind::Scalar,
             Some(Value::Integer(_) | Value::Float(_)) => SubscriptTargetKind::Numeric,
             None => {
@@ -154,17 +151,6 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             env_prefix,
             assign.append,
             existing_kind == SubscriptTargetKind::Dense,
-            strip_nuls,
-        ),
-        SubscriptTargetKind::Sparse => apply_sparse_subscript(
-            ctx,
-            unit,
-            var,
-            index,
-            rhs,
-            scope,
-            env_prefix,
-            assign.append,
             strip_nuls,
         ),
         SubscriptTargetKind::Numeric => {
@@ -408,80 +394,5 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
         ctx.state.path_cache.clear();
     }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "subscript write helper carries expanded RHS, target symbol, and scope options"
-)]
-fn apply_sparse_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    var: Symbol,
-    index: WordId,
-    rhs: SubscriptRhs,
-    scope: AssignScope,
-    env_prefix: bool,
-    append: bool,
-    strip_nuls: bool,
-) -> Result<(), VmError> {
-    let key = expand_word_scalar(ctx, unit, index)?;
-    let idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
-    if !env_prefix && scope == AssignScope::Default {
-        maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "array");
-    }
-    let base = ctx.state.policy.array_base;
-    let mut val_opt = Some(rhs.into_scalar());
-    let outcome = ctx
-        .state
-        .scopes
-        .mutate_var_in_place(var, scope, &ctx.state.policy, |val| {
-            if !matches!(val, Value::SparseArray(_)) {
-                return false;
-            }
-            let Some(mut v) = val_opt.take() else {
-                return true;
-            };
-            if strip_nuls {
-                v = strip_nul_bytes(v);
-            }
-            let next_val = if append {
-                let mut buf = val
-                    .get_indexed(idx, base)
-                    .map(|b| b.as_bytes().to_vec())
-                    .unwrap_or_default();
-                buf.extend_from_slice(v.as_bytes());
-                SmallBytes::from(buf)
-            } else {
-                v
-            };
-            val.set_indexed(idx, base, next_val);
-            true
-        })?;
-    if outcome == InPlaceOutcome::Mutated {
-        return Ok(());
-    }
-    let v = val_opt.unwrap_or_default();
-    let mut container = ctx
-        .state
-        .scopes
-        .try_get(var, ctx.state.policy.scope_mode)?
-        .and_then(|s| s.value.clone())
-        .unwrap_or_else(|| Value::DenseArray(Vec::new()));
-    let next_val = if append {
-        let mut buf = container
-            .get_indexed(idx, base)
-            .map(|b| b.as_bytes().to_vec())
-            .unwrap_or_default();
-        buf.extend_from_slice(v.as_bytes());
-        SmallBytes::from(buf)
-    } else {
-        v
-    };
-    container.set_indexed(idx, base, next_val);
-    ctx.state
-        .scopes
-        .set_var(var, container, scope, &ctx.state.policy)?;
     Ok(())
 }

@@ -350,15 +350,6 @@ impl FuncTable {
         Some(inner.call_count)
     }
 
-    /// Attaches lazily lowered [`MirFunction`] to an existing function entry.
-    pub fn set_mir(&mut self, name: Symbol, mir: Arc<MirFunction>) -> bool {
-        let Some(entry) = self.entries.get_mut(&name) else {
-            return false;
-        };
-        Arc::make_mut(entry).mir = Some(mir);
-        true
-    }
-
     /// Records the source file and 1-based line where `name` was defined (`$functions_source`).
     pub fn set_source(
         &mut self,

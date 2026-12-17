@@ -43,8 +43,28 @@ pub(super) struct TypesetOpts {
     pub(super) unexport: bool,
 }
 
-/// Global frame index inside `ScopeStack::frames` (`Universal = 0`, `Global = 1`).
-pub(super) const GLOBAL_FRAME_IDX: usize = 1;
+impl TypesetOpts {
+    fn format_flag_masks(&self) -> (VarFlags, VarFlags) {
+        let mut add = self.int_base.map_or(VarFlags::empty(), encode_int_base);
+        if let Some(fixed) = self.float_fixed {
+            add |= encode_float_fmt(fixed, self.float_prec);
+        }
+        let mut clear = self.remove_flags;
+        if self.int_base.is_some() {
+            clear |= VarFlags::from_bits_retain(INT_BASE_MASK);
+        }
+        if self.float_fixed.is_some() {
+            clear |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
+        }
+        if self.float_prec.is_some() {
+            clear |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
+        }
+        (add, clear)
+    }
+}
+
+/// Global frame index inside `ScopeStack::frames`.
+pub(super) const GLOBAL_FRAME_IDX: usize = 0;
 
 pub(super) fn local_frame_idx(state: &ShellState) -> usize {
     for (idx, frame) in state.scopes.frames.iter().enumerate().rev() {
@@ -55,27 +75,19 @@ pub(super) fn local_frame_idx(state: &ShellState) -> usize {
     GLOBAL_FRAME_IDX
 }
 
-pub(super) fn parse_opt_num(
-    b: &[u8],
-    ci: usize,
-    args: &[SmallBytes],
-    idx: usize,
-    consumed_next: &mut bool,
-    min: i64,
-    max: i64,
-) -> Option<i64> {
-    if ci + 1 < b.len() && b[ci + 1].is_ascii_digit() {
-        return parse_int_arg(&b[ci + 1..]).filter(|v| (min..=max).contains(v));
+fn find_slot_location(state: &ShellState, sym: Symbol, local_only: bool) -> Option<(usize, usize)> {
+    if local_only {
+        let fi = local_frame_idx(state);
+        state.scopes.frames[fi].find_slot(sym).map(|si| (fi, si))
+    } else {
+        state
+            .scopes
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(fi, f)| f.find_slot(sym).map(|si| (fi, si)))
     }
-    if ci + 1 == b.len()
-        && let Some(next) = args.get(idx + 1)
-        && !next.is_empty()
-        && next.as_bytes().iter().all(u8::is_ascii_digit)
-    {
-        *consumed_next = true;
-        return parse_int_arg(next.as_bytes()).filter(|v| (min..=max).contains(v));
-    }
-    None
 }
 
 pub(super) fn apply_typeset_subscript<W: OsWorld>(
@@ -94,32 +106,12 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             String::from_utf8_lossy(key)
         )
     };
-    let Some(sym) = state.interner.lookup(base) else {
+    let Some((fi, si)) = state
+        .interner
+        .lookup(base)
+        .and_then(|sym| find_slot_location(state, sym, make_local))
+    else {
         write_stderr(world, cmd_name, &err_msg());
-        return Ok(false);
-    };
-    let fi = if make_local {
-        let lfi = local_frame_idx(state);
-        if state.scopes.frames[lfi].find_slot(sym).is_none() {
-            write_stderr(world, cmd_name, &err_msg());
-            return Ok(false);
-        }
-        lfi
-    } else {
-        let Some((found_fi, _)) = state
-            .scopes
-            .frames
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, f)| f.find_slot(sym).map(|si| (i, si)))
-        else {
-            write_stderr(world, cmd_name, &err_msg());
-            return Ok(false);
-        };
-        found_fi
-    };
-    let Some(si) = state.scopes.frames[fi].find_slot(sym) else {
         return Ok(false);
     };
     let base_idx = state.policy.array_base;
@@ -129,7 +121,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             Value::AssocArray(m) => {
                 m.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
             }
-            Value::DenseArray(_) | Value::SparseArray(_) => {
+            Value::DenseArray(_) => {
                 if let Some(n) = parse_int_arg(key) {
                     cur.set_indexed(n, base_idx, SmallBytes::from_slice(val));
                 }
@@ -168,20 +160,7 @@ pub(super) fn update_slot_flags(
     justify_width: Option<u16>,
     local_only: bool,
 ) -> Result<(), VmError> {
-    let target_loc = if local_only {
-        let fi = local_frame_idx(state);
-        state.scopes.frames[fi].find_slot(sym).map(|si| (fi, si))
-    } else {
-        let mut found = None;
-        for (fi, frame) in state.scopes.frames.iter().enumerate().rev() {
-            if let Some(si) = frame.find_slot(sym) {
-                found = Some((fi, si));
-                break;
-            }
-        }
-        found
-    };
-    let Some((fi, si)) = target_loc else {
+    let Some((fi, si)) = find_slot_location(state, sym, local_only) else {
         return Ok(());
     };
     let mut resync_tied: Option<Value> = None;
@@ -400,8 +379,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             s.flags.contains(VarFlags::ASSOC) || matches!(s.value, Some(Value::AssocArray(_)))
         });
         let existing_is_arr = existing_in_target.is_some_and(|s| {
-            s.flags.contains(VarFlags::ARRAY)
-                || matches!(s.value, Some(Value::DenseArray(_) | Value::SparseArray(_)))
+            s.flags.contains(VarFlags::ARRAY) || matches!(s.value, Some(Value::DenseArray(_)))
         });
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
@@ -497,15 +475,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 None if is_local_special_arr => Some(Value::DenseArray(Vec::new())),
                 None => Some(Value::Scalar(SmallBytes::empty())),
             };
-            let mut effective_add = match opts.int_base {
-                Some(b) => opts.add_flags | encode_int_base(b),
-                None => opts.add_flags,
-            };
+            let (fmt_add, clear) = opts.format_flag_masks();
+            let mut effective_add = opts.add_flags | fmt_add;
             if is_local_special_arr {
                 effective_add |= VarFlags::ARRAY;
-            }
-            if let Some(fixed) = opts.float_fixed {
-                effective_add |= encode_float_fmt(fixed, opts.float_prec);
             }
             if exists_in_local && val_to_set.is_none() && (existing_is_assoc || existing_is_arr) {
                 if let Err(err) = update_slot_flags(
@@ -526,27 +499,12 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     status = ExitStatus::FAILURE;
                     continue;
                 }
-                if opts.int_base.is_some()
-                    || opts.float_fixed.is_some()
+                if !fmt_add.is_empty()
+                    || !clear.is_empty()
                     || opts.justify_width.is_some()
-                    || !opts.remove_flags.is_empty()
                     || opts.add_flags.contains(VarFlags::UNIQUE)
                 {
-                    let mut clear = opts.remove_flags;
-                    if opts.int_base.is_some() {
-                        clear |= VarFlags::from_bits_retain(INT_BASE_MASK);
-                    }
-                    if opts.float_fixed.is_some() {
-                        clear |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
-                    }
-                    if opts.float_prec.is_some() {
-                        clear |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
-                    }
-                    let mut add_b = opts.int_base.map_or(VarFlags::empty(), encode_int_base);
-                    if let Some(fixed) = opts.float_fixed {
-                        add_b |= encode_float_fmt(fixed, opts.float_prec);
-                    }
-                    let _ = update_slot_flags(state, sym, add_b, clear, opts.justify_width, true);
+                    let _ = update_slot_flags(state, sym, fmt_add, clear, opts.justify_width, true);
                 }
             }
         } else {
@@ -591,23 +549,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     state.scopes.frames[GLOBAL_FRAME_IDX].ensure_index();
                 }
             }
-            let mut effective_add = match opts.int_base {
-                Some(b) => opts.add_flags | encode_int_base(b),
-                None => opts.add_flags,
-            };
-            if let Some(fixed) = opts.float_fixed {
-                effective_add |= encode_float_fmt(fixed, opts.float_prec);
-            }
-            let mut effective_remove = opts.remove_flags;
-            if opts.int_base.is_some() {
-                effective_remove |= VarFlags::from_bits_retain(INT_BASE_MASK);
-            }
-            if opts.float_fixed.is_some() {
-                effective_remove |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
-            }
-            if opts.float_prec.is_some() {
-                effective_remove |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
-            }
+            let (fmt_add, effective_remove) = opts.format_flag_masks();
+            let effective_add = opts.add_flags | fmt_add;
             if (!effective_add.is_empty()
                 || !effective_remove.is_empty()
                 || opts.justify_width.is_some())

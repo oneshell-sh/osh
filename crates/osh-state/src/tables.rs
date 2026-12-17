@@ -17,30 +17,15 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Command, global (`alias -g`), and suffix (`alias -s`) alias tables with an
 /// order-independent deterministic 64-bit fingerprint updated in O(1) on mutation.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Eq, PartialEq, Default, Debug)]
 pub struct AliasTable {
     pub normal: FxHashMap<Symbol, SmallBytes>,
     pub global: FxHashMap<Symbol, SmallBytes>,
     pub suffix: FxHashMap<Symbol, SmallBytes>,
     pub fingerprint: u64,
-    /// Incremental `(kind, symbol)` mutation log for O(1) parser-snapshot sync.
-    changes: Vec<(u8, Symbol)>,
-    /// Monotonic epoch incremented on bulk resets (`clear` / `recompute_fingerprint`).
-    reset_epoch: u64,
 }
 
-impl PartialEq for AliasTable {
-    fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
-            && self.normal == other.normal
-            && self.global == other.global
-            && self.suffix == other.suffix
-    }
-}
-
-impl Eq for AliasTable {}
-
-/// Alias table kind tag emitted by [`AliasTable::changes_since`].
+/// Alias table kind tag (retained for public API compatibility).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum AliasChangeKind {
     Normal,
@@ -76,101 +61,94 @@ impl AliasTable {
         self.normal.len() + self.global.len() + self.suffix.len()
     }
 
+    fn set_in(
+        map: &mut FxHashMap<Symbol, SmallBytes>,
+        fp: &mut u64,
+        kind: u8,
+        name: Symbol,
+        expansion: SmallBytes,
+    ) -> Option<SmallBytes> {
+        let new_hash = alias_entry_hash(kind, name, expansion.as_bytes());
+        let prev = map.insert(name, expansion);
+        if let Some(ref old) = prev {
+            *fp ^= alias_entry_hash(kind, name, old.as_bytes());
+        }
+        *fp ^= new_hash;
+        prev
+    }
+
+    fn remove_in(
+        map: &mut FxHashMap<Symbol, SmallBytes>,
+        fp: &mut u64,
+        kind: u8,
+        name: Symbol,
+    ) -> Option<SmallBytes> {
+        let prev = map.remove(&name)?;
+        *fp ^= alias_entry_hash(kind, name, prev.as_bytes());
+        Some(prev)
+    }
+
     /// Inserts or replaces a command-position alias and updates `fingerprint`.
     pub fn set_normal(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        let new_hash = alias_entry_hash(ALIAS_KIND_NORMAL, name, expansion.as_bytes());
-        let prev = self.normal.insert(name, expansion);
-        if let Some(ref old) = prev {
-            self.fingerprint ^= alias_entry_hash(ALIAS_KIND_NORMAL, name, old.as_bytes());
-        }
-        self.fingerprint ^= new_hash;
-        self.record_change(ALIAS_KIND_NORMAL, name);
-        prev
+        Self::set_in(
+            &mut self.normal,
+            &mut self.fingerprint,
+            ALIAS_KIND_NORMAL,
+            name,
+            expansion,
+        )
     }
 
     /// Inserts or replaces a global alias (`alias -g`) and updates `fingerprint`.
     pub fn set_global(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        let new_hash = alias_entry_hash(ALIAS_KIND_GLOBAL, name, expansion.as_bytes());
-        let prev = self.global.insert(name, expansion);
-        if let Some(ref old) = prev {
-            self.fingerprint ^= alias_entry_hash(ALIAS_KIND_GLOBAL, name, old.as_bytes());
-        }
-        self.fingerprint ^= new_hash;
-        self.record_change(ALIAS_KIND_GLOBAL, name);
-        prev
+        Self::set_in(
+            &mut self.global,
+            &mut self.fingerprint,
+            ALIAS_KIND_GLOBAL,
+            name,
+            expansion,
+        )
     }
 
     /// Inserts or replaces a suffix alias (`alias -s`) and updates `fingerprint`.
     pub fn set_suffix(&mut self, name: Symbol, expansion: SmallBytes) -> Option<SmallBytes> {
-        let new_hash = alias_entry_hash(ALIAS_KIND_SUFFIX, name, expansion.as_bytes());
-        let prev = self.suffix.insert(name, expansion);
-        if let Some(ref old) = prev {
-            self.fingerprint ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, old.as_bytes());
-        }
-        self.fingerprint ^= new_hash;
-        self.record_change(ALIAS_KIND_SUFFIX, name);
-        prev
+        Self::set_in(
+            &mut self.suffix,
+            &mut self.fingerprint,
+            ALIAS_KIND_SUFFIX,
+            name,
+            expansion,
+        )
     }
 
     /// Removes a command-position alias and updates `fingerprint`.
     pub fn remove_normal(&mut self, name: Symbol) -> Option<SmallBytes> {
-        let prev = self.normal.remove(&name)?;
-        self.fingerprint ^= alias_entry_hash(ALIAS_KIND_NORMAL, name, prev.as_bytes());
-        self.record_change(ALIAS_KIND_NORMAL, name);
-        Some(prev)
+        Self::remove_in(
+            &mut self.normal,
+            &mut self.fingerprint,
+            ALIAS_KIND_NORMAL,
+            name,
+        )
     }
 
     /// Removes a global alias and updates `fingerprint`.
     pub fn remove_global(&mut self, name: Symbol) -> Option<SmallBytes> {
-        let prev = self.global.remove(&name)?;
-        self.fingerprint ^= alias_entry_hash(ALIAS_KIND_GLOBAL, name, prev.as_bytes());
-        self.record_change(ALIAS_KIND_GLOBAL, name);
-        Some(prev)
+        Self::remove_in(
+            &mut self.global,
+            &mut self.fingerprint,
+            ALIAS_KIND_GLOBAL,
+            name,
+        )
     }
 
     /// Removes a suffix alias and updates `fingerprint`.
     pub fn remove_suffix(&mut self, name: Symbol) -> Option<SmallBytes> {
-        let prev = self.suffix.remove(&name)?;
-        self.fingerprint ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, prev.as_bytes());
-        self.record_change(ALIAS_KIND_SUFFIX, name);
-        Some(prev)
-    }
-
-    /// Returns the current `(reset_epoch, change_cursor)` watermark for incremental sync.
-    #[inline]
-    #[must_use]
-    pub fn sync_cursor(&self) -> (u64, usize) {
-        (self.reset_epoch, self.changes.len())
-    }
-
-    /// Iterates over alias mutations recorded since `(epoch, cursor)`, or returns `None`
-    /// if a bulk reset occurred and the caller must perform a full rebuild.
-    pub fn changes_since(
-        &self,
-        epoch: u64,
-        cursor: usize,
-    ) -> Option<impl Iterator<Item = (AliasChangeKind, Symbol)> + '_> {
-        if epoch != self.reset_epoch || cursor > self.changes.len() {
-            return None;
-        }
-        Some(self.changes[cursor..].iter().map(|&(k, sym)| {
-            let kind = match k {
-                ALIAS_KIND_GLOBAL => AliasChangeKind::Global,
-                ALIAS_KIND_SUFFIX => AliasChangeKind::Suffix,
-                _ => AliasChangeKind::Normal,
-            };
-            (kind, sym)
-        }))
-    }
-
-    fn record_change(&mut self, kind: u8, name: Symbol) {
-        const MAX_CHANGE_LOG: usize = 4096;
-        if self.changes.len() >= MAX_CHANGE_LOG {
-            self.changes.clear();
-            self.reset_epoch = self.reset_epoch.wrapping_add(1);
-        } else {
-            self.changes.push((kind, name));
-        }
+        Self::remove_in(
+            &mut self.suffix,
+            &mut self.fingerprint,
+            ALIAS_KIND_SUFFIX,
+            name,
+        )
     }
 
     /// Looks up a command-position alias.
@@ -200,25 +178,21 @@ impl AliasTable {
         self.global.clear();
         self.suffix.clear();
         self.fingerprint = 0;
-        self.changes.clear();
-        self.reset_epoch = self.reset_epoch.wrapping_add(1);
     }
 
     /// Recomputes `fingerprint` from scratch after direct map mutations.
     pub fn recompute_fingerprint(&mut self) -> u64 {
         let mut fp = 0u64;
-        for (&name, val) in &self.normal {
-            fp ^= alias_entry_hash(ALIAS_KIND_NORMAL, name, val.as_bytes());
-        }
-        for (&name, val) in &self.global {
-            fp ^= alias_entry_hash(ALIAS_KIND_GLOBAL, name, val.as_bytes());
-        }
-        for (&name, val) in &self.suffix {
-            fp ^= alias_entry_hash(ALIAS_KIND_SUFFIX, name, val.as_bytes());
+        for (kind, map) in [
+            (ALIAS_KIND_NORMAL, &self.normal),
+            (ALIAS_KIND_GLOBAL, &self.global),
+            (ALIAS_KIND_SUFFIX, &self.suffix),
+        ] {
+            for (&name, val) in map {
+                fp ^= alias_entry_hash(kind, name, val.as_bytes());
+            }
         }
         self.fingerprint = fp;
-        self.changes.clear();
-        self.reset_epoch = self.reset_epoch.wrapping_add(1);
         fp
     }
 }

@@ -19,6 +19,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_stderr};
 
 #[derive(Copy, Clone, Default)]
@@ -44,39 +45,28 @@ pub(crate) fn builtin_cd<W: OsWorld>(
         physical: state.extra_option("chaselinks", false),
         ..CdOpts::default()
     };
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
+    let mut fp = FlagParser::new(args);
+    while fp.peek_raw().is_none_or(|b| {
+        b == b"--"
+            || (b.len() >= 2
+                && b[0] == b'-'
+                && b[1..]
+                    .iter()
+                    .all(|c| matches!(c, b'q' | b's' | b'L' | b'P')))
+    }) {
+        let Some((_, c)) = fp.next_flag() else {
             break;
+        };
+        match c {
+            b'q' => opts.quiet = true,
+            b's' => opts.no_symlinks = true,
+            b'P' => opts.physical = true,
+            b'L' => opts.physical = false,
+            _ => unreachable!(),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut all_valid = true;
-        for &c in &b[1..] {
-            if !matches!(c, b'q' | b's' | b'L' | b'P') {
-                all_valid = false;
-                break;
-            }
-        }
-        if !all_valid {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'q' => opts.quiet = true,
-                b's' => opts.no_symlinks = true,
-                b'P' => opts.physical = true,
-                b'L' => opts.physical = false,
-                _ => unreachable!(),
-            }
-        }
-        idx += 1;
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     let current_pwd = current_logical_pwd(state, world);
 
     let target = match rest.len() {
@@ -330,20 +320,21 @@ pub(crate) fn builtin_pwd<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut physical = false;
-    for arg in args {
-        match arg.as_bytes() {
-            b"-P" => physical = true,
-            b"-L" => physical = false,
-            b"--" => break,
-            other => {
-                write_stderr(
-                    world,
-                    "pwd",
-                    &format!("bad option: {}", String::from_utf8_lossy(other)),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'P' => physical = true,
+            b'L' => physical = false,
+            _ => return Ok(fp.bad_option(world, "pwd", c)),
         }
+    }
+    if let Some(other) = fp.rest().first() {
+        write_stderr(
+            world,
+            "pwd",
+            &format!("bad option: {}", String::from_utf8_lossy(other.as_bytes())),
+        );
+        return Ok(ExitStatus::FAILURE);
     }
     let dir = if physical {
         match world.getcwd() {
@@ -527,22 +518,17 @@ pub(crate) fn builtin_umask<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut symbolic = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        match args[idx].as_bytes() {
-            b"-S" => {
-                symbolic = true;
-                idx += 1;
-            }
-            b"--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
+    let mut fp = FlagParser::new(args);
+    while fp.peek_raw().is_none_or(|b| b == b"-S" || b == b"--") {
+        let Some((_, c)) = fp.next_flag() else {
+            break;
+        };
+        if c == b'S' {
+            symbolic = true;
         }
     }
-
-    if idx >= args.len() {
+    let rest = fp.rest();
+    if rest.is_empty() {
         let mask = world.umask(None);
         let line = if symbolic {
             format_umask_symbolic(mask)
@@ -555,7 +541,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let raw = String::from_utf8_lossy(args[idx].as_bytes());
+    let raw = String::from_utf8_lossy(rest[0].as_bytes());
     if let Ok(oct) = u32::from_str_radix(raw.trim(), 8)
         && oct <= 0o777
     {
@@ -574,17 +560,10 @@ fn format_umask_symbolic(mask: u32) -> String {
     let perms = (!mask) & 0o777;
     let fmt_tri = |shift: u32| -> String {
         let bits = (perms >> shift) & 0o7;
-        let mut s = String::with_capacity(3);
-        if (bits & 4) != 0 {
-            s.push('r');
-        }
-        if (bits & 2) != 0 {
-            s.push('w');
-        }
-        if (bits & 1) != 0 {
-            s.push('x');
-        }
-        s
+        [(4, 'r'), (2, 'w'), (1, 'x')]
+            .into_iter()
+            .filter_map(|(b, ch)| ((bits & b) != 0).then_some(ch))
+            .collect()
     };
     format!("u={},g={},o={}\n", fmt_tri(6), fmt_tri(3), fmt_tri(0))
 }

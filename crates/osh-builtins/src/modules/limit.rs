@@ -5,6 +5,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_stderr};
 
 /// Standard Zsh `limit` resource entries `(name, default_display)`.
@@ -36,34 +37,15 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut show_all = false;
     let mut resource = b'f';
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'a' => show_all = true,
+            b'H' | b'S' => {}
+            b'c' | b'd' | b'f' | b'k' | b'l' | b'm' | b'n' | b'p' | b's' | b't' | b'u' | b'v'
+            | b'w' => resource = c,
+            _ => return Ok(fp.bad_option(world, "ulimit", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            match c {
-                b'a' => show_all = true,
-                b'H' | b'S' => {}
-                b'c' | b'd' | b'f' | b'k' | b'l' | b'm' | b'n' | b'p' | b's' | b't' | b'u'
-                | b'v' | b'w' => resource = c,
-                _ => {
-                    write_stderr(
-                        world,
-                        "ulimit",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-        }
-        idx += 1;
     }
 
     if show_all {
@@ -83,7 +65,7 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    if idx < args.len() {
+    if !fp.rest().is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -104,30 +86,14 @@ pub(crate) fn builtin_limit<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        if !matches!(c, b'h' | b's') {
+            return Ok(fp.bad_option(world, "limit", c));
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            if !matches!(c, b'h' | b's') {
-                write_stderr(
-                    world,
-                    "limit",
-                    &format!("bad option: {}", String::from_utf8_lossy(b)),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
-        }
-        idx += 1;
     }
 
-    let rest = &args[idx..];
+    let rest = fp.rest();
     if rest.is_empty() {
         let mut out = Vec::new();
         for &(name, val) in LIMIT_RESOURCES {
@@ -169,30 +135,14 @@ pub(crate) fn builtin_unlimit<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        if !matches!(c, b'h' | b's') {
+            return Ok(fp.bad_option(world, "unlimit", c));
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        for &c in &b[1..] {
-            if !matches!(c, b'h' | b's') {
-                write_stderr(
-                    world,
-                    "unlimit",
-                    &format!("bad option: {}", String::from_utf8_lossy(b)),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
-        }
-        idx += 1;
     }
 
-    for arg in &args[idx..] {
+    for arg in fp.rest() {
         let query = String::from_utf8_lossy(arg.as_bytes()).to_ascii_lowercase();
         if !LIMIT_RESOURCES.iter().any(|(n, _)| n.starts_with(&query)) {
             write_stderr(world, "unlimit", &format!("no such resource: {query}"));

@@ -45,9 +45,9 @@ pub(crate) fn builtin_zstyle<W: OsWorld>(
             Ok(ExitStatus::SUCCESS)
         }
         b"-e" => define_zstyle(&args[1..], true, state, world),
-        b"-s" => lookup_zstyle_scalar(&args[1..], state, world, host),
-        b"-a" => lookup_zstyle_array(&args[1..], state, world, host),
-        b"-b" => lookup_zstyle_bool(&args[1..], state, world, host),
+        b"-s" => lookup_zstyle_into(LookupMode::Scalar, &args[1..], state, world, host),
+        b"-a" => lookup_zstyle_into(LookupMode::Array, &args[1..], state, world, host),
+        b"-b" => lookup_zstyle_into(LookupMode::Bool, &args[1..], state, world, host),
         b"-t" => test_zstyle(&args[1..], false, state, world, host),
         b"-T" => test_zstyle(&args[1..], true, state, world, host),
         b"-m" => match_zstyle(&args[1..], state, world, host),
@@ -256,97 +256,36 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     }
 }
 
-fn lookup_zstyle_scalar<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    if args.len() < 3 {
-        write_stderr(world, "zstyle", "not enough arguments for -s");
-        return Ok(ExitStatus::FAILURE);
-    }
-    let param = args[2].as_bytes();
-    if !is_valid_ident(param) {
-        write_stderr(world, "zstyle", "invalid parameter name");
-        return Ok(ExitStatus::FAILURE);
-    }
-    let Some(vals) =
-        lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?
-    else {
-        let sym = state.intern(param);
-        let policy = state.policy.clone();
-        state.scopes.set_var(
-            sym,
-            Value::Scalar(SmallBytes::empty()),
-            AssignScope::Default,
-            &policy,
-        )?;
-        return Ok(ExitStatus::FAILURE);
-    };
-    let sep = args.get(3).map_or(b" ".as_slice(), SmallBytes::as_bytes);
-    let mut joined = Vec::new();
-    for (idx, v) in vals.iter().enumerate() {
-        if idx > 0 {
-            joined.extend_from_slice(sep);
-        }
-        joined.extend_from_slice(v.as_bytes());
-    }
-    let sym = state.intern(param);
-    let policy = state.policy.clone();
-    state.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(joined)),
-        AssignScope::Default,
-        &policy,
-    )?;
-    Ok(ExitStatus::SUCCESS)
+#[derive(Copy, Clone)]
+enum LookupMode {
+    Scalar,
+    Array,
+    Bool,
 }
 
-fn lookup_zstyle_array<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    if args.len() < 3 {
-        write_stderr(world, "zstyle", "not enough arguments for -a");
-        return Ok(ExitStatus::FAILURE);
-    }
-    let param = args[2].as_bytes();
-    if !is_valid_ident(param) {
-        write_stderr(world, "zstyle", "invalid parameter name");
-        return Ok(ExitStatus::FAILURE);
-    }
-    let Some(vals) =
-        lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?
-    else {
-        let sym = state.intern(param);
-        let policy = state.policy.clone();
-        state.scopes.set_var(
-            sym,
-            Value::DenseArray(Vec::new()),
-            AssignScope::Default,
-            &policy,
-        )?;
-        return Ok(ExitStatus::FAILURE);
-    };
+fn set_zstyle_var(state: &mut ShellState, param: &[u8], val: Value) -> Result<(), VmError> {
     let sym = state.intern(param);
     let policy = state.policy.clone();
     state
         .scopes
-        .set_var(sym, Value::DenseArray(vals), AssignScope::Default, &policy)?;
-    Ok(ExitStatus::SUCCESS)
+        .set_var(sym, val, AssignScope::Default, &policy)?;
+    Ok(())
 }
 
-fn lookup_zstyle_bool<W: OsWorld>(
+fn lookup_zstyle_into<W: OsWorld>(
+    mode: LookupMode,
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let flag = match mode {
+        LookupMode::Scalar => "-s",
+        LookupMode::Array => "-a",
+        LookupMode::Bool => "-b",
+    };
     if args.len() < 3 {
-        write_stderr(world, "zstyle", "not enough arguments for -b");
+        write_stderr(world, "zstyle", &format!("not enough arguments for {flag}"));
         return Ok(ExitStatus::FAILURE);
     }
     let param = args[2].as_bytes();
@@ -355,19 +294,37 @@ fn lookup_zstyle_bool<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let vals = lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?;
-    let truthy = vals
-        .as_deref()
-        .is_some_and(|v| v.len() == 1 && is_zstyle_true(v[0].as_bytes()));
-    let sym = state.intern(param);
-    let policy = state.policy.clone();
-    let result = if truthy { "yes" } else { "no" };
-    state.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(result)),
-        AssignScope::Default,
-        &policy,
-    )?;
-    Ok(if truthy {
+    let (out_val, ok) = match mode {
+        LookupMode::Scalar => match vals {
+            None => (Value::Scalar(SmallBytes::empty()), false),
+            Some(vs) => {
+                let sep = args.get(3).map_or(b" ".as_slice(), SmallBytes::as_bytes);
+                let mut joined = Vec::new();
+                for (idx, v) in vs.iter().enumerate() {
+                    if idx > 0 {
+                        joined.extend_from_slice(sep);
+                    }
+                    joined.extend_from_slice(v.as_bytes());
+                }
+                (Value::Scalar(SmallBytes::from(joined)), true)
+            }
+        },
+        LookupMode::Array => match vals {
+            None => (Value::DenseArray(Vec::new()), false),
+            Some(vs) => (Value::DenseArray(vs), true),
+        },
+        LookupMode::Bool => {
+            let truthy = vals
+                .as_deref()
+                .is_some_and(|v| v.len() == 1 && is_zstyle_true(v[0].as_bytes()));
+            (
+                Value::Scalar(SmallBytes::from(if truthy { "yes" } else { "no" })),
+                truthy,
+            )
+        }
+    };
+    set_zstyle_var(state, param, out_val)?;
+    Ok(if ok {
         ExitStatus::SUCCESS
     } else {
         ExitStatus::FAILURE
@@ -480,14 +437,7 @@ fn get_zstyle<W: OsWorld>(
                 .unwrap_or_default()
         }
     };
-    let sym = state.intern(param.as_bytes());
-    let policy = state.policy.clone();
-    state.scopes.set_var(
-        sym,
-        Value::DenseArray(result),
-        AssignScope::Default,
-        &policy,
-    )?;
+    set_zstyle_var(state, param.as_bytes(), Value::DenseArray(result))?;
     Ok(ExitStatus::SUCCESS)
 }
 

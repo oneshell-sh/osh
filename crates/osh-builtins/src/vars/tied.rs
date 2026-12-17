@@ -184,10 +184,7 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
         && slot.tied_peer.is_some()
         && (slot.flags.contains(VarFlags::ARRAY)
-            || matches!(
-                slot.value,
-                Some(Value::DenseArray(_) | Value::SparseArray(_))
-            ))
+            || matches!(slot.value, Some(Value::DenseArray(_))))
     {
         write_stderr(
             world,
@@ -203,10 +200,7 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         && let ScopeCell::Slot(ref slot) = state.scopes.frames[check_frame].slots[si]
         && slot.tied_peer.is_some()
         && !slot.flags.contains(VarFlags::ARRAY)
-        && !matches!(
-            slot.value,
-            Some(Value::DenseArray(_) | Value::SparseArray(_))
-        )
+        && !matches!(slot.value, Some(Value::DenseArray(_)))
     {
         write_stderr(
             world,

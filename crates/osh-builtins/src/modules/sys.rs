@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
 
 /// `sysopen [-rwacxt] [-o opts] [-m mode] -u var file`
@@ -21,87 +22,58 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
     };
     let mut mode: u32 = 0o666;
     let mut fd_var: Option<SmallBytes> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'r' => flags.read = true,
-                b'w' => flags.write = true,
-                b'a' => {
-                    flags.write = true;
-                    flags.append = true;
-                }
-                b'c' => flags.create = true,
-                b'x' => flags.excl = true,
-                b't' => flags.trunc = true,
-                b'u' => {
-                    let Some(v) = next_opt_arg(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "sysopen", "option requires an argument: -u");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    fd_var = Some(v);
-                    break;
-                }
-                b'm' => {
-                    let Some(v) = next_opt_arg(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "sysopen", "option requires an argument: -m");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    let s = String::from_utf8_lossy(v.as_bytes());
-                    let Ok(oct) = u32::from_str_radix(s.trim(), 8) else {
-                        write_stderr(world, "sysopen", "invalid octal mode");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    mode = oct;
-                    break;
-                }
-                b'o' => {
-                    let Some(v) = next_opt_arg(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "sysopen", "option requires an argument: -o");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    for part in String::from_utf8_lossy(v.as_bytes()).split(',') {
-                        match part.trim() {
-                            "rw" => {
-                                flags.read = true;
-                                flags.write = true;
-                            }
-                            "ro" => flags.read = true,
-                            "wo" => flags.write = true,
-                            "creat" | "create" => flags.create = true,
-                            "append" => flags.append = true,
-                            "trunc" => flags.trunc = true,
-                            "excl" => flags.excl = true,
-                            "cloexec" => flags.cloexec = true,
-                            "nocloexec" => flags.cloexec = false,
-                            _ => {}
-                        }
-                    }
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "sysopen",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' => flags.read = true,
+            b'w' => flags.write = true,
+            b'a' => {
+                flags.write = true;
+                flags.append = true;
+            }
+            b'c' => flags.create = true,
+            b'x' => flags.excl = true,
+            b't' => flags.trunc = true,
+            b'u' => match fp.take_arg_or_err(world, "sysopen", b'u') {
+                Ok(v) => fd_var = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'm' => {
+                let v = match fp.take_arg_or_err(world, "sysopen", b'm') {
+                    Ok(v) => v,
+                    Err(st) => return Ok(st),
+                };
+                let Ok(oct) = u32::from_str_radix(String::from_utf8_lossy(v).trim(), 8) else {
+                    write_stderr(world, "sysopen", "invalid octal mode");
                     return Ok(ExitStatus::FAILURE);
+                };
+                mode = oct;
+            }
+            b'o' => {
+                let v = match fp.take_arg_or_err(world, "sysopen", b'o') {
+                    Ok(v) => v,
+                    Err(st) => return Ok(st),
+                };
+                for part in String::from_utf8_lossy(v).split(',') {
+                    match part.trim() {
+                        "rw" => {
+                            flags.read = true;
+                            flags.write = true;
+                        }
+                        "ro" => flags.read = true,
+                        "wo" => flags.write = true,
+                        "creat" | "create" => flags.create = true,
+                        "append" => flags.append = true,
+                        "trunc" => flags.trunc = true,
+                        "excl" => flags.excl = true,
+                        "cloexec" => flags.cloexec = true,
+                        "nocloexec" => flags.cloexec = false,
+                        _ => {}
+                    }
                 }
             }
-            ci += 1;
+            _ => return Ok(fp.bad_option(world, "sysopen", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
     if !flags.read && !flags.write {
@@ -116,7 +88,7 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
         write_stderr(world, "sysopen", "invalid variable name");
         return Ok(ExitStatus::FAILURE);
     }
-    let Some(file) = args.get(idx) else {
+    let Some(file) = fp.rest().first() else {
         write_stderr(world, "sysopen", "missing file path");
         return Ok(ExitStatus::FAILURE);
     };
@@ -153,67 +125,33 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     let mut out_fd: Option<Fd> = None;
     let mut bufsize: usize = 8192;
     let mut count_param: Option<SmallBytes> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut consumed_next = false;
-        match b[1] {
-            b'i' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next)
-                    .and_then(|s| parse_fd_arg(s.as_bytes()))
-                else {
-                    write_stderr(world, "sysread", "bad file descriptor for -i");
-                    return Ok(ExitStatus::FAILURE);
-                };
-                in_fd = v;
-            }
-            b'o' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next)
-                    .and_then(|s| parse_fd_arg(s.as_bytes()))
-                else {
-                    write_stderr(world, "sysread", "bad file descriptor for -o");
-                    return Ok(ExitStatus::FAILURE);
-                };
-                out_fd = Some(v);
-            }
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'i' => match fp.take_fd(world, "sysread", b'i') {
+                Ok(v) => in_fd = v,
+                Err(st) => return Ok(st),
+            },
+            b'o' => match fp.take_fd(world, "sysread", b'o') {
+                Ok(v) => out_fd = Some(v),
+                Err(st) => return Ok(st),
+            },
             b's' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next)
-                    .and_then(|s| parse_int_arg(s.as_bytes()))
-                    .filter(|&n| n >= 0)
-                else {
+                let Some(v) = fp.take_arg().and_then(parse_int_arg).filter(|&n| n >= 0) else {
                     write_stderr(world, "sysread", "invalid buffer size for -s");
                     return Ok(ExitStatus::FAILURE);
                 };
                 bufsize = (v as usize).min(1_048_576);
             }
-            b'c' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next) else {
-                    write_stderr(world, "sysread", "option requires an argument: -c");
-                    return Ok(ExitStatus::FAILURE);
-                };
-                count_param = Some(v);
-            }
+            b'c' => match fp.take_arg_or_err(world, "sysread", b'c') {
+                Ok(v) => count_param = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
             b't' => {
-                let _ = next_opt_arg(args, idx, b, 1, &mut consumed_next);
+                let _ = fp.take_arg();
             }
-            _ => {
-                write_stderr(
-                    world,
-                    "sysread",
-                    &format!("bad option: {}", String::from_utf8_lossy(b)),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
+            _ => return Ok(fp.bad_option(world, "sysread", c)),
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
     let mut buf = vec![0u8; bufsize];
@@ -246,8 +184,9 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     if let Some(ofd) = out_fd {
         write_all_fd(world, ofd, &buf)?;
     } else {
-        let param = args
-            .get(idx)
+        let param = fp
+            .rest()
+            .first()
             .map_or(b"REPLY".as_slice(), SmallBytes::as_bytes);
         if !is_valid_ident(param) {
             write_stderr(world, "sysread", "invalid parameter name");
@@ -273,48 +212,25 @@ pub(crate) fn builtin_syswrite<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut out_fd = Fd::STDOUT;
     let mut count_param: Option<SmallBytes> = None;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'o' => match fp.take_fd(world, "syswrite", b'o') {
+                Ok(v) => out_fd = v,
+                Err(st) => return Ok(st),
+            },
+            b'c' => match fp.take_arg_or_err(world, "syswrite", b'c') {
+                Ok(v) => count_param = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            _ => return Ok(fp.bad_option(world, "syswrite", c)),
         }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut consumed_next = false;
-        match b[1] {
-            b'o' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next)
-                    .and_then(|s| parse_fd_arg(s.as_bytes()))
-                else {
-                    write_stderr(world, "syswrite", "bad file descriptor for -o");
-                    return Ok(ExitStatus::FAILURE);
-                };
-                out_fd = v;
-            }
-            b'c' => {
-                let Some(v) = next_opt_arg(args, idx, b, 1, &mut consumed_next) else {
-                    write_stderr(world, "syswrite", "option requires an argument: -c");
-                    return Ok(ExitStatus::FAILURE);
-                };
-                count_param = Some(v);
-            }
-            _ => {
-                write_stderr(
-                    world,
-                    "syswrite",
-                    &format!("bad option: {}", String::from_utf8_lossy(b)),
-                );
-                return Ok(ExitStatus::FAILURE);
-            }
-        }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let data = args.get(idx).map_or(b"".as_slice(), SmallBytes::as_bytes);
+    let data = fp
+        .rest()
+        .first()
+        .map_or(b"".as_slice(), SmallBytes::as_bytes);
     let written = loop {
         match world.write_fd(out_fd, data) {
             Ok(n) => break n,
@@ -383,40 +299,23 @@ fn zsystem_flock<W: OsWorld>(
     let mut fd_var: Option<SmallBytes> = None;
     let mut unlock_fd: Option<Fd> = None;
     let mut read_only = false;
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if b.len() < 2 || b[0] != b'-' {
-            break;
-        }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'r' | b'e' => read_only = b[ci] == b'r',
-                b't' | b'i' => {
-                    let _ = next_opt_arg(args, idx, b, ci, &mut consumed_next);
-                    break;
-                }
-                b'f' => {
-                    fd_var = next_opt_arg(args, idx, b, ci, &mut consumed_next);
-                    break;
-                }
-                b'u' => {
-                    unlock_fd = next_opt_arg(args, idx, b, ci, &mut consumed_next)
-                        .and_then(|s| parse_fd_arg(s.as_bytes()));
-                    break;
-                }
-                _ => {}
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' | b'e' => read_only = c == b'r',
+            b't' | b'i' => {
+                let _ = fp.take_arg();
             }
-            ci += 1;
+            b'f' => fd_var = fp.take_arg().map(SmallBytes::from_slice),
+            b'u' => {
+                unlock_fd = fp
+                    .take_arg()
+                    .and_then(parse_int_arg)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .and_then(|n| Fd::new(n).ok());
+            }
+            _ => {}
         }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
     if let Some(fd) = unlock_fd {
@@ -424,7 +323,7 @@ fn zsystem_flock<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let Some(path) = args.get(idx) else {
+    let Some(path) = fp.rest().first() else {
         write_stderr(world, "zsystem", "flock: missing file path");
         return Ok(ExitStatus::FAILURE);
     };
@@ -465,27 +364,4 @@ fn zsystem_flock<W: OsWorld>(
         let _ = world.close_fd(fd);
     }
     Ok(ExitStatus::SUCCESS)
-}
-
-fn next_opt_arg(
-    args: &[SmallBytes],
-    idx: usize,
-    b: &[u8],
-    ci: usize,
-    consumed_next: &mut bool,
-) -> Option<SmallBytes> {
-    if ci + 1 < b.len() {
-        Some(SmallBytes::from_slice(&b[ci + 1..]))
-    } else if let Some(next) = args.get(idx + 1) {
-        *consumed_next = true;
-        Some(next.clone())
-    } else {
-        None
-    }
-}
-
-fn parse_fd_arg(bytes: &[u8]) -> Option<Fd> {
-    let n = parse_int_arg(bytes)?;
-    let raw = i32::try_from(n).ok()?;
-    Fd::new(raw).ok()
 }

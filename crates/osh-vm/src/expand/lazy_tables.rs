@@ -1,11 +1,10 @@
-//! Virtual Zsh associative and array special parameter builders (`$modules`, `$widgets`,
-//! `$options`, `$functions_source`, `$funcstack`, `$parameters`, `$galiases`, `$saliases`,
-//! `$reswords`, `$nameddirs`, `$dirstack`, `$path`/`$PATH`, `$fpath`/`$FPATH`).
+//! Declarative metadata table and builders for lazy Zsh special parameters.
 
-use osh_core::{SmallBytes, Symbol};
+use osh_core::{ArrayBase, NoMatchPolicy, SmallBytes, Symbol};
 use osh_hir::SpecialParam;
 use osh_state::{
-    AutoloadSpec, ModuleState, ScopeCell, ScopeKind, Value, VarFlags, VarSlot, WidgetKind,
+    AutoloadSpec, HotOptions, ModuleState, ScopeCell, ScopeKind, ShellState, Value, VarFlags,
+    VarSlot, WidgetKind,
 };
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
@@ -14,40 +13,95 @@ use crate::expand::zsh_flags::{ParamVal, describe_param_type, join_with_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// Standard Zsh 5.9.2 reserved words exposed via `$reswords`.
-pub(super) const ZSH_RESWORDS: &[&str] = &[
-    "!",
-    "[[",
-    "{",
-    "}",
-    "case",
-    "coproc",
-    "declare",
-    "do",
-    "done",
-    "elif",
-    "else",
-    "end",
-    "esac",
-    "export",
-    "fi",
-    "float",
-    "for",
-    "foreach",
-    "function",
-    "if",
-    "integer",
-    "local",
-    "nocorrect",
-    "readonly",
-    "repeat",
-    "select",
-    "then",
-    "time",
-    "typeset",
-    "until",
-    "while",
+/// Value category of a lazy Zsh special parameter.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum LazyKind {
+    Scalar,
+    Integer,
+    Array,
+    Assoc,
+}
+
+impl LazyKind {
+    pub(super) const fn type_label(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Integer => "integer",
+            Self::Array => "array",
+            Self::Assoc => "association",
+        }
+    }
+}
+
+/// Single declarative specification entry for a lazy Zsh special parameter.
+#[derive(Copy, Clone)]
+pub(super) struct LazySpec {
+    pub(super) name: &'static [u8],
+    pub(super) kind: LazyKind,
+    pub(super) module_gated: bool,
+}
+
+macro_rules! lazy_specs {
+    ($(($name:literal, $kind:ident, $gated:expr)),* $(,)?) => {
+        &[$(LazySpec { name: $name, kind: LazyKind::$kind, module_gated: $gated }),*]
+    };
+}
+
+/// Sorted declarative registry of all lazy Zsh special parameters.
+#[rustfmt::skip]
+const LAZY_SPECS: &[LazySpec] = lazy_specs![
+    (b"0", Scalar, false), (b"CPUTYPE", Scalar, false), (b"EGID", Integer, false),
+    (b"EPOCHREALTIME", Scalar, true), (b"EPOCHSECONDS", Integer, true), (b"EUID", Integer, false),
+    (b"FPATH", Scalar, false), (b"GID", Integer, false), (b"HOST", Scalar, false),
+    (b"IFS", Scalar, false), (b"LINENO", Integer, false), (b"MACHTYPE", Scalar, false),
+    (b"OPTIND", Integer, false), (b"OSTYPE", Scalar, false), (b"PATH", Scalar, false),
+    (b"PPID", Integer, false), (b"PWD", Scalar, false), (b"RANDOM", Integer, false),
+    (b"SECONDS", Integer, false), (b"TTY", Scalar, false), (b"UID", Integer, false),
+    (b"USERNAME", Scalar, false), (b"VENDOR", Scalar, false), (b"ZSH_ARGZERO", Scalar, false),
+    (b"ZSH_EVAL_CONTEXT", Scalar, false), (b"ZSH_NAME", Scalar, false),
+    (b"ZSH_PATCHLEVEL", Scalar, false), (b"ZSH_SUBSHELL", Integer, false),
+    (b"ZSH_VERSION", Scalar, false), (b"aliases", Assoc, false), (b"argv", Array, false),
+    (b"builtins", Assoc, false), (b"commands", Assoc, false), (b"dirstack", Array, false),
+    (b"dis_aliases", Assoc, false), (b"dis_builtins", Assoc, false),
+    (b"dis_galiases", Assoc, false), (b"dis_reswords", Array, false),
+    (b"dis_saliases", Assoc, false), (b"epochtime", Array, true), (b"fpath", Array, false),
+    (b"funcfiletrace", Array, false), (b"funcsourcetrace", Array, false),
+    (b"funcstack", Array, false), (b"functions", Assoc, false),
+    (b"functions_source", Assoc, false), (b"functrace", Array, false),
+    (b"galiases", Assoc, false), (b"langinfo", Assoc, true), (b"modules", Assoc, false),
+    (b"nameddirs", Assoc, false), (b"options", Assoc, false), (b"parameters", Assoc, false),
+    (b"path", Array, false), (b"pipestatus", Array, false), (b"reswords", Array, false),
+    (b"saliases", Assoc, false), (b"widgets", Assoc, false), (b"zsh_eval_context", Array, false),
 ];
+
+/// Binary-searches [`LAZY_SPECS`] for `name`.
+#[inline]
+pub(super) fn lookup_lazy_spec(name: &[u8]) -> Option<&'static LazySpec> {
+    LAZY_SPECS
+        .binary_search_by_key(&name, |s| s.name)
+        .ok()
+        .map(|i| &LAZY_SPECS[i])
+}
+
+/// Returns `true` when `name` is a lazy Zsh associative table.
+#[inline]
+pub(super) fn is_lazy_assoc_table(name: &[u8]) -> bool {
+    lookup_lazy_spec(name).is_some_and(|s| s.kind == LazyKind::Assoc)
+}
+
+/// Standard Zsh 5.9.2 reserved words exposed via `$reswords`.
+#[rustfmt::skip]
+pub(super) const ZSH_RESWORDS: &[&str] = &[
+    "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end", "esac",
+    "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local", "nocorrect",
+    "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
+];
+
+pub(super) fn sorted_assoc(pairs: impl IntoIterator<Item = (SmallBytes, SmallBytes)>) -> ParamVal {
+    let mut vec: Vec<(SmallBytes, SmallBytes)> = pairs.into_iter().collect();
+    vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ParamVal::Assoc(vec)
+}
 
 pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
@@ -58,10 +112,10 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .iter()
         .map(|(k, st)| {
             let v = match st {
-                ModuleState::Loaded => SmallBytes::from("loaded"),
-                ModuleState::Autoloaded => SmallBytes::from("autoloaded"),
+                ModuleState::Loaded => "loaded",
+                ModuleState::Autoloaded => "autoloaded",
             };
-            (k.clone(), v)
+            (k.clone(), SmallBytes::from(v))
         })
         .collect();
     if ctx.state.modules.features.is_main_loaded()
@@ -69,57 +123,22 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         pairs.push((SmallBytes::from("zsh/main"), SmallBytes::from("loaded")));
     }
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
+    sorted_assoc(pairs)
 }
 
 pub(super) fn format_widget_kind(kind: &WidgetKind) -> SmallBytes {
     match kind {
         WidgetKind::Builtin(_) => SmallBytes::from("builtin"),
-        WidgetKind::User(func) => {
-            let mut buf = Vec::with_capacity(5 + func.len());
-            buf.extend_from_slice(b"user:");
-            buf.extend_from_slice(func.as_bytes());
-            SmallBytes::from(buf)
-        }
+        WidgetKind::User(func) => SmallBytes::from([b"user:", func.as_bytes()].concat()),
         WidgetKind::Completion { name, builtin } => {
-            let mut buf = Vec::with_capacity(12 + builtin.len() + name.len());
-            buf.extend_from_slice(b"completion:");
-            buf.extend_from_slice(builtin.as_bytes());
-            buf.push(b':');
-            buf.extend_from_slice(name.as_bytes());
-            SmallBytes::from(buf)
+            SmallBytes::from([b"completion:", builtin.as_bytes(), b":", name.as_bytes()].concat())
         }
     }
 }
 
-pub(super) fn build_widgets_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
-        .state
-        .widgets
-        .iter()
-        .map(|(k, kind)| (k.clone(), format_widget_kind(kind)))
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
-}
-
-pub(super) fn build_options_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let pairs = ctx
-        .state
-        .list_zsh_options()
-        .into_iter()
-        .map(|(name, on)| (name, SmallBytes::from(if on { "on" } else { "off" })))
-        .collect();
-    ParamVal::Assoc(pairs)
-}
-
-pub(super) fn build_functions_source_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+    source_only: bool,
 ) -> ParamVal {
     let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
         .state
@@ -127,66 +146,82 @@ pub(super) fn build_functions_source_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .iter()
         .filter_map(|(&k, entry)| {
             let kname = ctx.state.interner.try_resolve(k)?;
-            let src = entry.source_file.clone().unwrap_or_default();
-            Some((SmallBytes::from_slice(kname), src))
+            let val = if source_only {
+                entry.source_file.clone().unwrap_or_default()
+            } else {
+                SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
+                    &entry.hir,
+                    entry.root,
+                    &ctx.state.interner,
+                    b"\t",
+                ))
+            };
+            Some((SmallBytes::from_slice(kname), val))
         })
         .collect();
     for (&k, spec) in ctx.state.autoloads.iter() {
-        if ctx.state.functions.contains(k) {
-            continue;
-        }
-        if let Some(kname) = ctx.state.interner.try_resolve(k) {
-            pairs.push((
-                SmallBytes::from_slice(kname),
-                spec.explicit_path.clone().unwrap_or_default(),
-            ));
+        if !ctx.state.functions.contains(k)
+            && let Some(kname) = ctx.state.interner.try_resolve(k)
+        {
+            let val = if source_only {
+                spec.explicit_path.clone().unwrap_or_default()
+            } else {
+                format_autoload_body(spec)
+            };
+            pairs.push((SmallBytes::from_slice(kname), val));
         }
     }
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
+    sorted_assoc(pairs)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum TraceMode {
+    Call,
+    File,
+    Source,
 }
 
 pub(super) fn build_funcstack<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> ParamVal {
-    let items: Vec<SmallBytes> = ctx
-        .state
-        .scopes
-        .frames
-        .iter()
-        .rev()
-        .filter_map(|frame| match frame.kind {
-            ScopeKind::Function { name, .. } => ctx
-                .state
-                .interner
-                .try_resolve(name)
-                .map(SmallBytes::from_slice),
-            _ => None,
-        })
-        .collect();
-    ParamVal::Array(items)
+    ParamVal::Array(
+        ctx.state
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .filter_map(|frame| match frame.kind {
+                ScopeKind::Function { name, .. } => ctx
+                    .state
+                    .interner
+                    .try_resolve(name)
+                    .map(SmallBytes::from_slice),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     mode: TraceMode,
 ) -> ParamVal {
+    let fmt_line = |prefix: &[u8], line: u32| {
+        let mut buf = Vec::with_capacity(prefix.len() + 12);
+        buf.extend_from_slice(prefix);
+        buf.push(b':');
+        buf.extend_from_slice(line.to_string().as_bytes());
+        SmallBytes::from(buf)
+    };
     if mode == TraceMode::Call && !ctx.state.call_trace.is_empty() {
-        let items: Vec<SmallBytes> = ctx
-            .state
-            .call_trace
-            .iter()
-            .rev()
-            .map(|(label, line)| {
-                let line_str = line.to_string();
-                let mut buf = Vec::with_capacity(label.len() + 1 + line_str.len());
-                buf.extend_from_slice(label.as_bytes());
-                buf.push(b':');
-                buf.extend_from_slice(line_str.as_bytes());
-                SmallBytes::from(buf)
-            })
-            .collect();
-        return ParamVal::Array(items);
+        return ParamVal::Array(
+            ctx.state
+                .call_trace
+                .iter()
+                .rev()
+                .map(|(label, line)| fmt_line(label.as_bytes(), *line))
+                .collect(),
+        );
     }
     let fallback_file = ctx
         .state
@@ -195,51 +230,38 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
         .or_else(|| (!ctx.state.arg0.is_empty()).then(|| ctx.state.arg0.clone()))
         .unwrap_or_else(|| SmallBytes::from("osh"));
 
-    let items: Vec<SmallBytes> = ctx
-        .state
-        .scopes
-        .frames
-        .iter()
-        .rev()
-        .filter_map(|frame| match frame.kind {
-            ScopeKind::Function { name, .. } => {
-                let fn_name = ctx.state.interner.try_resolve(name)?;
-                let entry = ctx.state.functions.get(name);
-                let line = match mode {
-                    TraceMode::Source => entry.map_or(0, |e| e.source_line),
-                    TraceMode::Call | TraceMode::File => {
-                        let cur = ctx.state.current_lineno;
-                        if cur > 0 {
-                            cur
-                        } else {
-                            entry.map_or(0, |e| e.source_line)
+    ParamVal::Array(
+        ctx.state
+            .scopes
+            .frames
+            .iter()
+            .rev()
+            .filter_map(|frame| match frame.kind {
+                ScopeKind::Function { name, .. } => {
+                    let fn_name = ctx.state.interner.try_resolve(name)?;
+                    let entry = ctx.state.functions.get(name);
+                    let line = match mode {
+                        TraceMode::Source => entry.map_or(0, |e| e.source_line),
+                        TraceMode::Call | TraceMode::File => {
+                            if ctx.state.current_lineno > 0 {
+                                ctx.state.current_lineno
+                            } else {
+                                entry.map_or(0, |e| e.source_line)
+                            }
                         }
-                    }
-                };
-                let prefix = match mode {
-                    TraceMode::Call => fn_name,
-                    TraceMode::File | TraceMode::Source => entry
-                        .and_then(|e| e.source_file.as_ref())
-                        .map_or(fallback_file.as_bytes(), SmallBytes::as_bytes),
-                };
-                let line_str = line.to_string();
-                let mut buf = Vec::with_capacity(prefix.len() + 1 + line_str.len());
-                buf.extend_from_slice(prefix);
-                buf.push(b':');
-                buf.extend_from_slice(line_str.as_bytes());
-                Some(SmallBytes::from(buf))
-            }
-            _ => None,
-        })
-        .collect();
-    ParamVal::Array(items)
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(super) enum TraceMode {
-    Call,
-    File,
-    Source,
+                    };
+                    let prefix = match mode {
+                        TraceMode::Call => fn_name,
+                        TraceMode::File | TraceMode::Source => entry
+                            .and_then(|e| e.source_file.as_ref())
+                            .map_or(fallback_file.as_bytes(), SmallBytes::as_bytes),
+                    };
+                    Some(fmt_line(prefix, line))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -256,11 +278,10 @@ pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
                     {
                         visible.insert(sym, Some(slot));
                     }
-                    ScopeCell::Slot(_) => {}
                     ScopeCell::UnsetShadow => {
                         visible.insert(sym, None);
                     }
-                    ScopeCell::Nameref { .. } => {}
+                    ScopeCell::Slot(_) | ScopeCell::Nameref { .. } => {}
                 }
             }
         } else {
@@ -273,129 +294,45 @@ pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = visible
-        .into_values()
-        .flatten()
-        .filter_map(|slot| {
-            let val = slot.value.as_ref()?;
-            let name = ctx.state.interner.try_resolve(slot.name)?;
-            let ty = describe_param_type(Some((val, slot.flags, slot.tied_peer.is_some())));
-            Some((SmallBytes::from_slice(name), ty))
-        })
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
+    sorted_assoc(visible.into_values().flatten().filter_map(|slot| {
+        let val = slot.value.as_ref()?;
+        let name = ctx.state.interner.try_resolve(slot.name)?;
+        Some((
+            SmallBytes::from_slice(name),
+            describe_param_type(Some((val, slot.flags, slot.tied_peer.is_some()))),
+        ))
+    }))
 }
 
 pub(super) fn build_alias_assoc(
     interner: &osh_core::Interner,
     map: &FxHashMap<Symbol, SmallBytes>,
 ) -> ParamVal {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = map
-        .iter()
-        .filter_map(|(&k, v)| {
-            let kname = interner.try_resolve(k)?;
-            Some((SmallBytes::from_slice(kname), v.clone()))
-        })
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
+    sorted_assoc(
+        map.iter().filter_map(|(&k, v)| {
+            Some((SmallBytes::from_slice(interner.try_resolve(k)?), v.clone()))
+        }),
+    )
 }
 
-pub(super) fn build_reswords_array<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn build_colon_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let items: Vec<SmallBytes> = ZSH_RESWORDS
-        .iter()
-        .filter(|&&rw| !ctx.state.disabled_reswords.contains(rw.as_bytes()))
-        .map(|&rw| SmallBytes::from(rw))
-        .collect();
-    ParamVal::Array(items)
-}
-
-pub(super) fn build_disabled_reswords_array<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mut items: Vec<SmallBytes> = ctx.state.disabled_reswords.iter().cloned().collect();
-    items.sort_unstable();
-    ParamVal::Array(items)
-}
-
-pub(super) fn build_disabled_builtins_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
-        .state
-        .disabled_builtins
-        .iter()
-        .map(|k| (k.clone(), SmallBytes::from("defined")))
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
-}
-
-pub(super) fn build_nameddirs_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
-        .state
-        .named_dirs
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    ParamVal::Assoc(pairs)
-}
-
-pub(super) fn build_path_array<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mode = ctx.state.policy.scope_mode;
-    if let Some(sym) = ctx.state.interner.lookup(b"PATH")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
-        && let Some(ref val) = slot.value
-    {
-        let raw = val.to_scalar_bytes(b':');
-        let elems: Vec<SmallBytes> = raw
-            .as_bytes()
+    scalar_name: &[u8],
+) -> Option<Vec<SmallBytes>> {
+    let raw = lookup_scope_scalar_sep(ctx, scalar_name, b':')?;
+    Some(
+        raw.as_bytes()
             .split(|&b| b == b':')
             .filter(|s| !s.is_empty())
             .map(SmallBytes::from_slice)
-            .collect();
-        return ParamVal::Array(elems);
-    }
-    ParamVal::Array(Vec::new())
-}
-
-pub(super) fn build_path_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> ParamVal {
-    let mode = ctx.state.policy.scope_mode;
-    if let Some(sym) = ctx.state.interner.lookup(b"path")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
-        && let Some(ref val) = slot.value
-    {
-        return ParamVal::Scalar(val.to_scalar_bytes(b':'));
-    }
-    ParamVal::Unset
+            .collect(),
+    )
 }
 
 pub(super) fn build_fpath_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
 ) -> ParamVal {
-    let mode = ctx.state.policy.scope_mode;
-    if let Some(sym) = ctx.state.interner.lookup(b"FPATH")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
-        && let Some(ref val) = slot.value
-    {
-        let raw = val.to_scalar_bytes(b':');
-        let elems: Vec<SmallBytes> = raw
-            .as_bytes()
-            .split(|&b| b == b':')
-            .filter(|s| !s.is_empty())
-            .map(SmallBytes::from_slice)
-            .collect();
+    if let Some(elems) = build_colon_array(ctx, b"FPATH") {
         return ParamVal::Array(elems);
     }
     if ctx.state.fpath.is_empty() {
@@ -407,12 +344,8 @@ pub(super) fn build_fpath_array<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn build_fpath_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
 ) -> ParamVal {
-    let mode = ctx.state.policy.scope_mode;
-    if let Some(sym) = ctx.state.interner.lookup(b"fpath")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
-        && let Some(ref val) = slot.value
-    {
-        return ParamVal::Scalar(val.to_scalar_bytes(b':'));
+    if let Some(val) = lookup_scope_scalar_sep(ctx, b"fpath", b':') {
+        return ParamVal::Scalar(val);
     }
     if ctx.state.fpath.is_empty() {
         ctx.state.init_default_fpath();
@@ -424,9 +357,17 @@ pub(super) fn lookup_scope_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     name: &[u8],
 ) -> Option<SmallBytes> {
+    lookup_scope_scalar_sep(ctx, name, b' ')
+}
+
+pub(super) fn lookup_scope_scalar_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    name: &[u8],
+    sep: u8,
+) -> Option<SmallBytes> {
     let sym = ctx.state.interner.lookup(name)?;
     let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
-    slot.value.as_ref().map(|v| v.to_scalar_bytes(b' '))
+    slot.value.as_ref().map(|v| v.to_scalar_bytes(sep))
 }
 
 pub(super) fn default_ostype() -> &'static str {
@@ -445,21 +386,15 @@ pub(super) fn default_ostype() -> &'static str {
 }
 
 pub(super) fn default_vendor() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
+    if cfg!(target_os = "macos") {
         "apple"
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         "pc"
     }
 }
 
-pub(super) fn default_arch() -> &'static str {
-    std::env::consts::ARCH
-}
-
-pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: osh_core::ArrayBase) -> bool {
+/// O(1) zero-allocation bounds check for indexed array existence (`${+arr[idx]}`).
+pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: ArrayBase) -> bool {
     let Ok(idx) = std::str::from_utf8(key)
         .ok()
         .and_then(|s| s.parse::<i64>().ok())
@@ -467,68 +402,60 @@ pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: osh_core::Array
     else {
         return false;
     };
-    let arr = Value::DenseArray(vec![SmallBytes::empty(); len]);
-    arr.get_indexed(idx, base).is_some()
+    if len == 0 {
+        return false;
+    }
+    if idx < 0 {
+        usize::try_from(idx.unsigned_abs()).is_ok_and(|d| d <= len)
+    } else {
+        let pos = match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).ok(),
+            ArrayBase::OneBased => (idx > 0).then(|| usize::try_from(idx - 1).ok()).flatten(),
+        };
+        pos.is_some_and(|p| p < len)
+    }
 }
 
 /// Formats Zsh single-letter active option flags for `$-` using direct `policy` / `HotOptions` reads.
-pub(super) fn format_shell_flags(state: &osh_state::ShellState) -> SmallBytes {
-    use osh_state::HotOptions;
+pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
+    let table: [(char, bool); 15] = [
+        ('5', state.hot_opt(HotOptions::NOTIFY)),
+        ('6', state.hot_opt(HotOptions::BG_NICE)),
+        ('9', state.hot_opt(HotOptions::GLOBAL_RCS)),
+        (
+            'C',
+            state.policy.noclobber || !state.hot_opt(HotOptions::CLOBBER),
+        ),
+        ('F', !state.hot_opt(HotOptions::GLOB)),
+        ('G', state.policy.glob_nomatch == NoMatchPolicy::NullGlob),
+        ('a', state.hot_opt(HotOptions::ALL_EXPORT)),
+        ('e', state.policy.errexit),
+        ('f', !state.hot_opt(HotOptions::RCS)),
+        ('i', state.interactive),
+        ('m', state.hot_opt(HotOptions::MONITOR)),
+        ('u', state.policy.nounset),
+        ('v', state.hot_opt(HotOptions::VERBOSE)),
+        ('x', state.hot_opt(HotOptions::XTRACE)),
+        ('y', state.policy.word_split_default),
+    ];
     let mut flags = String::with_capacity(12);
-    if state.hot_opt(HotOptions::NOTIFY) {
-        flags.push('5');
-    }
-    if state.hot_opt(HotOptions::BG_NICE) {
-        flags.push('6');
-    }
-    if state.hot_opt(HotOptions::GLOBAL_RCS) {
-        flags.push('9');
-    }
-    if state.policy.noclobber || !state.hot_opt(HotOptions::CLOBBER) {
-        flags.push('C');
-    }
-    if !state.hot_opt(HotOptions::GLOB) {
-        flags.push('F');
-    }
-    if state.policy.glob_nomatch == osh_core::NoMatchPolicy::NullGlob {
-        flags.push('G');
-    }
-    if state.hot_opt(HotOptions::ALL_EXPORT) {
-        flags.push('a');
-    }
-    if state.policy.errexit {
-        flags.push('e');
-    }
-    if !state.hot_opt(HotOptions::RCS) {
-        flags.push('f');
-    }
-    if state.interactive {
-        flags.push('i');
-    }
-    if state.hot_opt(HotOptions::MONITOR) {
-        flags.push('m');
-    }
-    if state.policy.nounset {
-        flags.push('u');
-    }
-    if state.hot_opt(HotOptions::VERBOSE) {
-        flags.push('v');
-    }
-    if state.hot_opt(HotOptions::XTRACE) {
-        flags.push('x');
-    }
-    if state.policy.word_split_default {
-        flags.push('y');
+    for (ch, on) in table {
+        if on {
+            flags.push(ch);
+        }
     }
     SmallBytes::from(flags)
 }
 
-/// Returns type metadata `(sample_value, flags, is_tied)` for lazy/special Zsh parameters
-/// so `${(t)...}` and `${(Pt)...}` report accurate special/tied/readonly tags (`B02 #66`, `V04 #11`).
+/// Returns type metadata `(sample_value, flags, is_tied)` for lazy/special Zsh parameters.
 pub(super) fn lazy_special_type_meta(
-    state: &osh_state::ShellState,
+    state: &ShellState,
     name: &[u8],
 ) -> Option<(Value, VarFlags, bool)> {
+    const RO_HIDE_SPECIAL: VarFlags = VarFlags::READONLY
+        .union(VarFlags::HIDE_SPECIAL)
+        .union(VarFlags::HIDE)
+        .union(VarFlags::SPECIAL);
     match name {
         b"path" | b"manpath" | b"fpath" | b"cdpath" | b"mailpath" | b"module_path" => {
             Some((Value::DenseArray(Vec::new()), VarFlags::SPECIAL, true))
@@ -548,65 +475,36 @@ pub(super) fn lazy_special_type_meta(
             VarFlags::READONLY | VarFlags::SPECIAL,
             true,
         )),
-        b"EPOCHSECONDS" if state.modules.is_param_feature_enabled(b"EPOCHSECONDS") => Some((
-            Value::Integer(0),
-            VarFlags::READONLY | VarFlags::HIDE_SPECIAL | VarFlags::HIDE | VarFlags::SPECIAL,
-            false,
-        )),
-        b"EPOCHREALTIME" if state.modules.is_param_feature_enabled(b"EPOCHREALTIME") => Some((
-            Value::Scalar(SmallBytes::empty()),
-            VarFlags::READONLY | VarFlags::HIDE_SPECIAL | VarFlags::HIDE | VarFlags::SPECIAL,
-            false,
-        )),
-        b"epochtime" if state.modules.is_param_feature_enabled(b"epochtime") => Some((
-            Value::DenseArray(Vec::new()),
-            VarFlags::READONLY | VarFlags::HIDE_SPECIAL | VarFlags::HIDE | VarFlags::SPECIAL,
-            false,
-        )),
+        b"EPOCHSECONDS" if state.modules.is_param_feature_enabled(name) => {
+            Some((Value::Integer(0), RO_HIDE_SPECIAL, false))
+        }
+        b"EPOCHREALTIME" if state.modules.is_param_feature_enabled(name) => {
+            Some((Value::Scalar(SmallBytes::empty()), RO_HIDE_SPECIAL, false))
+        }
+        b"epochtime" if state.modules.is_param_feature_enabled(name) => {
+            Some((Value::DenseArray(Vec::new()), RO_HIDE_SPECIAL, false))
+        }
         _ => None,
     }
 }
 
 /// Returns `true` if `sym` is shadowed in a local (non-global) scope frame.
-pub(super) fn is_locally_shadowed(state: &osh_state::ShellState, sym: Symbol) -> bool {
+pub(super) fn is_locally_shadowed(state: &ShellState, sym: Symbol) -> bool {
     state
         .scopes
         .frames
         .iter()
-        .skip(2)
+        .skip(1)
         .rev()
         .any(|f| f.find_slot(sym).is_some())
 }
 
 pub(super) fn format_autoload_body(spec: &AutoloadSpec) -> SmallBytes {
-    if spec.unaliased {
-        SmallBytes::from("builtin autoload -XU")
+    SmallBytes::from(if spec.unaliased {
+        "builtin autoload -XU"
     } else {
-        SmallBytes::from("builtin autoload -X")
-    }
-}
-
-pub(super) fn is_lazy_assoc_table(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"commands"
-            | b"functions"
-            | b"functions_source"
-            | b"builtins"
-            | b"dis_builtins"
-            | b"aliases"
-            | b"galiases"
-            | b"saliases"
-            | b"dis_aliases"
-            | b"dis_galiases"
-            | b"dis_saliases"
-            | b"options"
-            | b"modules"
-            | b"widgets"
-            | b"parameters"
-            | b"nameddirs"
-            | b"langinfo"
-    )
+        "builtin autoload -X"
+    })
 }
 
 pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -623,40 +521,28 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
             slot.tied_peer.is_some(),
         ))));
     }
-    if is_lazy_assoc_table(name) && ctx.state.modules.is_param_feature_enabled(name) {
-        return ParamVal::Scalar(SmallBytes::from("association"));
+    let Some(spec) = lookup_lazy_spec(name) else {
+        return ParamVal::Unset;
+    };
+    if name == b"PATH" && lookup_scope_scalar(ctx, b"path").is_none() {
+        return ParamVal::Unset;
     }
-    match name {
-        b"reswords" | b"dis_reswords" | b"dirstack" | b"argv" | b"funcstack" | b"functrace"
-        | b"funcfiletrace" | b"funcsourcetrace" | b"pipestatus" | b"path" | b"fpath"
-        | b"zsh_eval_context" => ParamVal::Scalar(SmallBytes::from("array")),
-        b"UID" | b"EUID" | b"GID" | b"EGID" | b"PPID" | b"LINENO" | b"SECONDS" | b"RANDOM"
-        | b"ZSH_SUBSHELL" | b"OPTIND" => ParamVal::Scalar(SmallBytes::from("integer")),
-        b"EPOCHSECONDS" if ctx.state.modules.is_param_feature_enabled(b"EPOCHSECONDS") => {
-            ParamVal::Scalar(SmallBytes::from("integer"))
-        }
-        b"EPOCHREALTIME" if ctx.state.modules.is_param_feature_enabled(b"EPOCHREALTIME") => {
-            ParamVal::Scalar(SmallBytes::from("scalar"))
-        }
-        b"ZSH_VERSION" | b"ZSH_PATCHLEVEL" | b"ZSH_NAME" | b"ZSH_ARGZERO" | b"OSTYPE"
-        | b"MACHTYPE" | b"VENDOR" | b"CPUTYPE" | b"HOST" | b"USERNAME" | b"TTY" | b"IFS"
-        | b"PWD" | b"FPATH" | b"0" | b"ZSH_EVAL_CONTEXT" => {
-            ParamVal::Scalar(SmallBytes::from("scalar"))
-        }
-        b"PATH" if lookup_scope_scalar(ctx, b"path").is_some() => {
-            ParamVal::Scalar(SmallBytes::from("scalar"))
-        }
-        _ => ParamVal::Unset,
+    if (spec.kind == LazyKind::Assoc || spec.module_gated)
+        && !ctx.state.modules.is_param_feature_enabled(name)
+    {
+        return ParamVal::Unset;
     }
+    ParamVal::Scalar(SmallBytes::from(spec.kind.type_label()))
 }
 
 pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> SmallBytes {
     if !ctx.state.arg0.is_empty() {
-        return ctx.state.arg0.clone();
+        ctx.state.arg0.clone()
+    } else {
+        SmallBytes::from("osh")
     }
-    SmallBytes::from("osh")
 }
 
 pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -674,21 +560,15 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Scalar(SmallBytes::from(ctx.state.last_status.code().to_string()))
         }
         SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(ctx.world.pid().0.to_string())),
-        SpecialParam::LastBgPid => match ctx.state.last_bg_pid {
-            Some(pid) => ParamVal::Scalar(SmallBytes::from(pid.0.to_string())),
-            None => ParamVal::Scalar(SmallBytes::empty()),
-        },
+        SpecialParam::LastBgPid => ParamVal::Scalar(
+            ctx.state
+                .last_bg_pid
+                .map_or_else(SmallBytes::empty, |pid| SmallBytes::from(pid.0.to_string())),
+        ),
         SpecialParam::Flags => ParamVal::Scalar(format_shell_flags(ctx.state)),
         SpecialParam::Arg0 => ParamVal::Scalar(resolve_arg0(ctx)),
         SpecialParam::LastArg => {
-            let last = ctx
-                .state
-                .interner
-                .lookup(b"_")
-                .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-                .and_then(|slot| slot.value.as_ref())
-                .map_or_else(SmallBytes::empty, |v| v.to_scalar_bytes(b' '));
-            ParamVal::Scalar(last)
+            ParamVal::Scalar(lookup_scope_scalar(ctx, b"_").unwrap_or_default())
         }
     }
 }

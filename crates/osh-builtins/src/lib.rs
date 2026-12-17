@@ -37,6 +37,7 @@
 //! ```
 
 pub mod control;
+pub(crate) mod flags;
 pub mod io;
 mod io_columns;
 pub mod modules;

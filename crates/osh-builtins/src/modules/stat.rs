@@ -7,6 +7,7 @@ use osh_sys::{FileMeta, OsWorld};
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
+use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
 use crate::util::{is_valid_ident, write_all_fd, write_stderr};
 
@@ -37,15 +38,10 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut opts = ZStatOpts::default();
-    let mut idx = 0usize;
-
-    while idx < args.len() {
-        let b = args[idx].as_bytes();
-        if b == b"--" {
-            idx += 1;
-            break;
-        }
-        if let Some(field_spec) = b.strip_prefix(b"+") {
+    let mut fp = FlagParser::new(args);
+    loop {
+        if let Some(arg) = fp.take_raw_if(|b| b.starts_with(b"+")) {
+            let field_spec = &arg[1..];
             let Some(canonical) = resolve_stat_field(field_spec) else {
                 write_stderr(
                     world,
@@ -55,64 +51,38 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             };
             opts.fields.push(canonical);
-            idx += 1;
             continue;
         }
-        if b.len() < 2 || b[0] != b'-' {
+        let Some((_, c)) = fp.next_flag() else {
             break;
+        };
+        match c {
+            b'n' => opts.show_filename = Some(true),
+            b'N' => opts.show_filename = Some(false),
+            b'L' => opts.lstat = true,
+            b'o' => opts.octal_mode = true,
+            b'r' => opts.string_fmt = false,
+            b's' => opts.string_fmt = true,
+            b't' => opts.show_field_names = Some(true),
+            b'T' => opts.show_field_names = Some(false),
+            b'g' => {}
+            b'H' => match fp.take_arg_or_err(world, "zstat", b'H') {
+                Ok(v) => opts.hash_var = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'A' => match fp.take_arg_or_err(world, "zstat", b'A') {
+                Ok(v) => opts.array_var = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            b'F' => match fp.take_arg_or_err(world, "zstat", b'F') {
+                Ok(v) => opts.time_fmt = Some(SmallBytes::from_slice(v)),
+                Err(st) => return Ok(st),
+            },
+            _ => return Ok(fp.bad_option(world, "zstat", c)),
         }
-        let mut ci = 1usize;
-        let mut consumed_next = false;
-        while ci < b.len() {
-            match b[ci] {
-                b'n' => opts.show_filename = Some(true),
-                b'N' => opts.show_filename = Some(false),
-                b'L' => opts.lstat = true,
-                b'o' => opts.octal_mode = true,
-                b'r' => opts.string_fmt = false,
-                b's' => opts.string_fmt = true,
-                b't' => opts.show_field_names = Some(true),
-                b'T' => opts.show_field_names = Some(false),
-                b'g' => {}
-                b'H' => {
-                    let Some(var) = take_opt_val(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "zstat", "option requires an argument: -H");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    opts.hash_var = Some(var);
-                    break;
-                }
-                b'A' => {
-                    let Some(var) = take_opt_val(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "zstat", "option requires an argument: -A");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    opts.array_var = Some(var);
-                    break;
-                }
-                b'F' => {
-                    let Some(fmt) = take_opt_val(args, idx, b, ci, &mut consumed_next) else {
-                        write_stderr(world, "zstat", "option requires an argument: -F");
-                        return Ok(ExitStatus::FAILURE);
-                    };
-                    opts.time_fmt = Some(fmt);
-                    break;
-                }
-                _ => {
-                    write_stderr(
-                        world,
-                        "zstat",
-                        &format!("bad option: {}", String::from_utf8_lossy(b)),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            }
-            ci += 1;
-        }
-        idx += if consumed_next { 2 } else { 1 };
     }
 
-    let files = &args[idx..];
+    let files = fp.rest();
     if files.is_empty() {
         write_stderr(world, "zstat", "no files given");
         return Ok(ExitStatus::FAILURE);
@@ -222,23 +192,6 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, &text_out)?;
     }
     Ok(status)
-}
-
-fn take_opt_val(
-    args: &[SmallBytes],
-    idx: usize,
-    b: &[u8],
-    ci: usize,
-    consumed_next: &mut bool,
-) -> Option<SmallBytes> {
-    if ci + 1 < b.len() {
-        Some(SmallBytes::from_slice(&b[ci + 1..]))
-    } else if let Some(next) = args.get(idx + 1) {
-        *consumed_next = true;
-        Some(next.clone())
-    } else {
-        None
-    }
 }
 
 fn resolve_stat_field(raw: &[u8]) -> Option<&'static str> {

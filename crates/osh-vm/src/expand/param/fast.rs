@@ -49,7 +49,6 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             Some(Value::DenseArray(v)) => v.len(),
-            Some(Value::SparseArray(m)) => m.len(),
             Some(Value::AssocArray(m)) => m.len(),
             Some(Value::Integer(_) | Value::Float(_)) => return Ok(None),
         };

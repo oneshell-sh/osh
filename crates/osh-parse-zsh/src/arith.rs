@@ -28,19 +28,23 @@ pub(crate) fn parse_arith_expr_deferred(
     }
 }
 
-/// Parses a Zsh/C arithmetic expression slice into `ctx.unit`.
-///
-/// # Errors
-///
-/// Returns [`Diagnostic`] if the arithmetic expression is syntactically invalid.
 pub(crate) fn parse_arith_expr(
     input: &[u8],
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ArithId, Diagnostic> {
-    let zsh_id = parse_arith_expr_with_prec(input, span, ctx, false)?;
+    parse_arith_expr_mode(input, span, ctx, true)
+}
+
+pub(crate) fn parse_arith_expr_mode(
+    input: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+    allow_dynamic: bool,
+) -> Result<ArithId, Diagnostic> {
+    let zsh_id = parse_arith_expr_with_prec(input, span, ctx, false, allow_dynamic)?;
     if has_c_prec_sensitive_ops(input)
-        && let Ok(c_id) = parse_arith_expr_with_prec(input, span, ctx, true)
+        && let Ok(c_id) = parse_arith_expr_with_prec(input, span, ctx, true, allow_dynamic)
     {
         ctx.unit.arith_c_prec.push((zsh_id, c_id));
     }
@@ -52,6 +56,7 @@ fn parse_arith_expr_with_prec(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
     c_precedences: bool,
+    allow_dynamic: bool,
 ) -> Result<ArithId, Diagnostic> {
     let mut p = ArithParser {
         input,
@@ -59,6 +64,7 @@ fn parse_arith_expr_with_prec(
         span,
         c_precedences,
         is_posix: ctx.view.options.dialect == osh_core::DialectId::Posix,
+        allow_dynamic,
     };
     let fmt = p.parse_output_base_prefix();
     p.skip_ws();
@@ -67,28 +73,28 @@ fn parse_arith_expr_with_prec(
         return Ok(wrap_format(ctx, fmt, zero, span));
     }
     let body = &p.input[p.pos..];
-    if needs_dynamic_word_expansion(body) {
+    if allow_dynamic && needs_dynamic_word_expansion(body) {
         let word = parse_word_expr(body, span, ctx)?;
         let wid = ctx.unit.alloc_word(word, span);
         let dyn_id = ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span);
         return Ok(wrap_format(ctx, fmt, dyn_id, span));
     }
     let mut expr = p.parse_comma(ctx)?;
-    loop {
-        p.skip_ws();
-        // Zsh performs word expansion inside `$(( ... ))` before arithmetic parsing, so dynamic
-        // expansions like `$(( $_base $1 ))`, `$(( $#dirstack $linepath ))`, or
-        // `$(( ${_defbase} ans ))` can expand to operators or radix prefixes at runtime.
-        let lhs_is_word = matches!(ctx.unit.arith(expr), Some((ArithExpr::Word(_), _)));
-        if p.peek() == Some(b'$') || (lhs_is_word && p.pos < p.input.len()) {
-            let rhs = p.parse_comma(ctx)?;
-            expr = ctx
-                .unit
-                .alloc_arith(ArithExpr::Comma { lhs: expr, rhs }, span);
-        } else {
-            break;
+    if allow_dynamic {
+        loop {
+            p.skip_ws();
+            let lhs_is_word = matches!(ctx.unit.arith(expr), Some((ArithExpr::Word(_), _)));
+            if p.peek() == Some(b'$') || (lhs_is_word && p.pos < p.input.len()) {
+                let rhs = p.parse_comma(ctx)?;
+                expr = ctx
+                    .unit
+                    .alloc_arith(ArithExpr::Comma { lhs: expr, rhs }, span);
+            } else {
+                break;
+            }
         }
     }
+    p.skip_ws();
     if p.pos < p.input.len() {
         return Err(Diagnostic::new(
             span,
@@ -159,6 +165,7 @@ struct ArithParser<'a> {
     span: Span,
     c_precedences: bool,
     is_posix: bool,
+    allow_dynamic: bool,
 }
 
 impl<'a> ArithParser<'a> {
@@ -584,7 +591,7 @@ impl<'a> ArithParser<'a> {
             let word_id = ctx.unit.alloc_word(word, self.span);
             return Ok(ctx.unit.alloc_arith(ArithExpr::Word(word_id), self.span));
         }
-        if b == b'$' || b == b'`' || b == b'\'' || b == b'"' {
+        if self.allow_dynamic && matches!(b, b'$' | b'`' | b'\'' | b'"') {
             let start = self.pos;
             self.scan_embedded_word();
             let raw = &self.input[start..self.pos];

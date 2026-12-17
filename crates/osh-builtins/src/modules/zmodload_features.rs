@@ -51,6 +51,37 @@ pub(crate) fn current_enabled_features(
     }
 }
 
+fn parse_feature_spec_or_err<W: OsWorld>(
+    raw_feat: &[u8],
+    canon: &[u8],
+    valid_list: Option<&[ModuleFeature]>,
+    world: &mut W,
+) -> Option<(Option<bool>, ModuleFeature)> {
+    let Some((enable_opt, feat)) = ModuleFeature::parse_spec(raw_feat) else {
+        write_stderr(
+            world,
+            "zmodload",
+            &format!("bad feature: {}", String::from_utf8_lossy(raw_feat)),
+        );
+        return None;
+    };
+    if let Some(list) = valid_list
+        && !list.contains(&feat)
+    {
+        write_stderr(
+            world,
+            "zmodload",
+            &format!(
+                "module `{}' has no such feature: `{}'",
+                String::from_utf8_lossy(canon),
+                String::from_utf8_lossy(feat.format_spec().as_bytes())
+            ),
+        );
+        return None;
+    }
+    Some((enable_opt, feat))
+}
+
 pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     opts: &ZmodloadOpts,
     rest: &[SmallBytes],
@@ -82,32 +113,14 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     }
 
     let mut status = ExitStatus::SUCCESS;
+    let valid_list = loaded.then_some(catalog.as_deref().unwrap_or(&[]));
     for raw_feat in &rest[1..] {
-        let Some((enable_opt, feat)) = ModuleFeature::parse_spec(raw_feat.as_bytes()) else {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!(
-                    "bad feature: {}",
-                    String::from_utf8_lossy(raw_feat.as_bytes())
-                ),
-            );
+        let Some((enable_opt, feat)) =
+            parse_feature_spec_or_err(raw_feat.as_bytes(), canon.as_bytes(), valid_list, world)
+        else {
             status = ExitStatus::FAILURE;
             continue;
         };
-        if loaded && !catalog.as_ref().is_some_and(|list| list.contains(&feat)) {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!(
-                    "module `{}' has no such feature: `{}'",
-                    String::from_utf8_lossy(canon.as_bytes()),
-                    String::from_utf8_lossy(feat.format_spec().as_bytes())
-                ),
-            );
-            status = ExitStatus::FAILURE;
-            continue;
-        }
         let enable = !(opts.unload || enable_opt == Some(false));
         state
             .modules
@@ -257,31 +270,15 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
 
     let mut status = ExitStatus::SUCCESS;
     for raw_feat in &rest[1..] {
-        let Some((enable_opt, feat)) = ModuleFeature::parse_spec(raw_feat.as_bytes()) else {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!(
-                    "bad feature: {}",
-                    String::from_utf8_lossy(raw_feat.as_bytes())
-                ),
-            );
+        let Some((enable_opt, feat)) = parse_feature_spec_or_err(
+            raw_feat.as_bytes(),
+            canon.as_bytes(),
+            Some(&all_feats),
+            world,
+        ) else {
             status = ExitStatus::FAILURE;
             continue;
         };
-        if !all_feats.contains(&feat) {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!(
-                    "module `{}' has no such feature: `{}'",
-                    String::from_utf8_lossy(canon.as_bytes()),
-                    String::from_utf8_lossy(feat.format_spec().as_bytes())
-                ),
-            );
-            status = ExitStatus::FAILURE;
-            continue;
-        }
         if enable_opt.unwrap_or(true) {
             if !enabled.contains(&feat) {
                 match apply_feature_enable(canon.as_bytes(), &feat, state, world)? {
@@ -403,24 +400,18 @@ fn enable_module_param<W: OsWorld>(
     let mod_s = String::from_utf8_lossy(module);
     let name_s = String::from_utf8_lossy(name);
     if let Some(sym) = state.interner.lookup(name) {
-        if has_local_slot(state, sym) {
+        let reason = if has_local_slot(state, sym) {
+            Some("local parameter exists")
+        } else if has_global_slot(state, sym) {
+            Some("parameter already exists")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             write_stderr(
                 world,
                 "zmodload",
-                &format!("Can't add module parameter `{name_s}': local parameter exists"),
-            );
-            write_stderr(
-                world,
-                &mod_s,
-                &format!("error when adding parameter `{name_s}'"),
-            );
-            return Ok(Err(ExitStatus(2)));
-        }
-        if has_global_slot(state, sym) {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!("Can't add module parameter `{name_s}': parameter already exists"),
+                &format!("Can't add module parameter `{name_s}': {reason}"),
             );
             write_stderr(
                 world,
@@ -467,24 +458,31 @@ fn enable_module_param<W: OsWorld>(
     Ok(Ok(()))
 }
 
+fn frame_has_slot(frame: &osh_state::ScopeFrame, sym: osh_core::Symbol) -> bool {
+    frame.slots.iter().any(
+        |cell| matches!(cell, ScopeCell::Slot(slot) if slot.name == sym && slot.value.is_some()),
+    )
+}
+
 fn has_local_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
-    state.scopes.frames.iter().skip(2).any(|frame| {
-        frame.slots.iter().any(|cell| {
-            matches!(cell, ScopeCell::Slot(slot) if slot.name == sym && slot.value.is_some())
-        })
-    })
+    state
+        .scopes
+        .frames
+        .iter()
+        .skip(1)
+        .any(|f| frame_has_slot(f, sym))
 }
 
 fn has_global_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
-    state.scopes.frames.get(1).is_some_and(|frame| {
-        frame.slots.iter().any(|cell| {
-            matches!(cell, ScopeCell::Slot(slot) if slot.name == sym && slot.value.is_some())
-        })
-    })
+    state
+        .scopes
+        .frames
+        .first()
+        .is_some_and(|f| frame_has_slot(f, sym))
 }
 
 fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol) {
-    if let Some(frame) = state.scopes.frames.get_mut(1) {
+    if let Some(frame) = state.scopes.frames.first_mut() {
         for cell in &mut frame.slots {
             if let ScopeCell::Slot(slot) = cell
                 && slot.name == sym
