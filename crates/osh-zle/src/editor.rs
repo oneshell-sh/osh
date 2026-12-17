@@ -482,6 +482,7 @@ impl ZleEditor {
             last_widget: self.last_widget.as_bytes(),
             keys,
             keymap: self.active_keymap.as_bytes(),
+            pending: self.decoder.pending_len(),
         };
         let snap = push_to_state(&self.buffer, &ctx, state);
         let prev_active = state.zle_active;

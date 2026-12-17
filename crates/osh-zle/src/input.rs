@@ -89,6 +89,13 @@ impl KeyDecoder {
         Self::default()
     }
 
+    /// Returns the number of unread type-ahead bytes currently buffered in memory.
+    #[inline]
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len().saturating_sub(self.pos)
+    }
+
     /// Returns `true` when the next buffered byte is a printable character or CR/LF,
     /// allowing `self-insert` redraws to coalesce without delaying control or escape widgets.
     #[inline]
