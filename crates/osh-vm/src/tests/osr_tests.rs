@@ -714,5 +714,5 @@ fn osr_conditional_assignment_writeback_preserves_unset_and_scalar_types() {
     assert_eq!(get_val(&s_hit, "x"), Some(Value::Integer(7)));
     assert_eq!(get_val(&s_hit, "s"), scalar("hit"));
     assert_eq!(get_val(&s_hit, "u"), Some(Value::Integer(5)));
-    assert_eq!(get_val(&s_hit, "sc"), Some(Value::Integer(9)));
+    assert_eq!(get_val(&s_hit, "sc"), scalar("9"));
 }

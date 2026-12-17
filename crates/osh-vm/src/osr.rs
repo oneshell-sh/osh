@@ -3,6 +3,7 @@
 mod analyze;
 mod analyze_expr;
 mod analyze_helpers;
+mod counted;
 mod lower;
 mod lower_stmt;
 mod plan;
@@ -302,21 +303,31 @@ impl ShellVm {
             slot.value = Some(Value::AssocArray(map));
         }
 
-        writeback_osr_outputs(
-            &compiled.layout,
-            lp,
-            iter_state,
-            state,
-            &local_slots,
-            &bytes_vars,
-        )?;
+        let body_ran = local_slots[compiled.layout.body_ran_slot.index()] != 0;
+        if body_ran {
+            writeback_osr_outputs(
+                &compiled.layout,
+                lp,
+                iter_state,
+                state,
+                &local_slots,
+                &bytes_vars,
+            )?;
+        }
 
         match outcome.exit {
             JitExitCode::Completed => {
-                let status = ExitStatus(outcome.last_status);
-                lp.last_body_status = status;
-                lp.ran_body = true;
-                state.last_status = status;
+                let status = if body_ran {
+                    let s = ExitStatus(outcome.last_status);
+                    lp.last_body_status = s;
+                    lp.ran_body = true;
+                    state.last_status = s;
+                    s
+                } else if lp.ran_body {
+                    lp.last_body_status
+                } else {
+                    ExitStatus::SUCCESS
+                };
                 Ok(OsrBackedgeOutcome::CompletedLoop {
                     exit_pc: compiled.exit_pc,
                     status,

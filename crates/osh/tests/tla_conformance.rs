@@ -532,11 +532,8 @@ fn real_osr_deopt_bridge_trace_conforms_to_tla_spec() {
     check_spec("OsrDeoptBridge", &valid_t, 3, &bad_e);
 }
 
-// Confirmed real `osh` finding (reproduce via
-// `OSH_REQUIRE_EVERYSTATE=1 rust-forge nextest run -p osh --test tla_conformance --run-ignored only`).
 #[test]
-#[ignore = "FINDING B7: crates/osh-vm/src/osr.rs:305 writes back unconditional vars on 0-iteration entry deopt, violating OsrDeoptBridge::NoPartialWriteOnEntryDeopt (Tier-1=0|042|scalar vs Forge-OSR=1|42|integer)"]
-fn known_finding_b7_osr_entry_deopt_writeback_violates_tla_invariant() {
+fn real_osr_entry_deopt_zero_iter_conforms_to_tla_invariant() {
     let script = "trap 'unset x; typeset sc=\"042\"' USR1\ninteger i=0 x=0\ntypeset sc=\"042\"\nwhile (( i < 32 )); do\n  (( i += 1 ))\n  (( x = i ))\n  (( sc = i ))\ndone\nprint -r -- \"${+x}|$sc|${(t)sc}\"\n";
     let mut tw_vm = TraceWorld::new(MockWorld::new());
     tw_vm.sig_on_take = Some((96, Signal(10)));

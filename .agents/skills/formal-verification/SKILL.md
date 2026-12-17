@@ -18,13 +18,13 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 |---|---|---|---|---|
 | `$HISTFILE` cross-session sync | `crates/osh/src/histfile.rs` (`HistFileTracker`, `DiskHistState`, `on_startup`, `on_pre_prompt`, `on_post_command`, `on_exit`, `sync_locked`, `unsaved_entries`, `finish_sync`) | `everystate 0.4.6` (`docs/tla/HistFileSync.tla`, 3 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_histfile_sync_trace_conforms_to_tla_spec`) | Prevents overwriting an unreadable `$HISTFILE`, overwriting an existing `$HISTFILE` on `NO_APPEND_HISTORY` exit after a startup read failure, advancing `imported_file_size` past unread foreign entries after a failed pre-append sync, losing committed local history under append/share modes, and regressing `last_persisted_id`. | Bounds to 2 sessions (`Sessions = {1, 2}`), `MaxEntries = 2` local commands per session (`MaxDisk = 5`). Excludes `HIST_SAVE_NO_DUPS` / `$SAVEHIST` truncation arithmetic, byte-level `EXTENDED_HISTORY` parsing, and OS `flock` kernel semantics (covered by `crates/osh/tests/histfile_sync.rs`). |
 | Interactive TTY job control & raw mode | `crates/osh-vm/src/vm/pipeline.rs` (`FgJobControl::{enter, attach_child, reclaim_tty, wait_children}`), `crates/osh-zle/src/editor.rs` (`RawModeGuard::{enter, restore_now, Drop}`) | `everystate 0.4.6` (`docs/tla/FgJobControl.tla`, 3 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_fg_job_control_trace_conforms_to_tla_spec`) | Prevents leaving a stopped or failed foreground job owning the controlling TTY (`tcsetpgrp`), dropping a `WUNTRACED`-stopped job without registering it in `state.jobs`, and exiting `ZleEditor::read_line` with the terminal stuck in raw mode after a transient `tcsetattr` restore failure. | Models a single controlling TTY, one active foreground job, and `RawModeGuard` retry-on-drop. Excludes multi-process pipeline race windows between `fork` and `setpgid`, and real PTY kernel signals (covered by `crates/osh/tests/pty_jobctl_tui.rs`). |
-| Tier-2 Forge OSR deopt & writeback bridge | `crates/osh-vm/src/osr.rs` (`try_osr_backedge`, `exec_loop_backedge`), `crates/osh-vm/src/osr/state_bridge.rs` (`state_allows_osr`, `populate_and_validate_osr_inputs`, `writeback_osr_outputs`), `crates/osh-vm/src/osr/lower.rs` | `everystate 0.4.6` (`docs/tla/OsrDeoptBridge.tla`, 2 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_osr_deopt_bridge_trace_conforms_to_tla_spec` + ignored `known_finding_b7_osr_entry_deopt_writeback_violates_tla_invariant`) | Prevents reviving an unwritten conditional variable (`dirty_slot == 0`), mutating `ShellState` during a 0-iteration entry deopt (`DeoptScopeEpochChanged` / `DeoptSignalPending` before body execution), and diverging from Tier-1 reference values on clean loop exit. | Bounds to `MaxIter = 3` OSR iterations with one unconditional and one conditional variable. Excludes native x86-64 codegen, associative-array mutation, and glob/trim pattern semantics (covered by `crates/osh/tests/osr_e2e.rs` and `bug_properties_runtime.rs`). |
+| Tier-2 Forge OSR deopt & writeback bridge | `crates/osh-vm/src/osr.rs` (`try_osr_backedge`, `exec_loop_backedge`), `crates/osh-vm/src/osr/state_bridge.rs` (`state_allows_osr`, `populate_and_validate_osr_inputs`, `writeback_osr_outputs`), `crates/osh-vm/src/osr/lower.rs` (`body_ran_slot`) | `everystate 0.4.6` (`docs/tla/OsrDeoptBridge.tla`, 2 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_osr_deopt_bridge_trace_conforms_to_tla_spec`, `real_osr_entry_deopt_zero_iter_conforms_to_tla_invariant`) | Prevents reviving an unwritten conditional variable (`dirty_slot == 0`), mutating `ShellState` during a 0-iteration entry deopt (`DeoptScopeEpochChanged` / `DeoptSignalPending` before body execution), and diverging from Tier-1 reference values on clean loop exit. | Bounds to `MaxIter = 3` OSR iterations with one unconditional and one conditional variable. Excludes native x86-64 codegen, associative-array mutation, and glob/trim pattern semantics (covered by `crates/osh/tests/osr_e2e.rs` and `bug_properties_runtime.rs`). |
 | ZLE `zle -F` multiplexing & signal mask | `crates/osh-zle/src/fd_watch.rs` (`poll_and_dispatch_fds`, `MAX_CONSECUTIVE_FD_ERRORS = 4`, `MAX_BURST_FD_CYCLES = 16`), `crates/osh-zle/src/editor.rs` (`defer_fd_unread`, `fd_injected_unread`), `crates/osh-zle/src/input.rs` (`ZLE_SIGNAL_MASK`) | `everystate 0.4.6` (`docs/tla/ZleFdWatchFairness.tla`, 3 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_zle_fd_watch_trace_conforms_to_tla_spec`) | Prevents falsely evicting healthy watched fd handlers, infinite busy-spins from failing handlers past 4 consecutive non-zero exits, noisy `zle -U` fd callbacks from starving ready `Fd::STDIN` input, and ZLE signal polling from swallowing non-ZLE user-trapped signals like `SIGUSR1`. | Bounds burst cap to `MaxBurst = 4` (scaling `MAX_BURST_FD_CYCLES = 16`) with one watched fd and `MaxErrors = 4`. Excludes multi-fd ordering ties, `poll(2)` wall-clock 25 ms backoff timing, and UTF-8 / CSI decoding. |
 | Pipe allocation above stdio | `crates/osh-vm/src/vm/exec.rs` (`pipe_above_stdio`) | `everystate 0.4.6` (`docs/tla/PipeAboveStdio.tla`, 2 negative-control mutants) + `everystate conform` (`crates/osh/tests/tla_conformance.rs::real_pipe_above_stdio_trace_conforms_to_tla_spec`) | Prevents returning a capture pipe descriptor on `Fd(0..=2)` when stdio descriptors are closed, leaking already-lifted descriptors when the second `dup_high_cloexec` fails, and closing any caller-owned open descriptor. | Exhaustively checks all `2^6 = 64` initial FD subsets over `0..=5`. Excludes `FD_CLOEXEC` kernel inheritance across `execve` and OS descriptor limits above 5 (covered by `crates/osh/tests/cmd_subst_safety.rs`). |
 
 ## Commands
 
-- Full suite (5 TLA+ specs + 13 negative-control mutants + 5 real Rust trace conformance tests):
+- Full suite (5 TLA+ specs + 13 negative-control mutants + 6 real Rust trace conformance tests):
   ```bash
   ./scripts/check-formal.sh --all
   ```
@@ -36,27 +36,16 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
   ```bash
   ./scripts/check-formal.sh --conform
   ```
-- Reproduce confirmed Finding B7 against the real `osh` Forge OSR runtime:
-  ```bash
-  OSH_REQUIRE_EVERYSTATE=1 setsid -w rust-forge nextest run -p osh --test tla_conformance --run-ignored only --locked </dev/null
-  ```
 
 ## Reading TLA+ results
 
 Always interpret every `everystate` result with the pstack `/statechart` skill so invariant violations are presented as their shortest step-by-step counterexample in `osh`'s own words and passing models can be visualized as state charts.
 
-## Confirmed open finding (do not weaken the spec)
+## Resolved formal findings
 
-- **Finding B7 — OSR 0-iteration entry-deopt writeback (`crates/osh-vm/src/osr.rs:305`)**:
-  - **Property broken**: `OsrDeoptBridge::NoPartialWriteOnEntryDeopt`.
-  - **Counterexample in `osh` code**:
-    1. A hot loop (`while (( i < 32 ))`) runs 32 iterations in Tier-1 and hits `Op::LoopBackedge`.
-    2. `poll_signal_traps` (`osr.rs:112`) runs a pending `USR1` trap that executes `unset x; typeset sc="042"`.
-    3. `try_osr_backedge` (`osr.rs:123`) compiles the loop, loads `local_slots[x] = 0` and `local_slots[sc] = 42`, and calls `invoke_osr_ext` (`osr.rs:294`).
-    4. `invoke_osr_ext` deopts immediately at the `LoopHeader` `safepoint` (`JitExitCode::DeoptSignalPending`, 0 OSR body iterations executed; the same happens on `DeoptScopeEpochChanged` at `EntryEpoch`).
-    5. `osr.rs:305` unconditionally calls `writeback_osr_outputs(...)` before checking `outcome.exit` and without tracking whether an OSR body iteration ran, writing back all `dirty_slot.is_none()` variables.
-    6. **Observed divergence**: Tier-1 (`--no-jit`) outputs `0|042|scalar` (`x` stays unset, `sc` stays `"042"` scalar); Forge OSR outputs `1|42|integer` (`x` revived as `0`, `sc` corrupted to integer `42`).
-  - Once fixed in `crates/osh-vm/src/osr.rs` (skipping `writeback_osr_outputs` on entry/0-body deopt or guarding unconditional writeback on `body_executed`), remove `#[ignore]` from `known_finding_b7_osr_entry_deopt_writeback_violates_tla_invariant` in `crates/osh/tests/tla_conformance.rs` and advance `sync_commit`.
+- **Finding B7 — OSR 0-iteration entry-deopt writeback (CLOSED)**:
+  - `everystate conform` originally caught `crates/osh-vm/src/osr.rs:305` violating `OsrDeoptBridge::NoPartialWriteOnEntryDeopt` when `DeoptSignalPending` fired at `LoopHeader` before any OSR body iteration ran (`Tier-1=0|042|scalar` vs `Forge-OSR=1|42|integer`).
+  - Fixed structurally via `OsrSlotLayout::body_ran_slot` (set only on committed chunk exit, `break`, or non-strip-mined latch — zero inner-loop instructions) guarding `writeback_osr_outputs`. Now verified active in `real_osr_entry_deopt_zero_iter_conforms_to_tla_invariant`.
 
 ## Distinguishing real bugs from model drift
 

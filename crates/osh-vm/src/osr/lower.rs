@@ -1,15 +1,15 @@
 //! Top-level SSA MIR loop builder for analyzed Tier-2 Forge OSR loops.
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
-use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, HirUnit};
+use osh_hir::HirUnit;
 use osh_mir::{CmpOp, DeoptPoint, LocalSlot, LocalSlotMeta, MirBuilder, MirFunction, MirTy};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::osr::counted::{CountedBound, detect_counted_loop};
 use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
 use crate::osr::plan::{
-    OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar,
-    OsrLoopKind, OsrLoopPlan, OsrStmt,
+    OsrArrayVar, OsrAssocVar, OsrBytesVar, OsrIntVar, OsrLoopKind, OsrLoopPlan,
 };
 
 /// Complete slot layout binding MIR `LocalSlot`s to shell variables, iterators, and patterns.
@@ -25,6 +25,7 @@ pub(super) struct OsrSlotLayout {
     pub(super) is_repeat: bool,
     pub(super) epoch_slot: LocalSlot,
     pub(super) status_slot: LocalSlot,
+    pub(super) body_ran_slot: LocalSlot,
     pub(super) total_local_slots: usize,
     pub(super) has_bytes_len: bool,
     pub(super) has_array_index_get: bool,
@@ -100,12 +101,13 @@ pub(super) fn build_osr_mir(
         .then(|| add_slot(&mut b, Symbol(0), MirTy::Int64));
     let epoch_slot = add_slot(&mut b, Symbol(0), MirTy::Int64);
     let status_slot = add_slot(&mut b, Symbol(0), MirTy::Int64);
+    let body_ran_slot = add_slot(&mut b, Symbol(0), MirTy::Int64);
     let total_local_slots = int_vars.len()
         + bytes_vars.len()
         + dirty_slots.len()
         + usize::from(iter_slot.is_some())
         + usize::from(iter_len_slot.is_some())
-        + 2;
+        + 3;
 
     let has_fallible = plan.has_fallible_arith;
     let counted = (!has_fallible)
@@ -123,6 +125,9 @@ pub(super) fn build_osr_mir(
     };
     let latch_bb = b.create_block();
     let exit_bb = b.create_block();
+    let break_exit_bb = b.create_block();
+    let mark_ran_bb = (counted.is_some() || has_inner_rem).then(|| b.create_block());
+    let ih_exit_bb = has_inner_rem.then(|| b.create_block());
 
     let deopt_header = b.add_deopt_point(DeoptPoint {
         tier1_pc: 0,
@@ -144,7 +149,7 @@ pub(super) fn build_osr_mir(
         has_iter,
         has_inner_rem,
         latch_bb,
-        exit_bb,
+        exit_bb: break_exit_bb,
         span,
         lit_dedup: FxHashMap::default(),
         trim_pat_indices: Vec::new(),
@@ -156,6 +161,9 @@ pub(super) fn build_osr_mir(
     let counted_body_state = counted.map(|_| ctx.add_state_params(body_bb, false));
     let latch_state = ctx.add_state_params(latch_bb, true);
     let exit_state = ctx.add_state_params(exit_bb, false);
+    let break_exit_state = ctx.add_state_params(break_exit_bb, false);
+    let mark_ran_state = mark_ran_bb.map(|bb| ctx.add_state_params(bb, false));
+    let ih_exit_state = ih_exit_bb.map(|bb| ctx.add_state_params(bb, true));
 
     // Entry: guard scope_epoch once, load initial slots, jump to outer header.
     ctx.b.switch_to_block(entry);
@@ -288,11 +296,18 @@ pub(super) fn build_osr_mir(
         };
 
         // Loop header condition / iterator step.
+        let hdr_exit = ih_exit_bb.unwrap_or(exit_bb);
+        let hdr_exit_rem = ih_exit_bb.is_some();
         match &plan.kind {
             OsrLoopKind::While(cond) => {
                 let (flag, after_cond) = ctx.lower_cond(cond, active_state)?;
-                ctx.b
-                    .branch(flag, body_bb, vec![], exit_bb, after_cond.to_args(false));
+                ctx.b.branch(
+                    flag,
+                    body_bb,
+                    vec![],
+                    hdr_exit,
+                    after_cond.to_args(hdr_exit_rem),
+                );
                 after_cond
             }
             OsrLoopKind::Until(cond) => {
@@ -302,8 +317,8 @@ pub(super) fn build_osr_mir(
                     keep_going,
                     body_bb,
                     vec![],
-                    exit_bb,
-                    after_cond.to_args(false),
+                    hdr_exit,
+                    after_cond.to_args(hdr_exit_rem),
                 );
                 after_cond
             }
@@ -316,8 +331,13 @@ pub(super) fn build_osr_mir(
                         &after_cond.bytes,
                         &mut after_cond.dirty,
                     )?;
-                    ctx.b
-                        .branch(flag, body_bb, vec![], exit_bb, after_cond.to_args(false));
+                    ctx.b.branch(
+                        flag,
+                        body_bb,
+                        vec![],
+                        hdr_exit,
+                        after_cond.to_args(hdr_exit_rem),
+                    );
                 } else {
                     ctx.b.jump(body_bb, vec![]);
                 }
@@ -326,9 +346,9 @@ pub(super) fn build_osr_mir(
             OsrLoopKind::Repeat => {
                 let cur_rem = active_state.iter.expect("repeat iter");
                 let has_more = ctx.b.icmp(CmpOp::Gt, cur_rem, zero_const, span);
-                let exit_args = active_state.to_args(false);
+                let exit_args = active_state.to_args(hdr_exit_rem);
                 let step_bb = ctx.b.create_block();
-                ctx.b.branch(has_more, step_bb, vec![], exit_bb, exit_args);
+                ctx.b.branch(has_more, step_bb, vec![], hdr_exit, exit_args);
                 ctx.b.switch_to_block(step_bb);
                 let mut next_state = active_state;
                 next_state.iter = Some(ctx.b.isub(cur_rem, one_const, span));
@@ -339,9 +359,9 @@ pub(super) fn build_osr_mir(
                 let cur_idx = active_state.iter.expect("for-in iter");
                 let total_len = iter_len_val.expect("for-in len");
                 let has_more = ctx.b.icmp(CmpOp::Lt, cur_idx, total_len, span);
-                let exit_args = active_state.to_args(false);
+                let exit_args = active_state.to_args(hdr_exit_rem);
                 let step_bb = ctx.b.create_block();
-                ctx.b.branch(has_more, step_bb, vec![], exit_bb, exit_args);
+                ctx.b.branch(has_more, step_bb, vec![], hdr_exit, exit_args);
                 ctx.b.switch_to_block(step_bb);
                 let raw_elem = ctx.b.array_get(*iter_arr_slot, cur_idx, false, span);
                 let elem = ctx.b.bytes_copy(raw_elem, bytes_vars[*var].slot, span);
@@ -380,8 +400,13 @@ pub(super) fn build_osr_mir(
     if let Some((iv, chunk_end)) = counted_chunk_end {
         let stay_inner = ctx.b.icmp(CmpOp::Lt, post_latch.ints[iv], chunk_end, span);
         let args = post_latch.to_args(false);
-        ctx.b
-            .branch(stay_inner, body_bb, args.clone(), header, args);
+        ctx.b.branch(
+            stay_inner,
+            body_bb,
+            args.clone(),
+            mark_ran_bb.expect("mark_ran_bb"),
+            args,
+        );
     } else if let Some(ih) = inner_header {
         let next_rem = ctx
             .b
@@ -391,11 +416,39 @@ pub(super) fn build_osr_mir(
         let mut inner_args = Vec::with_capacity(outer_args.len() + 1);
         inner_args.extend_from_slice(&outer_args);
         inner_args.push(next_rem);
-        ctx.b.branch(stay_inner, ih, inner_args, header, outer_args);
+        ctx.b.branch(
+            stay_inner,
+            ih,
+            inner_args,
+            mark_ran_bb.expect("mark_ran_bb"),
+            outer_args,
+        );
     } else {
+        ctx.b.store_local_int(body_ran_slot, one_const, span);
         emit_slot_stores(&mut ctx, &post_latch, iter_slot, status_slot);
         ctx.b.jump(header, post_latch.to_args(false));
     }
+
+    if let (Some(mr_bb), Some(mr_state)) = (mark_ran_bb, mark_ran_state) {
+        ctx.b.switch_to_block(mr_bb);
+        ctx.b.store_local_int(body_ran_slot, one_const, span);
+        ctx.b.jump(header, mr_state.to_args(false));
+    }
+    if let (Some(ie_bb), Some(ie_state)) = (ih_exit_bb, ih_exit_state) {
+        ctx.b.switch_to_block(ie_bb);
+        let ran = ctx.b.icmp(
+            CmpOp::Ne,
+            ie_state.rem.expect("ih_exit rem"),
+            chunk_const.expect("chunk const"),
+            span,
+        );
+        let args = ie_state.to_args(false);
+        ctx.b
+            .branch(ran, break_exit_bb, args.clone(), exit_bb, args);
+    }
+    ctx.b.switch_to_block(break_exit_bb);
+    ctx.b.store_local_int(body_ran_slot, one_const, span);
+    ctx.b.jump(exit_bb, break_exit_state.to_args(false));
 
     // Exit: commit final state and return exact Zsh exit status.
     ctx.b.switch_to_block(exit_bb);
@@ -418,6 +471,7 @@ pub(super) fn build_osr_mir(
         is_repeat,
         epoch_slot,
         status_slot,
+        body_ran_slot,
         total_local_slots,
         has_bytes_len: plan.has_bytes_len,
         has_array_index_get: plan.has_array_index_get,
@@ -454,281 +508,4 @@ fn emit_slot_stores(
         ctx.b.store_local_int(slot, val, ctx.span);
     }
     ctx.b.store_local_int(status_slot, state.truth, ctx.span);
-}
-
-#[derive(Copy, Clone)]
-enum CountedBound {
-    Const(i64),
-    Var(usize),
-}
-
-#[derive(Copy, Clone)]
-struct CountedLoop {
-    iv: usize,
-    bound: CountedBound,
-}
-
-fn detect_counted_loop(
-    unit: &HirUnit,
-    plan: &OsrLoopPlan,
-    int_index: &FxHashMap<Symbol, usize>,
-) -> Option<CountedLoop> {
-    match &plan.kind {
-        OsrLoopKind::While(OsrCond::Arith(cond_id)) => {
-            let (iv, iv_sym, bound) = match_arith_upper_bound(unit, *cond_id, plan, int_index)?;
-            if stmt_has_continue(&plan.body)
-                || !body_has_sole_unit_inc(unit, &plan.body, iv, iv_sym)
-            {
-                return None;
-            }
-            Some(CountedLoop { iv, bound })
-        }
-        OsrLoopKind::While(OsrCond::IntCmp {
-            op: op @ (CmpOp::Lt | CmpOp::Le),
-            lhs: OsrIntExpr::Var(iv),
-            rhs,
-        }) => {
-            let iv_sym = plan.int_vars[*iv].sym;
-            let bound = match rhs {
-                OsrIntExpr::Const(b) => CountedBound::Const(if *op == CmpOp::Le {
-                    b.checked_add(1)?
-                } else {
-                    *b
-                }),
-                OsrIntExpr::Var(b_idx)
-                    if *op == CmpOp::Lt && *b_idx != *iv && !plan.int_vars[*b_idx].written =>
-                {
-                    CountedBound::Var(*b_idx)
-                }
-                _ => return None,
-            };
-            if stmt_has_continue(&plan.body)
-                || !body_has_sole_unit_inc(unit, &plan.body, *iv, iv_sym)
-            {
-                return None;
-            }
-            Some(CountedLoop { iv: *iv, bound })
-        }
-        OsrLoopKind::CFor {
-            cond: Some(cond_id),
-            step: Some(step_id),
-        } => {
-            let (iv, iv_sym, bound) = match_arith_upper_bound(unit, *cond_id, plan, int_index)?;
-            if !is_unit_inc_of(unit, *step_id, iv_sym)
-                || stmt_writes_int_var(unit, &plan.body, iv, iv_sym)
-            {
-                return None;
-            }
-            Some(CountedLoop { iv, bound })
-        }
-        _ => None,
-    }
-}
-
-fn match_arith_upper_bound(
-    unit: &HirUnit,
-    cond_id: ArithId,
-    plan: &OsrLoopPlan,
-    int_index: &FxHashMap<Symbol, usize>,
-) -> Option<(usize, Symbol, CountedBound)> {
-    let ArithExpr::Binary { op, lhs, rhs } = unit.arith(cond_id)?.0 else {
-        return None;
-    };
-    if !matches!(op, ArithBinOp::Lt | ArithBinOp::Le) {
-        return None;
-    }
-    let ArithExpr::Var(iv_sym) = unit.arith(lhs)?.0 else {
-        return None;
-    };
-    let iv = *int_index.get(&iv_sym)?;
-    let bound = match unit.arith(rhs)?.0 {
-        ArithExpr::Int(b) => CountedBound::Const(if op == ArithBinOp::Le {
-            b.checked_add(1)?
-        } else {
-            b
-        }),
-        ArithExpr::Var(b_sym) if op == ArithBinOp::Lt => {
-            let b_idx = *int_index.get(&b_sym)?;
-            if b_idx == iv || plan.int_vars[b_idx].written {
-                return None;
-            }
-            CountedBound::Var(b_idx)
-        }
-        _ => return None,
-    };
-    Some((iv, iv_sym, bound))
-}
-
-fn is_unit_inc_of(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
-    let is_sym =
-        |a: ArithId| matches!(unit.arith(a).map(|(e, _)| e), Some(ArithExpr::Var(v)) if *v == sym);
-    let is_one = |a: ArithId| matches!(unit.arith(a).map(|(e, _)| e), Some(ArithExpr::Int(1)));
-    match unit.arith(id).map(|(e, _)| e) {
-        Some(ArithExpr::PreInc { var, index: None } | ArithExpr::PostInc { var, index: None }) => {
-            *var == sym
-        }
-        Some(ArithExpr::Assign {
-            op: ArithAssignOp::AddAssign,
-            target,
-            index: None,
-            value,
-        }) if *target == sym => is_one(*value),
-        Some(ArithExpr::Assign {
-            op: ArithAssignOp::Assign,
-            target,
-            index: None,
-            value,
-        }) if *target == sym => matches!(
-            unit.arith(*value).map(|(e, _)| e),
-            Some(ArithExpr::Binary { op: ArithBinOp::Add, lhs, rhs })
-                if (is_sym(*lhs) && is_one(*rhs)) || (is_sym(*rhs) && is_one(*lhs))
-        ),
-        _ => false,
-    }
-}
-
-fn body_has_sole_unit_inc(unit: &HirUnit, body: &OsrStmt, iv: usize, iv_sym: Symbol) -> bool {
-    let items: &[OsrStmt] = match body {
-        OsrStmt::Seq(items) => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut found_inc = false;
-    for stmt in items {
-        match stmt {
-            OsrStmt::Arith(aid) if is_unit_inc_of(unit, *aid, iv_sym) => {
-                if found_inc {
-                    return false;
-                }
-                found_inc = true;
-            }
-            other => {
-                if stmt_writes_int_var(unit, other, iv, iv_sym) {
-                    return false;
-                }
-            }
-        }
-    }
-    found_inc
-}
-
-fn stmt_has_continue(stmt: &OsrStmt) -> bool {
-    match stmt {
-        OsrStmt::Continue => true,
-        OsrStmt::Seq(items) => items.iter().any(stmt_has_continue),
-        OsrStmt::If {
-            branches,
-            else_body,
-        } => {
-            branches.iter().any(|(_, b)| stmt_has_continue(b))
-                || else_body.as_deref().is_some_and(stmt_has_continue)
-        }
-        OsrStmt::And { first, second } | OsrStmt::Or { first, second } => {
-            stmt_has_continue(first) || stmt_has_continue(second)
-        }
-        OsrStmt::Not(inner) => stmt_has_continue(inner),
-        _ => false,
-    }
-}
-
-fn stmt_writes_int_var(unit: &HirUnit, stmt: &OsrStmt, iv: usize, iv_sym: Symbol) -> bool {
-    match stmt {
-        OsrStmt::Empty | OsrStmt::Break | OsrStmt::Continue => false,
-        OsrStmt::Seq(items) => items
-            .iter()
-            .any(|s| stmt_writes_int_var(unit, s, iv, iv_sym)),
-        OsrStmt::Arith(aid) => arith_writes_sym(unit, *aid, iv_sym),
-        OsrStmt::Cond(c) => cond_writes_sym(unit, c, iv_sym),
-        OsrStmt::IntAssign { dst, expr } => *dst == iv || int_expr_writes_sym(unit, expr, iv_sym),
-        OsrStmt::BytesAssign { expr, .. } => bytes_expr_writes_sym(unit, expr, iv_sym),
-        OsrStmt::AssocSet { key, val, .. } => {
-            bytes_expr_writes_sym(unit, key, iv_sym) || bytes_expr_writes_sym(unit, val, iv_sym)
-        }
-        OsrStmt::If {
-            branches,
-            else_body,
-        } => {
-            branches.iter().any(|(c, b)| {
-                cond_writes_sym(unit, c, iv_sym) || stmt_writes_int_var(unit, b, iv, iv_sym)
-            }) || else_body
-                .as_deref()
-                .is_some_and(|e| stmt_writes_int_var(unit, e, iv, iv_sym))
-        }
-        OsrStmt::And { first, second } | OsrStmt::Or { first, second } => {
-            stmt_writes_int_var(unit, first, iv, iv_sym)
-                || stmt_writes_int_var(unit, second, iv, iv_sym)
-        }
-        OsrStmt::Not(inner) => stmt_writes_int_var(unit, inner, iv, iv_sym),
-    }
-}
-
-fn cond_writes_sym(unit: &HirUnit, cond: &OsrCond, sym: Symbol) -> bool {
-    match cond {
-        OsrCond::Arith(aid) => arith_writes_sym(unit, *aid, sym),
-        OsrCond::Not(c) => cond_writes_sym(unit, c, sym),
-        OsrCond::And(a, b) | OsrCond::Or(a, b) => {
-            cond_writes_sym(unit, a, sym) || cond_writes_sym(unit, b, sym)
-        }
-        OsrCond::IntCmp { lhs, rhs, .. } => {
-            int_expr_writes_sym(unit, lhs, sym) || int_expr_writes_sym(unit, rhs, sym)
-        }
-        OsrCond::BytesNonEmpty(e)
-        | OsrCond::BytesEmpty(e)
-        | OsrCond::PatternMatch { src: e, .. } => bytes_expr_writes_sym(unit, e, sym),
-        OsrCond::BytesEq { lhs, rhs, .. } => {
-            bytes_expr_writes_sym(unit, lhs, sym) || bytes_expr_writes_sym(unit, rhs, sym)
-        }
-    }
-}
-
-fn int_expr_writes_sym(unit: &HirUnit, expr: &OsrIntExpr, sym: Symbol) -> bool {
-    match expr {
-        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
-        OsrIntExpr::Arith(aid) => arith_writes_sym(unit, *aid, sym),
-        OsrIntExpr::BytesLen(b) => bytes_expr_writes_sym(unit, b, sym),
-    }
-}
-
-fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Symbol) -> bool {
-    match expr {
-        OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
-        OsrBytesExpr::ArrayGet { index, .. } => int_expr_writes_sym(unit, index, sym),
-        OsrBytesExpr::AssocGet { key, .. } => bytes_expr_writes_sym(unit, key, sym),
-    }
-}
-
-fn arith_writes_sym(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
-    match unit.arith(id).map(|(e, _)| e) {
-        Some(ArithExpr::Assign {
-            target,
-            index,
-            value,
-            ..
-        }) => {
-            *target == sym
-                || index.is_some_and(|i| arith_writes_sym(unit, i, sym))
-                || arith_writes_sym(unit, *value, sym)
-        }
-        Some(
-            ArithExpr::PreInc { var, index }
-            | ArithExpr::PreDec { var, index }
-            | ArithExpr::PostInc { var, index }
-            | ArithExpr::PostDec { var, index },
-        ) => *var == sym || index.is_some_and(|i| arith_writes_sym(unit, i, sym)),
-        Some(ArithExpr::Unary { expr, .. } | ArithExpr::Format { expr, .. }) => {
-            arith_writes_sym(unit, *expr, sym)
-        }
-        Some(ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs }) => {
-            arith_writes_sym(unit, *lhs, sym) || arith_writes_sym(unit, *rhs, sym)
-        }
-        Some(ArithExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        }) => {
-            arith_writes_sym(unit, *cond, sym)
-                || arith_writes_sym(unit, *then_expr, sym)
-                || arith_writes_sym(unit, *else_expr, sym)
-        }
-        _ => false,
-    }
 }

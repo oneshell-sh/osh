@@ -401,7 +401,7 @@ fn bessel_j1(x: f64) -> f64 {
     sum
 }
 
-/// Formats a float in default Zsh `$(( ... ))` style (`Inf`, `-Inf`, `NaN`, trailing `.` for whole numbers).
+/// Formats a float in default Zsh `$(( ... ))` style (`%.17g`, `Inf`, `-Inf`, `NaN`, trailing `.` for whole numbers).
 pub(crate) fn format_zsh_arith_float(f: f64, sep_group: u8) -> SmallBytes {
     if f.is_nan() {
         return SmallBytes::from_slice(b"NaN");
@@ -413,15 +413,72 @@ pub(crate) fn format_zsh_arith_float(f: f64, sep_group: u8) -> SmallBytes {
             b"Inf"
         });
     }
-    let raw = if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{}.", f as i64)
-    } else {
-        format!("{f}")
-    };
+    let raw = format_float_17g(f);
     if sep_group == 0 {
         return SmallBytes::from(raw);
     }
     SmallBytes::from(insert_float_underscores(&raw, sep_group as usize))
+}
+
+fn format_float_17g(f: f64) -> String {
+    let neg = f.is_sign_negative();
+    let mag = f.abs();
+    if mag == 0.0 {
+        return if neg { "-0.".into() } else { "0.".into() };
+    }
+    let sci = format!("{mag:.16e}");
+    let (mant, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits: String = mant
+        .bytes()
+        .filter(|&b| b != b'.')
+        .map(char::from)
+        .collect();
+    let trimmed = digits.trim_end_matches('0');
+    let mut out = String::with_capacity(26);
+    if neg {
+        out.push('-');
+    }
+    if (-4..17).contains(&exp) {
+        if exp < 0 {
+            out.push_str("0.");
+            for _ in 0..(-exp - 1) {
+                out.push('0');
+            }
+            out.push_str(trimmed);
+        } else {
+            let int_len = (exp + 1) as usize;
+            if int_len >= trimmed.len() {
+                out.push_str(trimmed);
+                for _ in 0..(int_len - trimmed.len()) {
+                    out.push('0');
+                }
+                out.push('.');
+            } else {
+                out.push_str(&trimmed[..int_len]);
+                out.push('.');
+                out.push_str(&trimmed[int_len..]);
+            }
+        }
+    } else {
+        out.push_str(&trimmed[..1]);
+        if trimmed.len() > 1 {
+            out.push('.');
+            out.push_str(&trimmed[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        } else {
+            out.push('-');
+        }
+        let abs_exp = exp.unsigned_abs();
+        if abs_exp < 10 {
+            out.push('0');
+        }
+        out.push_str(&abs_exp.to_string());
+    }
+    out
 }
 
 /// Formats an integer with optional radix base, `[##]` prefix stripping, `C_BASES`, and `_` grouping.

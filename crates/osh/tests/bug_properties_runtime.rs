@@ -698,7 +698,6 @@ proptest! {
 // ===========================================================================
 
 #[test]
-#[ignore = "KNOWN_GAP: (( sc = 9 )) mutates ${(t)sc} from scalar to integer in Tier-1 and Tier-2"]
 fn known_gap_arith_assign_preserves_scalar_type() {
     let script = "typeset sc='042'; (( sc = 9 )); print -r -- \"$sc|${(t)sc}\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);
@@ -707,7 +706,6 @@ fn known_gap_arith_assign_preserves_scalar_type() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: $(( rand48(s) )) formats float with shortest Display instead of zsh %.17g"]
 fn known_gap_float_17g_formatting() {
     let script = "zmodload zsh/mathfunc; s=aa0a0aaaaaaa; print -r -- \"$(( rand48(s) ))|$s\"";
     let (z_out, _, z_rc) = run_shell_args(ZSH_BIN, &["-fc", script]);

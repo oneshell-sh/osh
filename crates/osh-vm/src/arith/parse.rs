@@ -473,11 +473,12 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(coerced);
     }
 
-    let existing_flags = ctx
-        .state
-        .scopes
-        .try_get(target, mode)?
-        .map_or(VarFlags::empty(), |s| s.flags);
+    let existing = ctx.state.scopes.try_get(target, mode)?;
+    let existing_flags = existing.map_or(VarFlags::empty(), |s| s.flags);
+    let existing_is_scalar = existing.is_some_and(|s| {
+        !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
+            && matches!(s.value, Some(Value::Scalar(_)))
+    });
     let final_val = if existing_flags.contains(VarFlags::FLOAT) {
         ArithVal::Float(val.to_float())
     } else if existing_flags.contains(VarFlags::INTEGER) {
@@ -485,8 +486,9 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         val
     };
-    let store_val = if existing_flags.is_empty()
-        && ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS)
+    let store_val = if existing_is_scalar
+        || (existing_flags.is_empty()
+            && ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS))
     {
         Value::Scalar(final_val.to_small_bytes())
     } else {

@@ -312,7 +312,14 @@ pub(super) fn writeback_osr_outputs(
     for var in &layout.int_vars {
         if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
             let val = local_slots[var.slot.index()] as i64;
-            let value = if var.written_as_scalar && !var.written_as_arith {
+            let keep_scalar = state
+                .scopes
+                .get(var.sym, policy.scope_mode)
+                .is_some_and(|s| {
+                    !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
+                        && matches!(s.value, Some(Value::Scalar(_)))
+                });
+            let value = if (var.written_as_scalar && !var.written_as_arith) || keep_scalar {
                 Value::Scalar(SmallBytes::from(val.to_string()))
             } else {
                 Value::Integer(val)
