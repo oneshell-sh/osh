@@ -1,24 +1,51 @@
-//! Safe OSR runtime bridge and `extern "C"` leaf helper trampoline for `osh-jit-forge`.
+//! Safe OSR runtime bridge and `extern "C"` leaf helper registration for `osh-jit-forge`.
 //!
 //! Keeps all raw-pointer dereferences inside this audited crate so `osh-vm` remains
 //! `#![forbid(unsafe_code)]`.
 
+mod helpers;
+#[cfg(test)]
+mod tests;
+
 use std::ffi::c_void;
+use std::fmt;
 use std::ptr;
 
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
+use rustc_hash::FxHashMap;
 
 use crate::abi::{
-    CompiledJitEntry, JitExecCtx, JitExitCode, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
-    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    CompiledJitEntry, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_GET_SYMBOL,
+    RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_PATTERN_MATCH_SYMBOL,
+    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+};
+use crate::osr_rt::helpers::{
+    osh_rt_array_get, osh_rt_assoc_get, osh_rt_assoc_set, osh_rt_bytes_copy, osh_rt_bytes_eq,
+    osh_rt_pattern_match, osh_rt_trim_fast, osh_rt_trim_lit_prefix, osh_rt_trim_lit_suffix,
 };
 
-/// Stack-allocated capacity for OSR byte-slice slots and pattern descriptors.
-const INLINE_SLICE_CAP: usize = 32;
-const INLINE_TOGGLE_CAP: usize = 16;
+/// Number of scratch slots reserved for transient `ArrayGet` / `AssocGet` expression results.
+const SCRATCH_CAP: usize = 32;
 
-/// Outcome returned by [`invoke_osr`] after a native Forge OSR entry exits or deoptimizes.
+/// Number of ping-pong slots allocated per written byte-string variable for `BytesCopy`.
+pub(super) const VAR_POOL_WIDTH: usize = 3;
+
+/// Shift count for indexing 16-byte [`FastSlice`] entries (`index << 4`).
+pub(crate) const FAST_SLICE_SHIFT: i64 = 4;
+
+/// Byte offset of `FastSlice::len` (`u32`) inside a 16-byte [`FastSlice`].
+pub(crate) const FAST_SLICE_LEN_OFFSET: i32 = std::mem::offset_of!(FastSlice, len) as i32;
+
+/// Byte offset of `OsrBridge::slices_ptr` inside `OsrBridge` (pointed to by `JitExecCtx::state_ptr`).
+pub(crate) const OSR_BRIDGE_SLICES_PTR_OFFSET: i32 =
+    std::mem::offset_of!(OsrBridge<'static>, slices_ptr) as i32;
+
+const _: () = assert!(std::mem::size_of::<FastSlice>() == 16);
+const _: () = assert!(FAST_SLICE_LEN_OFFSET == 8);
+const _: () = assert!(OSR_BRIDGE_SLICES_PTR_OFFSET == 0);
+
+/// Outcome returned by [`invoke_osr`] and [`invoke_osr_ext`] after a native Forge OSR entry exits.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct OsrOutcome {
     pub exit: JitExitCode,
@@ -26,10 +53,7 @@ pub struct OsrOutcome {
     pub last_status: i32,
 }
 
-/// Specialized fast-path trim pattern paired with ping-pong output byte slots.
-///
-/// Alternating between `slot_a` and `slot_b` keeps the previous iteration's committed
-/// [`SmallBytes`] untouched if a later instruction in the current iteration deoptimizes.
+/// Precompiled pattern descriptor paired with ping-pong output slots for `TrimFast`.
 #[derive(Clone, Debug)]
 pub struct OsrPatternSlot {
     pub pattern: CompiledPattern,
@@ -37,41 +61,83 @@ pub struct OsrPatternSlot {
     pub slot_b: usize,
 }
 
-/// Zero-copy, `Copy`-only subslice view pinned into an immutable initial `bytes_slots[origin]`
-/// entry for the duration of one [`invoke_osr`] call.
+/// Host callback used to evaluate full shell glob patterns (e.g. via `osh-pattern`).
+pub type OsrGlobMatcher<'a> = &'a dyn Fn(usize, &[u8]) -> bool;
+
+/// Safe execution environment passed to [`invoke_osr_ext`] by the Tier-1 VM.
+pub struct OsrRuntimeEnv<'a> {
+    pub local_slots: &'a mut [u64],
+    pub literals: &'a [SmallBytes],
+    pub bytes_vars: &'a mut [SmallBytes],
+    pub bytes_var_local_slots: &'a [u16],
+    pub patterns: &'a [OsrPatternSlot],
+    pub glob_matcher: Option<OsrGlobMatcher<'a>>,
+    pub nocase: bool,
+    pub strip_nuls: bool,
+    pub arrays: &'a [&'a [SmallBytes]],
+    pub assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
+    pub pending_signals_ptr: *const u64,
+    pub scope_epoch_ptr: *const u64,
+}
+
+impl fmt::Debug for OsrRuntimeEnv<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsrRuntimeEnv")
+            .field("local_slots_len", &self.local_slots.len())
+            .field("literals_len", &self.literals.len())
+            .field("bytes_vars_len", &self.bytes_vars.len())
+            .field("patterns_len", &self.patterns.len())
+            .field("arrays_len", &self.arrays.len())
+            .field("assoc_maps_len", &self.assoc_maps.len())
+            .field("nocase", &self.nocase)
+            .field("strip_nuls", &self.strip_nuls)
+            .finish()
+    }
+}
+
+/// 16-byte C-ABI byte-slice view indexed directly by native code (`BytesLen`) and helpers.
 #[derive(Copy, Clone)]
 #[repr(C)]
-struct FastSlice {
-    ptr: *const u8,
-    len: u32,
-    origin: u32,
+pub(crate) struct FastSlice {
+    pub(super) ptr: *const u8,
+    pub(super) len: u32,
+    pub(super) _pad: u32,
 }
 
 impl FastSlice {
     const EMPTY: Self = Self {
         ptr: ptr::null(),
         len: 0,
-        origin: u32::MAX,
+        _pad: 0,
     };
 
     #[inline]
-    unsafe fn as_bytes(&self) -> &[u8] {
+    pub(super) unsafe fn as_bytes(&self) -> &[u8] {
         if self.len == 0 {
             &[]
         } else {
-            // SAFETY: Caller guarantees `ptr..ptr+len` borrows a live pinned `bytes_slots[origin]`.
+            // SAFETY: Caller guarantees `ptr..ptr+len` borrows a live pinned backing slice.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
         }
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum SliceOrigin {
+    Empty,
+    Literal(u32),
+    InitVar(u32),
+    Array { arr_idx: u32, elem_idx: u32 },
+    Owned,
+}
+
 #[derive(Copy, Clone)]
-struct FastPatEntry {
-    lit_ptr: *const u8,
-    lit_len: usize,
-    slot_a: usize,
-    slot_b: usize,
-    toggle: u8,
+pub(super) struct FastPatEntry {
+    pub(super) lit_ptr: *const u8,
+    pub(super) lit_len: usize,
+    pub(super) slot_a: usize,
+    pub(super) slot_b: usize,
+    pub(super) toggle: u8,
 }
 
 impl FastPatEntry {
@@ -85,15 +151,126 @@ impl FastPatEntry {
 }
 
 #[repr(C)]
-struct OsrTrimBridge<'a> {
-    slices_ptr: *mut FastSlice,
-    slices_len: usize,
-    fast_pats_ptr: *mut FastPatEntry,
-    fast_pats_len: usize,
-    patterns: &'a [OsrPatternSlot],
+pub(super) struct OsrBridge<'a> {
+    pub(super) slices_ptr: *mut FastSlice,
+    pub(super) slices_len: usize,
+    pub(super) fast_pats_ptr: *mut FastPatEntry,
+    pub(super) fast_pats_len: usize,
+    pub(super) patterns: &'a [OsrPatternSlot],
+    pub(super) glob_matcher: Option<OsrGlobMatcher<'a>>,
+    pub(super) nocase: bool,
+    pub(super) strip_nuls: bool,
+    pub(super) literals: &'a [SmallBytes],
+    pub(super) init_bytes: &'a [SmallBytes],
+    pub(super) arrays: &'a [&'a [SmallBytes]],
+    pub(super) assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
+    pub(super) origins: &'a mut [SliceOrigin],
+    pub(super) owned_slots: &'a mut [SmallBytes],
+    pub(super) slot_to_pool_base: &'a [u32],
+    pub(super) scratch_base: usize,
+    pub(super) scratch_cap: usize,
+    pub(super) scratch_cursor: usize,
+    pub(super) empty_slot_idx: usize,
 }
 
-/// Returns the default [`RuntimeHelpers`] table with the built-in OSR trim leaf helpers.
+impl OsrBridge<'_> {
+    #[inline]
+    pub(super) fn write_owned(&mut self, dst_idx: usize, val: SmallBytes) {
+        self.owned_slots[dst_idx] = val;
+        let b = self.owned_slots[dst_idx].as_bytes();
+        let len = u32::try_from(b.len()).expect("OSR byte slice exceeds u32::MAX");
+        // SAFETY: `dst_idx < self.slices_len` is upheld by all callers; `owned_slots` is
+        // fixed-length and never reallocated during `entry.invoke`, so `b.as_ptr()` stays pinned.
+        unsafe {
+            *self.slices_ptr.add(dst_idx) = FastSlice {
+                ptr: b.as_ptr(),
+                len,
+                _pad: 0,
+            };
+        }
+        self.origins[dst_idx] = SliceOrigin::Owned;
+    }
+
+    #[inline]
+    pub(super) fn write_trimmed(
+        &mut self,
+        dst_idx: usize,
+        src_idx: usize,
+        start: usize,
+        new_len: usize,
+    ) {
+        if new_len == 0 {
+            // SAFETY: `dst_idx < self.slices_len`.
+            unsafe {
+                *self.slices_ptr.add(dst_idx) = FastSlice::EMPTY;
+            }
+            self.origins[dst_idx] = SliceOrigin::Empty;
+            return;
+        }
+        if self.origins[src_idx] == SliceOrigin::Owned {
+            let sliced = self.owned_slots[src_idx].slice(start..start + new_len);
+            self.write_owned(dst_idx, sliced);
+            return;
+        }
+        // SAFETY: `src_idx` and `dst_idx` are in bounds and `start + new_len <= src.len`.
+        unsafe {
+            let src = *self.slices_ptr.add(src_idx);
+            *self.slices_ptr.add(dst_idx) = FastSlice {
+                ptr: src.ptr.add(start),
+                len: new_len as u32,
+                _pad: 0,
+            };
+        }
+        self.origins[dst_idx] = self.origins[src_idx];
+    }
+
+    #[inline]
+    pub(super) fn alloc_scratch_slot(&mut self) -> usize {
+        let idx = self.scratch_base + self.scratch_cursor;
+        self.scratch_cursor += 1;
+        if self.scratch_cursor >= self.scratch_cap {
+            self.scratch_cursor = 0;
+        }
+        idx
+    }
+
+    pub(super) fn materialize_slice(&self, idx: usize) -> SmallBytes {
+        if idx >= self.slices_len {
+            return SmallBytes::empty();
+        }
+        // SAFETY: `idx < self.slices_len` verified above.
+        let fs = unsafe { *self.slices_ptr.add(idx) };
+        if fs.len == 0 {
+            return SmallBytes::empty();
+        }
+        match self.origins[idx] {
+            SliceOrigin::Empty => SmallBytes::empty(),
+            SliceOrigin::Owned => self.owned_slots[idx].clone(),
+            SliceOrigin::Literal(li) => slice_from_origin(&self.literals[li as usize], fs),
+            SliceOrigin::InitVar(vi) => slice_from_origin(&self.init_bytes[vi as usize], fs),
+            SliceOrigin::Array { arr_idx, elem_idx } => {
+                slice_from_origin(&self.arrays[arr_idx as usize][elem_idx as usize], fs)
+            }
+        }
+    }
+}
+
+fn slice_from_origin(orig: &SmallBytes, fs: FastSlice) -> SmallBytes {
+    if fs.len == 0 {
+        return SmallBytes::empty();
+    }
+    let orig_bytes = orig.as_bytes();
+    let base_ptr = orig_bytes.as_ptr() as usize;
+    let start = (fs.ptr as usize).saturating_sub(base_ptr);
+    let end = start + fs.len as usize;
+    if start == 0 && end == orig_bytes.len() {
+        orig.clone()
+    } else {
+        orig.slice(start..end)
+    }
+}
+
+/// Returns the default [`RuntimeHelpers`] table with all built-in OSR runtime helpers.
 #[must_use]
 pub fn default_runtime_helpers() -> RuntimeHelpers {
     RuntimeHelpers::new()
@@ -106,6 +283,12 @@ pub fn default_runtime_helpers() -> RuntimeHelpers {
             RT_TRIM_LIT_SUFFIX_SYMBOL,
             osh_rt_trim_lit_suffix as *const (),
         )
+        .register(RT_BYTES_EQ_SYMBOL, osh_rt_bytes_eq as *const ())
+        .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
+        .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
+        .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
+        .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
+        .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
 }
 
 /// Returns `true` when `pat` is a specialized fast-path pattern supported by `osh_rt_trim_fast`.
@@ -115,10 +298,135 @@ pub const fn is_fast_trim_pattern(pat: &CompiledPattern) -> bool {
     !matches!(pat, CompiledPattern::Glob(_))
 }
 
-/// Invokes a compiled Forge OSR entry against safe Rust slot arrays and precompiled patterns.
-///
-/// `pending_signals_ptr` and `scope_epoch_ptr` are raw read-only pointers obtained from
-/// `osh_sys::OsWorld::pending_signals_ptr` and `osh_state::ScopeStack::scope_epoch_ptr`.
+/// Invokes a compiled Forge OSR entry against the full safe [`OsrRuntimeEnv`] (literals,
+/// byte variables, precompiled patterns, read-only dense arrays, and mutable associative arrays).
+pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>) -> OsrOutcome {
+    let lit_len = env.literals.len();
+    let var_len = env.bytes_vars.len();
+    let pat_len = env.patterns.len();
+
+    let pat_base = lit_len + var_len;
+    let pool_base = pat_base + pat_len * 2;
+    let scratch_base = pool_base + var_len * VAR_POOL_WIDTH;
+    let empty_slot_idx = scratch_base + SCRATCH_CAP;
+    let total_slices = empty_slot_idx + 1;
+
+    let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
+    let mut origins = vec![SliceOrigin::Empty; total_slices];
+    let mut owned_slots = vec![SmallBytes::empty(); total_slices];
+
+    for (i, sb) in env.literals.iter().enumerate() {
+        let b = sb.as_bytes();
+        fast_slices[i] = FastSlice {
+            ptr: b.as_ptr(),
+            len: u32::try_from(b.len()).expect("OSR literal exceeds u32::MAX"),
+            _pad: 0,
+        };
+        origins[i] = SliceOrigin::Literal(i as u32);
+    }
+
+    for (v, sb) in env.bytes_vars.iter().enumerate() {
+        let slot_idx = lit_len + v;
+        let b = sb.as_bytes();
+        fast_slices[slot_idx] = FastSlice {
+            ptr: b.as_ptr(),
+            len: u32::try_from(b.len()).expect("OSR byte variable exceeds u32::MAX"),
+            _pad: 0,
+        };
+        origins[slot_idx] = SliceOrigin::InitVar(v as u32);
+    }
+
+    let mut fast_pats = vec![FastPatEntry::EMPTY; pat_len];
+    for (idx, (dst, pat)) in fast_pats.iter_mut().zip(env.patterns.iter()).enumerate() {
+        let slot_a = pat_base + idx * 2;
+        let slot_b = slot_a + 1;
+        let (lit_ptr, lit_len) = match &pat.pattern {
+            CompiledPattern::Literal(lit) => {
+                let b = lit.as_bytes();
+                (b.as_ptr(), b.len())
+            }
+            _ => (ptr::null(), 0),
+        };
+        *dst = FastPatEntry {
+            lit_ptr,
+            lit_len,
+            slot_a,
+            slot_b,
+            toggle: 0,
+        };
+    }
+
+    let mut slot_to_pool_base = vec![u32::MAX; env.local_slots.len()];
+    for (v, &lslot) in env.bytes_var_local_slots.iter().enumerate() {
+        let idx = lslot as usize;
+        if idx < slot_to_pool_base.len() {
+            slot_to_pool_base[idx] = (pool_base + v * VAR_POOL_WIDTH) as u32;
+        }
+    }
+
+    let exit;
+    let deopt_id;
+    let last_status;
+    let materialized: Vec<SmallBytes>;
+    {
+        let init_bytes: &[SmallBytes] = env.bytes_vars;
+        let mut bridge = OsrBridge {
+            slices_ptr: fast_slices.as_mut_ptr(),
+            slices_len: total_slices,
+            fast_pats_ptr: fast_pats.as_mut_ptr(),
+            fast_pats_len: pat_len,
+            patterns: env.patterns,
+            glob_matcher: env.glob_matcher,
+            nocase: env.nocase,
+            strip_nuls: env.strip_nuls,
+            literals: env.literals,
+            init_bytes,
+            arrays: env.arrays,
+            assoc_maps: env.assoc_maps,
+            origins: &mut origins,
+            owned_slots: &mut owned_slots,
+            slot_to_pool_base: &slot_to_pool_base,
+            scratch_base,
+            scratch_cap: SCRATCH_CAP,
+            scratch_cursor: 0,
+            empty_slot_idx,
+        };
+
+        let mut ctx = JitExecCtx {
+            state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
+            world_ptr: ptr::null_mut(),
+            pending_signals_ptr: env.pending_signals_ptr,
+            scope_epoch_ptr: env.scope_epoch_ptr,
+            local_slots_ptr: env.local_slots.as_mut_ptr(),
+            deopt_id: 0,
+            last_status: 0,
+        };
+
+        exit = entry.invoke(&mut ctx);
+        deopt_id = ctx.deopt_id;
+        last_status = ctx.last_status;
+
+        materialized = (0..var_len)
+            .map(|v| {
+                let lslot = env.bytes_var_local_slots[v] as usize;
+                let handle = env.local_slots[lslot] as usize;
+                bridge.materialize_slice(handle)
+            })
+            .collect();
+    }
+
+    for (v, sb) in materialized.into_iter().enumerate() {
+        env.bytes_vars[v] = sb;
+    }
+
+    OsrOutcome {
+        exit,
+        deopt_id,
+        last_status,
+    }
+}
+
+/// Legacy OSR entry wrapper over flat `bytes_slots` + `patterns` slices.
 pub fn invoke_osr(
     entry: &dyn CompiledJitEntry,
     local_slots: &mut [u64],
@@ -128,39 +436,33 @@ pub fn invoke_osr(
     scope_epoch_ptr: *const u64,
 ) -> OsrOutcome {
     let bytes_len = bytes_slots.len();
-    let mut inline_slices = [FastSlice::EMPTY; INLINE_SLICE_CAP];
-    let mut heap_slices = Vec::new();
-    let fast_slices: &mut [FastSlice] = if bytes_len <= INLINE_SLICE_CAP {
-        &mut inline_slices[..bytes_len]
-    } else {
-        heap_slices.resize(bytes_len, FastSlice::EMPTY);
-        &mut heap_slices
-    };
-    for (idx, (dst, sb)) in fast_slices.iter_mut().zip(bytes_slots.iter()).enumerate() {
+    let total_slices = bytes_len + SCRATCH_CAP + 1;
+    let empty_slot_idx = bytes_len + SCRATCH_CAP;
+
+    let mut fast_slices = vec![FastSlice::EMPTY; total_slices];
+    let mut origins = vec![SliceOrigin::Empty; total_slices];
+    let mut owned_slots = vec![SmallBytes::empty(); total_slices];
+
+    for (idx, sb) in bytes_slots.iter().enumerate() {
         let b = sb.as_bytes();
-        *dst = FastSlice {
+        fast_slices[idx] = FastSlice {
             ptr: b.as_ptr(),
             len: u32::try_from(b.len()).expect("OSR byte slice exceeds u32::MAX"),
-            origin: u32::try_from(idx).expect("OSR slot index exceeds u32::MAX"),
+            _pad: 0,
         };
+        origins[idx] = SliceOrigin::InitVar(idx as u32);
     }
 
-    let mut inline_pats = [FastPatEntry::EMPTY; INLINE_TOGGLE_CAP];
-    let mut heap_pats = Vec::new();
-    let fast_pats: &mut [FastPatEntry] = if patterns.len() <= INLINE_TOGGLE_CAP {
-        &mut inline_pats[..patterns.len()]
-    } else {
-        heap_pats.resize(patterns.len(), FastPatEntry::EMPTY);
-        &mut heap_pats
-    };
+    let mut fast_pats = vec![FastPatEntry::EMPTY; patterns.len()];
     for (dst, pat) in fast_pats.iter_mut().zip(patterns.iter()) {
         assert!(
             pat.slot_a < bytes_len && pat.slot_b < bytes_len,
             "OSR pattern ping-pong slot out of bounds"
         );
-        // Mark ping-pong slots as unwritten until a trim writes into them.
         fast_slices[pat.slot_a] = FastSlice::EMPTY;
         fast_slices[pat.slot_b] = FastSlice::EMPTY;
+        origins[pat.slot_a] = SliceOrigin::Empty;
+        origins[pat.slot_b] = SliceOrigin::Empty;
         let (lit_ptr, lit_len) = match &pat.pattern {
             CompiledPattern::Literal(lit) => {
                 let b = lit.as_bytes();
@@ -177,476 +479,65 @@ pub fn invoke_osr(
         };
     }
 
-    let mut bridge = OsrTrimBridge {
-        slices_ptr: fast_slices.as_mut_ptr(),
-        slices_len: bytes_len,
-        fast_pats_ptr: fast_pats.as_mut_ptr(),
-        fast_pats_len: fast_pats.len(),
-        patterns,
-    };
+    let exit;
+    let deopt_id;
+    let last_status;
+    let mut materialized: Vec<(usize, SmallBytes)> = Vec::with_capacity(patterns.len() * 2);
+    {
+        let init_bytes: &[SmallBytes] = bytes_slots;
+        let mut empty_assocs: [Box<FxHashMap<SmallBytes, SmallBytes>>; 0] = [];
+        let mut bridge = OsrBridge {
+            slices_ptr: fast_slices.as_mut_ptr(),
+            slices_len: total_slices,
+            fast_pats_ptr: fast_pats.as_mut_ptr(),
+            fast_pats_len: fast_pats.len(),
+            patterns,
+            glob_matcher: None,
+            nocase: false,
+            strip_nuls: false,
+            literals: &[],
+            init_bytes,
+            arrays: &[],
+            assoc_maps: &mut empty_assocs,
+            origins: &mut origins,
+            owned_slots: &mut owned_slots,
+            slot_to_pool_base: &[],
+            scratch_base: bytes_len,
+            scratch_cap: SCRATCH_CAP,
+            scratch_cursor: 0,
+            empty_slot_idx,
+        };
 
-    let mut ctx = JitExecCtx {
-        state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
-        world_ptr: ptr::null_mut(),
-        pending_signals_ptr,
-        scope_epoch_ptr,
-        local_slots_ptr: local_slots.as_mut_ptr(),
-        deopt_id: 0,
-        last_status: 0,
-    };
+        let mut ctx = JitExecCtx {
+            state_ptr: ptr::from_mut(&mut bridge).cast::<c_void>(),
+            world_ptr: ptr::null_mut(),
+            pending_signals_ptr,
+            scope_epoch_ptr,
+            local_slots_ptr: local_slots.as_mut_ptr(),
+            deopt_id: 0,
+            last_status: 0,
+        };
 
-    // During `entry.invoke`, `bytes_slots` is never mutated so every `FastSlice` pointer
-    // into `bytes_slots[origin]` remains valid and pinned until materialization below.
-    let exit = entry.invoke(&mut ctx);
+        exit = entry.invoke(&mut ctx);
+        deopt_id = ctx.deopt_id;
+        last_status = ctx.last_status;
 
-    // Materialize written ping-pong `FastSlice`s back into `bytes_slots` ONCE on exit,
-    // preserving zero-copy `Arc` backing (`shares_backing`) for heap-backed `SmallBytes`.
-    if !patterns.is_empty() {
-        let mut materialized: Vec<(usize, SmallBytes)> = Vec::with_capacity(patterns.len() * 2);
         for pat in patterns {
             for slot_idx in [pat.slot_a, pat.slot_b] {
-                let fs = fast_slices[slot_idx];
-                if fs.origin == u32::MAX {
-                    continue;
+                if bridge.origins[slot_idx] != SliceOrigin::Empty {
+                    materialized.push((slot_idx, bridge.materialize_slice(slot_idx)));
                 }
-                let sb = if fs.len == 0 {
-                    SmallBytes::empty()
-                } else {
-                    let orig = &bytes_slots[fs.origin as usize];
-                    let base_ptr = orig.as_bytes().as_ptr() as usize;
-                    let start = (fs.ptr as usize).saturating_sub(base_ptr);
-                    orig.slice(start..start + fs.len as usize)
-                };
-                materialized.push((slot_idx, sb));
             }
         }
-        for (slot_idx, sb) in materialized {
-            bytes_slots[slot_idx] = sb;
-        }
+    }
+
+    for (slot_idx, sb) in materialized {
+        bytes_slots[slot_idx] = sb;
     }
 
     OsrOutcome {
         exit,
-        deopt_id: ctx.deopt_id,
-        last_status: ctx.last_status,
-    }
-}
-
-extern "C" fn osh_rt_trim_lit_prefix(ctx_ptr: *mut JitExecCtx, src_val: i64, pat_idx: i64) -> i64 {
-    // SAFETY: `invoke_osr` passes a valid `JitExecCtx` whose `state_ptr` uniquely borrows
-    // `OsrTrimBridge` for the full JIT invocation.
-    let bridge = unsafe {
-        let ctx = &*ctx_ptr;
-        &mut *ctx.state_ptr.cast::<OsrTrimBridge<'_>>()
-    };
-    let src_idx = src_val as usize;
-    let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
-        return src_val;
-    }
-    // SAFETY: Bounds checked above; `fast_pats` and `fast_slices` are disjoint allocations.
-    let (fp, src) = unsafe {
-        (
-            &mut *bridge.fast_pats_ptr.add(pidx),
-            *bridge.slices_ptr.add(src_idx),
-        )
-    };
-    let lit_len = fp.lit_len;
-    if (src.len as usize) < lit_len {
-        return src_val;
-    }
-    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]` and `lit_ptr` borrows
-    // the live `CompiledPattern::Literal` inside `patterns`.
-    let matched = unsafe {
-        let src_bytes = src.as_bytes();
-        let lit = std::slice::from_raw_parts(fp.lit_ptr, lit_len);
-        &src_bytes[..lit_len] == lit
-    };
-    if !matched {
-        return src_val;
-    }
-    let use_b = fp.toggle != 0;
-    fp.toggle = u8::from(!use_b);
-    let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
-    let new_len = src.len - lit_len as u32;
-    // SAFETY: `lit_len <= src.len` and `invoke_osr` asserted `slot_a`/`slot_b < slices_len`.
-    unsafe {
-        let new_ptr = if new_len == 0 {
-            src.ptr
-        } else {
-            src.ptr.add(lit_len)
-        };
-        *bridge.slices_ptr.add(dst_idx) = FastSlice {
-            ptr: new_ptr,
-            len: new_len,
-            origin: src.origin,
-        };
-    }
-    dst_idx as i64
-}
-
-extern "C" fn osh_rt_trim_lit_suffix(ctx_ptr: *mut JitExecCtx, src_val: i64, pat_idx: i64) -> i64 {
-    // SAFETY: `invoke_osr` passes a valid `JitExecCtx` whose `state_ptr` uniquely borrows
-    // `OsrTrimBridge` for the full JIT invocation.
-    let bridge = unsafe {
-        let ctx = &*ctx_ptr;
-        &mut *ctx.state_ptr.cast::<OsrTrimBridge<'_>>()
-    };
-    let src_idx = src_val as usize;
-    let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
-        return src_val;
-    }
-    // SAFETY: Bounds checked above; `fast_pats` and `fast_slices` are disjoint allocations.
-    let (fp, src) = unsafe {
-        (
-            &mut *bridge.fast_pats_ptr.add(pidx),
-            *bridge.slices_ptr.add(src_idx),
-        )
-    };
-    let lit_len = fp.lit_len;
-    if (src.len as usize) < lit_len {
-        return src_val;
-    }
-    let keep_len = (src.len as usize) - lit_len;
-    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]` and `lit_ptr` borrows
-    // the live `CompiledPattern::Literal` inside `patterns`.
-    let matched = unsafe {
-        let src_bytes = src.as_bytes();
-        let lit = std::slice::from_raw_parts(fp.lit_ptr, lit_len);
-        &src_bytes[keep_len..] == lit
-    };
-    if !matched {
-        return src_val;
-    }
-    let use_b = fp.toggle != 0;
-    fp.toggle = u8::from(!use_b);
-    let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
-    // SAFETY: `invoke_osr` asserted `slot_a`/`slot_b < slices_len`.
-    unsafe {
-        *bridge.slices_ptr.add(dst_idx) = FastSlice {
-            ptr: src.ptr,
-            len: keep_len as u32,
-            origin: src.origin,
-        };
-    }
-    dst_idx as i64
-}
-
-extern "C" fn osh_rt_trim_fast(
-    ctx_ptr: *mut JitExecCtx,
-    src_val: i64,
-    pat_idx: i64,
-    side: i64,
-    longest: i64,
-) -> i64 {
-    // SAFETY: `invoke_osr` supplies a valid `JitExecCtx` whose `state_ptr` points to a
-    // uniquely borrowed `OsrTrimBridge` alive for the entire duration of the JIT call.
-    let bridge = unsafe {
-        let ctx = &*ctx_ptr;
-        &mut *ctx.state_ptr.cast::<OsrTrimBridge<'_>>()
-    };
-
-    let src_idx = src_val as usize;
-    let pidx = pat_idx as usize;
-    if src_idx >= bridge.slices_len || pidx >= bridge.fast_pats_len {
-        return src_val;
-    }
-    let pat_slot = &bridge.patterns[pidx];
-    // SAFETY: `src_idx < slices_len` verified above.
-    let src = unsafe { *bridge.slices_ptr.add(src_idx) };
-    let is_longest = longest != 0;
-    // SAFETY: `src` borrows an immutable pinned `bytes_slots[origin]`.
-    let bytes = unsafe { src.as_bytes() };
-
-    let range = if side == 0 {
-        trim_prefix_range(&pat_slot.pattern, bytes, is_longest)
-    } else {
-        trim_suffix_range(&pat_slot.pattern, bytes, is_longest)
-    };
-    let Some((start, new_len)) = range else {
-        return src_val;
-    };
-
-    // SAFETY: `pidx < fast_pats_len` verified above, `start + new_len <= src.len`, and
-    // `slot_a`/`slot_b < slices_len` asserted in `invoke_osr`.
-    unsafe {
-        let fp = &mut *bridge.fast_pats_ptr.add(pidx);
-        let use_b = fp.toggle != 0;
-        fp.toggle = u8::from(!use_b);
-        let dst_idx = if use_b { fp.slot_b } else { fp.slot_a };
-        let new_ptr = if new_len == 0 {
-            src.ptr
-        } else {
-            src.ptr.add(start)
-        };
-        *bridge.slices_ptr.add(dst_idx) = FastSlice {
-            ptr: new_ptr,
-            len: new_len as u32,
-            origin: src.origin,
-        };
-        dst_idx as i64
-    }
-}
-
-/// Returns `Some((start_offset, new_len))` within `bytes` if prefix trim modifies `bytes`,
-/// or `None` when the pattern does not match (caller reuses `src` handle directly).
-fn trim_prefix_range(pat: &CompiledPattern, bytes: &[u8], longest: bool) -> Option<(usize, usize)> {
-    match pat {
-        CompiledPattern::Literal(lit) => {
-            let l = lit.as_bytes();
-            bytes
-                .starts_with(l)
-                .then_some((l.len(), bytes.len() - l.len()))
-        }
-        CompiledPattern::PrefixWildcard { suffix } => {
-            let suf = suffix.as_bytes();
-            if suf.is_empty() {
-                return longest.then_some((0, 0));
-            }
-            let idx = if longest {
-                rfind_subslice(bytes, suf)?
-            } else {
-                find_subslice(bytes, suf)?
-            };
-            let start = idx + suf.len();
-            Some((start, bytes.len() - start))
-        }
-        CompiledPattern::SuffixWildcard { prefix } => {
-            let pre = prefix.as_bytes();
-            if !bytes.starts_with(pre) {
-                return None;
-            }
-            if longest {
-                Some((0, 0))
-            } else {
-                Some((pre.len(), bytes.len() - pre.len()))
-            }
-        }
-        CompiledPattern::Contains(mid) => {
-            let m = mid.as_bytes();
-            if m.is_empty() {
-                return longest.then_some((0, 0));
-            }
-            let idx = find_subslice(bytes, m)?;
-            if longest {
-                Some((0, 0))
-            } else {
-                let start = idx + m.len();
-                Some((start, bytes.len() - start))
-            }
-        }
-        CompiledPattern::Glob(_) => None,
-    }
-}
-
-/// Returns `Some((0, new_len))` within `bytes` if suffix trim modifies `bytes`,
-/// or `None` when the pattern does not match.
-fn trim_suffix_range(pat: &CompiledPattern, bytes: &[u8], longest: bool) -> Option<(usize, usize)> {
-    match pat {
-        CompiledPattern::Literal(lit) => {
-            let l = lit.as_bytes();
-            bytes.ends_with(l).then_some((0, bytes.len() - l.len()))
-        }
-        CompiledPattern::PrefixWildcard { suffix } => {
-            let suf = suffix.as_bytes();
-            if suf.is_empty() {
-                return longest.then_some((0, 0));
-            }
-            if !bytes.ends_with(suf) {
-                return None;
-            }
-            if longest {
-                Some((0, 0))
-            } else {
-                Some((0, bytes.len() - suf.len()))
-            }
-        }
-        CompiledPattern::SuffixWildcard { prefix } => {
-            let pre = prefix.as_bytes();
-            if pre.is_empty() {
-                return longest.then_some((0, 0));
-            }
-            let idx = if longest {
-                find_subslice(bytes, pre)?
-            } else {
-                rfind_subslice(bytes, pre)?
-            };
-            Some((0, idx))
-        }
-        CompiledPattern::Contains(mid) => {
-            let m = mid.as_bytes();
-            if m.is_empty() {
-                return longest.then_some((0, 0));
-            }
-            let idx = rfind_subslice(bytes, m)?;
-            if longest {
-                Some((0, 0))
-            } else {
-                Some((0, idx))
-            }
-        }
-        CompiledPattern::Glob(_) => None,
-    }
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(haystack.len());
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicU64;
-
-    use osh_core::{DialectId, Interner, SourceId, Span};
-    use osh_mir::{
-        CmpOp, DeoptPoint, LocalSlotMeta, MirBuilder, MirFuncId, MirTy, TrimSide, optimize_mir,
-    };
-
-    use super::*;
-    use crate::{ForgeJitBackend, JitBackend, JitOptTier};
-
-    #[test]
-    fn invoke_osr_runs_specialized_prefix_and_suffix_trims_zero_alloc() {
-        let mut interner = Interner::new();
-        let span = Span::new(SourceId(0), 0, 1);
-        let mut b = MirBuilder::new(Some(interner.intern_str("osr_trim")), DialectId::Zsh);
-
-        let slot_i = b.add_local(LocalSlotMeta {
-            name: interner.intern_str("i"),
-            speculated_ty: MirTy::Int64,
-            escapes_to_dynamic: false,
-        });
-        let slot_s = b.add_local(LocalSlotMeta {
-            name: interner.intern_str("s"),
-            speculated_ty: MirTy::Bytes,
-            escapes_to_dynamic: false,
-        });
-        let slot_a = b.add_local(LocalSlotMeta {
-            name: interner.intern_str("a"),
-            speculated_ty: MirTy::Bytes,
-            escapes_to_dynamic: false,
-        });
-        let slot_b = b.add_local(LocalSlotMeta {
-            name: interner.intern_str("b"),
-            speculated_ty: MirTy::Bytes,
-            escapes_to_dynamic: false,
-        });
-
-        let pat0 = b.add_pattern(CompiledPattern::Glob(SmallBytes::from("foo_")));
-        let pat1 = b.add_pattern(CompiledPattern::Glob(SmallBytes::from("_baz")));
-
-        let entry = b.create_block();
-        let header = b.create_loop_header();
-        let body = b.create_block();
-        let exit = b.create_block();
-
-        let i_p = b.add_block_param(header, MirTy::Int64);
-        let a_p = b.add_block_param(header, MirTy::Bytes);
-        let b_p = b.add_block_param(header, MirTy::Bytes);
-        let out_i = b.add_block_param(exit, MirTy::Int64);
-        let out_a = b.add_block_param(exit, MirTy::Bytes);
-        let out_b = b.add_block_param(exit, MirTy::Bytes);
-        let deopt = b.add_deopt_point(DeoptPoint {
-            tier1_pc: 0,
-            live_mappings: Default::default(),
-        });
-
-        b.switch_to_block(entry);
-        let i0 = b.load_local_int(slot_i, span);
-        let s0 = b.load_local_bytes(slot_s, span);
-        let a0 = b.load_local_bytes(slot_a, span);
-        let b0 = b.load_local_bytes(slot_b, span);
-        let limit = b.const_int(200, span);
-        let one = b.const_int(1, span);
-        b.jump(header, vec![i0, a0, b0]);
-
-        b.switch_to_block(header);
-        b.safepoint(deopt, span);
-        let cond = b.icmp(CmpOp::Lt, i_p, limit, span);
-        b.branch(cond, body, vec![], exit, vec![i_p, a_p, b_p]);
-
-        b.switch_to_block(body);
-        let a1 = b.trim_fast(s0, pat0, TrimSide::Prefix, false, span);
-        let b1 = b.trim_fast(a1, pat1, TrimSide::Suffix, false, span);
-        let i1 = b.iadd(i_p, one, span);
-        b.store_local_int(slot_i, i1, span);
-        b.store_local_bytes(slot_a, a1, span);
-        b.store_local_bytes(slot_b, b1, span);
-        b.jump(header, vec![i1, a1, b1]);
-
-        b.switch_to_block(exit);
-        b.store_local_int(slot_i, out_i, span);
-        b.store_local_bytes(slot_a, out_a, span);
-        b.store_local_bytes(slot_b, out_b, span);
-        let st = b.int_to_status(one, span);
-        b.ret(st);
-
-        let mut mir = b.build_verified().expect("valid MIR");
-        let stats = optimize_mir(&mut mir);
-        assert_eq!(stats.patterns_specialized, 2);
-
-        let patterns: Vec<OsrPatternSlot> = mir
-            .patterns
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                assert!(is_fast_trim_pattern(p));
-                OsrPatternSlot {
-                    pattern: p.clone(),
-                    slot_a: 3 + idx * 2,
-                    slot_b: 3 + idx * 2 + 1,
-                }
-            })
-            .collect();
-
-        let mut backend = ForgeJitBackend::new_with_runtime().expect("host ISA");
-        let compiled = backend
-            .compile_function(MirFuncId(10), &mir, JitOptTier::FastOsr)
-            .expect("compile OSR trim");
-
-        let mut local_slots = [0u64, 0u64, 1u64, 2u64];
-        let mut bytes_slots = vec![
-            SmallBytes::from("foo_middle_payload_longer_than_22_bytes_baz"),
-            SmallBytes::empty(),
-            SmallBytes::empty(),
-            SmallBytes::empty(),
-            SmallBytes::empty(),
-            SmallBytes::empty(),
-            SmallBytes::empty(),
-        ];
-        let pending = AtomicU64::new(0);
-        let epoch = 0u64;
-
-        let outcome = invoke_osr(
-            &*compiled,
-            &mut local_slots,
-            &mut bytes_slots,
-            &patterns,
-            pending.as_ptr(),
-            &raw const epoch,
-        );
-        assert_eq!(outcome.exit, JitExitCode::Completed);
-        assert_eq!(outcome.last_status, 0);
-        assert_eq!(local_slots[0], 200);
-        assert_eq!(
-            bytes_slots[local_slots[2] as usize].as_bytes(),
-            b"middle_payload_longer_than_22_bytes_baz"
-        );
-        assert_eq!(
-            bytes_slots[local_slots[3] as usize].as_bytes(),
-            b"middle_payload_longer_than_22_bytes"
-        );
-        assert!(bytes_slots[0].shares_backing(&bytes_slots[local_slots[3] as usize]));
+        deopt_id,
+        last_status,
     }
 }

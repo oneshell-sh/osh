@@ -1,30 +1,39 @@
 //! Live Tier-2 Forge JIT On-Stack Replacement (OSR) driver for hot loops in [`ShellVm`].
 
 mod analyze;
+mod analyze_expr;
+mod analyze_helpers;
 mod lower;
+mod lower_stmt;
+mod plan;
+mod state_bridge;
 
 use std::sync::Arc;
 
-use osh_core::{ExitStatus, SmallBytes};
-use osh_hir::AssignScope;
+use osh_core::{ArrayBase, ExitStatus, NulPolicy, SmallBytes};
 use osh_jit_forge::{
-    CompiledJitEntry, JitExitCode, JitOptTier, OsrPatternSlot, invoke_osr, is_fast_trim_pattern,
+    CompiledJitEntry, JitExitCode, JitOptTier, OsrGlobMatcher, OsrPatternSlot, OsrRuntimeEnv,
+    invoke_osr_ext, is_fast_trim_pattern,
 };
 use osh_mir::{MirFuncId, optimize_mir};
-use osh_pattern::PatternOpts;
-use osh_state::{ShellState, TrapTrigger, Value, VarFlags};
+use osh_pattern::{
+    Pattern, PatternCompileFlags, PatternEnv, PatternOpts, compile_pattern_bytes_full,
+};
+use osh_state::{ScopeCell, ShellState, Value};
 use osh_sys::OsWorld;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::arith::ArithVal;
-use crate::arith::parse::parse_zsh_number;
 use crate::bytecode::BytecodeChunk;
 use crate::error::VmError;
 use crate::osr::analyze::analyze_osr_loop;
 use crate::osr::lower::{OsrSlotLayout, build_osr_mir};
+use crate::osr::state_bridge::{
+    populate_and_validate_osr_inputs, state_allows_osr, writeback_osr_outputs,
+};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
-use crate::vm::{ActiveLoop, CallFrame, ExecCtx, ShellVm};
+use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
 pub const OSR_THRESHOLD: u32 = 32;
@@ -36,13 +45,18 @@ pub(crate) enum OsrCacheEntry {
     Compiled(Arc<CompiledOsrLoop>),
 }
 
-/// Compiled native OSR loop paired with its slot layout and precompiled trim patterns.
+/// Compiled native OSR loop paired with its slot layout, literals, and precompiled patterns.
 #[derive(Debug)]
 pub(crate) struct CompiledOsrLoop {
     entry: Arc<dyn CompiledJitEntry>,
     layout: OsrSlotLayout,
+    literals: Vec<SmallBytes>,
     patterns: Vec<OsrPatternSlot>,
+    match_patterns: Vec<Option<Pattern>>,
     pattern_opts: PatternOpts,
+    sh_glob: bool,
+    glob_subst: bool,
+    array_base: ArrayBase,
     exit_pc: u32,
 }
 
@@ -97,33 +111,35 @@ impl ShellVm {
             };
             poll_signal_traps(&mut ctx)?;
         }
-        if self.jit_enabled
-            && hot_count >= OSR_THRESHOLD
-            && let Some(lp) = frames
-                .last_mut()
-                .expect("active frame")
+        if self.jit_enabled && hot_count >= OSR_THRESHOLD {
+            let frame = frames.last_mut().expect("active frame");
+            let iter_depth_opt = frame
                 .loop_stack
-                .last_mut()
-        {
-            match self.try_osr_backedge(chunk, loop_id, lp, state, world)? {
-                OsrBackedgeOutcome::CompletedLoop { exit_pc, status } => {
-                    state.last_status = status;
-                    frames.last_mut().expect("active frame").pc = exit_pc as usize;
-                    return Ok(());
+                .last()
+                .filter(|lp| lp.continue_iter_depth > lp.iter_depth)
+                .map(|lp| lp.iter_depth);
+            if let Some(lp) = frame.loop_stack.last_mut() {
+                let iter_state = iter_depth_opt.and_then(|d| frame.iter_stack.get_mut(d));
+                match self.try_osr_backedge(chunk, loop_id, lp, iter_state, state, world)? {
+                    OsrBackedgeOutcome::CompletedLoop { exit_pc, status } => {
+                        state.last_status = status;
+                        frame.pc = exit_pc as usize;
+                        return Ok(());
+                    }
+                    OsrBackedgeOutcome::DeoptSignal => {
+                        let mut ctx = ExecCtx {
+                            state,
+                            world,
+                            builtins,
+                            host,
+                            vm: self,
+                        };
+                        poll_signal_traps(&mut ctx)?;
+                        frames.last_mut().expect("active frame").pc = target_pc as usize;
+                        return Ok(());
+                    }
+                    OsrBackedgeOutcome::DeoptResumeTier1 | OsrBackedgeOutcome::NotRun => {}
                 }
-                OsrBackedgeOutcome::DeoptSignal => {
-                    let mut ctx = ExecCtx {
-                        state,
-                        world,
-                        builtins,
-                        host,
-                        vm: self,
-                    };
-                    poll_signal_traps(&mut ctx)?;
-                    frames.last_mut().expect("active frame").pc = target_pc as usize;
-                    return Ok(());
-                }
-                OsrBackedgeOutcome::DeoptResumeTier1 | OsrBackedgeOutcome::NotRun => {}
             }
         }
         frames.last_mut().expect("active frame").pc = target_pc as usize;
@@ -135,6 +151,7 @@ impl ShellVm {
         chunk: &Arc<BytecodeChunk>,
         loop_id: u32,
         lp: &mut ActiveLoop,
+        iter_state: Option<&mut IterState>,
         state: &mut ShellState,
         world: &W,
     ) -> Result<OsrBackedgeOutcome, VmError> {
@@ -147,12 +164,20 @@ impl ShellVm {
             ksh_glob: state.syntax.ksh_glob,
             nocase: state.policy.glob_nocase,
         };
+        let cur_sh_glob = state.syntax.sh_glob;
+        let cur_glob_subst = state.policy.glob_on_expansion;
+        let cur_array_base = state.policy.array_base;
 
         let key = (chunk.chunk_id, loop_id);
         let needs_compile = match self.osr_cache.get(&key) {
             None => true,
             Some(OsrCacheEntry::Ineligible) => return Ok(OsrBackedgeOutcome::NotRun),
-            Some(OsrCacheEntry::Compiled(entry)) => entry.pattern_opts != current_opts,
+            Some(OsrCacheEntry::Compiled(entry)) => {
+                entry.pattern_opts != current_opts
+                    || entry.sh_glob != cur_sh_glob
+                    || entry.glob_subst != cur_glob_subst
+                    || entry.array_base != cur_array_base
+            }
         };
 
         if needs_compile {
@@ -173,35 +198,117 @@ impl ShellVm {
             _ => return Ok(OsrBackedgeOutcome::NotRun),
         };
 
-        if !state_allows_osr(state) {
+        if !state_allows_osr(state, &compiled.layout) {
             return Ok(OsrBackedgeOutcome::NotRun);
         }
 
         let mut local_slots: SmallVec<[u64; 16]> =
             SmallVec::from_elem(0, compiled.layout.total_local_slots);
-        let mut bytes_slots: SmallVec<[SmallBytes; 16]> =
-            SmallVec::from_elem(SmallBytes::empty(), compiled.layout.total_bytes_slots);
+        let mut bytes_vars: SmallVec<[SmallBytes; 16]> =
+            SmallVec::from_elem(SmallBytes::empty(), compiled.layout.bytes_vars.len());
+        let mut assoc_locs: SmallVec<[(usize, usize); 4]> =
+            SmallVec::with_capacity(compiled.layout.assoc_vars.len());
+        let mut array_locs: SmallVec<[(usize, usize); 4]> =
+            SmallVec::with_capacity(compiled.layout.array_vars.len());
 
-        if !populate_osr_inputs(
-            &compiled.layout,
+        if !populate_and_validate_osr_inputs(
+            &compiled,
             lp,
+            iter_state.as_deref(),
             state,
             &mut local_slots,
-            &mut bytes_slots,
+            &mut bytes_vars,
+            &mut array_locs,
+            &mut assoc_locs,
         )? {
             return Ok(OsrBackedgeOutcome::NotRun);
         }
 
-        let outcome = invoke_osr(
-            &*compiled.entry,
-            &mut local_slots,
-            &mut bytes_slots,
-            &compiled.patterns,
-            world.pending_signals_ptr(),
-            state.scopes.scope_epoch_ptr(),
-        );
+        let mut assoc_maps: SmallVec<[Box<FxHashMap<SmallBytes, SmallBytes>>; 4]> =
+            SmallVec::with_capacity(assoc_locs.len());
+        for &(frame_idx, slot_idx) in &assoc_locs {
+            let ScopeCell::Slot(ref mut slot) = state.scopes.frames[frame_idx].slots[slot_idx]
+            else {
+                unreachable!("validated assoc slot must be ScopeCell::Slot");
+            };
+            let Some(Value::AssocArray(map)) = slot.value.take() else {
+                unreachable!("validated assoc slot must hold Value::AssocArray");
+            };
+            assoc_maps.push(map);
+        }
 
-        writeback_osr_outputs(&compiled.layout, lp, state, &local_slots, &bytes_slots)?;
+        let outcome = {
+            let mut arrays: SmallVec<[&[SmallBytes]; 4]> = SmallVec::with_capacity(
+                array_locs.len() + usize::from(compiled.layout.for_in_var.is_some()),
+            );
+            for &(frame_idx, slot_idx) in &array_locs {
+                let ScopeCell::Slot(ref slot) = state.scopes.frames[frame_idx].slots[slot_idx]
+                else {
+                    unreachable!("validated array slot must be ScopeCell::Slot");
+                };
+                let Some(Value::DenseArray(ref elems)) = slot.value else {
+                    unreachable!("validated array slot must hold Value::DenseArray");
+                };
+                arrays.push(elems.as_slice());
+            }
+            if compiled.layout.for_in_var.is_some() {
+                let Some(IterState::ForIn { items, .. }) = iter_state.as_deref() else {
+                    unreachable!("validated ForIn iter_state");
+                };
+                arrays.push(items.as_slice());
+            }
+
+            let bytes_var_local_slots: SmallVec<[u16; 16]> = compiled
+                .layout
+                .bytes_vars
+                .iter()
+                .map(|v| v.slot.0)
+                .collect();
+
+            let matcher = |pidx: usize, bytes: &[u8]| -> bool {
+                compiled
+                    .match_patterns
+                    .get(pidx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|pat| pat.is_match(bytes))
+            };
+            let glob_matcher: Option<OsrGlobMatcher<'_>> =
+                (!compiled.layout.match_pat_raws.is_empty()).then_some(&matcher);
+
+            let mut env = OsrRuntimeEnv {
+                local_slots: &mut local_slots,
+                literals: &compiled.literals,
+                bytes_vars: &mut bytes_vars,
+                bytes_var_local_slots: &bytes_var_local_slots,
+                patterns: &compiled.patterns,
+                glob_matcher,
+                nocase: compiled.pattern_opts.nocase,
+                strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
+                arrays: &arrays,
+                assoc_maps: &mut assoc_maps,
+                pending_signals_ptr: world.pending_signals_ptr(),
+                scope_epoch_ptr: state.scopes.scope_epoch_ptr(),
+            };
+
+            invoke_osr_ext(&*compiled.entry, &mut env)
+        };
+
+        for (&(frame_idx, slot_idx), map) in assoc_locs.iter().zip(assoc_maps) {
+            let ScopeCell::Slot(ref mut slot) = state.scopes.frames[frame_idx].slots[slot_idx]
+            else {
+                unreachable!("validated assoc slot must be ScopeCell::Slot");
+            };
+            slot.value = Some(Value::AssocArray(map));
+        }
+
+        writeback_osr_outputs(
+            &compiled.layout,
+            lp,
+            iter_state,
+            state,
+            &local_slots,
+            &bytes_vars,
+        )?;
 
         match outcome.exit {
             JitExitCode::Completed => {
@@ -230,27 +337,58 @@ impl ShellVm {
         pattern_opts: PatternOpts,
     ) -> Option<CompiledOsrLoop> {
         let meta = *chunk.loop_meta.get(loop_id as usize)?;
-        let plan = analyze_osr_loop(&chunk.unit, meta.stmt_id, &state.interner)?;
-        let (mut mir, layout) = build_osr_mir(&chunk.unit, &plan, chunk.unit.dialect)?;
+        let plan = analyze_osr_loop(&chunk.unit, meta.stmt_id, state)?;
+        let array_base = state.policy.array_base;
+        let (mut mir, layout) = build_osr_mir(&chunk.unit, &plan, chunk.unit.dialect, array_base)?;
 
         let _stats = optimize_mir(&mut mir);
 
-        if !mir.patterns.is_empty() && pattern_opts.nocase {
+        if !layout.trim_pat_indices.is_empty() && pattern_opts.nocase {
             return None;
         }
-        let mut patterns = Vec::with_capacity(mir.patterns.len());
-        for (idx, pat) in mir.patterns.iter().enumerate() {
-            if !is_fast_trim_pattern(pat) {
+        for &pidx in &layout.trim_pat_indices {
+            if !is_fast_trim_pattern(mir.patterns.get(pidx)?) {
                 return None;
             }
-            patterns.push(OsrPatternSlot {
-                pattern: pat.clone(),
-                slot_a: layout.bytes_vars.len() + idx * 2,
-                slot_b: layout.bytes_vars.len() + idx * 2 + 1,
-            });
         }
 
-        // Only construct ForgeJitBackend once an eligible hot loop actually needs compilation.
+        let sh_glob = state.syntax.sh_glob;
+        let glob_subst = state.policy.glob_on_expansion;
+        let mut match_patterns: Vec<Option<Pattern>> = vec![None; mir.patterns.len()];
+        let flags = PatternCompileFlags {
+            sh_glob,
+            disabled_mask: 0,
+        };
+        for &(pidx, ref raw) in &layout.match_pat_raws {
+            if raw
+                .as_bytes()
+                .windows(6)
+                .any(|w| w == b"[:IFS:" || w == b"[:WORD")
+            {
+                return None;
+            }
+            match_patterns[pidx] = Some(compile_pattern_bytes_full(
+                raw.as_bytes(),
+                pattern_opts,
+                PatternEnv::default(),
+                flags,
+            ));
+        }
+
+        let pat_base = mir.literals.len() + layout.bytes_vars.len();
+        let patterns: Vec<OsrPatternSlot> = mir
+            .patterns
+            .iter()
+            .enumerate()
+            .map(|(idx, pat)| OsrPatternSlot {
+                pattern: pat.clone(),
+                slot_a: pat_base + idx * 2,
+                slot_b: pat_base + idx * 2 + 1,
+            })
+            .collect();
+
+        let literals = mir.literals.clone();
+
         let backend = self.ensure_jit_backend()?;
         let entry = backend
             .compile_function(MirFuncId(loop_id), &mir, JitOptTier::FastOsr)
@@ -259,151 +397,14 @@ impl ShellVm {
         Some(CompiledOsrLoop {
             entry,
             layout,
+            literals,
             patterns,
+            match_patterns,
             pattern_opts,
+            sh_glob,
+            glob_subst,
+            array_base,
             exit_pc: meta.exit_pc,
         })
     }
-}
-
-fn state_allows_osr(state: &ShellState) -> bool {
-    if state.policy.errexit {
-        return false;
-    }
-    state.traps.get(TrapTrigger::Debug).is_none()
-        && state.traps.get(TrapTrigger::Err).is_none()
-        && state.traps.get(TrapTrigger::Zerr).is_none()
-}
-
-fn populate_osr_inputs(
-    layout: &OsrSlotLayout,
-    lp: &ActiveLoop,
-    state: &ShellState,
-    local_slots: &mut [u64],
-    bytes_slots: &mut [SmallBytes],
-) -> Result<bool, VmError> {
-    let mode = state.policy.scope_mode;
-
-    for var in &layout.int_vars {
-        let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
-            return Ok(false);
-        };
-        let init_val = match slot_opt {
-            None => {
-                if state.policy.nounset && var.read_before_write {
-                    return Ok(false);
-                }
-                0i64
-            }
-            Some(slot) => {
-                if var.written
-                    && (slot.tied_peer.is_some()
-                        || slot.flags.intersects(
-                            VarFlags::READONLY
-                                | VarFlags::FLOAT
-                                | VarFlags::LOWERCASE
-                                | VarFlags::UPPERCASE,
-                        ))
-                {
-                    return Ok(false);
-                }
-                if slot.flags.contains(VarFlags::FLOAT) {
-                    return Ok(false);
-                }
-                match &slot.value {
-                    None => 0i64,
-                    Some(Value::Integer(n)) => *n,
-                    Some(Value::Scalar(s)) => {
-                        let bytes = s.as_bytes();
-                        if bytes.iter().all(u8::is_ascii_whitespace) {
-                            0i64
-                        } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
-                            n
-                        } else {
-                            return Ok(false);
-                        }
-                    }
-                    Some(_) => return Ok(false),
-                }
-            }
-        };
-        local_slots[var.slot.index()] = init_val as u64;
-    }
-
-    for var in &layout.bytes_vars {
-        let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
-            return Ok(false);
-        };
-        let init_bytes = match slot_opt {
-            None => {
-                if state.policy.nounset && var.read_before_write {
-                    return Ok(false);
-                }
-                SmallBytes::empty()
-            }
-            Some(slot) => {
-                if var.written
-                    && (slot.tied_peer.is_some()
-                        || slot.flags.intersects(
-                            VarFlags::READONLY
-                                | VarFlags::INTEGER
-                                | VarFlags::FLOAT
-                                | VarFlags::LOWERCASE
-                                | VarFlags::UPPERCASE,
-                        ))
-                {
-                    return Ok(false);
-                }
-                match &slot.value {
-                    None => SmallBytes::empty(),
-                    Some(Value::Scalar(s)) => s.clone(),
-                    Some(_) => return Ok(false),
-                }
-            }
-        };
-        bytes_slots[var.init_bytes_idx] = init_bytes;
-        local_slots[var.slot.index()] = var.init_bytes_idx as u64;
-    }
-
-    local_slots[layout.epoch_slot.index()] = state.scopes.scope_epoch();
-    local_slots[layout.status_slot.index()] = u64::from(lp.last_body_status.is_success());
-    Ok(true)
-}
-
-fn writeback_osr_outputs(
-    layout: &OsrSlotLayout,
-    lp: &mut ActiveLoop,
-    state: &mut ShellState,
-    local_slots: &[u64],
-    bytes_slots: &[SmallBytes],
-) -> Result<(), VmError> {
-    let policy = state.policy.clone();
-
-    for var in &layout.int_vars {
-        if var.written {
-            let val = local_slots[var.slot.index()] as i64;
-            state
-                .scopes
-                .set_var(var.sym, Value::Integer(val), AssignScope::Default, &policy)?;
-        }
-    }
-
-    for var in &layout.bytes_vars {
-        if var.written {
-            let handle = local_slots[var.slot.index()] as usize;
-            let bytes = bytes_slots[handle].clone();
-            state
-                .scopes
-                .set_var(var.sym, Value::Scalar(bytes), AssignScope::Default, &policy)?;
-        }
-    }
-
-    let truth = local_slots[layout.status_slot.index()];
-    lp.last_body_status = if truth != 0 {
-        ExitStatus::SUCCESS
-    } else {
-        ExitStatus::FAILURE
-    };
-    lp.ran_body = true;
-    Ok(())
 }

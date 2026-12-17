@@ -222,6 +222,12 @@ impl MirBuilder {
         dst
     }
 
+    pub fn bool_not(&mut self, src: MirVal, span: Span) -> MirVal {
+        let dst = self.alloc_val(MirTy::Bool);
+        self.emit(MirInst::BoolNot { dst, src }, span);
+        dst
+    }
+
     pub fn int_to_status(&mut self, src: MirVal, span: Span) -> MirVal {
         let dst = self.alloc_val(MirTy::Status);
         self.emit(MirInst::IntToStatus { dst, src }, span);
@@ -295,6 +301,50 @@ impl MirBuilder {
         dst_int
     }
 
+    pub fn bytes_len(&mut self, src: MirVal, span: Span) -> MirVal {
+        let dst = self.alloc_val(MirTy::Int64);
+        self.emit(MirInst::BytesLen { dst, src }, span);
+        dst
+    }
+
+    pub fn bytes_eq(&mut self, lhs: MirVal, rhs: MirVal, span: Span) -> MirVal {
+        let dst = self.alloc_val(MirTy::Bool);
+        self.emit(MirInst::BytesEq { dst, lhs, rhs }, span);
+        dst
+    }
+
+    pub fn pattern_match(&mut self, src: MirVal, pat: u32, span: Span) -> MirVal {
+        let dst = self.alloc_val(MirTy::Bool);
+        self.emit(MirInst::PatternMatch { dst, src, pat }, span);
+        dst
+    }
+
+    pub fn bytes_copy(&mut self, src: MirVal, slot: LocalSlot, span: Span) -> MirVal {
+        let dst = self.alloc_val(MirTy::Bytes);
+        self.emit(MirInst::BytesCopy { dst, src, slot }, span);
+        dst
+    }
+
+    pub fn array_get(
+        &mut self,
+        arr_slot: u16,
+        index: MirVal,
+        one_based: bool,
+        span: Span,
+    ) -> MirVal {
+        let dst = self.alloc_val(MirTy::Bytes);
+        self.emit(
+            MirInst::ArrayGet {
+                dst,
+                arr_slot,
+                index,
+                one_based,
+            },
+            span,
+        );
+        dst
+    }
+
     pub fn trim_fast(
         &mut self,
         src: MirVal,
@@ -351,6 +401,25 @@ impl MirBuilder {
             span,
         );
         dst
+    }
+
+    pub fn assoc_set(
+        &mut self,
+        var: Symbol,
+        key: MirVal,
+        val: MirVal,
+        cache_slot: u16,
+        span: Span,
+    ) {
+        self.emit(
+            MirInst::AssocSet {
+                var,
+                key,
+                val,
+                cache_slot,
+            },
+            span,
+        );
     }
 
     pub fn assoc_exists(

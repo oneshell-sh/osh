@@ -1,0 +1,172 @@
+//! Typed intermediate plan for Tier-2 Forge OSR loops analyzed from `osh-hir`.
+
+use osh_core::{SmallBytes, Span, Symbol};
+use osh_hir::{ArithId, TrimSide};
+use osh_mir::{CmpOp, CompiledPattern, LocalSlot};
+
+/// Integer variable slot tracked across an OSR-compiled loop.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct OsrIntVar {
+    pub(super) sym: Symbol,
+    pub(super) slot: LocalSlot,
+    pub(super) written: bool,
+    pub(super) written_as_arith: bool,
+    pub(super) written_as_scalar: bool,
+    pub(super) read_before_write: bool,
+}
+
+/// Scalar byte-string variable slot tracked across an OSR-compiled loop.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct OsrBytesVar {
+    pub(super) sym: Symbol,
+    pub(super) slot: LocalSlot,
+    pub(super) init_bytes_idx: usize,
+    pub(super) written: bool,
+    pub(super) read_before_write: bool,
+}
+
+/// Read-only `DenseArray` variable referenced via `$arr[$i]` inside an OSR loop.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct OsrArrayVar {
+    pub(super) sym: Symbol,
+    pub(super) arr_slot: u16,
+}
+
+/// Associative array variable referenced via `$assoc[$k]` or `assoc[$k]=$v` inside an OSR loop.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) struct OsrAssocVar {
+    pub(super) sym: Symbol,
+    pub(super) assoc_slot: u16,
+    pub(super) written: bool,
+}
+
+/// Loop header shape eligible for Tier-2 Forge OSR compilation.
+#[derive(Clone, Debug)]
+pub(super) enum OsrLoopKind {
+    While(OsrCond),
+    Until(OsrCond),
+    CFor {
+        cond: Option<ArithId>,
+        step: Option<ArithId>,
+    },
+    /// `repeat N` driven by the active `IterState::Repeat { remaining }` counter.
+    Repeat,
+    /// `for var in ...` driven by the active `IterState::ForIn { items, idx }` snapshot.
+    ForIn {
+        var: usize,
+        iter_arr_slot: u16,
+    },
+}
+
+/// Integer expression lowered inside an OSR loop.
+#[derive(Clone, Debug)]
+pub(super) enum OsrIntExpr {
+    Const(i64),
+    Var(usize),
+    Arith(ArithId),
+    BytesLen(Box<OsrBytesExpr>),
+}
+
+/// Byte-string expression lowered inside an OSR loop.
+#[derive(Clone, Debug)]
+pub(super) enum OsrBytesExpr {
+    Literal(SmallBytes),
+    Var(usize),
+    Trim {
+        src: usize,
+        side: TrimSide,
+        longest: bool,
+        pattern: CompiledPattern,
+    },
+    ArrayGet {
+        arr_slot: u16,
+        index: Box<OsrIntExpr>,
+    },
+    AssocGet {
+        assoc_slot: u16,
+        var_sym: Symbol,
+        key: Box<OsrBytesExpr>,
+    },
+}
+
+/// Boolean condition eligible for `while`, `until`, `if`/`elif`, or standalone `[[ ... ]]`.
+#[derive(Clone, Debug)]
+pub(super) enum OsrCond {
+    Arith(ArithId),
+    Not(Box<OsrCond>),
+    And(Box<OsrCond>, Box<OsrCond>),
+    Or(Box<OsrCond>, Box<OsrCond>),
+    IntCmp {
+        op: CmpOp,
+        lhs: OsrIntExpr,
+        rhs: OsrIntExpr,
+    },
+    BytesNonEmpty(OsrBytesExpr),
+    BytesEmpty(OsrBytesExpr),
+    BytesEq {
+        lhs: OsrBytesExpr,
+        rhs: OsrBytesExpr,
+        negated: bool,
+    },
+    PatternMatch {
+        src: OsrBytesExpr,
+        pattern: CompiledPattern,
+        raw_pattern: SmallBytes,
+        negated: bool,
+    },
+}
+
+/// Structured statement tree eligible for Tier-2 Forge OSR lowering.
+#[derive(Clone, Debug)]
+pub(super) enum OsrStmt {
+    Empty,
+    Seq(Vec<OsrStmt>),
+    Arith(ArithId),
+    Cond(OsrCond),
+    IntAssign {
+        dst: usize,
+        expr: OsrIntExpr,
+    },
+    BytesAssign {
+        dst: usize,
+        expr: OsrBytesExpr,
+    },
+    AssocSet {
+        assoc_slot: u16,
+        var_sym: Symbol,
+        key: OsrBytesExpr,
+        val: OsrBytesExpr,
+    },
+    If {
+        branches: Vec<(OsrCond, OsrStmt)>,
+        else_body: Option<Box<OsrStmt>>,
+    },
+    And {
+        first: Box<OsrStmt>,
+        second: Box<OsrStmt>,
+    },
+    Or {
+        first: Box<OsrStmt>,
+        second: Box<OsrStmt>,
+    },
+    Not(Box<OsrStmt>),
+    Break,
+    Continue,
+}
+
+/// Fully analyzed OSR-eligible loop ready for SSA MIR lowering.
+#[derive(Clone, Debug)]
+pub(super) struct OsrLoopPlan {
+    pub(super) kind: OsrLoopKind,
+    pub(super) body: OsrStmt,
+    pub(super) int_vars: Vec<OsrIntVar>,
+    pub(super) bytes_vars: Vec<OsrBytesVar>,
+    pub(super) array_vars: Vec<OsrArrayVar>,
+    pub(super) assoc_vars: Vec<OsrAssocVar>,
+    pub(super) has_bytes_len: bool,
+    pub(super) has_array_index_get: bool,
+    pub(super) has_assoc_get: bool,
+    pub(super) has_assoc_set: bool,
+    pub(super) has_fallible_arith: bool,
+    pub(super) span: Span,
+}

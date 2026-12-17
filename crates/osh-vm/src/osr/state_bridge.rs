@@ -1,0 +1,344 @@
+//! Entry validation, scope slot location, and writeback bridge between `ShellState` and OSR.
+
+use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes, Symbol};
+use osh_hir::AssignScope;
+use osh_state::{
+    HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags,
+};
+use smallvec::SmallVec;
+
+use crate::arith::ArithVal;
+use crate::arith::parse::parse_zsh_number;
+use crate::error::VmError;
+use crate::osr::CompiledOsrLoop;
+use crate::osr::lower::OsrSlotLayout;
+use crate::vm::{ActiveLoop, IterState};
+
+const OSR_FORMAT_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
+    .union(VarFlags::RIGHT_JUSTIFY)
+    .union(VarFlags::ZERO_FILL);
+
+pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bool {
+    if state.policy.errexit {
+        return false;
+    }
+    if state.traps.get(TrapTrigger::Debug).is_some()
+        || state.traps.get(TrapTrigger::Err).is_some()
+        || state.traps.get(TrapTrigger::Zerr).is_some()
+    {
+        return false;
+    }
+    if !layout.match_pat_raws.is_empty() && !state.disabled_patterns.is_empty() {
+        return false;
+    }
+    if layout.has_array_index_get && state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
+        return false;
+    }
+    if state.policy.nounset && (layout.has_array_index_get || layout.has_assoc_get) {
+        return false;
+    }
+    if layout.has_assoc_set
+        && (state.scopes.allexport || state.hot_opt(HotOptions::WARN_NESTED_VAR))
+    {
+        return false;
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-pass read-only OSR entry validation populates slot buffers and pinned locations"
+)]
+pub(super) fn populate_and_validate_osr_inputs(
+    compiled: &CompiledOsrLoop,
+    lp: &ActiveLoop,
+    iter_state: Option<&IterState>,
+    state: &ShellState,
+    local_slots: &mut [u64],
+    bytes_vars: &mut [SmallBytes],
+    array_locs: &mut SmallVec<[(usize, usize); 4]>,
+    assoc_locs: &mut SmallVec<[(usize, usize); 4]>,
+) -> Result<bool, VmError> {
+    let layout = &compiled.layout;
+    let mode = state.policy.scope_mode;
+    let check_ascii = layout.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
+
+    if check_ascii && compiled.literals.iter().any(|l| !l.as_bytes().is_ascii()) {
+        return Ok(false);
+    }
+
+    for var in &layout.int_vars {
+        let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
+            return Ok(false);
+        };
+        let init_val = match slot_opt {
+            None => {
+                if state.policy.nounset && var.read_before_write {
+                    return Ok(false);
+                }
+                0i64
+            }
+            Some(slot) => {
+                if slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
+                    return Ok(false);
+                }
+                if var.written
+                    && (slot.tied_peer.is_some()
+                        || slot.flags.intersects(
+                            VarFlags::READONLY
+                                | VarFlags::FLOAT
+                                | VarFlags::LOWERCASE
+                                | VarFlags::UPPERCASE,
+                        ))
+                {
+                    return Ok(false);
+                }
+                if slot.flags.contains(VarFlags::FLOAT) {
+                    return Ok(false);
+                }
+                match &slot.value {
+                    None => 0i64,
+                    Some(Value::Integer(n)) => *n,
+                    Some(Value::Scalar(s)) => {
+                        let bytes = s.as_bytes();
+                        if bytes.iter().all(u8::is_ascii_whitespace) {
+                            0i64
+                        } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
+                            n
+                        } else {
+                            return Ok(false);
+                        }
+                    }
+                    Some(_) => return Ok(false),
+                }
+            }
+        };
+        local_slots[var.slot.index()] = init_val as u64;
+    }
+
+    let lit_len = compiled.literals.len();
+    for var in &layout.bytes_vars {
+        let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
+            return Ok(false);
+        };
+        let init_bytes = match slot_opt {
+            None => {
+                if state.policy.nounset && var.read_before_write {
+                    return Ok(false);
+                }
+                SmallBytes::empty()
+            }
+            Some(slot) => {
+                if slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
+                    return Ok(false);
+                }
+                if var.written
+                    && (slot.tied_peer.is_some()
+                        || slot.flags.intersects(
+                            VarFlags::READONLY
+                                | VarFlags::INTEGER
+                                | VarFlags::FLOAT
+                                | VarFlags::LOWERCASE
+                                | VarFlags::UPPERCASE,
+                        ))
+                {
+                    return Ok(false);
+                }
+                match &slot.value {
+                    None => SmallBytes::empty(),
+                    Some(Value::Scalar(s)) => s.clone(),
+                    Some(_) => return Ok(false),
+                }
+            }
+        };
+        if check_ascii && !init_bytes.as_bytes().is_ascii() {
+            return Ok(false);
+        }
+        bytes_vars[var.init_bytes_idx] = init_bytes;
+        local_slots[var.slot.index()] = (lit_len + var.init_bytes_idx) as u64;
+    }
+
+    for arr in &layout.array_vars {
+        let Some((fi, si)) = locate_plain_slot(&state.scopes, arr.sym, mode) else {
+            return Ok(false);
+        };
+        let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
+            return Ok(false);
+        };
+        if slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
+            return Ok(false);
+        }
+        let Some(Value::DenseArray(ref elems)) = slot.value else {
+            return Ok(false);
+        };
+        if check_ascii && elems.iter().any(|e| !e.as_bytes().is_ascii()) {
+            return Ok(false);
+        }
+        array_locs.push((fi, si));
+    }
+
+    for assoc in &layout.assoc_vars {
+        let Some((fi, si)) = locate_plain_slot(&state.scopes, assoc.sym, mode) else {
+            return Ok(false);
+        };
+        if assoc_locs.contains(&(fi, si)) {
+            return Ok(false);
+        }
+        let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
+            return Ok(false);
+        };
+        if slot.tied_peer.is_some() || slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
+            return Ok(false);
+        }
+        if assoc.written
+            && slot.flags.intersects(
+                VarFlags::READONLY
+                    | VarFlags::UNIQUE
+                    | VarFlags::EXPORT
+                    | VarFlags::INTEGER
+                    | VarFlags::FLOAT
+                    | VarFlags::LOWERCASE
+                    | VarFlags::UPPERCASE,
+            )
+        {
+            return Ok(false);
+        }
+        let Some(Value::AssocArray(ref map)) = slot.value else {
+            return Ok(false);
+        };
+        if check_ascii && map.values().any(|v| !v.as_bytes().is_ascii()) {
+            return Ok(false);
+        }
+        assoc_locs.push((fi, si));
+    }
+
+    if layout.is_repeat {
+        let Some(IterState::Repeat { remaining }) = iter_state else {
+            return Ok(false);
+        };
+        let Ok(rem_i64) = i64::try_from(*remaining) else {
+            return Ok(false);
+        };
+        let slot = layout.iter_slot.expect("repeat iter_slot");
+        local_slots[slot.index()] = rem_i64 as u64;
+    } else if layout.for_in_var.is_some() {
+        let Some(IterState::ForIn { items, idx }) = iter_state else {
+            return Ok(false);
+        };
+        if check_ascii && items.iter().any(|e| !e.as_bytes().is_ascii()) {
+            return Ok(false);
+        }
+        let Ok(idx_i64) = i64::try_from(*idx) else {
+            return Ok(false);
+        };
+        let Ok(len_i64) = i64::try_from(items.len()) else {
+            return Ok(false);
+        };
+        local_slots[layout.iter_slot.expect("for-in iter_slot").index()] = idx_i64 as u64;
+        local_slots[layout.iter_len_slot.expect("for-in len_slot").index()] = len_i64 as u64;
+    }
+
+    local_slots[layout.epoch_slot.index()] = state.scopes.scope_epoch();
+    local_slots[layout.status_slot.index()] = u64::from(lp.last_body_status.is_success());
+    Ok(true)
+}
+
+fn locate_plain_slot(
+    scopes: &ScopeStack,
+    sym: Symbol,
+    mode: ScopeLookupMode,
+) -> Option<(usize, usize)> {
+    let active_local_frame = if scopes.has_private_vars {
+        scopes.active_local_frame_idx()
+    } else {
+        usize::MAX
+    };
+    let mut idx = scopes.frames.len();
+    while idx > 0 {
+        idx -= 1;
+        let frame = &scopes.frames[idx];
+        if let Some(slot_idx) = frame.find_slot(sym) {
+            match &frame.slots[slot_idx] {
+                ScopeCell::Slot(s) => {
+                    if scopes.has_private_vars
+                        && idx != active_local_frame
+                        && s.flags.contains(VarFlags::PRIVATE)
+                    {
+                        continue;
+                    }
+                    return Some((idx, slot_idx));
+                }
+                ScopeCell::Nameref { .. } | ScopeCell::UnsetShadow => return None,
+            }
+        }
+        if mode == ScopeLookupMode::Lexical
+            && matches!(
+                frame.kind,
+                ScopeKind::Function {
+                    lexical_barrier: true,
+                    ..
+                }
+            )
+            && idx > 1
+        {
+            idx = 2;
+        }
+    }
+    None
+}
+
+pub(super) fn writeback_osr_outputs(
+    layout: &OsrSlotLayout,
+    lp: &mut ActiveLoop,
+    iter_state: Option<&mut IterState>,
+    state: &mut ShellState,
+    local_slots: &[u64],
+    bytes_vars: &[SmallBytes],
+) -> Result<(), VmError> {
+    let policy = state.policy.clone();
+
+    for var in &layout.int_vars {
+        if var.written {
+            let val = local_slots[var.slot.index()] as i64;
+            let value = if var.written_as_scalar && !var.written_as_arith {
+                Value::Scalar(SmallBytes::from(val.to_string()))
+            } else {
+                Value::Integer(val)
+            };
+            state
+                .scopes
+                .set_var(var.sym, value, AssignScope::Default, &policy)?;
+        }
+    }
+
+    for var in &layout.bytes_vars {
+        if var.written {
+            let bytes = bytes_vars[var.init_bytes_idx].clone();
+            state
+                .scopes
+                .set_var(var.sym, Value::Scalar(bytes), AssignScope::Default, &policy)?;
+        }
+    }
+
+    if let Some(iter_slot) = layout.iter_slot {
+        let cur = local_slots[iter_slot.index()] as i64;
+        match iter_state {
+            Some(IterState::Repeat { remaining }) if layout.is_repeat => {
+                *remaining = cur.max(0) as u64;
+            }
+            Some(IterState::ForIn { idx, .. }) if layout.for_in_var.is_some() => {
+                *idx = cur.max(0) as usize;
+            }
+            _ => {}
+        }
+    }
+
+    let truth = local_slots[layout.status_slot.index()];
+    lp.last_body_status = if truth != 0 {
+        ExitStatus::SUCCESS
+    } else {
+        ExitStatus::FAILURE
+    };
+    lp.ran_body = true;
+    Ok(())
+}

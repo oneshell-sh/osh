@@ -93,6 +93,10 @@ pub enum MirInst {
         lhs: MirVal,
         rhs: MirVal,
     },
+    BoolNot {
+        dst: MirVal,
+        src: MirVal,
+    },
     IntToStatus {
         dst: MirVal,
         src: MirVal,
@@ -135,7 +139,32 @@ pub enum MirInst {
         deopt: DeoptPointId,
     },
 
-    // Specialized string, pattern, and assoc-array fast paths
+    // Specialized string, pattern, array, and assoc-array fast paths
+    BytesLen {
+        dst: MirVal,
+        src: MirVal,
+    },
+    BytesEq {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
+    PatternMatch {
+        dst: MirVal,
+        src: MirVal,
+        pat: u32,
+    },
+    BytesCopy {
+        dst: MirVal,
+        src: MirVal,
+        slot: LocalSlot,
+    },
+    ArrayGet {
+        dst: MirVal,
+        arr_slot: u16,
+        index: MirVal,
+        one_based: bool,
+    },
     TrimFast {
         dst: MirVal,
         src: MirVal,
@@ -154,6 +183,12 @@ pub enum MirInst {
         dst: MirVal,
         var: Symbol,
         key: MirVal,
+        cache_slot: u16,
+    },
+    AssocSet {
+        var: Symbol,
+        key: MirVal,
+        val: MirVal,
         cache_slot: u16,
     },
     AssocExists {
@@ -224,11 +259,17 @@ impl MirInst {
             | Self::IMul { dst, .. }
             | Self::IDiv { dst, .. }
             | Self::ICmp { dst, .. }
+            | Self::BoolNot { dst, .. }
             | Self::IntToStatus { dst, .. }
             | Self::LoadLocalInt { dst, .. }
             | Self::LoadLocalBytes { dst, .. }
             | Self::LoadDynVar { dst, .. }
             | Self::GuardInt { dst_int: dst, .. }
+            | Self::BytesLen { dst, .. }
+            | Self::BytesEq { dst, .. }
+            | Self::PatternMatch { dst, .. }
+            | Self::BytesCopy { dst, .. }
+            | Self::ArrayGet { dst, .. }
             | Self::TrimFast { dst, .. }
             | Self::ReplaceFast { dst, .. }
             | Self::AssocGet { dst, .. }
@@ -243,6 +284,7 @@ impl MirInst {
             Self::StoreLocalInt { .. }
             | Self::StoreLocalBytes { .. }
             | Self::StoreDynVar { .. }
+            | Self::AssocSet { .. }
             | Self::GuardEpoch { .. }
             | Self::Safepoint { .. }
             | Self::LoopBackedgeTick { .. } => None,
@@ -267,11 +309,13 @@ impl MirInst {
             | Self::ISub { lhs, rhs, .. }
             | Self::IMul { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
-            | Self::ICmp { lhs, rhs, .. } => {
+            | Self::ICmp { lhs, rhs, .. }
+            | Self::BytesEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
-            Self::IntToStatus { src: v, .. }
+            Self::BoolNot { src: v, .. }
+            | Self::IntToStatus { src: v, .. }
             | Self::StoreLocalInt { val: v, .. }
             | Self::StoreLocalBytes { val: v, .. }
             | Self::StoreDynVar { val: v, .. }
@@ -280,11 +324,19 @@ impl MirInst {
                 ..
             }
             | Self::GuardInt { val: v, .. }
+            | Self::BytesLen { src: v, .. }
+            | Self::PatternMatch { src: v, .. }
+            | Self::BytesCopy { src: v, .. }
+            | Self::ArrayGet { index: v, .. }
             | Self::TrimFast { src: v, .. }
             | Self::AssocGet { key: v, .. }
             | Self::AssocExists { key: v, .. }
             | Self::ExecBuiltinFast { argv: v, .. }
             | Self::CallShellFunc { argv: v, .. } => f(v),
+            Self::AssocSet { key, val, .. } => {
+                f(key);
+                f(val);
+            }
             Self::ReplaceFast { src, rep, .. } => {
                 f(src);
                 f(rep);
@@ -329,11 +381,13 @@ impl MirInst {
             | Self::ISub { lhs, rhs, .. }
             | Self::IMul { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
-            | Self::ICmp { lhs, rhs, .. } => {
+            | Self::ICmp { lhs, rhs, .. }
+            | Self::BytesEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
-            Self::IntToStatus { src: v, .. }
+            Self::BoolNot { src: v, .. }
+            | Self::IntToStatus { src: v, .. }
             | Self::StoreLocalInt { val: v, .. }
             | Self::StoreLocalBytes { val: v, .. }
             | Self::StoreDynVar { val: v, .. }
@@ -342,11 +396,19 @@ impl MirInst {
                 ..
             }
             | Self::GuardInt { val: v, .. }
+            | Self::BytesLen { src: v, .. }
+            | Self::PatternMatch { src: v, .. }
+            | Self::BytesCopy { src: v, .. }
+            | Self::ArrayGet { index: v, .. }
             | Self::TrimFast { src: v, .. }
             | Self::AssocGet { key: v, .. }
             | Self::AssocExists { key: v, .. }
             | Self::ExecBuiltinFast { argv: v, .. }
             | Self::CallShellFunc { argv: v, .. } => f(v),
+            Self::AssocSet { key, val, .. } => {
+                f(key);
+                f(val);
+            }
             Self::ReplaceFast { src, rep, .. } => {
                 f(src);
                 f(rep);

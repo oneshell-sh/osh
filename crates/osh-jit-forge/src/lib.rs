@@ -36,17 +36,21 @@
 pub mod abi;
 pub mod backend;
 pub mod lower;
+mod osr_ops;
 pub mod osr_rt;
 pub mod slab;
 
 pub use abi::{
     CompiledJitEntry, JitBackend, JitCompileError, JitExecCtx, JitExitCode, JitOptTier,
-    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    RT_ARRAY_GET_SYMBOL, RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL,
+    RT_BYTES_EQ_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 pub use backend::ForgeJitBackend;
 pub use lower::lower_mir_to_forge;
 pub use osr_rt::{
-    OsrOutcome, OsrPatternSlot, default_runtime_helpers, invoke_osr, is_fast_trim_pattern,
+    OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv, default_runtime_helpers, invoke_osr,
+    invoke_osr_ext, is_fast_trim_pattern,
 };
 pub use slab::JitSlab;
 

@@ -379,4 +379,50 @@ mod tests {
             .expect("0 blocks");
         assert_eq!(verify_mir(&empty), Err(MirVerifyError::EmptyFunction));
     }
+
+    #[test]
+    fn verify_opt_and_print_extended_osr_instructions() {
+        let mut interner = Interner::new();
+        let sym_s = interner.intern_str("s");
+        let sym_m = interner.intern_str("m");
+        let span = test_span();
+
+        let mut b = MirBuilder::new(Some(interner.intern_str("osr_ext")), DialectId::Zsh);
+        let slot_s = b.add_local(LocalSlotMeta {
+            name: sym_s,
+            speculated_ty: MirTy::Bytes,
+            escapes_to_dynamic: false,
+        });
+        let lit_k = b.add_literal("k");
+        let pat0 = b.add_pattern(CompiledPattern::Glob(SmallBytes::from("k*")));
+
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let zero = b.const_int(0, span);
+        let lit = b.const_bytes(lit_k, span);
+        let elem = b.array_get(0, zero, false, span);
+        let copied = b.bytes_copy(elem, slot_s, span);
+        let _eq = b.bytes_eq(copied, lit, span);
+        let mflag = b.pattern_match(copied, pat0, span);
+        let _inv = b.bool_not(mflag, span);
+        let len = b.bytes_len(copied, span);
+        b.assoc_set(sym_m, lit, copied, 0, span);
+        let got = b.assoc_get(sym_m, lit, 0, span);
+        b.store_local_bytes(slot_s, got, span);
+        let st = b.int_to_status(len, span);
+        b.ret(st);
+
+        let mut func = b.build_verified().expect("valid extended MIR");
+        let _ = optimize_mir(&mut func);
+        assert_eq!(verify_mir(&func), Ok(()));
+        assert!(func.effects.jit_eligible);
+        assert!(!func.effects.pure_arith);
+
+        let text = format_mir(&func, &interner);
+        assert!(text.contains("array.get"));
+        assert!(text.contains("bytes.copy"));
+        assert!(text.contains("bytes.len"));
+        assert!(text.contains("assoc.set"));
+        assert!(text.contains("assoc.get"));
+    }
 }

@@ -64,6 +64,7 @@ pub(crate) fn analyze_effects_local(func: &mut MirFunction) -> usize {
                 | MirInst::IMul { .. }
                 | MirInst::IDiv { .. }
                 | MirInst::ICmp { .. }
+                | MirInst::BoolNot { .. }
                 | MirInst::IntToStatus { .. }
                 | MirInst::LoadLocalInt { .. }
                 | MirInst::StoreLocalInt { .. }
@@ -74,6 +75,13 @@ pub(crate) fn analyze_effects_local(func: &mut MirFunction) -> usize {
                 MirInst::ConstBytes { .. }
                 | MirInst::LoadLocalBytes { .. }
                 | MirInst::StoreLocalBytes { .. }
+                | MirInst::BytesLen { .. }
+                | MirInst::BytesEq { .. }
+                | MirInst::PatternMatch { .. }
+                | MirInst::BytesCopy { .. }
+                | MirInst::ArrayGet { .. }
+                | MirInst::AssocGet { .. }
+                | MirInst::AssocSet { .. }
                 | MirInst::TrimFast { .. } => {
                     pure_arith = false;
                 }
@@ -82,7 +90,6 @@ pub(crate) fn analyze_effects_local(func: &mut MirFunction) -> usize {
                 | MirInst::LoadDynVar { .. }
                 | MirInst::StoreDynVar { .. }
                 | MirInst::GuardInt { .. }
-                | MirInst::AssocGet { .. }
                 | MirInst::AssocExists { .. }
                 | MirInst::ParamExpandGeneral { .. }
                 | MirInst::WordBuild { .. } => {

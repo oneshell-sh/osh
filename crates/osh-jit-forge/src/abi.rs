@@ -15,6 +15,24 @@ pub const RT_TRIM_LIT_PREFIX_SYMBOL: &str = "osh_rt_trim_lit_prefix";
 /// Specialized 3-arg helper for literal suffix trims (`${s%lit}`).
 pub const RT_TRIM_LIT_SUFFIX_SYMBOL: &str = "osh_rt_trim_lit_suffix";
 
+/// Imported symbol name emitted for [`osh_mir::MirInst::BytesEq`].
+pub const RT_BYTES_EQ_SYMBOL: &str = "osh_rt_bytes_eq";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::PatternMatch`].
+pub const RT_PATTERN_MATCH_SYMBOL: &str = "osh_rt_pattern_match";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::BytesCopy`].
+pub const RT_BYTES_COPY_SYMBOL: &str = "osh_rt_bytes_copy";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::ArrayGet`].
+pub const RT_ARRAY_GET_SYMBOL: &str = "osh_rt_array_get";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::AssocGet`].
+pub const RT_ASSOC_GET_SYMBOL: &str = "osh_rt_assoc_get";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::AssocSet`].
+pub const RT_ASSOC_SET_SYMBOL: &str = "osh_rt_assoc_set";
+
 /// Explicit reason a Tier-2 Forge JIT function returned control to the Tier-1 VM.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]

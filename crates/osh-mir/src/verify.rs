@@ -259,6 +259,11 @@ fn verify_inst(
             expect_ty(bb, rhs, MirTy::Int64, rt)?;
             expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
         }
+        MirInst::BoolNot { dst, src } => {
+            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
+            expect_ty(bb, src, MirTy::Bool, st)?;
+            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
+        }
         MirInst::IntToStatus { dst, src } => {
             let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
             expect_ty(bb, src, MirTy::Int64, st)?;
@@ -315,6 +320,41 @@ fn verify_inst(
             expect_ty(bb, dst_int, MirTy::Int64, dst_ty(dst_int))?;
             check_deopt(func, bb, use_pos, deopt, def_pos, dom)?;
         }
+        MirInst::BytesLen { dst, src } => {
+            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
+            expect_ty(bb, src, MirTy::Bytes, st)?;
+            expect_ty(bb, dst, MirTy::Int64, dst_ty(dst))?;
+        }
+        MirInst::BytesEq { dst, lhs, rhs } => {
+            let lt = check_use(func, bb, use_pos, lhs, def_pos, dom)?;
+            let rt = check_use(func, bb, use_pos, rhs, def_pos, dom)?;
+            expect_ty(bb, lhs, MirTy::Bytes, lt)?;
+            expect_ty(bb, rhs, MirTy::Bytes, rt)?;
+            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
+        }
+        MirInst::PatternMatch { dst, src, pat } => {
+            if (pat as usize) >= func.patterns.len() {
+                return Err(MirVerifyError::InvalidPattern {
+                    block: bb,
+                    pat,
+                    pat_count: func.patterns.len(),
+                });
+            }
+            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
+            expect_ty(bb, src, MirTy::Bytes, st)?;
+            expect_ty(bb, dst, MirTy::Bool, dst_ty(dst))?;
+        }
+        MirInst::BytesCopy { dst, src, slot } => {
+            check_slot(func, bb, slot)?;
+            let st = check_use(func, bb, use_pos, src, def_pos, dom)?;
+            expect_ty(bb, src, MirTy::Bytes, st)?;
+            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
+        }
+        MirInst::ArrayGet { dst, index, .. } => {
+            let it = check_use(func, bb, use_pos, index, def_pos, dom)?;
+            expect_ty(bb, index, MirTy::Int64, it)?;
+            expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
+        }
         MirInst::TrimFast { dst, src, pat, .. } => {
             if (pat as usize) >= func.patterns.len() {
                 return Err(MirVerifyError::InvalidPattern {
@@ -347,6 +387,12 @@ fn verify_inst(
             let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;
             expect_ty(bb, key, MirTy::Bytes, kt)?;
             expect_ty(bb, dst, MirTy::Bytes, dst_ty(dst))?;
+        }
+        MirInst::AssocSet { key, val, .. } => {
+            let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;
+            let vt = check_use(func, bb, use_pos, val, def_pos, dom)?;
+            expect_ty(bb, key, MirTy::Bytes, kt)?;
+            expect_ty(bb, val, MirTy::Bytes, vt)?;
         }
         MirInst::AssocExists { dst, key, .. } => {
             let kt = check_use(func, bb, use_pos, key, def_pos, dom)?;

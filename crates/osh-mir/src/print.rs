@@ -239,6 +239,10 @@ fn fmt_inst(func: &MirFunction, interner: &Interner, inst: &MirInst, out: &mut S
             fmt_dst(func, dst, out);
             let _ = write!(out, "icmp.{op} {lhs}, {rhs}");
         }
+        MirInst::BoolNot { dst, src } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(out, "bool.not {src}");
+        }
         MirInst::IntToStatus { dst, src } => {
             fmt_dst(func, dst, out);
             let _ = write!(out, "int_to_status {src}");
@@ -290,6 +294,34 @@ fn fmt_inst(func: &MirFunction, interner: &Interner, inst: &MirInst, out: &mut S
             fmt_dst(func, dst_int, out);
             let _ = write!(out, "guard.i64 {val}, {deopt}");
         }
+        MirInst::BytesLen { dst, src } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(out, "bytes.len {src}");
+        }
+        MirInst::BytesEq { dst, lhs, rhs } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(out, "bytes.eq {lhs}, {rhs}");
+        }
+        MirInst::PatternMatch { dst, src, pat } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(out, "pat.match {src}, pat{pat}");
+        }
+        MirInst::BytesCopy { dst, src, slot } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(out, "bytes.copy {src}, {slot}");
+        }
+        MirInst::ArrayGet {
+            dst,
+            arr_slot,
+            index,
+            one_based,
+        } => {
+            fmt_dst(func, dst, out);
+            let _ = write!(
+                out,
+                "array.get arr#{arr_slot}[{index}] (one_based={one_based})"
+            );
+        }
         MirInst::TrimFast {
             dst,
             src,
@@ -320,6 +352,16 @@ fn fmt_inst(func: &MirFunction, interner: &Interner, inst: &MirInst, out: &mut S
             out.push_str("assoc.get $");
             push_sym(out, interner, var);
             let _ = write!(out, "[{key}] [ic={cache_slot}]");
+        }
+        MirInst::AssocSet {
+            var,
+            key,
+            val,
+            cache_slot,
+        } => {
+            out.push_str("assoc.set $");
+            push_sym(out, interner, var);
+            let _ = write!(out, "[{key}], {val} [ic={cache_slot}]");
         }
         MirInst::AssocExists {
             dst,

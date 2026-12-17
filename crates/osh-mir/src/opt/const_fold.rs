@@ -185,6 +185,16 @@ impl FoldState {
                     self.const_bool[dst.index()] = Some(flag);
                 }
             }
+            MirInst::BoolNot { dst, src } => {
+                if let Some(flag) = self.const_bool[src.index()] {
+                    self.const_bool[dst.index()] = Some(!flag);
+                }
+            }
+            MirInst::BytesEq { dst, lhs, rhs } => {
+                if lhs == rhs {
+                    self.const_bool[dst.index()] = Some(true);
+                }
+            }
             MirInst::IntToStatus { dst, src } => {
                 if let Some(c) = self.const_int[src.index()] {
                     let bucket = usize::from(c != 0);
@@ -347,9 +357,15 @@ fn is_pure_for_dce(inst: &MirInst, const_int: &[Option<i64>]) -> bool {
         | MirInst::ISub { .. }
         | MirInst::IMul { .. }
         | MirInst::ICmp { .. }
+        | MirInst::BoolNot { .. }
         | MirInst::IntToStatus { .. }
         | MirInst::LoadLocalInt { .. }
         | MirInst::LoadLocalBytes { .. }
+        | MirInst::BytesLen { .. }
+        | MirInst::BytesEq { .. }
+        | MirInst::PatternMatch { .. }
+        | MirInst::BytesCopy { .. }
+        | MirInst::ArrayGet { .. }
         | MirInst::TrimFast { .. }
         | MirInst::ReplaceFast { .. } => true,
         // IDiv can deopt/trap on rhs == 0 or i64::MIN / -1; only pure if divisor is a safe constant.
@@ -364,6 +380,7 @@ fn is_pure_for_dce(inst: &MirInst, const_int: &[Option<i64>]) -> bool {
         | MirInst::GuardEpoch { .. }
         | MirInst::GuardInt { .. }
         | MirInst::AssocGet { .. }
+        | MirInst::AssocSet { .. }
         | MirInst::AssocExists { .. }
         | MirInst::ParamExpandGeneral { .. }
         | MirInst::WordBuild { .. }
