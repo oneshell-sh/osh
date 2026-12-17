@@ -11,15 +11,31 @@ use crate::input::{SIGINT, SIGWINCH, ZLE_SIGNAL_MASK};
 use crate::sync::{WidgetContext, pull_from_state, push_to_state};
 
 /// Maximum consecutive polls a watched fd may stay immediately readable while its
-/// handler either fails (non-zero status) or produces zero observable ZLE progress
-/// before being auto-unregistered to prevent busy-spin CPU burn.
-pub(crate) const MAX_CONSECUTIVE_NO_PROGRESS: u8 = 8;
+/// handler returns a non-zero status before being auto-unregistered.
+pub(crate) const MAX_CONSECUTIVE_FD_ERRORS: u8 = 4;
+
+/// Maximum consecutive immediately-readable cycles a healthy watched fd may fire
+/// without any `STDIN` activity before yielding via a short backoff poll.
+pub(crate) const MAX_BURST_FD_CYCLES: u8 = 16;
+
+/// Short backoff timeout (in ms) used when polling `STDIN` while noisy fds are throttled.
+const THROTTLED_FD_BACKOFF_MS: i32 = 25;
 
 pub(crate) enum FdPollStep {
     ReadStdin,
     ContinueLoop,
     Accept,
     Interrupt,
+}
+
+pub(crate) fn stdin_is_ready<W: OsWorld>(world: &mut W) -> bool {
+    world
+        .poll_readable(&[Fd::STDIN], 0)
+        .ok()
+        .is_some_and(|evs| {
+            evs.iter()
+                .any(|e| e.fd == Fd::STDIN && (e.readable || e.hangup))
+        })
 }
 
 impl ZleEditor {
@@ -30,18 +46,35 @@ impl ZleEditor {
         host: &mut H,
         out_fd: Fd,
     ) -> FdPollStep {
-        self.fd_no_progress
+        self.fd_consec_errors
+            .retain(|raw_fd, _| state.zle_fd_handlers.contains_key(raw_fd));
+        self.fd_burst_cycles
             .retain(|raw_fd, _| state.zle_fd_handlers.contains_key(raw_fd));
         let mut poll_fds = Vec::with_capacity(1 + state.zle_fd_handlers.len());
         poll_fds.push(Fd::STDIN);
+        let mut throttled_any = false;
         for &raw_fd in state.zle_fd_handlers.keys() {
-            if raw_fd != Fd::STDIN.as_raw()
-                && let Ok(fd) = Fd::new(raw_fd)
+            if raw_fd == Fd::STDIN.as_raw() {
+                continue;
+            }
+            if self
+                .fd_burst_cycles
+                .get(&raw_fd)
+                .is_some_and(|&c| c >= MAX_BURST_FD_CYCLES)
             {
+                throttled_any = true;
+                continue;
+            }
+            if let Ok(fd) = Fd::new(raw_fd) {
                 poll_fds.push(fd);
             }
         }
-        let events = match raw_guard.world_mut().poll_readable(&poll_fds, -1) {
+        let timeout_ms = if throttled_any {
+            THROTTLED_FD_BACKOFF_MS
+        } else {
+            -1
+        };
+        let events = match raw_guard.world_mut().poll_readable(&poll_fds, timeout_ms) {
             Ok(ev) => ev,
             Err(e) if e.is_interrupted() => {
                 let pending = raw_guard
@@ -59,13 +92,29 @@ impl ZleEditor {
             Err(_) => return FdPollStep::ReadStdin,
         };
         if events.is_empty() {
+            if throttled_any {
+                for count in self.fd_burst_cycles.values_mut() {
+                    if *count >= MAX_BURST_FD_CYCLES {
+                        *count = MAX_BURST_FD_CYCLES - 1;
+                    }
+                }
+                return FdPollStep::ContinueLoop;
+            }
             return FdPollStep::ReadStdin;
         }
-        self.fd_no_progress.retain(|&raw_fd, _| {
-            events
+        for &polled_fd in &poll_fds {
+            if polled_fd == Fd::STDIN {
+                continue;
+            }
+            let raw_fd = polled_fd.as_raw();
+            let ready = events
                 .iter()
-                .any(|ev| ev.fd.as_raw() == raw_fd && (ev.readable || ev.hangup || ev.error))
-        });
+                .any(|ev| ev.fd == polled_fd && (ev.readable || ev.hangup || ev.error));
+            if !ready {
+                self.fd_consec_errors.remove(&raw_fd);
+                self.fd_burst_cycles.remove(&raw_fd);
+            }
+        }
         let mut stdin_ready = false;
         let mut handled_any = false;
         for ev in events {
@@ -76,20 +125,16 @@ impl ZleEditor {
             let raw_fd = ev.fd.as_raw();
             if ev.error {
                 state.zle_fd_handlers.remove(&raw_fd);
-                self.fd_no_progress.remove(&raw_fd);
+                self.fd_consec_errors.remove(&raw_fd);
+                self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             }
             let Some(handler) = state.zle_fd_handlers.get(&raw_fd).cloned() else {
-                self.fd_no_progress.remove(&raw_fd);
+                self.fd_consec_errors.remove(&raw_fd);
+                self.fd_burst_cycles.remove(&raw_fd);
                 continue;
             };
             let is_hup = ev.hangup && !ev.readable;
-            let prev_buf = self.buffer.text().to_owned();
-            let prev_cursor = self.buffer.cursor_byte();
-            let prev_post = self.buffer.postdisplay().to_owned();
-            let prev_pre = self.buffer.predisplay().to_owned();
-            let prev_hl = self.buffer.region_highlight().to_vec();
-            let prev_status_msg = state.zle_status_msg.clone();
             let prev_unread_len = state.zle_unread_keys.len();
 
             let status = self.invoke_fd_handler_synced(
@@ -100,20 +145,15 @@ impl ZleEditor {
                 raw_guard.world_mut(),
                 host,
             );
+            if state.zle_unread_keys.len() > prev_unread_len {
+                self.fd_injected_unread = true;
+            }
             let same_handler = state.zle_fd_handlers.get(&raw_fd) == Some(&handler);
             if is_hup && same_handler {
                 state.zle_fd_handlers.remove(&raw_fd);
-                self.fd_no_progress.remove(&raw_fd);
+                self.fd_consec_errors.remove(&raw_fd);
+                self.fd_burst_cycles.remove(&raw_fd);
             } else if same_handler {
-                let made_progress = self.buffer.text() != prev_buf
-                    || self.buffer.cursor_byte() != prev_cursor
-                    || self.buffer.postdisplay() != prev_post
-                    || self.buffer.predisplay() != prev_pre
-                    || self.buffer.region_highlight() != prev_hl.as_slice()
-                    || state.zle_status_msg != prev_status_msg
-                    || state.zle_unread_keys.len() != prev_unread_len
-                    || state.zle_send_break
-                    || state.zle_accept_line;
                 let still_readable = raw_guard
                     .world_mut()
                     .poll_readable(&[ev.fd], 0)
@@ -122,18 +162,25 @@ impl ZleEditor {
                         evs.iter()
                             .any(|e| e.fd == ev.fd && (e.readable || e.hangup || e.error))
                     });
-                if !still_readable || (status.is_success() && made_progress) {
-                    self.fd_no_progress.remove(&raw_fd);
+                if !still_readable {
+                    self.fd_consec_errors.remove(&raw_fd);
+                    self.fd_burst_cycles.remove(&raw_fd);
+                } else if status.is_success() {
+                    self.fd_consec_errors.remove(&raw_fd);
+                    let burst = self.fd_burst_cycles.entry(raw_fd).or_insert(0);
+                    *burst = burst.saturating_add(1);
                 } else {
-                    let streak = self.fd_no_progress.entry(raw_fd).or_insert(0);
-                    *streak = streak.saturating_add(1);
-                    if *streak >= MAX_CONSECUTIVE_NO_PROGRESS {
+                    let errs = self.fd_consec_errors.entry(raw_fd).or_insert(0);
+                    *errs = errs.saturating_add(1);
+                    if *errs >= MAX_CONSECUTIVE_FD_ERRORS {
                         state.zle_fd_handlers.remove(&raw_fd);
-                        self.fd_no_progress.remove(&raw_fd);
+                        self.fd_consec_errors.remove(&raw_fd);
+                        self.fd_burst_cycles.remove(&raw_fd);
                     }
                 }
             } else {
-                self.fd_no_progress.remove(&raw_fd);
+                self.fd_consec_errors.remove(&raw_fd);
+                self.fd_burst_cycles.remove(&raw_fd);
             }
             handled_any = true;
             if std::mem::take(&mut state.zle_send_break) {
@@ -154,17 +201,9 @@ impl ZleEditor {
             let _ = self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
             self.render_current(state, raw_guard.world_mut(), out_fd);
         }
-        if !state.zle_unread_keys.is_empty() {
-            return FdPollStep::ContinueLoop;
-        }
-        let stdin_now_ready = stdin_ready
-            || (handled_any
-                && raw_guard
-                    .world_mut()
-                    .poll_readable(&[Fd::STDIN], 0)
-                    .ok()
-                    .is_some_and(|evs| evs.iter().any(|e| e.fd == Fd::STDIN)));
+        let stdin_now_ready = stdin_ready || (handled_any && stdin_is_ready(raw_guard.world_mut()));
         if stdin_now_ready {
+            self.fd_burst_cycles.clear();
             FdPollStep::ReadStdin
         } else {
             FdPollStep::ContinueLoop

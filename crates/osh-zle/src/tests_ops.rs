@@ -345,7 +345,7 @@ fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
 }
 
 #[test]
-fn zle_f_auto_unregisters_spinning_handlers_and_preserves_stdin_fairness() {
+fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     let mut world = MockWorld::new();
     let (stdin_r, stdin_w) = world.pipe_cloexec().expect("stdin pipe");
@@ -355,41 +355,27 @@ fn zle_f_auto_unregisters_spinning_handlers_and_preserves_stdin_fairness() {
     world.set_tty(Fd::STDERR, "/dev/pts/0");
     world.set_term_size(Fd::STDERR, 80, 24);
 
+    // 1. Failing callback (non-zero status) on a permanently readable fd auto-unregisters cleanly.
     let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
-    let (noop_r, noop_w) = world.pipe_cloexec().expect("noop pipe");
     world.write_fd(fail_w, b"stuck_err").expect("write fail");
-    world.write_fd(noop_w, b"stuck_noop").expect("write noop");
-
     state
         .zle_fd_handlers
         .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
-    state
-        .zle_fd_handlers
-        .insert(noop_r.as_raw(), SmallBytes::from("noop_fn"));
 
     let fail_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let noop_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let fail_cb = std::rc::Rc::clone(&fail_calls);
-    let noop_cb = std::rc::Rc::clone(&noop_calls);
-    let cap = usize::from(crate::fd_watch::MAX_CONSECUTIVE_NO_PROGRESS);
+    let cap = usize::from(crate::fd_watch::MAX_CONSECUTIVE_FD_ERRORS);
 
     let mut host = OpsHost {
         on_fd: Some(Box::new(move |_state, world, handler, _fd, _is_hup| {
-            let status = if handler == b"fail_fn" {
-                let n = fail_cb.get() + 1;
-                assert!(n <= cap + 2, "failing fd handler busy-spun past cap ({n})");
-                fail_cb.set(n);
-                ExitStatus::FAILURE
-            } else {
-                let n = noop_cb.get() + 1;
-                assert!(n <= cap + 2, "no-op fd handler busy-spun past cap ({n})");
-                noop_cb.set(n);
-                ExitStatus::SUCCESS
-            };
-            if fail_cb.get() == cap && noop_cb.get() == cap {
+            assert_eq!(handler, b"fail_fn");
+            let n = fail_cb.get() + 1;
+            assert!(n <= cap + 1, "failing fd handler busy-spun past cap ({n})");
+            fail_cb.set(n);
+            if n == cap {
                 let _ = world.write_fd(stdin_w, b"typed_ok\r");
             }
-            status
+            ExitStatus::FAILURE
         })),
         ..OpsHost::default()
     };
@@ -398,39 +384,117 @@ fn zle_f_auto_unregisters_spinning_handlers_and_preserves_stdin_fairness() {
     let res = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("typed_ok")));
     assert_eq!(fail_calls.get(), cap);
-    assert_eq!(noop_calls.get(), cap);
     assert!(!state.zle_fd_handlers.contains_key(&fail_r.as_raw()));
-    assert!(!state.zle_fd_handlers.contains_key(&noop_r.as_raw()));
 
-    // Fairness: a noisy watched fd making progress on every poll still lets STDIN complete.
-    let (noisy_r, noisy_w) = world.pipe_cloexec().expect("noisy pipe");
-    world.write_fd(noisy_w, b"stream").expect("write noisy");
-    world.write_fd(stdin_w, b"fair\r").expect("write stdin");
+    // 2. Healthy silent callback draining 12 consecutive lines without modifying UI
+    //    must complete all 12 without being falsely unregistered.
+    let (silent_r, silent_w) = world.pipe_cloexec().expect("silent pipe");
+    for i in 1..=12 {
+        world
+            .write_fd(silent_w, format!("line{i:02}\n").as_bytes())
+            .expect("write silent line");
+    }
     state
         .zle_fd_handlers
-        .insert(noisy_r.as_raw(), SmallBytes::from("noisy_fn"));
-    let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let noisy_cb = std::rc::Rc::clone(&noisy_calls);
-    let mut host2 = OpsHost {
-        on_fd: Some(Box::new(move |state, _world, _handler, _fd, _is_hup| {
-            let n = noisy_cb.get() + 1;
-            noisy_cb.set(n);
-            set_scalar(state, "POSTDISPLAY", &format!(" #{n}"));
+        .insert(silent_r.as_raw(), SmallBytes::from("silent_fn"));
+
+    let silent_lines = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let silent_cb = std::rc::Rc::clone(&silent_lines);
+    let mut host_silent = OpsHost {
+        on_fd: Some(Box::new(move |state, world, handler, fd, is_hup| {
+            assert_eq!(handler, b"silent_fn");
+            assert!(!is_hup);
+            let mut one_line = [0u8; 7];
+            let n = world.read_fd(fd, &mut one_line).expect("read one line");
+            assert_eq!(n, 7);
+            let count = silent_cb.get() + 1;
+            silent_cb.set(count);
+            if count == 12 {
+                set_scalar(state, "BUFFER", "drained12");
+                let _ = world.write_fd(stdin_w, b"\r");
+            }
             ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
     };
-    let res2 = editor.read_line(&mut state, &mut world, &mut host2);
-    assert_eq!(res2, ReadLineResult::Line(SmallBytes::from("fair")));
+
+    let res_silent = editor.read_line(&mut state, &mut world, &mut host_silent);
+    assert_eq!(
+        res_silent,
+        ReadLineResult::Line(SmallBytes::from("drained12"))
+    );
+    assert_eq!(silent_lines.get(), 12);
+    assert!(state.zle_fd_handlers.contains_key(&silent_r.as_raw()));
+    state.zle_fd_handlers.remove(&silent_r.as_raw());
+
+    // 3. Noisy callback injecting `zle -U x` on a permanently readable fd CANNOT starve
+    //    real `Fd::STDIN` (`\r` from stdin still accepts the line cleanly).
+    let (noisy_r, noisy_w) = world.pipe_cloexec().expect("noisy pipe");
+    world
+        .write_fd(noisy_w, b"always_ready")
+        .expect("write noisy");
+    world.write_fd(stdin_w, b"\r").expect("write stdin enter");
+    state
+        .zle_fd_handlers
+        .insert(noisy_r.as_raw(), SmallBytes::from("noisy_u_fn"));
+    let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let noisy_cb = std::rc::Rc::clone(&noisy_calls);
+    let mut host_noisy = OpsHost {
+        on_fd: Some(Box::new(move |state, _world, _handler, _fd, _is_hup| {
+            let n = noisy_cb.get() + 1;
+            assert!(n <= 4, "noisy zle -U fd handler starved STDIN ({n} calls)");
+            noisy_cb.set(n);
+            state.zle_unread_keys.push_front(b'x');
+            ExitStatus::SUCCESS
+        })),
+        ..OpsHost::default()
+    };
+    let res_noisy = editor.read_line(&mut state, &mut world, &mut host_noisy);
+    assert_eq!(res_noisy, ReadLineResult::Line(SmallBytes::empty()));
     assert!(noisy_calls.get() >= 1);
     assert!(state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
 
+    // Also verify multi-char real stdin input completes without starvation behind `zle -U x`.
+    state.zle_unread_keys.clear();
+    world
+        .write_fd(stdin_w, b"fair\r")
+        .expect("write stdin fair");
+    noisy_calls.set(0);
+    let res_fair = editor.read_line(&mut state, &mut world, &mut host_noisy);
+    assert_eq!(res_fair, ReadLineResult::Line(SmallBytes::from("fair")));
+    assert!(noisy_calls.get() >= 1);
+    assert!(state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
+
+    // Verify STDIN arriving mid-stream while `zle -U x` is injecting still accepts cleanly.
+    state.zle_unread_keys.clear();
+    let mid_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let mid_cb = std::rc::Rc::clone(&mid_calls);
+    let mut host_mid = OpsHost {
+        on_fd: Some(Box::new(move |state, world, _handler, _fd, _is_hup| {
+            let n = mid_cb.get() + 1;
+            assert!(
+                n <= 5,
+                "mid-stream zle -U handler starved STDIN ({n} calls)"
+            );
+            mid_cb.set(n);
+            state.zle_unread_keys.push_front(b'x');
+            if n == 3 {
+                let _ = world.write_fd(stdin_w, b"\r");
+            }
+            ExitStatus::SUCCESS
+        })),
+        ..OpsHost::default()
+    };
+    let res_mid = editor.read_line(&mut state, &mut world, &mut host_mid);
+    assert_eq!(res_mid, ReadLineResult::Line(SmallBytes::from("xx")));
+    assert_eq!(mid_calls.get(), 3);
+
     let _ = world.close_fd(noisy_w);
     let _ = world.close_fd(noisy_r);
+    let _ = world.close_fd(silent_w);
+    let _ = world.close_fd(silent_r);
     let _ = world.close_fd(fail_w);
     let _ = world.close_fd(fail_r);
-    let _ = world.close_fd(noop_w);
-    let _ = world.close_fd(noop_r);
     let _ = world.close_fd(stdin_w);
 }
 

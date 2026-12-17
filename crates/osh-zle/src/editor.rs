@@ -10,7 +10,7 @@ use osh_sys::{OsWorld, SavedTermios};
 use crate::ZleHost;
 use crate::buffer::EditBuffer;
 use crate::completion::CompletionSession;
-use crate::fd_watch::FdPollStep;
+use crate::fd_watch::{FdPollStep, stdin_is_ready};
 use crate::history_expand::expand_history_line;
 use crate::history_search::{HistoryNavigator, ISearchState};
 use crate::input::{
@@ -107,7 +107,9 @@ pub struct ZleEditor {
     prompt_expanded: SmallBytes,
     rprompt_expanded: SmallBytes,
     pub(crate) clear_next_frame: bool,
-    pub(crate) fd_no_progress: BTreeMap<i32, u8>,
+    pub(crate) fd_consec_errors: BTreeMap<i32, u8>,
+    pub(crate) fd_burst_cycles: BTreeMap<i32, u8>,
+    pub(crate) fd_injected_unread: bool,
 }
 
 impl ZleEditor {
@@ -154,7 +156,11 @@ impl ZleEditor {
         self.quote_next = false;
         self.pending_vi_op = None;
         self.clear_next_frame = false;
-        self.fd_no_progress.clear();
+        self.fd_consec_errors.clear();
+        self.fd_burst_cycles.clear();
+        if state.zle_unread_keys.is_empty() {
+            self.fd_injected_unread = false;
+        }
         state.reset_zle_ephemeral();
         self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
         self.last_widget = SmallBytes::empty();
@@ -191,10 +197,19 @@ impl ZleEditor {
                 self.render_current(state, raw_guard.world_mut(), out_fd);
             }
 
-            // Drain `zle -U` unread keys ahead of buffered type-ahead / raw stdin.
-            self.decoder.prepend_unread(&mut state.zle_unread_keys);
+            // Drain `zle -U` unread keys ahead of buffered type-ahead / raw stdin, while
+            // yielding to ready `Fd::STDIN` when unread keys were injected by a `zle -F` handler.
+            let defer_fd_unread = self.fd_injected_unread
+                && !state.zle_unread_keys.is_empty()
+                && (self.decoder.pending_len() > 0 || stdin_is_ready(raw_guard.world_mut()));
+            if !defer_fd_unread && !state.zle_unread_keys.is_empty() {
+                self.decoder.prepend_unread(&mut state.zle_unread_keys);
+                self.fd_injected_unread = false;
+            }
 
-            let pre_action = if self.decoder.pending_len() == 0 && !state.zle_fd_handlers.is_empty()
+            let pre_action = if self.decoder.pending_len() == 0
+                && !defer_fd_unread
+                && !state.zle_fd_handlers.is_empty()
             {
                 match self.poll_and_dispatch_fds(state, &mut raw_guard, host, out_fd) {
                     FdPollStep::ContinueLoop => continue,
@@ -543,9 +558,13 @@ impl ZleEditor {
         };
         let snap = push_to_state(&self.buffer, &ctx, state);
         let prev_active = state.zle_active;
+        let prev_unread_len = state.zle_unread_keys.len();
         state.zle_active = true;
         let _ = host.invoke_widget_fn(state, world, func_name, &[]);
         state.zle_active = prev_active;
+        if state.zle_unread_keys.len() > prev_unread_len {
+            self.fd_injected_unread = false;
+        }
         pull_from_state(&mut self.buffer, &snap, state);
     }
 

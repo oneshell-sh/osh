@@ -10,8 +10,11 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use osh::ShellSession;
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes};
-use osh_sys::{MockWorld, OsWorld};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pid, Signal};
+use osh_sys::{
+    DirEntry, FileMeta, ForkOutcome, KillTarget, MockWorld, OpenFlags, OsWorld, PollReady,
+    SavedTermios, SigDisp, SignalSet, SpawnSpec, SysError, WaitOpts, WaitStatus,
+};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
@@ -23,7 +26,7 @@ fn mock_tty_world(stdin: &[u8]) -> MockWorld {
     world
 }
 
-fn history_commands(sess: &ShellSession<MockWorld>) -> Vec<String> {
+fn history_commands<W: OsWorld>(sess: &ShellSession<W>) -> Vec<String> {
     sess.state
         .history
         .entries()
@@ -522,43 +525,33 @@ sys.stdout.buffer.write(bytes(buf_c))
 
 #[test]
 fn unreadable_histfile_is_never_truncated_or_overwritten_on_exit() {
-    // 1. MockWorld: unreadable symlink loop (`ELOOP`, not `ENOENT`) must never be clobbered.
-    let mut mock_world = mock_tty_world(b"echo should_not_clobber\rexit 0\r");
-    mock_world.add_symlink("/loop_hist", "/loop_hist");
-    let mut sess = ShellSession::new_fast(mock_world, DialectId::Zsh, true);
-    assert_eq!(
-        sess.eval_source(
-            b"HISTFILE=/loop_hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups\n"
-        ),
-        ExitStatus::SUCCESS
-    );
-    assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
-    let loop_path = NulFreeBytes::new("/loop_hist").expect("valid path");
-    let meta = sess.world.lstat(&loop_path).expect("lstat loop_hist");
-    assert!(
-        meta.is_symlink,
-        "unreadable $HISTFILE symlink loop was overwritten!"
-    );
+    // 1. MockWorld: unreadable symlink loop (`ELOOP`, not `ENOENT`) must never be clobbered
+    //    under either `APPEND_HISTORY` or `NO_APPEND_HISTORY`.
+    for opts in [
+        b"HISTFILE=/loop_hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups\n".as_slice(),
+        b"HISTFILE=/loop_hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt no_append_history\n".as_slice(),
+    ] {
+        let mut mock_world = mock_tty_world(b"echo should_not_clobber\rexit 0\r");
+        mock_world.add_symlink("/loop_hist", "/loop_hist");
+        let mut sess = ShellSession::new_fast(mock_world, DialectId::Zsh, true);
+        assert_eq!(sess.eval_source(opts), ExitStatus::SUCCESS);
+        assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
+        let loop_path = NulFreeBytes::new("/loop_hist").expect("valid path");
+        let meta = sess.world.lstat(&loop_path).expect("lstat loop_hist");
+        assert!(
+            meta.is_symlink,
+            "unreadable $HISTFILE symlink loop was overwritten!"
+        );
+    }
 
     // 2. Real Unix filesystem: `chmod 000` $HISTFILE in a writable directory must stay
-    //    completely untouched on exit (never replaced by `atomic_rewrite` with `disk_n == 0`).
+    //    completely untouched on exit under BOTH `APPEND_HISTORY` and `NO_APPEND_HISTORY`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
         let world_uid = osh_sys::UnixWorld::new().euid();
         if world_uid != 0 {
-            let root = make_temp_dir("unreadable");
-            let histfile = root.join("protected.hist");
-            let sentinel = ": 1700000001:0;echo precious_sentinel\n";
-            fs::write(&histfile, sentinel).expect("write sentinel");
-            fs::set_permissions(&histfile, fs::Permissions::from_mode(0o000))
-                .expect("chmod 000 histfile");
-            write_zshrc(
-                &root,
-                "PROMPT='OSH> '\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups extended_history\n",
-            );
-
             let body = r#"
 osh_bin, zdotdir, histfile = sys.argv[1], sys.argv[2], sys.argv[3]
 pid, master = spawn_osh_pty(osh_bin, zdotdir, histfile)
@@ -573,21 +566,172 @@ try:
 finally:
     os.close(master)
 "#;
-            let (ok, out, stderr) =
-                run_pty_script(body, &[root.to_str().unwrap(), histfile.to_str().unwrap()]);
-            fs::set_permissions(&histfile, fs::Permissions::from_mode(0o600))
-                .expect("restore histfile perms");
-            let after = fs::read_to_string(&histfile).expect("read histfile after exit");
-            let _ = fs::remove_dir_all(&root);
+            for (tag, rc) in [
+                (
+                    "unreadable-append",
+                    "PROMPT='OSH> '\nHISTSIZE=50\nSAVEHIST=50\nsetopt hist_save_no_dups extended_history\n",
+                ),
+                (
+                    "unreadable-noappend",
+                    "PROMPT='OSH> '\nHISTSIZE=50\nSAVEHIST=50\nsetopt no_append_history extended_history\n",
+                ),
+            ] {
+                let root = make_temp_dir(tag);
+                let histfile = root.join("protected.hist");
+                let sentinel = ": 1700000001:0;echo precious_sentinel\n";
+                fs::write(&histfile, sentinel).expect("write sentinel");
+                fs::set_permissions(&histfile, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 histfile");
+                write_zshrc(&root, rc);
 
-            assert!(
-                ok,
-                "unreadable histfile PTY test failed\nstderr={stderr}\nout={out:?}"
-            );
-            assert_eq!(
-                after, sentinel,
-                "unreadable $HISTFILE was overwritten or truncated on exit!"
-            );
+                let (ok, out, stderr) =
+                    run_pty_script(body, &[root.to_str().unwrap(), histfile.to_str().unwrap()]);
+                fs::set_permissions(&histfile, fs::Permissions::from_mode(0o600))
+                    .expect("restore histfile perms");
+                let after = fs::read_to_string(&histfile).expect("read histfile after exit");
+                let _ = fs::remove_dir_all(&root);
+
+                assert!(ok, "{tag} PTY test failed\nstderr={stderr}\nout={out:?}");
+                assert_eq!(
+                    after, sentinel,
+                    "{tag}: unreadable $HISTFILE was overwritten or truncated on exit!"
+                );
+            }
         }
     }
+}
+
+struct FaultHistWorld {
+    inner: MockWorld,
+    target: &'static [u8],
+    read_fault: (usize, usize),  // (skip, fail)
+    write_fault: (usize, usize), // (skip, fail)
+}
+
+fn check_fault(pair: &mut (usize, usize)) -> Result<(), SysError> {
+    if pair.0 > 0 {
+        pair.0 -= 1;
+    } else if pair.1 > 0 {
+        pair.1 -= 1;
+        return Err(SysError::new(13, "open"));
+    }
+    Ok(())
+}
+
+macro_rules! delegate_os_world {
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) })*
+    };
+    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.inner.$name($($arg),*) })*
+    };
+}
+
+impl OsWorld for FaultHistWorld {
+    fn open_fd(&mut self, p: &NulFreeBytes, f: OpenFlags, m: u32) -> Result<Fd, SysError> {
+        if p.as_bytes() == self.target {
+            if f.read && !f.write {
+                check_fault(&mut self.read_fault)?;
+            } else if f.write {
+                check_fault(&mut self.write_fault)?;
+            }
+        }
+        self.inner.open_fd(p, f, m)
+    }
+    delegate_os_world! {
+        fn pipe_cloexec(&mut self) -> Result<(Fd, Fd), SysError>;
+        fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError>;
+        fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError>;
+        fn close_fd(&mut self, fd: Fd) -> Result<(), SysError>;
+        fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
+        fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
+        fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError>;
+        fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError>;
+        fn exit_subshell(&mut self, status: ExitStatus) -> !;
+        fn wait_pid(&mut self, pid: Pid, opts: WaitOpts) -> Result<WaitStatus, SysError>;
+        fn send_signal(&mut self, t: KillTarget, s: Signal) -> Result<(), SysError>;
+        fn set_signal_disposition(&mut self, s: Signal, d: SigDisp) -> Result<(), SysError>;
+        fn take_pending_signals(&mut self) -> SignalSet;
+        fn take_pending_signals_masked(&mut self, mask: SignalSet) -> SignalSet;
+        fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError>;
+        fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError>;
+        fn chdir(&mut self, p: &NulFreeBytes) -> Result<(), SysError>;
+        fn umask(&mut self, mask: Option<u32>) -> u32;
+        fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>;
+        fn raw_mode_restore(&mut self, fd: Fd, s: &SavedTermios) -> Result<(), SysError>;
+        fn poll_readable(&mut self, fds: &[Fd], t: i32) -> Result<Vec<PollReady>, SysError>;
+    }
+    delegate_os_world! {
+        fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64;
+        fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
+        fn stat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn lstat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
+        fn read_dir(&self, p: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;
+        fn pid(&self) -> Pid;
+        fn isatty(&self, fd: Fd) -> bool;
+        fn term_size(&self, fd: Fd) -> Option<(u16, u16)>;
+    }
+}
+
+#[test]
+fn share_history_failed_sync_preserves_cursor_and_failed_write_never_reemits_foreign() {
+    // 1. Failed pre-append sync read must NOT advance `imported_file_size` past unread foreign entries.
+    let cmd1 = "print -r -- 'echo foreign_unread' >> \"$HISTFILE\"";
+    let mut inner = mock_tty_world(format!("{cmd1}\r\r\x04").as_bytes());
+    inner.add_file("/shared.hist", b"echo init\n".to_vec());
+    let world = FaultHistWorld {
+        inner,
+        target: b"/shared.hist",
+        read_fault: (1, 1), // allow startup read; fail post-command sync read once
+        write_fault: (0, 0),
+    };
+    let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+    assert_eq!(
+        sess.eval_source(
+            b"HISTFILE=/shared.hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt share_history\n"
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
+    let cmds = history_commands(&sess);
+    assert!(
+        cmds.iter().any(|c| c == "echo foreign_unread"),
+        "failed sync advanced cursor past unread foreign entry; cmds={cmds:?}"
+    );
+    assert_eq!(cmds.iter().filter(|c| c.as_str() == cmd1).count(), 1);
+
+    // 2. Foreign entries imported before a failed local append must NOT be re-emitted on exit.
+    let cmd2 = "print -r -- 'echo foreign_once' >> \"$HISTFILE\"";
+    let mut inner2 = mock_tty_world(format!("{cmd2}\r\x04").as_bytes());
+    inner2.add_file("/shared2.hist", b"echo seed2\n".to_vec());
+    let world2 = FaultHistWorld {
+        inner: inner2,
+        target: b"/shared2.hist",
+        read_fault: (0, 0),
+        write_fault: (1, 1), // allow redirect write; fail post-command history append once
+    };
+    let mut sess2 = ShellSession::new_fast(world2, DialectId::Zsh, true);
+    assert_eq!(
+        sess2.eval_source(
+            b"HISTFILE=/shared2.hist\nHISTSIZE=50\nSAVEHIST=50\nsetopt share_history\n"
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(sess2.run_interactive_zle(), ExitStatus::SUCCESS);
+    let disk = String::from_utf8_lossy(
+        sess2
+            .world
+            .inner
+            .virtual_file("/shared2.hist")
+            .expect("saved shared2.hist"),
+    );
+    assert_eq!(
+        disk.lines().filter(|&l| l == "echo foreign_once").count(),
+        1,
+        "imported foreign entry was re-emitted after failed local write: {disk:?}"
+    );
+    assert!(
+        disk.contains(cmd2),
+        "unsaved local entry lost after retry on exit: {disk:?}"
+    );
 }

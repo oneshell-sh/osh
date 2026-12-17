@@ -7,7 +7,37 @@ use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
+use osh_state::{HotOptions, ShellState};
 use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
+
+#[derive(Copy, Clone)]
+enum RcStage {
+    Zshenv,
+    Zprofile,
+    Zshrc,
+    Zlogin,
+    Zlogout,
+}
+
+impl RcStage {
+    const fn filename(self) -> &'static [u8] {
+        match self {
+            Self::Zshenv => b".zshenv",
+            Self::Zprofile => b".zprofile",
+            Self::Zshrc => b".zshrc",
+            Self::Zlogin => b".zlogin",
+            Self::Zlogout => b".zlogout",
+        }
+    }
+
+    const fn enabled_for(self, login: bool, interactive: bool) -> bool {
+        match self {
+            Self::Zshenv => true,
+            Self::Zprofile | Self::Zlogin | Self::Zlogout => login,
+            Self::Zshrc => interactive,
+        }
+    }
+}
 
 fn main() {
     let config = match parse_args(std::env::args_os()) {
@@ -43,9 +73,6 @@ fn main() {
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
     {
-        let mut rc_zdotdir: Option<Vec<u8>> = None;
-        let mut rc_home: Option<Vec<u8>> = None;
-        let need_rcs = !config.no_rcs;
         let env_count = os_environ_count();
         session.state.import_env_bulk(env_count, |insert| {
             let mut saw_pwd = false;
@@ -53,13 +80,6 @@ fn main() {
             visit_os_environ(|kb, vb| {
                 if kb.is_empty() {
                     return;
-                }
-                if need_rcs && !vb.is_empty() {
-                    if kb == b"ZDOTDIR" {
-                        rc_zdotdir = Some(vb.to_vec());
-                    } else if kb == b"HOME" {
-                        rc_home = Some(vb.to_vec());
-                    }
                 }
                 if kb == b"PWD" {
                     saw_pwd = true;
@@ -94,6 +114,9 @@ fn main() {
         }
         session.set_invocation_args(config.arg0, config.positional);
 
+        if config.no_rcs {
+            let _ = session.state.set_zsh_option("rcs", false);
+        }
         for (flag, enable) in config.short_opts {
             match flag {
                 b'e' => {
@@ -120,31 +143,93 @@ fn main() {
             }
         }
 
-        if !config.no_rcs
-            && let Some(dir) = rc_zdotdir.or(rc_home)
-        {
-            session.source_rc_if_exists(&join_rc(&dir, b".zshenv"));
-            if config.login {
-                session.source_rc_if_exists(&join_rc(&dir, b".zprofile"));
+        for stage in [
+            RcStage::Zshenv,
+            RcStage::Zprofile,
+            RcStage::Zshrc,
+            RcStage::Zlogin,
+        ] {
+            if session.should_exit() {
+                break;
             }
-            if interactive {
-                session.source_rc_if_exists(&join_rc(&dir, b".zshrc"));
-            }
+            source_rc_stage(
+                &mut session,
+                stage,
+                config.no_rcs,
+                config.login,
+                interactive,
+            );
         }
     }
 
-    let _ = match config.mode {
-        RunMode::Command(cmd) => session.eval_command_string(cmd.as_bytes()),
-        RunMode::Script(path) => session.run_file(path.as_bytes()),
-        RunMode::Stdin if interactive && session.world.isatty(Fd::STDIN) => {
-            session.run_interactive_zle()
-        }
-        RunMode::Stdin => session.run_stdin(),
-        RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
-    };
+    if !session.should_exit() {
+        let _ = match config.mode {
+            RunMode::Command(cmd) => session.eval_command_string(cmd.as_bytes()),
+            RunMode::Script(path) => session.run_file(path.as_bytes()),
+            RunMode::Stdin if interactive && session.world.isatty(Fd::STDIN) => {
+                session.run_interactive_zle()
+            }
+            RunMode::Stdin => session.run_stdin(),
+            RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
+        };
+    }
+
+    let exit_status = session.state.last_status;
+    source_rc_stage(
+        &mut session,
+        RcStage::Zlogout,
+        config.no_rcs,
+        config.login,
+        interactive,
+    );
+    session.state.last_status = exit_status;
 
     let final_status = session.run_exit_traps();
     process::exit(final_status.code());
+}
+
+fn source_rc_stage(
+    session: &mut ShellSession<UnixWorld>,
+    stage: RcStage,
+    no_rcs: bool,
+    login: bool,
+    interactive: bool,
+) {
+    if no_rcs || !stage.enabled_for(login, interactive) || !session.state.hot_opt(HotOptions::RCS) {
+        return;
+    }
+    if let Some(dir) = rc_dir(&session.state) {
+        session.source_rc_if_exists(&join_rc(&dir, stage.filename()));
+    }
+}
+
+fn lookup_non_empty_var(state: &ShellState, name: &[u8]) -> Option<Vec<u8>> {
+    let sym = state.interner.lookup(name)?;
+    let val = state
+        .scopes
+        .get(sym, state.policy.scope_mode)?
+        .value
+        .as_ref()?;
+    let bytes = val.to_scalar_bytes(b' ');
+    (!bytes.is_empty()).then(|| bytes.as_bytes().to_vec())
+}
+
+fn rc_dir(state: &ShellState) -> Option<Vec<u8>> {
+    lookup_non_empty_var(state, b"ZDOTDIR")
+        .or_else(|| lookup_non_empty_var(state, b"HOME"))
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.as_bytes().to_vec())
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
 }
 
 fn join_rc(dir: &[u8], name: &[u8]) -> Vec<u8> {
