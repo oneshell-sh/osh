@@ -405,7 +405,20 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamOp::None | ParamOp::Trim { .. } | ParamOp::Replace { .. }
         )
     {
-        return Err(VmError::Runtime("parameter not set".to_owned()));
+        let label = match (target_sym, &param.target) {
+            (Some(sym), _) => ctx
+                .state
+                .interner
+                .try_resolve(sym)
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
+            (None, osh_hir::ParamTarget::Positional(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let msg = match label {
+            Some(name) => format!("{name}: parameter not set"),
+            None => "parameter not set".to_owned(),
+        };
+        return Err(VmError::Runtime(msg));
     }
 
     Ok((val, mixed_glob_segments))

@@ -496,3 +496,92 @@ fn read_pad_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> &'a [u8] {
     }
     arg
 }
+
+/// Zsh `(#)` / `(#X)` flag: evaluates each element as arithmetic and converts to character bytes.
+pub(crate) fn apply_zsh_codepoint_flag<
+    W: osh_sys::OsWorld,
+    B: crate::traits::BuiltinDispatcher<W>,
+>(
+    ctx: &mut crate::vm::ExecCtx<'_, W, B>,
+    val: ParamVal,
+    has_x_flag: bool,
+    indexing: StrIndexing,
+) -> Result<ParamVal, VmError> {
+    let multibyte = ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE);
+    let convert =
+        |ctx: &mut crate::vm::ExecCtx<'_, W, B>, input: &[u8]| -> Result<SmallBytes, VmError> {
+            let n = match eval_arith_strict_bytes(ctx, input) {
+                Ok(v) => v,
+                Err(err) => {
+                    if has_x_flag {
+                        return Err(err);
+                    }
+                    return Ok(SmallBytes::empty());
+                }
+            };
+            if !multibyte {
+                return Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]));
+            }
+            if indexing.is_utf8() {
+                if let Ok(code) = u32::try_from(n)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    let mut buf = [0u8; 4];
+                    return Ok(SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()));
+                }
+                if has_x_flag {
+                    return Err(VmError::Runtime("character not in range".to_owned()));
+                }
+                return Ok(SmallBytes::empty());
+            }
+            if (0..=0x7f).contains(&n) {
+                return Ok(SmallBytes::from_slice(&[n as u8]));
+            }
+            if has_x_flag {
+                return Err(VmError::Runtime("character not in range".to_owned()));
+            }
+            Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]))
+        };
+
+    match val {
+        ParamVal::Unset => Ok(ParamVal::Scalar(convert(ctx, b"")?)),
+        ParamVal::Scalar(s) => Ok(ParamVal::Scalar(convert(ctx, s.as_bytes())?)),
+        ParamVal::Array(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(convert(ctx, e.as_bytes())?);
+            }
+            Ok(ParamVal::Array(out))
+        }
+        ParamVal::Assoc(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                out.push((k, convert(ctx, v.as_bytes())?));
+            }
+            Ok(ParamVal::Assoc(out))
+        }
+    }
+}
+
+fn eval_arith_strict_bytes<W: osh_sys::OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
+    ctx: &mut crate::vm::ExecCtx<'_, W, B>,
+    input: &[u8],
+) -> Result<i64, VmError> {
+    if input.iter().all(u8::is_ascii_whitespace) {
+        return Ok(0);
+    }
+    let mut mini = osh_hir::HirUnit::new(ctx.state.policy.dialect);
+    let sp = osh_core::Span::new(osh_core::SourceId(0), 0, 0);
+    let wid = mini.alloc_word(
+        osh_hir::WordExpr {
+            parts: smallvec::smallvec![osh_hir::WordPart::Literal {
+                bytes: SmallBytes::from_slice(input),
+                quoted: true,
+            }],
+            concat_override: None,
+        },
+        sp,
+    );
+    let aid = mini.alloc_arith(osh_hir::ArithExpr::Dynamic(wid), sp);
+    Ok(crate::arith::eval_arith(ctx, &mini, aid)?.to_int())
+}

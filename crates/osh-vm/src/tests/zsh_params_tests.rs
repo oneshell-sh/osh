@@ -594,3 +594,154 @@ fn exact_subscript_flag_lazy_tables_and_prompt_n_arg0() {
         b"osh"
     );
 }
+
+#[test]
+fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    let mut world = MockWorld::new();
+    let mut builtins = TestBuiltins;
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+    let pol = state.policy.clone();
+
+    let sym_w = state.intern_str("W");
+    state
+        .scopes
+        .set_var(
+            sym_w,
+            Value::Scalar("FOOBAR".into()),
+            AssignScope::Global,
+            &pol,
+        )
+        .unwrap();
+    let sym_s = state.intern_str("string");
+    state
+        .scopes
+        .set_var(
+            sym_s,
+            Value::Scalar(SmallBytes::from_slice(b"foo\0bar")),
+            AssignScope::Global,
+            &pol,
+        )
+        .unwrap();
+    let sym_lc = state.intern_str("LC_ALL");
+    state
+        .scopes
+        .set_var(sym_lc, Value::Scalar("C".into()), AssignScope::Global, &pol)
+        .unwrap();
+
+    // 1. `:W_B_l` splits on `B`, preserves `B`, lowercases each word -> `fooBar`.
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let w_mod = param_word(
+        &mut unit,
+        ParamExpand {
+            modifiers: smallvec![osh_hir::ZshModifier::WordApply {
+                sep: Some(SmallBytes::from("B")),
+                inner: Box::new(osh_hir::ZshModifier::Lower),
+            }],
+            ..ParamExpand::named(sym_w)
+        },
+    );
+    // 2. `${string[(pws:\0:)1]}` splits on decoded NUL byte -> `foo`.
+    let w_sub_key = unit.alloc_word(WordExpr::literal("(pws:\\0:)1", false), span());
+    let w_sub = param_word(
+        &mut unit,
+        ParamExpand {
+            subscript: Some(Subscript::Key(w_sub_key)),
+            ..ParamExpand::named(sym_s)
+        },
+    );
+    // 3. `${(#)unset_x}` evaluates unset -> 0 -> NUL byte.
+    let sym_unset = state.intern_str("unset_x");
+    let w_nul = param_word(
+        &mut unit,
+        ParamExpand {
+            zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from("#"))],
+            ..ParamExpand::named(sym_unset)
+        },
+    );
+    // 4. `${(#X):-@}` fails with bad math expression; `${(#X):-0x80}` fails out-of-range under LC_ALL=C.
+    let w_at = unit.alloc_word(WordExpr::literal("@", false), span());
+    let w_bad_math = param_word(
+        &mut unit,
+        ParamExpand {
+            op: ParamOp::Default {
+                colon_null: true,
+                word: w_at,
+            },
+            zsh_flags: smallvec![
+                ZshParamFlag::Raw(SmallBytes::from("#")),
+                ZshParamFlag::Raw(SmallBytes::from("X")),
+            ],
+            ..ParamExpand::named(sym_unset)
+        },
+    );
+    let w_80 = unit.alloc_word(WordExpr::literal("0x80", false), span());
+    let w_oor = param_word(
+        &mut unit,
+        ParamExpand {
+            op: ParamOp::Default {
+                colon_null: true,
+                word: w_80,
+            },
+            zsh_flags: smallvec![
+                ZshParamFlag::Raw(SmallBytes::from("#")),
+                ZshParamFlag::Raw(SmallBytes::from("X")),
+            ],
+            ..ParamExpand::named(sym_unset)
+        },
+    );
+    // 5. `{$'\x80'..$'\x81'}` under `no_multibyte` + `LC_ALL=C` -> `["\\M-^@", "\\M-^A"]`.
+    let inner_b = unit.alloc_word(
+        WordExpr {
+            parts: smallvec![WordPart::Literal {
+                bytes: SmallBytes::from_slice(b"\x80..\x81"),
+                quoted: true,
+            }],
+            concat_override: None,
+        },
+        span(),
+    );
+    let w_brace = unit.alloc_word(
+        WordExpr {
+            parts: smallvec![WordPart::Brace(osh_hir::BraceExpr::Ccl(inner_b))],
+            concat_override: None,
+        },
+        span(),
+    );
+
+    let mut ctx = crate::vm::ExecCtx {
+        state: &mut state,
+        world: &mut world,
+        builtins: &mut builtins,
+        host: &mut host,
+        vm: &mut vm,
+    };
+    assert_eq!(
+        crate::expand::expand_word_scalar(&mut ctx, &unit, w_mod)
+            .unwrap()
+            .as_bytes(),
+        b"fooBar"
+    );
+    assert_eq!(
+        crate::expand::expand_word_scalar(&mut ctx, &unit, w_sub)
+            .unwrap()
+            .as_bytes(),
+        b"foo"
+    );
+    assert_eq!(
+        crate::expand::expand_word_scalar(&mut ctx, &unit, w_nul)
+            .unwrap()
+            .as_bytes(),
+        b"\0"
+    );
+    assert!(crate::expand::expand_word_scalar(&mut ctx, &unit, w_bad_math).is_err());
+    assert!(crate::expand::expand_word_scalar(&mut ctx, &unit, w_oor).is_err());
+
+    ctx.state.set_zsh_option("multibyte", false).unwrap();
+    let brace_fields = crate::expand::expand_word_fields(&mut ctx, &unit, w_brace).unwrap();
+    assert_eq!(
+        brace_fields,
+        vec![SmallBytes::from("\\M-^@"), SmallBytes::from("\\M-^A")]
+    );
+}

@@ -526,11 +526,13 @@ fn parse_single_modifier(
         b'Q' => Ok(Some(ZshModifier::Unquote)),
         b'c' | b'p' | b'&' => Ok(None),
         b'w' | b'W' => {
-            if m == b'W' && *i < rest.len() {
-                let _ = read_flag_arg(rest, i);
-            }
+            let sep = (m == b'W' && *i < rest.len()).then(|| read_flag_arg(rest, i));
             if *i < rest.len() && rest[*i] != b':' {
-                parse_single_modifier(rest, i, allow_count, span, ctx)
+                let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
+                Ok(inner.map(|im| ZshModifier::WordApply {
+                    sep,
+                    inner: Box::new(im),
+                }))
             } else {
                 Ok(None)
             }

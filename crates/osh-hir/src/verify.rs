@@ -530,7 +530,9 @@ impl Verifier<'_> {
                 self.word(*pattern)?;
                 self.word(*replacement)?;
             }
-            ZshModifier::Repeat { inner, .. } => self.verify_modifier(inner)?,
+            ZshModifier::Repeat { inner, .. } | ZshModifier::WordApply { inner, .. } => {
+                self.verify_modifier(inner)?;
+            }
             _ => {}
         }
         Ok(())

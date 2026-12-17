@@ -467,6 +467,14 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
             let mut rec = vec![name.to_vec()];
             rec.extend(args.iter().map(|a| a.as_bytes().to_vec()));
             self.calls.push((state.subshell_depth, rec));
+            // Mutate a probe variable to verify whether execution shared the parent ShellState
+            // (in-process zero-fork) vs an isolated logical subshell fork.
+            let probe = state.intern_str("__zstat_probe");
+            let pol = state.policy.clone();
+            let val = osh_state::Value::Scalar(SmallBytes::from(self.calls.len().to_string()));
+            let _ = state
+                .scopes
+                .set_var(probe, val, osh_hir::AssignScope::Global, &pol);
             let _ = world.write_fd(Fd::STDOUT, b"1700000000\n");
             Ok(ExitStatus::SUCCESS)
         }
@@ -507,7 +515,8 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     let mut host = NoopEvalHost;
     let mut vm = ShellVm::new(None);
 
-    // 1. Pure `$(zstat -g -F %s +mtime /tmp/f)` runs in-process (subshell_level == 0, zero fork).
+    // 1. Pure `$(zstat -g -F %s +mtime /tmp/f)` runs in-process (zero fork) while exposing
+    // `ZSH_SUBSHELL == 1` inside the command substitution and restoring `0` afterward.
     let (u1, w1) = make_subst_unit(&["zstat", "-g", "-F", "%s", "+mtime", "/tmp/f"]);
     let mut ctx = crate::vm::ExecCtx {
         state: &mut state,
@@ -520,8 +529,19 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     assert_eq!(out.as_bytes(), b"1700000000");
     assert_eq!(builtins.calls.len(), 1);
     assert_eq!(
-        builtins.calls[0].0, 0,
-        "pure zstat must not fork a subshell"
+        builtins.calls[0].0, 1,
+        "pure zstat inside $(...) must observe ZSH_SUBSHELL == 1"
+    );
+    assert_eq!(state.subshell_depth, 0, "subshell_depth must be restored");
+    let probe_sym = state.interner.lookup(b"__zstat_probe").unwrap();
+    assert_eq!(
+        state
+            .scopes
+            .get(probe_sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' ')),
+        Some(SmallBytes::from("1")),
+        "pure zstat must run in-process without forking"
     );
 
     // 2. Mutating `-H` / `-A` flags bypass pure capture and run inside an isolated subshell (level 1).
@@ -539,4 +559,13 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     assert_eq!(builtins.calls.len(), 3);
     assert_eq!(builtins.calls[1].0, 1, "zstat -H must isolate in subshell");
     assert_eq!(builtins.calls[2].0, 1, "zstat -A must isolate in subshell");
+    assert_eq!(
+        state
+            .scopes
+            .get(probe_sym, state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' ')),
+        Some(SmallBytes::from("1")),
+        "mutating zstat -H/-A must isolate state mutations in subshell"
+    );
 }

@@ -667,3 +667,55 @@ fn unix_cmd_subst_pipeline_fallback_parity_and_zero_fd_leak() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capture_fast_path_executes_without_fork_and_falls_back_on_builtin_stage1() {
+    let mut state = osh_state::ShellState::new(osh_core::DialectId::Zsh, false);
+    let sym = state.intern_str("PATH");
+    let pol = state.policy.clone();
+    let val = osh_state::Value::Scalar("/usr/bin:/bin".into());
+    state
+        .scopes
+        .set_var(sym, val, osh_hir::AssignScope::Export, &pol)
+        .unwrap();
+    let mut world = osh_sys::UnixWorld::new();
+    let mut builtins = TestBuiltins;
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+    let mut ctx = crate::vm::ExecCtx {
+        state: &mut state,
+        world: &mut world,
+        builtins: &mut builtins,
+        host: &mut host,
+        vm: &mut vm,
+    };
+
+    let mut unit = HirUnit::new(osh_core::DialectId::Zsh);
+    let ext0 = simple_words(&mut unit, &["/bin/echo", "hello-fast"]);
+    let ext1 = simple_words(&mut unit, &["tr", "a-z", "A-Z"]);
+    let inproc0 = simple_words(&mut unit, &["echo", "inproc-fast"]);
+    let builtin1 = simple_words(&mut unit, &["cat"]);
+    let ps = [false, false];
+
+    let r1 = crate::vm::pipeline_fast::try_exec_pipeline_capture_posix_spawn(
+        &mut ctx,
+        &unit,
+        &[ext0, ext1],
+        &ps,
+    );
+    assert_eq!(r1.unwrap(), Some(SmallBytes::from("HELLO-FAST")));
+    let r2 = crate::vm::pipeline_fast::try_exec_pipeline_capture_posix_spawn(
+        &mut ctx,
+        &unit,
+        &[inproc0, ext1],
+        &ps,
+    );
+    assert_eq!(r2.unwrap(), Some(SmallBytes::from("INPROC-FAST")));
+    let r3 = crate::vm::pipeline_fast::try_exec_pipeline_capture_posix_spawn(
+        &mut ctx,
+        &unit,
+        &[inproc0, builtin1],
+        &ps,
+    );
+    assert_eq!(r3.unwrap(), None);
+}

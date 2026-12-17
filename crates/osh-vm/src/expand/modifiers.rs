@@ -100,6 +100,9 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Ok(cur)
         }
+        ZshModifier::WordApply { sep, inner } => {
+            apply_word_modifier(ctx, unit, val, sep.as_ref(), inner)
+        }
         ZshModifier::Substitute {
             pattern,
             replacement,
@@ -531,22 +534,88 @@ fn emit_zsh_nicechar(b: u8, out: &mut Vec<u8>) {
     }
 }
 
-/// Zsh `(#)` flag: converts an integer codepoint string into its character (UTF-8 or single byte).
-pub(crate) fn zsh_codepoint_to_utf8(input: &[u8], indexing: StrIndexing) -> SmallBytes {
-    let Some(val) = crate::arith::parse::parse_zsh_number(input) else {
-        return SmallBytes::empty();
+/// Applies Zsh `:w<mod>` / `:W<delim><sep><delim><mod>` per-word to each scalar element,
+/// preserving exact separator runs unmodified between transformed words.
+fn apply_word_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    val: ParamVal,
+    sep: Option<&SmallBytes>,
+    inner: &ZshModifier,
+) -> Result<ParamVal, VmError> {
+    let mut transform = |s: SmallBytes| -> Result<SmallBytes, VmError> {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Ok(s);
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        match sep {
+            None => {
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_whitespace() {
+                        let start = i;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        out.extend_from_slice(&bytes[start..i]);
+                    } else {
+                        let start = i;
+                        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let w = SmallBytes::from_slice(&bytes[start..i]);
+                        let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
+                        out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                    }
+                }
+            }
+            Some(sep_sb) if sep_sb.is_empty() => {
+                let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(s), inner)?;
+                return Ok(res.to_scalar(b" "));
+            }
+            Some(sep_sb) => {
+                let pat = sep_sb.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    if let Some(rel) = bytes[i..].windows(pat.len()).position(|w| w == pat) {
+                        if rel > 0 {
+                            let w = SmallBytes::from_slice(&bytes[i..i + rel]);
+                            let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
+                            out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                        }
+                        out.extend_from_slice(pat);
+                        i += rel + pat.len();
+                    } else {
+                        let w = SmallBytes::from_slice(&bytes[i..]);
+                        let res = apply_single_modifier(ctx, unit, ParamVal::Scalar(w), inner)?;
+                        out.extend_from_slice(res.to_scalar(b" ").as_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(SmallBytes::from(out))
     };
-    let n = val.to_int();
-    if !indexing.is_utf8() {
-        return SmallBytes::from_slice(&[(n & 0xff) as u8]);
+
+    match val {
+        ParamVal::Unset => Ok(ParamVal::Unset),
+        ParamVal::Scalar(s) => Ok(ParamVal::Scalar(transform(s)?)),
+        ParamVal::Array(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(transform(e)?);
+            }
+            Ok(ParamVal::Array(out))
+        }
+        ParamVal::Assoc(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                out.push((k, transform(v)?));
+            }
+            Ok(ParamVal::Assoc(out))
+        }
     }
-    if let Ok(code) = u32::try_from(n)
-        && let Some(ch) = char::from_u32(code)
-    {
-        let mut buf = [0u8; 4];
-        return SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes());
-    }
-    SmallBytes::empty()
 }
 
 fn subst_literal_bytes(haystack: &[u8], pat: &[u8], rep: &[u8], global: bool) -> SmallBytes {

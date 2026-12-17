@@ -12,13 +12,13 @@ use rustc_hash::FxHashSet;
 use crate::error::VmError;
 use crate::expand::Segment;
 use crate::expand::modifiers::{
-    natural_cmp, natural_cmp_ci, natural_cmp_signed, zsh_codepoint_to_utf8, zsh_quote_backslash,
-    zsh_quote_double, zsh_quote_pattern, zsh_quote_plus, zsh_quote_single, zsh_unquote,
+    natural_cmp, natural_cmp_ci, natural_cmp_signed, zsh_quote_backslash, zsh_quote_double,
+    zsh_quote_pattern, zsh_quote_plus, zsh_quote_single, zsh_unquote,
 };
 use crate::expand::param::ops::has_raw_flag;
 use crate::expand::param::quote_ops::{
-    apply_pad_flags, zsh_decode_g_flag, zsh_quote_ansi_c, zsh_quote_minus, zsh_unquote_strict,
-    zsh_visible_bytes,
+    apply_pad_flags, apply_zsh_codepoint_flag, zsh_decode_g_flag, zsh_quote_ansi_c,
+    zsh_quote_minus, zsh_unquote_strict, zsh_visible_bytes,
 };
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing, join_with_ifs};
 use crate::expand::prompt::expand_prompt_with_host;
@@ -457,7 +457,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
             if consumed.hash_count {
                 Ok(val)
             } else {
-                Ok(val.map_strings(|s| zsh_codepoint_to_utf8(s.as_bytes(), indexing)))
+                apply_zsh_codepoint_flag(ctx, val, has_x_flag, indexing)
             }
         }
         b"t" => Ok(ParamVal::Scalar(describe_param_type(raw_type_info))),

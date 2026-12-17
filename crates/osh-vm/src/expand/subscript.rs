@@ -38,6 +38,9 @@ pub(super) struct ParsedSubFlags {
     pub(super) mode: Option<SubFlagMode>,
     pub(super) exact: bool,
     pub(super) begin_expr: Option<SmallBytes>,
+    pub(super) word_split: bool,
+    pub(super) print_escapes: bool,
+    pub(super) sep: Option<SmallBytes>,
 }
 
 impl ParsedSubFlags {
@@ -171,6 +174,44 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             let scalar_rest = strip_flag_prefix_scalar(scalar_word.as_bytes()).unwrap_or(pat_rest);
             (flags, pat_rest.to_vec(), scalar_rest.to_vec())
         };
+
+    // Zsh `(w)` / `(s:sep:)` / `(p)` scalar word-splitting subscript (`${s[(pws:\0:)1]}`).
+    if flags.word_split
+        && let ParamVal::Scalar(s) = val
+    {
+        let words = scalar::split_scalar_sub_words(ctx, s.as_bytes(), &flags);
+        let base = ctx.state.policy.array_base;
+        if let Some(mode) = flags.mode {
+            let opts = PatternOpts {
+                extended_glob: ctx.state.syntax.extended_glob,
+                ksh_glob: ctx.state.syntax.ksh_glob,
+                nocase: ctx.state.policy.glob_nocase,
+            };
+            let begin = match &flags.begin_expr {
+                Some(expr) => Some(coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int()),
+                None => None,
+            };
+            return Ok(Some(apply_array_pattern_sub(
+                &words,
+                mode,
+                flags.exact,
+                &pat_rest_owned,
+                &scalar_rest_owned,
+                opts,
+                begin,
+                base,
+            )));
+        }
+        if scalar::find_top_level_comma(&scalar_rest_owned).is_none() {
+            let idx = coerce_scalar_to_arith(ctx, &scalar_rest_owned, 0)?.to_int();
+            return Ok(Some(index_param_val(
+                ParamVal::Array(words),
+                idx,
+                base,
+                active_str_indexing(ctx),
+            )));
+        }
+    }
 
     // Check for pattern-bounded range slice like `$string[(r)b?r,(R)b?r]`.
     if !matches!(val, ParamVal::Assoc(_))
@@ -476,6 +517,9 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
     let mut mode: Option<SubFlagMode> = None;
     let mut exact = false;
     let mut begin_expr: Option<SmallBytes> = None;
+    let mut word_split = false;
+    let mut print_escapes = false;
+    let mut sep: Option<SmallBytes> = None;
     let mut i = 0usize;
     while i < flag_bytes.len() {
         let b = flag_bytes[i];
@@ -488,12 +532,18 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
             b'k' => mode = Some(SubFlagMode::FirstKeyPat),
             b'K' => mode = Some(SubFlagMode::AllKeyPat),
             b'e' => exact = true,
-            b'w' | b'f' | b'p' => {}
+            b'w' => word_split = true,
+            b'p' => print_escapes = true,
+            b'f' => {}
             b'b' => {
                 let arg = read_delim_arg(flag_bytes, &mut i)?;
                 begin_expr = Some(SmallBytes::from_slice(arg));
             }
-            b'n' | b's' => {
+            b's' => {
+                let arg = read_delim_arg(flag_bytes, &mut i)?;
+                sep = Some(SmallBytes::from_slice(arg));
+            }
+            b'n' => {
                 if !skip_delim_arg(flag_bytes, &mut i) {
                     return None;
                 }
@@ -506,6 +556,9 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
             mode,
             exact,
             begin_expr,
+            word_split,
+            print_escapes,
+            sep,
         },
         &raw[close + 1..],
     ))

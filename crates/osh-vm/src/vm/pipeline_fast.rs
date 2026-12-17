@@ -86,6 +86,20 @@ impl PipeSet {
     }
 }
 
+fn with_subshell_depth<W: OsWorld, B: BuiltinDispatcher<W>, T>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    inc: bool,
+    f: impl FnOnce(&mut ExecCtx<'_, W, B>) -> T,
+) -> T {
+    let saved = ctx.state.subshell_depth;
+    if inc {
+        ctx.state.subshell_depth = saved.saturating_add(1);
+    }
+    let res = f(ctx);
+    ctx.state.subshell_depth = saved;
+    res
+}
+
 fn close_opt_fd<W: OsWorld>(world: &mut W, slot: &mut Option<Fd>) {
     if let Some(fd) = slot.take() {
         let _ = world.close_fd(fd);
@@ -160,8 +174,13 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
         pipes,
     };
     let mut prepared = Vec::with_capacity(n);
+    let lastpipe = ctx.state.policy.lastpipe;
     for (i, &stage_id) in stages.iter().enumerate() {
-        let Some(stage) = prepare_stage(ctx, unit, stage_id, i, layout)? else {
+        let in_subshell = i + 1 < n || !lastpipe;
+        let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
+            prepare_stage(c, unit, stage_id, i, layout)
+        })?
+        else {
             return Ok(None);
         };
         prepared.push((i, stage));
@@ -209,7 +228,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
 /// Accepts either pure external stages `0..n` or a pure in-process stage-0 producer (`echo` or
 /// `print` with safe flags and bounded args) feeding external stages `1..n`. Returns `Ok(None)`
 /// without side effects or leaked descriptors when any stage requires the forked subshell path.
-pub(super) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     stages: &[StmtId],
@@ -256,7 +275,9 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
         pipes: &raw_pipes,
     };
 
-    let Some(stage0) = prepare_stage0(ctx, unit, stages[0], layout)? else {
+    let Some(stage0) =
+        with_subshell_depth(ctx, true, |c| prepare_stage0(c, unit, stages[0], layout))?
+    else {
         return Ok(None);
     };
     let (inproc_stage0, mut external_stages) = match stage0 {
@@ -269,20 +290,27 @@ fn exec_pipeline_capture_with_pipes<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let start_idx = usize::from(inproc_stage0.is_some());
 
+    let lastpipe = ctx.state.policy.lastpipe;
     for (i, &stage_id) in stages.iter().enumerate().skip(1) {
-        let Some(stage) = prepare_stage(ctx, unit, stage_id, i, layout)? else {
+        let in_subshell = i + 1 < n || !lastpipe;
+        let Some(stage) = with_subshell_depth(ctx, in_subshell, |c| {
+            prepare_stage(c, unit, stage_id, i, layout)
+        })?
+        else {
             return Ok(None);
         };
         external_stages.push((i, stage));
     }
 
     let stage0_status = match inproc_stage0 {
-        Some(prod) => Some(run_inproc_stage0(
-            ctx,
-            &prod,
-            pipe_set,
-            pipe_stderr.first().copied().unwrap_or(false),
-        )?),
+        Some(prod) => Some(with_subshell_depth(ctx, true, |c| {
+            run_inproc_stage0(
+                c,
+                &prod,
+                pipe_set,
+                pipe_stderr.first().copied().unwrap_or(false),
+            )
+        })?),
         None => None,
     };
 
@@ -697,49 +725,4 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     Ok(Some(actions))
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::tests::{TestBuiltins, simple_words};
-    use crate::traits::NoopEvalHost;
-    use crate::vm::ShellVm;
-
-    #[test]
-    fn capture_fast_path_executes_without_fork_and_falls_back_on_builtin_stage1() {
-        let mut state = osh_state::ShellState::new(osh_core::DialectId::Zsh, false);
-        let sym = state.intern_str("PATH");
-        let pol = state.policy.clone();
-        let val = Value::Scalar("/usr/bin:/bin".into());
-        state
-            .scopes
-            .set_var(sym, val, AssignScope::Export, &pol)
-            .unwrap();
-        let mut world = osh_sys::UnixWorld::new();
-        let mut builtins = TestBuiltins;
-        let mut host = NoopEvalHost;
-        let mut vm = ShellVm::new(None);
-        let mut ctx = ExecCtx {
-            state: &mut state,
-            world: &mut world,
-            builtins: &mut builtins,
-            host: &mut host,
-            vm: &mut vm,
-        };
-
-        let mut unit = HirUnit::new(osh_core::DialectId::Zsh);
-        let ext0 = simple_words(&mut unit, &["/bin/echo", "hello-fast"]);
-        let ext1 = simple_words(&mut unit, &["tr", "a-z", "A-Z"]);
-        let inproc0 = simple_words(&mut unit, &["echo", "inproc-fast"]);
-        let builtin1 = simple_words(&mut unit, &["cat"]);
-        let ps = [false, false];
-
-        let r1 = try_exec_pipeline_capture_posix_spawn(&mut ctx, &unit, &[ext0, ext1], &ps);
-        assert_eq!(r1.unwrap(), Some(SmallBytes::from("HELLO-FAST")));
-        let r2 = try_exec_pipeline_capture_posix_spawn(&mut ctx, &unit, &[inproc0, ext1], &ps);
-        assert_eq!(r2.unwrap(), Some(SmallBytes::from("INPROC-FAST")));
-        let r3 = try_exec_pipeline_capture_posix_spawn(&mut ctx, &unit, &[inproc0, builtin1], &ps);
-        assert_eq!(r3.unwrap(), None);
-    }
 }

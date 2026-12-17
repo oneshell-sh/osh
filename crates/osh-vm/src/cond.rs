@@ -217,7 +217,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     lhs_id: WordId,
     rhs_id: WordId,
 ) -> Result<bool, VmError> {
-    let lhs = expand_word_scalar(ctx, unit, lhs_id)?;
+    let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
             let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
@@ -314,7 +314,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(cmp)
         }
         b"-ef" => {
-            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(match (m1, m2) {
@@ -323,7 +323,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         b"-nt" => {
-            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(match (m1, m2) {
@@ -333,7 +333,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         b"-ot" => {
-            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(match (m1, m2) {

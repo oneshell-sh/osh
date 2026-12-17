@@ -5,6 +5,7 @@ use osh_hir::{BraceExpr, HirUnit};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
+use crate::expand::param::slice_ops::locale_is_utf8;
 use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -113,6 +114,16 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     _ => {}
                 }
+                return Ok(WordFragment::Cartesian {
+                    items,
+                    empty_annihilates: false,
+                });
+            }
+            if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE)
+                && let Some((b0, b1, step)) = try_parse_byte_brace_seq(expanded.as_bytes())
+            {
+                let utf8_loc = env_locale_is_utf8(ctx);
+                expand_byte_seq(b0, b1, step, utf8_loc, &mut items)?;
                 return Ok(WordFragment::Cartesian {
                     items,
                     empty_annihilates: false,
@@ -241,10 +252,14 @@ fn expand_char_seq(
             ));
         }
         if let Some(ch) = u32::try_from(cur).ok().and_then(char::from_u32) {
-            let mut buf = [0u8; 4];
-            let encoded = ch.encode_utf8(&mut buf);
+            let bytes = if (cur as u32) < 0x20 || (cur as u32) == 0x7f {
+                format_zsh_nicebyte(cur as u8, false)
+            } else {
+                let mut buf = [0u8; 4];
+                SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes())
+            };
             items.push(vec![Segment {
-                bytes: SmallBytes::from_slice(encoded.as_bytes()),
+                bytes,
                 quoted: true,
                 split_eligible: false,
                 glob_eligible: false,
@@ -287,8 +302,8 @@ fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
     let mut c0 = parts[0].chars();
     let mut c1 = parts[1].chars();
     if let (Some(a), None, Some(b), None) = (c0.next(), c0.next(), c1.next(), c1.next())
-        && a.is_ascii_alphabetic()
-        && b.is_ascii_alphabetic()
+        && a.is_ascii()
+        && b.is_ascii()
     {
         return Some(BraceExpr::CharSeq {
             start: a,
@@ -297,4 +312,87 @@ fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
         });
     }
     None
+}
+
+fn try_parse_byte_brace_seq(raw: &[u8]) -> Option<(u8, u8, Option<i64>)> {
+    if raw.len() == 4 && &raw[1..3] == b".." {
+        return Some((raw[0], raw[3], None));
+    }
+    if raw.len() >= 7 && &raw[1..3] == b".." && &raw[4..6] == b".." {
+        let step = std::str::from_utf8(&raw[6..]).ok()?.parse::<i64>().ok()?;
+        return Some((raw[0], raw[3], Some(step)));
+    }
+    None
+}
+
+fn expand_byte_seq(
+    start: u8,
+    end: u8,
+    step: Option<i64>,
+    utf8_loc: bool,
+    items: &mut Vec<Vec<Segment>>,
+) -> Result<(), VmError> {
+    let s = i64::from(start);
+    let e = i64::from(end);
+    let raw_step = step.unwrap_or(if s <= e { 1 } else { -1 });
+    if raw_step == 0 {
+        return Err(VmError::Runtime(
+            "brace sequence step cannot be 0".to_owned(),
+        ));
+    }
+    let dir_step = if s <= e {
+        raw_step.abs()
+    } else {
+        -raw_step.abs()
+    };
+    let reverse_order = step.is_some_and(|st| st < 0);
+    let mut cur = s;
+    while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
+        if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
+            return Err(VmError::Runtime(
+                "brace expansion limit exceeded".to_owned(),
+            ));
+        }
+        items.push(vec![Segment {
+            bytes: format_zsh_nicebyte(cur as u8, utf8_loc),
+            quoted: true,
+            split_eligible: false,
+            glob_eligible: false,
+        }]);
+        cur += dir_step;
+    }
+    if reverse_order {
+        items.reverse();
+    }
+    Ok(())
+}
+
+fn format_zsh_nicebyte(b: u8, utf8_loc: bool) -> SmallBytes {
+    match b {
+        0x00..=0x1f => SmallBytes::from_slice(&[b'^', b + 0x40]),
+        0x20..=0x7e => SmallBytes::from_slice(&[b]),
+        0x7f => SmallBytes::from_slice(b"^?"),
+        0x80..=0x9f => SmallBytes::from_slice(&[b'\\', b'M', b'-', b'^', (b & 0x7f) + 0x40]),
+        0xa0..=0xff if utf8_loc => {
+            let mut buf = [0u8; 4];
+            SmallBytes::from_slice(char::from(b).encode_utf8(&mut buf).as_bytes())
+        }
+        0xa0..=0xfe => SmallBytes::from_slice(&[b'\\', b'M', b'-', b & 0x7f]),
+        0xff => SmallBytes::from_slice(b"\\M-^?"),
+    }
+}
+
+fn env_locale_is_utf8<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> bool {
+    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
+        if let Some(sym) = ctx.state.interner.lookup(name)
+            && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+            && let Some(ref val) = slot.value
+        {
+            let s = val.to_scalar_bytes(b' ');
+            if !s.is_empty() {
+                return locale_is_utf8(s.as_bytes());
+            }
+        }
+    }
+    true
 }

@@ -45,7 +45,15 @@ pub(super) fn check_err_action<W: OsWorld>(
     Ok(ControlFlow::Normal)
 }
 
-fn try_run_zerr_trap<W: OsWorld>(
+pub(super) fn has_zerr_trap(state: &ShellState) -> bool {
+    state.traps.get(TrapTrigger::Zerr).is_some()
+        || state
+            .interner
+            .lookup(b"TRAPZERR")
+            .is_some_and(|sym| state.functions.contains(sym))
+}
+
+pub(super) fn try_run_zerr_trap<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -66,15 +74,25 @@ fn try_run_zerr_trap<W: OsWorld>(
     let prev_noerrret = state.noerrreturn;
     state.noerrexit += 1;
     state.noerrreturn += 1;
+    let _ = crate::vm::unwind::take_last_err_aborted();
 
     let res = if let Some(TrapAction::Run { source, dialect }) = trap_cmd {
         match host.eval_bytes(state, world, dialect, source.as_bytes()) {
             Ok(_) => Ok(None),
             Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
-            Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
-                Ok(Some(ControlFlow::Exit(e)))
+            Err(VmError::Exit(e)) => {
+                if crate::vm::unwind::take_last_err_aborted() {
+                    Ok(None)
+                } else {
+                    Ok(Some(ControlFlow::Exit(e)))
+                }
             }
-            Err(e) => Err(e),
+            Err(VmError::Control(ControlFlow::Exit(e))) => Ok(Some(ControlFlow::Exit(e))),
+            Err(err) => {
+                let msg = crate::vm::unwind::format_vm_err(state, &err);
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                Ok(None)
+            }
         }
     } else if has_fn {
         let dialect = state.policy.dialect;
@@ -93,10 +111,19 @@ fn try_run_zerr_trap<W: OsWorld>(
                     Ok(None)
                 }
             }
-            Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) => {
-                Ok(Some(ControlFlow::Exit(e)))
+            Err(VmError::Exit(e)) => {
+                if crate::vm::unwind::take_last_err_aborted() {
+                    Ok(None)
+                } else {
+                    Ok(Some(ControlFlow::Exit(e)))
+                }
             }
-            Err(e) => Err(e),
+            Err(VmError::Control(ControlFlow::Exit(e))) => Ok(Some(ControlFlow::Exit(e))),
+            Err(err) => {
+                let msg = crate::vm::unwind::format_vm_err(state, &err);
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                Ok(None)
+            }
         }
     } else {
         Ok(None)

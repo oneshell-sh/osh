@@ -464,6 +464,11 @@ pub enum ZshModifier {
         #[rkyv(omit_bounds)]
         inner: Box<ZshModifier>,
     },
+    WordApply {
+        sep: Option<SmallBytes>,
+        #[rkyv(omit_bounds)]
+        inner: Box<ZshModifier>,
+    },
     Substitute {
         pattern: WordId,
         replacement: WordId,

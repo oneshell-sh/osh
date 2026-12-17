@@ -1,15 +1,52 @@
 //! Static PC-range unwind engine for `osh-vm` (`return`, `break`, `continue`, `exit`, `always`).
 
+use std::cell::Cell;
+
 use osh_core::ExitStatus;
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{ScopeKind, ShellState, Value};
 use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, UnwindKind};
 use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
-use crate::vm::traps::{check_err_action, run_func_exit_trap};
+use crate::vm::traps::{check_err_action, has_zerr_trap, run_func_exit_trap, try_run_zerr_trap};
 use crate::vm::{CallFrame, PendingAlways};
+
+thread_local! {
+    static LAST_ERR_ABORTED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn set_last_err_aborted(val: bool) {
+    LAST_ERR_ABORTED.with(|c| c.set(val));
+}
+
+pub(super) fn take_last_err_aborted() -> bool {
+    LAST_ERR_ABORTED.with(|c| c.replace(false))
+}
+
+fn peek_last_err_aborted() -> bool {
+    LAST_ERR_ABORTED.with(Cell::get)
+}
+
+pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> String {
+    let prefix = state
+        .scopes
+        .frames
+        .iter()
+        .rev()
+        .find_map(|frame| match frame.kind {
+            ScopeKind::Function { name, .. } => state
+                .interner
+                .try_resolve(name)
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
+            _ => None,
+        });
+    match prefix {
+        Some(fn_name) => format!("{fn_name}: {err}\n"),
+        None => format!("osh: {err}\n"),
+    }
+}
 
 /// Unwinds active frames using the static PC-range unwind table, running any enclosing Zsh
 /// `always` blocks and restoring redirections, lexical scopes, and function frames.
@@ -21,21 +58,26 @@ pub(super) fn unwind_frames<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
+    let mut is_runtime_err = pending_err
+        .as_ref()
+        .is_some_and(|e| !matches!(e, VmError::Exit(_) | VmError::Control(_)));
+    let mut ran_err_zerr = false;
     while let Some(frame) = frames.last_mut() {
         let cur_pc = frame.pc.saturating_sub(1) as u32;
 
         // First check if an `always` block covers `cur_pc` inside this frame.
         if let Some((always_idx, always_pc, after_pc)) = find_enclosing_always(&frame.chunk, cur_pc)
         {
-            unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
-            let saved_status = state.last_status;
             if let Some(ref err) = pending_err
                 && !matches!(err, VmError::Exit(_) | VmError::Control(_))
             {
-                let msg = format!("osh: {err}\n");
+                let msg = format_vm_err(state, err);
                 let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
                 pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
+                set_last_err_aborted(true);
             }
+            unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
+            let saved_status = state.last_status;
             let _ = set_try_block_error(state, i64::from(pending_err.is_some()));
             frame.always_stack.push(PendingAlways {
                 flow,
@@ -124,15 +166,43 @@ pub(super) fn unwind_frames<W: OsWorld>(
             }
             ControlFlow::Return(st) => {
                 let finished = frames.pop().expect("active frame");
+                let always_override = finished.always_stack.first().map(|outermost| {
+                    if let Some(ref err) = outermost.pending_err {
+                        if read_try_block_error(state) != Some(0) {
+                            Err(err.clone())
+                        } else {
+                            Ok(ExitStatus::FAILURE)
+                        }
+                    } else {
+                        Ok(outermost.saved_status)
+                    }
+                });
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let was_fn = finished.is_function;
-                state.last_status = st;
+                let effective_st = match always_override {
+                    Some(Err(err)) => {
+                        let _ = cleanup_finished_frame(finished, state, world, host)?;
+                        state.last_status = ExitStatus::FAILURE;
+                        pending_err = Some(err);
+                        is_runtime_err = true;
+                        flow = ControlFlow::Normal;
+                        if frames.is_empty() {
+                            return Err(pending_err
+                                .take()
+                                .unwrap_or(VmError::Exit(ExitStatus::FAILURE)));
+                        }
+                        continue;
+                    }
+                    Some(Ok(saved_st)) => saved_st,
+                    None => st,
+                };
+                state.last_status = effective_st;
                 let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
                 if let Some(tf) = trap_flow {
                     flow = tf;
                     continue;
                 }
-                state.last_status = st;
+                state.last_status = effective_st;
                 if was_fn {
                     if !frames.is_empty() {
                         let err_flow = check_err_action(state, world, host)?;
@@ -146,6 +216,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 continue;
             }
             ControlFlow::Exit(st) => {
+                set_last_err_aborted(false);
                 let finished = frames.pop().expect("active frame");
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 state.last_status = st;
@@ -156,9 +227,48 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 continue;
             }
             ControlFlow::Normal => {
+                let has_active_redir = !frame.saved_redirs.is_empty()
+                    || frame
+                        .caller_redirs_on_return
+                        .as_ref()
+                        .is_some_and(|r| !r.is_empty());
+                let will_run_zerr = !ran_err_zerr
+                    && state.noerrexit == 0
+                    && !state.zerr_already_fired
+                    && has_zerr_trap(state);
+                if (has_active_redir || will_run_zerr)
+                    && let Some(ref err) = pending_err
+                    && !matches!(err, VmError::Exit(_) | VmError::Control(_))
+                {
+                    let msg = format_vm_err(state, err);
+                    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                    pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
+                    set_last_err_aborted(true);
+                }
                 let finished = frames.pop().expect("active frame");
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
+                if is_runtime_err && !ran_err_zerr {
+                    ran_err_zerr = true;
+                    state.last_status = ExitStatus::FAILURE;
+                    if state.noerrexit == 0 && !state.zerr_already_fired {
+                        let saved_abort = peek_last_err_aborted();
+                        if let Some(tf) =
+                            try_run_zerr_trap(state, world, host, ExitStatus::FAILURE)?
+                            && matches!(tf, ControlFlow::Exit(_))
+                        {
+                            flow = tf;
+                            pending_err = None;
+                            is_runtime_err = false;
+                            if frames.is_empty() {
+                                return Err(VmError::Exit(state.last_status));
+                            }
+                            continue;
+                        }
+                        set_last_err_aborted(saved_abort);
+                        state.last_status = ExitStatus::FAILURE;
+                    }
+                }
                 if frames.is_empty() {
                     return match pending_err.take() {
                         Some(err) => Err(err),

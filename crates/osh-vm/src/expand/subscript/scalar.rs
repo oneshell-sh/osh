@@ -506,3 +506,55 @@ fn resolve_slice_end_inclusive(idx: i64, len: usize, base: ArrayBase) -> usize {
         }
     }
 }
+
+pub(super) fn split_scalar_sub_words<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    input: &[u8],
+    flags: &ParsedSubFlags,
+) -> Vec<SmallBytes> {
+    if let Some(raw_sep) = &flags.sep {
+        let sep_sb = if flags.print_escapes {
+            crate::expand::param::quote_ops::zsh_decode_g_flag(raw_sep.as_bytes(), b"g::")
+        } else {
+            raw_sep.clone()
+        };
+        let sep = sep_sb.as_bytes();
+        if sep.is_empty() {
+            return if input.is_empty() {
+                Vec::new()
+            } else {
+                vec![SmallBytes::from_slice(input)]
+            };
+        }
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start <= input.len() {
+            if let Some(rel) = input[start..].windows(sep.len()).position(|w| w == sep) {
+                if rel > 0 {
+                    out.push(SmallBytes::from_slice(&input[start..start + rel]));
+                }
+                start += rel + sep.len();
+            } else {
+                if start < input.len() {
+                    out.push(SmallBytes::from_slice(&input[start..]));
+                }
+                break;
+            }
+        }
+        return out;
+    }
+    let ifs = crate::expand::glob_ifs::read_ifs(ctx);
+    let ifs_bytes = ifs.as_bytes();
+    if ifs_bytes.is_empty() {
+        return if input.is_empty() {
+            Vec::new()
+        } else {
+            vec![SmallBytes::from_slice(input)]
+        };
+    }
+    input
+        .split(|b| ifs_bytes.contains(b))
+        .filter(|piece| !piece.is_empty())
+        .map(SmallBytes::from_slice)
+        .collect()
+}

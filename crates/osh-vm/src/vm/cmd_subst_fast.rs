@@ -43,28 +43,15 @@ fn stmt_matches_live_alias(unit: &HirUnit, stmt_id: StmtId, state: &osh_state::S
         return false;
     };
     match stmt {
-        Stmt::Simple(sc) => {
-            for (idx, &wid) in sc.args.iter().enumerate() {
-                let Some((word, _)) = unit.word(wid) else {
-                    continue;
-                };
-                if word.parts.len() == 1
-                    && let WordPart::Literal {
-                        bytes,
-                        quoted: false,
-                    } = &word.parts[0]
-                    && let Some(sym) = state.interner.lookup(bytes.as_bytes())
-                {
-                    if idx == 0 && state.aliases.get_normal(sym).is_some() {
-                        return true;
-                    }
-                    if state.aliases.get_global(sym).is_some() {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
+        Stmt::Simple(sc) => sc.args.iter().enumerate().any(|(idx, &wid)| {
+            unit.word(wid).is_some_and(|(w, _)| {
+                matches!(w.parts.as_slice(), [WordPart::Literal { bytes, quoted: false }]
+                if state.interner.lookup(bytes.as_bytes()).is_some_and(|sym| {
+                    (idx == 0 && state.aliases.get_normal(sym).is_some())
+                        || state.aliases.get_global(sym).is_some()
+                }))
+            })
+        }),
         Stmt::List { first, second, .. } => {
             stmt_matches_live_alias(unit, *first, state)
                 || stmt_matches_live_alias(unit, *second, state)
@@ -84,6 +71,18 @@ fn stmt_matches_live_alias(unit: &HirUnit, stmt_id: StmtId, state: &osh_state::S
 /// Returns `Ok(Some(output))` when handled directly, or `Ok(None)` to fall back to the
 /// general forked subshell path.
 pub(super) fn try_exec_cmd_subst_fast<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+) -> Result<Option<SmallBytes>, VmError> {
+    let saved_depth = ctx.state.subshell_depth;
+    ctx.state.subshell_depth = saved_depth.saturating_add(1);
+    let res = try_exec_cmd_subst_fast_inner(ctx, unit, body);
+    ctx.state.subshell_depth = saved_depth;
+    res
+}
+
+fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     body: StmtId,
@@ -627,7 +626,9 @@ pub(super) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: WordId) -> bo
 
 fn modifier_is_pure(unit: &HirUnit, modifier: &ZshModifier) -> bool {
     match modifier {
-        ZshModifier::Repeat { inner, .. } => modifier_is_pure(unit, inner),
+        ZshModifier::Repeat { inner, .. } | ZshModifier::WordApply { inner, .. } => {
+            modifier_is_pure(unit, inner)
+        }
         ZshModifier::Substitute {
             pattern,
             replacement,
