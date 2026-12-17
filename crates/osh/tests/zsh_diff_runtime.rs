@@ -368,6 +368,7 @@ fn diff_runtime_09_jit_vs_no_jit_and_deopt() {
         let mut child = Command::new(OSH_BIN)
             .args(extra)
             .args(["-fc", sig_script])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

@@ -24,3 +24,6 @@ osh-parse-zsh.workspace = true
 osh-vm.workspace = true
 osh-builtins.workspace = true
 osh-zle.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

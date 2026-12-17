@@ -10,12 +10,17 @@ use std::time::Duration;
 const ZSH_BIN: &str = "/usr/bin/zsh";
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
-fn run_shell_c(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
+fn run_shell_args(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
     let out = Command::new(bin)
-        .args(["-fc", script])
+        .args(args)
+        .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("failed to execute {bin}: {e}"));
     (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
+}
+
+fn run_shell_c(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
+    run_shell_args(bin, &["-fc", script])
 }
 
 fn run_shell_stdin(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {
@@ -692,14 +697,10 @@ fn jit_vs_no_jit_parity_and_deopt() {
 
     for (name, script) in cases {
         let (j_out, j_err, j_code) = run_shell_c(OSH_BIN, script);
-        let n_res = Command::new(OSH_BIN)
-            .args(["--no-jit", "-fc", script])
-            .output()
-            .expect("run osh --no-jit");
-        let n_code = n_res.status.code().unwrap_or(-1);
+        let (n_out, n_err, n_code) = run_shell_args(OSH_BIN, &["--no-jit", "-fc", script]);
         assert_eq!(
             (j_out.as_slice(), j_err.as_slice(), j_code),
-            (n_res.stdout.as_slice(), n_res.stderr.as_slice(), n_code),
+            (n_out.as_slice(), n_err.as_slice(), n_code),
             "JIT vs --no-jit mismatch on {name}"
         );
         if name != "div_by_zero_uncaught" && name != "div_by_zero_deopt" {
@@ -718,13 +719,13 @@ fn jit_vs_no_jit_parity_and_deopt() {
         let mut child = Command::new(OSH_BIN)
             .args(extra_args)
             .args(["-fc", sig_script])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn osh signal deopt child");
         let pid = child.id();
-        let stdout = child.stdout.take().expect("child stdout");
-        let mut reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
         let mut first_line = String::new();
         reader.read_line(&mut first_line).expect("read ready line");
         assert_eq!(first_line, "ready\n");
@@ -736,7 +737,6 @@ fn jit_vs_no_jit_parity_and_deopt() {
             .status()
             .expect("send SIGUSR1");
         assert!(kill_st.success());
-
         let mut rest = String::new();
         reader.read_line(&mut rest).expect("read done line");
         let status = child.wait().expect("wait child");
