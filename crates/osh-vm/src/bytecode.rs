@@ -7,7 +7,7 @@ mod loops;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use osh_core::{ExitStatus, Symbol};
+use osh_core::{ExitStatus, SmallBytes, Symbol};
 use osh_hir::{
     ArithId, BlockScopeKind, CondId, HirUnit, ListOp, RedirId, Stmt, StmtId, WordId, verify_hir,
 };
@@ -340,7 +340,7 @@ impl Compiler<'_> {
         if self.unit.source_line_base == 0 {
             return None;
         }
-        let file_line = match self.unit.source.as_deref() {
+        let file_line = match self.unit.source.as_ref().map(SmallBytes::as_bytes) {
             None => self.unit.source_line_base,
             Some(src) => {
                 let rel =

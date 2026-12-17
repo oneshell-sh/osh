@@ -1,7 +1,7 @@
 //! Auxiliary helpers for canonical Zsh function formatting: name quoting, words,
 //! assignments, redirections, here-documents, and `[[ ... ]]` conditional expressions.
 
-use osh_core::{Interner, Span};
+use osh_core::{Interner, SmallBytes, Span};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, HereDocBody, HirUnit, OpenMode,
     RedirFd, RedirId, RedirKind, WordId, WordPart,
@@ -231,7 +231,7 @@ impl ZshFormatter<'_> {
     }
 
     fn extract_heredoc_delim(&self, op_span: Span) -> Vec<u8> {
-        let Some(src) = self.unit.source.as_deref() else {
+        let Some(src) = self.unit.source.as_ref().map(SmallBytes::as_bytes) else {
             return b"EOF".to_vec();
         };
         let base = self.unit.source_byte_base as usize;

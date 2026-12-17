@@ -26,7 +26,7 @@ pub struct HirUnit {
     /// Zsh function-relative `LINENO` (`file_line - func_line_base`).
     pub func_line_base: Option<u32>,
     /// Optional original source slice covering this unit for `LINENO` and `ZSH_DEBUG_CMD`.
-    pub source: Option<std::sync::Arc<[u8]>>,
+    pub source: Option<SmallBytes>,
 }
 
 impl HirUnit {
@@ -70,7 +70,7 @@ impl HirUnit {
         if self.source_line_base == 0 {
             return None;
         }
-        let Some(src) = self.source.as_deref() else {
+        let Some(src) = self.source.as_ref().map(SmallBytes::as_bytes) else {
             return Some(self.source_line_base);
         };
         let rel = offset.saturating_sub(self.source_byte_base) as usize;
@@ -93,7 +93,7 @@ impl HirUnit {
     /// Returns the raw source byte slice corresponding to `span`, when available.
     #[must_use]
     pub fn source_slice(&self, span: Span) -> Option<&[u8]> {
-        let src = self.source.as_deref()?;
+        let src = self.source.as_ref()?.as_bytes();
         let base = self.source_byte_base as usize;
         let start = (span.start as usize).checked_sub(base)?;
         let end = (span.end as usize).checked_sub(base)?;

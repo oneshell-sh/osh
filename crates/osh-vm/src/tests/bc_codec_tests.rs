@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Interner, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, ExitStatus, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_hir::{ArithBinOp, ArithExpr, HirUnit, LoopStmt, SimpleCmd, Stmt, WordExpr};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, MockWorld};
@@ -27,7 +27,7 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
     let mut unit = HirUnit::new(DialectId::Zsh);
     unit.source_byte_base = 0;
     unit.source_line_base = 1;
-    unit.source = Some(Arc::from(&source[..]));
+    unit.source = Some(SmallBytes::from_slice(source));
     let sp0 = Span::new(SourceId(1), 0, 16);
     let sp1 = Span::new(SourceId(1), 19, 30);
 
@@ -244,4 +244,69 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
 
     // Magic constant sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
+}
+
+#[test]
+fn decoded_bundle_shares_single_source_backing_across_chunks() {
+    let source = b"(( 1 + 1 ))\n(( 2 + 2 ))\n(( 3 + 3 ))\n";
+    let interner = Interner::new();
+    let mid = 12u32;
+    let end = source.len() as u32;
+
+    let make_unit = |start: u32, stop: u32, line: u32| {
+        let mut u = HirUnit::new(DialectId::Zsh);
+        u.source_byte_base = start;
+        u.source_line_base = line;
+        u.source = Some(SmallBytes::from_slice(
+            &source[start as usize..stop as usize],
+        ));
+        let sp = Span::new(SourceId(1), start, stop);
+        let root = u.alloc_stmt(Stmt::Empty, sp);
+        u.set_root(root);
+        compile_hir(Arc::new(u)).unwrap()
+    };
+
+    let c1 = make_unit(0, mid, 1);
+    let c2 = make_unit(mid, end, 2);
+    let opts = SyntaxOptions::default();
+    let stamp = FileStamp {
+        size: source.len() as u64,
+        content_hash: fast_hash64(source),
+        ..FileStamp::default()
+    };
+    let entries = [
+        CachedChunkRef {
+            start_byte: 0,
+            end_byte: mid,
+            syntax_opts: opts,
+            alias_fingerprint: 0,
+            disabled_reswords_fp: 0,
+            chunk: &c1,
+        },
+        CachedChunkRef {
+            start_byte: mid,
+            end_byte: end,
+            syntax_opts: opts,
+            alias_fingerprint: 0,
+            disabled_reswords_fp: 0,
+            chunk: &c2,
+        },
+    ];
+    let bytes = encode_bytecode_bundle(stamp, &entries, &interner);
+
+    let mut fresh = Interner::new();
+    let (_, decoded) =
+        decode_bytecode_bundle(&bytes, Some(stamp), source, SourceId(5), &mut fresh).unwrap();
+    assert_eq!(decoded.len(), 2);
+    let s1 = decoded[0].chunk.unit.source.as_ref().unwrap();
+    let s2 = decoded[1].chunk.unit.source.as_ref().unwrap();
+    assert_eq!(s1.as_bytes(), &source[0..mid as usize]);
+    assert_eq!(s2.as_bytes(), &source[mid as usize..end as usize]);
+    assert!(s1.shares_backing(s2));
+
+    // Empty bundle decodes cleanly without allocating shared source.
+    let empty_bytes = encode_bytecode_bundle(stamp, &[], &interner);
+    let (_, empty_decoded) =
+        decode_bytecode_bundle(&empty_bytes, Some(stamp), source, SourceId(5), &mut fresh).unwrap();
+    assert!(empty_decoded.is_empty());
 }

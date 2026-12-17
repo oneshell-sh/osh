@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use osh_core::{
     AliasMode, ConcatMode, DialectId, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions,
 };
@@ -105,7 +103,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     u.source_byte_base = 4;
     u.source_line_base = 2;
     u.func_line_base = Some(2);
-    u.source = Some(Arc::from(&source[4..source.len()]));
+    u.source = Some(SmallBytes::from_slice(&source[4..source.len()]));
 
     let w_lit = u.alloc_word(WordExpr::literal("echo", false), sp(4, 8));
     let w_pat = u.alloc_word(WordExpr::literal("*.rs", false), sp(9, 13));
@@ -591,7 +589,10 @@ fn round_trip_exhaustive_hir_and_symbol_remapping() {
     let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(99), &mut interner2).unwrap();
     let out = dec.read_hir_unit(source, 4, source.len() as u32).unwrap();
     assert_eq!(dec.remaining(), 0);
-    assert_eq!(out.source.as_deref(), Some(&source[4..]));
+    assert_eq!(
+        out.source.as_ref().map(SmallBytes::as_bytes),
+        Some(&source[4..])
+    );
     assert_eq!(out.func_line_base, Some(2));
     assert_eq!(out.source_byte_base, 4);
     assert_eq!(out.source_line_base, 2);
@@ -633,7 +634,7 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
         }),
         sp(0, 4),
     );
-    unit.source = Some(Arc::from(&source[..]));
+    unit.source = Some(SmallBytes::from_slice(source));
     unit.set_root(root);
 
     let mut enc = HirEncoder::new();
@@ -672,5 +673,52 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
     assert_eq!(
         dec2.read_hir_unit(source, 0, 0),
         Err(CodecError::InvalidSymbolId)
+    );
+}
+
+#[test]
+fn read_hir_unit_shared_slices_zero_copy_from_single_backing() {
+    let source = b"echo first_unit_line_one\necho second_unit_line_two_extra\n";
+    let mut interner = Interner::new();
+    let mut u1 = HirUnit::new(DialectId::Zsh);
+    let r1 = u1.alloc_stmt(Stmt::Empty, sp(0, 25));
+    u1.source_line_base = 1;
+    u1.source = Some(SmallBytes::from_slice(&source[0..25]));
+    u1.set_root(r1);
+
+    let mut u2 = HirUnit::new(DialectId::Zsh);
+    let r2 = u2.alloc_stmt(Stmt::Empty, sp(25, source.len() as u32));
+    u2.source_byte_base = 25;
+    u2.source_line_base = 2;
+    u2.source = Some(SmallBytes::from_slice(&source[25..]));
+    u2.set_root(r2);
+
+    let mut enc = HirEncoder::new();
+    enc.write_hir_unit(&u1);
+    enc.write_hir_unit(&u2);
+    let mut encoded = Vec::new();
+    enc.write_symbol_table_and_body(&mut encoded, &interner);
+
+    let shared = SmallBytes::from_slice(source);
+    let mut dec = HirDecoder::from_symbol_table(&encoded, SourceId(7), &mut interner).unwrap();
+    let d1 = dec.read_hir_unit_shared(&shared, 0, 25).unwrap();
+    let d2 = dec
+        .read_hir_unit_shared(&shared, 25, source.len() as u32)
+        .unwrap();
+    assert_eq!(dec.remaining(), 0);
+
+    let s1 = d1.source.as_ref().unwrap();
+    let s2 = d2.source.as_ref().unwrap();
+    assert_eq!(s1.as_bytes(), &source[0..25]);
+    assert_eq!(s2.as_bytes(), &source[25..]);
+    assert!(s1.shares_backing(&shared));
+    assert!(s2.shares_backing(&shared));
+    assert!(s1.shares_backing(s2));
+
+    // Inverted or out-of-bounds range rejects cleanly.
+    let mut dec_bad = HirDecoder::from_symbol_table(&encoded, SourceId(7), &mut interner).unwrap();
+    assert_eq!(
+        dec_bad.read_hir_unit_shared(&shared, 30, 20),
+        Err(CodecError::InvalidSourceRange)
     );
 }

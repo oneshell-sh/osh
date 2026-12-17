@@ -35,7 +35,7 @@ mod tests;
 #[cfg(test)]
 mod tests_w5a;
 
-use osh_core::{DialectId, Interner, SourceId};
+use osh_core::{DialectId, Interner, SmallBytes, SourceId};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::HirUnit;
 
@@ -84,7 +84,7 @@ impl DialectFrontend for ZshFrontend {
                 .iter()
                 .any(|(s, _)| matches!(s, osh_hir::Stmt::FuncDef { .. }))
         {
-            unit.source = Some(std::sync::Arc::from(slice));
+            unit.source = Some(SmallBytes::from_slice(slice));
         }
         unit.set_root(root_id);
         Ok(Some(unit))

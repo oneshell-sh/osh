@@ -1,7 +1,5 @@
 //! Binary decoder for [`HirUnit`] arenas with file-local symbol remapping.
 
-use std::sync::Arc;
-
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, Symbol};
 use smallvec::SmallVec;
 
@@ -44,6 +42,10 @@ impl<'a> Decoder<'a> {
         let sym_count = dec.read_var_usize()?;
         if sym_count > dec.remaining() {
             return Err(CodecError::Truncated);
+        }
+        let additional = sym_count.saturating_sub(interner.len()).min(MAX_PREALLOC);
+        if additional > 0 {
+            interner.reserve(additional);
         }
         let mut syms = Vec::with_capacity(sym_count.min(MAX_PREALLOC));
         for _ in 0..sym_count {
@@ -319,6 +321,29 @@ impl<'a> Decoder<'a> {
         start_byte: u32,
         end_byte: u32,
     ) -> Result<HirUnit, CodecError> {
+        self.read_hir_unit_inner(SourceSlice::Borrowed(source), start_byte, end_byte)
+    }
+
+    /// Decodes a [`HirUnit`] arena, slicing `unit.source` zero-copy from `shared_source[start_byte..end_byte]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] on truncation, malformed tags, out-of-bounds symbol IDs, or invalid source range.
+    pub fn read_hir_unit_shared(
+        &mut self,
+        shared_source: &SmallBytes,
+        start_byte: u32,
+        end_byte: u32,
+    ) -> Result<HirUnit, CodecError> {
+        self.read_hir_unit_inner(SourceSlice::Shared(shared_source), start_byte, end_byte)
+    }
+
+    fn read_hir_unit_inner(
+        &mut self,
+        source: SourceSlice<'_>,
+        start_byte: u32,
+        end_byte: u32,
+    ) -> Result<HirUnit, CodecError> {
         let dialect = self.read_dialect()?;
         let root = self.read_stmt_id()?;
         let source_byte_base = self.read_var_u32()?;
@@ -330,12 +355,7 @@ impl<'a> Decoder<'a> {
         };
         let has_source = self.read_bool()?;
         let unit_source = if has_source {
-            let start = start_byte as usize;
-            let end = end_byte as usize;
-            if start > end || end > source.len() {
-                return Err(CodecError::InvalidSourceRange);
-            }
-            Some(Arc::from(&source[start..end]))
+            Some(source.slice(start_byte, end_byte)?)
         } else {
             None
         };
@@ -415,5 +435,28 @@ impl<'a> Decoder<'a> {
             func_line_base,
             source: unit_source,
         })
+    }
+}
+
+enum SourceSlice<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a SmallBytes),
+}
+
+impl SourceSlice<'_> {
+    fn slice(self, start_byte: u32, end_byte: u32) -> Result<SmallBytes, CodecError> {
+        let start = start_byte as usize;
+        let end = end_byte as usize;
+        match self {
+            Self::Borrowed(source) => {
+                if start > end || end > source.len() {
+                    return Err(CodecError::InvalidSourceRange);
+                }
+                Ok(SmallBytes::from_slice(&source[start..end]))
+            }
+            Self::Shared(shared) => shared
+                .try_slice(start..end)
+                .ok_or(CodecError::InvalidSourceRange),
+        }
     }
 }

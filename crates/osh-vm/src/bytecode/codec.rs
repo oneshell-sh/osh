@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use osh_core::{Interner, SourceId, SyntaxOptions};
+use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_hir::{
     CodecError, HirDecoder, HirEncoder, RedirId, StmtId, pack_syntax_options, unpack_syntax_options,
 };
@@ -289,8 +289,11 @@ pub fn decode_bytecode_bundle(
     let chunk_count = dec.read_var_usize()?;
     let cap = dec.checked_count(chunk_count)?;
     let mut chunks = Vec::with_capacity(cap);
-    for _ in 0..chunk_count {
-        chunks.push(decode_cached_chunk(&mut dec, source)?);
+    if chunk_count > 0 {
+        let shared_source = SmallBytes::from_slice(source);
+        for _ in 0..chunk_count {
+            chunks.push(decode_cached_chunk(&mut dec, &shared_source)?);
+        }
     }
     if dec.remaining() != 0 {
         return Err(BytecodeCodecError::TrailingBytes);
@@ -368,7 +371,7 @@ fn encode_cached_chunk(enc: &mut HirEncoder, entry: CachedChunkRef<'_>) {
 
 fn decode_cached_chunk(
     dec: &mut HirDecoder<'_>,
-    source: &[u8],
+    shared_source: &SmallBytes,
 ) -> Result<CachedChunk, BytecodeCodecError> {
     let start_byte = dec.read_var_u32()?;
     let end_byte = dec.read_var_u32()?;
@@ -377,7 +380,7 @@ fn decode_cached_chunk(
     let alias_fingerprint = dec.read_u64_le()?;
     let disabled_reswords_fp = dec.read_u64_le()?;
 
-    let unit = Arc::new(dec.read_hir_unit(source, start_byte, end_byte)?);
+    let unit = Arc::new(dec.read_hir_unit_shared(shared_source, start_byte, end_byte)?);
 
     let ops_len = dec.read_var_usize()?;
     let mut ops = Vec::with_capacity(dec.checked_count(ops_len)?);

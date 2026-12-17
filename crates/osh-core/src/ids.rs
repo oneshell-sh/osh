@@ -244,6 +244,12 @@ impl Interner {
         }
     }
 
+    /// Reserves capacity for at least `additional` more distinct symbols.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+        self.entries.reserve(additional);
+    }
+
     /// Interns `bytes`, returning its existing [`Symbol`] or assigning a new dense ID.
     pub fn intern(&mut self, bytes: &[u8]) -> Symbol {
         if let Some(&sym) = self.map.get(bytes) {
@@ -349,6 +355,27 @@ mod tests {
         let other_sym = other.intern(raw);
         assert_eq!(other_sym, Symbol(0));
         assert_eq!(other.try_resolve(Symbol(1)), None);
+    }
+
+    #[test]
+    fn interner_reserve_preallocates_for_bulk_intern() {
+        let mut interner = Interner::new();
+        interner.reserve(0);
+        interner.reserve(64);
+        assert!(interner.entries.capacity() >= 64);
+        assert!(interner.map.capacity() >= 64);
+
+        let mut syms = Vec::with_capacity(64);
+        for i in 0..64 {
+            let name = format!("sym_{i}");
+            syms.push(interner.intern_str(&name));
+        }
+        assert_eq!(interner.len(), 64);
+        for (i, sym) in syms.iter().enumerate() {
+            let name = format!("sym_{i}");
+            assert_eq!(interner.intern_str(&name), *sym);
+            assert_eq!(interner.resolve(*sym), name.as_bytes());
+        }
     }
 
     #[test]
