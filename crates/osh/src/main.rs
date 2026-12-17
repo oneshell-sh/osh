@@ -88,6 +88,9 @@ fn main() {
             }
         });
         session.state.init_zsh_defaults();
+        if interactive || session.world.isatty(Fd::STDOUT) || session.world.isatty(Fd::STDIN) {
+            session.init_terminal_size();
+        }
         session.set_invocation_args(config.arg0, config.positional);
 
         for (flag, enable) in config.short_opts {

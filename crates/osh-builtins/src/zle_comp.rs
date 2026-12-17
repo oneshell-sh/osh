@@ -37,11 +37,11 @@ pub(crate) fn builtin_zle<W: OsWorld>(
     }
 
     match flag {
-        b"-N" => zle_define_user(&args[1..], state, world),
-        b"-C" => zle_define_completion(&args[1..], state, world),
-        b"-A" => zle_alias_widget(&args[1..], state, world),
+        b"-N" => zle_define_user(strip_double_dash(&args[1..]), state, world),
+        b"-C" => zle_define_completion(strip_double_dash(&args[1..]), state, world),
+        b"-A" => zle_alias_widget(strip_double_dash(&args[1..]), state, world),
         b"-D" => {
-            for w in &args[1..] {
+            for w in strip_double_dash(&args[1..]) {
                 state.widgets.delete(w.as_bytes());
             }
             Ok(ExitStatus::SUCCESS)
@@ -49,7 +49,13 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         b"-l" | b"-la" | b"-al" | b"-lL" | b"-Ll" | b"-laL" | b"-alL" | b"-Lla" | b"-Lal" => {
             let include_all = flag.contains(&b'a');
             let as_commands = flag.contains(&b'L');
-            zle_list_widgets(&args[1..], include_all, as_commands, state, world)
+            zle_list_widgets(
+                strip_double_dash(&args[1..]),
+                include_all,
+                as_commands,
+                state,
+                world,
+            )
         }
         b"-K" => {
             let Some(km) = args.get(1) else {
@@ -82,9 +88,13 @@ fn zle_invoke_widget<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let mut idx = 0usize;
+    let mut set_widget_name = false;
     while let Some(arg) = args.get(idx) {
         match arg.as_bytes() {
-            b"-w" => idx += 1,
+            b"-w" => {
+                set_widget_name = true;
+                idx += 1;
+            }
             b"--" => {
                 idx += 1;
                 break;
@@ -96,8 +106,25 @@ fn zle_invoke_widget<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let mut rest = &args[idx + 1..];
-    if rest.first().is_some_and(|a| a.as_bytes() == b"--") {
-        rest = &rest[1..];
+    // Parse Zsh post-widget options: `zle widget [-f flag] [-n num] [-K keymap] [-N] [-w] [--] [args...]`
+    while let Some(opt) = rest.first() {
+        let b = opt.as_bytes();
+        if b == b"--" {
+            rest = &rest[1..];
+            break;
+        }
+        if b == b"-f" || b == b"-n" || b == b"-K" {
+            rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
+            continue;
+        }
+        if b.len() >= 2 && b[0] == b'-' && b[1..].iter().all(|&c| c == b'N' || c == b'w') {
+            if b[1..].contains(&b'w') {
+                set_widget_name = true;
+            }
+            rest = &rest[1..];
+            continue;
+        }
+        break;
     }
 
     let raw_name = widget.as_bytes();
@@ -107,6 +134,23 @@ fn zle_invoke_widget<W: OsWorld>(
 
     match state.widgets.get(raw_name).cloned() {
         Some(WidgetKind::User(func_name)) => {
+            let saved_widget = if set_widget_name {
+                let sym = state.intern(b"WIDGET");
+                let prev = state
+                    .scopes
+                    .get(sym, state.policy.scope_mode)
+                    .and_then(|s| s.value.clone());
+                let policy = std::sync::Arc::clone(&state.policy);
+                let _ = state.scopes.set_var(
+                    sym,
+                    Value::Scalar(widget.clone()),
+                    AssignScope::Default,
+                    &policy,
+                );
+                Some((sym, prev))
+            } else {
+                None
+            };
             let mut cmd = Vec::with_capacity(func_name.len() + 16);
             cmd.extend_from_slice(&shell_quote_zsh(func_name.as_bytes()));
             for a in rest {
@@ -114,8 +158,21 @@ fn zle_invoke_widget<W: OsWorld>(
                 cmd.extend_from_slice(&shell_quote_zsh(a.as_bytes()));
             }
             let dialect = state.policy.dialect;
-            let status = host.eval_bytes(state, world, dialect, &cmd)?;
-            Ok(status)
+            let status_res = host.eval_bytes(state, world, dialect, &cmd);
+            if let Some((sym, prev)) = saved_widget {
+                let policy = std::sync::Arc::clone(&state.policy);
+                match prev {
+                    Some(val) => {
+                        let _ = state
+                            .scopes
+                            .set_var(sym, val, AssignScope::Default, &policy);
+                    }
+                    None => {
+                        let _ = state.scopes.unset_var(sym, policy.scope_mode);
+                    }
+                }
+            }
+            status_res
         }
         Some(WidgetKind::Builtin(b)) => Ok(run_builtin_zle_widget(b.as_bytes(), state)),
         Some(WidgetKind::Completion { .. }) => Ok(ExitStatus::SUCCESS),
@@ -242,6 +299,14 @@ fn write_zle_lr(state: &mut ShellState, lbuf: &str, rbuf: &str) {
     let _ = state
         .scopes
         .set_var(sym_c, Value::Integer(cursor), AssignScope::Default, &policy);
+}
+
+fn strip_double_dash(args: &[SmallBytes]) -> &[SmallBytes] {
+    if args.first().is_some_and(|a| a.as_bytes() == b"--") {
+        &args[1..]
+    } else {
+        args
+    }
 }
 
 fn zle_define_user<W: OsWorld>(

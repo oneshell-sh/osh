@@ -209,15 +209,33 @@ pub(crate) struct RenderFrame<'a> {
     pub clear_screen: bool,
 }
 
-/// Stateful single-frame ANSI renderer tracking previous cursor row offset.
+/// Stateful single-frame ANSI renderer tracking previous cursor and bottom row offsets.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct ScreenRenderer {
     prev_cursor_row: usize,
+    prev_end_row: usize,
 }
 
 impl ScreenRenderer {
     pub(crate) fn reset(&mut self) {
         self.prev_cursor_row = 0;
+        self.prev_end_row = 0;
+    }
+
+    /// Moves the cursor to the bottom rendered row of the current frame, writes `suffix`
+    /// (typically `\r\n` or `^C\r\n`), and resets row tracking for the next prompt.
+    pub(crate) fn finish_line<W: OsWorld>(&mut self, world: &mut W, out_fd: Fd, suffix: &[u8]) {
+        let down = self.prev_end_row.saturating_sub(self.prev_cursor_row);
+        if down == 0 {
+            write_all_fd(world, out_fd, suffix);
+        } else {
+            let mut out = Vec::with_capacity(16 + suffix.len());
+            let _ = write!(ByteWriter(&mut out), "\x1b[{down}B");
+            out.extend_from_slice(suffix);
+            write_all_fd(world, out_fd, &out);
+        }
+        self.prev_cursor_row = 0;
+        self.prev_end_row = 0;
     }
 
     /// Renders `frame` into a single byte buffer and flushes it via one `write_fd` call.
@@ -230,8 +248,7 @@ impl ScreenRenderer {
         let cols = frame.term_cols.max(1);
         let prompt_clean = strip_zsh_zero_width_markers(frame.prompt);
         let rprompt_clean = strip_zsh_zero_width_markers(frame.rprompt);
-        let prompt_tail = last_line_slice(frame.prompt);
-        let prompt_tail_cols = visible_width(prompt_tail);
+        let (prompt_rows, prompt_tail_cols) = measure_ansi_text(frame.prompt, cols);
 
         let mut out = Vec::with_capacity(
             prompt_clean.len() + frame.buffer.len() * 2 + frame.postdisplay.len() + 128,
@@ -240,6 +257,7 @@ impl ScreenRenderer {
         if frame.clear_screen {
             out.extend_from_slice(b"\x1b[2J\x1b[H");
             self.prev_cursor_row = 0;
+            self.prev_end_row = 0;
         } else {
             if self.prev_cursor_row > 0 {
                 let _ = write!(ByteWriter(&mut out), "\x1b[{}A", self.prev_cursor_row);
@@ -259,12 +277,12 @@ impl ScreenRenderer {
             out.extend_from_slice(b"\x1b[0m");
         }
 
-        let (mut end_row, mut end_col) = (0usize, prompt_tail_cols);
+        let (mut end_row, mut end_col) = (prompt_rows, prompt_tail_cols);
         advance_position(frame.predisplay, cols, &mut end_row, &mut end_col);
         advance_position(frame.buffer, cols, &mut end_row, &mut end_col);
         advance_position(frame.postdisplay, cols, &mut end_row, &mut end_col);
 
-        if !rprompt_clean.is_empty() && end_row == 0 {
+        if !rprompt_clean.is_empty() && end_row == prompt_rows {
             let rprompt_cols = visible_width(frame.rprompt);
             if rprompt_cols > 0 && end_col + 1 + rprompt_cols <= cols {
                 let pad = cols - end_col - rprompt_cols;
@@ -292,7 +310,7 @@ impl ScreenRenderer {
             end_col = w % cols;
         }
 
-        let (mut cursor_row, mut cursor_col) = (0usize, prompt_tail_cols);
+        let (mut cursor_row, mut cursor_col) = (prompt_rows, prompt_tail_cols);
         advance_position(frame.predisplay, cols, &mut cursor_row, &mut cursor_col);
         let lbuf = &frame.buffer[..frame.cursor_byte.min(frame.buffer.len())];
         advance_position(lbuf, cols, &mut cursor_row, &mut cursor_col);
@@ -302,12 +320,14 @@ impl ScreenRenderer {
             let _ = write!(ByteWriter(&mut out), "\x1b[{up}A");
         }
         out.push(b'\r');
-        if cursor_col > 0 {
-            let _ = write!(ByteWriter(&mut out), "\x1b[{cursor_col}C");
+        let move_col = cursor_col.min(cols.saturating_sub(1));
+        if move_col > 0 {
+            let _ = write!(ByteWriter(&mut out), "\x1b[{move_col}C");
         }
 
         let _ = end_col;
         self.prev_cursor_row = cursor_row;
+        self.prev_end_row = end_row;
         write_all_fd(world, out_fd, &out);
     }
 }
@@ -383,27 +403,81 @@ fn emit_with_crlf(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn last_line_slice(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().rposition(|&b| b == b'\n') {
-        Some(idx) => &bytes[idx + 1..],
-        None => bytes,
+/// Measures the `(rows_down, final_col)` cursor offset after printing ANSI/Zsh prompt bytes
+/// on a terminal of width `cols` (`>= 1`), ignoring ANSI CSI/OSC escapes and `%{...%}` wrappers.
+pub(crate) fn measure_ansi_text(bytes: &[u8], cols: usize) -> (usize, usize) {
+    let cols = cols.max(1);
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut i = 0usize;
+    let mut in_zero_width = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                in_zero_width = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'}' {
+                in_zero_width = false;
+                i += 2;
+                continue;
+            }
+        }
+        if bytes[i] == 0x1b {
+            i = skip_ansi_escape(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            row += 1;
+            col = 0;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            col = 0;
+            i += 1;
+            continue;
+        }
+        let (ch, step) = decode_one_utf8(&bytes[i..]);
+        i += step;
+        if !in_zero_width {
+            advance_cell_width(char_display_width(ch), cols, &mut row, &mut col);
+        }
+    }
+    (row, col)
+}
+
+#[inline]
+fn advance_cell_width(w: usize, cols: usize, row: &mut usize, col: &mut usize) {
+    if w == 0 {
+        return;
+    }
+    if *col >= cols || (*col > 0 && *col + w > cols) {
+        *row += 1;
+        *col = 0;
+    }
+    *col += w;
+    if *col > cols {
+        *row += (*col - 1) / cols;
+        *col = ((*col - 1) % cols) + 1;
     }
 }
 
 fn advance_position(text: &str, cols: usize, row: &mut usize, col: &mut usize) {
+    let cols = cols.max(1);
     for ch in text.chars() {
         if ch == '\n' {
             *row += 1;
             *col = 0;
             continue;
         }
-        let w = char_display_width(ch);
-        if *col + w >= cols && cols > 0 {
-            *row += (*col + w) / cols;
-            *col = (*col + w) % cols;
-        } else {
-            *col += w;
+        if ch == '\r' {
+            *col = 0;
+            continue;
         }
+        advance_cell_width(char_display_width(ch), cols, row, col);
     }
 }
 

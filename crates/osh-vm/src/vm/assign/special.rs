@@ -250,16 +250,19 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     if state.scopes.frames[fn_frame_idx].find_slot(sym).is_some() {
         return;
     }
-    // Check whether an enclosing frame holds an active slot (ignoring UnsetShadow and PRIVATE).
+    // Check whether an enclosing frame holds an active slot (or an unset local slot in a
+    // function frame, matching Zsh where `local x; unset x; callee sets x` stays local).
     let exists_in_enclosing = state.scopes.frames[..fn_frame_idx]
         .iter()
+        .enumerate()
         .rev()
-        .any(|frame| {
+        .any(|(fi, frame)| {
             frame
                 .find_slot(sym)
                 .is_some_and(|si| match &frame.slots[si] {
                     ScopeCell::Slot(slot) => !slot.flags.contains(VarFlags::PRIVATE),
-                    ScopeCell::UnsetShadow | ScopeCell::Nameref { .. } => false,
+                    ScopeCell::UnsetShadow => fi > 1,
+                    ScopeCell::Nameref { .. } => false,
                 })
         });
     let var_name = state

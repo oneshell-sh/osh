@@ -251,8 +251,8 @@ impl ZleEditor {
                         self.buffer.commit_line_to_prebuffer();
                         self.completion.clear();
                         self.isearch = None;
-                        write_all_fd(raw_guard.world_mut(), out_fd, b"\r\n");
-                        self.renderer.reset();
+                        self.renderer
+                            .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
                         self.expand_continuation_prompt(state, raw_guard.world_mut(), host);
                         self.invoke_lifecycle_widget(
                             b"zle-line-pre-redraw",
@@ -278,7 +278,8 @@ impl ZleEditor {
                     );
                     let raw_line = self.buffer.full_line();
                     raw_guard.restore_now();
-                    write_all_fd(raw_guard.world_mut(), out_fd, b"\r\n");
+                    self.renderer
+                        .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
 
                     let final_line = if state.get_zsh_option("bang_hist").unwrap_or(true) {
                         match expand_history_line(raw_line.as_bytes(), &state.history) {
@@ -333,7 +334,8 @@ impl ZleEditor {
             self.render_current(raw_guard.world_mut(), out_fd);
         }
         raw_guard.restore_now();
-        write_all_fd(raw_guard.world_mut(), out_fd, b"^C\r\n");
+        self.renderer
+            .finish_line(raw_guard.world_mut(), out_fd, b"^C\r\n");
         ReadLineResult::Interrupted
     }
 

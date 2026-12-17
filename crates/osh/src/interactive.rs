@@ -1,7 +1,8 @@
 //! Interactive ZLE session driver for [`ShellSession`].
 
 use osh_core::{ExitStatus, Fd, Pgid, Signal};
-use osh_state::{ShellState, Value, VarFlags};
+use osh_hir::AssignScope;
+use osh_state::{ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
@@ -23,6 +24,13 @@ const SIG_WINCH: Signal = Signal(28);
 const EXIT_INTERRUPTED: ExitStatus = ExitStatus(130);
 
 impl<W: OsWorld> ShellSession<W> {
+    /// Initializes `$COLUMNS` and `$LINES` from the attached terminal (`STDOUT`, `STDIN`,
+    /// or `STDERR`), falling back to `80x24` when unset so startup scripts (e.g. `starship`)
+    /// see accurate dimensions before the first prompt.
+    pub fn init_terminal_size(&mut self) {
+        sync_terminal_size_impl(&mut self.state, &self.world, true);
+    }
+
     /// Runs the interactive ZLE REPL loop until `exit`, EOF (`^D`), or fatal read termination.
     ///
     /// Lazily constructs [`ZleEditor`] only when called, keeping non-interactive startup
@@ -140,24 +148,47 @@ fn restore_interactive_tty<W: OsWorld>(
 }
 
 fn sync_terminal_size<W: OsWorld>(state: &mut ShellState, world: &W) {
-    let Some((cols, rows)) = world
-        .term_size(Fd::STDIN)
+    sync_terminal_size_impl(state, world, false);
+}
+
+fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, default_if_unset: bool) {
+    let policy = state.policy.clone();
+    if let Some((cols, rows)) = world
+        .term_size(Fd::STDOUT)
+        .or_else(|| world.term_size(Fd::STDIN))
         .or_else(|| world.term_size(Fd::STDERR))
-    else {
+    {
+        let col_sym = state.intern_str("COLUMNS");
+        let _ = state.scopes.set_var(
+            col_sym,
+            Value::Integer(i64::from(cols)),
+            AssignScope::Global,
+            &policy,
+        );
+        let row_sym = state.intern_str("LINES");
+        let _ = state.scopes.set_var(
+            row_sym,
+            Value::Integer(i64::from(rows)),
+            AssignScope::Global,
+            &policy,
+        );
         return;
-    };
+    }
+    if !default_if_unset {
+        return;
+    }
     let col_sym = state.intern_str("COLUMNS");
-    let _ = state.scopes.declare_local(
-        col_sym,
-        Some(Value::Integer(i64::from(cols))),
-        VarFlags::empty(),
-    );
+    if state.scopes.get(col_sym, policy.scope_mode).is_none() {
+        let _ = state
+            .scopes
+            .set_var(col_sym, Value::Integer(80), AssignScope::Global, &policy);
+    }
     let row_sym = state.intern_str("LINES");
-    let _ = state.scopes.declare_local(
-        row_sym,
-        Some(Value::Integer(i64::from(rows))),
-        VarFlags::empty(),
-    );
+    if state.scopes.get(row_sym, policy.scope_mode).is_none() {
+        let _ = state
+            .scopes
+            .set_var(row_sym, Value::Integer(24), AssignScope::Global, &policy);
+    }
 }
 
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {

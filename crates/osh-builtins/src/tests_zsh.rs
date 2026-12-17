@@ -558,6 +558,70 @@ fn zle_bindkey_and_compdef_builtins() {
         run(
             &mut reg,
             b"zle",
+            &["-N", "--", "hook-widget"],
+            &mut state,
+            &mut world,
+            &mut host
+        ),
+        ExitStatus::SUCCESS
+    );
+    assert_eq!(
+        state.widgets.get(b"hook-widget"),
+        Some(&WidgetKind::User(SmallBytes::from("hook-widget")))
+    );
+    struct CaptureHost(Vec<Vec<u8>>);
+    impl EvalHost<MockWorld> for CaptureHost {
+        fn eval_bytes(
+            &mut self,
+            _: &mut ShellState,
+            _: &mut MockWorld,
+            _: DialectId,
+            source: &[u8],
+        ) -> Result<ExitStatus, VmError> {
+            self.0.push(source.to_vec());
+            Ok(ExitStatus::SUCCESS)
+        }
+        fn source_file(
+            &mut self,
+            _: &mut ShellState,
+            _: &mut MockWorld,
+            _: &SmallBytes,
+            _: Option<DialectId>,
+            _: &[SmallBytes],
+        ) -> Result<ExitStatus, VmError> {
+            Ok(ExitStatus::SUCCESS)
+        }
+        fn exec_hir_unit(
+            &mut self,
+            _: &mut ShellState,
+            _: &mut MockWorld,
+            _: &HirUnit,
+        ) -> Result<ExitStatus, VmError> {
+            Ok(ExitStatus::SUCCESS)
+        }
+    }
+    let mut cap_host = CaptureHost(Vec::new());
+    state.zle_active = true;
+    assert_eq!(
+        run(
+            &mut reg,
+            b"zle",
+            &["hook-widget", "-f", "nolast", "-Nw", "--", "arg1"],
+            &mut state,
+            &mut world,
+            &mut cap_host
+        ),
+        ExitStatus::SUCCESS
+    );
+    state.zle_active = false;
+    assert_eq!(
+        cap_host.0.last().map(Vec::as_slice),
+        Some(b"hook-widget arg1".as_slice())
+    );
+    assert_eq!(
+        run(
+            &mut reg,
+            b"zle",
             &["-A", "my-widget", "alias-widget"],
             &mut state,
             &mut world,

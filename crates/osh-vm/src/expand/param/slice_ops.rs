@@ -275,13 +275,13 @@ pub(super) type ParamTypeMeta = (osh_state::Value, osh_state::VarFlags, bool);
 
 /// Resolves Zsh `(P)` indirect variable lookup, including internal `name[sub]` subscripts
 /// and rejecting multi-element array names (`parameter name reference used with array`).
-/// Returns `(resolved_val, optional_type_meta)`.
+/// Returns `(resolved_val, optional_type_meta, optional_target_symbol)`.
 pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     val: &ParamVal,
     type_meta: Option<&ParamTypeMeta>,
     need_meta: bool,
-) -> Result<(ParamVal, Option<ParamTypeMeta>), VmError> {
+) -> Result<(ParamVal, Option<ParamTypeMeta>, Option<osh_core::Symbol>), VmError> {
     if let ParamVal::Array(elems) = val
         && elems.len() > 1
     {
@@ -300,7 +300,7 @@ pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
         let base_name = &raw[..open];
         let sub_raw = &raw[open + 1..raw.len() - 1];
         let Some(sym) = ctx.state.interner.lookup(base_name) else {
-            return Ok((ParamVal::Unset, None));
+            return Ok((ParamVal::Unset, None, None));
         };
         let target_val = resolve_named(ctx, sym)?.val;
         let indexed = match target_val {
@@ -321,14 +321,14 @@ pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )
             }
         };
-        return Ok((indexed, None));
+        return Ok((indexed, None, None));
     }
     if raw.is_empty() {
-        return Ok((ParamVal::Unset, None));
+        return Ok((ParamVal::Unset, None, None));
     }
     let sym = ctx.state.intern(raw);
     let resolved = crate::expand::lazy_params::resolve_named_with_meta(ctx, sym, need_meta)?;
-    Ok((resolved.val, resolved.type_meta))
+    Ok((resolved.val, resolved.type_meta, Some(sym)))
 }
 
 /// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.

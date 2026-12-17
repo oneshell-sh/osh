@@ -644,3 +644,47 @@ fn sigwinch_updates_columns_lines_and_redraws_cleanly() {
     assert_eq!(get_scalar(&state, "COLUMNS"), Some(SmallBytes::from("120")));
     assert_eq!(get_scalar(&state, "LINES"), Some(SmallBytes::from("30")));
 }
+
+#[test]
+fn multiline_starship_prompt_redraws_in_place_without_drifting() {
+    let mut state = ShellState::new(DialectId::Zsh, true);
+    let mut editor = ZleEditor::new();
+    let mut host = MockHost {
+        // 2-line starship-style prompt with leading newline and ANSI color escapes.
+        prompt_prefix: SmallBytes::from(
+            "\n\x1b[36m~/code\x1b[0m on \x1b[35mmain\x1b[0m\n\x1b[32m❯\x1b[0m ",
+        ),
+        ..MockHost::default()
+    };
+    let mut world = mock_tty(b"echo \r");
+    world.set_term_size(Fd::STDIN, 80, 24);
+    world.set_term_size(Fd::STDERR, 80, 24);
+
+    let res = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res, ReadLineResult::Line(SmallBytes::from("echo ")));
+
+    let stderr = String::from_utf8_lossy(world.stderr_bytes());
+    // Every one of the 5 typed characters redraws after moving up 2 rows to prompt row 0.
+    let up2_redraws = stderr.matches("\x1b[2A\r\x1b[J").count();
+    assert_eq!(
+        up2_redraws, 5,
+        "expected 5 in-place 2-row-up redraws, stderr={stderr:?}"
+    );
+
+    // Wrapped single-line prompt (85 visible cols on an 80-col terminal) moves up 1 row.
+    let mut host_wrap = MockHost {
+        prompt_prefix: SmallBytes::from(format!("\x1b[33m{}\x1b[0m", "x".repeat(85))),
+        ..MockHost::default()
+    };
+    let mut world_wrap = mock_tty(b"ab\r");
+    world_wrap.set_term_size(Fd::STDIN, 80, 24);
+    world_wrap.set_term_size(Fd::STDERR, 80, 24);
+    let res_wrap = editor.read_line(&mut state, &mut world_wrap, &mut host_wrap);
+    assert_eq!(res_wrap, ReadLineResult::Line(SmallBytes::from("ab")));
+    let stderr_wrap = String::from_utf8_lossy(world_wrap.stderr_bytes());
+    assert_eq!(
+        stderr_wrap.matches("\x1b[1A\r\x1b[J").count(),
+        2,
+        "expected wrapped prompt to move up 1 row on redraw, stderr={stderr_wrap:?}"
+    );
+}

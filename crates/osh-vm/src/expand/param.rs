@@ -321,13 +321,15 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         let resolved = resolve_target(ctx, unit, &param.target, resolve_dquotes, need_meta)?;
         let mut val = resolved.val;
         let mut type_meta = resolved.type_meta;
-        let target_sym = resolved.sym;
+        let mut target_sym = resolved.sym;
 
         // Zsh `(P)` flag: indirect variable lookup uses raw stored value (pre `-u`/`-l`).
         if has_indirect_p {
-            let (ind_val, ind_meta) = resolve_indirect_p(ctx, &val, type_meta.as_ref(), need_meta)?;
+            let (ind_val, ind_meta, ind_sym) =
+                resolve_indirect_p(ctx, &val, type_meta.as_ref(), need_meta)?;
             val = ind_val;
             type_meta = ind_meta;
+            target_sym = ind_sym;
         }
 
         if is_colon_slice && let Some(ref sub) = param.subscript {

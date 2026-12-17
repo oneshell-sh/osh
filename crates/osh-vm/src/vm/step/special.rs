@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::bytecode::compile_hir;
 use crate::error::VmError;
-use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
@@ -505,7 +505,12 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             vm,
         };
         for &w in names {
-            expanded_names.push(expand_word_scalar(&mut ctx, unit, w)?);
+            expanded_names.extend(expand_word_fields_with_glob(
+                &mut ctx,
+                unit,
+                w,
+                GlobMode::Disabled,
+            )?);
         }
     }
     let source_text: Option<Arc<str>> = attrs
