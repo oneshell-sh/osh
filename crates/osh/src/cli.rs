@@ -64,6 +64,19 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Detects default dialect from `argv[0]` basename for BusyBox-style symlink dispatch
+/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, `-fish`/`fish` -> Fish, else Zsh).
+fn dialect_from_argv0(raw_arg0: &[u8]) -> DialectId {
+    let base = raw_arg0.rsplit(|&b| b == b'/').next().unwrap_or(raw_arg0);
+    let name = base.strip_prefix(b"-").unwrap_or(base);
+    match name {
+        b"sh" | b"dash" => DialectId::Posix,
+        b"bash" => DialectId::Bash,
+        b"fish" => DialectId::Fish,
+        _ => DialectId::Zsh,
+    }
+}
+
 /// Parses Zsh-compatible `osh` command-line arguments from `args` (including `argv[0]`).
 ///
 /// # Errors
@@ -83,7 +96,7 @@ where
         .cloned()
         .unwrap_or_else(|| SmallBytes::from("osh"));
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
-    let mut dialect = DialectId::Zsh;
+    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes());
     let mut no_rcs = false;
     let mut interactive = false;
     let mut interactive_explicit: Option<bool> = None;

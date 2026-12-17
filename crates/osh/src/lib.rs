@@ -57,6 +57,18 @@ mod tests {
         assert_eq!(cfg2.named_opts, vec![("pipefail".to_owned(), true)]);
         assert_eq!(cfg2.mode, RunMode::Script(SmallBytes::from("script.sh")));
         assert_eq!(cfg2.positional, vec![SmallBytes::from("x")]);
+
+        let cfg_sh = parse_args(os_args(&["/bin/sh", "-c", ":"])).unwrap();
+        assert_eq!(cfg_sh.dialect, DialectId::Posix);
+        assert!(!cfg_sh.login);
+
+        let cfg_login_sh = parse_args(os_args(&["-sh"])).unwrap();
+        assert_eq!(cfg_login_sh.dialect, DialectId::Posix);
+        assert!(cfg_login_sh.login);
+
+        let cfg_bash = parse_args(os_args(&["-bash", "--dialect", "zsh", "-c", ":"])).unwrap();
+        assert_eq!(cfg_bash.dialect, DialectId::Zsh);
+        assert!(cfg_bash.login);
     }
 
     #[test]
