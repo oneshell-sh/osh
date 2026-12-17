@@ -10,7 +10,7 @@ use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::registry::{dispatch_builtin, is_known_builtin};
+use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
 use crate::util::{
     quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd, write_stderr,
 };
@@ -62,7 +62,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
     let cmd = rest[0].as_bytes();
     if (state.policy.dialect != DialectId::Zsh
         || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
-        && is_known_builtin(cmd)
+        && is_builtin_for_dialect(cmd, state.policy.dialect)
     {
         return dispatch_builtin(cmd, &rest[1..], state, world, host);
     }
@@ -102,7 +102,7 @@ fn describe_command_v<W: OsWorld>(
         } else {
             format!("{ns}\n")
         }
-    } else if is_known_builtin(name)
+    } else if is_builtin_for_dialect(name, state.policy.dialect)
         && state.modules.is_builtin_enabled(name)
         && !state.disabled_builtins.contains(name)
     {
@@ -138,7 +138,7 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     let Some(name) = args.first() else {
         return Ok(ExitStatus::SUCCESS);
     };
-    if !is_known_builtin(name.as_bytes())
+    if !is_builtin_for_dialect(name.as_bytes(), state.policy.dialect)
         || !state.modules.is_builtin_enabled(name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
@@ -289,6 +289,7 @@ fn run_whence<W: OsWorld>(
     let mut verbose = default_verbose;
     let mut csh = default_csh;
     let mut kind_only = false;
+    let mut bash_type_only = false;
     let mut path_only = false;
     let mut all = false;
     let mut show_func = false;
@@ -301,6 +302,10 @@ fn run_whence<W: OsWorld>(
         match c {
             b'v' => verbose = true,
             b'w' => kind_only = true,
+            b't' if default_verbose && state.policy.dialect == DialectId::Bash => {
+                bash_type_only = true;
+                verbose = false;
+            }
             b'p' => path_only = true,
             b'a' => all = true,
             b'f' => show_func = true,
@@ -354,7 +359,15 @@ fn run_whence<W: OsWorld>(
         if !path_only {
             let emit =
                 |out: &mut Vec<u8>, kind_s: &str, csh_s: &str, verb_s: &str, plain: &[u8]| {
-                    if kind_only {
+                    if bash_type_only {
+                        let bash_kind = if kind_s == "reserved" {
+                            "keyword"
+                        } else {
+                            kind_s
+                        };
+                        out.extend_from_slice(bash_kind.as_bytes());
+                        out.push(b'\n');
+                    } else if kind_only {
                         out.extend_from_slice(format!("{name_s}: {kind_s}\n").as_bytes());
                     } else if csh {
                         out.extend_from_slice(format!("{name_s}: {csh_s}\n").as_bytes());
@@ -439,7 +452,7 @@ fn run_whence<W: OsWorld>(
                 }
             }
 
-            if is_known_builtin(raw)
+            if is_builtin_for_dialect(raw, state.policy.dialect)
                 && state.modules.is_builtin_enabled(raw)
                 && !state.disabled_builtins.contains(raw)
             {
@@ -477,7 +490,9 @@ fn run_whence<W: OsWorld>(
                 Vec::new()
             };
             found = true;
-            if kind_only {
+            if bash_type_only {
+                out.extend_from_slice(b"file\n");
+            } else if kind_only {
                 out.extend_from_slice(format!("{name_s}: command\n").as_bytes());
             } else if verbose {
                 out.extend_from_slice(

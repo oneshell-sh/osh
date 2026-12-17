@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
-use osh_hir::{HirUnit, LazyHirArchive, StmtId};
+use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
 use osh_mir::MirFunction;
 use rustc_hash::FxHashMap;
 
@@ -109,18 +109,14 @@ impl JobTable {
     /// Removes a job from the table and updates `%+` / `%-` markers.
     pub fn remove(&mut self, id: JobId) -> Option<JobEntry> {
         let removed = self.jobs.remove(&id)?;
-        if self.current == Some(id) {
-            self.current = self.previous.filter(|prev| self.jobs.contains_key(prev));
-            if self.current.is_none() {
-                self.current = self.jobs.keys().next_back().copied();
-            }
-            self.previous = self
-                .jobs
-                .keys()
-                .rev()
-                .find(|&&k| Some(k) != self.current)
-                .copied();
-        } else if self.previous == Some(id) {
+        let was_current = self.current == Some(id);
+        if was_current {
+            self.current = self
+                .previous
+                .filter(|prev| self.jobs.contains_key(prev))
+                .or_else(|| self.jobs.keys().next_back().copied());
+        }
+        if was_current || self.previous == Some(id) {
             self.previous = self
                 .jobs
                 .keys()
@@ -221,11 +217,19 @@ enum FuncBody {
 
 impl FuncBody {
     #[inline]
-    fn hir(&self) -> &Arc<HirUnit> {
+    fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
         match self {
-            Self::Loaded(hir) => hir,
-            Self::Lazy(archive) => archive.get(),
+            Self::Loaded(hir) => Ok(hir),
+            Self::Lazy(archive) => archive.try_get(),
         }
+    }
+
+    #[inline]
+    fn hir(&self) -> &Arc<HirUnit> {
+        static EMPTY_FALLBACK: OnceLock<Arc<HirUnit>> = OnceLock::new();
+        self.try_hir().unwrap_or_else(|_| {
+            EMPTY_FALLBACK.get_or_init(|| Arc::new(HirUnit::new(DialectId::Zsh)))
+        })
     }
 
     #[inline]
@@ -284,10 +288,7 @@ impl Clone for FunctionEntry {
 
 impl FunctionEntry {
     /// Constructs an eagerly loaded [`FunctionEntry`] with default source/trace metadata.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "standalone function entry construction carries core HIR and span metadata"
-    )]
+    #[allow(clippy::too_many_arguments, reason = "core HIR/span fields")]
     #[must_use]
     pub fn new_loaded(
         id: u64,
@@ -319,6 +320,16 @@ impl FunctionEntry {
         }
     }
 
+    /// Returns the materialized [`HirUnit`] for this function, surfacing lazy decode errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if a lazy `.oshbc` archive fails validation or deserialization.
+    #[inline]
+    pub fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
+        self.body.try_hir()
+    }
+
     /// Returns the materialized [`HirUnit`] for this function, lazily decoding it once on first use.
     #[inline]
     #[must_use]
@@ -337,11 +348,7 @@ impl FunctionEntry {
     #[inline]
     pub fn record_call(&self) -> u32 {
         let mut cur = self.call_count.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(1);
-            if next == cur {
-                return cur;
-            }
+        while let Some(next) = cur.checked_add(1) {
             match self.call_count.compare_exchange_weak(
                 cur,
                 next,
@@ -352,6 +359,7 @@ impl FunctionEntry {
                 Err(actual) => cur = actual,
             }
         }
+        cur
     }
 
     /// Returns the current observed call count.
@@ -399,12 +407,8 @@ impl FuncTable {
         )
     }
 
-    /// Defines or redefines a shell function sharing `hir` at an explicit body `root` statement
-    /// and header `func_line_base` (O(1) `Arc::clone`, zero [`HirUnit`] deep-cloning).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "function registration carries shared HIR, body root, line base, span, and source text"
-    )]
+    /// Defines or redefines a shell function sharing `hir` at an explicit body `root`.
+    #[allow(clippy::too_many_arguments, reason = "explicit body root")]
     pub fn define_with_root(
         &mut self,
         name: Symbol,
@@ -431,12 +435,8 @@ impl FuncTable {
         )
     }
 
-    /// Defines or redefines a shell function with full source/trace/sticky metadata in a single
-    /// map insertion (avoiding follow-up `Arc::make_mut` mutations).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "fused function registration constructs FunctionEntry in one allocation"
-    )]
+    /// Defines or redefines a shell function with full metadata in a single map insertion.
+    #[allow(clippy::too_many_arguments, reason = "fused single-alloc define")]
     pub fn define_full(
         &mut self,
         name: Symbol,
@@ -473,10 +473,7 @@ impl FuncTable {
     }
 
     /// Registers a lazy `.oshbc`-backed function with zero [`HirUnit`] allocation or decoding.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "fused lazy function registration constructs FunctionEntry in one allocation"
-    )]
+    #[allow(clippy::too_many_arguments, reason = "fused lazy define")]
     pub fn define_lazy(
         &mut self,
         name: Symbol,
@@ -491,9 +488,8 @@ impl FuncTable {
         trace_local: bool,
         sticky_emulation: Option<Box<StickyEmulation>>,
     ) -> Arc<FunctionEntry> {
-        let id = self.alloc_id();
         let arc = Arc::new(FunctionEntry {
-            id,
+            id: self.alloc_id(),
             name,
             dialect,
             body: FuncBody::Lazy(archive),

@@ -136,7 +136,7 @@ impl ShellVm {
                             return Ok(ControlFlow::Normal);
                         }
                         let fn_chunk = self.get_or_compile_function(&entry)?;
-                        if is_empty_stmt(entry.hir(), entry.root) {
+                        if is_empty_stmt(&fn_chunk.unit, entry.root) {
                             state.last_status = ExitStatus::SUCCESS;
                         }
                         let prev_xt = (

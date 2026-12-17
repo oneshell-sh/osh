@@ -2,29 +2,45 @@
 
 use std::sync::{Arc, OnceLock};
 
+use osh_core::policy::ArchivedDialectId;
 use osh_core::{DialectId, SmallBytes, SourceId, Symbol};
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
+use smallvec::SmallVec;
 
 use crate::codec::{
     CodecError, SymbolRemapper, finalize_decoded_hir_unit_with_source, remap_hir_unit_for_archive,
 };
+use crate::ids::StmtId;
 use crate::stmt::{ArchivedHirUnit, HirUnit};
 use crate::verify::verify_hir;
 
+#[inline]
+const fn archived_dialect_matches(archived: ArchivedDialectId, expected: DialectId) -> bool {
+    matches!(
+        (archived, expected),
+        (ArchivedDialectId::Zsh, DialectId::Zsh)
+            | (ArchivedDialectId::Posix, DialectId::Posix)
+            | (ArchivedDialectId::Bash, DialectId::Bash)
+            | (ArchivedDialectId::Fish, DialectId::Fish)
+    )
+}
+
 /// Lazily deserialized [`HirUnit`] backed by a 16-byte-aligned slice inside a shared bundle buffer.
 ///
-/// Uncalled functions keep only this lightweight handle and pay zero `rkyv::access` validation
-/// or heap `HirUnit` arena allocation until first accessed via [`Self::get`].
+/// Uncalled functions keep only this lightweight handle and pay zero heap [`HirUnit`] arena
+/// allocation until first accessed via [`Self::try_get`].
 #[derive(Debug)]
 pub struct LazyHirArchive {
     buf: Arc<AlignedVec<16>>,
     offset: usize,
     len: usize,
     source_id: SourceId,
+    expected_dialect: DialectId,
+    expected_roots: SmallVec<[StmtId; 1]>,
     sym_map: Arc<[Symbol]>,
     source: Option<SmallBytes>,
-    decoded: OnceLock<Arc<HirUnit>>,
+    decoded: OnceLock<Result<Arc<HirUnit>, CodecError>>,
 }
 
 impl LazyHirArchive {
@@ -34,11 +50,17 @@ impl LazyHirArchive {
     ///
     /// Returns [`CodecError::InvalidSourceRange`] if `offset` is not 16-byte aligned,
     /// `len == 0`, or `offset + len` exceeds `buf.len()`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lazy archive handle carries buffer slice, expected dialect/roots, and symbol map"
+    )]
     pub fn new(
         buf: Arc<AlignedVec<16>>,
         offset: usize,
         len: usize,
         source_id: SourceId,
+        expected_dialect: DialectId,
+        expected_roots: impl IntoIterator<Item = StmtId>,
         sym_map: Arc<[Symbol]>,
         source: Option<SmallBytes>,
     ) -> Result<Self, CodecError> {
@@ -53,51 +75,97 @@ impl LazyHirArchive {
             offset,
             len,
             source_id,
+            expected_dialect,
+            expected_roots: expected_roots.into_iter().collect(),
             sym_map,
             source,
             decoded: OnceLock::new(),
         })
     }
 
+    /// Validates the archived [`HirUnit`] header in-place without deserializing or heap-allocating.
+    ///
+    /// Verifies `rkyv` bytecheck invariants, matching [`DialectId`], and that both the unit root
+    /// and every expected function body root are in bounds of `archived.stmts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError::InvalidArchive`] if archive validation, dialect check, or root bounds
+    /// check fails.
+    pub fn validate_archived_header(&self) -> Result<(), CodecError> {
+        let slice = &self.buf[self.offset..self.offset + self.len];
+        let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
+            .map_err(|_| CodecError::InvalidArchive)?;
+        if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
+            return Err(CodecError::InvalidArchive);
+        }
+        let stmt_count = archived.stmts.len();
+        if (archived.root.0.to_native() as usize) >= stmt_count {
+            return Err(CodecError::InvalidArchive);
+        }
+        for &root in &self.expected_roots {
+            if (root.0 as usize) >= stmt_count {
+                return Err(CodecError::InvalidArchive);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns `true` if the archived [`HirUnit`] has already been deserialized into memory.
     #[inline]
     #[must_use]
     pub fn is_loaded(&self) -> bool {
-        self.decoded.get().is_some()
+        self.decoded.get().is_some_and(Result::is_ok)
     }
 
-    /// Returns the materialized [`HirUnit`], decoding and finalizing it once on first call.
+    /// Returns the materialized [`HirUnit`], decoding and verifying it once on first call.
     ///
-    /// Fast path is a single atomic `OnceLock::get()` load.
+    /// Fast path is a single atomic `OnceLock::get()` load. Any decode or verification failure
+    /// is cached and returned as [`Err`] rather than silently fabricating an empty [`HirUnit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if validation, deserialization, symbol finalization, dialect/root
+    /// checks, or HIR verification fail.
     #[inline]
-    #[must_use]
-    pub fn get(&self) -> &Arc<HirUnit> {
-        if let Some(unit) = self.decoded.get() {
-            return unit;
+    pub fn try_get(&self) -> Result<&Arc<HirUnit>, CodecError> {
+        if let Some(res) = self.decoded.get() {
+            return res.as_ref().map_err(|&e| e);
         }
-        self.get_slow()
+        self.try_get_slow()
     }
 
     #[cold]
-    fn get_slow(&self) -> &Arc<HirUnit> {
-        self.decoded.get_or_init(|| {
-            self.decode_now()
-                .unwrap_or_else(|_| Arc::new(HirUnit::new(DialectId::Zsh)))
-        })
+    fn try_get_slow(&self) -> Result<&Arc<HirUnit>, CodecError> {
+        self.decoded
+            .get_or_init(|| self.decode_now())
+            .as_ref()
+            .map_err(|&e| e)
     }
 
     /// Decodes, finalizes, and structurally verifies the archived [`HirUnit`].
     ///
     /// # Errors
     ///
-    /// Returns [`CodecError`] if `rkyv` validation/deserialization, symbol/FD finalization,
-    /// or HIR verification fails.
+    /// Returns [`CodecError`] if `rkyv` validation/deserialization, dialect/root checks,
+    /// symbol/FD finalization, or HIR verification fails.
     pub fn decode_now(&self) -> Result<Arc<HirUnit>, CodecError> {
         let slice = &self.buf[self.offset..self.offset + self.len];
         let archived = rkyv::access::<ArchivedHirUnit, RkyvError>(slice)
             .map_err(|_| CodecError::InvalidArchive)?;
+        if !archived_dialect_matches(archived.dialect, self.expected_dialect) {
+            return Err(CodecError::InvalidArchive);
+        }
         let mut unit: HirUnit = rkyv::deserialize::<HirUnit, RkyvError>(archived)
             .map_err(|_| CodecError::InvalidArchive)?;
+        if unit.dialect != self.expected_dialect {
+            return Err(CodecError::InvalidArchive);
+        }
+        for &root in &self.expected_roots {
+            if unit.stmt(root).is_none() {
+                return Err(CodecError::InvalidArchive);
+            }
+        }
         finalize_decoded_hir_unit_with_source(
             &mut unit,
             &self.sym_map,
@@ -181,13 +249,17 @@ mod tests {
             32,
             encoded.len(),
             SourceId(42),
+            DialectId::Zsh,
+            [root],
             sym_map,
             Some(SmallBytes::from("echo $lazy_var")),
         )
         .unwrap();
 
         assert!(!lazy.is_loaded());
-        let decoded = lazy.get();
+        assert_eq!(lazy.validate_archived_header(), Ok(()));
+        assert!(!lazy.is_loaded(), "header validation must not deserialize");
+        let decoded = lazy.try_get().unwrap();
         assert!(lazy.is_loaded());
         assert_eq!(decoded.stmts[0].1.source, SourceId(42));
         assert_eq!(
@@ -195,7 +267,7 @@ mod tests {
             Some(b"echo $lazy_var".as_slice())
         );
         // Second call hits OnceLock fast path and returns the identical Arc.
-        assert!(Arc::ptr_eq(decoded, lazy.get()));
+        assert!(Arc::ptr_eq(decoded, lazy.try_get().unwrap()));
     }
 
     #[test]
@@ -211,6 +283,8 @@ mod tests {
                 8,
                 16,
                 SourceId(0),
+                DialectId::Zsh,
+                [],
                 Arc::clone(&syms),
                 None
             )
@@ -218,8 +292,17 @@ mod tests {
             CodecError::InvalidSourceRange
         );
         assert_eq!(
-            LazyHirArchive::new(Arc::clone(&buf), 0, 0, SourceId(0), Arc::clone(&syms), None)
-                .unwrap_err(),
+            LazyHirArchive::new(
+                Arc::clone(&buf),
+                0,
+                0,
+                SourceId(0),
+                DialectId::Zsh,
+                [],
+                Arc::clone(&syms),
+                None
+            )
+            .unwrap_err(),
             CodecError::InvalidSourceRange
         );
         assert_eq!(
@@ -228,11 +311,87 @@ mod tests {
                 16,
                 32,
                 SourceId(0),
+                DialectId::Zsh,
+                [],
                 Arc::clone(&syms),
                 None
             )
             .unwrap_err(),
             CodecError::InvalidSourceRange
+        );
+    }
+
+    #[test]
+    fn lazy_archive_try_get_and_header_validation_reject_corrupt_oob_and_dialect_mismatch() {
+        // 1. Corrupt bytes: never fabricate an empty HirUnit.
+        let mut corrupt = AlignedVec::<16>::new();
+        corrupt.extend_from_slice(&[0xFFu8; 64]);
+        let lazy_bad = LazyHirArchive::new(
+            Arc::new(corrupt),
+            0,
+            64,
+            SourceId(1),
+            DialectId::Zsh,
+            [StmtId(0)],
+            Vec::new().into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            lazy_bad.validate_archived_header(),
+            Err(CodecError::InvalidArchive)
+        );
+        assert_eq!(lazy_bad.try_get().unwrap_err(), CodecError::InvalidArchive);
+        assert!(!lazy_bad.is_loaded());
+        assert_eq!(lazy_bad.try_get().unwrap_err(), CodecError::InvalidArchive);
+
+        // 2. Valid archived Zsh unit with 1 statement: reject OOB expected root and Bash dialect.
+        let interner = Interner::new();
+        let mut unit = HirUnit::new(DialectId::Zsh);
+        let sp = Span::new(SourceId(0), 0, 1);
+        let root = unit.alloc_stmt(Stmt::Empty, sp);
+        unit.set_root(root);
+        let mut remapper = SymbolRemapper::new();
+        let (encoded, _) = encode_hir_unit_aligned(&unit, &mut remapper);
+        let _ = remapper.into_table(&interner);
+        let buf = Arc::new(encoded);
+        let syms: Arc<[Symbol]> = Vec::new().into();
+
+        let oob = LazyHirArchive::new(
+            Arc::clone(&buf),
+            0,
+            buf.len(),
+            SourceId(0),
+            DialectId::Zsh,
+            [StmtId(99)],
+            Arc::clone(&syms),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            oob.validate_archived_header(),
+            Err(CodecError::InvalidArchive)
+        );
+        assert_eq!(oob.try_get().unwrap_err(), CodecError::InvalidArchive);
+
+        let wrong_dialect = LazyHirArchive::new(
+            Arc::clone(&buf),
+            0,
+            buf.len(),
+            SourceId(0),
+            DialectId::Bash,
+            [root],
+            syms,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wrong_dialect.validate_archived_header(),
+            Err(CodecError::InvalidArchive)
+        );
+        assert_eq!(
+            wrong_dialect.try_get().unwrap_err(),
+            CodecError::InvalidArchive
         );
     }
 }

@@ -15,9 +15,9 @@ pub(crate) fn builtin_history<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_fc(args, true, state, world)
+    run_fc(args, true, state, world, host)
 }
 
 /// `fc [-lnrRWApP] [-m pat] [first [last]]`
@@ -25,9 +25,9 @@ pub(crate) fn builtin_fc<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_fc(args, false, state, world)
+    run_fc(args, false, state, world, host)
 }
 
 fn run_fc<W: OsWorld>(
@@ -35,7 +35,9 @@ fn run_fc<W: OsWorld>(
     default_list: bool,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    host.ensure_history_loaded(state, world);
     let mut list_mode = default_list;
     let mut no_numbers = false;
     let mut reverse = false;

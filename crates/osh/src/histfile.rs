@@ -50,6 +50,28 @@ impl HistFileTracker {
         }
     }
 
+    /// Ensures deferred `$HISTFILE` startup loading has completed for the active execution scope.
+    ///
+    /// Inside logical subshells (`MockWorld`, where `SessionHost` is shared with the parent),
+    /// loads into a cloned tracker so the parent session still performs its own startup load.
+    pub(crate) fn ensure_started_for_scope<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+    ) {
+        if self.started {
+            return;
+        }
+        if state.subshell_depth > 0 && !world.spawn_validates_program() {
+            if state.history.last_id() == 0 {
+                let mut sub_tracker = self.clone();
+                sub_tracker.on_startup(state, world);
+            }
+            return;
+        }
+        self.on_startup(state, world);
+    }
+
     /// Applies `$HISTSIZE` and loads existing `$HISTFILE` entries once at startup.
     pub(crate) fn on_startup<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
         self.started = true;

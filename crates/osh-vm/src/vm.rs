@@ -558,8 +558,11 @@ impl ShellVm {
             self.last_func_chunk = Some((func_id, Arc::clone(&hit)));
             return Ok(hit);
         }
+        let hir = entry
+            .try_hir()
+            .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?;
         let compiled = crate::bytecode::compile_hir_subroot(
-            Arc::clone(entry.hir()),
+            Arc::clone(hir),
             entry.root,
             entry.func_line_base,
             Some(func_id),

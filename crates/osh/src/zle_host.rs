@@ -14,7 +14,6 @@ use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError, expand_prompt as vm_expand_prompt};
 use osh_zle::{CompletionItem, ZleHost, default_complete_word};
 
-use crate::histfile::HistFileTracker;
 use crate::session_host::SessionHost;
 
 /// Borrowed host adapter implementing [`ZleHost`] over a live [`crate::ShellSession`].
@@ -23,7 +22,6 @@ pub(crate) struct SessionZleHost<'a> {
     vm: &'a mut ShellVm,
     builtins: &'a mut BuiltinRegistry,
     host: &'a mut SessionHost,
-    hist_tracker: Option<&'a mut HistFileTracker>,
 }
 
 impl<'a> SessionZleHost<'a> {
@@ -33,18 +31,7 @@ impl<'a> SessionZleHost<'a> {
         builtins: &'a mut BuiltinRegistry,
         host: &'a mut SessionHost,
     ) -> Self {
-        Self {
-            vm,
-            builtins,
-            host,
-            hist_tracker: None,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn with_hist_tracker(mut self, tracker: &'a mut HistFileTracker) -> Self {
-        self.hist_tracker = Some(tracker);
-        self
+        Self { vm, builtins, host }
     }
 
     /// Invokes a shell function (or autoloadable function) directly via a 1-statement HIR unit,
@@ -225,9 +212,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     }
 
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
-        if let Some(tracker) = self.hist_tracker.as_deref_mut() {
-            tracker.ensure_started(state, world);
-        }
+        self.host.ensure_history_loaded(state, world);
     }
 }
 
@@ -245,7 +230,7 @@ impl SessionZleHost<'_> {
         for item in items.drain(..) {
             merged.entry(item.insertion.clone()).or_insert(item);
         }
-        for &builtin in BuiltinRegistry::builtin_names() {
+        for builtin in BuiltinRegistry::builtin_names_for_dialect(state.policy.dialect) {
             if builtin.starts_with(word_bytes) && !state.disabled_builtins.contains(builtin) {
                 let key = SmallBytes::from_slice(builtin);
                 merged

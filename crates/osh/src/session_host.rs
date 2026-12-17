@@ -20,6 +20,7 @@ use crate::bc_cache::{
     load_zwc_or_warn, write_file_via_world, write_stderr_all,
 };
 use crate::dialect_dispatch::AnyFrontend;
+use crate::histfile::HistFileTracker;
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
 const MAX_POOLED_VMS: usize = 8;
@@ -33,6 +34,8 @@ pub(crate) struct SessionHost {
     pub(crate) jit_enabled: bool,
     pub(crate) shared_chunk_cache: SharedChunkCache,
     pub(crate) vm_pool: Vec<ShellVm>,
+    pub(crate) hist_tracker: HistFileTracker,
+    pub(crate) interactive_hist_enabled: bool,
 }
 
 impl SessionHost {
@@ -44,6 +47,8 @@ impl SessionHost {
             jit_enabled: true,
             shared_chunk_cache: SharedChunkCache::new(),
             vm_pool: Vec::new(),
+            hist_tracker: HistFileTracker::default(),
+            interactive_hist_enabled: false,
         }
     }
 
@@ -731,5 +736,11 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
+    }
+
+    fn ensure_history_loaded(&mut self, state: &mut ShellState, world: &mut W) {
+        if self.interactive_hist_enabled {
+            self.hist_tracker.ensure_started_for_scope(state, world);
+        }
     }
 }

@@ -173,11 +173,15 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     if let Some(entry) = state.functions.get(src_sym).cloned() {
+        let hir = entry
+            .try_hir()
+            .map_err(|e| VmError::Runtime(format!("corrupt lazy function bytecode: {e}")))?
+            .clone();
         let dst_sym = state.intern(rest[1].as_bytes());
         let _ = state.functions_mut().define_with_root(
             dst_sym,
             entry.dialect,
-            entry.hir().clone(),
+            hir,
             entry.root,
             entry.func_line_base,
             entry.defined_at,
