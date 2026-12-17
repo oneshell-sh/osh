@@ -331,16 +331,19 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    // 4. Shell function dispatch -> push onto explicit VM heap frame stack (zero Rust recursion!).
+    // 4. Shell function dispatch -> native Whole-Function JIT when hot, else heap CallFrame.
     if let Some(func_sym) = func_target
         && let Some(entry) = ctx.state.functions.get(func_sym).cloned()
     {
         let has_temp_env = !cmd.assigns.is_empty();
+        let clean = !has_temp_env && saved_redirs.is_empty();
+        if let Some(st) = crate::osr::try_fast_func_dispatch(ctx, &entry, &argv[1..], clean)? {
+            return Ok(SimpleOutcome::Done(st));
+        }
         let Some(saved_redirs) = push_temp_env_assigns(ctx, unit, &cmd.assigns, saved_redirs)?
         else {
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         };
-        let _ = entry.record_call();
         argv.remove(0);
         return Ok(SimpleOutcome::PushFunctionCall {
             entry,

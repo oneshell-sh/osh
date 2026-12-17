@@ -1,8 +1,13 @@
 //! Typed intermediate plan for Tier-2 Forge OSR loops analyzed from `osh-hir`.
 
+use std::sync::Arc;
+
 use osh_core::{SmallBytes, Span, Symbol};
-use osh_hir::{ArithId, TrimSide};
+use osh_hir::{ArithId, HirUnit, TrimSide};
 use osh_mir::{CmpOp, CompiledPattern, LocalSlot};
+use smallvec::SmallVec;
+
+use crate::osr::func_plan::FuncPlan;
 
 /// Integer variable slot tracked across an OSR-compiled loop.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -15,6 +20,7 @@ pub(super) struct OsrIntVar {
     pub(super) written_as_arith: bool,
     pub(super) written_as_scalar: bool,
     pub(super) read_before_write: bool,
+    pub(super) is_local: bool,
 }
 
 /// Scalar byte-string variable slot tracked across an OSR-compiled loop.
@@ -27,6 +33,7 @@ pub(super) struct OsrBytesVar {
     pub(super) conditionally_written: bool,
     pub(super) dirty_slot: Option<LocalSlot>,
     pub(super) read_before_write: bool,
+    pub(super) is_local: bool,
 }
 
 /// Read-only `DenseArray` variable referenced via `$arr[$i]` inside an OSR loop.
@@ -120,6 +127,17 @@ pub(super) enum OsrCond {
     },
 }
 
+/// Monomorphically inlined shell function call inside an OSR loop body.
+#[derive(Clone, Debug)]
+pub(super) struct OsrInlineCall {
+    pub(super) callee_unit: Arc<HirUnit>,
+    pub(super) callee_plan: FuncPlan,
+    pub(super) arg_bytes: Vec<Option<OsrBytesExpr>>,
+    pub(super) arg_ints: Vec<Option<OsrIntExpr>>,
+    pub(super) global_int_map: Vec<Option<usize>>,
+    pub(super) bytes_map: Vec<Option<usize>>,
+}
+
 /// Structured statement tree eligible for Tier-2 Forge OSR lowering.
 #[derive(Clone, Debug)]
 pub(super) enum OsrStmt {
@@ -156,6 +174,7 @@ pub(super) enum OsrStmt {
     Not(Box<OsrStmt>),
     Break,
     Continue,
+    InlineCall(Box<OsrInlineCall>),
 }
 
 /// Fully analyzed OSR-eligible loop ready for SSA MIR lowering.
@@ -173,5 +192,8 @@ pub(super) struct OsrLoopPlan {
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
     pub(super) uses_flow_builtins: bool,
+    pub(super) has_local_decl: bool,
+    pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) inlined_funcs: Vec<(Symbol, u64)>,
     pub(super) span: Span,
 }

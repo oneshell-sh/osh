@@ -319,7 +319,6 @@ impl Analyzer<'_> {
         match expr {
             CondExpr::WordNonEmpty(w) => {
                 let b = self.analyze_bytes_word(*w)?;
-                self.has_bytes_len = true;
                 Some(OsrCond::BytesNonEmpty(b))
             }
             CondExpr::Not(inner) => Some(OsrCond::Not(Box::new(self.analyze_cond_expr(*inner)?))),
@@ -336,12 +335,10 @@ impl Analyzer<'_> {
             CondExpr::Unary { op, arg } => match op.as_bytes() {
                 b"-n" => {
                     let b = self.analyze_bytes_word(*arg)?;
-                    self.has_bytes_len = true;
                     Some(OsrCond::BytesNonEmpty(b))
                 }
                 b"-z" => {
                     let b = self.analyze_bytes_word(*arg)?;
-                    self.has_bytes_len = true;
                     Some(OsrCond::BytesEmpty(b))
                 }
                 _ => None,

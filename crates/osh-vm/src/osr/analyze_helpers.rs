@@ -479,7 +479,7 @@ pub(super) fn compute_definitely_written(
     (ints, bytes)
 }
 
-fn def_arith(
+pub(super) fn def_arith(
     unit: &HirUnit,
     id: ArithId,
     int_index: &FxHashMap<Symbol, usize>,
@@ -577,7 +577,7 @@ fn def_stmt(
 ) -> DefWrites {
     let mut out = DefWrites::empty(n_ints, n_bytes);
     match stmt {
-        OsrStmt::Empty => out,
+        OsrStmt::Empty | OsrStmt::InlineCall(_) => out,
         OsrStmt::Break => {
             out.falls_through = false;
             out

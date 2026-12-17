@@ -317,3 +317,20 @@ pub(super) extern "C" fn osh_rt_assoc_set(
     }
     bridge.assoc_maps[aidx].insert(key, val);
 }
+
+pub(super) extern "C" fn osh_rt_assoc_exists(
+    ctx_ptr: *mut JitExecCtx,
+    assoc_slot: i64,
+    key_val: i64,
+) -> i64 {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    let aidx = assoc_slot as usize;
+    let kidx = key_val as usize;
+    if aidx >= bridge.assoc_maps.len() || kidx >= bridge.slices_len {
+        return 0;
+    }
+    // SAFETY: `kidx < slices_len` verified above and borrows a live pinned slice.
+    let key_bytes = unsafe { (*bridge.slices_ptr.add(kidx)).as_bytes() };
+    i64::from(bridge.assoc_maps[aidx].contains_key(key_bytes))
+}

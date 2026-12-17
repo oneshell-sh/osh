@@ -32,6 +32,9 @@ pub(super) struct OsrSlotLayout {
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
     pub(super) uses_flow_builtins: bool,
+    pub(super) has_local_decl: bool,
+    pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) inlined_funcs: Vec<(Symbol, u64)>,
     pub(super) trim_pat_indices: Vec<usize>,
     pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
 }
@@ -58,14 +61,18 @@ pub(super) fn build_osr_mir(
     let mut int_index = FxHashMap::default();
     for (idx, var) in int_vars.iter_mut().enumerate() {
         var.slot = add_slot(&mut b, var.sym, MirTy::Int64);
-        int_index.insert(var.sym, idx);
+        if !var.is_local {
+            int_index.insert(var.sym, idx);
+        }
     }
 
     let mut bytes_vars = plan.bytes_vars.clone();
     let mut bytes_index = FxHashMap::default();
     for (idx, var) in bytes_vars.iter_mut().enumerate() {
         var.slot = add_slot(&mut b, var.sym, MirTy::Bytes);
-        bytes_index.insert(var.sym, idx);
+        if !var.is_local {
+            bytes_index.insert(var.sym, idx);
+        }
     }
 
     let mut dirty_slots = Vec::new();
@@ -134,6 +141,12 @@ pub(super) fn build_osr_mir(
         live_mappings: SmallVec::new(),
     });
 
+    // Entry: guard scope_epoch once before constructing `MirLowerCtx` so `expected_epoch`
+    // is available to any inlined function `DeoptFallback`.
+    b.switch_to_block(entry);
+    let expected_epoch = b.load_local_int(epoch_slot, span);
+    b.guard_epoch(expected_epoch, deopt_header, span);
+
     let mut ctx = MirLowerCtx {
         b: &mut b,
         unit,
@@ -150,6 +163,8 @@ pub(super) fn build_osr_mir(
         has_inner_rem,
         latch_bb,
         exit_bb: break_exit_bb,
+        expected_epoch,
+        deopt_header,
         span,
         lit_dedup: FxHashMap::default(),
         trim_pat_indices: Vec::new(),
@@ -165,10 +180,8 @@ pub(super) fn build_osr_mir(
     let mark_ran_state = mark_ran_bb.map(|bb| ctx.add_state_params(bb, false));
     let ih_exit_state = ih_exit_bb.map(|bb| ctx.add_state_params(bb, true));
 
-    // Entry: guard scope_epoch once, load initial slots, jump to outer header.
+    // Entry: load initial slots and jump to outer header.
     ctx.b.switch_to_block(entry);
-    let expected_epoch = ctx.b.load_local_int(epoch_slot, span);
-    ctx.b.guard_epoch(expected_epoch, deopt_header, span);
     let init_truth = ctx.b.load_local_int(status_slot, span);
     let init_iter = iter_slot.map(|s| ctx.b.load_local_int(s, span));
     let iter_len_val = iter_len_slot.map(|s| ctx.b.load_local_int(s, span));
@@ -478,6 +491,9 @@ pub(super) fn build_osr_mir(
         has_assoc_get: plan.has_assoc_get,
         has_assoc_set: plan.has_assoc_set,
         uses_flow_builtins: plan.uses_flow_builtins,
+        has_local_decl: plan.has_local_decl,
+        checked_builtins: plan.checked_builtins.clone(),
+        inlined_funcs: plan.inlined_funcs.clone(),
         trim_pat_indices,
         match_pat_raws,
     };

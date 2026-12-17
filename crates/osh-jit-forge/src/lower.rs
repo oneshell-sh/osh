@@ -8,14 +8,15 @@ use osh_mir::{
 };
 
 use crate::abi::{
-    JitCompileError, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_GET_SYMBOL,
-    RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_PATTERN_MATCH_SYMBOL,
-    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    JitCompileError, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL,
+    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
+    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
+use crate::lower_ext::compute_rpo;
 use crate::osr_rt::{
-    FAST_PAT_SIZE, FAST_PAT_SLOT_A_OFFSET, FAST_PAT_SLOT_B_OFFSET, FAST_PAT_TOGGLE_OFFSET,
-    FAST_SLICE_LEN_OFFSET, FAST_SLICE_PAD_OFFSET, FAST_SLICE_PTR_OFFSET, FAST_SLICE_SHIFT,
-    OSR_BRIDGE_FAST_PATS_PTR_OFFSET, OSR_BRIDGE_SLICES_PTR_OFFSET,
+    FAST_SLICE_LEN_OFFSET, FAST_SLICE_SHIFT, OSR_BRIDGE_FAST_PATS_PTR_OFFSET,
+    OSR_BRIDGE_SLICES_PTR_OFFSET,
 };
 
 /// Lowers a verified [`MirFunction`] into a self-contained [`forge_ir::Module`] exporting
@@ -79,21 +80,22 @@ const H_BYTES_COPY: usize = 5;
 const H_ARR_GET: usize = 6;
 const H_ASSOC_GET: usize = 7;
 const H_ASSOC_SET: usize = 8;
+const H_ASSOC_EXISTS: usize = 9;
 
-struct Lowerer<'a, 'b> {
+pub(crate) struct Lowerer<'a, 'b> {
     mir: &'a MirFunction,
     helpers: &'a RuntimeHelpers,
     module: &'a mut Module,
-    builder: FunctionBuilder<'b>,
+    pub(crate) builder: FunctionBuilder<'b>,
     ctx_ptr: Value,
     slots_ptr: Value,
     sig_ptr: Value,
-    slices_ptr: Option<Value>,
-    fast_pats_ptr: Option<Value>,
+    pub(crate) slices_ptr: Option<Value>,
+    pub(crate) fast_pats_ptr: Option<Value>,
     block_map: Vec<Option<Block>>,
     val_map: Vec<Option<Value>>,
     const_ints: Vec<Option<i64>>,
-    callees: [Option<FuncId>; 9],
+    callees: [Option<FuncId>; 10],
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -152,7 +154,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             block_map: vec![None; mir.blocks.len()],
             val_map: vec![None; mir.val_types.len()],
             const_ints: vec![None; mir.val_types.len()],
-            callees: [None; 9],
+            callees: [None; 10],
         }
     }
 
@@ -194,19 +196,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.block_map[bb.index()].expect("reachable MIR block must have a mapped Forge block")
     }
 
-    fn val(&self, v: MirVal) -> Value {
+    pub(crate) fn val(&self, v: MirVal) -> Value {
         self.val_map[v.index()].expect("verified MIR value must be defined before use in RPO")
     }
 
-    fn def(&mut self, dst: MirVal, fval: Value) {
+    pub(crate) fn def(&mut self, dst: MirVal, fval: Value) {
         self.val_map[dst.index()] = Some(fval);
     }
 
-    fn ld(&mut self, ty: Type, base: Value, off: i32) -> Value {
+    pub(crate) fn ld(&mut self, ty: Type, base: Value, off: i32) -> Value {
         self.builder.load(ty, MemFlags::default(), base, off)
     }
 
-    fn st(&mut self, val: Value, base: Value, off: i32) {
+    pub(crate) fn st(&mut self, val: Value, base: Value, off: i32) {
         self.builder.store(MemFlags::default(), val, base, off);
     }
 
@@ -439,7 +441,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             MirInst::StoreDynVar { .. } => return unsupported_inst(bb, "store.dyn"),
             MirInst::GuardInt { .. } => return unsupported_inst(bb, "guard.int"),
             MirInst::ReplaceFast { .. } => return unsupported_inst(bb, "replace.fast"),
-            MirInst::AssocExists { .. } => return unsupported_inst(bb, "assoc.exists"),
+            MirInst::AssocExists {
+                dst,
+                key,
+                cache_slot,
+                ..
+            } => {
+                let sv = self.builder.iconst(Type::I64, i64::from(cache_slot));
+                let k = self.val(key);
+                let raw = self.call_helper_i64(
+                    H_ASSOC_EXISTS,
+                    RT_ASSOC_EXISTS_SYMBOL,
+                    &[self.ctx_ptr, sv, k],
+                )?;
+                let flag = self.builder.icmp_imm(IntCC::Ne, raw, 0);
+                self.def(dst, flag);
+            }
             MirInst::ParamExpandGeneral { .. } => return unsupported_inst(bb, "param.expand"),
             MirInst::WordBuild { .. } => return unsupported_inst(bb, "word.build"),
             MirInst::ExecBuiltinFast { .. } => return unsupported_inst(bb, "exec.builtin"),
@@ -483,115 +500,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.builder.switch_to_block(cont_bb);
     }
 
-    fn lower_trim_lit_inline(
-        &mut self,
-        dst: MirVal,
-        src: MirVal,
-        pat: u32,
-        side: TrimSide,
-        longest: bool,
-        lit: &[u8],
-    ) -> Result<(), JitCompileError> {
-        let src_val = self.val(src);
-        let slices_ptr = self.slices_ptr.expect("hoisted slices_ptr");
-        let fast_pats_ptr = self.fast_pats_ptr.expect("hoisted fast_pats_ptr");
-        let shift4 = self.builder.iconst(Type::I64, FAST_SLICE_SHIFT);
-        let src_off = self.builder.ishl(src_val, shift4);
-        let src_elem = self.builder.iadd(slices_ptr, src_off);
-        let src_len = self.ld(Type::I32, src_elem, FAST_SLICE_LEN_OFFSET);
-        let src_pad = self.ld(Type::I32, src_elem, FAST_SLICE_PAD_OFFSET);
-
-        // `pad == 0` (Empty/Array) or `pad == u32::MAX` (Owned) falls back to runtime helper.
-        let pad_plus1 = self.builder.iadd_imm(src_pad, 1);
-        let need_fallback = self.builder.icmp_imm(IntCC::Ule, pad_plus1, 1);
-
-        let [fallback_bb, check_len_bb, cmp_bb, match_bb, merge_bb] =
-            std::array::from_fn(|_| self.builder.create_block());
-        let res_val = self.builder.append_block_param(merge_bb, Type::I64);
-        self.builder.set_cold(fallback_bb);
-        self.builder
-            .brif(need_fallback, fallback_bb, &[], check_len_bb, &[]);
-
-        self.builder.switch_to_block(fallback_bb);
-        let fb_res = self.emit_trim_helper_call(src_val, pat, side, longest)?;
-        self.builder.jump(merge_bb, &[fb_res]);
-
-        self.builder.switch_to_block(check_len_bb);
-        let lit_len = lit.len() as i64;
-        let len_ok = self.builder.icmp_imm(IntCC::Uge, src_len, lit_len);
-        self.builder.brif(len_ok, cmp_bb, &[], merge_bb, &[src_val]);
-
-        self.builder.switch_to_block(cmp_bb);
-        let src_ptr = self.ld(Type::I64, src_elem, FAST_SLICE_PTR_OFFSET);
-        let new_len = self.builder.iadd_imm(src_len, -lit_len);
-        let (cmp_ptr, new_ptr) = match side {
-            TrimSide::Prefix => (src_ptr, self.builder.iadd_imm(src_ptr, lit_len)),
-            TrimSide::Suffix => {
-                let new_len64 = self.builder.int_cast(new_len, Type::I64, false);
-                (self.builder.iadd(src_ptr, new_len64), src_ptr)
-            }
-        };
-        let matched = self.emit_lit_bytes_eq(cmp_ptr, lit);
-        self.builder
-            .brif(matched, match_bb, &[], merge_bb, &[src_val]);
-
-        self.builder.switch_to_block(match_bb);
-        let pat_ptr = self
-            .builder
-            .iadd_imm(fast_pats_ptr, i64::from(pat) * FAST_PAT_SIZE);
-        let toggle = self.ld(Type::I8, pat_ptr, FAST_PAT_TOGGLE_OFFSET);
-        let one8 = self.builder.iconst(Type::I8, 1);
-        let next_toggle = self.builder.bxor(toggle, one8);
-        self.st(next_toggle, pat_ptr, FAST_PAT_TOGGLE_OFFSET);
-        let slot_a = self.ld(Type::I64, pat_ptr, FAST_PAT_SLOT_A_OFFSET);
-        let slot_b = self.ld(Type::I64, pat_ptr, FAST_PAT_SLOT_B_OFFSET);
-        let use_b = self.builder.icmp_imm(IntCC::Ne, toggle, 0);
-        let dst_idx = self.builder.select(use_b, slot_b, slot_a);
-        let dst_off = self.builder.ishl(dst_idx, shift4);
-        let dst_elem = self.builder.iadd(slices_ptr, dst_off);
-        self.st(new_ptr, dst_elem, FAST_SLICE_PTR_OFFSET);
-        self.st(new_len, dst_elem, FAST_SLICE_LEN_OFFSET);
-        self.st(src_pad, dst_elem, FAST_SLICE_PAD_OFFSET);
-        self.builder.jump(merge_bb, &[dst_idx]);
-
-        self.builder.switch_to_block(merge_bb);
-        self.def(dst, res_val);
-        Ok(())
-    }
-
-    fn emit_lit_bytes_eq(&mut self, base: Value, lit: &[u8]) -> Value {
-        let mut eq_chunk = |off: usize, len: usize| -> Value {
-            let s = &lit[off..off + len];
-            let (ty, imm) = match len {
-                1 => (Type::I8, i64::from(s[0] as i8)),
-                2 => (Type::I16, i64::from(i16::from_ne_bytes([s[0], s[1]]))),
-                4 => (
-                    Type::I32,
-                    i64::from(i32::from_ne_bytes([s[0], s[1], s[2], s[3]])),
-                ),
-                8 => (
-                    Type::I64,
-                    i64::from_ne_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
-                ),
-                _ => unreachable!("chunk sizes are 1, 2, 4, or 8"),
-            };
-            let loaded = self.ld(ty, base, off as i32);
-            let expected = self.builder.iconst(ty, imm);
-            self.builder.icmp(IntCC::Eq, loaded, expected)
-        };
-        let (first, second) = match lit.len() {
-            1 | 2 | 4 | 8 => return eq_chunk(0, lit.len()),
-            3 => ((0, 2), (2, 1)),
-            5 => ((0, 4), (4, 1)),
-            6 => ((0, 4), (4, 2)),
-            7 => ((0, 4), (3, 4)),
-            _ => unreachable!("inline literal length is 1..=8"),
-        };
-        let (a, b) = (eq_chunk(first.0, first.1), eq_chunk(second.0, second.1));
-        self.builder.band(a, b)
-    }
-
-    fn emit_trim_helper_call(
+    pub(crate) fn emit_trim_helper_call(
         &mut self,
         src_val: Value,
         pat: u32,
@@ -707,42 +616,4 @@ fn cmp_op_to_intcc(op: CmpOp) -> IntCC {
         CmpOp::Gt => IntCC::Sgt,
         CmpOp::Ge => IntCC::Sge,
     }
-}
-
-/// Computes Reverse Post-Order over blocks reachable from `MirBlockId(0)`.
-fn compute_rpo(mir: &MirFunction) -> Vec<MirBlockId> {
-    let n = mir.blocks.len();
-    let mut visited = vec![false; n];
-    let mut postorder = Vec::with_capacity(n);
-    let mut stack: Vec<(MirBlockId, Vec<MirBlockId>)> = Vec::with_capacity(n);
-
-    visited[0] = true;
-    let entry_succs = block_successors(mir, MirBlockId(0));
-    stack.push((MirBlockId(0), entry_succs));
-
-    while let Some((bb, mut succs)) = stack.pop() {
-        if let Some(next) = succs.pop() {
-            stack.push((bb, succs));
-            if !visited[next.index()] {
-                visited[next.index()] = true;
-                let next_succs = block_successors(mir, next);
-                stack.push((next, next_succs));
-            }
-        } else {
-            postorder.push(bb);
-        }
-    }
-
-    postorder.reverse();
-    postorder
-}
-
-fn block_successors(mir: &MirFunction, bb: MirBlockId) -> Vec<MirBlockId> {
-    let mut out = Vec::new();
-    mir.blocks[bb.index()]
-        .term
-        .visit_successors(&mir.switch_tables, |succ| out.push(succ));
-    // Reverse so stack pop visits successors in declaration order.
-    out.reverse();
-    out
 }
