@@ -22,6 +22,7 @@ use crate::zmodload_features::{
 pub(crate) struct ZmodloadOpts {
     pub query_loaded: bool,
     pub ignore_errors: bool,
+    pub silent: bool,
     pub unload: bool,
     pub feature_mode: bool,
     pub list_features: bool,
@@ -51,6 +52,7 @@ pub(crate) fn builtin_zmodload<W: OsWorld>(
         match c {
             b'e' => opts.query_loaded = true,
             b'i' => opts.ignore_errors = true,
+            b's' => opts.silent = true,
             b'u' => opts.unload = true,
             b'F' => opts.feature_mode = true,
             b'l' => opts.list_features = true,
@@ -470,11 +472,13 @@ fn handle_load<W: OsWorld>(
             continue;
         }
         let Some(entry) = lookup_module(canon.as_bytes()) else {
-            write_stderr(
-                world,
-                "zmodload",
-                &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),
-            );
+            if !opts.silent {
+                write_stderr(
+                    world,
+                    "zmodload",
+                    &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),
+                );
+            }
             status = ExitStatus::FAILURE;
             continue;
         };

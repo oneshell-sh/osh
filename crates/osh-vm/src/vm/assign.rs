@@ -252,7 +252,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state
         .scopes
-        .set_var(sym, val, scope, &ctx.state.policy)?;
+        .set_var(sym, val, scope, &ctx.state.policy)
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     Ok(AssignOutcome::Ok)
 }

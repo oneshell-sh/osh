@@ -638,8 +638,7 @@ pub(crate) fn parse_dollar_part(
                 target: ParamTarget::Positional(n),
                 ..empty_param()
             };
-            let next =
-                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param.modifiers)?;
+            let next = parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param)?;
             Ok((WordPart::Param(Box::new(param)), next))
         }
         Some(b @ (b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0')) => {
@@ -658,7 +657,7 @@ pub(crate) fn parse_dollar_part(
                 ..empty_param()
             };
             let next = if matches!(b, b'@' | b'*' | b'0') {
-                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param.modifiers)?
+                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param)?
             } else {
                 pos + 2
             };

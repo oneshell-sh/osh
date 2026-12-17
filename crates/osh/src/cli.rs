@@ -113,7 +113,7 @@ where
             idx += 1;
             break;
         }
-        if bytes == b"--version" || bytes == b"-V" {
+        if bytes == b"--version" {
             return Ok(CliConfig {
                 mode: RunMode::Version,
                 dialect,
@@ -128,7 +128,7 @@ where
                 named_opts,
             });
         }
-        if bytes == b"--help" || bytes == b"-h" {
+        if bytes == b"--help" {
             return Ok(CliConfig {
                 mode: RunMode::Help,
                 dialect,
@@ -182,21 +182,27 @@ where
 
         if bytes.len() >= 2 && (bytes[0] == b'-' || bytes[0] == b'+') {
             let enable = bytes[0] == b'-';
+            let sh_letters = dialect == DialectId::Posix;
             let mut ci = 1usize;
             let mut consumed_next = false;
+            let mut end_options = false;
             while ci < bytes.len() {
                 match bytes[ci] {
+                    b'b' if enable && !sh_letters => {
+                        end_options = true;
+                        break;
+                    }
                     b'c' if enable => cmd_flag = true,
-                    b'f' => no_rcs = enable,
+                    b'f' if !sh_letters => {
+                        no_rcs = enable;
+                        short_opts.push((b'f', enable));
+                    }
                     b'i' => {
                         interactive = enable;
                         interactive_explicit = Some(enable);
                     }
                     b'l' => login = enable,
                     b's' => read_stdin = enable,
-                    b'e' | b'u' | b'x' | b'C' | b'a' | b'n' => {
-                        short_opts.push((bytes[ci], enable));
-                    }
                     b'o' => {
                         let opt = if ci + 1 < bytes.len() {
                             String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
@@ -211,6 +217,12 @@ where
                         named_opts.push((opt, enable));
                         break;
                     }
+                    other
+                        if osh_state::zsh_options::resolve_short_option(other, sh_letters)
+                            .is_some() =>
+                    {
+                        short_opts.push((other, enable));
+                    }
                     other => {
                         return Err(CliError {
                             message: format!(
@@ -224,6 +236,9 @@ where
                 ci += 1;
             }
             idx += if consumed_next { 2 } else { 1 };
+            if end_options {
+                break;
+            }
             continue;
         }
 

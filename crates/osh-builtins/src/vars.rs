@@ -135,6 +135,7 @@ fn run_typeset<W: OsWorld>(
         };
         let adding = !is_plus;
         match c {
+            b'g' if cmd_name == "local" => return Ok(fp.bad_option(world, cmd_name, b'g')),
             b'g' => {
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
@@ -192,7 +193,7 @@ fn run_typeset<W: OsWorld>(
                 set_flag(&mut opts, VarFlags::ASSOC, adding);
                 opts.has_attr_flags = true;
             }
-            b'P' if state.modules.is_loaded(b"zsh/param/private") => {
+            b'P' if cmd_name == "local" && state.modules.is_loaded(b"zsh/param/private") => {
                 set_flag(&mut opts, VarFlags::PRIVATE, adding);
                 opts.has_attr_flags = true;
             }
@@ -366,6 +367,19 @@ fn run_typeset<W: OsWorld>(
                 one_per_line: opts.print_one_per_line,
             },
         );
+    }
+
+    if opts.add_flags.contains(VarFlags::PRIVATE)
+        && !opts.pattern_plus
+        && !crate::private::validate_private_operands(
+            "private",
+            rest,
+            opts.add_flags.contains(VarFlags::HIDE_SPECIAL),
+            state,
+            world,
+        )
+    {
+        return Ok(ExitStatus::FAILURE);
     }
 
     apply_typeset_args(cmd_name, rest, &opts, make_local, state, world, host)

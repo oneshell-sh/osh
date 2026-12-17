@@ -155,7 +155,7 @@ pub(crate) fn attach_unbraced_subscripts(
         let Some(end) = find_matching_bracket(raw, pos) else {
             break;
         };
-        let next_sub = parse_subscript(&raw[pos + 1..end], span, ctx)?;
+        let next_sub = parse_subscript(&raw[pos + 1..end], in_double, span, ctx)?;
         if param.subscript.is_some() {
             let prev = std::mem::replace(&mut param, empty_param());
             param.target = ParamTarget::Nested(Box::new(prev));
@@ -163,7 +163,7 @@ pub(crate) fn attach_unbraced_subscripts(
         param.subscript = Some(next_sub);
         pos = end + 1;
     }
-    pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param.modifiers)?;
+    pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param)?;
     Ok((param, pos))
 }
 

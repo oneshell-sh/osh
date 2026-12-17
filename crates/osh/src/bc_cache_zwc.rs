@@ -1,0 +1,271 @@
+//! `.zwc` compiled dump validation, file-backed parse-error formatting, and `OsWorld` file I/O.
+
+use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
+use osh_sys::{FileMeta, OpenFlags, OsWorld};
+use osh_vm::{CachedChunk, VmError, decode_bytecode_bundle, fast_hash64};
+
+/// Outcome of probing a `<src_path>.zwc` sibling compiled by `zcompile`.
+pub(crate) enum ZwcLoadResult {
+    /// No `.zwc` sibling exists, unreadable, or unrecognized non-zwc file.
+    Absent,
+    /// Existing `.zwc` is older than source or fails source content freshness check.
+    Stale,
+    /// Valid foreign Zsh C `.zwc` dump (silently fall back to source / `bc-v1`).
+    ForeignValid,
+    /// Valid fresh `OSHB` `.zwc` bytecode bundle.
+    Valid(Vec<CachedChunk>),
+    /// Existing non-stale `.zwc` failed structural header or checksum validation.
+    Corrupted {
+        zwc_path: SmallBytes,
+        name: SmallBytes,
+    },
+}
+
+/// Validates a native Zsh C `.zwc` dump header (`FD_MAGIC` / `FD_OMAGIC` and `FDHead` bounds).
+/// Returns `None` if `raw` does not carry a Zsh `.zwc` magic prefix.
+fn validate_zsh_zwc_header(raw: &[u8]) -> Option<bool> {
+    let magic = raw.get(0..4)?;
+    let little = match magic {
+        [0x07, 0x06, 0x05, 0x04] | [0x08, 0x07, 0x06, 0x05] => true,
+        [0x04, 0x05, 0x06, 0x07] | [0x05, 0x06, 0x07, 0x08] => false,
+        _ => return None,
+    };
+    if raw.len() < 64 {
+        return Some(false);
+    }
+    let read_u32 = |off: usize| -> u32 {
+        let bytes: [u8; 4] = raw[off..off + 4].try_into().unwrap_or([0; 4]);
+        if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    };
+    // FD_PRELEN = 12 wordcodes (48 bytes), followed by FDHead { start, len, npats, strs }.
+    let start = u64::from(read_u32(48));
+    let len = u64::from(read_u32(52));
+    let npats = u64::from(read_u32(56));
+    let total_words = (raw.len() / 4) as u64;
+    Some(start.saturating_add(len) <= total_words && npats <= len)
+}
+
+/// Writes Zsh-compatible `<zwc_path>: invalid description: <name>\n` diagnostic to stderr.
+pub(crate) fn write_zwc_corrupted_diag<W: OsWorld>(world: &mut W, zwc_path: &[u8], name: &[u8]) {
+    let mut line = Vec::with_capacity(zwc_path.len() + name.len() + 24);
+    line.extend_from_slice(zwc_path);
+    line.extend_from_slice(b": invalid description: ");
+    line.extend_from_slice(name);
+    line.push(b'\n');
+    write_stderr_all(world, &line);
+}
+
+/// Writes raw bytes to `Fd::STDERR` (best-effort, retrying on `EINTR`).
+pub(crate) fn write_stderr_all<W: OsWorld>(world: &mut W, mut slice: &[u8]) {
+    while !slice.is_empty() {
+        match world.write_fd(Fd::STDERR, slice) {
+            Ok(0) => break,
+            Ok(n) => slice = &slice[n..],
+            Err(e) if e.is_interrupted() => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Formats a file-backed parse error in Zsh `<name>:<line>: parse error near \`<tok>'` style.
+#[must_use]
+pub(crate) fn format_file_syntax_error(
+    path: &[u8],
+    source: &[u8],
+    span_start: u32,
+    wrapped: bool,
+) -> String {
+    let display_name = if wrapped {
+        path.rsplit(|&b| b == b'/').next().unwrap_or(path)
+    } else {
+        path
+    };
+    let (body, raw_off) = if wrapped {
+        let header_end = source.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
+        let after_hdr = &source[header_end..];
+        let body = after_hdr.strip_suffix(b"}\n").unwrap_or(after_hdr);
+        (body, (span_start as usize).saturating_sub(header_end))
+    } else {
+        (source, span_start as usize)
+    };
+    let clamped = raw_off.min(body.len());
+    let line_no = 1 + body[..clamped].iter().filter(|&&b| b == b'\n').count();
+    let near = if clamped >= body.len() || body[clamped] == b'\n' {
+        "\\n".to_owned()
+    } else {
+        let tok_end = body[clamped..]
+            .iter()
+            .position(|&b| b.is_ascii_whitespace())
+            .map_or(body.len(), |p| clamped + p)
+            .min(clamped + 32);
+        String::from_utf8_lossy(&body[clamped..tok_end]).into_owned()
+    };
+    format!(
+        "{}:{line_no}: parse error near `{near}'",
+        String::from_utf8_lossy(display_name)
+    )
+}
+
+/// Checks for a fresh `<src_path>.zwc` sibling compiled by `zcompile` and validates/decodes it.
+pub(crate) fn try_load_zwc<W: OsWorld>(
+    world: &mut W,
+    src_path: &[u8],
+    src_meta: FileMeta,
+    source: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> ZwcLoadResult {
+    if src_path.is_empty() || src_path.ends_with(b".zwc") || src_path.contains(&0) {
+        return ZwcLoadResult::Absent;
+    }
+    let mut stack_buf = [0u8; 256];
+    let nfb = if src_path.len() + 4 <= stack_buf.len() {
+        stack_buf[..src_path.len()].copy_from_slice(src_path);
+        stack_buf[src_path.len()..src_path.len() + 4].copy_from_slice(b".zwc");
+        let Ok(n) = NulFreeBytes::new(&stack_buf[..src_path.len() + 4]) else {
+            return ZwcLoadResult::Absent;
+        };
+        n
+    } else {
+        let mut zwc = Vec::with_capacity(src_path.len() + 4);
+        zwc.extend_from_slice(src_path);
+        zwc.extend_from_slice(b".zwc");
+        let Ok(n) = NulFreeBytes::new(zwc) else {
+            return ZwcLoadResult::Absent;
+        };
+        n
+    };
+    let Ok(zwc_meta) = world.stat(&nfb) else {
+        return ZwcLoadResult::Absent;
+    };
+    if !zwc_meta.is_file {
+        return ZwcLoadResult::Absent;
+    }
+    if (zwc_meta.mtime_sec, zwc_meta.mtime_nsec) < (src_meta.mtime_sec, src_meta.mtime_nsec) {
+        return ZwcLoadResult::Stale;
+    }
+    let Ok(fd) = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) else {
+        return ZwcLoadResult::Absent;
+    };
+    let mut raw = Vec::with_capacity(zwc_meta.size.min(4 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 8192];
+    let mut ok = true;
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let _ = world.close_fd(fd);
+    if !ok {
+        return ZwcLoadResult::Absent;
+    }
+    let make_corrupted = || {
+        let base = src_path.rsplit(|&b| b == b'/').next().unwrap_or(src_path);
+        ZwcLoadResult::Corrupted {
+            zwc_path: SmallBytes::from_slice(nfb.as_bytes()),
+            name: SmallBytes::from_slice(base),
+        }
+    };
+    if raw.starts_with(b"OSHB") {
+        let Ok((stamp, chunks)) = decode_bytecode_bundle(&raw, None, source, source_id, interner)
+        else {
+            return make_corrupted();
+        };
+        if stamp.size != source.len() as u64 || stamp.content_hash != fast_hash64(source) {
+            return ZwcLoadResult::Stale;
+        }
+        return ZwcLoadResult::Valid(chunks);
+    }
+    if let Some(valid) = validate_zsh_zwc_header(&raw) {
+        return if valid {
+            ZwcLoadResult::ForeignValid
+        } else {
+            make_corrupted()
+        };
+    }
+    ZwcLoadResult::Absent
+}
+
+/// Probes `<src_path>.zwc`, emitting Zsh's `invalid description` warning if corrupted.
+pub(crate) fn load_zwc_or_warn<W: OsWorld>(
+    world: &mut W,
+    src_path: &[u8],
+    src_meta: FileMeta,
+    source: &[u8],
+    source_id: SourceId,
+    interner: &mut Interner,
+) -> Option<Vec<CachedChunk>> {
+    match try_load_zwc(world, src_path, src_meta, source, source_id, interner) {
+        ZwcLoadResult::Valid(chunks) => Some(chunks),
+        ZwcLoadResult::Corrupted { zwc_path, name } => {
+            write_zwc_corrupted_diag(world, zwc_path.as_bytes(), name.as_bytes());
+            None
+        }
+        ZwcLoadResult::Absent | ZwcLoadResult::Stale | ZwcLoadResult::ForeignValid => None,
+    }
+}
+
+pub(crate) fn read_file_with_meta_via_world<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+) -> Result<(Vec<u8>, Option<FileMeta>), VmError> {
+    let nfb = NulFreeBytes::new(path)
+        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
+    let meta = world.stat(&nfb).ok();
+    let fd = world.open_fd(&nfb, OpenFlags::READ_ONLY, 0)?;
+    let init_cap = meta
+        .filter(|m| m.is_file)
+        .map_or(0, |m| (m.size as usize).min(4 * 1024 * 1024));
+    let mut out = Vec::with_capacity(init_cap);
+    let mut buf = [0u8; 32768];
+    loop {
+        match world.read_fd(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) => {
+                let _ = world.close_fd(fd);
+                return Err(VmError::Sys(e));
+            }
+        }
+    }
+    let _ = world.close_fd(fd);
+    Ok((out, meta))
+}
+
+pub(crate) fn write_file_via_world<W: OsWorld>(
+    world: &mut W,
+    path: &[u8],
+    data: &[u8],
+) -> Result<(), VmError> {
+    let nfb = NulFreeBytes::new(path)
+        .map_err(|_| VmError::Runtime("path contains interior NUL".to_owned()))?;
+    let fd = world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o644)?;
+    let mut slice = data;
+    while !slice.is_empty() {
+        match world.write_fd(fd, slice) {
+            Ok(0) => {
+                let _ = world.close_fd(fd);
+                return Err(VmError::Runtime("short write".to_owned()));
+            }
+            Ok(n) => slice = &slice[n..],
+            Err(e) if e.is_interrupted() => continue,
+            Err(e) => {
+                let _ = world.close_fd(fd);
+                return Err(VmError::Sys(e));
+            }
+        }
+    }
+    let _ = world.close_fd(fd);
+    Ok(())
+}

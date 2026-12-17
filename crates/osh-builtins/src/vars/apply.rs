@@ -90,44 +90,128 @@ fn find_slot_location(state: &ShellState, sym: Symbol, local_only: bool) -> Opti
     }
 }
 
+fn format_vm_err(err: &VmError, state: &ShellState) -> String {
+    match err {
+        VmError::State(se) => se.format_with_interner(&state.interner),
+        other => other.to_string(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "typeset subscript assignment carries flags, key/value slices, scope, and eval host"
+)]
 pub(super) fn apply_typeset_subscript<W: OsWorld>(
     cmd_name: &str,
     base: &[u8],
     key: &[u8],
     val: &[u8],
+    opts: &TypesetOpts,
     make_local: bool,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    let err_msg = || {
-        format!(
-            "{}[{}]: can't create local array elements",
-            String::from_utf8_lossy(base),
-            String::from_utf8_lossy(key)
-        )
-    };
-    let Some((fi, si)) = state
+    if make_local {
+        write_stderr(
+            world,
+            cmd_name,
+            &format!(
+                "{}[{}]: can't create local array elements",
+                String::from_utf8_lossy(base),
+                String::from_utf8_lossy(key)
+            ),
+        );
+        return Ok(false);
+    }
+
+    let base_idx = state.policy.array_base;
+    let existing_loc = state
         .interner
         .lookup(base)
-        .and_then(|sym| find_slot_location(state, sym, make_local))
-    else {
-        write_stderr(world, cmd_name, &err_msg());
-        return Ok(false);
+        .and_then(|sym| find_slot_location(state, sym, false));
+
+    let Some((fi, si)) = existing_loc else {
+        let sym = state.intern(base);
+        let new_val = if opts.assoc {
+            let mut map = rustc_hash::FxHashMap::default();
+            map.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
+            Value::AssocArray(Box::new(map))
+        } else {
+            let Some(n) = eval_arith_int_arg(key, state, world, host)? else {
+                return Err(VmError::Runtime(format!(
+                    "bad math expression: {}",
+                    String::from_utf8_lossy(key)
+                )));
+            };
+            let mut arr = Value::DenseArray(Vec::new());
+            arr.set_indexed(n, base_idx, SmallBytes::from_slice(val));
+            arr
+        };
+        let policy = state.policy.clone();
+        if let Err(err) = state
+            .scopes
+            .set_var(sym, new_val, AssignScope::Global, &policy)
+        {
+            write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+            return Ok(false);
+        }
+        return Ok(true);
     };
-    let base_idx = state.policy.array_base;
+
+    let (is_readonly, kind) = match &state.scopes.frames[fi].slots[si] {
+        ScopeCell::Slot(slot) => (
+            slot.flags.contains(VarFlags::READONLY),
+            match slot.value.as_ref() {
+                Some(Value::AssocArray(_)) => 0u8,
+                Some(Value::DenseArray(_)) => 1u8,
+                Some(Value::Scalar(_)) => 2u8,
+                None if opts.assoc => 0u8,
+                None => 1u8,
+                _ => 3u8,
+            },
+        ),
+        _ => return Ok(true),
+    };
+    if is_readonly {
+        write_stderr(
+            world,
+            cmd_name,
+            &format!("read-only variable: {}", String::from_utf8_lossy(base)),
+        );
+        return Ok(false);
+    }
+    let parsed_idx = if kind == 1 || kind == 2 {
+        let Some(n) = eval_arith_int_arg(key, state, world, host)? else {
+            return Err(VmError::Runtime(format!(
+                "bad math expression: {}",
+                String::from_utf8_lossy(key)
+            )));
+        };
+        Some(n)
+    } else {
+        None
+    };
+
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        let cur = slot.value.get_or_insert_with(Value::default);
+        let cur = slot.value.get_or_insert_with(|| {
+            if opts.assoc {
+                Value::AssocArray(Box::default())
+            } else {
+                Value::DenseArray(Vec::new())
+            }
+        });
         match cur {
             Value::AssocArray(m) => {
                 m.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
             }
             Value::DenseArray(_) => {
-                if let Some(n) = parse_int_arg(key) {
+                if let Some(n) = parsed_idx {
                     cur.set_indexed(n, base_idx, SmallBytes::from_slice(val));
                 }
             }
             Value::Scalar(s) => {
-                if let Some(n) = parse_int_arg(key) {
+                if let Some(n) = parsed_idx {
                     let raw = s.as_bytes();
                     let pos = if base_idx == ArrayBase::OneBased {
                         n.saturating_sub(1).max(0) as usize
@@ -254,7 +338,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                     opts.justify_width,
                     true,
                 ) {
-                    write_stderr(world, cmd_name, &err.to_string());
+                    write_stderr(world, cmd_name, &format_vm_err(&err, state));
                     status = ExitStatus::FAILURE;
                 }
             } else {
@@ -273,7 +357,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                     existing_val
                 };
                 if let Err(err) = state.scopes.declare_local(sym, val_to_set, new_flags) {
-                    write_stderr(world, cmd_name, &err.to_string());
+                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -285,7 +369,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
             opts.justify_width,
             false,
         ) {
-            write_stderr(world, cmd_name, &err.to_string());
+            write_stderr(world, cmd_name, &format_vm_err(&err, state));
             status = ExitStatus::FAILURE;
         }
     }
@@ -316,9 +400,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 &name_b[..lb],
                 &name_b[lb + 1..name_b.len() - 1],
                 val_opt.unwrap_or(b""),
+                opts,
                 make_local,
                 state,
                 world,
+                host,
             )? {
                 status = ExitStatus::FAILURE;
             }
@@ -489,13 +575,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     opts.justify_width,
                     true,
                 ) {
-                    write_stderr(world, cmd_name, &err.to_string());
+                    write_stderr(world, cmd_name, &format_vm_err(&err, state));
                     status = ExitStatus::FAILURE;
                     continue;
                 }
             } else {
                 if let Err(err) = state.scopes.declare_local(sym, val_to_set, effective_add) {
-                    write_stderr(world, cmd_name, &err.to_string());
+                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
                     status = ExitStatus::FAILURE;
                     continue;
                 }
@@ -519,7 +605,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     AssignScope::Default
                 };
                 if let Err(err) = state.scopes.set_var(sym, val, scope, &policy) {
-                    write_stderr(world, cmd_name, &err.to_string());
+                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
                     status = ExitStatus::FAILURE;
                     continue;
                 }
@@ -563,7 +649,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     false,
                 )
             {
-                write_stderr(world, cmd_name, &err.to_string());
+                write_stderr(world, cmd_name, &format_vm_err(&err, state));
                 status = ExitStatus::FAILURE;
                 continue;
             }

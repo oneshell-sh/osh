@@ -200,14 +200,16 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
     };
     let canon = resolve_module_name(state, raw_mod.as_bytes());
     let Some(entry) = lookup_module(canon.as_bytes()) else {
-        write_stderr(
-            world,
-            "zmodload",
-            &format!(
-                "no such module: {}",
-                String::from_utf8_lossy(raw_mod.as_bytes())
-            ),
-        );
+        if !opts.silent {
+            write_stderr(
+                world,
+                "zmodload",
+                &format!(
+                    "no such module: {}",
+                    String::from_utf8_lossy(raw_mod.as_bytes())
+                ),
+            );
+        }
         return Ok(ExitStatus::FAILURE);
     };
 

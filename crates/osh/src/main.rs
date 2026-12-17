@@ -118,23 +118,10 @@ fn main() {
         if config.no_rcs {
             let _ = session.state.set_zsh_option("rcs", false);
         }
+        let sh_letters = config.dialect == osh_core::DialectId::Posix;
         for (flag, enable) in config.short_opts {
-            match flag {
-                b'e' => {
-                    let _ = session.state.set_zsh_option("errexit", enable);
-                }
-                b'u' => session.state.policy_mut().nounset = enable,
-                b'C' => {
-                    let _ = session.state.set_zsh_option("clobber", !enable);
-                }
-                b'n' => session.state.no_exec = enable,
-                b'x' => {
-                    let _ = session.state.set_zsh_option("xtrace", enable);
-                }
-                b'a' => {
-                    let _ = session.state.set_zsh_option("allexport", enable);
-                }
-                _ => {}
+            if let Some(opt_name) = osh_state::zsh_options::resolve_short_option(flag, sh_letters) {
+                let _ = session.state.set_zsh_option(opt_name, enable);
             }
         }
         for (opt_name, enable) in config.named_opts {

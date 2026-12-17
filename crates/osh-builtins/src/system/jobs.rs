@@ -54,6 +54,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
 
     let mut out = Vec::new();
     let mut shown_done = Vec::new();
+    let silent_done = !state.interactive && state.extra_option("notify", true);
     for (&id, entry) in state.jobs.iter() {
         if let Some(ref wanted) = filter_ids
             && !wanted.contains(&id)
@@ -68,6 +69,9 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         }
         if matches!(entry.state, JobState::Done(_)) {
             shown_done.push(id);
+            if silent_done {
+                continue;
+            }
         }
         if pids_only {
             out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
@@ -123,21 +127,32 @@ fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
         if pids.is_empty() {
             continue;
         }
-        let (mut stopped_sig, mut done_status, mut all_finished) = (None, None, true);
+        let (mut stopped_sig, mut done_status, mut any_live, mut saw_done) =
+            (None, None, false, false);
         for pid in pids {
             match world.wait_pid(pid, opts) {
-                Ok(WaitStatus::Running) | Err(_) => all_finished = false,
+                Ok(WaitStatus::Running) => any_live = true,
                 Ok(WaitStatus::Stopped(sig)) => {
                     stopped_sig = Some(sig);
-                    all_finished = false;
+                    any_live = true;
                 }
-                Ok(WaitStatus::Exited(st)) => done_status = Some(st),
-                Ok(WaitStatus::Signaled(sig)) => done_status = Some(ExitStatus::from_signal(sig)),
+                Ok(WaitStatus::Exited(st)) => {
+                    done_status = Some(st);
+                    saw_done = true;
+                }
+                Ok(WaitStatus::Signaled(sig)) => {
+                    done_status = Some(ExitStatus::from_signal(sig));
+                    saw_done = true;
+                }
+                Err(_) => {}
             }
         }
         if let Some(sig) = stopped_sig {
             state.jobs.update_state(id, JobState::Stopped(sig));
-        } else if all_finished && let Some(st) = done_status {
+        } else if !any_live
+            && saw_done
+            && let Some(st) = done_status
+        {
             state.jobs.update_state(id, JobState::Done(st));
         }
     }

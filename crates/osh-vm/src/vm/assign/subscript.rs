@@ -186,7 +186,8 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ctx.state
                 .scopes
-                .set_var(var, container, scope, &ctx.state.policy)?;
+                .set_var(var, container, scope, &ctx.state.policy)
+                .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
             Ok(())
         }
     }
@@ -226,26 +227,27 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut key_opt = Some(key);
     let mut val_opt = Some(rhs.into_scalar());
     if try_in_place {
-        let outcome =
-            ctx.state
-                .scopes
-                .mutate_var_in_place(var, scope, &ctx.state.policy, |val| {
-                    let Value::AssocArray(map) = val else {
-                        return false;
-                    };
-                    let Some(mut k) = key_opt.take() else {
-                        return true;
-                    };
-                    let Some(mut v) = val_opt.take() else {
-                        return true;
-                    };
-                    if strip_nuls {
-                        k = strip_nul_bytes(k);
-                        v = strip_nul_bytes(v);
-                    }
-                    insert_assoc_entry(map, k, v, append);
-                    true
-                })?;
+        let outcome = ctx
+            .state
+            .scopes
+            .mutate_var_in_place(var, scope, &ctx.state.policy, |val| {
+                let Value::AssocArray(map) = val else {
+                    return false;
+                };
+                let Some(mut k) = key_opt.take() else {
+                    return true;
+                };
+                let Some(mut v) = val_opt.take() else {
+                    return true;
+                };
+                if strip_nuls {
+                    k = strip_nul_bytes(k);
+                    v = strip_nul_bytes(v);
+                }
+                insert_assoc_entry(map, k, v, append);
+                true
+            })
+            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
         if outcome == InPlaceOutcome::Mutated {
             return Ok(());
         }
@@ -262,12 +264,15 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => FxHashMap::default(),
     };
     insert_assoc_entry(&mut map, k, v, append);
-    ctx.state.scopes.set_var(
-        var,
-        Value::AssocArray(Box::new(map)),
-        scope,
-        &ctx.state.policy,
-    )?;
+    ctx.state
+        .scopes
+        .set_var(
+            var,
+            Value::AssocArray(Box::new(map)),
+            scope,
+            &ctx.state.policy,
+        )
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     Ok(())
 }
 
@@ -308,21 +313,22 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     let base = ctx.state.policy.array_base;
     let mut rhs_opt = Some(rhs);
     if try_in_place {
-        let outcome =
-            ctx.state
-                .scopes
-                .mutate_var_in_place(var, scope, &ctx.state.policy, |val| {
-                    let Value::DenseArray(elems) = val else {
-                        return false;
-                    };
-                    if let Some(mut r) = rhs_opt.take() {
-                        if strip_nuls {
-                            r = r.strip_nuls();
-                        }
-                        apply_dense_subscript_plan(elems, base, plan, r, append);
+        let outcome = ctx
+            .state
+            .scopes
+            .mutate_var_in_place(var, scope, &ctx.state.policy, |val| {
+                let Value::DenseArray(elems) = val else {
+                    return false;
+                };
+                if let Some(mut r) = rhs_opt.take() {
+                    if strip_nuls {
+                        r = r.strip_nuls();
                     }
-                    true
-                })?;
+                    apply_dense_subscript_plan(elems, base, plan, r, append);
+                }
+                true
+            })
+            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
         if outcome == InPlaceOutcome::Mutated {
             if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
                 ctx.state.path_cache.clear();
@@ -344,7 +350,8 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state
         .scopes
-        .set_var(var, Value::DenseArray(elems), scope, &ctx.state.policy)?;
+        .set_var(var, Value::DenseArray(elems), scope, &ctx.state.policy)
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
         ctx.state.path_cache.clear();
     }

@@ -40,11 +40,7 @@ impl fmt::Display for StateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReadonlyVariable { name } => {
-                write!(
-                    f,
-                    "cannot modify readonly variable symbol#{}",
-                    name.as_u32()
-                )
+                write!(f, "read-only variable: symbol#{}", name.as_u32())
             }
             Self::NamerefCycle { name, hops } => write!(
                 f,
@@ -58,6 +54,27 @@ impl fmt::Display for StateError {
                 array.as_u32()
             ),
             Self::UnknownOption { name } => write!(f, "unknown shell option: {name}"),
+        }
+    }
+}
+
+impl StateError {
+    /// Formats the error resolving interned symbols to their variable names.
+    #[must_use]
+    pub fn format_with_interner(&self, interner: &osh_core::Interner) -> String {
+        let sym = |s: Symbol| match interner.try_resolve(s) {
+            Some(b) => String::from_utf8_lossy(b).into_owned(),
+            None => format!("symbol#{}", s.as_u32()),
+        };
+        match self {
+            Self::ReadonlyVariable { name } => format!("read-only variable: {}", sym(*name)),
+            Self::NamerefCycle { name, hops } => {
+                format!("nameref cycle resolving {} after {hops} hops", sym(*name))
+            }
+            Self::InvalidTiedPair { scalar, array } => {
+                format!("cannot tie variable {} to {}", sym(*scalar), sym(*array))
+            }
+            Self::UnknownOption { name } => format!("unknown shell option: {name}"),
         }
     }
 }

@@ -636,8 +636,114 @@ fn grammar_lexmode_reswords_and_modifiers_parity() {
             "print_dash_termination_and_typeset_plus_f_mixed",
             r#"fn() { :; }; print --- a; print ---- b; print -r-n c; print; print '---rL---' 2>/dev/null; print "p:$?"; typeset +f fn missing_fn; print "t:$?""#,
         ),
+        (
+            "w10a_local_private_and_validation",
+            concat!(
+                "zmodload zsh/param/private\n",
+                "typeset -A h=(top level)\n",
+                "() { local -PA h=(in fn); () { print X ${(kv)h}; h[in]=deep; }; print Y ${(kv)h}; }\n",
+                "print ${(okv)h}\n",
+                "() { local -P path; } 2>/dev/null; print path:$?\n",
+                "() { local x=1; local -P x=2; } 2>/dev/null; print redecl:$?\n",
+                "() { local -P -g y=1; } 2>/dev/null; print localg:$?\n",
+                "typeset -P z=1 2>/dev/null; print tsetp:$?",
+            ),
+        ),
+        (
+            "w10a_assoc_subscript_double_quotes_and_typeset_g",
+            concat!(
+                "typeset -A A\n",
+                "typeset -g \"A[one\\\"two\\\"three\\\"quotes]\"=QQQ\n",
+                "typeset -g 'A[one\\\"two\\\"three\\\"quotes]'=qqq\n",
+                "print -R \"$A[one\\\"two\\\"three\\\"quotes]\"\n",
+                "print -R $A[one\\\"two\\\"three\\\"quotes]\n",
+                "A[one\"two\"three\"four\"quotes]=QqQq\n",
+                "print -R $A[one\"two\"three\"four\"quotes]\n",
+                "print -R $A[$A[(i)one\\\"two\\\"three\\\"quotes]]\n",
+                "print -R \"$A[$A[(i)one\\\"two\\\"three\\\"quotes]]\"\n",
+                "typeset -g \"G[2]=two\"; print -R \"G2=$G[2]\"",
+            ),
+        ),
+        (
+            "w10a_unbraced_colon_s_and_zmodload_s",
+            concat!(
+                "x=abc; (print \"$x:s\") 2>/dev/null; print dq:$?\n",
+                "(print $x:s) 2>/dev/null; print unq:$?\n",
+                "(print \"$x:gs\") 2>/dev/null; print gs:$?\n",
+                "print \"$x:s/a/z/\" $x:foo\n",
+                "zmodload -s zsh/no_such_mod_w10a; print zm:$?",
+            ),
+        ),
+        (
+            "w10a_autoload_sticky_emulation_parse_error_format",
+            concat!(
+                "d=$(mktemp -d)\n",
+                "(\n",
+                "  cd $d; setopt ignorebraces; fpath=(.)\n",
+                "  print \"{ echo OK }\\n[[ -o ignorebraces ]] || print 'ignorebraces is off'\" >emufunctest\n",
+                "  (autoload -z emufunctest; emufunctest) 2>&1\n",
+                "  emulate zsh -c 'autoload -Uz emufunctest'\n",
+                "  emufunctest\n",
+                "  [[ -o ignorebraces ]] && print 'ignorebraces is still on here'\n",
+                ")\n",
+                "rm -rf $d",
+            ),
+        ),
     ];
     for &(name, script) in cases {
         assert_single_parity(name, script);
     }
+}
+
+#[test]
+fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
+    let run = |args: &[&str]| Command::new(OSH_BIN).args(args).output().expect("run osh");
+
+    let cli = run(&[
+        "+Z",
+        "-m",
+        "-f",
+        "-c",
+        "[[ ! -o zle && -o monitor ]] && echo ok",
+    ]);
+    assert!(cli.status.success() && cli.stdout == b"ok\n", "cli={cli:?}");
+
+    let ro = run(&["-fc", "readonly MY_RO_W10A=1; MY_RO_W10A=2"]);
+    let ro_err = String::from_utf8_lossy(&ro.stderr);
+    assert!(
+        !ro.status.success() && ro_err.contains("MY_RO_W10A") && !ro_err.contains("symbol#"),
+        "{ro_err:?}"
+    );
+
+    let zwc = run(&[
+        "-fc",
+        "d=$(mktemp -d); print 'print victim ran' >$d/victim; zcompile $d/victim; \
+         printf '\\x00\\x00\\x00\\x40' | dd of=$d/victim.zwc bs=1 seek=56 count=4 conv=notrunc 2>/dev/null; \
+         source $d/victim; rm -rf $d",
+    ]);
+    let zwc_err = String::from_utf8_lossy(&zwc.stderr);
+    assert!(
+        zwc.status.success() && zwc.stdout == b"victim ran\n",
+        "zwc={zwc:?}"
+    );
+    assert!(
+        zwc_err.contains("victim.zwc: invalid description: victim"),
+        "{zwc_err:?}"
+    );
+
+    let bg = run(&[
+        "-fc",
+        "setopt MONITOR; ( while :; do print line; done ) | () : & sleep 0.3; jobs -l",
+    ]);
+    let bg_out = String::from_utf8_lossy(&bg.stdout);
+    let lines: Vec<&str> = bg_out.lines().collect();
+    assert!(bg.status.success() && lines.len() == 1, "bg_out={bg_out:?}");
+    let f: Vec<&str> = lines[0].split_whitespace().collect();
+    assert!(
+        f.len() == 3
+            && f[0].starts_with('[')
+            && f[1].bytes().all(|b| b.is_ascii_digit())
+            && f[2].bytes().all(|b| b.is_ascii_digit()),
+        "{bg_out:?}"
+    );
 }
