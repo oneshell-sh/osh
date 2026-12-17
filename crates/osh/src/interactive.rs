@@ -44,11 +44,14 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
-        let mut hist_tracker = HistFileTracker::default();
+        self.host.hist_tracker = HistFileTracker::default();
+        self.host.interactive_hist_enabled = true;
         let mut editor = ZleEditor::new();
 
         loop {
-            hist_tracker.on_pre_prompt(&mut self.state, &mut self.world);
+            self.host
+                .hist_tracker
+                .on_pre_prompt(&mut self.state, &mut self.world);
             {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
@@ -57,8 +60,7 @@ impl<W: OsWorld> ShellSession<W> {
 
             let read_result = {
                 let mut zle_host =
-                    SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host)
-                        .with_hist_tracker(&mut hist_tracker);
+                    SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
                 editor.read_line(&mut self.state, &mut self.world, &mut zle_host)
             };
 
@@ -92,7 +94,9 @@ impl<W: OsWorld> ShellSession<W> {
                             break;
                         }
                     }
-                    hist_tracker.on_post_command(&mut self.state, &mut self.world);
+                    self.host
+                        .hist_tracker
+                        .on_post_command(&mut self.state, &mut self.world);
                 }
                 ReadLineResult::Interrupted => {
                     if let Some(saved) = initial_termios.as_ref() {
@@ -110,7 +114,10 @@ impl<W: OsWorld> ShellSession<W> {
         if let Some(saved) = initial_termios.as_ref() {
             let _ = self.world.raw_mode_restore(Fd::STDIN, saved);
         }
-        hist_tracker.on_exit(&mut self.state, &mut self.world);
+        self.host
+            .hist_tracker
+            .on_exit(&mut self.state, &mut self.world);
+        self.host.interactive_hist_enabled = false;
         self.state.last_status
     }
 }
@@ -474,7 +481,7 @@ PROMPT='DEFER> '
 on_precmd() {
     if (( ! _seen_precmd )); then
         _seen_precmd=1
-        print -r -- "PRECMD1_HIST=[$(fc -l 1)]"
+        print -r -- "PRECMD1_LEN=$(print -P '%!')"
     fi
 }
 precmd_functions+=(on_precmd)
@@ -485,8 +492,8 @@ precmd_functions+=(on_precmd)
 
         let stdout = String::from_utf8_lossy(sess.world.stdout_bytes());
         assert!(
-            stdout.contains("PRECMD1_HIST=[]"),
-            "histfile must not load before first prompt renders; stdout={stdout:?}"
+            stdout.contains("PRECMD1_LEN=0"),
+            "normal precmd without fc/history must keep histfile load deferred; stdout={stdout:?}"
         );
         assert!(
             stdout.contains("echo seed_one") && stdout.contains("echo seed_two"),
@@ -504,6 +511,63 @@ precmd_functions+=(on_precmd)
         assert_eq!(
             sess.state.history.entries()[1].command.as_bytes(),
             b"echo seed_two"
+        );
+    }
+
+    #[test]
+    fn first_prompt_precmd_fc_write_preserves_existing_histfile() {
+        let mut world = MockWorld::new();
+        world.set_tty(Fd::STDIN, "/dev/pts/0");
+        world.set_tty(Fd::STDERR, "/dev/pts/0");
+        world.add_file("/home/u/.zsh_history", b"echo cmd1\necho cmd2\n".to_vec());
+        world.set_stdin(b"exit 0\r");
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        let rc = sess.eval_source(
+            br#"
+HISTFILE=/home/u/.zsh_history
+HISTSIZE=100
+SAVEHIST=0
+precmd() {
+    if (( ! _did_fc )); then
+        _did_fc=1
+        print -r -- "PRECMD_FC=[$(fc -l 1)]"
+        fc -W
+    fi
+}
+"#,
+        );
+        assert_eq!(rc, ExitStatus::SUCCESS);
+        assert_eq!(sess.run_interactive_zle(), ExitStatus::SUCCESS);
+
+        let stdout = String::from_utf8_lossy(sess.world.stdout_bytes());
+        assert!(
+            stdout.contains("echo cmd1") && stdout.contains("echo cmd2"),
+            "first-prompt precmd fc -l must see seeded HISTFILE entries; stdout={stdout:?}"
+        );
+        let disk = sess
+            .world
+            .virtual_file("/home/u/.zsh_history")
+            .expect("HISTFILE must still exist");
+        assert_eq!(
+            disk, b"echo cmd1\necho cmd2\n",
+            "first-prompt precmd fc -W must never truncate existing HISTFILE"
+        );
+        let cmds: Vec<&[u8]> = sess
+            .state
+            .history
+            .entries()
+            .iter()
+            .map(|e| e.command.as_bytes())
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                b"echo cmd1".as_slice(),
+                b"echo cmd2".as_slice(),
+                b"exit 0".as_slice()
+            ],
+            "on_prompt_rendered must not double-load HISTFILE after precmd fc loaded it"
         );
     }
 }

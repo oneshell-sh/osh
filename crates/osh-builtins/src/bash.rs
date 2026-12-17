@@ -1,10 +1,10 @@
 //! Bash 5.x builtins: `shopt`, `mapfile` / `readarray`.
 
-use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_core::{ArrayBase, ExitStatus, Fd, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{InPlaceOutcome, ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
@@ -317,20 +317,42 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
+    let sym = state.intern(target_name);
+    let init_policy = state.policy.clone();
+    if origin.is_none() {
+        state.scopes.set_var(
+            sym,
+            Value::DenseArray(Vec::new()),
+            AssignScope::Array,
+            &init_policy,
+        )?;
+    }
+
+    let start_idx = origin.unwrap_or(0);
     let mut skipped = 0usize;
-    let mut collected: Vec<SmallBytes> = Vec::new();
+    let mut lines_stored = 0usize;
     let mut buf = [0u8; 1];
     let mut line = Vec::new();
     loop {
         if let Some(limit) = max_lines
-            && collected.len() >= limit
+            && lines_stored >= limit
         {
             break;
         }
         match world.read_fd(in_fd, &mut buf) {
             Ok(0) => {
                 if !line.is_empty() && skipped >= skip_lines {
-                    collected.push(SmallBytes::from(std::mem::take(&mut line)));
+                    deliver_mapfile_line(
+                        state,
+                        world,
+                        host,
+                        sym,
+                        start_idx,
+                        &mut lines_stored,
+                        callback.as_ref(),
+                        quantum,
+                        SmallBytes::from(std::mem::take(&mut line)),
+                    )?;
                 }
                 break;
             }
@@ -344,7 +366,17 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
                         skipped += 1;
                         line.clear();
                     } else {
-                        collected.push(SmallBytes::from(std::mem::take(&mut line)));
+                        deliver_mapfile_line(
+                            state,
+                            world,
+                            host,
+                            sym,
+                            start_idx,
+                            &mut lines_stored,
+                            callback.as_ref(),
+                            quantum,
+                            SmallBytes::from(std::mem::take(&mut line)),
+                        )?;
                     }
                 } else {
                     line.push(b);
@@ -358,56 +390,99 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         }
     }
 
-    let sym = state.intern(target_name);
+    Ok(ExitStatus::SUCCESS)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "incremental mapfile line delivery invokes optional callback before assigning element"
+)]
+fn deliver_mapfile_line<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    sym: Symbol,
+    start_idx: usize,
+    lines_stored: &mut usize,
+    callback: Option<&SmallBytes>,
+    quantum: usize,
+    item: SmallBytes,
+) -> Result<(), VmError> {
+    let idx = start_idx + *lines_stored;
+    let next_count = *lines_stored + 1;
+    if let Some(cb) = callback
+        && quantum > 0
+        && next_count.is_multiple_of(quantum)
+    {
+        let mut cmd = cb.as_bytes().to_vec();
+        cmd.push(b' ');
+        cmd.extend_from_slice(idx.to_string().as_bytes());
+        cmd.push(b' ');
+        cmd.push(b'\'');
+        for &b in item.as_bytes() {
+            if b == b'\'' {
+                cmd.extend_from_slice(b"'\\''");
+            } else {
+                cmd.push(b);
+            }
+        }
+        cmd.push(b'\'');
+        let dialect = state.policy.dialect;
+        if let Err(err @ (VmError::Exit(_) | VmError::Control(ControlFlow::Exit(_)))) =
+            host.eval_bytes(state, world, dialect, &cmd)
+        {
+            return Err(err);
+        }
+    }
+    store_mapfile_elem(state, sym, idx, item)?;
+    *lines_stored = next_count;
+    Ok(())
+}
+
+fn store_mapfile_elem(
+    state: &mut ShellState,
+    sym: Symbol,
+    idx: usize,
+    item: SmallBytes,
+) -> Result<(), VmError> {
     let policy = state.policy.clone();
-    let final_elems = if let Some(start_idx) = origin {
-        let mut elems = state
+    let item = if policy.nul_in_scalar == NulPolicy::StripSilent && item.as_bytes().contains(&0) {
+        let stripped: Vec<u8> = item
+            .as_bytes()
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .collect();
+        SmallBytes::from(stripped)
+    } else {
+        item
+    };
+    let mut item_opt = Some(item);
+    let outcome = state
+        .scopes
+        .mutate_var_in_place(sym, AssignScope::Array, &policy, |val| {
+            let Some(v) = item_opt.take() else {
+                return false;
+            };
+            val.set_indexed(idx as i64, ArrayBase::ZeroBased, v);
+            true
+        })?;
+    if outcome == InPlaceOutcome::Fallback {
+        let mut arr = state
             .scopes
             .get(sym, policy.scope_mode)
             .and_then(|s| s.value.as_ref())
             .map(Value::as_slice_elements)
             .unwrap_or_default();
-        if elems.len() < start_idx + collected.len() {
-            elems.resize(start_idx + collected.len(), SmallBytes::empty());
+        if arr.len() <= idx {
+            arr.resize(idx + 1, SmallBytes::empty());
         }
-        for (i, item) in collected.iter().enumerate() {
-            elems[start_idx + i] = item.clone();
+        if let Some(v) = item_opt {
+            arr[idx] = v;
         }
-        elems
-    } else {
-        collected.clone()
-    };
-
-    state.scopes.set_var(
-        sym,
-        Value::DenseArray(final_elems),
-        AssignScope::Default,
-        &policy,
-    )?;
-
-    if let Some(cb) = callback
-        && quantum > 0
-    {
-        let start_idx = origin.unwrap_or(0);
-        for (idx, item) in collected.iter().enumerate() {
-            if (idx + 1).is_multiple_of(quantum) {
-                let mut cmd = cb.as_bytes().to_vec();
-                cmd.push(b' ');
-                cmd.extend_from_slice((start_idx + idx).to_string().as_bytes());
-                cmd.push(b' ');
-                cmd.push(b'\'');
-                for &b in item.as_bytes() {
-                    if b == b'\'' {
-                        cmd.extend_from_slice(b"'\\''");
-                    } else {
-                        cmd.push(b);
-                    }
-                }
-                cmd.push(b'\'');
-                let _ = host.eval_bytes(state, world, policy.dialect, &cmd);
-            }
-        }
+        state
+            .scopes
+            .set_var(sym, Value::DenseArray(arr), AssignScope::Array, &policy)?;
     }
-
-    Ok(ExitStatus::SUCCESS)
+    Ok(())
 }

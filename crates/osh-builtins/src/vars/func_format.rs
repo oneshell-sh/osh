@@ -92,7 +92,10 @@ pub(crate) fn format_function_entry(
         out.extend_from_slice(b"# traced\n");
     }
 
-    let hir = entry.hir();
+    let Ok(hir) = entry.try_hir() else {
+        out.extend_from_slice(b"}\n");
+        return;
+    };
     let has_trailing_redirs = matches!(
         hir.stmt(entry.root),
         Some((

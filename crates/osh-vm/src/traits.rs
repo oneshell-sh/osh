@@ -88,6 +88,10 @@ pub trait EvalHost<W: OsWorld> {
     ) -> Result<ExitStatus, VmError> {
         Ok(ExitStatus::SUCCESS)
     }
+
+    /// Ensures any deferred interactive `$HISTFILE` startup load has completed before
+    /// a history-reading or history-writing builtin (`fc` / `history`) accesses history.
+    fn ensure_history_loaded(&mut self, _state: &mut ShellState, _world: &mut W) {}
 }
 
 /// Builtin command lookup and execution seam implemented by `osh-builtins`.

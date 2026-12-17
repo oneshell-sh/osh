@@ -149,7 +149,23 @@ mod tests {
                 <BuiltinRegistry as BuiltinDispatcher<MockWorld>>::is_builtin(
                     &reg,
                     name,
+                    DialectId::Bash
+                )
+            );
+        }
+        for &bash_only in &[b"shopt".as_slice(), b"mapfile", b"readarray"] {
+            assert!(
+                !<BuiltinRegistry as BuiltinDispatcher<MockWorld>>::is_builtin(
+                    &reg,
+                    bash_only,
                     DialectId::Zsh
+                )
+            );
+            assert!(
+                !<BuiltinRegistry as BuiltinDispatcher<MockWorld>>::is_builtin(
+                    &reg,
+                    bash_only,
+                    DialectId::Posix
                 )
             );
         }

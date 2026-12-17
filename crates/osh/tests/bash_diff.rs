@@ -447,6 +447,21 @@ fn diff_bash_builtins_mapfile_declare_read_echo() {
                 "read_bash_array_flag",
                 r#"read -ra words <<< "one two three"; echo "${#words[@]}|${words[0]}|${words[2]}""#,
             ),
+            (
+                "mapfile_callback_incremental_before_assign",
+                concat!(
+                    "cb() { echo \"idx=$1 val=<$2> len=${#a[@]} a0=<${a[0]}>\"; side+=\"$1:$2;\"; }\n",
+                    "printf 'one\\ntwo\\nthree\\n' | { mapfile -t -C cb -c 1 a; echo \"c1:${#a[@]}:${a[*]}|$side\"; }\n",
+                    "cb2() { echo \"c2_idx=$1 val=<$2> len=${#b[@]} b0=<${b[0]}>\"; }\n",
+                    "printf 'one\\ntwo\\nthree\\nfour\\n' | { mapfile -t -C cb2 -c 2 b; echo \"c2:${#b[@]}:${b[*]}\"; }\n",
+                    "cb3() { echo \"o1_idx=$1 len=${#c[@]} c0=<${c[0]}>\"; c[0]=\"seen_$1\"; }\n",
+                    "c=(old0 old1 old2); mapfile -t -O 1 -C cb3 -c 1 c <<< $'one\\ntwo'; echo \"o1:${#c[@]}:${c[*]}\"\n",
+                ),
+            ),
+            (
+                "bash_type_t_reports_bash_only_builtins",
+                r#"for cmd in shopt mapfile readarray; do echo "$cmd:$(type -t "$cmd")"; done"#,
+            ),
         ],
         None,
     );
@@ -633,6 +648,78 @@ fn bash_special_version_and_argv0_symlink_dispatch() {
         .expect("run osh --dialect bash");
     assert_eq!(cli_dialect.status.code(), Some(0));
     assert_eq!(cli_dialect.stdout, b"zero\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bash_only_builtins_isolated_from_zsh_and_posix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Zsh must not treat shopt/mapfile/readarray as builtins (whence, type, command -v, builtin).
+    let zsh_probe = Command::new(OSH_BIN)
+        .env("PATH", "/nonexistent_osh_probe_dir")
+        .args([
+            "-fc",
+            "whence shopt; r1=$?; type mapfile >/dev/null; r2=$?; command -v readarray; r3=$?; \
+             builtin shopt 2>/dev/null; r4=$?; print \"$r1:$r2:$r3:$r4\"",
+        ])
+        .output()
+        .expect("run zsh probe");
+    assert_eq!(zsh_probe.status.code(), Some(0));
+    assert_eq!(zsh_probe.stdout, b"1:1:1:1\n");
+
+    // External executables named shopt/mapfile/readarray on $PATH must run in Zsh and POSIX.
+    let dir = make_temp_dir("bash-only-isolation");
+    for name in ["shopt", "mapfile", "readarray"] {
+        let script_path = dir.join(name);
+        std::fs::write(&script_path, format!("#!/bin/sh\necho EXT_{name}:$*\n"))
+            .expect("write external helper");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+    }
+    let path_env = format!("{}:/usr/bin:/bin", dir.display());
+
+    let zsh_ext = Command::new(OSH_BIN)
+        .env("PATH", &path_env)
+        .args(["-fc", "shopt a; mapfile b; readarray c"])
+        .output()
+        .expect("run zsh external fallback");
+    assert_eq!(zsh_ext.status.code(), Some(0));
+    assert_eq!(
+        zsh_ext.stdout,
+        b"EXT_shopt:a\nEXT_mapfile:b\nEXT_readarray:c\n"
+    );
+
+    let posix_ext = Command::new(OSH_BIN)
+        .env("PATH", &path_env)
+        .args([
+            "--dialect",
+            "posix",
+            "-c",
+            "shopt x; mapfile y; readarray z",
+        ])
+        .output()
+        .expect("run posix external fallback");
+    assert_eq!(posix_ext.status.code(), Some(0));
+    assert_eq!(
+        posix_ext.stdout,
+        b"EXT_shopt:x\nEXT_mapfile:y\nEXT_readarray:z\n"
+    );
+
+    // Bash mode still resolves shopt/mapfile/readarray as builtins even with external scripts on $PATH.
+    let bash_bi = Command::new(OSH_BIN)
+        .env("PATH", &path_env)
+        .args([
+            "--dialect",
+            "bash",
+            "-c",
+            "type -t shopt; type -t mapfile; type -t readarray",
+        ])
+        .output()
+        .expect("run bash builtin check");
+    assert_eq!(bash_bi.status.code(), Some(0));
+    assert_eq!(bash_bi.stdout, b"builtin\nbuiltin\nbuiltin\n");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
