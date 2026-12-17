@@ -6,6 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::{OsWorld, SavedTermios, SigDisp};
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
+use crate::histfile::HistFileTracker;
 use crate::session::ShellSession;
 use crate::zle_host::SessionZleHost;
 
@@ -43,9 +44,13 @@ impl<W: OsWorld> ShellSession<W> {
         let initial_termios = capture_cooked_termios(&mut self.world, is_tty);
         sync_terminal_size(&mut self.state, &self.world);
 
+        let mut hist_tracker = HistFileTracker::default();
+        hist_tracker.on_startup(&mut self.state, &mut self.world);
+
         let mut editor = ZleEditor::new();
 
         loop {
+            hist_tracker.on_pre_prompt(&mut self.state, &mut self.world);
             {
                 let mut zle_host =
                     SessionZleHost::new(&mut self.vm, &mut self.builtins, &mut self.host);
@@ -85,18 +90,22 @@ impl<W: OsWorld> ShellSession<W> {
                         );
 
                         if self.should_exit() {
-                            return self.state.last_status;
+                            break;
                         }
                     }
+                    hist_tracker.on_post_command(&mut self.state, &mut self.world);
                 }
                 ReadLineResult::Interrupted => {
                     self.state.last_status = EXIT_INTERRUPTED;
                 }
                 ReadLineResult::Eof => {
-                    return self.state.last_status;
+                    break;
                 }
             }
         }
+
+        hist_tracker.on_exit(&mut self.state, &mut self.world);
+        self.state.last_status
     }
 }
 

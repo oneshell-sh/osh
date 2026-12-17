@@ -8,6 +8,7 @@
 mod alias_snapshot;
 pub mod bc_cache;
 pub mod cli;
+mod histfile;
 pub mod interactive;
 pub mod session;
 mod session_host;
