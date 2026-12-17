@@ -38,7 +38,8 @@ pub(super) fn try_analyze_inline_call(
         return None;
     }
 
-    let mut callee_plan = analyze_jit_function(&entry.hir, entry.root, analyzer.state)?;
+    let callee_hir = entry.hir();
+    let mut callee_plan = analyze_jit_function(callee_hir, entry.root, analyzer.state)?;
     // Keep inlined loop callees leaf-like (no nested loops inside an inlined loop call).
     if callee_plan.has_loops {
         return None;
@@ -155,7 +156,7 @@ pub(super) fn try_analyze_inline_call(
     }
 
     Some(OsrStmt::InlineCall(Box::new(OsrInlineCall {
-        callee_unit: Arc::clone(&entry.hir),
+        callee_unit: Arc::clone(callee_hir),
         callee_plan,
         arg_bytes,
         arg_ints,
