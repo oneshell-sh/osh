@@ -10,9 +10,9 @@ use osh_sys::{FileMeta, MockWorld};
 use smallvec::smallvec;
 
 use crate::bytecode::codec::{
-    BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BytecodeCodecError, CachedChunk, CachedChunkRef,
-    FileStamp, decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
-    verify_bytecode_bundle_header,
+    BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,
+    CachedChunk, CachedChunkRef, FileStamp, decode_bytecode_bundle, encode_bytecode_bundle,
+    fast_hash64, verify_bytecode_bundle_header,
 };
 use crate::bytecode::compile_hir;
 use crate::traits::{NoopBuiltins, NoopEvalHost};
@@ -207,6 +207,37 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
         })
     );
 
+    // Schema mismatch rejects before stamp, checksum, or rkyv::access.
+    let mut bad_schema = encoded.clone();
+    let wrong_schema = BYTECODE_SCHEMA_HASH ^ 0x0100_0000_0000_0001;
+    bad_schema[8..16].copy_from_slice(&wrong_schema.to_le_bytes());
+    for b in &mut bad_schema[80..] {
+        *b = 0xFF;
+    }
+    assert_eq!(
+        verify_bytecode_bundle_header(&bad_schema),
+        Err(BytecodeCodecError::SchemaMismatch {
+            found: wrong_schema,
+            expected: BYTECODE_SCHEMA_HASH,
+        })
+    );
+    let mut wrong_stamp = stamp;
+    wrong_stamp.content_hash ^= 0x55;
+    assert_eq!(
+        decode_bytecode_bundle(
+            &bad_schema,
+            Some(wrong_stamp),
+            source,
+            SourceId(0),
+            &mut Interner::new()
+        )
+        .unwrap_err(),
+        BytecodeCodecError::SchemaMismatch {
+            found: wrong_schema,
+            expected: BYTECODE_SCHEMA_HASH,
+        }
+    );
+
     // Stamp mismatch rejects before decode.
     let mut other_stamp = stamp;
     other_stamp.content_hash ^= 1;
@@ -234,8 +265,8 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     // Trailing byte with recomputed checksum fails rkyv validation cleanly.
     let mut trailing = encoded.clone();
     trailing.push(0x00);
-    let csum = fast_hash64(&trailing[16..]);
-    trailing[8..16].copy_from_slice(&csum.to_le_bytes());
+    let csum = fast_hash64(&trailing[24..]);
+    trailing[16..24].copy_from_slice(&csum.to_le_bytes());
     assert_eq!(
         decode_bytecode_bundle(&trailing, None, source, SourceId(0), &mut Interner::new())
             .unwrap_err(),
@@ -245,8 +276,8 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     // Aligned trailing zero block with recomputed checksum is rejected cleanly.
     let mut trailing_zeros = encoded.clone();
     trailing_zeros.extend_from_slice(&[0u8; 32]);
-    let csum_z = fast_hash64(&trailing_zeros[16..]);
-    trailing_zeros[8..16].copy_from_slice(&csum_z.to_le_bytes());
+    let csum_z = fast_hash64(&trailing_zeros[24..]);
+    trailing_zeros[16..24].copy_from_slice(&csum_z.to_le_bytes());
     let trailing_err = decode_bytecode_bundle(
         &trailing_zeros,
         None,
@@ -274,9 +305,12 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     .unwrap();
     assert_eq!(shifted_chunks.len(), 1);
 
-    // Magic and version constant sanity.
+    // Magic, version, schema hash, and reserved header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 2);
+    assert_eq!(BYTECODE_CACHE_VERSION, 3);
+    assert_ne!(BYTECODE_SCHEMA_HASH, 0);
+    assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
+    assert_eq!(&encoded[72..80], &0u64.to_le_bytes());
 }
 
 #[test]
@@ -392,7 +426,7 @@ fn mapped_file_decodes_bundle_zero_copy_aligned() {
     std::fs::write(&path, &bytes).unwrap();
     let mapped = osh_sys::MappedFile::open(&path).unwrap();
     assert_eq!(mapped.as_ptr() as usize % 4096, 0);
-    assert_eq!(mapped[64..].as_ptr() as usize % 16, 0);
+    assert_eq!(mapped[80..].as_ptr() as usize % 16, 0);
 
     let mut fresh = Interner::new();
     let (decoded_stamp, chunks) =

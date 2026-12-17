@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use osh::ShellSession;
 use osh_core::{DialectId, ExitStatus};
 use osh_sys::UnixWorld;
-use osh_vm::BYTECODE_CACHE_MAGIC;
+use osh_vm::{
+    BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH,
+    verify_bytecode_bundle_header,
+};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -377,4 +380,118 @@ fn bounded_eviction_caps_oshbc_file_count() {
         (1..=3).contains(&kept),
         "expected bounded cache <= 3 files, found {kept}"
     );
+}
+
+fn find_only_oshbc(dir: &Path) -> PathBuf {
+    let entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "oshbc"))
+        .collect();
+    assert_eq!(entries.len(), 1, "expected exactly 1 .oshbc in {dir:?}");
+    entries.into_iter().next().unwrap()
+}
+
+#[test]
+fn stale_schema_and_corrupt_oshbc_are_unlinked_and_regenerated_cleanly() {
+    let tmp = TempDir::new("schema-selfclean");
+    let cache_dir = tmp.path.join("bc-v1");
+    let script = tmp.path.join("app.zsh");
+
+    let valid_src = pad_to_cache_threshold(
+        r#"
+schema_fn() {
+    local x=$1
+    (( x = x * 4 + 3 ))
+    print -r -- "schema-ok:$x"
+}
+schema_fn 9
+"#,
+        2400,
+    );
+    fs::write(&script, &valid_src).unwrap();
+
+    // 1. Cold run populates a valid v3 OSHB artifact carrying BYTECODE_SCHEMA_HASH.
+    let (c1, out1, err1) = run_osh_script(&script, &cache_dir, &[]);
+    assert_eq!(c1, 0, "stderr: {err1}");
+    assert_eq!(out1, "schema-ok:39\n");
+    let oshbc = find_only_oshbc(&cache_dir);
+    let raw = fs::read(&oshbc).unwrap();
+    assert_eq!(&raw[0..4], &BYTECODE_CACHE_MAGIC);
+    assert_eq!(&raw[4..8], &BYTECODE_CACHE_VERSION.to_le_bytes());
+    assert_eq!(&raw[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
+    assert!(verify_bytecode_bundle_header(&raw).is_ok());
+
+    // 2. Mutate schema_hash in-place (simulating an upgraded binary reading an old .oshbc) and
+    //    temporarily write a syntax-invalid script so `store_recorded` cannot run: `load()` itself
+    //    must unlink the stale `.oshbc` file.
+    let mut bad_schema = raw.clone();
+    bad_schema[8] ^= 0xFF;
+    fs::write(&oshbc, &bad_schema).unwrap();
+    let broken_src = pad_to_cache_threshold("if then\n", 2400);
+    fs::write(&script, &broken_src).unwrap();
+
+    let (c_bad, _, _) = run_osh_script(&script, &cache_dir, &[]);
+    assert_ne!(c_bad, 0, "syntax-invalid script should fail");
+    assert_eq!(
+        count_oshbc_files(&cache_dir),
+        0,
+        "SchemaMismatch during load must unlink the stale .oshbc file"
+    );
+
+    // 3. Repeat on a large (> 4 KiB) mmap-backed .oshbc file with bad magic / schema mismatch,
+    //    then confirm normal execution transparently unlinks and regenerates a valid artifact.
+    let mut big_body = String::new();
+    for i in 0..80 {
+        big_body.push_str(&format!("fn_{i}() {{ print -r -- \"ok:{i}\"; }}\n"));
+    }
+    big_body.push_str("fn_79\n");
+    let big_src = pad_to_cache_threshold(&big_body, 2400);
+    let big_script = tmp.path.join("big.zsh");
+    fs::write(&big_script, &big_src).unwrap();
+
+    let (cb1, ob1, eb1) = run_osh_script(&big_script, &cache_dir, &[]);
+    assert_eq!(cb1, 0, "stderr: {eb1}");
+    assert_eq!(ob1, "ok:79\n");
+    let big_oshbc = find_only_oshbc(&cache_dir);
+    let big_raw = fs::read(&big_oshbc).unwrap();
+    assert!(
+        big_raw.len() >= 4096,
+        "expected >= 4 KiB .oshbc to exercise mmap load path, got {} bytes",
+        big_raw.len()
+    );
+
+    // Corrupt schema_hash on the mmap-backed artifact and verify clean regeneration.
+    let mut big_bad_schema = big_raw.clone();
+    big_bad_schema[8] ^= 0x42;
+    fs::write(&big_oshbc, &big_bad_schema).unwrap();
+
+    let (cb2, ob2, eb2) = run_osh_script(&big_script, &cache_dir, &[]);
+    assert_eq!(cb2, 0, "stderr: {eb2}");
+    assert_eq!(ob2, "ok:79\n");
+    let regenerated = fs::read(&big_oshbc).unwrap();
+    assert_eq!(&regenerated[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
+    assert!(verify_bytecode_bundle_header(&regenerated).is_ok());
+
+    // Corrupt schema_hash on the mmap-backed artifact with syntax-invalid source -> must unlink!
+    fs::write(&big_oshbc, &big_bad_schema).unwrap();
+    fs::write(&big_script, &broken_src).unwrap();
+    let (cb_bad, _, _) = run_osh_script(&big_script, &cache_dir, &[]);
+    assert_ne!(cb_bad, 0);
+    assert_eq!(
+        count_oshbc_files(&cache_dir),
+        0,
+        "SchemaMismatch on mmap-backed .oshbc must unlink the stale artifact"
+    );
+
+    // Restore valid script, then also test Truncated / BadMagic regeneration cleanly.
+    fs::write(&script, &valid_src).unwrap();
+    fs::write(&oshbc, b"BAD!").unwrap();
+    let (c_regen, out_regen, err_regen) = run_osh_script(&script, &cache_dir, &[]);
+    assert_eq!(c_regen, 0, "stderr: {err_regen}");
+    assert_eq!(out_regen, "schema-ok:39\n");
+    let fresh = fs::read(&oshbc).unwrap();
+    assert_eq!(&fresh[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
+    assert!(verify_bytecode_bundle_header(&fresh).is_ok());
 }

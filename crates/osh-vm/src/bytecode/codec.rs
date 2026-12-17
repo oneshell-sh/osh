@@ -1,12 +1,12 @@
 //! `rkyv`-backed `OSHB` bytecode bundle encoder and decoder for file-backed disk caches and `.zwc`.
 //!
 //! Layout:
-//! - Fixed 64-byte header (`magic = b"OSHB"`, `version = 2`, `checksum = fast_hash64(&bytes[16..])`,
-//!   `FileStamp(48B)`).
+//! - Fixed 80-byte header (`magic = b"OSHB"`, `version = 3`, `schema_hash = BYTECODE_SCHEMA_HASH`,
+//!   `checksum = fast_hash64(&bytes[24..])`, `FileStamp(48B)`, `reserved = 0u64`).
 //! - 16-byte aligned `rkyv 0.8` archive payload containing the deduplicated file-local symbol table
 //!   and compiled [`BytecodeChunk`] records.
 //!
-//! Because `HEADER_LEN = 64` is a multiple of 16 and Unix `mmap(2)` returns page-aligned addresses,
+//! Because `HEADER_LEN = 80` is a multiple of 16 and Unix `mmap(2)` returns page-aligned addresses,
 //! `rkyv::access` validates mapped `.oshbc` files zero-copy without allocating a scratch buffer.
 
 use std::error::Error;
@@ -34,12 +34,40 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 
 /// Binary schema version embedded in both the bundle header and cache keys.
 ///
-/// Version `2` uses `rkyv 0.8` archived payloads following the 64-byte `OSHB` header.
-/// Bump whenever [`BytecodeChunk`], [`Op`], or [`HirUnit`] layout changes.
-pub const BYTECODE_CACHE_VERSION: u32 = 2;
+/// Version `3` uses an 80-byte `OSHB` header carrying an automatic compile-time
+/// [`BYTECODE_SCHEMA_HASH`] followed by a 16-byte aligned `rkyv 0.8` archive payload.
+pub const BYTECODE_CACHE_VERSION: u32 = 3;
 
-/// Fixed 64-byte header size: `magic(4) + version(4) + checksum(8) + FileStamp(48)`.
-const HEADER_LEN: usize = 64;
+/// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
+///
+/// Automatically rotates whenever any archived `osh-core`, `osh-hir`, or `osh-vm` bytecode schema
+/// source file changes, preventing stale `.oshbc` / `.zwc` bundles from reaching `rkyv::access`.
+pub const BYTECODE_SCHEMA_HASH: u64 = parse_hex_u64(env!("OSH_BYTECODE_SCHEMA_HASH"));
+
+/// Fixed 80-byte header size:
+/// `magic(4) + version(4) + schema_hash(8) + checksum(8) + FileStamp(48) + reserved(8)`.
+const HEADER_LEN: usize = 80;
+
+const fn parse_hex_u64(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    assert!(
+        bytes.len() == 16,
+        "OSH_BYTECODE_SCHEMA_HASH must be 16 hex digits"
+    );
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let digit = match bytes[i] {
+            b'0'..=b'9' => (bytes[i] - b'0') as u64,
+            b'a'..=b'f' => (bytes[i] - b'a' + 10) as u64,
+            b'A'..=b'F' => (bytes[i] - b'A' + 10) as u64,
+            _ => panic!("invalid hex digit in OSH_BYTECODE_SCHEMA_HASH"),
+        };
+        acc = (acc << 4) | digit;
+        i += 1;
+    }
+    acc
+}
 
 /// Non-zero root sentinel embedded in [`WireBundle`] so trailing zero bytes cannot masquerade as
 /// a valid empty archive root.
@@ -136,6 +164,7 @@ pub enum BytecodeCodecError {
     Truncated,
     InvalidMagic,
     VersionMismatch { found: u32, expected: u32 },
+    SchemaMismatch { found: u64, expected: u64 },
     StampMismatch,
     ChecksumMismatch,
     TrailingBytes,
@@ -160,6 +189,12 @@ impl fmt::Display for BytecodeCodecError {
                 write!(
                     f,
                     "OSHB version mismatch: found {found}, expected {expected}"
+                )
+            }
+            Self::SchemaMismatch { found, expected } => {
+                write!(
+                    f,
+                    "OSHB schema hash mismatch: found {found:#018x}, expected {expected:#018x}"
                 )
             }
             Self::StampMismatch => f.write_str("OSHB file stamp does not match current file"),
@@ -233,11 +268,13 @@ pub fn fast_hash64(bytes: &[u8]) -> u64 {
     acc ^ (acc >> 31)
 }
 
-/// Validates the header, version, and payload checksum of an `OSHB` artifact (used by `zcompile -t`).
+/// Validates the header, version, schema hash, and payload checksum of an `OSHB` artifact
+/// (used by `zcompile -t`).
 ///
 /// # Errors
 ///
-/// Returns [`BytecodeCodecError`] if the buffer is truncated, has bad magic/version, or fails checksum.
+/// Returns [`BytecodeCodecError`] if the buffer is truncated, has bad magic/version/schema hash,
+/// or fails checksum.
 pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, BytecodeCodecError> {
     if bytes.len() < HEADER_LEN {
         return Err(BytecodeCodecError::Truncated);
@@ -252,11 +289,18 @@ pub fn verify_bytecode_bundle_header(bytes: &[u8]) -> Result<FileStamp, Bytecode
             expected: BYTECODE_CACHE_VERSION,
         });
     }
-    let expected_csum = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
-    if fast_hash64(&bytes[16..]) != expected_csum {
+    let schema_hash = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+    if schema_hash != BYTECODE_SCHEMA_HASH {
+        return Err(BytecodeCodecError::SchemaMismatch {
+            found: schema_hash,
+            expected: BYTECODE_SCHEMA_HASH,
+        });
+    }
+    let expected_csum = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
+    if fast_hash64(&bytes[24..]) != expected_csum {
         return Err(BytecodeCodecError::ChecksumMismatch);
     }
-    Ok(FileStamp::read_le(&bytes[16..HEADER_LEN]))
+    Ok(FileStamp::read_le(&bytes[24..72]))
 }
 
 /// Encodes a slice of compiled [`CachedChunkRef`] entries and their [`FileStamp`] into `OSHB`.
@@ -301,23 +345,28 @@ pub fn encode_bytecode_bundle(
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&BYTECODE_CACHE_MAGIC);
     out.extend_from_slice(&BYTECODE_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&BYTECODE_SCHEMA_HASH.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
     stamp.write_le(&mut out);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    debug_assert_eq!(out.len(), HEADER_LEN);
     out.extend_from_slice(&payload);
 
-    let checksum = fast_hash64(&out[16..]);
-    out[8..16].copy_from_slice(&checksum.to_le_bytes());
+    let checksum = fast_hash64(&out[24..]);
+    out[16..24].copy_from_slice(&checksum.to_le_bytes());
     out
 }
 
 /// Decodes and validates an `OSHB` bytecode bundle into ready-to-execute [`CachedChunk`] entries.
 ///
-/// When `expected_stamp` is `Some`, a stamp mismatch is rejected immediately at byte 64 before
+/// Version and [`BYTECODE_SCHEMA_HASH`] mismatches are rejected before touching `rkyv::access`.
+/// When `expected_stamp` is `Some`, a stamp mismatch is rejected immediately at byte 72 before
 /// checksumming, symbol interning, or chunk allocation.
 ///
 /// # Errors
 ///
-/// Returns [`BytecodeCodecError`] on header, stamp, checksum, or structural validation failure.
+/// Returns [`BytecodeCodecError`] on header, schema, stamp, checksum, or structural validation
+/// failure.
 pub fn decode_bytecode_bundle(
     bytes: &[u8],
     expected_stamp: Option<FileStamp>,
@@ -338,14 +387,21 @@ pub fn decode_bytecode_bundle(
             expected: BYTECODE_CACHE_VERSION,
         });
     }
-    let stamp = FileStamp::read_le(&bytes[16..HEADER_LEN]);
+    let schema_hash = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+    if schema_hash != BYTECODE_SCHEMA_HASH {
+        return Err(BytecodeCodecError::SchemaMismatch {
+            found: schema_hash,
+            expected: BYTECODE_SCHEMA_HASH,
+        });
+    }
+    let stamp = FileStamp::read_le(&bytes[24..72]);
     if let Some(expected) = expected_stamp
         && stamp != expected
     {
         return Err(BytecodeCodecError::StampMismatch);
     }
-    let expected_csum = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
-    if fast_hash64(&bytes[16..]) != expected_csum {
+    let expected_csum = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
+    if fast_hash64(&bytes[24..]) != expected_csum {
         return Err(BytecodeCodecError::ChecksumMismatch);
     }
 

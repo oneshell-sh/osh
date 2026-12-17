@@ -16,8 +16,8 @@ use osh_core::{Interner, NulFreeBytes, SmallBytes, SourceId, SyntaxOptions};
 use osh_hir::pack_syntax_options;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
 use osh_vm::{
-    BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunk, CachedChunkRef, FileStamp,
-    decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
+    BYTECODE_CACHE_VERSION, BytecodeChunk, BytecodeCodecError, CachedChunk, CachedChunkRef,
+    FileStamp, decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
 };
 
 use crate::alias_snapshot::mix64;
@@ -160,7 +160,9 @@ impl BytecodeDiskCache {
 
     /// Attempts to load and validate cached compiled chunks matching `key_hex` and `stamp`.
     ///
-    /// Missing, stale, corrupt, truncated, or version-mismatched files return `None` silently.
+    /// Missing, stale, corrupt, truncated, schema-mismatched, or version-mismatched files return
+    /// `None` silently. Stale or corrupt `.oshbc` artifacts are unlinked best-effort so upgraded
+    /// `osh` binaries self-clean incompatible cache files.
     pub(crate) fn load(
         &mut self,
         key_hex: &str,
@@ -177,17 +179,36 @@ impl BytecodeDiskCache {
         if len >= MMAP_THRESHOLD_BYTES
             && let Ok(mapped) = osh_sys::MappedFile::from_file(&file)
         {
-            let (_, chunks) =
-                decode_bytecode_bundle(&mapped, Some(expected_stamp), source, source_id, interner)
-                    .ok()?;
-            return Some(chunks);
+            return match decode_bytecode_bundle(
+                &mapped,
+                Some(expected_stamp),
+                source,
+                source_id,
+                interner,
+            ) {
+                Ok((_, chunks)) => Some(chunks),
+                Err(err) => {
+                    drop(mapped);
+                    drop(file);
+                    if should_unlink_stale_cache_entry(err) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    None
+                }
+            };
         }
         let mut bytes = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
         file.read_to_end(&mut bytes).ok()?;
-        let (_, chunks) =
-            decode_bytecode_bundle(&bytes, Some(expected_stamp), source, source_id, interner)
-                .ok()?;
-        Some(chunks)
+        drop(file);
+        match decode_bytecode_bundle(&bytes, Some(expected_stamp), source, source_id, interner) {
+            Ok((_, chunks)) => Some(chunks),
+            Err(err) => {
+                if should_unlink_stale_cache_entry(err) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                None
+            }
+        }
     }
 
     /// Encodes and atomically persists `recorded` compiled chunks under `key_hex`, pruning old
@@ -277,6 +298,21 @@ impl BytecodeDiskCache {
             let _ = std::fs::remove_file(&tmp_path);
         }
     }
+}
+
+const fn should_unlink_stale_cache_entry(err: BytecodeCodecError) -> bool {
+    matches!(
+        err,
+        BytecodeCodecError::Truncated
+            | BytecodeCodecError::InvalidMagic
+            | BytecodeCodecError::VersionMismatch { .. }
+            | BytecodeCodecError::SchemaMismatch { .. }
+            | BytecodeCodecError::ChecksumMismatch
+            | BytecodeCodecError::TrailingBytes
+            | BytecodeCodecError::InvalidArchive
+            | BytecodeCodecError::InvalidChunkIndex
+            | BytecodeCodecError::Hir(_)
+    )
 }
 
 fn read_eval_seen(dir: &Path) -> [u64; EVAL_SEEN_SLOTS] {

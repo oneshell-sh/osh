@@ -48,8 +48,30 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Nextest
-        run: cargo nextest run --workspace --no-fail-fast -j num-cpus
+        run: cargo nextest run --workspace --locked --no-fail-fast -j num-cpus
       - name: Doctests
-        run: cargo test --doc --workspace
+        run: cargo test --doc --workspace --locked
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+  miri:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      MIRIFLAGS: "-Zmiri-tree-borrows"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+      - name: Miri
+        run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-mir --locked
