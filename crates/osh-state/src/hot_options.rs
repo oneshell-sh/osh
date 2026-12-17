@@ -121,6 +121,13 @@ impl HotOptions {
         if matches!(dialect, DialectId::Posix) {
             bits |= Self::SH_FILE_EXPANSION.bits();
         }
+        if matches!(dialect, DialectId::Bash) {
+            bits &= !(Self::FUNCTION_ARGZERO.bits() | Self::EQUALS.bits());
+            bits |= Self::C_PRECEDENCES.bits()
+                | Self::OCTAL_ZEROES.bits()
+                | Self::BASH_REMATCH.bits()
+                | Self::POSIX_TRAPS.bits();
+        }
         if interactive {
             bits |= Self::MONITOR.bits();
         }

@@ -5,7 +5,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{BuiltinDispatcher, EvalHost, VmError};
 
-use crate::{control, io, modules, private, system, vars, zle_comp, zmodload, zutil};
+use crate::{bash, control, io, modules, private, system, vars, zle_comp, zmodload, zutil};
 
 /// Function pointer signature implemented by every shell builtin.
 pub type BuiltinFn<W> = fn(
@@ -88,6 +88,7 @@ define_builtins![
     (b"let", control::builtin_let),
     (b"limit", modules::builtin_limit),
     (b"local", vars::builtin_local),
+    (b"mapfile", bash::builtin_mapfile),
     (b"popd", system::builtin_popd),
     (b"print", io::builtin_print),
     (b"printf", io::builtin_printf),
@@ -95,12 +96,14 @@ define_builtins![
     (b"pushd", system::builtin_pushd),
     (b"pwd", system::builtin_pwd),
     (b"read", io::builtin_read),
+    (b"readarray", bash::builtin_mapfile),
     (b"readonly", vars::builtin_readonly),
     (b"rehash", system::builtin_rehash),
     (b"return", control::builtin_return),
     (b"set", vars::builtin_set),
     (b"setopt", vars::builtin_setopt),
     (b"shift", vars::builtin_shift),
+    (b"shopt", bash::builtin_shopt),
     (b"source", control::builtin_source),
     (b"stat", modules::builtin_zstat),
     (b"strftime", modules::builtin_strftime),

@@ -1,0 +1,16 @@
+[package]
+name = "osh-parse-bash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+osh-core.workspace = true
+osh-frontend.workspace = true
+osh-hir.workspace = true
+osh-parse-zsh.workspace = true
+smallvec.workspace = true

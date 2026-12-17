@@ -1,5 +1,6 @@
 //! Attributed 2-stage word expander with zero-sentinel quoting and Zsh fast path.
 
+pub(crate) mod bash_ops;
 mod dyn_dir;
 mod glob_ifs;
 mod lazy_langinfo;

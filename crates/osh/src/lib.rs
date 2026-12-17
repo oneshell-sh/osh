@@ -8,6 +8,7 @@
 mod alias_snapshot;
 pub mod bc_cache;
 pub mod cli;
+pub mod dialect_dispatch;
 mod histfile;
 pub mod interactive;
 pub mod session;
@@ -15,6 +16,7 @@ mod session_host;
 mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
+pub use dialect_dispatch::{AnyFrontend, DialectHost};
 pub use session::{AliasAdapter, ShellSession};
 
 #[cfg(test)]

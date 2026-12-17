@@ -431,7 +431,10 @@ pub(crate) fn eval_arith_int_arg<W: OsWorld>(
     if let Some(n) = parse_int_arg(raw) {
         return Ok(Some(n));
     }
-    if state.policy.dialect != osh_core::DialectId::Zsh {
+    if !matches!(
+        state.policy.dialect,
+        osh_core::DialectId::Zsh | osh_core::DialectId::Bash
+    ) {
         return Ok(None);
     }
     if raw.iter().all(u8::is_ascii_whitespace) {
@@ -446,7 +449,8 @@ pub(crate) fn eval_arith_int_arg<W: OsWorld>(
     snippet.extend_from_slice(b"(( __osh_arith_arg__ = (");
     snippet.extend_from_slice(raw);
     snippet.extend_from_slice(b") ))");
-    let res = host.eval_bytes(state, world, osh_core::DialectId::Zsh, &snippet);
+    let dialect = state.policy.dialect;
+    let res = host.eval_bytes(state, world, dialect, &snippet);
     let val = state
         .scopes
         .get(tmp_sym, state.policy.scope_mode)

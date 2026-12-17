@@ -1,6 +1,6 @@
 //! `read` builtin (`read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`).
 
-use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
@@ -21,6 +21,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut read_chars: Option<usize> = None;
     let mut delim: SmallBytes = SmallBytes::from("\n");
     let mut array_mode = false;
+    let mut bash_array_name: Option<SmallBytes> = None;
     let mut yes_no_mode = false;
     let mut from_buffer_stack = false;
     let mut echo_output = false;
@@ -33,6 +34,23 @@ pub(crate) fn builtin_read<W: OsWorld>(
         match c {
             b'r' => raw = true,
             b'A' => array_mode = true,
+            b'a' if state.policy.dialect == DialectId::Bash => {
+                match fp.take_arg_or_err(world, "read", b'a') {
+                    Ok(name) => {
+                        array_mode = true;
+                        bash_array_name = Some(SmallBytes::from_slice(name));
+                    }
+                    Err(st) => return Ok(st),
+                }
+            }
+            b'n' if state.policy.dialect == DialectId::Bash => {
+                match fp.take_arg_or_err(world, "read", b'n') {
+                    Ok(raw_n) => {
+                        read_chars = parse_int_arg(raw_n).map(|n| n.max(0) as usize);
+                    }
+                    Err(st) => return Ok(st),
+                }
+            }
             b'q' => yes_no_mode = true,
             b'z' => from_buffer_stack = true,
             b'e' => {
@@ -40,6 +58,16 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 no_assign = true;
             }
             b'E' => echo_output = true,
+            b'p' if state.policy.dialect == DialectId::Bash => {
+                match fp.take_arg_or_err(world, "read", b'p') {
+                    Ok(prompt) => {
+                        if state.interactive {
+                            let _ = write_all_fd(world, Fd::STDERR, prompt);
+                        }
+                    }
+                    Err(st) => return Ok(st),
+                }
+            }
             b'p' => {
                 let Some((read_fd, _)) = state.coproc_fds else {
                     write_stderr(world, "read", "no coprocess");
@@ -70,7 +98,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     let var_specs = fp.rest();
-    let mut var_names: Vec<&[u8]> = Vec::with_capacity(var_specs.len());
+    let mut var_names: Vec<&[u8]> = Vec::with_capacity(var_specs.len() + 1);
+    if let Some(ref arr_name) = bash_array_name {
+        var_names.push(arr_name.as_bytes());
+    }
     for (pos, spec) in var_specs.iter().enumerate() {
         let b = spec.as_bytes();
         if pos == 0

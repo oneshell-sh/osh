@@ -41,6 +41,7 @@
 //! );
 //! ```
 
+pub mod bash_options;
 mod exec_tables;
 pub mod hot_options;
 pub mod module_features;

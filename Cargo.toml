@@ -9,6 +9,7 @@ members = [
     "crates/osh-pattern",
     "crates/osh-state",
     "crates/osh-frontend",
+    "crates/osh-parse-bash",
     "crates/osh-parse-zsh",
     "crates/osh-vm",
     "crates/osh-builtins",
@@ -40,6 +41,7 @@ osh-jit-forge = { path = "crates/osh-jit-forge" }
 osh-pattern = { path = "crates/osh-pattern" }
 osh-state = { path = "crates/osh-state" }
 osh-frontend = { path = "crates/osh-frontend" }
+osh-parse-bash = { path = "crates/osh-parse-bash" }
 osh-parse-zsh = { path = "crates/osh-parse-zsh" }
 osh-vm = { path = "crates/osh-vm" }
 osh-builtins = { path = "crates/osh-builtins" }

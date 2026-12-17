@@ -36,6 +36,7 @@
 //! assert_eq!(world.stdout_bytes(), b"hello\\nworld\n");
 //! ```
 
+pub mod bash;
 pub mod control;
 pub(crate) mod flags;
 pub mod io;

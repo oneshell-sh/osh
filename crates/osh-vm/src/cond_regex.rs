@@ -1,12 +1,13 @@
 //! Regex (`=~`) and Zsh `(#b)` backreference capture helpers for `[[ ... ]]`.
 
-use osh_core::{Fd, SmallBytes};
-use osh_hir::AssignScope;
+use osh_core::{DialectId, Fd, SmallBytes};
+use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
 use osh_state::Value;
 use osh_sys::OsWorld;
 use regex::bytes::RegexBuilder;
 
 use crate::error::VmError;
+use crate::expand::expand_part;
 use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -75,13 +76,24 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
     let translated = translate_regex_pattern(pat_str, rematch_pcre);
+    let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
     let regex = RegexBuilder::new(&translated)
         .unicode(unicode_mode)
-        .case_insensitive(ctx.state.policy.glob_nocase)
+        .case_insensitive(nocase)
         .build()
         .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?;
 
     let Some(caps) = regex.captures(haystack) else {
+        if ctx.state.policy.dialect == DialectId::Bash {
+            let policy = ctx.state.policy.clone();
+            let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
+            let _ = ctx.state.scopes.set_var(
+                sym_bash_rematch,
+                Value::DenseArray(Vec::new()),
+                AssignScope::Default,
+                &policy,
+            );
+        }
         return Ok(false);
     };
 
@@ -239,4 +251,48 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
         &policy,
     )?;
     Ok(Some(true))
+}
+
+/// Expands the RHS of Bash `[[ str =~ pat ]]`, escaping ERE metacharacters inside quoted
+/// parts (`"..."`, `'...'`, `\x`) while preserving unquoted regex operators verbatim.
+pub(crate) fn expand_bash_regex_word<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<SmallBytes, VmError> {
+    let word = unit
+        .word(word_id)
+        .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
+        .0
+        .clone();
+    let mut out = Vec::new();
+    let mut quals = Vec::new();
+    for part in &word.parts {
+        let is_quoted = matches!(
+            part,
+            WordPart::Literal { quoted: true, .. } | WordPart::DoubleQuoted(_)
+        );
+        let frag = expand_part(ctx, unit, part, false, &mut quals)?;
+        let fields = crate::expand::combine_fragments(vec![frag]);
+        let mut raw = Vec::new();
+        for (idx, segs) in fields.iter().enumerate() {
+            if idx > 0 {
+                raw.push(b' ');
+            }
+            for seg in segs {
+                raw.extend_from_slice(seg.bytes.as_bytes());
+            }
+        }
+        if is_quoted {
+            for &b in &raw {
+                if b"\\.[]{}()*+?^$|".contains(&b) {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
+        } else {
+            out.extend_from_slice(&raw);
+        }
+    }
+    Ok(SmallBytes::from(out))
 }

@@ -411,6 +411,7 @@ dependencies = [
  "osh-hir",
  "osh-jit-forge",
  "osh-mir",
+ "osh-parse-bash",
  "osh-parse-zsh",
  "osh-state",
  "osh-sys",
@@ -480,6 +481,17 @@ version = "0.1.0"
 dependencies = [
  "osh-core",
  "osh-hir",
+ "smallvec",
+]
+
+[[package]]
+name = "osh-parse-bash"
+version = "0.1.0"
+dependencies = [
+ "osh-core",
+ "osh-frontend",
+ "osh-hir",
+ "osh-parse-zsh",
  "smallvec",
 ]
 
