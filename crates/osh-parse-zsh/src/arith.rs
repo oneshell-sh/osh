@@ -6,7 +6,7 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordE
 use smallvec::SmallVec;
 
 use crate::arith::helpers::{
-    ArithFormatSpec, decode_hash_hash_char, has_c_prec_sensitive_ops,
+    ArithFormatSpec, decode_hash_hash_expr, has_c_prec_sensitive_ops,
     has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
     peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, strip_underscores_bytes,
 };
@@ -360,11 +360,11 @@ impl<'a> ArithParser<'a> {
                 let wid = ctx.unit.alloc_word(word, self.span);
                 return Ok(ctx.unit.alloc_arith(ArithExpr::Word(wid), self.span));
             }
-            let Some((code, consumed)) = decode_hash_hash_char(&self.input[self.pos..]) else {
+            let Some((expr, consumed)) = decode_hash_hash_expr(&self.input[self.pos..]) else {
                 return Err(Diagnostic::new(self.span, "character missing after ##"));
             };
             self.pos += consumed;
-            return Ok(ctx.unit.alloc_arith(ArithExpr::Int(code), self.span));
+            return Ok(ctx.unit.alloc_arith(expr, self.span));
         }
         if self.peek() == Some(b'#') {
             self.pos += 1;

@@ -1,6 +1,7 @@
 //! Zsh parameter expansion flags `${(...)var}` and value transformation helpers.
 
 mod eval_flag;
+mod sort_case;
 mod zsh_split;
 
 use osh_core::SmallBytes;
@@ -12,8 +13,8 @@ use rustc_hash::FxHashSet;
 use crate::error::VmError;
 use crate::expand::Segment;
 use crate::expand::modifiers::{
-    natural_cmp, natural_cmp_ci, natural_cmp_signed, zsh_quote_backslash, zsh_quote_double,
-    zsh_quote_pattern, zsh_quote_plus, zsh_quote_single, zsh_unquote,
+    zsh_quote_backslash, zsh_quote_double, zsh_quote_pattern, zsh_quote_plus, zsh_quote_single,
+    zsh_unquote,
 };
 use crate::expand::param::ops::has_raw_flag;
 use crate::expand::param::quote_ops::{
@@ -25,6 +26,8 @@ use crate::expand::prompt::expand_prompt_with_host;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use eval_flag::{eval_e_string, eval_zsh_e_flag};
+use sort_case::{capitalize_bytes, sort_zsh_elements};
+pub(crate) use sort_case::{describe_param_type, to_lower_bytes, to_upper_bytes};
 use zsh_split::{ZCommentMode, ZSplitOpts, zsh_split_words};
 
 /// Tracks Zsh flags already applied during operator evaluation to avoid double-application.
@@ -294,12 +297,28 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ZshParamFlag::SortAsc => {
                 let mut elems = val.into_elements();
-                sort_zsh_elements(&mut elems, false, sort_ci, sort_num, sort_signed);
+                sort_zsh_elements(
+                    ctx,
+                    &mut elems,
+                    false,
+                    sort_ci,
+                    sort_num,
+                    sort_signed,
+                    indexing,
+                );
                 ParamVal::Array(elems)
             }
             ZshParamFlag::SortDesc => {
                 let mut elems = val.into_elements();
-                sort_zsh_elements(&mut elems, true, sort_ci, sort_num, sort_signed);
+                sort_zsh_elements(
+                    ctx,
+                    &mut elems,
+                    true,
+                    sort_ci,
+                    sort_num,
+                    sort_signed,
+                    indexing,
+                );
                 ParamVal::Array(elems)
             }
             ZshParamFlag::Upper => val.map_strings(|s| to_upper_bytes(s, indexing)),
@@ -409,25 +428,6 @@ pub(crate) fn expand_flag_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(zsh_decode_g_flag(expanded.as_bytes(), b"g::"))
 }
 
-fn sort_zsh_elements(elems: &mut [SmallBytes], desc: bool, ci: bool, num: bool, signed: bool) {
-    elems.sort_by(|a, b| {
-        let ord = if signed {
-            natural_cmp_signed(a.as_bytes(), b.as_bytes(), ci)
-        } else {
-            match (ci, num) {
-                (false, false) => a.cmp(b),
-                (true, false) => a
-                    .as_bytes()
-                    .to_ascii_lowercase()
-                    .cmp(&b.as_bytes().to_ascii_lowercase()),
-                (false, true) => natural_cmp(a.as_bytes(), b.as_bytes()),
-                (true, true) => natural_cmp_ci(a.as_bytes(), b.as_bytes()),
-            }
-        };
-        if desc { ord.reverse() } else { ord }
-    });
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "raw flag dispatch needs metadata, consumed state, sort/strict flags, and locale indexing"
@@ -513,7 +513,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(val);
             }
             let mut elems = val.into_elements();
-            sort_zsh_elements(&mut elems, false, true, false, false);
+            sort_zsh_elements(ctx, &mut elems, false, true, false, false, indexing);
             Ok(ParamVal::Array(elems))
         }
         b"n" => {
@@ -521,7 +521,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(val);
             }
             let mut elems = val.into_elements();
-            sort_zsh_elements(&mut elems, false, false, true, false);
+            sort_zsh_elements(ctx, &mut elems, false, false, true, false, indexing);
             Ok(ParamVal::Array(elems))
         }
         b"-" => {
@@ -529,7 +529,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(val);
             }
             let mut elems = val.into_elements();
-            sort_zsh_elements(&mut elems, false, false, false, true);
+            sort_zsh_elements(ctx, &mut elems, false, false, false, true, indexing);
             Ok(ParamVal::Array(elems))
         }
         b"w" => {
@@ -623,111 +623,4 @@ fn split_on_bytes(
         }
     }
     out
-}
-
-pub(crate) fn to_upper_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
-    if indexing.is_utf8()
-        && let Ok(text) = s.as_str()
-    {
-        return SmallBytes::from(text.to_uppercase());
-    }
-    let mut v = s.as_bytes().to_vec();
-    v.make_ascii_uppercase();
-    SmallBytes::from(v)
-}
-
-pub(crate) fn to_lower_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
-    if indexing.is_utf8()
-        && let Ok(text) = s.as_str()
-    {
-        return SmallBytes::from(text.to_lowercase());
-    }
-    let mut v = s.as_bytes().to_vec();
-    v.make_ascii_lowercase();
-    SmallBytes::from(v)
-}
-
-fn capitalize_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
-    if indexing.is_utf8()
-        && let Ok(text) = s.as_str()
-    {
-        let mut out = String::with_capacity(text.len());
-        let mut new_word = true;
-        for ch in text.chars() {
-            if ch.is_alphanumeric() {
-                if new_word {
-                    for u in ch.to_uppercase() {
-                        out.push(u);
-                    }
-                    new_word = false;
-                } else {
-                    for l in ch.to_lowercase() {
-                        out.push(l);
-                    }
-                }
-            } else {
-                out.push(ch);
-                new_word = true;
-            }
-        }
-        return SmallBytes::from(out);
-    }
-    let mut out = Vec::with_capacity(s.len());
-    let mut new_word = true;
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() {
-            if new_word {
-                out.push(b.to_ascii_uppercase());
-                new_word = false;
-            } else {
-                out.push(b.to_ascii_lowercase());
-            }
-        } else {
-            out.push(b);
-            new_word = true;
-        }
-    }
-    SmallBytes::from(out)
-}
-
-pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> SmallBytes {
-    let Some((val, flags, is_tied)) = info else {
-        return SmallBytes::empty();
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    parts.push(match val {
-        Value::Scalar(_) => "scalar",
-        Value::Integer(_) => "integer",
-        Value::Float(_) => "float",
-        Value::DenseArray(_) => "array",
-        Value::AssocArray(_) => "association",
-    });
-    if flags.contains(VarFlags::LOCAL) {
-        parts.push("local");
-    }
-    if flags.contains(VarFlags::READONLY) {
-        parts.push("readonly");
-    }
-    if is_tied {
-        parts.push("tied");
-    }
-    if flags.contains(VarFlags::EXPORT) {
-        parts.push("export");
-    }
-    if flags.contains(VarFlags::UNIQUE) {
-        parts.push("unique");
-    }
-    if flags.contains(VarFlags::HIDE_SPECIAL) {
-        parts.push("hide");
-    }
-    if flags.contains(VarFlags::HIDE) {
-        parts.push("hideval");
-    }
-    if flags.contains(VarFlags::SPECIAL) {
-        parts.push("special");
-    }
-    if flags.contains(VarFlags::TAGGED) {
-        parts.push("tag");
-    }
-    SmallBytes::from(parts.join("-"))
 }

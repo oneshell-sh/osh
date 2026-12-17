@@ -720,7 +720,6 @@ fn known_gap_utf8_qmark_pattern() {
 }
 
 #[test]
-#[ignore = "KNOWN_GAP: ${(@ok)assoc} sorts by raw byte order instead of LC_COLLATE"]
 fn known_gap_locale_collate_sort() {
     let script = "typeset -A m=( 'x_' '-' 'x0' '0' ); print -r -- \"${(j:,:)${(@ok)m}}\"";
     let (z_out, _, z_rc) =

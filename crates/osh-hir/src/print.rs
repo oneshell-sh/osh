@@ -689,6 +689,9 @@ impl Printer<'_> {
                 self.out.push('#');
                 self.sym(*sym);
             }
+            ArithExpr::CharLiteral { raw, .. } => {
+                w!(self, "##{}", String::from_utf8_lossy(raw.as_bytes()))
+            }
             ArithExpr::LeadingZeroInt(raw) => {
                 w!(self, "{}", String::from_utf8_lossy(raw.as_bytes()))
             }

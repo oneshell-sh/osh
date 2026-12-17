@@ -534,6 +534,7 @@ impl Verifier<'_> {
             | ArithExpr::Float(_)
             | ArithExpr::Var(_)
             | ArithExpr::CharCode(_)
+            | ArithExpr::CharLiteral { .. }
             | ArithExpr::LeadingZeroInt(_)
             | ArithExpr::Error(_) => {}
             ArithExpr::Subscript { index, .. }

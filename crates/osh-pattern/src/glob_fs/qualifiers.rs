@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_hir::ZshGlobQualifier;
-use osh_sys::{FileMeta, OsWorld};
+use osh_sys::{CollateLocale, FileMeta, OsWorld};
 
 use super::GlobFsOpts;
 pub(super) use super::qual_mode::{GlobPathMod, apply_path_modifiers};
@@ -183,20 +183,23 @@ pub(super) fn sort_and_dedup(
     world: &dyn OsWorld,
     mut matches: Vec<SmallBytes>,
     sort: Option<(u8, bool)>,
+    collate: &CollateLocale,
 ) -> Vec<SmallBytes> {
     if matches!(sort, Some((b'N', _))) {
         let mut seen = BTreeSet::new();
         matches.retain(|m| seen.insert(m.clone()));
         return matches;
     }
-    matches.sort();
+    matches.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
     matches.dedup();
     match sort {
         Some((b'L', reverse)) => {
             matches.sort_by(|a, b| {
                 let sa = lstat_trimmed(world, a.as_bytes()).map_or(0, |m| m.size);
                 let sb = lstat_trimmed(world, b.as_bytes()).map_or(0, |m| m.size);
-                let ord = sa.cmp(&sb).then_with(|| a.cmp(b));
+                let ord = sa
+                    .cmp(&sb)
+                    .then_with(|| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 if reverse { ord.reverse() } else { ord }
             });
             matches
@@ -215,7 +218,7 @@ pub(super) fn sort_and_dedup(
                 .collect();
             keyed.sort_by(|(a, ta), (b, tb)| {
                 let ord = if reverse { ta.cmp(tb) } else { tb.cmp(ta) };
-                ord.then_with(|| a.cmp(b))
+                ord.then_with(|| collate.cmp_bytes(a.as_bytes(), b.as_bytes()))
             });
             keyed.into_iter().map(|(m, _)| m).collect()
         }
@@ -259,17 +262,47 @@ pub(super) fn apply_slice(
     }
 }
 
-/// Returns `true` when `pattern` ends with a valid unescaped Zsh bare glob qualifier list `(...)`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum QualParseError {
+    BadQual,
+    UnknownAttr(u8),
+}
+
+/// Returns `true` when `pattern` ends with a valid unescaped Zsh bare glob qualifier list `(...)`
+/// or an explicit `(#q...)` qualifier list (even if malformed, so the qualifier error surfaces).
 #[must_use]
 pub fn has_inline_qualifiers(pattern: &[u8], ksh_glob: bool) -> bool {
-    matches!(strip_inline_qualifiers(pattern, ksh_glob), Ok((_, Some(_))))
+    matches!(
+        strip_inline_qualifiers(pattern, ksh_glob),
+        Ok((_, Some(_))) | Err(_)
+    )
+}
+
+/// Returns `pattern` with any trailing inline qualifier list (`(...)` or `(#q...)`) removed.
+///
+/// Used before bracket-balance checks so delimiters inside `(#qe[...])` are not misdiagnosed
+/// as unclosed character classes.
+#[must_use]
+pub fn strip_inline_qualifiers_prefix(pattern: &[u8], ksh_glob: bool) -> &[u8] {
+    match strip_inline_qualifiers(pattern, ksh_glob) {
+        Ok((core, Some(_))) => core,
+        Ok((core, None)) => core,
+        Err(_) => {
+            if let Some(open_idx) = find_matching_open_paren(pattern)
+                && pattern[open_idx + 1..].starts_with(b"#q")
+            {
+                return &pattern[..open_idx];
+            }
+            pattern
+        }
+    }
 }
 
 /// Extracts trailing Zsh bare glob qualifiers `(...)` from `pattern` if valid.
 pub(super) fn strip_inline_qualifiers(
     pattern: &[u8],
     ksh_glob: bool,
-) -> Result<(&[u8], Option<ParsedInlineQualifiers>), ()> {
+) -> Result<(&[u8], Option<ParsedInlineQualifiers>), QualParseError> {
     if !pattern.ends_with(b")") || is_escaped(pattern, pattern.len() - 1) {
         return Ok((pattern, None));
     }
@@ -319,7 +352,8 @@ fn find_matching_open_paren(pattern: &[u8]) -> Option<usize> {
     None
 }
 
-fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, ()> {
+fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, QualParseError> {
+    let explicit_q = bytes.starts_with(b"#q");
     let bytes = bytes.strip_prefix(b"#q").unwrap_or(bytes);
     if bytes.is_empty() {
         return Ok(None);
@@ -383,12 +417,12 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                     out.limit = None;
                 } else {
                     if i == start {
-                        return Err(());
+                        return Err(QualParseError::BadQual);
                     }
                     let n = std::str::from_utf8(&bytes[start..i])
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
-                        .ok_or(())?;
+                        .ok_or(QualParseError::BadQual)?;
                     out.limit = Some(n);
                 }
             }
@@ -504,7 +538,11 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
             b'e' => {
                 i += 1;
                 let Some(arg) = parse_delimited_arg(bytes, &mut i) else {
-                    return Ok(None);
+                    return if explicit_q {
+                        Err(QualParseError::BadQual)
+                    } else {
+                        Ok(None)
+                    };
                 };
                 out.eval_cmds.push(unescape_glob_arg(arg));
             }
@@ -535,7 +573,17 @@ fn parse_qualifier_list(bytes: &[u8]) -> Result<Option<ParsedInlineQualifiers>, 
                 };
                 out.modifiers.push(gmod);
             }
-            _ => return Ok(None),
+            other => {
+                if explicit_q {
+                    let attr = if other == b'\\' {
+                        bytes.get(i + 1).copied().unwrap_or(b'\\')
+                    } else {
+                        other
+                    };
+                    return Err(QualParseError::UnknownAttr(attr));
+                }
+                return Ok(None);
+            }
         }
     }
 
@@ -572,5 +620,41 @@ fn parse_uid_gid_arg(bytes: &[u8], pos: &mut usize, is_uid: bool) -> Option<Qual
         Some(make(0))
     } else {
         Some(QualTest::AlwaysFalse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QualParseError, strip_inline_qualifiers, strip_inline_qualifiers_prefix};
+
+    #[test]
+    fn eval_qualifier_handles_quoted_and_unquoted_delimiters() {
+        // Quoted delimiter `\*` terminates on escaped `\*` (Row 8 Col 2 of D02glob #73).
+        let (core, q) = strip_inline_qualifiers(br"[a](#qe\*reply=\( $s \)\*)", false)
+            .expect("valid quoted delim");
+        assert_eq!(core, b"[a]");
+        assert_eq!(q.expect("quals").eval_cmds, vec![b"reply=( $s )".to_vec()]);
+
+        // Unquoted `*` skips escaped `\\\*` (Row 7 Col 3 of D02glob #73).
+        let (core, q) = strip_inline_qualifiers(br"[a](#qe*reply=( \\\* )*)", false)
+            .expect("valid unquoted delim");
+        assert_eq!(core, b"[a]");
+        assert_eq!(q.expect("quals").eval_cmds, vec![br"reply=( \* )".to_vec()]);
+
+        // Quoted `\*` hitting inner `\*` leaves `' '` as unknown file attribute (Row 7 Col 2).
+        let err = strip_inline_qualifiers(br"[a](#qe\*reply=\( \\\*  \)\*)", false)
+            .expect_err("expected unknown attr");
+        assert_eq!(err, QualParseError::UnknownAttr(b' '));
+
+        // Unquoted `(` hitting inner `)` leaves `)` as unknown file attribute (Row 6 Col 3).
+        let err = strip_inline_qualifiers(br"[a](#qe(reply=( \\\* )))", false)
+            .expect_err("expected unknown attr");
+        assert_eq!(err, QualParseError::UnknownAttr(b')'));
+
+        // Bracket delimiter inside `(#qe[...])` is stripped before bad-pattern bracket check.
+        assert_eq!(
+            strip_inline_qualifiers_prefix(br"[a](#qe[reply=\( \\\*  \)])", false),
+            b"[a]"
+        );
     }
 }

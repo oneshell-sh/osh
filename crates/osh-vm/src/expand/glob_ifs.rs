@@ -8,7 +8,10 @@ use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{
     AssignScope, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier,
 };
-use osh_pattern::{GlobFsOpts, expand_pathname_glob_with_eval, has_inline_qualifiers};
+use osh_pattern::{
+    GlobFsOpts, expand_pathname_glob_with_eval, has_inline_qualifiers,
+    strip_inline_qualifiers_prefix,
+};
 use osh_state::Value;
 use osh_sys::OsWorld;
 
@@ -167,17 +170,6 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
-    if ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN)
-        && field
-            .iter()
-            .any(|s| s.glob_eligible && has_unclosed_bracket(s.bytes.as_bytes()))
-    {
-        let lit = concat_segments_literal(field);
-        return Err(VmError::Runtime(format!(
-            "bad pattern: {}",
-            String::from_utf8_lossy(lit.as_bytes())
-        )));
-    }
     let has_meta = !qualifiers.is_empty()
         || field
             .iter()
@@ -191,7 +183,14 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             .find(|s| !s.bytes.is_empty())
             .is_some_and(|s| s.glob_eligible && s.bytes.as_bytes().ends_with(b")"));
 
-    if !has_meta && !trailing_bare_qual {
+    let bad_pat_opt = ctx.state.policy.dialect == DialectId::Zsh
+        && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN);
+    let has_unquoted_bracket = bad_pat_opt
+        && field
+            .iter()
+            .any(|s| s.glob_eligible && s.bytes.as_bytes().contains(&b'['));
+
+    if !has_meta && !trailing_bare_qual && !has_unquoted_bracket {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -205,7 +204,18 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    if trailing_bare_qual && !has_inline_qualifiers(&pat_buf, ksh) {
+    if bad_pat_opt {
+        let core_pat = strip_inline_qualifiers_prefix(&pat_buf, ksh);
+        if has_unclosed_bracket(core_pat) {
+            let lit = concat_segments_literal(field);
+            return Err(VmError::Runtime(format!(
+                "bad pattern: {}",
+                String::from_utf8_lossy(lit.as_bytes())
+            )));
+        }
+    }
+
+    if !has_meta && (!trailing_bare_qual || !has_inline_qualifiers(&pat_buf, ksh)) {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -227,6 +237,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         ksh_glob: ksh,
         numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
         qualifiers: effective_quals,
+        collate_locale: crate::expand::locale::effective_lc_collate(ctx.state),
     };
 
     let state = &mut *ctx.state;
@@ -281,6 +292,10 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
                 String::from_utf8_lossy(&pat_buf)
             ))),
         },
+        Err(err) if err.context() == "bad_qual_attr" => {
+            let ch = u8::try_from(err.errno()).unwrap_or(b'?') as char;
+            Err(VmError::Runtime(format!("unknown file attribute: {ch}")))
+        }
         Err(err) if err.context() == "bad_qual" => Err(VmError::Runtime(format!(
             "invalid glob qualifier: {}",
             String::from_utf8_lossy(&pat_buf)

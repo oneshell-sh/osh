@@ -224,10 +224,11 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_)) {
                     val = ParamVal::Scalar(join_with_ifs(ctx, &val));
                 }
-            } else if !in_double_quotes
-                && inner
-                    .split_override
-                    .unwrap_or(ctx.state.policy.word_split_default)
+            } else if inner.split_override == Some(true)
+                || (!in_double_quotes
+                    && inner
+                        .split_override
+                        .unwrap_or(ctx.state.policy.word_split_default))
             {
                 val = split_param_val_by_ifs(ctx, val);
             }

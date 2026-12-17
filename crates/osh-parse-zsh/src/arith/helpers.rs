@@ -74,6 +74,32 @@ pub(super) fn scan_raw_call_args(input: &[u8], start: usize) -> Option<(&[u8], u
     }
 }
 
+/// Decodes a Zsh `##<char>` literal right after `##`, deferring non-ASCII literals to runtime
+/// [`osh_hir::ArithExpr::CharLiteral`] so `MULTIBYTE` and `LC_ALL`/`LC_CTYPE`/`LANG` are honored.
+pub(super) fn decode_hash_hash_expr(slice: &[u8]) -> Option<(osh_hir::ArithExpr, usize)> {
+    let &first = slice.first()?;
+    if first >= 0x80 {
+        let char_len = first_utf8_char_len(slice);
+        let raw = SmallBytes::from_slice(&slice[..char_len]);
+        let next_byte = slice[char_len..].iter().copied().find(|&b| b < 0x80);
+        return Some((osh_hir::ArithExpr::CharLiteral { raw, next_byte }, char_len));
+    }
+    let (code, consumed) = decode_hash_hash_char(slice)?;
+    Some((osh_hir::ArithExpr::Int(code), consumed))
+}
+
+fn first_utf8_char_len(slice: &[u8]) -> usize {
+    let max = slice.len().min(4);
+    for len in 1..=max {
+        if let Ok(s) = std::str::from_utf8(&slice[..len])
+            && let Some(ch) = s.chars().next()
+        {
+            return ch.len_utf8();
+        }
+    }
+    1
+}
+
 /// Decodes a Zsh `##<char>` character literal starting right after `##`, returning `(codepoint, consumed_bytes)`.
 pub(super) fn decode_hash_hash_char(slice: &[u8]) -> Option<(i64, usize)> {
     let &first = slice.first()?;
@@ -102,6 +128,24 @@ pub(super) fn decode_hash_hash_char(slice: &[u8]) -> Option<(i64, usize)> {
         b'M' if slice.get(2) == Some(&b'-') => {
             let (inner, len) = decode_hash_hash_char(&slice[3..])?;
             Some((inner | 0x80, 3 + len))
+        }
+        b'u' | b'U' => {
+            let max_digits = if esc == b'u' { 4 } else { 8 };
+            let mut val = 0u32;
+            let mut n = 0usize;
+            while n < max_digits {
+                let Some(&d) = slice.get(2 + n) else { break };
+                let Some(hd) = (d as char).to_digit(16) else {
+                    break;
+                };
+                val = (val << 4) | hd;
+                n += 1;
+            }
+            if n > 0 {
+                Some((i64::from(val), 2 + n))
+            } else {
+                Some((i64::from(esc), 2))
+            }
         }
         b'x' => {
             let mut val = 0u32;

@@ -8,14 +8,15 @@ use std::io;
 
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_hir::ZshGlobQualifier;
-use osh_sys::{OsWorld, SysError};
+use osh_sys::{CollateLocale, OsWorld, SysError};
 
 use crate::compiled::{Pattern, PatternOpts, compile_pattern_bytes};
 use qualifiers::{
-    EffectiveQualifiers, apply_path_modifiers, apply_slice, sort_and_dedup, strip_inline_qualifiers,
+    EffectiveQualifiers, QualParseError, apply_path_modifiers, apply_slice, sort_and_dedup,
+    strip_inline_qualifiers,
 };
 
-pub use qualifiers::has_inline_qualifiers;
+pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 
 /// Options controlling filesystem pathname expansion in [`expand_pathname_glob`].
 #[derive(Clone, Eq, PartialEq, Default, Debug)]
@@ -34,6 +35,8 @@ pub struct GlobFsOpts {
     pub numeric_glob_sort: bool,
     /// Zsh glob qualifiers applied to matched paths (merged with any inline trailing `(...)`).
     pub qualifiers: Vec<ZshGlobQualifier>,
+    /// Optional `LC_COLLATE` locale name for filename sorting (`None` uses `"C"` byte order).
+    pub collate_locale: Option<SmallBytes>,
 }
 
 enum PathSeg {
@@ -98,9 +101,7 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(|()| {
-            SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "bad_qual")
-        })?;
+        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
@@ -174,7 +175,17 @@ where
         }
     }
 
-    finish_glob_matches(world, raw_matches, &ctx.qual)
+    let collate = CollateLocale::new(opts.collate_locale.as_ref().map(SmallBytes::as_bytes));
+    finish_glob_matches(world, raw_matches, &ctx.qual, &collate)
+}
+
+fn qual_err_to_sys(err: QualParseError) -> SysError {
+    match err {
+        QualParseError::BadQual => {
+            SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "bad_qual")
+        }
+        QualParseError::UnknownAttr(ch) => SysError::new(i32::from(ch), "bad_qual_attr"),
+    }
 }
 
 fn expand_pathname_glob_inner<F>(
@@ -194,9 +205,7 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(|()| {
-            SysError::from_io(io::Error::from(io::ErrorKind::InvalidInput), "bad_qual")
-        })?;
+        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
@@ -270,17 +279,19 @@ where
         }
     }
 
-    finish_glob_matches(world, raw_matches, &ctx.qual)
+    let collate = CollateLocale::new(opts.collate_locale.as_ref().map(SmallBytes::as_bytes));
+    finish_glob_matches(world, raw_matches, &ctx.qual, &collate)
 }
 
 fn finish_glob_matches(
     world: &dyn OsWorld,
     raw_matches: Vec<SmallBytes>,
     qual: &EffectiveQualifiers,
+    collate: &CollateLocale,
 ) -> Result<Vec<SmallBytes>, SysError> {
     let stat_sort = matches!(qual.sort, Some((b'L' | b'm' | b'a' | b'c', _)));
     let mut final_matches = if stat_sort {
-        let sorted = sort_and_dedup(world, raw_matches, qual.sort);
+        let sorted = sort_and_dedup(world, raw_matches, qual.sort, collate);
         let sliced = apply_slice(sorted, qual.slice);
         apply_path_modifiers(sliced, &qual.modifiers)
     } else {
@@ -293,7 +304,7 @@ fn finish_glob_matches(
                         qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
                     });
                 } else {
-                    modified.sort();
+                    modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 }
                 if reverse {
                     modified.reverse();
@@ -305,7 +316,7 @@ fn finish_glob_matches(
                         qualifiers::natural_cmp_bytes_delegate(a.as_bytes(), b.as_bytes())
                     });
                 } else {
-                    modified.sort();
+                    modified.sort_by(|a, b| collate.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 }
             }
         }

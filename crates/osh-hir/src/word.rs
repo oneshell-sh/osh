@@ -536,6 +536,11 @@ pub enum ArithExpr {
     },
     /// Zsh `#var` character codepoint of the first character of `$var`.
     CharCode(Symbol),
+    /// Zsh `##<char>` non-ASCII literal resolved at runtime per `MULTIBYTE` and active locale.
+    CharLiteral {
+        raw: SmallBytes,
+        next_byte: Option<u8>,
+    },
     /// Leading-zero integer literal (`077`, `09`) resolved dynamically per `OCTAL_ZEROES`.
     LeadingZeroInt(SmallBytes),
     /// Zsh `[#base]` / `[##base]` / `[#base_group]` output formatting wrapper.

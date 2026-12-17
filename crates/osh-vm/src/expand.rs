@@ -5,6 +5,7 @@ mod glob_ifs;
 mod lazy_langinfo;
 mod lazy_params;
 mod lazy_tables;
+pub(crate) mod locale;
 mod modifiers;
 mod modifiers_path;
 pub mod param;

@@ -119,7 +119,15 @@ fn parse_symbolic_mode_spec(spec: &[u8]) -> Option<Vec<ModeClause>> {
 }
 
 pub(super) fn parse_delimited_arg<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let open = *bytes.get(*pos)?;
+    let (open, delim_quoted) = if bytes.get(*pos) == Some(&b'\\') {
+        let ch = *bytes.get(*pos + 1)?;
+        *pos += 2;
+        (ch, true)
+    } else {
+        let ch = *bytes.get(*pos)?;
+        *pos += 1;
+        (ch, false)
+    };
     if open.is_ascii_alphanumeric() {
         return None;
     }
@@ -130,11 +138,24 @@ pub(super) fn parse_delimited_arg<'a>(bytes: &'a [u8], pos: &mut usize) -> Optio
         b'(' => b')',
         other => other,
     };
-    *pos += 1;
     let start = *pos;
-    let rel = bytes[start..].iter().position(|&b| b == close)?;
-    *pos = start + rel + 1;
-    Some(&bytes[start..start + rel])
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if delim_quoted && bytes[i + 1] == close {
+                *pos = i + 2;
+                return Some(&bytes[start..i]);
+            }
+            i += 2;
+            continue;
+        }
+        if !delim_quoted && bytes[i] == close {
+            *pos = i + 1;
+            return Some(&bytes[start..i]);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[derive(Clone, Debug)]

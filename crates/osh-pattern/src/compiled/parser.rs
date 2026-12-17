@@ -143,24 +143,36 @@ impl PatternParser<'_> {
     }
 
     fn apply_postfix_repeat(&mut self, atom: GlobNode) -> GlobNode {
-        if !self.opts.extended_glob
-            || self.is_disabled(pattern_disable::HASH)
-            || self.peek() != Some(b'#')
-        {
+        if !self.opts.extended_glob {
             return atom;
         }
-        self.pos += 1;
-        let min = if self.peek() == Some(b'#') {
+        if !self.is_disabled(pattern_disable::HASH) && self.peek() == Some(b'#') {
             self.pos += 1;
-            1
-        } else {
-            0
-        };
-        GlobNode::Repeat {
-            inner: Box::new(atom),
-            min,
-            max: None,
+            let min = if self.peek() == Some(b'#') {
+                self.pos += 1;
+                1
+            } else {
+                0
+            };
+            return GlobNode::Repeat {
+                inner: Box::new(atom),
+                min,
+                max: None,
+            };
         }
+        if !self.flags.sh_glob
+            && !self.is_disabled(pattern_disable::PAREN)
+            && self.src[self.pos..].starts_with(b"(#c")
+            && let Some((min, max, next_pos)) = parse_count_repeat(self.src, self.pos + 3)
+        {
+            self.pos = next_pos;
+            return GlobNode::Repeat {
+                inner: Box::new(atom),
+                min,
+                max,
+            };
+        }
+        atom
     }
 
     fn parse_atom(&mut self) -> GlobNode {
@@ -447,4 +459,78 @@ fn parse_numeric_range(src: &[u8], mut i: usize) -> Option<(Option<u64>, Option<
         None
     };
     Some((start, end, i + 1))
+}
+
+fn parse_count_repeat(src: &[u8], mut i: usize) -> Option<(u8, Option<u8>, usize)> {
+    let min_begin = i;
+    while i < src.len() && src[i].is_ascii_digit() {
+        i += 1;
+    }
+    let has_min = i > min_begin;
+    let min = if has_min {
+        std::str::from_utf8(&src[min_begin..i])
+            .ok()?
+            .parse::<u8>()
+            .ok()?
+    } else {
+        0
+    };
+    if src.get(i) == Some(&b')') {
+        return has_min.then_some((min, Some(min), i + 1));
+    }
+    if src.get(i) != Some(&b',') {
+        return None;
+    }
+    i += 1;
+    let max_begin = i;
+    while i < src.len() && src[i].is_ascii_digit() {
+        i += 1;
+    }
+    if src.get(i) != Some(&b')') {
+        return None;
+    }
+    let max = if i > max_begin {
+        Some(
+            std::str::from_utf8(&src[max_begin..i])
+                .ok()?
+                .parse::<u8>()
+                .ok()?,
+        )
+    } else {
+        None
+    };
+    Some((min, max, i + 1))
+}
+
+#[cfg(test)]
+mod count_repeat_tests {
+    use crate::{PatternOpts, compile_pattern_bytes};
+
+    #[test]
+    fn extended_glob_count_repeat_matches_exact_and_bounded_ranges() {
+        let ext = PatternOpts {
+            extended_glob: true,
+            ..PatternOpts::default()
+        };
+        let exact = compile_pattern_bytes(b"[0-9](#c9)", ext);
+        assert!(exact.is_match(b"123456789"));
+        assert!(!exact.is_match(b"12345678"));
+        assert!(!exact.is_match(b"1234567890"));
+
+        let bounded = compile_pattern_bytes(b"a(#c2,4)", ext);
+        assert!(!bounded.is_match(b"a"));
+        assert!(bounded.is_match(b"aa"));
+        assert!(bounded.is_match(b"aaaa"));
+        assert!(!bounded.is_match(b"aaaaa"));
+
+        let upper_only = compile_pattern_bytes(b"x(#c,2)", ext);
+        assert!(upper_only.is_match(b""));
+        assert!(upper_only.is_match(b"xx"));
+        assert!(!upper_only.is_match(b"xxx"));
+
+        let lower_only = compile_pattern_bytes(b"z(#c2,)", ext);
+        assert!(!lower_only.is_match(b"z"));
+        assert!(lower_only.is_match(b"zz"));
+        assert!(lower_only.is_match(b"zzzzzz"));
+    }
 }

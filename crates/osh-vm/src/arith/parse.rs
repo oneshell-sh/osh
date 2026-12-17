@@ -360,13 +360,38 @@ pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     if bytes.is_empty() {
         return 0;
     }
-    if crate::expand::param::slice_ops::active_str_indexing(ctx).is_utf8()
-        && let Ok(s) = std::str::from_utf8(bytes)
-        && let Some(ch) = s.chars().next()
+    if crate::expand::locale::active_str_indexing(ctx).is_utf8()
+        && let Some(ch) = crate::expand::locale::decode_first_utf8_char(bytes)
     {
         return i64::from(ch as u32);
     }
     i64::from(bytes[0])
+}
+
+pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    raw: &[u8],
+    next_byte: Option<u8>,
+) -> Result<i64, VmError> {
+    if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
+        if raw.len() == 1 {
+            return Ok(i64::from(raw[0]));
+        }
+        return Err(VmError::Runtime(
+            "bad math expression: illegal character".to_owned(),
+        ));
+    }
+    if crate::expand::locale::is_utf8_locale_state(ctx.state)
+        && let Some(ch) = crate::expand::locale::decode_first_utf8_char(raw)
+    {
+        return Ok(i64::from(ch as u32));
+    }
+    match next_byte {
+        Some(b) => Ok(i64::from(b)),
+        None => Err(VmError::Runtime(
+            "bad math expression: bad character after ##".to_owned(),
+        )),
+    }
 }
 
 pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(

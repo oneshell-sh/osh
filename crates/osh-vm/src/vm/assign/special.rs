@@ -305,3 +305,114 @@ pub(crate) fn maybe_warn_nested_var_kind<W: OsWorld>(
         let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
     }
 }
+
+/// Default Zsh `IFS` value (`$' \t\n\0'`) restored when assigning an invalid multibyte sequence.
+pub(crate) const ZSH_DEFAULT_IFS: &[u8] = b" \t\n\0";
+
+/// Validates an assignment to `IFS` under Zsh `MULTIBYTE` semantics.
+///
+/// When `MULTIBYTE` is enabled and `val` contains a byte sequence invalid in the active
+/// `LC_ALL`/`LC_CTYPE`/`LANG` locale (invalid UTF-8 under UTF-8 locales, or non-ASCII byte
+/// `>= 0x80` under `C`/`POSIX` matching glibc `mbrtowc`), emits Zsh's diagnostic to stderr
+/// and resets `val` to [`ZSH_DEFAULT_IFS`].
+#[allow(dead_code, reason = "wired into vm/assign.rs during branch merge")]
+pub(crate) fn normalize_ifs_assign<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    name: &[u8],
+    val: &mut Value,
+) {
+    if name != b"IFS"
+        || state.policy.dialect != osh_core::DialectId::Zsh
+        || !state.hot_opt(osh_state::HotOptions::MULTIBYTE)
+    {
+        return;
+    }
+    let scalar = val.to_scalar_bytes(b' ');
+    let bytes = scalar.as_bytes();
+    let valid = if crate::expand::locale::is_utf8_locale_state(state) {
+        std::str::from_utf8(bytes).is_ok()
+    } else {
+        bytes.iter().all(u8::is_ascii)
+    };
+    if !valid {
+        let _ = write_all_fd(
+            world,
+            Fd::STDERR,
+            b"osh: IFS has an invalid character; resetting IFS to default\n",
+        );
+        *val = Value::Scalar(SmallBytes::from_slice(ZSH_DEFAULT_IFS));
+    }
+}
+
+#[cfg(test)]
+mod ifs_tests {
+    use osh_core::{DialectId, SmallBytes};
+    use osh_hir::AssignScope;
+    use osh_state::{ShellState, Value};
+    use osh_sys::MockWorld;
+
+    use super::{ZSH_DEFAULT_IFS, normalize_ifs_assign};
+
+    fn set_locale(state: &mut ShellState, name: &str, val: &str) {
+        let sym = state.intern_str(name);
+        let policy = state.policy.clone();
+        state
+            .scopes
+            .set_var(
+                sym,
+                Value::Scalar(SmallBytes::from(val)),
+                AssignScope::Default,
+                &policy,
+            )
+            .expect("set locale");
+    }
+
+    #[test]
+    fn invalid_utf8_ifs_resets_to_default_and_warns() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        set_locale(&mut state, "LC_ALL", "C.UTF-8");
+        let mut world = MockWorld::new();
+        let mut val = Value::Scalar(SmallBytes::from_slice(b"\x80"));
+        normalize_ifs_assign(&state, &mut world, b"IFS", &mut val);
+        assert_eq!(val, Value::Scalar(SmallBytes::from_slice(ZSH_DEFAULT_IFS)));
+        assert!(
+            String::from_utf8_lossy(world.stderr_bytes())
+                .contains("IFS has an invalid character; resetting IFS to default")
+        );
+    }
+
+    #[test]
+    fn c_locale_multibyte_rejects_high_byte_and_nomultibyte_allows_it() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        set_locale(&mut state, "LC_ALL", "C");
+        let mut world = MockWorld::new();
+        let mut val = Value::Scalar(SmallBytes::from_slice(b"\x80"));
+        normalize_ifs_assign(&state, &mut world, b"IFS", &mut val);
+        assert_eq!(val, Value::Scalar(SmallBytes::from_slice(ZSH_DEFAULT_IFS)));
+
+        state
+            .set_zsh_option("multibyte", false)
+            .expect("disable multibyte");
+        let mut world2 = MockWorld::new();
+        let mut raw = Value::Scalar(SmallBytes::from_slice(b"\x80"));
+        normalize_ifs_assign(&state, &mut world2, b"IFS", &mut raw);
+        assert_eq!(raw, Value::Scalar(SmallBytes::from_slice(b"\x80")));
+        assert!(world2.stderr_bytes().is_empty());
+    }
+
+    #[test]
+    fn valid_utf8_and_non_ifs_are_untouched() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        set_locale(&mut state, "LC_ALL", "C.UTF-8");
+        let mut world = MockWorld::new();
+        let mut utf8_val = Value::Scalar(SmallBytes::from("é:"));
+        normalize_ifs_assign(&state, &mut world, b"IFS", &mut utf8_val);
+        assert_eq!(utf8_val, Value::Scalar(SmallBytes::from("é:")));
+        assert!(world.stderr_bytes().is_empty());
+
+        let mut other = Value::Scalar(SmallBytes::from_slice(b"\x80"));
+        normalize_ifs_assign(&state, &mut world, b"FOO", &mut other);
+        assert_eq!(other, Value::Scalar(SmallBytes::from_slice(b"\x80")));
+    }
+}

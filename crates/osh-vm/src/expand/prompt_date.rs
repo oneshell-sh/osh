@@ -6,7 +6,10 @@ pub(super) fn emit_prompt_date(code: u8, fmt_arg: Option<&[u8]>, out: &mut Vec<u
         .unwrap_or_default();
     let secs = dur.as_secs() as i64;
     let nsecs = dur.subsec_nanos();
-    let (year, month, day, wday, hour, min, sec) = civil_from_unix(secs);
+    let (year, month, day, wday, hour, min, sec) = osh_sys::local_civil_time(secs).map_or_else(
+        || civil_from_unix(secs),
+        |ct| (ct.year, ct.month, ct.day, ct.wday, ct.hour, ct.min, ct.sec),
+    );
     const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let wname = WDAYS[(wday % 7) as usize];
     match code {
@@ -14,7 +17,9 @@ pub(super) fn emit_prompt_date(code: u8, fmt_arg: Option<&[u8]>, out: &mut Vec<u
         b'W' => out.extend_from_slice(format!("{month:02}/{day:02}/{:02}", year % 100).as_bytes()),
         b'D' => {
             if let Some(fmt) = fmt_arg {
-                format_strftime_prompt(fmt, year, month, day, wname, hour, min, sec, nsecs, out);
+                format_strftime_prompt(
+                    fmt, secs, year, month, day, wname, hour, min, sec, nsecs, out,
+                );
             } else {
                 out.extend_from_slice(format!("{:02}-{month:02}-{day:02}", year % 100).as_bytes());
             }
@@ -36,6 +41,7 @@ pub(super) fn emit_prompt_date(code: u8, fmt_arg: Option<&[u8]>, out: &mut Vec<u
 #[expect(clippy::too_many_arguments, reason = "pure date/time field formatter")]
 fn format_strftime_prompt(
     fmt: &[u8],
+    unix_secs: i64,
     year: i64,
     month: u32,
     day: u32,
@@ -53,6 +59,7 @@ fn format_strftime_prompt(
             i += 1;
             continue;
         }
+        let spec_start = i;
         i += 1;
         let width_start = i;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
@@ -62,6 +69,7 @@ fn format_strftime_prompt(
             .then(|| std::str::from_utf8(&fmt[width_start..i]).ok()?.parse().ok())
             .flatten();
         if i >= fmt.len() {
+            out.extend_from_slice(&fmt[spec_start..]);
             break;
         }
         match fmt[i] {
@@ -72,17 +80,21 @@ fn format_strftime_prompt(
             b'd' => out.extend_from_slice(format!("{day:02}").as_bytes()),
             b'e' => out.extend_from_slice(format!("{day:2}").as_bytes()),
             b'a' => out.extend_from_slice(wname.as_bytes()),
+            b'F' => out.extend_from_slice(format!("{year:04}-{month:02}-{day:02}").as_bytes()),
             b'H' => out.extend_from_slice(format!("{hour:02}").as_bytes()),
             b'M' => out.extend_from_slice(format!("{min:02}").as_bytes()),
             b'S' => out.extend_from_slice(format!("{sec:02}").as_bytes()),
-            b'N' | b'.' => {
+            b's' => out.extend_from_slice(unix_secs.to_string().as_bytes()),
+            b'.' => {
                 let full = format!("{nsecs:09}");
-                let take = width.unwrap_or(9).min(9);
+                let take = width.unwrap_or(3).min(9);
                 out.extend_from_slice(&full.as_bytes()[..take]);
             }
-            other => {
-                out.push(b'%');
-                out.push(other);
+            b'N' if width.is_none() => {
+                out.extend_from_slice(format!("{nsecs:09}").as_bytes());
+            }
+            _ => {
+                out.extend_from_slice(&fmt[spec_start..=i]);
             }
         }
         i += 1;

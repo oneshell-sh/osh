@@ -4,6 +4,7 @@
 //! and interact with the operating system strictly through [`OsWorld`].
 
 pub mod dir_trust;
+pub mod locale;
 pub mod mock;
 pub mod signal;
 pub mod types;
@@ -11,6 +12,7 @@ pub mod types;
 pub mod unix;
 
 pub use dir_trust::{TrustedDir, TrustedDirEntry};
+pub use locale::{CollateLocale, LocalCivilTime, local_civil_time};
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{

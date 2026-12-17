@@ -44,6 +44,7 @@ pub use compiled::{
 };
 pub use glob_fs::{
     GlobFsOpts, expand_pathname_glob, expand_pathname_glob_with_eval, has_inline_qualifiers,
+    strip_inline_qualifiers_prefix,
 };
 
 #[cfg(test)]

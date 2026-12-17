@@ -288,6 +288,7 @@ fn remap_hir_symbols_mut(
             | ArithExpr::Binary { .. }
             | ArithExpr::Ternary { .. }
             | ArithExpr::Comma { .. }
+            | ArithExpr::CharLiteral { .. }
             | ArithExpr::LeadingZeroInt(_)
             | ArithExpr::Format { .. }
             | ArithExpr::Error(_)

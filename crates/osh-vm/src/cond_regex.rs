@@ -11,8 +11,10 @@ use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-fn translate_regex_nul_escapes(pat: &str) -> std::borrow::Cow<'_, str> {
-    if !pat.contains("\\0") {
+fn translate_regex_pattern(pat: &str, rematch_pcre: bool) -> std::borrow::Cow<'_, str> {
+    let needs_nul = rematch_pcre && pat.contains("\\0");
+    let needs_ere_z = !rematch_pcre && (pat.contains("\\z") || pat.contains("\\A"));
+    if !needs_nul && !needs_ere_z {
         return std::borrow::Cow::Borrowed(pat);
     }
     let bytes = pat.as_bytes();
@@ -20,15 +22,29 @@ fn translate_regex_nul_escapes(pat: &str) -> std::borrow::Cow<'_, str> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'\\' {
-                out.push_str("\\\\");
-                i += 2;
-                continue;
-            }
-            if bytes[i + 1] == b'0' {
-                out.push_str("\\x00");
-                i += 2;
-                continue;
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push_str("\\\\");
+                    i += 2;
+                    continue;
+                }
+                b'0' if rematch_pcre => {
+                    out.push_str("\\x00");
+                    i += 2;
+                    continue;
+                }
+                b'z' if !rematch_pcre => {
+                    // POSIX ERE treats `\z` as literal `z`, unlike PCRE end-of-string anchor.
+                    out.push('z');
+                    i += 2;
+                    continue;
+                }
+                b'A' if !rematch_pcre => {
+                    out.push('A');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
         let ch = pat[i..].chars().next().expect("valid utf-8 char");
@@ -57,12 +73,10 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !rematch_pcre && pat_str.contains("\\0") {
         return Ok(false);
     }
-    let translated = if rematch_pcre {
-        translate_regex_nul_escapes(pat_str)
-    } else {
-        std::borrow::Cow::Borrowed(pat_str)
-    };
+    let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
+    let translated = translate_regex_pattern(pat_str, rematch_pcre);
     let regex = RegexBuilder::new(&translated)
+        .unicode(unicode_mode)
         .case_insensitive(ctx.state.policy.glob_nocase)
         .build()
         .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?;
@@ -82,8 +96,9 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     for idx in 1..caps.len() {
         if let Some(m) = caps.get(idx) {
             let val = SmallBytes::from_slice(m.as_bytes());
-            let start_1 = byte_offset_to_char_1based(haystack, m.start());
-            let end_1 = byte_offset_to_char_1based(haystack, m.end()).saturating_sub(1);
+            let start_1 = byte_offset_to_pos_1based(haystack, m.start(), unicode_mode);
+            let end_1 =
+                byte_offset_to_pos_1based(haystack, m.end(), unicode_mode).saturating_sub(1);
             zsh_match.push(val.clone());
             zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
             zsh_mend.push(SmallBytes::from(end_1.to_string()));
@@ -135,8 +150,9 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         AssignScope::Default,
         &policy,
     )?;
-    let whole_start = byte_offset_to_char_1based(haystack, whole.start()) as i64;
-    let whole_end = (byte_offset_to_char_1based(haystack, whole.end()).saturating_sub(1)) as i64;
+    let whole_start = byte_offset_to_pos_1based(haystack, whole.start(), unicode_mode) as i64;
+    let whole_end =
+        (byte_offset_to_pos_1based(haystack, whole.end(), unicode_mode).saturating_sub(1)) as i64;
     ctx.state.scopes.set_var(
         sym_mbegin,
         Value::Integer(whole_start),
@@ -153,8 +169,11 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(true)
 }
 
-fn byte_offset_to_char_1based(haystack: &[u8], byte_offset: usize) -> usize {
+fn byte_offset_to_pos_1based(haystack: &[u8], byte_offset: usize, unicode_mode: bool) -> usize {
     let prefix = &haystack[..byte_offset.min(haystack.len())];
+    if !unicode_mode {
+        return prefix.len() + 1;
+    }
     match std::str::from_utf8(prefix) {
         Ok(s) => s.chars().count() + 1,
         Err(_) => prefix.len() + 1,
@@ -166,6 +185,7 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
     haystack: &[u8],
     pat_bytes: &[u8],
 ) -> Result<Option<bool>, VmError> {
+    let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
     let re_str =
         crate::expand::param::ops::glob_to_capture_regex(pat_bytes, osh_hir::ReplaceMode::Whole);
     let Ok(re) = RegexBuilder::new(&re_str)
@@ -184,8 +204,9 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut zsh_mend = Vec::with_capacity(caps.len().saturating_sub(1));
     for idx in 1..caps.len() {
         if let Some(m) = caps.get(idx) {
-            let start_1 = byte_offset_to_char_1based(haystack, m.start());
-            let end_1 = byte_offset_to_char_1based(haystack, m.end()).saturating_sub(1);
+            let start_1 = byte_offset_to_pos_1based(haystack, m.start(), unicode_mode);
+            let end_1 =
+                byte_offset_to_pos_1based(haystack, m.end(), unicode_mode).saturating_sub(1);
             zsh_match.push(SmallBytes::from_slice(m.as_bytes()));
             zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
             zsh_mend.push(SmallBytes::from(end_1.to_string()));

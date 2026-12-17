@@ -14,7 +14,7 @@ use osh_sys::OsWorld;
 pub use crate::arith::mathfunc::eval_math_func;
 use crate::arith::mathfunc::{format_zsh_arith_float, format_zsh_arith_int};
 use crate::arith::parse::{
-    SubscriptLoc, eval_subscript_loc, read_char_code_var, read_subscript_arith,
+    SubscriptLoc, eval_char_literal, eval_subscript_loc, read_char_code_var, read_subscript_arith,
     read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
 };
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
@@ -179,6 +179,9 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         ArithExpr::CharCode(sym) => Ok(ArithVal::Int(read_char_code_var(ctx, *sym))),
+        ArithExpr::CharLiteral { raw, next_byte } => {
+            eval_char_literal(ctx, raw.as_bytes(), *next_byte).map(ArithVal::Int)
+        }
         ArithExpr::Format {
             base,
             no_radix,
@@ -262,6 +265,7 @@ fn arith_is_pure_rec(unit: &HirUnit, id: ArithId, depth: u8) -> bool {
         | ArithExpr::Var(_)
         | ArithExpr::LeadingZeroInt(_)
         | ArithExpr::CharCode(_)
+        | ArithExpr::CharLiteral { .. }
         | ArithExpr::Error(_) => true,
         ArithExpr::Word(w) => crate::vm::word_is_pure_no_side_effect(unit, *w),
         ArithExpr::Subscript { index, .. } => arith_is_pure_rec(unit, *index, depth + 1),

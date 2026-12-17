@@ -9,6 +9,7 @@ use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
+pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val, resolve_pos,
     slice_param_val, try_apply_pattern_subscript,
@@ -17,21 +18,6 @@ use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-
-/// Controls whether string length, indexing, slicing, case conversion, and quoting
-/// operate on UTF-8 scalar values or single bytes (per `MULTIBYTE` + `LC_ALL`/`LC_CTYPE`/`LANG`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum StrIndexing {
-    Bytes,
-    Utf8Chars,
-}
-
-impl StrIndexing {
-    #[inline]
-    pub(crate) const fn is_utf8(self) -> bool {
-        matches!(self, Self::Utf8Chars)
-    }
-}
 
 /// Returns the first byte of `$IFS` for joining (`"$*"`, `"${arr[@]}"` -> scalar, etc.):
 /// - `IFS` unset -> `Some(b' ')`
@@ -90,10 +76,47 @@ pub(crate) fn split_param_val_by_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn expand_fallback_word_fragment<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    param: &ParamExpand,
+    word_id: osh_hir::WordId,
+    in_double_quotes: bool,
+) -> Result<WordFragment, VmError> {
+    let force_split_quoted = param.split_override == Some(true)
+        && matches!(param.op, osh_hir::ParamOp::Default { .. })
+        && matches!(
+            param.target,
+            ParamTarget::Named(sym) if ctx.state.interner.try_resolve(sym) == Some(b"")
+        )
+        && unit.word(word_id).is_some_and(|(w, _)| {
+            matches!(
+                w.parts.as_slice(),
+                [osh_hir::WordPart::DoubleQuoted(inner)]
+                    if inner.iter().any(|p| matches!(
+                        p,
+                        osh_hir::WordPart::CmdSubst { .. }
+                            | osh_hir::WordPart::Param(_)
+                            | osh_hir::WordPart::Arith(_)
+                    ))
+            )
+        });
+    expand_fallback_word_fragment_raw(
+        ctx,
+        unit,
+        word_id,
+        in_double_quotes,
+        param.split_override,
+        param.glob_override,
+        force_split_quoted,
+    )
+}
+
+fn expand_fallback_word_fragment_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
     word_id: osh_hir::WordId,
     in_double_quotes: bool,
     split_override: Option<bool>,
     glob_override: Option<bool>,
+    force_split_quoted: bool,
 ) -> Result<WordFragment, VmError> {
     let word = unit
         .word(word_id)
@@ -115,6 +138,7 @@ pub(super) fn expand_fallback_word_fragment<W: OsWorld, B: BuiltinDispatcher<W>>
             split_override,
             split_unquoted,
             glob_override,
+            force_split_quoted,
         );
         frags.push(frag);
     }
@@ -136,8 +160,15 @@ pub(super) fn expand_assign_array_elems<W: OsWorld, B: BuiltinDispatcher<W>>(
     word_id: osh_hir::WordId,
     split_override: Option<bool>,
 ) -> Result<Vec<SmallBytes>, VmError> {
-    let frag =
-        expand_fallback_word_fragment(ctx, unit, word_id, false, split_override, Some(false))?;
+    let frag = expand_fallback_word_fragment_raw(
+        ctx,
+        unit,
+        word_id,
+        false,
+        split_override,
+        Some(false),
+        false,
+    )?;
     let fields = combine_fragments(vec![frag]);
     let ifs = read_ifs(ctx);
     let mut after_split = Vec::with_capacity(fields.len());
@@ -156,16 +187,18 @@ fn adjust_fallback_fragment(
     split_override: Option<bool>,
     split_unquoted: bool,
     glob_override: Option<bool>,
+    force_split_quoted: bool,
 ) {
     let adjust_seg = |seg: &mut Segment| {
         if in_double_quotes {
             seg.glob_eligible = false;
-            seg.split_eligible = !seg.quoted && split_override == Some(true);
+            seg.split_eligible =
+                (force_split_quoted || !seg.quoted) && split_override == Some(true);
             return;
         }
         if split_override == Some(false) {
             seg.split_eligible = false;
-        } else if !seg.quoted && split_unquoted {
+        } else if (force_split_quoted || !seg.quoted) && split_unquoted {
             seg.split_eligible = true;
         }
         if let Some(g) = glob_override
@@ -199,45 +232,6 @@ pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(b) => val.to_scalar(&[b]),
         None => val.to_scalar(b""),
     }
-}
-
-/// Returns [`StrIndexing::Utf8Chars`] when `MULTIBYTE` is enabled and the active locale
-/// (`LC_ALL` > `LC_CTYPE` > `LANG`) uses UTF-8; otherwise [`StrIndexing::Bytes`].
-pub(crate) fn active_str_indexing<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-) -> StrIndexing {
-    if !ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE) {
-        return StrIndexing::Bytes;
-    }
-    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
-        if let Some(sym) = ctx.state.interner.lookup(name)
-            && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-            && let Some(ref val) = slot.value
-        {
-            let s = val.to_scalar_bytes(b' ');
-            let raw = s.as_bytes();
-            if raw.is_empty() {
-                continue;
-            }
-            return if locale_is_utf8(raw) {
-                StrIndexing::Utf8Chars
-            } else {
-                StrIndexing::Bytes
-            };
-        }
-    }
-    StrIndexing::Utf8Chars
-}
-
-/// Pure predicate checking whether a locale string (e.g. `C`, `POSIX`, `en_US.UTF-8`) uses UTF-8.
-#[must_use]
-pub(crate) fn locale_is_utf8(raw: &[u8]) -> bool {
-    if raw.eq_ignore_ascii_case(b"C") || raw.eq_ignore_ascii_case(b"POSIX") {
-        return false;
-    }
-    raw.windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"UTF-8") || w.eq_ignore_ascii_case(b"UTF8"))
-        || raw.windows(4).any(|w| w.eq_ignore_ascii_case(b"UTF8"))
 }
 
 /// Evaluates `${var:offset[:length]}` (flagged with `Raw(":slice")` by the parser).

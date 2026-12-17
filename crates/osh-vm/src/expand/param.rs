@@ -724,14 +724,7 @@ fn try_expand_fallback_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !take_word {
         return Ok(None);
     }
-    let frag = expand_fallback_word_fragment(
-        ctx,
-        unit,
-        word_id,
-        in_double_quotes,
-        param.split_override,
-        param.glob_override,
-    )?;
+    let frag = expand_fallback_word_fragment(ctx, unit, param, word_id, in_double_quotes)?;
     Ok(Some(frag))
 }
 
