@@ -11,6 +11,28 @@ use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 
+/// Marks the active loop as having entered its body, restoring `last_body_status` for C-style
+/// `for ((;;))` loops whose condition evaluation must not overwrite `$?` between iterations.
+pub(super) fn mark_loop_body(
+    chunk: &crate::bytecode::BytecodeChunk,
+    frame: &mut crate::vm::CallFrame,
+    state: &mut osh_state::ShellState,
+) {
+    if let Some(lp) = frame.loop_stack.last_mut() {
+        let is_cfor = chunk.loop_meta.iter().any(|m| {
+            m.exit_pc == lp.break_pc
+                && matches!(
+                    chunk.unit.stmt(m.stmt_id),
+                    Some((osh_hir::Stmt::Loop(osh_hir::LoopStmt::CFor { .. }), _))
+                )
+        });
+        if is_cfor {
+            state.last_status = lp.last_body_status;
+        }
+        lp.ran_body = true;
+    }
+}
+
 pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,

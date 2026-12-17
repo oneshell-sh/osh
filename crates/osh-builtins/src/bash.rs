@@ -317,15 +317,41 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
+    // Validate that `in_fd` is open before modifying the destination array (matches Bash
+    // `mapfile -u 99 a` and `mapfile -n 0 -u 99 a`, which fail and leave `a` intact).
+    match world.dup_high_cloexec(in_fd, Fd::new(10).unwrap_or(Fd::STDERR)) {
+        Ok(probe) => {
+            let _ = world.close_fd(probe);
+        }
+        Err(e) => {
+            write_stderr(
+                world,
+                "mapfile",
+                &format!("{}: invalid file descriptor: {e}", in_fd.as_raw()),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+
     let sym = state.intern(target_name);
     let init_policy = state.policy.clone();
-    if origin.is_none() {
-        state.scopes.set_var(
-            sym,
-            Value::DenseArray(Vec::new()),
-            AssignScope::Array,
-            &init_policy,
-        )?;
+    let mut cleared = origin.is_some();
+    let clear_target = |state: &mut ShellState, cleared: &mut bool| -> Result<(), VmError> {
+        if !*cleared {
+            state.scopes.set_var(
+                sym,
+                Value::DenseArray(Vec::new()),
+                AssignScope::Array,
+                &init_policy,
+            )?;
+            *cleared = true;
+        }
+        Ok(())
+    };
+
+    if max_lines == Some(0) {
+        clear_target(state, &mut cleared)?;
+        return Ok(ExitStatus::SUCCESS);
     }
 
     let start_idx = origin.unwrap_or(0);
@@ -341,6 +367,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         }
         match world.read_fd(in_fd, &mut buf) {
             Ok(0) => {
+                clear_target(state, &mut cleared)?;
                 if !line.is_empty() && skipped >= skip_lines {
                     deliver_mapfile_line(
                         state,
@@ -357,6 +384,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
                 break;
             }
             Ok(_) => {
+                clear_target(state, &mut cleared)?;
                 let b = buf[0];
                 if b == delim {
                     if !strip_delim {

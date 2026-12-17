@@ -91,7 +91,16 @@ pub trait EvalHost<W: OsWorld> {
 
     /// Ensures any deferred interactive `$HISTFILE` startup load has completed before
     /// a history-reading or history-writing builtin (`fc` / `history`) accesses history.
-    fn ensure_history_loaded(&mut self, _state: &mut ShellState, _world: &mut W) {}
+    ///
+    /// Returns `Some(path)` when startup reading for that tracked `$HISTFILE` path failed so
+    /// destructive writes (`fc -W`) refuse to truncate an unreadable file.
+    fn ensure_history_loaded(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+    ) -> Option<SmallBytes> {
+        None
+    }
 }
 
 /// Builtin command lookup and execution seam implemented by `osh-builtins`.

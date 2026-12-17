@@ -738,9 +738,13 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         Ok(ExitStatus::SUCCESS)
     }
 
-    fn ensure_history_loaded(&mut self, state: &mut ShellState, world: &mut W) {
-        if self.interactive_hist_enabled {
-            self.hist_tracker.ensure_started_for_scope(state, world);
-        }
+    fn ensure_history_loaded(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Option<SmallBytes> {
+        self.interactive_hist_enabled
+            .then(|| self.hist_tracker.ensure_started_for_scope(state, world))
+            .flatten()
     }
 }

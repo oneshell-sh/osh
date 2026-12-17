@@ -87,7 +87,7 @@ impl<'a> Analyzer<'a> {
                 || name.iter().all(u8::is_ascii_digit)
                 || matches!(
                     name,
-                    b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"_" | b"sysparams"
+                    b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"_" | b"sysparams" | b"FUNCNEST"
                 )
                 || name.starts_with(b"$+")
         })

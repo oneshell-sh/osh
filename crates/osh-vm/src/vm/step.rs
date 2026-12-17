@@ -295,10 +295,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::LoopMarkBody => {
-                let frame = frames.last_mut().expect("active frame");
-                if let Some(lp) = frame.loop_stack.last_mut() {
-                    lp.ran_body = true;
-                }
+                nullcmd::mark_loop_body(chunk, frames.last_mut().expect("active frame"), state);
                 Ok(ControlFlow::Normal)
             }
             Op::LoopBackedge { loop_id, target_pc } => {

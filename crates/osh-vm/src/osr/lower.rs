@@ -286,7 +286,13 @@ pub(super) fn build_osr_mir(
         ctx.b.jump(preheader_bb, vec![stepped]);
 
         ctx.b.switch_to_block(preheader_bb);
-        ctx.b.jump(body_bb, header_state.to_args(false));
+        if matches!(plan.kind, OsrLoopKind::While(_)) {
+            let mut body_entry = header_state.clone();
+            body_entry.status = zero_const;
+            ctx.b.jump(body_bb, body_entry.to_args(false));
+        } else {
+            ctx.b.jump(body_bb, header_state.to_args(false));
+        }
 
         counted_chunk_end = Some((cl.iv, chunk_end));
         bstate
@@ -313,7 +319,7 @@ pub(super) fn build_osr_mir(
         let hdr_exit_rem = ih_exit_bb.is_some();
         match &plan.kind {
             OsrLoopKind::While(cond) => {
-                let (flag, after_cond) = ctx.lower_cond(cond, active_state)?;
+                let (flag, mut after_cond) = ctx.lower_cond(cond, active_state)?;
                 ctx.b.branch(
                     flag,
                     body_bb,
@@ -321,10 +327,11 @@ pub(super) fn build_osr_mir(
                     hdr_exit,
                     after_cond.to_args(hdr_exit_rem),
                 );
+                after_cond.status = zero_const;
                 after_cond
             }
             OsrLoopKind::Until(cond) => {
-                let (flag, after_cond) = ctx.lower_cond(cond, active_state)?;
+                let (flag, mut after_cond) = ctx.lower_cond(cond, active_state)?;
                 let keep_going = ctx.b.bool_not(flag, span);
                 ctx.b.branch(
                     keep_going,
@@ -333,6 +340,7 @@ pub(super) fn build_osr_mir(
                     hdr_exit,
                     after_cond.to_args(hdr_exit_rem),
                 );
+                after_cond.status = one_const;
                 after_cond
             }
             OsrLoopKind::CFor { cond, .. } => {
@@ -412,13 +420,20 @@ pub(super) fn build_osr_mir(
 
     if let Some((iv, chunk_end)) = counted_chunk_end {
         let stay_inner = ctx.b.icmp(CmpOp::Lt, post_latch.ints[iv], chunk_end, span);
-        let args = post_latch.to_args(false);
+        let exit_args = post_latch.to_args(false);
+        let body_args = if matches!(plan.kind, OsrLoopKind::While(_)) {
+            let mut body_post = post_latch.clone();
+            body_post.status = zero_const;
+            body_post.to_args(false)
+        } else {
+            exit_args.clone()
+        };
         ctx.b.branch(
             stay_inner,
             body_bb,
-            args.clone(),
+            body_args,
             mark_ran_bb.expect("mark_ran_bb"),
-            args,
+            exit_args,
         );
     } else if let Some(ih) = inner_header {
         let next_rem = ctx

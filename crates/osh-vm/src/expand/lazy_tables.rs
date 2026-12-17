@@ -139,26 +139,27 @@ pub(super) fn format_widget_kind(kind: &WidgetKind) -> SmallBytes {
 pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     source_only: bool,
-) -> ParamVal {
-    let mut pairs: Vec<(SmallBytes, SmallBytes)> = ctx
-        .state
-        .functions
-        .iter()
-        .filter_map(|(&k, entry)| {
-            let kname = ctx.state.interner.try_resolve(k)?;
-            let val = if source_only {
-                entry.source_file.clone().unwrap_or_default()
-            } else {
-                SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                    entry.hir(),
-                    entry.root,
-                    &ctx.state.interner,
-                    b"\t",
-                ))
-            };
-            Some((SmallBytes::from_slice(kname), val))
-        })
-        .collect();
+) -> Result<ParamVal, crate::error::VmError> {
+    let mut pairs: Vec<(SmallBytes, SmallBytes)> = Vec::with_capacity(ctx.state.functions.len());
+    for (&k, entry) in ctx.state.functions.iter() {
+        let Some(kname) = ctx.state.interner.try_resolve(k) else {
+            continue;
+        };
+        let val = if source_only {
+            entry.source_file.clone().unwrap_or_default()
+        } else {
+            let hir = entry.try_hir().map_err(|e| {
+                crate::error::VmError::Runtime(format!("corrupt lazy function bytecode: {e}"))
+            })?;
+            SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
+                hir,
+                entry.root,
+                &ctx.state.interner,
+                b"\t",
+            ))
+        };
+        pairs.push((SmallBytes::from_slice(kname), val));
+    }
     for (&k, spec) in ctx.state.autoloads.iter() {
         if !ctx.state.functions.contains(k)
             && let Some(kname) = ctx.state.interner.try_resolve(k)
@@ -171,7 +172,7 @@ pub(super) fn build_functions_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
             pairs.push((SmallBytes::from_slice(kname), val));
         }
     }
-    sorted_assoc(pairs)
+    Ok(sorted_assoc(pairs))
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

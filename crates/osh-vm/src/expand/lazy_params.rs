@@ -76,7 +76,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             b"parameters" => k == b"parameters" || eval_lazy_exists(ctx, k, None),
             _ => !matches!(
                 lookup_lazy_assoc_entry(ctx, name, k),
-                None | Some(ParamVal::Unset)
+                Ok(None | Some(ParamVal::Unset)) | Err(_)
             ),
         },
         LazyKind::Array => {
@@ -319,7 +319,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ResolvedTarget::plain(ParamVal::Unset, Some(sym)));
     }
 
-    let val = resolve_lazy_value(ctx, name_bytes);
+    let val = resolve_lazy_value(ctx, name_bytes)?;
     let type_meta = need_meta
         .then(|| lazy_special_type_meta(ctx.state, name_bytes))
         .flatten();
@@ -333,8 +333,8 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     name_bytes: &[u8],
-) -> ParamVal {
-    match name_bytes {
+) -> Result<ParamVal, VmError> {
+    Ok(match name_bytes {
         b"0" => ParamVal::Scalar(resolve_arg0(ctx)),
         b"OPTIND" => ParamVal::Scalar(SmallBytes::from("1")),
         b"ZSH_VERSION" => ParamVal::Scalar(SmallBytes::from("5.9.2")),
@@ -408,8 +408,8 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .map(|(n, on)| (n, SmallBytes::from(if on { "on" } else { "off" })))
                 .collect(),
         ),
-        b"functions" => build_functions_assoc(ctx, false),
-        b"functions_source" => build_functions_assoc(ctx, true),
+        b"functions" => build_functions_assoc(ctx, false)?,
+        b"functions_source" => build_functions_assoc(ctx, true)?,
         b"funcstack" => build_funcstack(ctx),
         b"functrace" => build_functrace(ctx, TraceMode::Call),
         b"funcfiletrace" => build_functrace(ctx, TraceMode::File),
@@ -461,7 +461,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
             ))
         })),
         _ => ParamVal::Unset,
-    }
+    })
 }
 
 /// Fast-path O(1) single-key lookup for lazy Zsh special associative tables.
@@ -539,14 +539,14 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         | Subscript::Slice { raw_key: None, .. }
         | Subscript::Fish(_) => return Ok(None),
     };
-    Ok(lookup_lazy_assoc_entry(ctx, &name, key.as_bytes()))
+    lookup_lazy_assoc_entry(ctx, &name, key.as_bytes())
 }
 
 fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     table: &[u8],
     k: &[u8],
-) -> Option<ParamVal> {
+) -> Result<Option<ParamVal>, VmError> {
     let val = match table {
         b"commands" => ctx.resolve_command_path(k).map_or(ParamVal::Unset, |p| {
             ParamVal::Scalar(SmallBytes::from_slice(p.as_bytes()))
@@ -570,32 +570,34 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"functions" | b"functions_source" => {
             let src_only = table == b"functions_source";
-            ctx.state
-                .interner
-                .lookup(k)
-                .and_then(|s| {
-                    if let Some(e) = ctx.state.functions.get(s) {
-                        Some(if src_only {
-                            e.source_file.clone().unwrap_or_default()
-                        } else {
-                            SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
-                                e.hir(),
-                                e.root,
-                                &ctx.state.interner,
-                                b"\t",
-                            ))
-                        })
+            let resolved = if let Some(s) = ctx.state.interner.lookup(k) {
+                if let Some(e) = ctx.state.functions.get(s) {
+                    Some(if src_only {
+                        e.source_file.clone().unwrap_or_default()
                     } else {
-                        ctx.state.autoloads.get(s).map(|sp| {
-                            if src_only {
-                                sp.explicit_path.clone().unwrap_or_default()
-                            } else {
-                                format_autoload_body(sp)
-                            }
-                        })
-                    }
-                })
-                .map_or(ParamVal::Unset, ParamVal::Scalar)
+                        let hir = e.try_hir().map_err(|err| {
+                            VmError::Runtime(format!("corrupt lazy function bytecode: {err}"))
+                        })?;
+                        SmallBytes::from(osh_hir::zsh_text::format_zsh_func_body(
+                            hir,
+                            e.root,
+                            &ctx.state.interner,
+                            b"\t",
+                        ))
+                    })
+                } else {
+                    ctx.state.autoloads.get(s).map(|sp| {
+                        if src_only {
+                            sp.explicit_path.clone().unwrap_or_default()
+                        } else {
+                            format_autoload_body(sp)
+                        }
+                    })
+                }
+            } else {
+                None
+            };
+            resolved.map_or(ParamVal::Unset, ParamVal::Scalar)
         }
         b"aliases" | b"galiases" | b"saliases" => ctx
             .state
@@ -632,7 +634,7 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone())),
         b"parameters" => resolve_single_parameter_type(ctx, k),
         b"langinfo" => lookup_langinfo_entry(ctx, k).map_or(ParamVal::Unset, ParamVal::Scalar),
-        _ => return None,
+        _ => return Ok(None),
     };
-    Some(val)
+    Ok(Some(val))
 }

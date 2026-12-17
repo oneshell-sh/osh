@@ -37,7 +37,7 @@ fn run_fc<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    host.ensure_history_loaded(state, world);
+    let failed_hist_path = host.ensure_history_loaded(state, world);
     let mut list_mode = default_list;
     let mut no_numbers = false;
     let mut reverse = false;
@@ -89,6 +89,12 @@ fn run_fc<W: OsWorld>(
     }
     if write_file || append_file {
         let path = resolve_histfile(rest.first(), state);
+        if write_file
+            && failed_hist_path.as_ref().map(SmallBytes::as_bytes) == Some(path.as_bytes())
+        {
+            write_stderr(world, "fc", "refusing to overwrite unreadable history file");
+            return Ok(ExitStatus::FAILURE);
+        }
         return save_history_file(path.as_bytes(), append_file, state, world);
     }
 

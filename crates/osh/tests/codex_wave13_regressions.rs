@@ -1,0 +1,276 @@
+#[allow(dead_code, reason = "shared test harness helpers")]
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use std::sync::Arc;
+
+use osh::ShellSession;
+use osh_core::{DialectId, ExitStatus, SmallBytes, SourceId, Span, Symbol};
+use osh_hir::{
+    HirUnit, LazyHirArchive, ListOp, Stmt, StmtId, SymbolRemapper, encode_hir_unit_aligned,
+};
+use osh_sys::{MockWorld, UnixWorld};
+
+const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
+const BASH_BIN: &str = "/usr/bin/bash";
+
+fn run_bash(script: &str) -> (Vec<u8>, i32) {
+    let out = Command::new(BASH_BIN)
+        .args(["--norc", "--noprofile", "-c", script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run /usr/bin/bash");
+    (out.stdout, out.status.code().unwrap_or(-1))
+}
+
+fn run_osh_bash(script: &str) -> (Vec<u8>, i32) {
+    let out = Command::new(OSH_BIN)
+        .args(["--dialect", "bash", "-c", script])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run osh --dialect bash");
+    (out.stdout, out.status.code().unwrap_or(-1))
+}
+
+#[test]
+fn finding1_write_only_histfile_not_truncated_by_first_precmd_fc_write() {
+    let dir = std::env::temp_dir().join(format!("osh-w13-hist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let hist_path = dir.join("histfile");
+    let seed = b"echo keep_me_1\necho keep_me_2\n";
+    std::fs::write(&hist_path, seed).expect("seed histfile");
+    // Write-only (0200): O_RDONLY fails with EACCES, while O_WRONLY|O_TRUNC would succeed and
+    // erase the file if `fc -W` ignored `startup_read_failed`.
+    std::fs::set_permissions(&hist_path, std::fs::Permissions::from_mode(0o200))
+        .expect("chmod 0200");
+
+    let mut sess = ShellSession::new_fast(UnixWorld::new(), DialectId::Zsh, true);
+    let setup = format!(
+        "HISTFILE='{}'\nHISTSIZE=100\nSAVEHIST=0\nprecmd() {{\n  if (( ! _did )); then\n    _did=1\n    fc -W\n    FC_RC=$?\n  fi\n}}\n",
+        hist_path.display()
+    );
+    assert_eq!(sess.eval_source(setup.as_bytes()), ExitStatus::SUCCESS);
+
+    // Run the interactive ZLE loop with non-TTY EOF stdin: precmd runs before prompt #1 read_line
+    // returns EOF, exercising the exact first-prompt `fc -W` path on a real UnixWorld.
+    let _ = sess.run_interactive_zle();
+
+    let fc_rc_sym = sess.state.intern_str("FC_RC");
+    let fc_rc = sess
+        .state
+        .scopes
+        .get(fc_rc_sym, sess.state.policy.scope_mode)
+        .and_then(|s| s.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b' '));
+    assert_eq!(
+        fc_rc.as_ref().map(SmallBytes::as_bytes),
+        Some(b"1".as_slice()),
+        "fc -W must fail instead of truncating an unreadable HISTFILE"
+    );
+
+    // Restore read permission and confirm every original byte survived untouched.
+    std::fs::set_permissions(&hist_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+    let after = std::fs::read(&hist_path).expect("read histfile back");
+    assert_eq!(
+        after.as_slice(),
+        seed,
+        "write-only HISTFILE must not be truncated by first-prompt precmd fc -W"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finding2_in_loop_funcnest_mutation_blocks_bypass_of_inlined_calls() {
+    let script = concat!(
+        "f() { (( acc += 1 )); }\n",
+        "integer i=0 acc=0\n",
+        "FUNCNEST=5\n",
+        "while (( i < 200 )); do\n",
+        "  if (( i == 40 )); then FUNCNEST=0; fi\n",
+        "  f\n",
+        "  (( i += 1 ))\n",
+        "done\n",
+        "print -r -- \"acc=$acc\"\n",
+    );
+    let (_, z_err, _) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
+    let (o_out, o_err, o_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
+    let (nojit_out, nojit_err, nojit_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+
+    assert_eq!(o_out, b"acc=40\n", "f must not execute once FUNCNEST=0");
+    assert_eq!(o_out, nojit_out, "JIT must match --no-jit stdout");
+    assert_eq!(o_rc, nojit_rc, "JIT must match --no-jit rc");
+    assert!(
+        String::from_utf8_lossy(&o_err).contains("maximum nested function level reached")
+            && String::from_utf8_lossy(&nojit_err)
+                .contains("maximum nested function level reached")
+            && String::from_utf8_lossy(&z_err).contains("maximum nested function level reached"),
+        "all runs must hit FUNCNEST limit: osh={o_err:?} nojit={nojit_err:?} zsh={z_err:?}"
+    );
+}
+
+#[test]
+fn finding3_loop_backedge_does_not_leak_previous_body_status_into_inlined_bare_return() {
+    let while_script = concat!(
+        "f() { return; }\n",
+        "g() { return 7; }\n",
+        "integer i=0 hits=0\n",
+        "while (( i < 200 )); do\n",
+        "  f || (( hits += 1 ))\n",
+        "  (( i += 1 ))\n",
+        "  g\n",
+        "done\n",
+        "print -r -- \"$hits|$?\"\n",
+    );
+    let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+    assert_eq!(
+        sess.eval_source(while_script.as_bytes()),
+        ExitStatus::SUCCESS
+    );
+    assert!(
+        sess.osr_compiled_count() >= 1,
+        "expected native OSR compilation for while loop with inlined bare return"
+    );
+    assert_eq!(sess.world.stdout_bytes(), b"0|7\n");
+
+    let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", while_script]);
+    let (o_out, _, o_rc) = common::run_cmd(OSH_BIN, &["-fc", while_script]);
+    let (n_out, _, n_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", while_script]);
+    assert_eq!((o_out, o_rc), (z_out, z_rc));
+    assert_eq!(n_out, b"0|7\n");
+    assert_eq!(n_rc, 0);
+
+    // Also verify `until` (body entry sees status 1 from failed condition) and `for ((;;))`
+    // (body entry sees previous body status 7 after iter 1) match Zsh 5.9.2 with JIT on & off.
+    let until_cfor_script = concat!(
+        "f() { return; }\n",
+        "g() { return 7; }\n",
+        "integer i=0 uhits=0\n",
+        "until (( i >= 60 )); do\n",
+        "  f || (( uhits += 1 ))\n",
+        "  (( i += 1 ))\n",
+        "  g\n",
+        "done\n",
+        "print -r -- \"until:$uhits|$?\"\n",
+        "integer chits=0\n",
+        "for (( j=0; j<60; j++ )); do\n",
+        "  f || (( chits += 1 ))\n",
+        "  g\n",
+        "done\n",
+        "print -r -- \"cfor:$chits|$?\"\n",
+    );
+    let (z_out2, _, z_rc2) = common::run_cmd(common::ZSH_BIN, &["-fc", until_cfor_script]);
+    let (o_out2, _, o_rc2) = common::run_cmd(OSH_BIN, &["-fc", until_cfor_script]);
+    let (n_out2, _, n_rc2) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", until_cfor_script]);
+    assert_eq!((o_out2, o_rc2), (z_out2.clone(), z_rc2));
+    assert_eq!((n_out2, n_rc2), (z_out2, z_rc2));
+}
+
+#[test]
+fn finding4_functions_assoc_expansion_propagates_deferred_lazy_hir_verify_error() {
+    let mut sess = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+
+    // Build a HirUnit that passes rkyv::access + root/dialect header validation, but fails
+    // deferred `verify_hir()` because its root statement references an out-of-bounds `StmtId(99)`.
+    let mut bad_unit = HirUnit::new(DialectId::Zsh);
+    let sp = Span::new(SourceId(0), 0, 0);
+    let root = bad_unit.alloc_stmt(
+        Stmt::List {
+            first: StmtId(0),
+            op: ListOp::Seq,
+            second: StmtId(99),
+        },
+        sp,
+    );
+    bad_unit.set_root(root);
+
+    let (aligned, _has_source) = encode_hir_unit_aligned(&bad_unit, &mut SymbolRemapper::new());
+    let len = aligned.len();
+    let sym_map: Arc<[Symbol]> = Arc::from(Vec::<Symbol>::new());
+    let archive = LazyHirArchive::new(
+        Arc::new(aligned),
+        0,
+        len,
+        SourceId(0),
+        DialectId::Zsh,
+        [root],
+        sym_map,
+        None,
+    )
+    .expect("construct aligned lazy archive");
+    assert!(
+        archive.validate_archived_header().is_ok(),
+        "header validation succeeds before deferred verify_hir()"
+    );
+    assert!(
+        archive.try_get().is_err(),
+        "deferred try_get() must fail verify_hir() on OOB StmtId(99)"
+    );
+
+    let bad_sym = sess.state.intern_str("bad_lazy_fn");
+    Arc::make_mut(&mut sess.state.functions).define_lazy(
+        bad_sym,
+        DialectId::Zsh,
+        Arc::new(archive),
+        root,
+        None,
+        sp,
+        None,
+        0,
+        false,
+        false,
+        None,
+    );
+
+    // Enable `zsh/parameter` (`functions` special associative array).
+    assert_eq!(
+        sess.eval_source(b"zmodload zsh/parameter\n"),
+        ExitStatus::SUCCESS
+    );
+
+    // Keyed `$functions[bad_lazy_fn]` must fail instead of returning an empty body.
+    let rc_key = sess.eval_source(b"print -r -- \"VAL=${functions[bad_lazy_fn]}\"\n");
+    assert_ne!(
+        rc_key,
+        ExitStatus::SUCCESS,
+        "keyed $functions[bad_lazy_fn] must propagate lazy verify error"
+    );
+    assert!(
+        String::from_utf8_lossy(sess.world.stderr_bytes())
+            .contains("corrupt lazy function bytecode"),
+        "stderr should report corrupt lazy function bytecode, got {:?}",
+        String::from_utf8_lossy(sess.world.stderr_bytes())
+    );
+
+    // Whole-table `${(kv)functions}` must also propagate the error.
+    let rc_all = sess.eval_source(b"print -r -- \"${(kv)functions}\"\n");
+    assert_ne!(
+        rc_all,
+        ExitStatus::SUCCESS,
+        "whole-table $functions expansion must propagate lazy verify error"
+    );
+}
+
+#[test]
+fn finding5_mapfile_and_readarray_preserve_target_on_invalid_fd() {
+    let cases = [
+        "a=(old1 old2); mapfile -u 99 a 2>/dev/null; echo \"rc=$? a=${a[*]}\"",
+        "a=(old1 old2); readarray -u 99 a 2>/dev/null; echo \"rc=$? a=${a[*]}\"",
+        "a=(old1 old2); mapfile -n 0 -u 99 a 2>/dev/null; echo \"rc=$? a=${a[*]}\"",
+        "a=(old1 old2); mapfile a </dev/null; echo \"rc=$? len=${#a[@]}\"",
+        "a=(old1 old2); mapfile -n 0 a </dev/null; echo \"rc=$? len=${#a[@]}\"",
+    ];
+    for script in cases {
+        let (b_out, b_rc) = run_bash(script);
+        let (o_out, o_rc) = run_osh_bash(script);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (b_out.clone(), b_rc),
+            "mismatch for `{script}`:\n  osh=({o_rc}, {:?})\n  bash=({b_rc}, {:?})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&b_out),
+        );
+    }
+}

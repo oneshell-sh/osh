@@ -54,22 +54,34 @@ impl HistFileTracker {
     ///
     /// Inside logical subshells (`MockWorld`, where `SessionHost` is shared with the parent),
     /// loads into a cloned tracker so the parent session still performs its own startup load.
+    ///
+    /// Returns `Some(path)` when startup reading for that tracked `$HISTFILE` path failed and
+    /// has not subsequently succeeded, so explicit `fc -W` refuses to truncate an unreadable file.
     pub(crate) fn ensure_started_for_scope<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
         world: &mut W,
-    ) {
-        if self.started {
-            return;
-        }
+    ) -> Option<SmallBytes> {
         if state.subshell_depth > 0 && !world.spawn_validates_program() {
-            if state.history.last_id() == 0 {
+            if !self.started && state.history.last_id() == 0 {
                 let mut sub_tracker = self.clone();
                 sub_tracker.on_startup(state, world);
+                return sub_tracker.failed_startup_path();
             }
-            return;
+            return self.failed_startup_path();
         }
-        self.on_startup(state, world);
+        if !self.started || (self.startup_read_failed && state.history.last_id() == 0) {
+            self.on_startup(state, world);
+        }
+        self.failed_startup_path()
+    }
+
+    fn failed_startup_path(&self) -> Option<SmallBytes> {
+        if self.startup_read_failed {
+            self.tracked_path.clone()
+        } else {
+            None
+        }
     }
 
     /// Applies `$HISTSIZE` and loads existing `$HISTFILE` entries once at startup.

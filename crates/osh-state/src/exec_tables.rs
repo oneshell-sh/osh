@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use osh_core::{DialectId, ExitStatus, JobId, Pgid, Pid, Signal, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
@@ -225,14 +225,6 @@ impl FuncBody {
     }
 
     #[inline]
-    fn hir(&self) -> &Arc<HirUnit> {
-        static EMPTY_FALLBACK: OnceLock<Arc<HirUnit>> = OnceLock::new();
-        self.try_hir().unwrap_or_else(|_| {
-            EMPTY_FALLBACK.get_or_init(|| Arc::new(HirUnit::new(DialectId::Zsh)))
-        })
-    }
-
-    #[inline]
     fn is_lazy_unloaded(&self) -> bool {
         matches!(self, Self::Lazy(archive) if !archive.is_loaded())
     }
@@ -328,13 +320,6 @@ impl FunctionEntry {
     #[inline]
     pub fn try_hir(&self) -> Result<&Arc<HirUnit>, CodecError> {
         self.body.try_hir()
-    }
-
-    /// Returns the materialized [`HirUnit`] for this function, lazily decoding it once on first use.
-    #[inline]
-    #[must_use]
-    pub fn hir(&self) -> &Arc<HirUnit> {
-        self.body.hir()
     }
 
     /// Returns `true` if this entry is backed by a not-yet-deserialized lazy `.oshbc` archive.
