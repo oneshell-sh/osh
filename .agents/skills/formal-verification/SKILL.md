@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `393af4725b809fd2c68c1898b08e875c701e175c` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 10+11: deferred `$HISTFILE`, `jobs.rs` extraction, Whole-Function Forge JIT).
+- `sync_commit`: `2f8174318f52e4e2bb5294a3947004231f3c56f6` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 12 Codex review fixes: deferred `$HISTFILE` + `fc` guard, `hot_opt_any`, exact inline status & arg side effects, lazy HIR validation, dialect-gated builtins).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
