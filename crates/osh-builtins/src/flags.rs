@@ -20,6 +20,7 @@ pub(crate) struct FlagParser<'a> {
     ci: usize,
     in_arg: bool,
     is_plus: bool,
+    stop_after_arg: bool,
     done: bool,
     cfg: FlagConfig,
 }
@@ -33,6 +34,7 @@ impl<'a> FlagParser<'a> {
             ci: 0,
             in_arg: false,
             is_plus: false,
+            stop_after_arg: false,
             done: false,
             cfg: FlagConfig {
                 single_dash_ends: false,
@@ -87,6 +89,16 @@ impl<'a> FlagParser<'a> {
         }
     }
 
+    /// Finishes parsing the current flag cluster, then stops parsing further option arguments.
+    #[inline]
+    pub(crate) fn stop_after_current_arg(&mut self) {
+        if self.in_arg {
+            self.stop_after_arg = true;
+        } else {
+            self.done = true;
+        }
+    }
+
     /// Yields the next `(is_plus, flag_byte)` option, advancing past `--` automatically.
     ///
     /// Invariant: `self.in_arg` is `true` iff unread characters remain in `self.args[self.idx]`.
@@ -101,6 +113,9 @@ impl<'a> FlagParser<'a> {
             if self.ci >= b.len() {
                 self.idx += 1;
                 self.in_arg = false;
+                if self.stop_after_arg {
+                    self.done = true;
+                }
             }
             return Some((self.is_plus, flag));
         }

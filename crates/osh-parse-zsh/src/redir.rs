@@ -9,7 +9,7 @@ use crate::word::unquote_heredoc_delimiter;
 
 impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn try_parse_redir(&mut self) -> Result<Option<RedirId>, Diagnostic> {
-        self.try_parse_redir_with_pos(false)
+        self.try_parse_redir_with_pos(true)
     }
 
     pub(crate) fn try_parse_redir_with_pos(
@@ -170,7 +170,10 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_trailing_redirs(&mut self) -> Result<SmallVec<[RedirId; 2]>, Diagnostic> {
         let mut redirs = SmallVec::new();
-        while let Some(r) = self.try_parse_redir()? {
+        while self.has_peeked() || self.lexer.starts_redir_ahead() {
+            let Some(r) = self.try_parse_redir()? else {
+                break;
+            };
             redirs.push(r);
         }
         Ok(redirs)

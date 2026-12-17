@@ -101,6 +101,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
     while let Some((_, c)) = fp.next_flag() {
         match c {
+            b'-' => fp.stop_after_current_arg(),
             b'r' | b'R' => raw = true,
             b'n' => no_newline = true,
             b'l' => per_line = true,

@@ -262,10 +262,6 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         self.next_token_with_alias(cmd_pos, true)
     }
 
-    pub(crate) fn next_token_no_alias(&mut self) -> Result<Token, Diagnostic> {
-        self.next_token_with_alias(false, false)
-    }
-
     fn next_token_with_alias(
         &mut self,
         cmd_pos: bool,
@@ -552,7 +548,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         matches!(self.peek_raw(), Some(b'<' | b'>' | b'=')) && self.peek_raw_n(1) == Some(b'(')
     }
 
-    fn starts_io_var_brace(&self) -> bool {
+    pub(super) fn starts_io_var_brace(&self) -> bool {
         if self.peek_raw() != Some(b'{') {
             return false;
         }

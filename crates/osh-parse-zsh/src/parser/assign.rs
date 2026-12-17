@@ -24,10 +24,12 @@ impl ZshParser<'_, '_, '_, '_> {
             return Ok(None);
         };
 
-        let rhs = if rhs_bytes.is_empty()
-            && self.peek(false)?.kind == TokenKind::LParen
-            && self.peek(false)?.span.start == span.end
-        {
+        let next_is_attached_lparen = if self.has_peeked() {
+            self.peek(false)?.kind == TokenKind::LParen && self.peek(false)?.span.start == span.end
+        } else {
+            self.lexer.peek_byte() == Some(b'(')
+        };
+        let rhs = if rhs_bytes.is_empty() && next_is_attached_lparen {
             let _lp = self.next_tok(false)?;
             let items = self.parse_array_items()?;
             AssignRhs::Array(items)
@@ -58,10 +60,12 @@ impl ZshParser<'_, '_, '_, '_> {
         let Some((lhs, append, rhs_bytes)) = split_assignment(raw.as_bytes()) else {
             return Ok(None);
         };
-        if !rhs_bytes.is_empty()
-            || self.peek(false)?.kind != TokenKind::LParen
-            || self.peek(false)?.span.start != span.end
-        {
+        let next_is_attached_lparen = if self.has_peeked() {
+            self.peek(false)?.kind == TokenKind::LParen && self.peek(false)?.span.start == span.end
+        } else {
+            self.lexer.peek_byte() == Some(b'(')
+        };
+        if !rhs_bytes.is_empty() || !next_is_attached_lparen {
             return Ok(None);
         }
         let Some(target) = self.parse_assign_target(lhs, span)? else {
@@ -157,7 +161,7 @@ impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
         let mut items = SmallVec::new();
         loop {
-            self.skip_newlines_raw()?;
+            self.skip_newlines()?;
             match self.peek(false)?.kind {
                 TokenKind::Semi => {
                     let _ = self.next_tok(false)?;
@@ -498,12 +502,114 @@ pub(crate) fn is_standalone_bang_end(tok: &crate::lexer::Token, brace_depth: usi
         )
 }
 
+pub(super) fn is_stray_closing_resword(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        b"then" | b"elif" | b"else" | b"fi" | b"do" | b"done" | b"esac" | b"}" | b"end"
+    )
+}
+
 impl ZshParser<'_, '_, '_, '_> {
+    /// Skips whitespace, comments, and newlines (draining pending heredocs) without lexing
+    /// the following non-newline token, so caller `LexMode` is never poisoned.
+    pub(crate) fn skip_newlines(&mut self) -> Result<(), Diagnostic> {
+        if self
+            .take_peeked_if(|t| t.kind == TokenKind::Newline)
+            .is_some()
+        {
+            self.drain_heredocs()?;
+        } else if self.has_peeked() {
+            return Ok(());
+        }
+        loop {
+            self.lexer.skip_ws_and_comments();
+            if self.lexer.peek_byte() == Some(b'\n') {
+                let _ = self.lexer.bump_byte();
+                self.drain_heredocs()?;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn skip_newlines_and_semis(&mut self) -> Result<(), Diagnostic> {
-        while matches!(self.peek(true)?.kind, TokenKind::Newline | TokenKind::Semi) {
-            let sep = self.next_tok(true)?;
+        if let Some(sep) =
+            self.take_peeked_if(|t| matches!(t.kind, TokenKind::Newline | TokenKind::Semi))
+        {
             if sep.kind == TokenKind::Newline {
                 self.drain_heredocs()?;
+            }
+        } else if self.has_peeked() {
+            return Ok(());
+        }
+        loop {
+            self.lexer.skip_ws_and_comments();
+            match self.lexer.peek_byte() {
+                Some(b'\n') => {
+                    let _ = self.lexer.bump_byte();
+                    self.drain_heredocs()?;
+                }
+                Some(b';') if !matches!(self.lexer.peek_byte_n(1), Some(b';' | b'&' | b'|')) => {
+                    let _ = self.lexer.bump_byte();
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn expect_keyword(&mut self, kw: &[u8]) -> Result<crate::lexer::Token, Diagnostic> {
+        self.skip_newlines()?;
+        let tok = self.next_tok(true)?;
+        if tok.is_keyword(kw) {
+            Ok(tok)
+        } else {
+            Err(Diagnostic::new(
+                tok.span,
+                format!("expected keyword '{}'", String::from_utf8_lossy(kw)),
+            ))
+        }
+    }
+
+    pub(crate) fn drain_heredocs(&mut self) -> Result<(), Diagnostic> {
+        while let Some(pending) = self.heredocs.pop_front() {
+            let mut body_buf = Vec::new();
+            while let Some((line, had_nl)) = self.lexer.read_heredoc_line_with_nl() {
+                let effective = if pending.strip_tabs {
+                    let i = line.iter().take_while(|&&b| b == b'\t').count();
+                    &line[i..]
+                } else {
+                    line
+                };
+                if effective == pending.delimiter.as_bytes() {
+                    break;
+                }
+                body_buf.extend_from_slice(effective);
+                if had_nl {
+                    body_buf.push(b'\n');
+                }
+            }
+            let span = self
+                .unit
+                .redir(pending.redir_id)
+                .map_or_else(|| self.lexer.current_span(), |r| r.1);
+            let body = if pending.quoted {
+                osh_hir::HereDocBody::Literal(SmallBytes::from(body_buf))
+            } else {
+                let word = {
+                    let mut ctx = self.word_ctx();
+                    crate::word::parse_heredoc_word(&body_buf, span, &mut ctx)?
+                };
+                let wid = self.unit.alloc_word(word, span);
+                osh_hir::HereDocBody::Expanded(wid)
+            };
+            if let Some((redir, _)) = self.unit.redirs.get_mut(pending.redir_id.index()) {
+                redir.kind = osh_hir::RedirKind::HereDoc {
+                    strip_tabs: pending.strip_tabs,
+                    delimiter: pending.delimiter.clone(),
+                    body,
+                };
             }
         }
         Ok(())

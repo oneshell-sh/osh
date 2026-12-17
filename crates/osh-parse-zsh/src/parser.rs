@@ -3,16 +3,24 @@ mod assign;
 use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, HereDocQueue, SourceCursor, SyntaxView};
 use osh_hir::{
-    AssignScope, Assignment, BlockScopeKind, FuncDefAttrs, HereDocBody, HirUnit, ListOp, RedirKind,
-    SimpleCmd, Stmt, StmtId, WordId,
+    AssignScope, Assignment, BlockScopeKind, FuncDefAttrs, HirUnit, ListOp, SimpleCmd, Stmt,
+    StmtId, WordId,
 };
 use smallvec::SmallVec;
 
 use crate::lexer::{Lexer, Token, TokenKind};
-use crate::word::{WordCtx, parse_heredoc_word, parse_word_expr};
+use crate::word::{WordCtx, parse_word_expr};
 use assign::{
-    decl_builtin_base_scope, is_decl_flag_arg, is_standalone_bang_end, update_decl_scope,
+    decl_builtin_base_scope, is_decl_flag_arg, is_standalone_bang_end, is_stray_closing_resword,
+    update_decl_scope,
 };
+
+/// Grammar-context mode under which a lookahead token was lexed.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LexMode {
+    CmdPos,
+    ArgPos,
+}
 
 /// Incremental recursive-descent Zsh parser lowering directly into [`HirUnit`].
 pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
@@ -23,7 +31,7 @@ pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
     pub(crate) brace_depth: usize,
     pub(crate) if_depth: usize,
     pub(crate) loop_depth: usize,
-    peeked: Option<Token>,
+    peeked: Option<(Token, LexMode)>,
 }
 
 impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
@@ -67,124 +75,63 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
     pub(crate) fn current_source_pos(&self) -> usize {
         self.peeked.as_ref().map_or_else(
             || self.lexer.current_span().start as usize,
-            |t| t.span.start as usize,
+            |(t, _)| t.span.start as usize,
         )
     }
 
     pub(crate) fn peek(&mut self, cmd_pos: bool) -> Result<&Token, Diagnostic> {
-        if self.peeked.is_none() {
+        let mode = if cmd_pos {
+            LexMode::CmdPos
+        } else {
+            LexMode::ArgPos
+        };
+        if let Some((tok, cached)) = &self.peeked {
+            debug_assert!(
+                !matches!(tok.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
+                    || tok.is_keyword(b"}")
+                    || *cached == mode,
+                "stale lookahead token lexed in {cached:?} consumed in {mode:?}: {tok:?}"
+            );
+        } else {
             self.lexer.brace_depth = self.brace_depth;
-            self.peeked = Some(self.lexer.next_token(cmd_pos)?);
+            self.peeked = Some((self.lexer.next_token(cmd_pos)?, mode));
         }
-        Ok(self.peeked.as_ref().expect("just filled"))
+        Ok(&self.peeked.as_ref().expect("just filled").0)
     }
 
     pub(crate) fn next_tok(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
-        if let Some(tok) = self.peeked.take() {
+        let mode = if cmd_pos {
+            LexMode::CmdPos
+        } else {
+            LexMode::ArgPos
+        };
+        if let Some((tok, cached)) = self.peeked.take() {
+            debug_assert!(
+                !matches!(tok.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
+                    || tok.is_keyword(b"}")
+                    || cached == mode,
+                "stale lookahead token lexed in {cached:?} consumed in {mode:?}: {tok:?}"
+            );
             return Ok(tok);
         }
         self.lexer.brace_depth = self.brace_depth;
         self.lexer.next_token(cmd_pos)
     }
 
-    pub(crate) fn next_tok_no_alias(&mut self) -> Result<Token, Diagnostic> {
-        if let Some(tok) = self.peeked.take() {
-            return Ok(tok);
-        }
-        self.lexer.brace_depth = self.brace_depth;
-        self.lexer.next_token_no_alias()
-    }
-
-    pub(crate) fn put_back(&mut self, tok: Token) {
-        self.peeked = Some(tok);
+    pub(crate) fn put_back(&mut self, tok: Token, mode: LexMode) {
+        self.peeked = Some((tok, mode));
     }
 
     pub(crate) fn has_peeked(&self) -> bool {
         self.peeked.is_some()
     }
 
-    pub(crate) fn skip_newlines(&mut self) -> Result<(), Diagnostic> {
-        while self.peek(true)?.kind == TokenKind::Newline {
-            let _nl = self.next_tok(true)?;
-            self.drain_heredocs()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn skip_newlines_raw(&mut self) -> Result<(), Diagnostic> {
-        if let Some(tok) = &self.peeked {
-            if tok.kind == TokenKind::Newline {
-                let _ = self.peeked.take();
-                self.drain_heredocs()?;
-            } else {
-                return Ok(());
-            }
-        }
-        loop {
-            self.lexer.skip_ws_and_comments();
-            if self.lexer.peek_byte() == Some(b'\n') {
-                let _ = self.lexer.bump_byte();
-                self.drain_heredocs()?;
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn expect_keyword(&mut self, kw: &[u8]) -> Result<Token, Diagnostic> {
-        self.skip_newlines()?;
-        let tok = self.next_tok(true)?;
-        if tok.is_keyword(kw) {
-            Ok(tok)
+    pub(crate) fn take_peeked_if(&mut self, pred: impl FnOnce(&Token) -> bool) -> Option<Token> {
+        if self.peeked.as_ref().is_some_and(|(t, _)| pred(t)) {
+            self.peeked.take().map(|(t, _)| t)
         } else {
-            Err(Diagnostic::new(
-                tok.span,
-                format!("expected keyword '{}'", String::from_utf8_lossy(kw)),
-            ))
+            None
         }
-    }
-
-    pub(crate) fn drain_heredocs(&mut self) -> Result<(), Diagnostic> {
-        while let Some(pending) = self.heredocs.pop_front() {
-            let mut body_buf = Vec::new();
-            while let Some((line, had_nl)) = self.lexer.read_heredoc_line_with_nl() {
-                let effective = if pending.strip_tabs {
-                    strip_leading_tabs(line)
-                } else {
-                    line
-                };
-                if effective == pending.delimiter.as_bytes() {
-                    break;
-                }
-                body_buf.extend_from_slice(effective);
-                if had_nl {
-                    body_buf.push(b'\n');
-                }
-            }
-            let span = self
-                .unit
-                .redir(pending.redir_id)
-                .map_or_else(|| self.lexer.current_span(), |r| r.1);
-            let body = if pending.quoted {
-                HereDocBody::Literal(SmallBytes::from(body_buf))
-            } else {
-                let word = {
-                    let mut ctx = self.word_ctx();
-                    parse_heredoc_word(&body_buf, span, &mut ctx)?
-                };
-                let wid = self.unit.alloc_word(word, span);
-                HereDocBody::Expanded(wid)
-            };
-            if let Some((redir, _)) = self.unit.redirs.get_mut(pending.redir_id.index()) {
-                redir.kind = RedirKind::HereDoc {
-                    strip_tabs: pending.strip_tabs,
-                    delimiter: pending.delimiter.clone(),
-                    body,
-                };
-            }
-        }
-        Ok(())
     }
 
     /// Parses one complete top-level command unit (a single physical line's list,
@@ -234,9 +181,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 prev_async = rhs_async;
                 continue;
             }
-            match self.peek(false)?.kind {
+            match self.peek(true)?.kind {
                 TokenKind::Semi => {
-                    let sep = self.next_tok(false)?;
+                    let sep = self.next_tok(true)?;
                     match self.peek(true)?.kind {
                         TokenKind::Newline => {
                             self.next_tok(true)?;
@@ -259,7 +206,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     }
                 }
                 TokenKind::Newline => {
-                    self.next_tok(false)?;
+                    self.next_tok(true)?;
                     self.drain_heredocs()?;
                     break;
                 }
@@ -268,7 +215,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     break;
                 }
                 _ => {
-                    let bad = self.next_tok(false)?;
+                    let bad = self.next_tok(true)?;
                     return Err(Diagnostic::new(bad.span, "unexpected token at command end"));
                 }
             }
@@ -320,9 +267,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                 prev_async = rhs_async;
                 continue;
             }
-            match self.peek(false)?.kind {
+            match self.peek(true)?.kind {
                 TokenKind::Semi | TokenKind::Newline => {
-                    let sep = self.next_tok(false)?;
+                    let sep = self.next_tok(true)?;
                     if sep.kind == TokenKind::Newline {
                         self.drain_heredocs()?;
                     }
@@ -355,9 +302,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
 
     fn parse_list_item(&mut self) -> Result<(StmtId, bool), Diagnostic> {
         let item = self.parse_and_or()?;
-        match self.peek(false)?.kind {
+        match self.peek(true)?.kind {
             TokenKind::Amp | TokenKind::AmpBang | TokenKind::AmpPipe => {
-                let sep = self.next_tok(false)?;
+                let sep = self.next_tok(true)?;
                 let op = if sep.kind == TokenKind::Amp {
                     ListOp::Async
                 } else {
@@ -387,12 +334,12 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
 
     pub(crate) fn finish_and_or_from(&mut self, mut lhs: StmtId) -> Result<StmtId, Diagnostic> {
         loop {
-            let op = match self.peek(false)?.kind {
+            let op = match self.peek(true)?.kind {
                 TokenKind::AndIf => ListOp::And,
                 TokenKind::OrIf => ListOp::Or,
                 _ => return Ok(lhs),
             };
-            let op_tok = self.next_tok(false)?;
+            let op_tok = self.next_tok(true)?;
             self.skip_newlines_and_semis()?;
             let rhs = self.parse_pipeline()?;
             let lhs_span = self.unit.stmt(lhs).map_or(op_tok.span, |(_, s)| *s);
@@ -450,12 +397,12 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         stages.push(first);
 
         loop {
-            let is_err = match self.peek(false)?.kind {
+            let is_err = match self.peek(true)?.kind {
                 TokenKind::Pipe => false,
                 TokenKind::PipeAmp => true,
                 _ => break,
             };
-            let _op = self.next_tok(false)?;
+            let _op = self.next_tok(true)?;
             self.skip_newlines_and_semis()?;
             pipe_stderr.push(is_err);
             stages.push(self.parse_command()?);
@@ -551,6 +498,19 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                             .view()
                             .aliases
                             .is_resword_disabled(raw.as_bytes());
+                        if assigns.is_empty()
+                            && redirs.is_empty()
+                            && !resword_disabled
+                            && is_stray_closing_resword(raw.as_bytes())
+                        {
+                            return Err(Diagnostic::new(
+                                tok.span,
+                                format!(
+                                    "parse error near `{}'",
+                                    String::from_utf8_lossy(raw.as_bytes())
+                                ),
+                            ));
+                        }
                         decl_scope = if resword_disabled {
                             None
                         } else {
@@ -641,7 +601,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     let body = self.parse_command()?;
                     let body_end = self.peeked.as_ref().map_or_else(
                         || self.lexer.current_span().start as usize,
-                        |t| t.span.start as usize,
+                        |(t, _)| t.span.start as usize,
                     );
                     let source_text = self
                         .lexer
@@ -729,8 +689,4 @@ pub(crate) fn parse_nested_stmt(
     let stmt = parser.parse_compound_list(|t| t.kind == TokenKind::Eof)?;
     parser.drain_heredocs()?;
     Ok(stmt)
-}
-
-fn strip_leading_tabs(line: &[u8]) -> &[u8] {
-    &line[line.iter().take_while(|&&b| b == b'\t').count()..]
 }

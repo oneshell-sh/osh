@@ -580,3 +580,64 @@ fn gap_zsh_langinfo_module() {
         ),
     );
 }
+
+#[test]
+fn grammar_lexmode_reswords_and_modifiers_parity() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "lexmode_for_var_no_normal_alias",
+            "alias v='other'; eval 'for v in 1 2; do print -n $v; done; print'",
+        ),
+        (
+            "lexmode_for_var_global_alias",
+            "alias -g V='x'; eval 'for V in 1 2; do print -n $x; done; print'",
+        ),
+        (
+            "lexmode_for_paren_multiline_alias_and_brace",
+            "alias x='a b'; eval $'for i (\\nx\\n{1..3}\\n); do print -n \"$i,\"; done; print'",
+        ),
+        (
+            "lexmode_case_in_no_normal_alias",
+            "alias in='BAD'; eval $'case a\\nin a) print ok;; esac'",
+        ),
+        (
+            "lexmode_case_pat_global_alias",
+            "alias -g G='a|b'; eval $'case b in\\nG) print ok;;\\nesac'",
+        ),
+        (
+            "lexmode_prefix_assign_expands_cmd_alias",
+            "alias hi='print ok'; eval 'IFS= hi'",
+        ),
+        (
+            "lexmode_short_loop_expands_body_alias",
+            "alias hi='print -n x'; eval 'i=0; while (( ++i <= 3 )) hi; print'",
+        ),
+        (
+            "lexmode_anon_func_arg_no_normal_alias",
+            "alias arg1='BAD'; eval '() { print -r -- $1; } arg1'",
+        ),
+        (
+            "lexmode_function_kw_normal_vs_global_alias",
+            "alias fn='BAD'; alias -g gfn='REN'; eval 'function fn { print a; }; function gfn { print b; }; \\fn; REN'",
+        ),
+        (
+            "stray_closing_reswords_parse_error",
+            "for kw in fi done do then else esac '}' end; do eval \"$kw\" 2>/dev/null; print -n \"$kw:$? \"; done; print",
+        ),
+        (
+            "unbraced_and_braced_prefix_modifiers",
+            r#"x="/a/b/c.txt"; y="foo bar"; z="foo:bar"; print -r -- "${x:fh}" "$x:fh" "${x:F:1:h}" "$x:F:1:h" "${y:wu}" "$y:wu" "${z:W:,:u}" "$z:W:,:u" "$x:f" "$x:F" "$x:w" "$x:W" "$x:p""#,
+        ),
+        (
+            "braced_incomplete_prefix_modifiers_reject",
+            r#"x="/a/b/c"; for m in f F w W p f:h w:u; do eval "print -r -- \${x:$m}" 2>/dev/null; print -n "$m:$? "; done; print"#,
+        ),
+        (
+            "print_dash_termination_and_typeset_plus_f_mixed",
+            r#"fn() { :; }; print --- a; print ---- b; print -r-n c; print; print '---rL---' 2>/dev/null; print "p:$?"; typeset +f fn missing_fn; print "t:$?""#,
+        ),
+    ];
+    for &(name, script) in cases {
+        assert_single_parity(name, script);
+    }
+}

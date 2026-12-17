@@ -72,6 +72,18 @@ fn scan_flag_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u
     })
 }
 
+fn read_flag_arg_checked(raw: &[u8], pos: &mut usize) -> Option<SmallBytes> {
+    let &open = raw.get(*pos)?;
+    *pos += 1;
+    let close = matching_delim(open);
+    let slice = scan_escaped_until(raw, pos, close);
+    if raw.get(*pos) != Some(&close) {
+        return None;
+    }
+    *pos += 1;
+    Some(SmallBytes::from_slice(slice))
+}
+
 fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
     let Some(&open) = raw.get(*pos) else {
         return SmallBytes::empty();
@@ -391,14 +403,32 @@ pub(crate) fn parse_modifiers(
 pub(crate) fn parse_unbraced_modifiers(
     raw: &[u8],
     mut pos: usize,
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
     out: &mut SmallVec<[ZshModifier; 2]>,
 ) -> Result<usize, Diagnostic> {
-    while raw.get(pos) == Some(&b':') && is_history_modifier_start(&raw[pos..]) {
+    let bound = if in_double {
+        let mut k = pos;
+        while k < raw.len() {
+            if raw[k] == b'\\' && k + 1 < raw.len() {
+                k += 2;
+                continue;
+            }
+            if raw[k] == b'"' {
+                break;
+            }
+            k += 1;
+        }
+        k
+    } else {
+        raw.len()
+    };
+    let slice = &raw[..bound];
+    while slice.get(pos) == Some(&b':') && is_history_modifier_start(&slice[pos..]) {
         let saved = pos;
         pos += 1;
-        match parse_single_modifier(raw, &mut pos, false, span, ctx) {
+        match parse_single_modifier(slice, &mut pos, false, span, ctx) {
             Ok(Some(m)) => out.push(m),
             Ok(None) => {}
             Err(_) => {
@@ -457,7 +487,14 @@ fn parse_single_modifier(
         b'Q' => Ok(Some(ZshModifier::Unquote)),
         b'c' | b'&' => Ok(None),
         b'w' | b'W' => {
-            let sep = (m == b'W' && *i < rest.len()).then(|| read_flag_arg(rest, i));
+            let sep = if m == b'W' {
+                let Some(s) = read_flag_arg_checked(rest, i) else {
+                    return Err(Diagnostic::new(span, "unrecognized modifier `W'"));
+                };
+                Some(s)
+            } else {
+                None
+            };
             if *i < rest.len() && rest[*i] != b':' {
                 let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
                 Ok(inner.map(|im| ZshModifier::WordApply {
@@ -465,17 +502,26 @@ fn parse_single_modifier(
                     inner: Box::new(im),
                 }))
             } else {
-                Ok(None)
+                Err(Diagnostic::new(
+                    span,
+                    format!("unrecognized modifier `{}'", m as char),
+                ))
             }
         }
         b'f' | b'F' => {
-            let max = (m == b'F').then(|| {
-                let arg = read_flag_arg(rest, i);
-                std::str::from_utf8(arg.as_bytes())
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0)
-            });
+            let max = if m == b'F' {
+                let Some(arg) = read_flag_arg_checked(rest, i) else {
+                    return Err(Diagnostic::new(span, "unrecognized modifier `F'"));
+                };
+                Some(
+                    std::str::from_utf8(arg.as_bytes())
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0),
+                )
+            } else {
+                None
+            };
             if *i < rest.len() && rest[*i] != b':' {
                 let inner = parse_single_modifier(rest, i, allow_count, span, ctx)?;
                 Ok(inner.map(|m| ZshModifier::Repeat {
@@ -483,7 +529,10 @@ fn parse_single_modifier(
                     inner: Box::new(m),
                 }))
             } else {
-                Ok(None)
+                Err(Diagnostic::new(
+                    span,
+                    format!("unrecognized modifier `{}'", m as char),
+                ))
             }
         }
         b'g' | b'G' if rest.get(*i) == Some(&b's') => {

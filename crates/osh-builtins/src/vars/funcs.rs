@@ -17,6 +17,7 @@ pub(super) fn list_functions<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut list: Vec<&[u8]> = Vec::new();
+    let mut any_missing = false;
     if names.is_empty() || pattern_mode {
         let mut all_names: Vec<&[u8]> = Vec::new();
         for (&sym, _) in state.functions.iter() {
@@ -56,7 +57,7 @@ pub(super) fn list_functions<W: OsWorld>(
             {
                 list.push(n.as_bytes());
             } else {
-                return Ok(ExitStatus::FAILURE);
+                any_missing = true;
             }
         }
     }
@@ -84,7 +85,11 @@ pub(super) fn list_functions<W: OsWorld>(
         }
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
-    Ok(ExitStatus::SUCCESS)
+    Ok(if any_missing {
+        ExitStatus::FAILURE
+    } else {
+        ExitStatus::SUCCESS
+    })
 }
 
 /// Applies `-t`/`+t`/`-T`/`+T` tracing flags to named functions (`functions` / `typeset -f`).

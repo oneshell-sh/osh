@@ -91,6 +91,60 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         self.peek_raw()
     }
 
+    pub(crate) fn peek_byte_n(&self, n: usize) -> Option<u8> {
+        self.peek_raw_n(n)
+    }
+
+    /// Non-lexing lookahead checking whether the next non-blank characters start a redirection.
+    pub(crate) fn starts_redir_ahead(&mut self) -> bool {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        match self.peek_raw() {
+            Some(b'<' | b'>') => !self.starts_process_subst(),
+            Some(b'&') => self.peek_raw_n(1) == Some(b'>'),
+            Some(b) if b.is_ascii_digit() => {
+                let mut i = 1usize;
+                while self.peek_raw_n(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+                matches!(self.peek_raw_n(i), Some(b'<' | b'>'))
+            }
+            Some(b'{') => self.starts_io_var_brace(),
+            _ => false,
+        }
+    }
+
+    /// Non-lexing lookahead checking whether the next non-blank character is `(`.
+    pub(crate) fn starts_lparen_ahead(&mut self) -> bool {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        self.peek_raw() == Some(b'(')
+    }
+
+    /// Non-lexing lookahead checking whether the next non-blank characters start `((`.
+    pub(crate) fn starts_with_double_lparen(&mut self) -> bool {
+        self.pop_exhausted_frames();
+        self.skip_horizontal_ws();
+        self.peek_raw() == Some(b'(') && self.peek_raw_n(1) == Some(b'(')
+    }
+
+    /// Pushes a global alias frame if `word` matches an active global alias.
+    pub(crate) fn try_expand_global_alias(&mut self, word: &SmallBytes, span: Span) -> bool {
+        if let Some(expanded) = self.lookup_alias(word.as_bytes(), false) {
+            let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
+            self.frames.push(super::AliasFrame {
+                name: word.clone(),
+                buf: expanded.to_vec(),
+                pos: 0,
+                origin: span,
+                ends_with_space,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline]
     pub(crate) fn bump_byte(&mut self) -> Option<u8> {
         self.bump_raw()
@@ -210,58 +264,64 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         &mut self,
         has_leading_paren: bool,
     ) -> Result<(SmallBytes, Span, bool), Diagnostic> {
-        self.pop_exhausted_frames();
-        self.skip_horizontal_ws();
-        let mark = self.mark_start();
-        let (mut out, mut quoted, mut paren_depth, mut last_non_ws_len) =
-            (Vec::new(), false, 0usize, 0usize);
-        let mut last_non_ws_span = self.finish_span(mark);
+        loop {
+            self.pop_exhausted_frames();
+            self.skip_horizontal_ws();
+            let mark = self.mark_start();
+            let (mut out, mut quoted, mut paren_depth, mut last_non_ws_len) =
+                (Vec::new(), false, 0usize, 0usize);
+            let mut last_non_ws_span = self.finish_span(mark);
 
-        while let Some(b) = self.peek_raw() {
-            if paren_depth == 0
-                && (matches!(b, b'\r' | b'\n' | b';' | b'&' | b'|' | b')')
-                    || (!has_leading_paren && matches!(b, b' ' | b'\t')))
-            {
-                break;
-            }
-            let non_ws = if let Some(emitted) =
-                self.try_scan_shell_atom(&mut out, &mut quoted, mark, false, true, true)?
-            {
-                emitted
-            } else {
-                match b {
-                    b'[' => {
-                        out.push(self.bump_raw().expect("checked"));
-                        self.scan_bracket_group_inner(&mut out, mark, true)?;
-                        true
-                    }
-                    b'(' => {
-                        paren_depth += 1;
-                        out.push(self.bump_raw().expect("checked"));
-                        true
-                    }
-                    b')' if paren_depth > 0 => {
-                        paren_depth -= 1;
-                        out.push(self.bump_raw().expect("checked"));
-                        true
-                    }
-                    b' ' | b'\t' => {
-                        out.push(self.bump_raw().expect("checked"));
-                        false
-                    }
-                    _ => {
-                        out.push(self.bump_raw().expect("checked"));
-                        true
-                    }
+            while let Some(b) = self.peek_raw() {
+                if paren_depth == 0
+                    && (matches!(b, b'\r' | b'\n' | b';' | b'&' | b'|' | b')')
+                        || (!has_leading_paren && matches!(b, b' ' | b'\t')))
+                {
+                    break;
                 }
-            };
-            if non_ws {
-                last_non_ws_len = out.len();
-                last_non_ws_span = self.finish_span(mark);
+                let non_ws = if let Some(emitted) =
+                    self.try_scan_shell_atom(&mut out, &mut quoted, mark, false, true, true)?
+                {
+                    emitted
+                } else {
+                    match b {
+                        b'[' => {
+                            out.push(self.bump_raw().expect("checked"));
+                            self.scan_bracket_group_inner(&mut out, mark, true)?;
+                            true
+                        }
+                        b'(' => {
+                            paren_depth += 1;
+                            out.push(self.bump_raw().expect("checked"));
+                            true
+                        }
+                        b')' if paren_depth > 0 => {
+                            paren_depth -= 1;
+                            out.push(self.bump_raw().expect("checked"));
+                            true
+                        }
+                        b' ' | b'\t' => {
+                            out.push(self.bump_raw().expect("checked"));
+                            false
+                        }
+                        _ => {
+                            out.push(self.bump_raw().expect("checked"));
+                            true
+                        }
+                    }
+                };
+                if non_ws {
+                    last_non_ws_len = out.len();
+                    last_non_ws_span = self.finish_span(mark);
+                }
             }
+            out.truncate(last_non_ws_len);
+            let pat = SmallBytes::from(out);
+            if !quoted && !pat.is_empty() && self.try_expand_global_alias(&pat, last_non_ws_span) {
+                continue;
+            }
+            return Ok((pat, last_non_ws_span, quoted));
         }
-        out.truncate(last_non_ws_len);
-        Ok((SmallBytes::from(out), last_non_ws_span, quoted))
     }
 
     pub(super) fn scan_cond_word(

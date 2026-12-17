@@ -34,16 +34,19 @@ impl ZshParser<'_, '_, '_, '_> {
             let _s = self.next_tok(false)?;
         }
         self.skip_newlines()?;
-        let brace_form = if self.peek(true)?.is_keyword(b"{") {
-            let _open = self.next_tok(true)?;
+        let brace_form = if self.peek(false)?.is_keyword(b"{") {
+            let _open = self.next_tok(false)?;
             true
         } else {
-            self.expect_keyword(b"in")?;
+            let tok = self.next_tok(false)?;
+            if !tok.is_keyword(b"in") {
+                return Err(Diagnostic::new(tok.span, "expected keyword 'in'"));
+            }
             false
         };
         let mut arms: SmallVec<[CaseArm; 4]> = SmallVec::new();
         loop {
-            self.skip_newlines_raw()?;
+            self.skip_newlines()?;
             let end_kw: &[u8] = if brace_form { b"}" } else { b"esac" };
             let mut has_leading_paren = false;
             if self.has_peeked() {
@@ -189,28 +192,28 @@ impl ZshParser<'_, '_, '_, '_> {
                 kw.span,
             ));
         }
-        if self.peek(false)?.is_keyword(b"{") || self.peek(false)?.is_keyword(b"{}") {
-            let body = self.parse_brace_or_try_always()?;
-            let tail = self.parse_anon_func_tail()?;
-            return Ok(self.unit.alloc_stmt(
-                Stmt::AnonFunc {
-                    body,
-                    args: tail.args,
-                    redirs: tail.redirs,
-                    traced,
-                },
-                kw.span,
-            ));
-        }
         let mut names: SmallVec<[WordId; 1]> = SmallVec::new();
         loop {
-            let tok = self.next_tok_no_alias()?;
+            let tok = self.next_tok(false)?;
             if tok.is_keyword(b"{") || tok.is_keyword(b"{}") {
-                self.put_back(tok);
+                self.put_back(tok, crate::parser::LexMode::CmdPos);
+                if names.is_empty() {
+                    let body = self.parse_brace_or_try_always()?;
+                    let tail = self.parse_anon_func_tail()?;
+                    return Ok(self.unit.alloc_stmt(
+                        Stmt::AnonFunc {
+                            body,
+                            args: tail.args,
+                            redirs: tail.redirs,
+                            traced,
+                        },
+                        kw.span,
+                    ));
+                }
                 break;
             }
             let TokenKind::Word(raw) = tok.kind else {
-                self.put_back(tok);
+                self.put_back(tok, crate::parser::LexMode::CmdPos);
                 break;
             };
             names.push(self.alloc_word(raw.as_bytes(), tok.span)?);
@@ -278,7 +281,7 @@ impl ZshParser<'_, '_, '_, '_> {
         let mut args: SmallVec<[WordId; 4]> = SmallVec::new();
         let mut redirs: SmallVec<[RedirId; 2]> = SmallVec::new();
         loop {
-            if let Some(r) = self.try_parse_redir()? {
+            if let Some(r) = self.try_parse_redir_with_pos(false)? {
                 redirs.push(r);
             } else if self.peek(false)?.kind == TokenKind::LParen {
                 let _lp = self.next_tok(false)?;
@@ -298,4 +301,40 @@ impl ZshParser<'_, '_, '_, '_> {
         }
         Ok(AnonFuncTail { args, redirs })
     }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct EnclosingScope {
+    pub(super) in_brace: bool,
+    pub(super) in_if: bool,
+    pub(super) in_loop: bool,
+}
+
+impl EnclosingScope {
+    pub(super) fn closes_on(self, tok: &crate::lexer::Token) -> bool {
+        (self.in_brace && tok.is_keyword(b"}"))
+            || (self.in_if && tok.is_keyword(b"fi"))
+            || (self.in_loop && tok.is_keyword(b"done"))
+    }
+}
+
+pub(super) fn is_valid_loop_var(bytes: &[u8]) -> bool {
+    crate::lexer::is_valid_ident(bytes)
+        || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+}
+
+pub(super) fn is_cond_list_continuation(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Semi
+            | TokenKind::Newline
+            | TokenKind::Eof
+            | TokenKind::AndIf
+            | TokenKind::OrIf
+            | TokenKind::Pipe
+            | TokenKind::PipeAmp
+            | TokenKind::Amp
+            | TokenKind::AmpBang
+            | TokenKind::AmpPipe
+    )
 }

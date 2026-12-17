@@ -620,7 +620,7 @@ pub(crate) fn parse_dollar_part(
             }
             let sym = ctx.interner.intern(&raw[pos + 1..end]);
             let param = ParamExpand::named(sym);
-            let (param, next) = attach_unbraced_subscripts(param, raw, end, span, ctx)?;
+            let (param, next) = attach_unbraced_subscripts(param, raw, end, in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), next))
         }
         Some(b'+' | b'=' | b'~' | b'^' | b'#')
@@ -630,7 +630,7 @@ pub(crate) fn parse_dollar_part(
                 ctx.view.options.dialect == osh_core::DialectId::Posix,
             ) =>
         {
-            parse_unbraced_zsh_prefixed_param(raw, pos + 1, span, ctx)
+            parse_unbraced_zsh_prefixed_param(raw, pos + 1, in_double, span, ctx)
         }
         Some(b'1'..=b'9') => {
             let n = u32::from(raw[pos + 1] - b'0');
@@ -638,7 +638,8 @@ pub(crate) fn parse_dollar_part(
                 target: ParamTarget::Positional(n),
                 ..empty_param()
             };
-            let next = parse_unbraced_modifiers(raw, pos + 2, span, ctx, &mut param.modifiers)?;
+            let next =
+                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param.modifiers)?;
             Ok((WordPart::Param(Box::new(param)), next))
         }
         Some(b @ (b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0')) => {
@@ -657,7 +658,7 @@ pub(crate) fn parse_dollar_part(
                 ..empty_param()
             };
             let next = if matches!(b, b'@' | b'*' | b'0') {
-                parse_unbraced_modifiers(raw, pos + 2, span, ctx, &mut param.modifiers)?
+                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param.modifiers)?
             } else {
                 pos + 2
             };

@@ -1,4 +1,5 @@
 mod case_fn;
+use case_fn::{EnclosingScope, is_cond_list_continuation, is_valid_loop_var};
 
 use osh_core::Span;
 use osh_frontend::Diagnostic;
@@ -7,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::arith::{parse_arith_expr, parse_arith_expr_deferred, split_cfor_clauses};
 use crate::cond::parse_cond_expr;
-use crate::lexer::{Token, TokenKind, is_valid_ident};
+use crate::lexer::{Token, TokenKind};
 use crate::parser::ZshParser;
 use crate::word::WordCtx;
 
@@ -66,7 +67,9 @@ impl ZshParser<'_, '_, '_, '_> {
             },
             open.span,
         );
-        if self.peek(true)?.is_keyword(b"always") {
+        if (self.has_peeked() && self.peek(true)?.is_keyword(b"always"))
+            || (!self.has_peeked() && self.lexer.is_keyword_ahead(b"always"))
+        {
             let _always = self.next_tok(true)?;
             self.skip_newlines()?;
             let always_open = self.next_tok(true)?;
@@ -344,7 +347,7 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_for_or_select(&mut self, is_select: bool) -> Result<StmtId, Diagnostic> {
         let kw = self.next_tok(true)?;
-        if !is_select && let TokenKind::ArithCmd(_) = self.peek(true)?.kind {
+        if !is_select && !self.has_peeked() && self.lexer.starts_with_double_lparen() {
             return self.parse_c_for(kw.span);
         }
         let var_tok = self.next_tok(false)?;
@@ -365,7 +368,12 @@ impl ZshParser<'_, '_, '_, '_> {
 
         // Zsh multi-variable `for k v in ...` / `for k v ( ... )` / `for 2 3 4 in ...`.
         if !is_select {
-            while let Some(extra) = self.peek(false)?.unquoted_word() {
+            while self.has_peeked()
+                || (!self.lexer.is_keyword_ahead(b"in") && !self.lexer.is_keyword_ahead(b"do"))
+            {
+                let Some(extra) = self.peek(false)?.unquoted_word() else {
+                    break;
+                };
                 if extra == b"in" || extra == b"do" || !is_valid_loop_var(extra) {
                     break;
                 }
@@ -376,7 +384,12 @@ impl ZshParser<'_, '_, '_, '_> {
             }
         }
 
-        if !is_select && self.peek(false)?.kind == TokenKind::LParen {
+        let has_lparen = if self.has_peeked() {
+            self.peek(false)?.kind == TokenKind::LParen
+        } else {
+            self.lexer.starts_lparen_ahead()
+        };
+        if !is_select && has_lparen {
             let _lp = self.next_tok(false)?;
             let mut items: SmallVec<[WordId; 4]> = SmallVec::new();
             loop {
@@ -415,7 +428,12 @@ impl ZshParser<'_, '_, '_, '_> {
         }
 
         self.skip_newlines()?;
-        let items = if self.peek(false)?.is_keyword(b"in") {
+        let has_in = if self.has_peeked() {
+            self.peek(false)?.is_keyword(b"in")
+        } else {
+            self.lexer.is_keyword_ahead(b"in")
+        };
+        let items = if has_in {
             let _in_tok = self.next_tok(false)?;
             let mut words: SmallVec<[WordId; 4]> = SmallVec::new();
             loop {
@@ -661,8 +679,13 @@ impl ZshParser<'_, '_, '_, '_> {
     }
 
     fn skip_list_sep(&mut self) -> Result<(), Diagnostic> {
-        if self.peek(false)?.kind == TokenKind::Semi {
-            let _s = self.next_tok(false)?;
+        if self.take_peeked_if(|t| t.kind == TokenKind::Semi).is_none() && !self.has_peeked() {
+            self.lexer.skip_ws_and_comments();
+            if self.lexer.peek_byte() == Some(b';')
+                && !matches!(self.lexer.peek_byte_n(1), Some(b';' | b'&' | b'|'))
+            {
+                let _ = self.lexer.bump_byte();
+            }
         }
         self.skip_newlines()
     }
@@ -703,39 +726,4 @@ impl ZshParser<'_, '_, '_, '_> {
             }
         }
     }
-}
-
-#[derive(Copy, Clone)]
-struct EnclosingScope {
-    in_brace: bool,
-    in_if: bool,
-    in_loop: bool,
-}
-
-impl EnclosingScope {
-    fn closes_on(self, tok: &Token) -> bool {
-        (self.in_brace && tok.is_keyword(b"}"))
-            || (self.in_if && tok.is_keyword(b"fi"))
-            || (self.in_loop && tok.is_keyword(b"done"))
-    }
-}
-
-fn is_valid_loop_var(bytes: &[u8]) -> bool {
-    is_valid_ident(bytes) || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
-}
-
-fn is_cond_list_continuation(kind: &TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Semi
-            | TokenKind::Newline
-            | TokenKind::Eof
-            | TokenKind::AndIf
-            | TokenKind::OrIf
-            | TokenKind::Pipe
-            | TokenKind::PipeAmp
-            | TokenKind::Amp
-            | TokenKind::AmpBang
-            | TokenKind::AmpPipe
-    )
 }

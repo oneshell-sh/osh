@@ -42,6 +42,7 @@ pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize, is_posix
 pub(crate) fn parse_unbraced_zsh_prefixed_param(
     raw: &[u8],
     start: usize,
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(WordPart, usize), Diagnostic> {
@@ -138,7 +139,7 @@ pub(crate) fn parse_unbraced_zsh_prefixed_param(
         rc_expand_override,
         exists_test,
     };
-    let (param, next) = attach_unbraced_subscripts(param, raw, end, span, ctx)?;
+    let (param, next) = attach_unbraced_subscripts(param, raw, end, in_double, span, ctx)?;
     Ok((WordPart::Param(Box::new(param)), next))
 }
 
@@ -146,6 +147,7 @@ pub(crate) fn attach_unbraced_subscripts(
     mut param: ParamExpand,
     raw: &[u8],
     mut pos: usize,
+    in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(ParamExpand, usize), Diagnostic> {
@@ -161,7 +163,7 @@ pub(crate) fn attach_unbraced_subscripts(
         param.subscript = Some(next_sub);
         pos = end + 1;
     }
-    pos = parse_unbraced_modifiers(raw, pos, span, ctx, &mut param.modifiers)?;
+    pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param.modifiers)?;
     Ok((param, pos))
 }
 
