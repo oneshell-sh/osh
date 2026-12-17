@@ -267,7 +267,7 @@ impl ShellVm {
         state: &ShellState,
         pattern_opts: PatternOpts,
     ) -> Option<CompiledJitFunc> {
-        let hir = entry.hir();
+        let hir = entry.try_hir().ok()?;
         let plan = analyze_jit_function(hir, entry.root, state)?;
         let array_base = state.policy.array_base;
         let (mut mir, layout) = build_func_mir(hir, &plan, entry.name, hir.dialect, array_base)?;

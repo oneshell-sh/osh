@@ -40,7 +40,7 @@ pub(super) fn try_analyze_inline_call(
         return None;
     }
 
-    let callee_hir = entry.hir();
+    let callee_hir = entry.try_hir().ok()?;
     let mut callee_plan = analyze_jit_function(callee_hir, entry.root, analyzer.state)?;
     // Keep inlined loop callees leaf-like (no nested loops inside an inlined loop call).
     if callee_plan.has_loops {
