@@ -5,6 +5,89 @@ use osh_state::{Value, VarFlags};
 
 use crate::expand::zsh_flags::ParamVal;
 
+/// Variable flags that alter read-time value representation (case, justification, numeric format).
+pub(crate) const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
+    .union(VarFlags::FLOAT)
+    .union(VarFlags::LOWERCASE)
+    .union(VarFlags::UPPERCASE)
+    .union(VarFlags::LEFT_JUSTIFY)
+    .union(VarFlags::RIGHT_JUSTIFY)
+    .union(VarFlags::ZERO_FILL);
+
+/// Formats a borrowed [`Value`] into a [`ParamVal`] without cloning `VarSlot` or rebuilding
+/// an intermediate `FxHashMap` for associative arrays.
+#[must_use]
+pub(crate) fn format_borrowed_slot_value(
+    val: &Value,
+    flags: VarFlags,
+    justify_width: u16,
+    c_bases: bool,
+    octal_zeroes: bool,
+) -> ParamVal {
+    if !flags.intersects(FORMAT_FLAGS) {
+        return match val {
+            Value::Scalar(s) => ParamVal::Scalar(s.clone()),
+            Value::DenseArray(v) => ParamVal::Array(v.clone()),
+            Value::AssocArray(m) => {
+                ParamVal::Assoc(m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            Value::SparseArray(m) => ParamVal::Array(m.values().cloned().collect()),
+            Value::Integer(n) => format_slot_value(
+                Value::Integer(*n),
+                flags,
+                justify_width,
+                c_bases,
+                octal_zeroes,
+            ),
+            Value::Float(f) => format_slot_value(
+                Value::Float(*f),
+                flags,
+                justify_width,
+                c_bases,
+                octal_zeroes,
+            ),
+        };
+    }
+    match val {
+        Value::Scalar(s) => {
+            let cased = apply_case_bytes(s.clone(), flags);
+            ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Scalar))
+        }
+        Value::Integer(n) => format_slot_value(
+            Value::Integer(*n),
+            flags,
+            justify_width,
+            c_bases,
+            octal_zeroes,
+        ),
+        Value::Float(f) => format_slot_value(
+            Value::Float(*f),
+            flags,
+            justify_width,
+            c_bases,
+            octal_zeroes,
+        ),
+        Value::DenseArray(v) => ParamVal::Array(
+            v.iter()
+                .map(|s| apply_case_bytes(s.clone(), flags))
+                .collect(),
+        ),
+        Value::SparseArray(m) => ParamVal::Array(
+            m.values()
+                .map(|s| apply_case_bytes(s.clone(), flags))
+                .collect(),
+        ),
+        Value::AssocArray(m) => {
+            let mut pairs: Vec<(SmallBytes, SmallBytes)> = m
+                .iter()
+                .map(|(k, v)| (k.clone(), apply_case_bytes(v.clone(), flags)))
+                .collect();
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            ParamVal::Assoc(pairs)
+        }
+    }
+}
+
 /// Converts a stored variable [`Value`] into an expanded [`ParamVal`], applying
 /// integer/float formatting, `-u`/`-l` case conversion, and `-L`/`-R`/`-Z` justification.
 #[must_use]

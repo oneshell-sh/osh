@@ -1,5 +1,6 @@
 //! Parameter expansion engine (`$x`, `${x#pat}`, subscripts, defaults, trim/replace, flags).
 
+mod fast;
 pub(crate) mod ops;
 pub(crate) mod quote_ops;
 pub(crate) mod slice_ops;
@@ -276,6 +277,10 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Scalar(SmallBytes::from(if exists { "1" } else { "0" })),
             None,
         ));
+    }
+
+    if let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)? {
+        return Ok((fast_val, None));
     }
 
     let wants_keys_flag = param

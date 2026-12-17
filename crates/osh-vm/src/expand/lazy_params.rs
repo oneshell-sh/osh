@@ -303,26 +303,51 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
-    const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
-        .union(VarFlags::FLOAT)
-        .union(VarFlags::LOWERCASE)
-        .union(VarFlags::UPPERCASE)
-        .union(VarFlags::LEFT_JUSTIFY)
-        .union(VarFlags::RIGHT_JUSTIFY)
-        .union(VarFlags::ZERO_FILL);
     let mode = ctx.state.policy.scope_mode;
-    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?.cloned() {
-        let Some(mut val) = slot.value else {
+    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
+        let Some(ref val) = slot.value else {
             return Ok(ResolvedTarget {
                 val: ParamVal::Unset,
                 type_meta: None,
                 sym: Some(sym),
             });
         };
-        if let Value::AssocArray(ref mut map) = val
+        let is_sysparams = matches!(val, Value::AssocArray(_))
             && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
-            && !is_locally_shadowed(ctx.state, sym)
-        {
+            && !is_locally_shadowed(ctx.state, sym);
+        let flags = slot.flags;
+        let justify_width = slot.justify_width;
+        let tied_peer_some = slot.tied_peer.is_some();
+        let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
+        let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
+        if !is_sysparams {
+            let formatted = crate::expand::var_format::format_borrowed_slot_value(
+                val,
+                flags,
+                justify_width,
+                c_bases,
+                octal_zeroes,
+            );
+            let meta = need_meta.then(|| {
+                let mut mflags = flags;
+                let mut is_tied = tied_peer_some;
+                if !mflags.contains(VarFlags::LOCAL)
+                    && let Some(name) = ctx.state.interner.try_resolve(sym)
+                    && let Some((_, sf, st)) = lazy_special_type_meta(ctx.state, name)
+                {
+                    mflags |= sf & VarFlags::SPECIAL;
+                    is_tied |= st;
+                }
+                (val.clone(), mflags, is_tied)
+            });
+            return Ok(ResolvedTarget {
+                val: formatted,
+                type_meta: meta,
+                sym: Some(sym),
+            });
+        }
+        let mut owned_val = val.clone();
+        if let Value::AssocArray(ref mut map) = owned_val {
             map.insert(
                 SmallBytes::from("pid"),
                 SmallBytes::from(ctx.world.pid().0.to_string()),
@@ -333,45 +358,24 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             );
         }
         let meta = need_meta.then(|| {
-            let mut flags = slot.flags;
-            let mut is_tied = slot.tied_peer.is_some();
-            if !flags.contains(VarFlags::LOCAL)
+            let mut mflags = flags;
+            let mut is_tied = tied_peer_some;
+            if !mflags.contains(VarFlags::LOCAL)
                 && let Some(name) = ctx.state.interner.try_resolve(sym)
                 && let Some((_, sf, st)) = lazy_special_type_meta(ctx.state, name)
             {
-                flags |= sf & VarFlags::SPECIAL;
+                mflags |= sf & VarFlags::SPECIAL;
                 is_tied |= st;
             }
-            (val.clone(), flags, is_tied)
+            (owned_val.clone(), mflags, is_tied)
         });
-        let formatted = if !slot.flags.intersects(FORMAT_FLAGS) {
-            match val {
-                Value::Scalar(s) => ParamVal::Scalar(s),
-                Value::DenseArray(v) => ParamVal::Array(v),
-                Value::AssocArray(m) => ParamVal::Assoc(m.into_iter().collect()),
-                other => {
-                    let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
-                    let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
-                    crate::expand::var_format::format_slot_value(
-                        other,
-                        slot.flags,
-                        slot.justify_width,
-                        c_bases,
-                        octal_zeroes,
-                    )
-                }
-            }
-        } else {
-            let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
-            let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
-            crate::expand::var_format::format_slot_value(
-                val,
-                slot.flags,
-                slot.justify_width,
-                c_bases,
-                octal_zeroes,
-            )
-        };
+        let formatted = crate::expand::var_format::format_borrowed_slot_value(
+            &owned_val,
+            flags,
+            justify_width,
+            c_bases,
+            octal_zeroes,
+        );
         return Ok(ResolvedTarget {
             val: formatted,
             type_meta: meta,

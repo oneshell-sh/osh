@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, SmallBytes, Symbol};
 use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript};
-use osh_state::{HotOptions, Value, VarFlags};
+use osh_state::{HotOptions, Value};
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
@@ -647,19 +647,15 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     sym: Symbol,
     sub: &Subscript,
 ) -> Result<Option<ParamVal>, VmError> {
-    const FORMAT_FLAGS: VarFlags = VarFlags::INTEGER
-        .union(VarFlags::FLOAT)
-        .union(VarFlags::LOWERCASE)
-        .union(VarFlags::UPPERCASE)
-        .union(VarFlags::LEFT_JUSTIFY)
-        .union(VarFlags::RIGHT_JUSTIFY)
-        .union(VarFlags::ZERO_FILL);
     let mode = ctx.state.policy.scope_mode;
     let is_assoc = {
         let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
             return Ok(None);
         };
-        if slot.flags.intersects(FORMAT_FLAGS) {
+        if slot
+            .flags
+            .intersects(crate::expand::var_format::FORMAT_FLAGS)
+        {
             return Ok(None);
         }
         match slot.value.as_ref() {
