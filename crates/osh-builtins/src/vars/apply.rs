@@ -112,26 +112,25 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
-    if make_local {
-        write_stderr(
-            world,
-            cmd_name,
-            &format!(
-                "{}[{}]: can't create local array elements",
-                String::from_utf8_lossy(base),
-                String::from_utf8_lossy(key)
-            ),
-        );
-        return Ok(false);
-    }
-
     let base_idx = state.policy.array_base;
     let existing_loc = state
         .interner
         .lookup(base)
-        .and_then(|sym| find_slot_location(state, sym, false));
+        .and_then(|sym| find_slot_location(state, sym, make_local));
 
     let Some((fi, si)) = existing_loc else {
+        if make_local {
+            write_stderr(
+                world,
+                cmd_name,
+                &format!(
+                    "{}[{}]: can't create local array elements",
+                    String::from_utf8_lossy(base),
+                    String::from_utf8_lossy(key)
+                ),
+            );
+            return Ok(false);
+        }
         let sym = state.intern(base);
         let new_val = if opts.assoc {
             let mut map = rustc_hash::FxHashMap::default();
