@@ -250,6 +250,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         ensure_special_tied_on_assign(ctx.state, name_bytes);
     }
+    if let Some(name) = ctx.state.interner.try_resolve(sym) {
+        crate::vm::assign::special::normalize_ifs_assign(ctx.state, ctx.world, name, &mut val);
+    }
     ctx.state
         .scopes
         .set_var(sym, val, scope, &ctx.state.policy)

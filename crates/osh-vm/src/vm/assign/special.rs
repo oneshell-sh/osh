@@ -315,7 +315,6 @@ pub(crate) const ZSH_DEFAULT_IFS: &[u8] = b" \t\n\0";
 /// `LC_ALL`/`LC_CTYPE`/`LANG` locale (invalid UTF-8 under UTF-8 locales, or non-ASCII byte
 /// `>= 0x80` under `C`/`POSIX` matching glibc `mbrtowc`), emits Zsh's diagnostic to stderr
 /// and resets `val` to [`ZSH_DEFAULT_IFS`].
-#[allow(dead_code, reason = "wired into vm/assign.rs during branch merge")]
 pub(crate) fn normalize_ifs_assign<W: OsWorld>(
     state: &ShellState,
     world: &mut W,

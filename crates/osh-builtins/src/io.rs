@@ -182,19 +182,32 @@ pub(crate) fn builtin_print<W: OsWorld>(
         }
     }
     if sort_asc || sort_desc {
+        let locale_raw = [b"LC_ALL".as_slice(), b"LC_COLLATE", b"LANG"]
+            .into_iter()
+            .find_map(|k| {
+                state
+                    .interner
+                    .lookup(k)
+                    .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+                    .and_then(|slot| slot.value.as_ref())
+                    .map(|v| v.to_scalar_bytes(b' '))
+                    .filter(|b| !b.is_empty())
+            });
+        let collator = osh_sys::CollateLocale::new(locale_raw.as_ref().map(SmallBytes::as_bytes));
         if sort_ci {
             items.sort_by(|a, b| {
-                let ord = a
-                    .as_bytes()
-                    .to_ascii_lowercase()
-                    .cmp(&b.as_bytes().to_ascii_lowercase())
-                    .then_with(|| a.cmp(b));
+                let al = a.as_bytes().to_ascii_lowercase();
+                let bl = b.as_bytes().to_ascii_lowercase();
+                let ord = collator
+                    .cmp_bytes(&al, &bl)
+                    .then_with(|| collator.cmp_bytes(a.as_bytes(), b.as_bytes()));
                 if sort_desc { ord.reverse() } else { ord }
             });
-        } else if sort_desc {
-            items.sort_by(|a, b| b.cmp(a));
         } else {
-            items.sort();
+            items.sort_by(|a, b| {
+                let ord = collator.cmp_bytes(a.as_bytes(), b.as_bytes());
+                if sort_desc { ord.reverse() } else { ord }
+            });
         }
     }
     if dir_replace {
