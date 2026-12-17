@@ -2,6 +2,7 @@
 
 mod dyn_dir;
 mod glob_ifs;
+mod lazy_langinfo;
 mod lazy_params;
 mod lazy_tables;
 mod modifiers;

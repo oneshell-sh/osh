@@ -605,6 +605,7 @@ pub(super) fn is_lazy_assoc_table(name: &[u8]) -> bool {
             | b"widgets"
             | b"parameters"
             | b"nameddirs"
+            | b"langinfo"
     )
 }
 
@@ -622,7 +623,7 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
             slot.tied_peer.is_some(),
         ))));
     }
-    if is_lazy_assoc_table(name) {
+    if is_lazy_assoc_table(name) && ctx.state.modules.is_param_feature_enabled(name) {
         return ParamVal::Scalar(SmallBytes::from("association"));
     }
     match name {

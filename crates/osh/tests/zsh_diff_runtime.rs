@@ -565,3 +565,17 @@ fn gap_trapexit_and_whole_replace() {
         r#"a=(. /home/xus/.oh-my-zsh /usr/share); b=(${a:/.}); c=("${(@)a:/.}"); d=(${a:/./Z}); print -r -- "${#b}:${(j:|:)b}|${#c}:${(j:|:)c}|${#d}:${(j:|:)d}""#,
     );
 }
+
+#[test]
+fn gap_zsh_langinfo_module() {
+    assert_single_parity(
+        "zsh_langinfo_codeset_and_keys",
+        concat!(
+            "print -r -- \"before:${+langinfo}\"\n",
+            "zmodload zsh/langinfo\n",
+            "print -r -- \"after:${+langinfo}:${+langinfo[CODESET]}:${+langinfo[NO_SUCH]}\"\n",
+            "LC_ALL=en_US.UTF-8; print -r -- \"utf8:$langinfo[CODESET]:$langinfo[DAY_1]:$langinfo[ABMON_1]\"\n",
+            "LC_ALL=C; print -r -- \"c:$langinfo[CODESET]:$langinfo[AM_STR]:$langinfo[PM_STR]\"\n",
+        ),
+    );
+}

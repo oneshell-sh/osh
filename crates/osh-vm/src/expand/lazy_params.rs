@@ -10,6 +10,7 @@ use osh_sys::OsWorld;
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
+use crate::expand::lazy_langinfo::{build_langinfo_assoc, lookup_langinfo_entry};
 pub(super) use crate::expand::lazy_tables::resolve_arg0;
 use crate::expand::lazy_tables::{
     TraceMode, ZSH_RESWORDS, build_alias_assoc, build_disabled_builtins_assoc,
@@ -66,8 +67,12 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             | b"zsh_eval_context",
             None,
         ) => true,
-        (b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"epochtime", None) => {
+        (b"EPOCHSECONDS" | b"EPOCHREALTIME" | b"epochtime" | b"langinfo", None) => {
             ctx.state.modules.is_param_feature_enabled(name)
+        }
+        (b"langinfo", Some(k)) => {
+            ctx.state.modules.is_param_feature_enabled(b"langinfo")
+                && lookup_langinfo_entry(ctx, k).is_some()
         }
         (b"PATH", None) => lookup_scope_scalar(ctx, b"path").is_some(),
         (b"commands", Some(cmd)) => ctx.resolve_command_path(cmd).is_some(),
@@ -495,6 +500,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"dis_reswords" => build_disabled_reswords_array(ctx),
         b"dis_builtins" => build_disabled_builtins_assoc(ctx),
         b"nameddirs" => build_nameddirs_assoc(ctx),
+        b"langinfo" => build_langinfo_assoc(ctx),
         b"dirstack" => ParamVal::Array(ctx.state.dir_stack.clone()),
         b"argv" => ParamVal::Array(ctx.state.scopes.positional_params().to_vec()),
         b"path" => build_path_array(ctx),
@@ -727,6 +733,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             .get(k)
             .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone())),
         b"parameters" => resolve_single_parameter_type(ctx, k),
+        b"langinfo" => lookup_langinfo_entry(ctx, k).map_or(ParamVal::Unset, ParamVal::Scalar),
         _ => return Ok(None),
     };
     Ok(Some(val))
