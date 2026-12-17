@@ -6,18 +6,24 @@
 //! repeated static init scripts promote cleanly while dynamic hooks never write `.oshbc` files.
 
 use std::collections::HashSet;
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::Read;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use osh_core::{Interner, NulFreeBytes, SmallBytes, SourceId, SyntaxOptions};
 use osh_hir::pack_syntax_options;
+#[cfg(unix)]
+use osh_sys::UnixWorld;
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
+use osh_vm::bytecode::codec::read_aligned_bundle;
 use osh_vm::{
-    BYTECODE_CACHE_VERSION, BytecodeChunk, BytecodeCodecError, CachedChunk, CachedChunkRef,
-    FileStamp, decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
+    BYTECODE_CACHE_VERSION, BytecodeChunk, CachedChunk, CachedChunkRef, FileStamp,
+    decode_bytecode_bundle, encode_bytecode_bundle, fast_hash64,
 };
 
 use crate::alias_snapshot::mix64;
@@ -26,12 +32,6 @@ use crate::alias_snapshot::mix64;
 ///
 /// Tiny scripts and one-liners bypass disk caching with zero environment lookups or I/O.
 pub const MIN_CACHE_SOURCE_LEN: usize = 2048;
-
-/// Minimum `.oshbc` file size in bytes mapped via `mmap(2)` instead of `read(2)`.
-///
-/// Below one 4 KiB page, a direct heap read avoids `mmap`/`munmap` TLB teardown overhead.
-#[cfg(unix)]
-const MMAP_THRESHOLD_BYTES: u64 = 4096;
 
 /// Default maximum number of `.oshbc` artifacts retained in the cache directory.
 pub const DEFAULT_MAX_CACHE_FILES: usize = 128;
@@ -87,7 +87,6 @@ enum CacheDirState {
 pub(crate) struct BytecodeDiskCache {
     enabled: bool,
     dir_state: CacheDirState,
-    dir_created: bool,
     tmp_seq: u32,
     max_files: usize,
     max_bytes: u64,
@@ -108,7 +107,6 @@ impl BytecodeDiskCache {
         Self {
             enabled,
             dir_state: CacheDirState::Uninitialized,
-            dir_created: false,
             tmp_seq: 0,
             max_files: DEFAULT_MAX_CACHE_FILES,
             max_bytes: DEFAULT_MAX_CACHE_BYTES,
@@ -126,7 +124,6 @@ impl BytecodeDiskCache {
     pub(crate) fn set_override_dir(&mut self, dir: PathBuf) {
         self.enabled = true;
         self.dir_state = CacheDirState::Ready(dir);
-        self.dir_created = false;
         self.eval_seen = None;
     }
 
@@ -158,11 +155,34 @@ impl BytecodeDiskCache {
         }
     }
 
+    fn ensure_trusted_dir(&mut self) -> Option<PathBuf> {
+        let dir = self.resolve_dir()?.clone();
+        match check_cache_dir(&dir) {
+            DirCheck::Trusted => Some(dir),
+            DirCheck::Untrusted => {
+                self.dir_state = CacheDirState::Disabled;
+                None
+            }
+            DirCheck::Missing => {
+                if create_cache_dir(&dir).is_err() {
+                    return None;
+                }
+                match check_cache_dir(&dir) {
+                    DirCheck::Trusted => Some(dir),
+                    DirCheck::Missing | DirCheck::Untrusted => {
+                        self.dir_state = CacheDirState::Disabled;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     /// Attempts to load and validate cached compiled chunks matching `key_hex` and `stamp`.
     ///
     /// Missing, stale, corrupt, truncated, schema-mismatched, or version-mismatched files return
-    /// `None` silently. Stale or corrupt `.oshbc` artifacts are unlinked best-effort so upgraded
-    /// `osh` binaries self-clean incompatible cache files.
+    /// `None` silently without unlinking on the read path; the subsequent cache-miss compile
+    /// atomically replaces stale artifacts via `O_EXCL` temp file + `rename`.
     pub(crate) fn load(
         &mut self,
         key_hex: &str,
@@ -171,44 +191,24 @@ impl BytecodeDiskCache {
         source_id: SourceId,
         interner: &mut Interner,
     ) -> Option<Vec<CachedChunk>> {
-        let dir = self.resolve_dir()?;
-        let path = dir.join(format!("{key_hex}.oshbc"));
-        let mut file = std::fs::File::open(&path).ok()?;
-        let len = file.metadata().ok()?.len();
-        #[cfg(unix)]
-        if len >= MMAP_THRESHOLD_BYTES
-            && let Ok(mapped) = osh_sys::MappedFile::from_file(&file)
-        {
-            return match decode_bytecode_bundle(
-                &mapped,
-                Some(expected_stamp),
-                source,
-                source_id,
-                interner,
-            ) {
-                Ok((_, chunks)) => Some(chunks),
-                Err(err) => {
-                    drop(mapped);
-                    drop(file);
-                    if should_unlink_stale_cache_entry(err) {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    None
-                }
-            };
-        }
-        let mut bytes = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
-        file.read_to_end(&mut bytes).ok()?;
-        drop(file);
-        match decode_bytecode_bundle(&bytes, Some(expected_stamp), source, source_id, interner) {
-            Ok((_, chunks)) => Some(chunks),
-            Err(err) => {
-                if should_unlink_stale_cache_entry(err) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                None
+        let dir = self.resolve_dir()?.clone();
+        match check_cache_dir(&dir) {
+            DirCheck::Trusted => {}
+            DirCheck::Missing => return None,
+            DirCheck::Untrusted => {
+                self.dir_state = CacheDirState::Disabled;
+                return None;
             }
         }
+        let path = dir.join(format!("{key_hex}.oshbc"));
+        let (mut file, len) = open_trusted_regular_file(&path, self.max_bytes)?;
+        let max_bytes = usize::try_from(self.max_bytes).unwrap_or(usize::MAX);
+        let size_hint = usize::try_from(len).unwrap_or(max_bytes);
+        let snapshot = read_aligned_bundle(&mut file, size_hint, max_bytes).ok()??;
+        drop(file);
+        decode_bytecode_bundle(&snapshot, Some(expected_stamp), source, source_id, interner)
+            .ok()
+            .map(|(_, chunks)| chunks)
     }
 
     /// Encodes and atomically persists `recorded` compiled chunks under `key_hex`, pruning old
@@ -220,30 +220,13 @@ impl BytecodeDiskCache {
         recorded: &[RecordedChunk],
         interner: &Interner,
     ) {
-        let Some(dir) = self.resolve_dir().cloned() else {
+        let Some(dir) = self.ensure_trusted_dir() else {
             return;
         };
-        if !self.dir_created {
-            if std::fs::create_dir_all(&dir).is_err() {
-                return;
-            }
-            self.dir_created = true;
-        }
         let encoded = encode_recorded_bundle(stamp, recorded, interner);
-
-        let pid = std::process::id();
-        let seq = self.tmp_seq;
-        self.tmp_seq = self.tmp_seq.wrapping_add(1);
-        let tmp_path = dir.join(format!("{key_hex}.tmp.{pid}.{seq}"));
         let final_name = format!("{key_hex}.oshbc");
-        let final_path = dir.join(&final_name);
-        if std::fs::write(&tmp_path, &encoded).is_ok() {
-            if std::fs::rename(&tmp_path, &final_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-                return;
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
+        let pid = std::process::id();
+        if !write_atomic_private(&dir, key_hex, pid, &mut self.tmp_seq, &final_name, &encoded) {
             return;
         }
         evict_if_needed(&dir, &final_name, self.max_files, self.max_bytes);
@@ -258,6 +241,10 @@ impl BytecodeDiskCache {
         let Some(dir) = self.resolve_dir().cloned() else {
             return false;
         };
+        if matches!(check_cache_dir(&dir), DirCheck::Untrusted) {
+            self.dir_state = CacheDirState::Disabled;
+            return false;
+        }
         // Reserve `0` exclusively for unfilled ring slots.
         let fp = if fingerprint == 0 { 1 } else { fingerprint };
         let slots = self
@@ -269,55 +256,165 @@ impl BytecodeDiskCache {
         slots.rotate_right(1);
         slots[0] = fp;
         let snapshot = **slots;
-        self.write_eval_seen(&dir, &snapshot);
+        self.write_eval_seen(&snapshot);
         false
     }
 
-    fn write_eval_seen(&mut self, dir: &Path, slots: &[u64; EVAL_SEEN_SLOTS]) {
-        if !self.dir_created {
-            if std::fs::create_dir_all(dir).is_err() {
-                return;
-            }
-            self.dir_created = true;
-        }
+    fn write_eval_seen(&mut self, slots: &[u64; EVAL_SEEN_SLOTS]) {
+        let Some(dir) = self.ensure_trusted_dir() else {
+            return;
+        };
         let mut buf = [0u8; EVAL_SEEN_BYTES];
         let (chunks, _) = buf.as_chunks_mut::<8>();
         for (slot, dst) in slots.iter().zip(chunks) {
             *dst = slot.to_le_bytes();
         }
         let pid = std::process::id();
-        let seq = self.tmp_seq;
-        self.tmp_seq = self.tmp_seq.wrapping_add(1);
-        let tmp_path = dir.join(format!("eval_seen.tmp.{pid}.{seq}"));
-        let final_path = dir.join(EVAL_SEEN_FILE);
-        if std::fs::write(&tmp_path, buf).is_ok() {
-            if std::fs::rename(&tmp_path, &final_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+        let _ = write_atomic_private(
+            &dir,
+            "eval_seen",
+            pid,
+            &mut self.tmp_seq,
+            EVAL_SEEN_FILE,
+            &buf,
+        );
     }
 }
 
-const fn should_unlink_stale_cache_entry(err: BytecodeCodecError) -> bool {
-    matches!(
-        err,
-        BytecodeCodecError::Truncated
-            | BytecodeCodecError::InvalidMagic
-            | BytecodeCodecError::VersionMismatch { .. }
-            | BytecodeCodecError::SchemaMismatch { .. }
-            | BytecodeCodecError::ChecksumMismatch
-            | BytecodeCodecError::TrailingBytes
-            | BytecodeCodecError::InvalidArchive
-            | BytecodeCodecError::InvalidChunkIndex
-            | BytecodeCodecError::Hir(_)
-    )
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum DirCheck {
+    Trusted,
+    Missing,
+    Untrusted,
+}
+
+#[cfg(unix)]
+#[inline]
+fn current_euid() -> u32 {
+    UnixWorld::new().euid()
+}
+
+fn is_trusted_dir_meta(meta: &Metadata) -> bool {
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.uid() == current_euid() && (meta.mode() & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_trusted_file_meta(meta: &Metadata, max_bytes: u64) -> bool {
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.uid() == current_euid() && (meta.mode() & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+fn check_cache_dir(dir: &Path) -> DirCheck {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_trusted_dir_meta(&meta) {
+                DirCheck::Trusted
+            } else {
+                DirCheck::Untrusted
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => DirCheck::Missing,
+        Err(_) => DirCheck::Untrusted,
+    }
+}
+
+fn create_cache_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn open_trusted_regular_file(path: &Path, max_bytes: u64) -> Option<(File, u64)> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if !is_trusted_file_meta(&lmeta, max_bytes) {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !is_trusted_file_meta(&fmeta, max_bytes) || !same_inode(&lmeta, &fmeta) {
+        return None;
+    }
+    Some((file, fmeta.len()))
+}
+
+fn write_atomic_private(
+    dir: &Path,
+    tmp_prefix: &str,
+    pid: u32,
+    tmp_seq: &mut u32,
+    final_name: &str,
+    data: &[u8],
+) -> bool {
+    for _ in 0..4 {
+        let seq = *tmp_seq;
+        *tmp_seq = tmp_seq.wrapping_add(1);
+        let tmp_path = dir.join(format!("{tmp_prefix}.tmp.{pid}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = match opts.open(&tmp_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        };
+        if file.write_all(data).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+        drop(file);
+        let final_path = dir.join(final_name);
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 fn read_eval_seen(dir: &Path) -> [u64; EVAL_SEEN_SLOTS] {
     let mut slots = [0u64; EVAL_SEEN_SLOTS];
-    let Ok(file) = std::fs::File::open(dir.join(EVAL_SEEN_FILE)) else {
+    let Some((file, _)) =
+        open_trusted_regular_file(&dir.join(EVAL_SEEN_FILE), EVAL_SEEN_BYTES as u64)
+    else {
         return slots;
     };
     let mut bytes = Vec::with_capacity(EVAL_SEEN_BYTES);
@@ -423,6 +520,9 @@ fn evict_if_needed(dir: &PathBuf, keep_name: &str, max_files: usize, max_bytes: 
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         let len = meta.len();
         total_bytes = total_bytes.saturating_add(len);
         let mtime = meta

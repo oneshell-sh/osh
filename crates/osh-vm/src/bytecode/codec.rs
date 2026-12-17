@@ -6,11 +6,13 @@
 //! - 16-byte aligned `rkyv 0.8` archive payload containing the deduplicated file-local symbol table
 //!   and compiled [`BytecodeChunk`] records.
 //!
-//! Because `HEADER_LEN = 80` is a multiple of 16 and Unix `mmap(2)` returns page-aligned addresses,
-//! `rkyv::access` validates mapped `.oshbc` files zero-copy without allocating a scratch buffer.
+//! Because `HEADER_LEN = 80` is a multiple of 16, reading `.oshbc` bundles into a 16-byte-aligned
+//! private snapshot ([`read_aligned_bundle`]) lets `rkyv::access` validate the payload zero-copy
+//! without allocating a second scratch buffer or relying on file-backed mappings.
 
 use std::error::Error;
 use std::fmt;
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -355,6 +357,30 @@ pub fn encode_bytecode_bundle(
     let checksum = fast_hash64(&out[24..]);
     out[16..24].copy_from_slice(&checksum.to_le_bytes());
     out
+}
+
+/// Reads a bounded private 16-byte-aligned snapshot of an `OSHB` bundle from `reader`.
+///
+/// Pre-sizes an [`AlignedVec`] from `size_hint` (clamped to `max_bytes`) and caps total bytes read
+/// at `max_bytes + 1`, returning `Ok(None)` when the stream exceeds `max_bytes`. Because
+/// `HEADER_LEN = 80` is a multiple of 16, `&snapshot[80..]` is 16-byte aligned for direct
+/// zero-copy `rkyv::access` without mapping the underlying file.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if reading from `reader` fails.
+pub fn read_aligned_bundle(
+    reader: &mut impl Read,
+    size_hint: usize,
+    max_bytes: usize,
+) -> io::Result<Option<AlignedVec<16>>> {
+    let mut buf = AlignedVec::<16>::with_capacity(size_hint.min(max_bytes));
+    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
+    buf.extend_from_reader(&mut limited)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
 }
 
 /// Decodes and validates an `OSHB` bytecode bundle into ready-to-execute [`CachedChunk`] entries.

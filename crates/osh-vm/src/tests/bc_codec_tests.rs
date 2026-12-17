@@ -12,7 +12,7 @@ use smallvec::smallvec;
 use crate::bytecode::codec::{
     BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,
     CachedChunk, CachedChunkRef, FileStamp, decode_bytecode_bundle, encode_bytecode_bundle,
-    fast_hash64, verify_bytecode_bundle_header,
+    fast_hash64, read_aligned_bundle, verify_bytecode_bundle_header,
 };
 use crate::bytecode::compile_hir;
 use crate::traits::{NoopBuiltins, NoopEvalHost};
@@ -378,9 +378,8 @@ fn decoded_bundle_shares_single_source_backing_across_chunks() {
     assert!(empty_decoded.is_empty());
 }
 
-#[cfg(unix)]
 #[test]
-fn mapped_file_decodes_bundle_zero_copy_aligned() {
+fn aligned_snapshot_decodes_bundle_zero_copy_and_enforces_bound() {
     let source = b"for x in a b; do (( 1 + 2 )); done\n";
     let mut interner = Interner::new();
     let sym = interner.intern_str("x");
@@ -419,22 +418,34 @@ fn mapped_file_decodes_bundle_zero_copy_aligned() {
     let bytes = encode_bytecode_bundle(stamp, &[entry], &interner);
     assert!(
         bytes.len() >= 4096,
-        "bundle should exceed 4 KiB mmap threshold"
+        "bundle should exceed 4 KiB to test multi-page snapshot reads"
     );
 
-    let path = std::env::temp_dir().join(format!("osh-vm-mmap-codec-{}.oshbc", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("osh-vm-aligned-codec-{}.oshbc", std::process::id()));
     std::fs::write(&path, &bytes).unwrap();
-    let mapped = osh_sys::MappedFile::open(&path).unwrap();
-    assert_eq!(mapped.as_ptr() as usize % 4096, 0);
-    assert_eq!(mapped[80..].as_ptr() as usize % 16, 0);
+
+    let mut file = std::fs::File::open(&path).unwrap();
+    let snapshot = read_aligned_bundle(&mut file, bytes.len(), bytes.len())
+        .unwrap()
+        .expect("within max_bytes bound");
+    assert_eq!(snapshot.as_ptr() as usize % 16, 0);
+    assert_eq!(snapshot[80..].as_ptr() as usize % 16, 0);
 
     let mut fresh = Interner::new();
     let (decoded_stamp, chunks) =
-        decode_bytecode_bundle(&mapped, Some(stamp), source, SourceId(11), &mut fresh).unwrap();
+        decode_bytecode_bundle(&snapshot, Some(stamp), source, SourceId(11), &mut fresh).unwrap();
     assert_eq!(decoded_stamp, stamp);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].chunk.unit.words.len(), 128);
-    drop(mapped);
+
+    // Streams larger than max_bytes are rejected cleanly without unbounded allocation.
+    let mut file2 = std::fs::File::open(&path).unwrap();
+    assert!(
+        read_aligned_bundle(&mut file2, bytes.len(), bytes.len() - 1)
+            .unwrap()
+            .is_none()
+    );
     let _ = std::fs::remove_file(&path);
 }
 

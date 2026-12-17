@@ -36,22 +36,53 @@ impl fmt::Debug for MappedFile {
 impl MappedFile {
     /// Opens `path` and maps its entire contents read-only (`PROT_READ`, `MAP_PRIVATE`).
     ///
+    /// # Safety
+    ///
+    /// Exposure of a file-backed mapping as an immutable Rust byte slice (`&[u8]`) cannot be
+    /// enforced by POSIX `PROT_READ | MAP_PRIVATE` alone:
+    ///
+    /// - If the underlying file is truncated while mapped (by another process or via another
+    ///   file descriptor), reading pages past the new EOF raises `SIGBUS`, terminating the
+    ///   process.
+    /// - If the underlying file is modified externally while mapped, bytes observed through
+    ///   `&[u8]` may change without interior mutability, violating Rust's aliasing and
+    ///   immutability guarantees (undefined behavior).
+    ///
+    /// The caller must guarantee that the file at `path` is neither modified nor truncated for
+    /// the entire lifetime of the returned [`MappedFile`].
+    ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if opening the file, querying metadata, or calling `mmap(2)`
     /// fails, or if `path` is not a regular file.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+    pub unsafe fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
-        Self::from_file(&file)
+        // SAFETY: Caller guarantees the opened file is neither modified nor truncated for the
+        // entire lifetime of the returned `MappedFile`.
+        unsafe { Self::from_file(&file) }
     }
 
     /// Maps an already-open regular [`File`] read-only (`PROT_READ`, `MAP_PRIVATE`).
+    ///
+    /// # Safety
+    ///
+    /// Even with `PROT_READ | MAP_PRIVATE`, POSIX does not isolate a file-backed mapping from
+    /// concurrent external truncation or writes:
+    ///
+    /// - Truncating the underlying file while mapped causes accesses to pages beyond the new
+    ///   EOF to raise `SIGBUS`.
+    /// - Modifying the underlying file externally while mapped can mutate bytes exposed through
+    ///   `&[u8]` without interior mutability, causing undefined behavior under Rust's memory
+    ///   model.
+    ///
+    /// The caller must guarantee that the underlying file is neither modified nor truncated for
+    /// the entire lifetime of the returned [`MappedFile`].
     ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if querying metadata, converting length, or calling `mmap(2)`
     /// fails, or if `file` is not a regular file.
-    pub fn from_file(file: &File) -> io::Result<Self> {
+    pub unsafe fn from_file(file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::Error::new(
@@ -96,7 +127,8 @@ impl MappedFile {
             &[]
         } else {
             // SAFETY: `self.ptr` points to a valid `PROT_READ` mapping of `self.len` bytes
-            // that stays mapped and immutable for the lifetime of `&self`.
+            // that stays mapped for the lifetime of `&self`, and the `unsafe` constructor
+            // precondition guarantees the backing file is neither modified nor truncated.
             unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
     }
@@ -164,7 +196,8 @@ mod tests {
         // Empty file succeeds without calling mmap(2).
         let empty_path = temp_path("empty");
         fs::write(&empty_path, b"").expect("write empty");
-        let empty = MappedFile::open(&empty_path).expect("open empty");
+        // SAFETY: `empty_path` is uniquely created by this test and never mutated while mapped.
+        let empty = unsafe { MappedFile::open(&empty_path) }.expect("open empty");
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         assert_eq!(&*empty, b"");
@@ -175,7 +208,8 @@ mod tests {
         let large_path = temp_path("large");
         let payload: Vec<u8> = (0..12_288usize).map(|i| (i % 251) as u8).collect();
         fs::write(&large_path, &payload).expect("write large");
-        let mapped = MappedFile::open(&large_path).expect("open large");
+        // SAFETY: `large_path` is uniquely created by this test and never mutated while mapped.
+        let mapped = unsafe { MappedFile::open(&large_path) }.expect("open large");
         assert!(!mapped.is_empty());
         assert_eq!(mapped.len(), payload.len());
         assert_eq!(mapped.as_bytes(), payload.as_slice());
@@ -184,10 +218,12 @@ mod tests {
         let _ = fs::remove_file(&large_path);
 
         // Non-existent file and directory return errors cleanly.
-        assert!(MappedFile::open(temp_path("missing")).is_err());
+        // SAFETY: Test-owned non-existent path; open fails before creating any mapping.
+        assert!(unsafe { MappedFile::open(temp_path("missing")) }.is_err());
         let dir_path = temp_path("dir");
         fs::create_dir_all(&dir_path).expect("create dir");
-        assert!(MappedFile::open(&dir_path).is_err());
+        // SAFETY: Test-owned directory path; `from_file` rejects non-regular files before mmap.
+        assert!(unsafe { MappedFile::open(&dir_path) }.is_err());
         let _ = fs::remove_dir_all(&dir_path);
     }
 }

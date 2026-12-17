@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -394,8 +395,8 @@ fn find_only_oshbc(dir: &Path) -> PathBuf {
 }
 
 #[test]
-fn stale_schema_and_corrupt_oshbc_are_unlinked_and_regenerated_cleanly() {
-    let tmp = TempDir::new("schema-selfclean");
+fn stale_schema_and_corrupt_oshbc_fail_decode_cleanly_and_overwrite_atomically() {
+    let tmp = TempDir::new("schema-regen");
     let cache_dir = tmp.path.join("bc-v1");
     let script = tmp.path.join("app.zsh");
 
@@ -412,20 +413,24 @@ schema_fn 9
     );
     fs::write(&script, &valid_src).unwrap();
 
-    // 1. Cold run populates a valid v3 OSHB artifact carrying BYTECODE_SCHEMA_HASH.
+    // 1. Cold run populates a valid v3 OSHB artifact carrying BYTECODE_SCHEMA_HASH with 0700/0600 modes.
     let (c1, out1, err1) = run_osh_script(&script, &cache_dir, &[]);
     assert_eq!(c1, 0, "stderr: {err1}");
     assert_eq!(out1, "schema-ok:39\n");
+    assert_eq!(
+        fs::symlink_metadata(&cache_dir).unwrap().mode() & 0o777,
+        0o700
+    );
     let oshbc = find_only_oshbc(&cache_dir);
+    assert_eq!(fs::symlink_metadata(&oshbc).unwrap().mode() & 0o777, 0o600);
     let raw = fs::read(&oshbc).unwrap();
     assert_eq!(&raw[0..4], &BYTECODE_CACHE_MAGIC);
     assert_eq!(&raw[4..8], &BYTECODE_CACHE_VERSION.to_le_bytes());
     assert_eq!(&raw[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     assert!(verify_bytecode_bundle_header(&raw).is_ok());
 
-    // 2. Mutate schema_hash in-place (simulating an upgraded binary reading an old .oshbc) and
-    //    temporarily write a syntax-invalid script so `store_recorded` cannot run: `load()` itself
-    //    must unlink the stale `.oshbc` file.
+    // 2. Mutate schema_hash in-place and run a syntax-invalid script so `store_recorded` cannot
+    //    run: `load()` must fail decode cleanly WITHOUT unlinking on the read path (no unlink race).
     let mut bad_schema = raw.clone();
     bad_schema[8] ^= 0xFF;
     fs::write(&oshbc, &bad_schema).unwrap();
@@ -434,14 +439,22 @@ schema_fn 9
 
     let (c_bad, _, _) = run_osh_script(&script, &cache_dir, &[]);
     assert_ne!(c_bad, 0, "syntax-invalid script should fail");
-    assert_eq!(
-        count_oshbc_files(&cache_dir),
-        0,
-        "SchemaMismatch during load must unlink the stale .oshbc file"
+    assert!(
+        oshbc.exists(),
+        "load() must not unlink .oshbc on the read path"
     );
 
-    // 3. Repeat on a large (> 4 KiB) mmap-backed .oshbc file with bad magic / schema mismatch,
-    //    then confirm normal execution transparently unlinks and regenerates a valid artifact.
+    // 3. Restoring valid source atomically overwrites the stale-schema .oshbc with a fresh v3 bundle.
+    fs::write(&script, &valid_src).unwrap();
+    let (c_ok, out_ok, err_ok) = run_osh_script(&script, &cache_dir, &[]);
+    assert_eq!(c_ok, 0, "stderr: {err_ok}");
+    assert_eq!(out_ok, "schema-ok:39\n");
+    let replaced = fs::read(&oshbc).unwrap();
+    assert_eq!(&replaced[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
+    assert!(verify_bytecode_bundle_header(&replaced).is_ok());
+
+    // 4. Repeat on a large (>= 4 KiB) aligned-snapshot .oshbc file with stale schema hash, then
+    //    confirm normal execution atomically overwrites it with a valid v3 artifact.
     let mut big_body = String::new();
     for i in 0..80 {
         big_body.push_str(&format!("fn_{i}() {{ print -r -- \"ok:{i}\"; }}\n"));
@@ -450,43 +463,31 @@ schema_fn 9
     let big_src = pad_to_cache_threshold(&big_body, 2400);
     let big_script = tmp.path.join("big.zsh");
     fs::write(&big_script, &big_src).unwrap();
+    let big_cache_dir = tmp.path.join("bc-v1-big");
 
-    let (cb1, ob1, eb1) = run_osh_script(&big_script, &cache_dir, &[]);
+    let (cb1, ob1, eb1) = run_osh_script(&big_script, &big_cache_dir, &[]);
     assert_eq!(cb1, 0, "stderr: {eb1}");
     assert_eq!(ob1, "ok:79\n");
-    let big_oshbc = find_only_oshbc(&cache_dir);
+    let big_oshbc = find_only_oshbc(&big_cache_dir);
     let big_raw = fs::read(&big_oshbc).unwrap();
     assert!(
         big_raw.len() >= 4096,
-        "expected >= 4 KiB .oshbc to exercise mmap load path, got {} bytes",
+        "expected >= 4 KiB .oshbc to exercise multi-page aligned snapshot path, got {} bytes",
         big_raw.len()
     );
 
-    // Corrupt schema_hash on the mmap-backed artifact and verify clean regeneration.
     let mut big_bad_schema = big_raw.clone();
     big_bad_schema[8] ^= 0x42;
     fs::write(&big_oshbc, &big_bad_schema).unwrap();
 
-    let (cb2, ob2, eb2) = run_osh_script(&big_script, &cache_dir, &[]);
+    let (cb2, ob2, eb2) = run_osh_script(&big_script, &big_cache_dir, &[]);
     assert_eq!(cb2, 0, "stderr: {eb2}");
     assert_eq!(ob2, "ok:79\n");
     let regenerated = fs::read(&big_oshbc).unwrap();
     assert_eq!(&regenerated[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     assert!(verify_bytecode_bundle_header(&regenerated).is_ok());
 
-    // Corrupt schema_hash on the mmap-backed artifact with syntax-invalid source -> must unlink!
-    fs::write(&big_oshbc, &big_bad_schema).unwrap();
-    fs::write(&big_script, &broken_src).unwrap();
-    let (cb_bad, _, _) = run_osh_script(&big_script, &cache_dir, &[]);
-    assert_ne!(cb_bad, 0);
-    assert_eq!(
-        count_oshbc_files(&cache_dir),
-        0,
-        "SchemaMismatch on mmap-backed .oshbc must unlink the stale artifact"
-    );
-
-    // Restore valid script, then also test Truncated / BadMagic regeneration cleanly.
-    fs::write(&script, &valid_src).unwrap();
+    // 5. Truncated / bad-magic .oshbc also fails decode cleanly and is atomically overwritten.
     fs::write(&oshbc, b"BAD!").unwrap();
     let (c_regen, out_regen, err_regen) = run_osh_script(&script, &cache_dir, &[]);
     assert_eq!(c_regen, 0, "stderr: {err_regen}");
@@ -494,4 +495,83 @@ schema_fn 9
     let fresh = fs::read(&oshbc).unwrap();
     assert_eq!(&fresh[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     assert!(verify_bytecode_bundle_header(&fresh).is_ok());
+    assert_eq!(fs::symlink_metadata(&oshbc).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn untrusted_cache_directory_permissions_and_symlinks_refuse_load_and_store() {
+    let tmp = TempDir::new("trust-boundary");
+    let script = tmp.path.join("app.zsh");
+    let src = pad_to_cache_threshold("print -r -- trust-ok\n", 2400);
+    fs::write(&script, &src).unwrap();
+
+    // 1. Group-writable (0o770) and world-writable (0o777) cache directories refuse both store and load.
+    for (name, mode) in [("group-writable", 0o770), ("world-writable", 0o777)] {
+        let dir = tmp.path.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+
+        let (code, out, err) = run_osh_script(&script, &dir, &[]);
+        assert_eq!(code, 0, "{name} stderr: {err}");
+        assert_eq!(out, "trust-ok\n");
+        assert_eq!(
+            count_oshbc_files(&dir),
+            0,
+            "{name} cache dir ({mode:#o}) must refuse storing .oshbc files"
+        );
+    }
+
+    // 2. Populating a valid 0o700 cache dir and then relaxing it to 0o770 disables load & store.
+    let relaxed_dir = tmp.path.join("relaxed");
+    let (c0, out0, err0) = run_osh_script(&script, &relaxed_dir, &[]);
+    assert_eq!(c0, 0, "stderr: {err0}");
+    assert_eq!(out0, "trust-ok\n");
+    let existing = find_only_oshbc(&relaxed_dir);
+    // Corrupt existing .oshbc; if load/store were still active, the next run would overwrite it.
+    fs::write(&existing, b"CORRUPT").unwrap();
+    fs::set_permissions(&relaxed_dir, fs::Permissions::from_mode(0o770)).unwrap();
+
+    let (c1, out1, err1) = run_osh_script(&script, &relaxed_dir, &[]);
+    assert_eq!(c1, 0, "stderr: {err1}");
+    assert_eq!(out1, "trust-ok\n");
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        b"CORRUPT",
+        "relaxed 0o770 cache dir must disable both load and store"
+    );
+
+    // 3. Symlink cache directory refuses both load and store even when target dir is 0o700.
+    let real_target = tmp.path.join("real-target");
+    fs::create_dir(&real_target).unwrap();
+    fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
+    let link_dir = tmp.path.join("symlink-cache");
+    symlink(&real_target, &link_dir).unwrap();
+
+    let (cs, outs, errs) = run_osh_script(&script, &link_dir, &[]);
+    assert_eq!(cs, 0, "stderr: {errs}");
+    assert_eq!(outs, "trust-ok\n");
+    assert_eq!(
+        count_oshbc_files(&real_target),
+        0,
+        "symlink cache directory must refuse storing .oshbc files into target"
+    );
+
+    // 4. Symlink .oshbc inside a valid 0o700 dir is never followed on load and is atomically
+    //    replaced by a real 0o600 regular file without modifying the symlink target.
+    let valid_dir = tmp.path.join("valid-with-file-symlink");
+    let (cv1, _, ev1) = run_osh_script(&script, &valid_dir, &[]);
+    assert_eq!(cv1, 0, "stderr: {ev1}");
+    let cached_path = find_only_oshbc(&valid_dir);
+    let decoy = tmp.path.join("decoy.bin");
+    fs::write(&decoy, b"DO-NOT-CLOBBER").unwrap();
+    fs::remove_file(&cached_path).unwrap();
+    symlink(&decoy, &cached_path).unwrap();
+
+    let (cv2, outv2, ev2) = run_osh_script(&script, &valid_dir, &[]);
+    assert_eq!(cv2, 0, "stderr: {ev2}");
+    assert_eq!(outv2, "trust-ok\n");
+    assert_eq!(fs::read(&decoy).unwrap(), b"DO-NOT-CLOBBER");
+    let final_meta = fs::symlink_metadata(&cached_path).unwrap();
+    assert!(final_meta.file_type().is_file());
+    assert_eq!(final_meta.mode() & 0o777, 0o600);
 }
