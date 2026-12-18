@@ -201,12 +201,13 @@ impl BashParser<'_, '_, '_, '_> {
     pub(super) fn finalize_decl_array_assigns(
         &mut self,
         mut assigns: SmallVec<[Assignment; 2]>,
-        mut args: SmallVec<[WordId; 4]>,
+        args: SmallVec<[WordId; 4]>,
         redirs: SmallVec<[RedirId; 2]>,
         mut decl_array_assigns: SmallVec<[Assignment; 2]>,
         decl_has_other_args: bool,
         decl_needs_predeclare: bool,
         decl_is_readonly: bool,
+        decl_flag_count: usize,
         start_span: Span,
     ) -> StmtId {
         if !decl_has_other_args && assigns.is_empty() && !decl_needs_predeclare {
@@ -219,6 +220,8 @@ impl BashParser<'_, '_, '_, '_> {
                 start_span,
             );
         }
+        let mut array_name_words: SmallVec<[WordId; 2]> =
+            SmallVec::with_capacity(decl_array_assigns.len());
         for arr_a in &mut decl_array_assigns {
             if let AssignTarget::Var(sym) = arr_a.target
                 && let Some(name) = self.interner.try_resolve(sym).map(<[u8]>::to_vec)
@@ -226,25 +229,36 @@ impl BashParser<'_, '_, '_, '_> {
                 let wid = self
                     .unit
                     .alloc_word(WordExpr::literal(name, true), start_span);
-                args.push(wid);
+                array_name_words.push(wid);
             }
             arr_a.scope = AssignScope::Default;
         }
         for a in &mut assigns {
             a.scope = AssignScope::EnvPrefix;
         }
-        if decl_is_readonly {
-            let mut pre_args: SmallVec<[WordId; 4]> = SmallVec::with_capacity(args.len());
-            for (i, &wid) in args.iter().enumerate() {
+        let header_end = (1 + decl_flag_count).min(args.len());
+        let body = if decl_is_readonly {
+            // Restrict synthetic predeclaration strictly to the command, non-`r` option flags,
+            // and literal array names so non-array operands (e.g. `b=$((++i))`) and prefix
+            // assignments are evaluated exactly once in the final `ro_stmt`.
+            let mut pre_args: SmallVec<[WordId; 4]> =
+                SmallVec::with_capacity(header_end + array_name_words.len() + 1);
+            for (i, &wid) in args[..header_end].iter().enumerate() {
                 if i == 0
                     && let Some((w, _)) = self.unit.word(wid)
                     && w.parts.len() == 1
                     && let osh_hir::WordPart::Literal { bytes, .. } = &w.parts[0]
                     && bytes.as_bytes() == b"readonly"
                 {
+                    // `readonly` inside a function keeps global/existing scope (unlike `declare`),
+                    // so predeclare with `declare -g`.
                     pre_args.push(
                         self.unit
                             .alloc_word(WordExpr::literal(b"declare".to_vec(), true), start_span),
+                    );
+                    pre_args.push(
+                        self.unit
+                            .alloc_word(WordExpr::literal(b"-g".to_vec(), false), start_span),
                     );
                     continue;
                 }
@@ -275,9 +289,17 @@ impl BashParser<'_, '_, '_, '_> {
                 }
                 pre_args.push(wid);
             }
+            pre_args.extend_from_slice(&array_name_words);
+
+            let mut ro_args: SmallVec<[WordId; 4]> =
+                SmallVec::with_capacity(args.len() + array_name_words.len());
+            ro_args.extend_from_slice(&args[..header_end]);
+            ro_args.extend_from_slice(&array_name_words);
+            ro_args.extend_from_slice(&args[header_end..]);
+
             let pre_stmt = self.unit.alloc_stmt(
                 Stmt::Simple(SimpleCmd {
-                    assigns: assigns.clone(),
+                    assigns: SmallVec::new(),
                     args: pre_args,
                     redirs: SmallVec::new(),
                 }),
@@ -294,8 +316,8 @@ impl BashParser<'_, '_, '_, '_> {
             let ro_stmt = self.unit.alloc_stmt(
                 Stmt::Simple(SimpleCmd {
                     assigns,
-                    args,
-                    redirs,
+                    args: ro_args,
+                    redirs: SmallVec::new(),
                 }),
                 start_span,
             );
@@ -307,39 +329,79 @@ impl BashParser<'_, '_, '_, '_> {
                 },
                 start_span,
             );
-            return self.unit.alloc_stmt(
+            self.unit.alloc_stmt(
                 Stmt::List {
                     first: pre_and_arr,
                     op: ListOp::And,
                     second: ro_stmt,
                 },
                 start_span,
+            )
+        } else {
+            let mut pre_args: SmallVec<[WordId; 4]> =
+                SmallVec::with_capacity(header_end + array_name_words.len());
+            pre_args.extend_from_slice(&args[..header_end]);
+            pre_args.extend_from_slice(&array_name_words);
+            let has_rest = args.len() > header_end || !assigns.is_empty();
+            let pre_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: SmallVec::new(),
+                    args: pre_args,
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
             );
+            let array_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: decl_array_assigns,
+                    args: SmallVec::new(),
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
+            );
+            let pre_and_arr = self.unit.alloc_stmt(
+                Stmt::List {
+                    first: pre_stmt,
+                    op: ListOp::And,
+                    second: array_stmt,
+                },
+                start_span,
+            );
+            if has_rest {
+                let rest_stmt = self.unit.alloc_stmt(
+                    Stmt::Simple(SimpleCmd {
+                        assigns,
+                        args,
+                        redirs: SmallVec::new(),
+                    }),
+                    start_span,
+                );
+                self.unit.alloc_stmt(
+                    Stmt::List {
+                        first: pre_and_arr,
+                        op: ListOp::And,
+                        second: rest_stmt,
+                    },
+                    start_span,
+                )
+            } else {
+                pre_and_arr
+            }
+        };
+        if redirs.is_empty() {
+            body
+        } else {
+            // Apply redirections once around the entire lowered declaration so a failing
+            // redirection aborts before any array or variable mutation occurs.
+            self.unit.alloc_stmt(
+                Stmt::Block {
+                    body,
+                    scope: osh_hir::BlockScopeKind::Shared,
+                    redirs,
+                },
+                start_span,
+            )
         }
-        let first = self.unit.alloc_stmt(
-            Stmt::Simple(SimpleCmd {
-                assigns,
-                args,
-                redirs: redirs.clone(),
-            }),
-            start_span,
-        );
-        let second = self.unit.alloc_stmt(
-            Stmt::Simple(SimpleCmd {
-                assigns: decl_array_assigns,
-                args: SmallVec::new(),
-                redirs,
-            }),
-            start_span,
-        );
-        self.unit.alloc_stmt(
-            Stmt::List {
-                first,
-                op: ListOp::Seq,
-                second,
-            },
-            start_span,
-        )
     }
 }
 

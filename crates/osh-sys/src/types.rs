@@ -577,16 +577,10 @@ pub trait OsWorld {
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
 
     /// Retrieves metadata for an already-open descriptor (`fstat`).
-    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
-        let _ = fd;
-        Err(SysError::new(libc::ENOSYS, "fstat"))
-    }
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
 
     /// Truncates an already-open writable descriptor to `len` bytes (`ftruncate`).
-    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
-        let _ = (fd, len);
-        Err(SysError::new(libc::ENOSYS, "ftruncate"))
-    }
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
 
     /// Retrieves metadata for `path`, following symbolic links.
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;

@@ -210,7 +210,14 @@ fn save_history_file<W: OsWorld>(
         }
     };
     if !append {
-        let file_id = world.fstat_fd(fd).ok().map(|m| (m.dev, m.ino));
+        let file_id = match world.fstat_fd(fd) {
+            Ok(m) => Some((m.dev, m.ino)),
+            Err(err) => {
+                let _ = world.close_fd(fd);
+                write_stderr(world, "fc", &err.to_string());
+                return Ok(ExitStatus::FAILURE);
+            }
+        };
         if host.is_history_file_write_protected(file_id, path) {
             let _ = world.close_fd(fd);
             write_stderr(world, "fc", "refusing to overwrite unreadable history file");

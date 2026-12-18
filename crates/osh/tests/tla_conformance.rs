@@ -236,9 +236,11 @@ impl OsWorld for TraceWorld {
         fn setpgid(&mut self, pid: Pid, pgid: Pgid) -> Result<(), SysError>;
         fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError>;
         fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError>;
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
     }
     delegate_world! {
         fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
         fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;

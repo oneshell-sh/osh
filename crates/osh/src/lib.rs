@@ -89,4 +89,58 @@ mod tests {
         assert_eq!(final_st, ExitStatus::SUCCESS);
         assert_eq!(sess.world.stdout_bytes(), b"hello world\nbye\n");
     }
+
+    #[test]
+    fn wave15_fstat_failure_fails_closed_for_histfile_and_fc_write() {
+        let mut world = MockWorld::new();
+        let seed = b"echo keep_protected\n";
+        world.add_file("/hist_protected", seed.to_vec());
+        assert!(world.set_file_dev_ino("/hist_protected", 42, 777));
+
+        let mut sess = ShellSession::new_fast(world, DialectId::Zsh, true);
+        assert_eq!(
+            sess.eval_source(
+                b"HISTFILE=/hist_protected\nHISTSIZE=100\nSAVEHIST=100\nsetopt SHARE_HISTORY\n"
+            ),
+            ExitStatus::SUCCESS
+        );
+        sess.host
+            .hist_tracker
+            .record_unreadable(Some((42, 777)), b"/hist_protected");
+
+        // Inject `fstat_fd` failure: neither `on_startup` (`inspect_disk_hist`) nor
+        // `on_pre_prompt` (`sync_locked`) may clear inode `(42, 777)` protection.
+        sess.world.set_fail_fstat(true);
+        sess.host
+            .hist_tracker
+            .on_startup(&mut sess.state, &mut sess.world);
+        assert!(
+            sess.host
+                .hist_tracker
+                .is_write_protected(Some((42, 777)), b"/hist_protected"),
+            "inspect_disk_hist must fail closed and retain inode protection when fstat_fd fails"
+        );
+        sess.host
+            .hist_tracker
+            .on_pre_prompt(&mut sess.state, &mut sess.world);
+        assert!(
+            sess.host
+                .hist_tracker
+                .is_write_protected(Some((42, 777)), b"/hist_protected"),
+            "sync_locked must fail closed and retain inode protection when fstat_fd fails"
+        );
+
+        // `fc -W` must also fail closed when `fstat_fd` errors, refusing to truncate or overwrite.
+        let rc = sess.eval_source(b"fc -W /hist_protected");
+        assert_eq!(
+            rc,
+            ExitStatus::FAILURE,
+            "fc -W must fail closed when fstat_fd fails"
+        );
+        assert_eq!(
+            sess.world.virtual_file("/hist_protected"),
+            Some(seed.as_slice()),
+            "fc -W must not truncate or overwrite file bytes when fstat_fd fails"
+        );
+    }
 }

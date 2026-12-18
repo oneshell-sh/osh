@@ -161,10 +161,6 @@ pub(crate) fn builtin_print<W: OsWorld>(
         }
     }
 
-    if to_history {
-        return Ok(ExitStatus::SUCCESS);
-    }
-
     let mut items: Vec<SmallBytes> = fp.rest().to_vec();
     if filter_match {
         if items.is_empty() {
@@ -315,6 +311,14 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 out.extend_from_slice(&expanded);
             }
         }
+    }
+
+    if to_history {
+        if !items.is_empty() {
+            let (ts, _) = world.realtime_now();
+            state.history.push(ts, SmallBytes::from(out));
+        }
+        return Ok(ExitStatus::SUCCESS);
     }
 
     if to_buffer_stack {

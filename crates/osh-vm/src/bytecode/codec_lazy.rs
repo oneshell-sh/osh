@@ -525,10 +525,11 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
             | Op::TryAlwaysEnd
             | Op::Safepoint
             | Op::ReturnFrame => {}
-            Op::PushRedirs(idx) => {
+            Op::PushRedirs { idx, fail_target } => {
                 if (idx as usize) >= rlists {
                     return Err(BytecodeCodecError::InvalidChunkIndex);
                 }
+                check_pc(fail_target)?;
             }
             Op::ExecSimple(id)
             | Op::ExecPipeline(id)

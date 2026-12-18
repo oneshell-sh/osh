@@ -656,6 +656,7 @@ impl OsWorld for FaultHistWorld {
         fn spawn_multio_tee(&mut self, i: Fd, o: &[Fd]) -> Result<Pid, SysError>;
         fn spawn_multio_cat(&mut self, i: &[Fd], o: Fd) -> Result<Pid, SysError>;
         fn chdir(&mut self, p: &NulFreeBytes) -> Result<(), SysError>;
+        fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError>;
         fn umask(&mut self, mask: Option<u32>) -> u32;
         fn raw_mode_enter(&mut self, fd: Fd) -> Result<SavedTermios, SysError>;
         fn raw_mode_restore(&mut self, fd: Fd, s: &SavedTermios) -> Result<(), SysError>;
@@ -664,6 +665,7 @@ impl OsWorld for FaultHistWorld {
     delegate_os_world! {
         fn pending_signals_atomic(&self) -> &std::sync::atomic::AtomicU64;
         fn getcwd(&self) -> Result<NulFreeBytes, SysError>;
+        fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError>;
         fn stat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn lstat(&self, p: &NulFreeBytes) -> Result<FileMeta, SysError>;
         fn read_dir(&self, p: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError>;

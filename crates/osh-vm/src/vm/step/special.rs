@@ -642,7 +642,7 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
     if !ctx.state.hot_opt(osh_state::HotOptions::XTRACE)
-        && let Some(st) = super::try_exec_readonly_subshell(ctx, unit, body)?
+        && let Some(st) = super::nullcmd::try_exec_readonly_subshell(ctx, unit, body)?
     {
         return Ok(Some(st));
     }

@@ -2,7 +2,7 @@
 
 use osh_core::{ArrayBase, ExitStatus, Fd, NulPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_state::{InPlaceOutcome, ShellState, Value};
+use osh_state::{InPlaceOutcome, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
@@ -318,14 +318,31 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
     }
 
     // Phase 1 (zero-side-effect preflight): validate target writability (including readonly
-    // variables and nameref chains) and input FD openness BEFORE consuming any stream bytes or
-    // mutating the destination array.
+    // variables, nameref chains, and associative-array targets) and input FD openness BEFORE
+    // consuming any stream bytes or mutating the destination array.
     let sym = state.intern(target_name);
-    if let Err(err) = state
-        .scopes
-        .check_writable(sym, AssignScope::Array, state.policy.scope_mode)
-    {
-        write_stderr(world, "mapfile", &err.format_with_interner(&state.interner));
+    let existing_slot =
+        match state
+            .scopes
+            .check_writable(sym, AssignScope::Array, state.policy.scope_mode)
+        {
+            Ok(slot) => slot,
+            Err(err) => {
+                write_stderr(world, "mapfile", &err.format_with_interner(&state.interner));
+                return Ok(ExitStatus::FAILURE);
+            }
+        };
+    if existing_slot.is_some_and(|slot| {
+        slot.flags.contains(VarFlags::ASSOC) || matches!(slot.value, Some(Value::AssocArray(_)))
+    }) {
+        write_stderr(
+            world,
+            "mapfile",
+            &format!(
+                "{}: cannot assign to associative array",
+                String::from_utf8_lossy(target_name)
+            ),
+        );
         return Ok(ExitStatus::FAILURE);
     }
     match world.dup_high_cloexec(in_fd, Fd::new(10).unwrap_or(Fd::STDERR)) {

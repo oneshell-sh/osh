@@ -83,7 +83,8 @@ pub enum Op {
     /// Sets `state.last_status` directly.
     SetStatus(ExitStatus),
     /// Applies redirection list `chunk.redir_lists[idx]` and pushes a saved-FD frame.
-    PushRedirs(u32),
+    /// On a non-control redirection error, records status 1 and jumps to `fail_target` (past `PopRedirs`).
+    PushRedirs { idx: u32, fail_target: u32 },
     /// Pops and restores the top saved-FD frame.
     PopRedirs,
     /// Pushes a lexical variable scope (`ScopeKind::LexicalBlock`).
@@ -461,7 +462,10 @@ impl Compiler<'_> {
             return body(self);
         }
         let idx = self.alloc_redirs(redirs);
-        self.emit(Op::PushRedirs(idx));
+        let push_pc = self.emit(Op::PushRedirs {
+            idx,
+            fail_target: 0,
+        });
         let start_pc = self.pc();
         body(self)?;
         let end_pc = self.pc();
@@ -471,6 +475,11 @@ impl Compiler<'_> {
             kind: UnwindKind::RestoreRedir,
         });
         self.emit(Op::PopRedirs);
+        let after_pc = self.pc();
+        self.ops[push_pc] = Op::PushRedirs {
+            idx,
+            fail_target: after_pc,
+        };
         Ok(())
     }
 

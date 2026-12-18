@@ -412,3 +412,143 @@ fn finding_mapfile_readonly_destination_preserves_entire_stdin_stream() {
         );
     }
 }
+
+#[test]
+fn wave15_bash_declare_readonly_array_single_eval_scope_and_redirs() {
+    let cases = [
+        "i=0; declare -ra a=(foo) b=$((++i)); echo \"$i:${a[0]}:$b\"",
+        "declare -ra c=(bar) d=\"${c[0]}\"; echo \"${c[0]}:$d\"",
+        "declare -a c=(bar) d=\"${c[0]}\"; echo \"${c[0]}:$d\"",
+        "i=0; X=$((++i)) declare -ra a=(foo) b=$((++i)); echo \"$i:${a[0]}:$b\"",
+        "f() { readonly a=(inner); }; f; echo \"global_ro:${a[0]}\"",
+        "f() { declare -r b=(inner); }; f; echo \"local_decl:${b[0]-unset}\"",
+        "declare -ra -- e=(ok) f=2; echo \"${e[0]}:$f\"",
+        "declare -ra g=(baz) >/nonexistent_dir_osh_w15/x 2>/dev/null; rc=$?; g=mutable; echo \"redir:$rc:$g\"",
+    ];
+    for script in cases {
+        let (b_out, b_rc) = run_bash(script);
+        let (o_out, o_rc) = run_osh_bash(script);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (b_out.clone(), b_rc),
+            "bash declare/readonly array mismatch for `{script}`:\n  osh={:?} ({o_rc})\n  bash={:?} ({b_rc})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&b_out),
+        );
+    }
+}
+
+#[test]
+fn wave15_histfile_hardlink_fc_read_clears_original_path_and_no_append_exit() {
+    let dir = std::env::temp_dir().join(format!("osh-w15-hardlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let hist_a = dir.join("hist_a");
+    let hist_b = dir.join("hist_b");
+    std::fs::write(&hist_a, b"echo seed_entry\n").expect("seed hist_a");
+    std::fs::hard_link(&hist_a, &hist_b).expect("hardlink hist_b -> hist_a");
+    std::fs::set_permissions(&hist_a, std::fs::Permissions::from_mode(0o200))
+        .expect("chmod 0200 hist_a");
+
+    // Drive the real interactive ZLE loop (`UnixWorld`, non-TTY EOF stdin -> runs `precmd` then
+    // exits via `hist_tracker.on_exit`):
+    // 1. `fc -W` triggers deferred startup load on write-only `hist_a` (0200) -> protects
+    //    `(dev, ino)` and sets `startup_read_failed = true` without polluting path-only fallback.
+    // 2. `chmod 0600` + `fc -R hist_b` (hardlink to same inode) recovers & clears both inode
+    //    protection and `startup_read_failed`.
+    // 3. `fc -W hist_a` (original path) must now succeed (rc=0).
+    // 4. `print -s` adds a new session history entry; exiting under `NO_APPEND_HISTORY` must
+    //    persist it to `hist_a`.
+    let mut sess = ShellSession::new_fast(UnixWorld::new(), DialectId::Zsh, true);
+    let setup = format!(
+        "HISTFILE='{a}'\n\
+         HISTSIZE=100\n\
+         SAVEHIST=100\n\
+         setopt NO_APPEND_HISTORY\n\
+         precmd() {{\n\
+           if (( ! _did )); then\n\
+             _did=1\n\
+             fc -W 2>/dev/null\n\
+             PRE_RC=$?\n\
+             print -s 'echo local_before_recovery'\n\
+             /bin/chmod 0600 '{a}'\n\
+             fc -R '{b}'\n\
+             READ_RC=$?\n\
+             fc -W '{a}'\n\
+             WRITE_RC=$?\n\
+             print -s 'echo recovered_exit_entry'\n\
+           fi\n\
+         }}\n",
+        a = hist_a.display(),
+        b = hist_b.display(),
+    );
+    assert_eq!(sess.eval_source(setup.as_bytes()), ExitStatus::SUCCESS);
+    let _ = sess.run_interactive_zle();
+
+    let get_var = |sess: &mut ShellSession<UnixWorld>, name: &str| {
+        let sym = sess.state.intern_str(name);
+        sess.state
+            .scopes
+            .get(sym, sess.state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' ').as_bytes().to_vec())
+    };
+    assert_eq!(
+        get_var(&mut sess, "PRE_RC").as_deref(),
+        Some(b"1".as_slice()),
+        "fc -W before hardlink recovery must fail"
+    );
+    assert_eq!(
+        get_var(&mut sess, "READ_RC").as_deref(),
+        Some(b"0".as_slice()),
+        "fc -R via hardlink must succeed after chmod 0600"
+    );
+    assert_eq!(
+        get_var(&mut sess, "WRITE_RC").as_deref(),
+        Some(b"0".as_slice()),
+        "fc -W via original path must succeed after hardlink fc -R cleared inode protection"
+    );
+
+    let after = std::fs::read_to_string(&hist_a).expect("read hist_a after exit");
+    assert!(
+        after.contains("echo recovered_exit_entry"),
+        "NO_APPEND_HISTORY exit must persist new history after hardlink fc -R recovery; got:\n{after}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave15_mapfile_assoc_array_target_preserves_entire_stdin_stream() {
+    let cases = [
+        "declare -A a=([k]=old); mapfile a 2>/dev/null; rc=$?; read -r x; echo \"assoc:$rc:${a[k]}:$x\"",
+        "declare -A a=([k]=old); declare -n ref=a; mapfile ref 2>/dev/null; rc=$?; read -r x; echo \"assocref:$rc:${a[k]}:$x\"",
+        "declare -A empty; mapfile empty 2>/dev/null; rc=$?; read -r x; echo \"emptyassoc:$rc:$x\"",
+    ];
+    for script in cases {
+        let run_piped = |bin: &str, args: &[&str]| {
+            Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(b"hello\n");
+                    }
+                    child.wait_with_output()
+                })
+                .expect("run piped mapfile assoc test")
+        };
+        let bash_out = run_piped(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
+        let osh_out = run_piped(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        assert_eq!(
+            (osh_out.stdout.clone(), osh_out.status.code()),
+            (bash_out.stdout.clone(), bash_out.status.code()),
+            "piped assoc mapfile mismatch for `{script}`:\n  osh={:?}\n  bash={:?}",
+            String::from_utf8_lossy(&osh_out.stdout),
+            String::from_utf8_lossy(&bash_out.stdout),
+        );
+    }
+}

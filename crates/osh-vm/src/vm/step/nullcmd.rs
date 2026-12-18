@@ -1,15 +1,18 @@
 //! Zsh `NULLCMD` / `READNULLCMD` / `CSH_NULL_CMD` redirection-only simple-command execution.
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_hir::{HirUnit, OpenMode, RedirKind};
+use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt};
 use osh_sys::OsWorld;
 
+use crate::arith::{pure_builtin_head, static_literal_bytes};
 use crate::error::VmError;
+use crate::expand::expand_word_fields;
 use crate::redir::{apply_redirs, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
+use crate::vm::step::special;
 
 fn is_cfor_loop(chunk: &crate::bytecode::BytecodeChunk, break_pc: u32) -> bool {
     chunk.loop_meta.iter().any(|m| {
@@ -200,4 +203,64 @@ fn copy_fd_to_fd<W: OsWorld>(world: &mut W, src: Fd, dst: Fd) -> ExitStatus {
             Err(_) => return ExitStatus::FAILURE,
         }
     }
+}
+
+pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &osh_hir::HirUnit,
+    mut stmt_id: osh_hir::StmtId,
+) -> Result<Option<ExitStatus>, VmError> {
+    let sc = loop {
+        match unit.stmt(stmt_id).map(|(s, _)| s) {
+            Some(Stmt::Simple(sc)) => break sc,
+            Some(Stmt::Pipeline {
+                stages,
+                negated: false,
+                timed: false,
+                ..
+            }) if stages.len() == 1 => stmt_id = stages[0],
+            _ => return Ok(None),
+        }
+    };
+    if !sc.assigns.is_empty()
+        || !sc.redirs.is_empty()
+        || !sc
+            .args
+            .iter()
+            .all(|&w| super::word_is_pure_no_side_effect(unit, w))
+    {
+        return Ok(None);
+    }
+    let Some((cmd, arg_start, forced)) = pure_builtin_head(unit, &sc.args, ctx.state) else {
+        return Ok(None);
+    };
+    let is_cmd_v = cmd == b"command"
+        && sc
+            .args
+            .get(arg_start + 1)
+            .and_then(|&w| static_literal_bytes(unit, w))
+            .is_some_and(|f| matches!(f, b"-v" | b"-V"));
+    if !(is_cmd_v
+        || matches!(
+            cmd,
+            b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
+        ))
+        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
+        || !ctx.state.modules.is_builtin_enabled(cmd)
+        || (!forced && ctx.state.disabled_builtins.contains(cmd))
+    {
+        return Ok(None);
+    }
+    let res = special::with_subshell_vm_guard(ctx, true, |c| {
+        let mut args = Vec::with_capacity(sc.args.len().saturating_sub(arg_start + 1));
+        for &w in &sc.args[arg_start + 1..] {
+            args.extend(expand_word_fields(c, unit, w)?);
+        }
+        match cmd {
+            b":" | b"true" => Ok(ExitStatus::SUCCESS),
+            b"false" => Ok(ExitStatus::FAILURE),
+            _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
+        }
+    });
+    Ok(Some(special::finish_inproc_status(ctx.world, res)))
 }

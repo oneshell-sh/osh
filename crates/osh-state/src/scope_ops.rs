@@ -29,22 +29,24 @@ pub enum InPlaceOutcome {
 impl ScopeStack {
     /// Pure zero-mutation preflight verifying that assigning to `name` in `scope` is permitted
     /// (follows nameref chains and rejects `READONLY` targets and nameref cycles without mutating
-    /// any slot or scope epoch).
+    /// any slot or scope epoch). Returns the resolved existing slot, if any.
     pub fn check_writable(
         &self,
         name: Symbol,
         scope: AssignScope,
         mode: ScopeLookupMode,
-    ) -> Result<(), StateError> {
+    ) -> Result<Option<&VarSlot>, StateError> {
         let (target_name, target_frame, existing_slot) =
             self.locate_assign_target(name, scope, mode)?;
         if let Some(idx) = existing_slot
             && let ScopeCell::Slot(slot) = &self.frames[target_frame].slots[idx]
-            && slot.flags.contains(VarFlags::READONLY)
         {
-            return Err(StateError::ReadonlyVariable { name: target_name });
+            if slot.flags.contains(VarFlags::READONLY) {
+                return Err(StateError::ReadonlyVariable { name: target_name });
+            }
+            return Ok(Some(slot));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Maximum number of recycled frame slot buffers retained in [`ScopeStack::frame_storage_pool`].

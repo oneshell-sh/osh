@@ -82,6 +82,7 @@ pub struct MockWorld {
     child_statuses: BTreeMap<Pid, WaitStatus>,
     queued_spawn_statuses: VecDeque<WaitStatus>,
     spawn_hook: Option<MockSpawnHook>,
+    fail_fstat: bool,
 }
 
 impl fmt::Debug for MockWorld {
@@ -168,7 +169,13 @@ impl MockWorld {
             child_statuses: BTreeMap::new(),
             queued_spawn_statuses: VecDeque::new(),
             spawn_hook: None,
+            fail_fstat: false,
         }
+    }
+
+    /// Forces [`OsWorld::fstat_fd`] to return `EIO` when `fail` is `true` (for fault-injection tests).
+    pub fn set_fail_fstat(&mut self, fail: bool) {
+        self.fail_fstat = fail;
     }
 
     /// Replaces the buffered bytes available on virtual `STDIN` (FD 0).
@@ -574,6 +581,9 @@ impl OsWorld for MockWorld {
     }
 
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        if self.fail_fstat {
+            return Err(SysError::new(libc::EIO, "fstat"));
+        }
         let slot = self
             .fds
             .get(&fd)

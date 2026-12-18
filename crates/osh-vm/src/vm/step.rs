@@ -11,7 +11,7 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_bytes};
+use crate::arith::coerce_scalar_to_arith;
 use crate::bytecode::{BytecodeChunk, Op};
 use crate::cond::eval_cond_status;
 use crate::error::{ControlFlow, VmError};
@@ -56,7 +56,7 @@ impl ShellVm {
                 state.last_status = st;
                 Ok(ControlFlow::Normal)
             }
-            Op::PushRedirs(idx) => {
+            Op::PushRedirs { idx, fail_target } => {
                 let redirs = &chunk.redir_lists[idx as usize];
                 self.push_proc_sub_scope();
                 let res = {
@@ -66,9 +66,20 @@ impl ShellVm {
                 let psubs = self.pop_proc_sub_scope();
                 let mut saved = match res {
                     Ok(s) => s,
-                    Err(err) => {
+                    Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
                         Self::cleanup_proc_subs(world, psubs);
                         return Err(err);
+                    }
+                    Err(err) => {
+                        Self::cleanup_proc_subs(world, psubs);
+                        let _ = crate::redir::write_all_fd(
+                            world,
+                            osh_core::Fd::STDERR,
+                            format!("osh: {err}\n").as_bytes(),
+                        );
+                        state.last_status = ExitStatus::FAILURE;
+                        frames.last_mut().expect("active frame").pc = fail_target as usize;
+                        return Ok(ControlFlow::Normal);
                     }
                 };
                 saved.extend_proc_subs(psubs);
@@ -682,64 +693,4 @@ pub(super) fn report_no_exec_bad_subst<W: OsWorld>(
             }
         }
     }
-}
-
-pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &osh_hir::HirUnit,
-    mut stmt_id: osh_hir::StmtId,
-) -> Result<Option<ExitStatus>, VmError> {
-    let sc = loop {
-        match unit.stmt(stmt_id).map(|(s, _)| s) {
-            Some(Stmt::Simple(sc)) => break sc,
-            Some(Stmt::Pipeline {
-                stages,
-                negated: false,
-                timed: false,
-                ..
-            }) if stages.len() == 1 => stmt_id = stages[0],
-            _ => return Ok(None),
-        }
-    };
-    if !sc.assigns.is_empty()
-        || !sc.redirs.is_empty()
-        || !sc
-            .args
-            .iter()
-            .all(|&w| word_is_pure_no_side_effect(unit, w))
-    {
-        return Ok(None);
-    }
-    let Some((cmd, arg_start, forced)) = pure_builtin_head(unit, &sc.args, ctx.state) else {
-        return Ok(None);
-    };
-    let is_cmd_v = cmd == b"command"
-        && sc
-            .args
-            .get(arg_start + 1)
-            .and_then(|&w| static_literal_bytes(unit, w))
-            .is_some_and(|f| matches!(f, b"-v" | b"-V"));
-    if !(is_cmd_v
-        || matches!(
-            cmd,
-            b":" | b"true" | b"false" | b"type" | b"whence" | b"which"
-        ))
-        || !ctx.builtins.is_builtin(cmd, ctx.state.policy.dialect)
-        || !ctx.state.modules.is_builtin_enabled(cmd)
-        || (!forced && ctx.state.disabled_builtins.contains(cmd))
-    {
-        return Ok(None);
-    }
-    let res = special::with_subshell_vm_guard(ctx, true, |c| {
-        let mut args = Vec::with_capacity(sc.args.len().saturating_sub(arg_start + 1));
-        for &w in &sc.args[arg_start + 1..] {
-            args.extend(expand_word_fields(c, unit, w)?);
-        }
-        match cmd {
-            b":" | b"true" => Ok(ExitStatus::SUCCESS),
-            b"false" => Ok(ExitStatus::FAILURE),
-            _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
-        }
-    });
-    Ok(Some(special::finish_inproc_status(ctx.world, res)))
 }

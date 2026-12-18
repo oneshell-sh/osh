@@ -428,6 +428,8 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         let mut decl_has_other_args = false;
         let mut decl_needs_predeclare = false;
         let mut decl_is_readonly = false;
+        let mut decl_flag_count = 0usize;
+        let mut decl_options_ended = false;
 
         loop {
             let cmd_pos = args.is_empty() && assigns.is_empty() && redirs.is_empty();
@@ -477,12 +479,15 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                             decl_is_readonly = true;
                         }
                     } else if let Some(scope) = decl_scope {
-                        if let Some(next_sc) = update_decl_scope(scope, raw.as_bytes()) {
+                        if !decl_options_ended && raw.as_bytes() == b"--" {
+                            decl_options_ended = true;
+                            decl_flag_count += 1;
+                        } else if !decl_options_ended
+                            && let Some(next_sc) = update_decl_scope(scope, raw.as_bytes())
+                        {
                             decl_scope = Some(next_sc);
-                            if raw.as_bytes().starts_with(b"-")
-                                && raw.as_bytes() != b"--"
-                                && raw.as_bytes().contains(&b'r')
-                            {
+                            decl_flag_count += 1;
+                            if raw.as_bytes().starts_with(b"-") && raw.as_bytes().contains(&b'r') {
                                 decl_is_readonly = true;
                             }
                             if raw.as_bytes().iter().any(|&b| {
@@ -493,13 +498,16 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                         } else if let Some(arr_a) =
                             self.try_parse_decl_array_assign(&raw, tok.span, scope)?
                         {
+                            decl_options_ended = true;
                             decl_array_assigns.push(arr_a);
                             continue;
                         } else if let Some(wid) = self.try_alloc_decl_scalar_word(&raw, tok.span)? {
+                            decl_options_ended = true;
                             decl_has_other_args = true;
                             args.push(wid);
                             continue;
                         } else {
+                            decl_options_ended = true;
                             decl_has_other_args = true;
                         }
                     }
@@ -535,6 +543,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 decl_has_other_args,
                 decl_needs_predeclare,
                 decl_is_readonly,
+                decl_flag_count,
                 start_span,
             ));
         }

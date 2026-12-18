@@ -41,12 +41,13 @@ pub(crate) struct HistFileTracker {
     tracked_path: Option<SmallBytes>,
     file_entry_count: usize,
     startup_read_failed: bool,
+    startup_failed_inode: Option<(u64, u64)>,
     started: bool,
     /// Filesystem identities `(dev, ino)` whose history read failed in this session and have
     /// not yet been read cleanly; persists across `$HISTFILE` reassignments so `fc -W` (via
     /// any path alias, symlink, or hardlink) and `NO_APPEND_HISTORY` exit never truncate them.
     protected_unreadable_inodes: HashSet<(u64, u64)>,
-    /// Raw-path fallback for unreadable history files whose `stat(2)` also failed.
+    /// Raw-path fallback used ONLY when `stat(2)`/`fstat(2)` also failed to yield `(dev, ino)`.
     protected_unreadable_paths: HashSet<SmallBytes>,
 }
 
@@ -87,16 +88,27 @@ impl HistFileTracker {
     pub(crate) fn record_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
         if let Some(id) = file_id {
             self.protected_unreadable_inodes.insert(id);
+        } else {
+            self.protected_unreadable_paths
+                .insert(SmallBytes::from_slice(path));
         }
-        self.protected_unreadable_paths
-            .insert(SmallBytes::from_slice(path));
     }
 
     pub(crate) fn clear_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
         if let Some(id) = file_id {
             self.protected_unreadable_inodes.remove(&id);
+            if self.startup_read_failed && self.startup_failed_inode == Some(id) {
+                self.startup_read_failed = false;
+                self.startup_failed_inode = None;
+            }
         }
         self.protected_unreadable_paths.remove(path);
+        if self.startup_read_failed
+            && self.startup_failed_inode.is_none()
+            && self.tracked_path.as_ref().map(SmallBytes::as_bytes) == Some(path)
+        {
+            self.startup_read_failed = false;
+        }
     }
 
     #[must_use]
@@ -119,6 +131,7 @@ impl HistFileTracker {
                 stamp,
             } => {
                 self.startup_read_failed = false;
+                self.startup_failed_inode = None;
                 self.clear_unreadable(Some((stamp.0, stamp.1)), path.as_bytes());
                 self.file_entry_count = state.history.load_from_bytes(&bytes);
                 let last = state.history.last_id();
@@ -130,9 +143,11 @@ impl HistFileTracker {
             }
             DiskHistState::Missing => {
                 self.startup_read_failed = false;
+                self.startup_failed_inode = None;
             }
             DiskHistState::Unreadable { file_id } => {
                 self.startup_read_failed = true;
+                self.startup_failed_inode = file_id;
                 self.record_unreadable(file_id, path.as_bytes());
             }
         }
@@ -318,50 +333,63 @@ impl HistFileTracker {
         path: &NulFreeBytes,
         saved_id_cutoff: Option<u64>,
     ) -> bool {
-        let m = match world.stat(path) {
-            Ok(m) => m,
+        let fd = match world.open_fd(path, OpenFlags::READ_ONLY, 0) {
+            Ok(fd) => fd,
             Err(e) if e.is_not_found() => return true,
             Err(_) => {
-                self.record_unreadable(None, path.as_bytes());
+                let fid = world.stat(path).ok().map(|m| (m.dev, m.ino));
+                self.record_unreadable(fid, path.as_bytes());
                 return false;
             }
         };
+        let Ok(m) = world.fstat_fd(fd) else {
+            let _ = world.close_fd(fd);
+            self.record_unreadable(None, path.as_bytes());
+            return false;
+        };
+        let fid = Some((m.dev, m.ino));
         if !m.is_file {
-            self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
+            let _ = world.close_fd(fd);
+            self.record_unreadable(fid, path.as_bytes());
             return false;
         }
         let cur = (m.dev, m.ino, m.mtime_sec, m.mtime_nsec);
         if self.imported_file_stamp == Some(cur) && m.size == self.imported_file_size {
+            let _ = world.close_fd(fd);
+            self.clear_unreadable(fid, path.as_bytes());
             return true;
         }
         let same_ino = self
             .imported_file_stamp
             .is_some_and(|(d, i, _, _)| d == m.dev && i == m.ino);
         if same_ino && m.size > self.imported_file_size {
-            match read_from_offset(world, path, self.imported_file_size) {
-                Ok((tail, total)) if total >= self.imported_file_size => {
-                    if !tail.is_empty() {
-                        let mut incoming = HistoryStore::new();
-                        let loaded = incoming.load_from_bytes(&tail);
-                        self.push_incoming_entries(state, incoming.entries());
-                        self.file_entry_count += loaded;
-                    }
-                    self.imported_file_size = total;
-                    self.imported_file_stamp = Some(cur);
-                    return true;
+            let tail_res = read_fd_from_offset(world, fd, self.imported_file_size);
+            if let Ok((tail, total)) = tail_res
+                && total >= self.imported_file_size
+            {
+                let _ = world.close_fd(fd);
+                if !tail.is_empty() {
+                    let mut incoming = HistoryStore::new();
+                    let loaded = incoming.load_from_bytes(&tail);
+                    self.push_incoming_entries(state, incoming.entries());
+                    self.file_entry_count += loaded;
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
-                    return false;
-                }
+                self.imported_file_size = total;
+                self.imported_file_stamp = Some(cur);
+                self.clear_unreadable(fid, path.as_bytes());
+                return true;
             }
+            let _ = world.close_fd(fd);
+            self.record_unreadable(fid, path.as_bytes());
+            return false;
         }
-        let Ok((bytes, total)) = read_from_offset(world, path, 0) else {
-            self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
+        let read_res = read_fd_from_offset(world, fd, 0);
+        let _ = world.close_fd(fd);
+        let Ok((bytes, total)) = read_res else {
+            self.record_unreadable(fid, path.as_bytes());
             return false;
         };
-        self.clear_unreadable(Some((m.dev, m.ino)), path.as_bytes());
+        self.clear_unreadable(fid, path.as_bytes());
         let mut incoming = HistoryStore::new();
         let loaded = incoming.load_from_bytes(&bytes);
         let existing = state.history.entries();
@@ -425,6 +453,7 @@ impl HistFileTracker {
             self.unsynced_local_cmds.clear();
             self.file_entry_count = 0;
             self.startup_read_failed = false;
+            self.startup_failed_inode = None;
         }
         Some(nfb)
     }
@@ -448,22 +477,34 @@ impl HistFileTracker {
 }
 
 fn inspect_disk_hist<W: OsWorld>(world: &mut W, path: &NulFreeBytes) -> DiskHistState {
-    let meta = match world.stat(path) {
-        Ok(m) => m,
+    let fd = match world.open_fd(path, OpenFlags::READ_ONLY, 0) {
+        Ok(fd) => fd,
         Err(e) if e.is_not_found() => return DiskHistState::Missing,
-        Err(_) => return DiskHistState::Unreadable { file_id: None },
+        Err(_) => {
+            let file_id = world.stat(path).ok().map(|m| (m.dev, m.ino));
+            return DiskHistState::Unreadable { file_id };
+        }
+    };
+    let meta = match world.fstat_fd(fd) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = world.close_fd(fd);
+            return DiskHistState::Unreadable { file_id: None };
+        }
     };
     let file_id = Some((meta.dev, meta.ino));
     if !meta.is_file {
+        let _ = world.close_fd(fd);
         return DiskHistState::Unreadable { file_id };
     }
-    match read_from_offset(world, path, 0) {
+    let read_res = read_fd_from_offset(world, fd, 0);
+    let _ = world.close_fd(fd);
+    match read_res {
         Ok((bytes, total)) => DiskHistState::Readable {
             bytes,
             total,
             stamp: (meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec),
         },
-        Err(e) if e.is_not_found() => DiskHistState::Missing,
         Err(_) => DiskHistState::Unreadable { file_id },
     }
 }
@@ -492,10 +533,9 @@ struct HistFileLock<'w, W: OsWorld> {
 
 impl<'w, W: OsWorld> HistFileLock<'w, W> {
     fn acquire(world: &'w mut W, hist_path: &NulFreeBytes) -> Result<Self, SysError> {
-        let fd = open_hist_lock(world, hist_path, true)?;
         Ok(Self {
+            fd: Some(open_hist_lock(world, hist_path, true)?),
             world,
-            fd: Some(fd),
         })
     }
 
@@ -539,15 +579,7 @@ fn open_hist_lock<W: OsWorld>(
             "open",
         )
     })?;
-    let flags = OpenFlags {
-        read: false,
-        write: true,
-        create: true,
-        trunc: false,
-        append: false,
-        excl: false,
-        cloexec: true,
-    };
+    let flags = OpenFlags::WRITE_CREATE;
     // Dedicated sibling lockfile is intentionally never unlinked so concurrent sessions
     // serialize on the exact same inode across atomic `$HISTFILE` renames.
     let fd = world.open_fd(&lock_path, flags, 0o600)?;
@@ -639,16 +671,15 @@ fn suffix_prefix_overlap(existing: &[HistoryEntry], incoming: &[HistoryEntry]) -
         .unwrap_or(0)
 }
 
-fn read_from_offset<W: OsWorld>(
+fn read_fd_from_offset<W: OsWorld>(
     world: &mut W,
-    path: &NulFreeBytes,
+    fd: Fd,
     offset: u64,
 ) -> Result<(Vec<u8>, u64), SysError> {
-    let fd = world.open_fd(path, OpenFlags::READ_ONLY, 0)?;
     let (mut out, mut buf, mut total) = (Vec::new(), [0u8; 8192], 0u64);
-    let res = loop {
+    loop {
         match world.read_fd(fd, &mut buf) {
-            Ok(0) => break Ok(()),
+            Ok(0) => return Ok((out, total)),
             Ok(n) => {
                 let end = total.saturating_add(n as u64);
                 if end > offset {
@@ -657,11 +688,9 @@ fn read_from_offset<W: OsWorld>(
                 total = end;
             }
             Err(e) if e.is_interrupted() => continue,
-            Err(e) => break Err(e),
+            Err(e) => return Err(e),
         }
-    };
-    let _ = world.close_fd(fd);
-    res.map(|()| (out, total))
+    }
 }
 
 fn write_file<W: OsWorld>(

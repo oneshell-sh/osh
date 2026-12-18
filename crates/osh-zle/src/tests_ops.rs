@@ -565,6 +565,12 @@ impl OsWorld for FlakyRestoreWorld {
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError> {
         self.inner.chdir(path)
     }
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        self.inner.fstat_fd(fd)
+    }
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.inner.ftruncate_fd(fd, len)
+    }
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         self.inner.stat(path)
     }
