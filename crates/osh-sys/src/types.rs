@@ -639,10 +639,13 @@ pub trait OsWorld {
         Ok(())
     }
 
-    /// Attempts a non-blocking BSD file lock (`LOCK_NB`) on `fd`. Returns `Ok(true)` if
-    /// acquired, `Ok(false)` on `EWOULDBLOCK`/`EAGAIN`.
-    fn try_flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<bool, SysError> {
-        let _ = (fd, exclusive);
+    /// Acquires a POSIX `fcntl(F_SETLK / F_SETLKW)` whole-file advisory record lock on `fd`
+    /// (`F_WRLCK` when `exclusive`, `F_RDLCK` otherwise), retrying on `EINTR`.
+    ///
+    /// Returns `Ok(true)` if the lock was acquired, `Ok(false)` when `blocking == false` and
+    /// another process holds a conflicting lock (`EAGAIN` / `EACCES`).
+    fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
+        let _ = (fd, exclusive, blocking);
         Ok(true)
     }
 

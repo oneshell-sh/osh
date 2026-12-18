@@ -136,6 +136,22 @@ impl ArenaCheck {
     }
 }
 
+enum Work<'a> {
+    EnterStmt(StmtId),
+    FinishStmt(usize),
+    EnterWord(WordId),
+    FinishWord(usize),
+    EnterRedir(RedirId),
+    FinishRedir(usize),
+    EnterArith(ArithId),
+    FinishArith(usize),
+    EnterCond(CondId),
+    FinishCond(usize),
+    WordPart(&'a WordPart),
+    Param(&'a ParamExpand),
+    Modifier(&'a ZshModifier),
+}
+
 struct Verifier<'a> {
     unit: &'a HirUnit,
     stmts: ArenaCheck,
@@ -143,9 +159,12 @@ struct Verifier<'a> {
     redirs: ArenaCheck,
     ariths: ArenaCheck,
     conds: ArenaCheck,
+    stack: Vec<Work<'a>>,
 }
 
-/// Verifies all arena handles, root validity, and acyclicity across `unit`.
+/// Verifies all arena handles, root validity, and acyclicity across `unit` using an explicit
+/// heap-allocated 3-color DFS work stack (zero native Rust recursion, safe on deeply nested
+/// untrusted/decoded HIR archives).
 ///
 /// # Errors
 ///
@@ -166,44 +185,95 @@ pub fn verify_hir(unit: &HirUnit) -> Result<(), HirVerifyError> {
         redirs: ArenaCheck::new(unit.redirs.len()),
         ariths: ArenaCheck::new(unit.ariths.len()),
         conds: ArenaCheck::new(unit.conds.len()),
+        stack: Vec::with_capacity(64),
     };
-    v.stmt(unit.root)?;
+    v.run(Work::EnterStmt(unit.root))?;
     for i in 0..unit.stmts.len() {
-        v.stmt(StmtId(i as u32))?;
+        v.run(Work::EnterStmt(StmtId(i as u32)))?;
     }
     for i in 0..unit.words.len() {
-        v.word(WordId(i as u32))?;
+        v.run(Work::EnterWord(WordId(i as u32)))?;
     }
     for i in 0..unit.redirs.len() {
-        v.redir(RedirId(i as u32))?;
+        v.run(Work::EnterRedir(RedirId(i as u32)))?;
     }
     for i in 0..unit.ariths.len() {
-        v.arith(ArithId(i as u32))?;
+        v.run(Work::EnterArith(ArithId(i as u32)))?;
     }
     for i in 0..unit.conds.len() {
-        v.cond(CondId(i as u32))?;
+        v.run(Work::EnterCond(CondId(i as u32)))?;
     }
     Ok(())
 }
 
-impl Verifier<'_> {
-    fn words(&mut self, ids: &[WordId]) -> Result<(), HirVerifyError> {
-        ids.iter().try_for_each(|&w| self.word(w))
+impl<'a> Verifier<'a> {
+    fn push_words(&mut self, ids: &[WordId]) {
+        for &w in ids.iter().rev() {
+            self.stack.push(Work::EnterWord(w));
+        }
     }
 
-    fn redirs(&mut self, ids: &[RedirId]) -> Result<(), HirVerifyError> {
-        ids.iter().try_for_each(|&r| self.redir(r))
+    fn push_redirs(&mut self, ids: &[RedirId]) {
+        for &r in ids.iter().rev() {
+            self.stack.push(Work::EnterRedir(r));
+        }
     }
 
-    fn opt_word(&mut self, id: Option<WordId>) -> Result<(), HirVerifyError> {
-        id.map_or(Ok(()), |w| self.word(w))
+    fn push_opt_word(&mut self, id: Option<WordId>) {
+        if let Some(w) = id {
+            self.stack.push(Work::EnterWord(w));
+        }
     }
 
-    fn opt_arith(&mut self, id: Option<ArithId>) -> Result<(), HirVerifyError> {
-        id.map_or(Ok(()), |a| self.arith(a))
+    fn push_opt_arith(&mut self, id: Option<ArithId>) {
+        if let Some(a) = id {
+            self.stack.push(Work::EnterArith(a));
+        }
     }
 
-    fn stmt(&mut self, id: StmtId) -> Result<(), HirVerifyError> {
+    fn push_assignment(&mut self, assign: &Assignment) {
+        match &assign.rhs {
+            AssignRhs::Scalar(w) => self.stack.push(Work::EnterWord(*w)),
+            AssignRhs::Array(items) => {
+                for item in items.iter().rev() {
+                    match item {
+                        ArrayInitItem::Value(w) => self.stack.push(Work::EnterWord(*w)),
+                        ArrayInitItem::Keyed { key, value, .. } => {
+                            self.stack.push(Work::EnterWord(*value));
+                            self.stack.push(Work::EnterWord(*key));
+                        }
+                    }
+                }
+            }
+        }
+        if let AssignTarget::Subscript { index, .. } = &assign.target {
+            self.stack.push(Work::EnterWord(*index));
+        }
+    }
+
+    fn run(&mut self, root: Work<'a>) -> Result<(), HirVerifyError> {
+        self.stack.push(root);
+        while let Some(item) = self.stack.pop() {
+            match item {
+                Work::EnterStmt(id) => self.enter_stmt(id)?,
+                Work::FinishStmt(idx) => self.stmts.finish(idx),
+                Work::EnterWord(id) => self.enter_word(id)?,
+                Work::FinishWord(idx) => self.words.finish(idx),
+                Work::EnterRedir(id) => self.enter_redir(id)?,
+                Work::FinishRedir(idx) => self.redirs.finish(idx),
+                Work::EnterArith(id) => self.enter_arith(id)?,
+                Work::FinishArith(idx) => self.ariths.finish(idx),
+                Work::EnterCond(id) => self.enter_cond(id)?,
+                Work::FinishCond(idx) => self.conds.finish(idx),
+                Work::WordPart(part) => self.visit_word_part(part),
+                Work::Param(param) => self.visit_param(param),
+                Work::Modifier(modifier) => self.visit_modifier(modifier),
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_stmt(&mut self, id: StmtId) -> Result<(), HirVerifyError> {
         let idx = id.index();
         if !self.stmts.enter(
             idx,
@@ -212,27 +282,28 @@ impl Verifier<'_> {
         )? {
             return Ok(());
         }
+        self.stack.push(Work::FinishStmt(idx));
         match &self.unit.stmts[idx].0 {
             Stmt::Empty => {}
             Stmt::Simple(cmd) => {
-                for a in &cmd.assigns {
-                    self.assignment(a)?;
+                self.push_redirs(&cmd.redirs);
+                self.push_words(&cmd.args);
+                for a in cmd.assigns.iter().rev() {
+                    self.push_assignment(a);
                 }
-                self.words(&cmd.args)?;
-                self.redirs(&cmd.redirs)?;
             }
             Stmt::DeclCmd(cmd) => {
-                for a in &cmd.assigns {
-                    self.assignment(a)?;
-                }
-                self.words(&cmd.header)?;
-                for op in &cmd.operands {
+                self.push_redirs(&cmd.redirs);
+                for op in cmd.operands.iter().rev() {
                     match op {
-                        crate::stmt::DeclOperand::Word(w) => self.word(*w)?,
-                        crate::stmt::DeclOperand::Array(a) => self.assignment(a)?,
+                        crate::stmt::DeclOperand::Word(w) => self.stack.push(Work::EnterWord(*w)),
+                        crate::stmt::DeclOperand::Array(a) => self.push_assignment(a),
                     }
                 }
-                self.redirs(&cmd.redirs)?;
+                self.push_words(&cmd.header);
+                for a in cmd.assigns.iter().rev() {
+                    self.push_assignment(a);
+                }
             }
             Stmt::Pipeline {
                 stages,
@@ -246,87 +317,88 @@ impl Verifier<'_> {
                         pipe_stderr: pipe_stderr.len(),
                     });
                 }
-                stages.iter().try_for_each(|&s| self.stmt(s))?;
+                for &s in stages.iter().rev() {
+                    self.stack.push(Work::EnterStmt(s));
+                }
             }
             Stmt::List { first, second, .. } => {
-                self.stmt(*first)?;
-                self.stmt(*second)?;
+                self.stack.push(Work::EnterStmt(*second));
+                self.stack.push(Work::EnterStmt(*first));
             }
             Stmt::Subshell { body, redirs } | Stmt::Block { body, redirs, .. } => {
-                self.stmt(*body)?;
-                self.redirs(redirs)?;
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterStmt(*body));
             }
             Stmt::If {
                 branches,
                 else_body,
                 redirs,
             } => {
-                for &(cond, body) in branches {
-                    self.stmt(cond)?;
-                    self.stmt(body)?;
-                }
+                self.push_redirs(redirs);
                 if let Some(el) = else_body {
-                    self.stmt(*el)?;
+                    self.stack.push(Work::EnterStmt(*el));
                 }
-                self.redirs(redirs)?;
+                for &(cond, body) in branches.iter().rev() {
+                    self.stack.push(Work::EnterStmt(body));
+                    self.stack.push(Work::EnterStmt(cond));
+                }
             }
-            Stmt::Loop(lp) => self.loop_stmt(lp)?,
+            Stmt::Loop(lp) => self.push_loop_stmt(lp),
             Stmt::Case {
                 scrutinee,
                 arms,
                 redirs,
             } => {
-                self.word(*scrutinee)?;
-                for arm in arms {
-                    self.words(&arm.patterns)?;
-                    self.stmt(arm.body)?;
+                self.push_redirs(redirs);
+                for arm in arms.iter().rev() {
+                    self.stack.push(Work::EnterStmt(arm.body));
+                    self.push_words(&arm.patterns);
                 }
-                self.redirs(redirs)?;
+                self.stack.push(Work::EnterWord(*scrutinee));
             }
             Stmt::FuncDef { names, body, .. } => {
-                self.words(names)?;
-                self.stmt(*body)?;
+                self.stack.push(Work::EnterStmt(*body));
+                self.push_words(names);
             }
             Stmt::AnonFunc {
                 body, args, redirs, ..
             } => {
-                self.stmt(*body)?;
-                self.words(args)?;
-                self.redirs(redirs)?;
+                self.push_redirs(redirs);
+                self.push_words(args);
+                self.stack.push(Work::EnterStmt(*body));
             }
             Stmt::ArithCmd { expr, redirs } => {
-                self.arith(*expr)?;
-                self.redirs(redirs)?;
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterArith(*expr));
             }
             Stmt::CondCmd { expr, redirs } => {
-                self.cond(*expr)?;
-                self.redirs(redirs)?;
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterCond(*expr));
             }
             Stmt::TryAlways {
                 try_body,
                 always_body,
             } => {
-                self.stmt(*try_body)?;
-                self.stmt(*always_body)?;
+                self.stack.push(Work::EnterStmt(*always_body));
+                self.stack.push(Work::EnterStmt(*try_body));
             }
-            Stmt::Coproc { body, .. } => self.stmt(*body)?,
+            Stmt::Coproc { body, .. } => self.stack.push(Work::EnterStmt(*body)),
             Stmt::Flow(
                 FlowControl::Return(w)
                 | FlowControl::Break(w)
                 | FlowControl::Continue(w)
                 | FlowControl::Exit(w),
-            ) => self.opt_word(*w)?,
+            ) => self.push_opt_word(*w),
         }
-        self.stmts.finish(idx);
         Ok(())
     }
 
-    fn loop_stmt(&mut self, lp: &LoopStmt) -> Result<(), HirVerifyError> {
+    fn push_loop_stmt(&mut self, lp: &LoopStmt) {
         match lp {
             LoopStmt::While { cond, body, redirs } | LoopStmt::Until { cond, body, redirs } => {
-                self.stmt(*cond)?;
-                self.stmt(*body)?;
-                self.redirs(redirs)
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterStmt(*body));
+                self.stack.push(Work::EnterStmt(*cond));
             }
             LoopStmt::ForIn {
                 items,
@@ -340,11 +412,11 @@ impl Verifier<'_> {
                 redirs,
                 ..
             } => {
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterStmt(*body));
                 if let Some(words) = items {
-                    self.words(words)?;
+                    self.push_words(words);
                 }
-                self.stmt(*body)?;
-                self.redirs(redirs)
             }
             LoopStmt::CFor {
                 init,
@@ -353,41 +425,25 @@ impl Verifier<'_> {
                 body,
                 redirs,
             } => {
-                self.opt_arith(*init)?;
-                self.opt_arith(*cond)?;
-                self.opt_arith(*step)?;
-                self.stmt(*body)?;
-                self.redirs(redirs)
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterStmt(*body));
+                self.push_opt_arith(*step);
+                self.push_opt_arith(*cond);
+                self.push_opt_arith(*init);
             }
             LoopStmt::Repeat {
                 count,
                 body,
                 redirs,
             } => {
-                self.word(*count)?;
-                self.stmt(*body)?;
-                self.redirs(redirs)
+                self.push_redirs(redirs);
+                self.stack.push(Work::EnterStmt(*body));
+                self.stack.push(Work::EnterWord(*count));
             }
         }
     }
 
-    fn assignment(&mut self, assign: &Assignment) -> Result<(), HirVerifyError> {
-        if let AssignTarget::Subscript { index, .. } = &assign.target {
-            self.word(*index)?;
-        }
-        match &assign.rhs {
-            AssignRhs::Scalar(w) => self.word(*w),
-            AssignRhs::Array(items) => items.iter().try_for_each(|item| match item {
-                ArrayInitItem::Value(w) => self.word(*w),
-                ArrayInitItem::Keyed { key, value, .. } => {
-                    self.word(*key)?;
-                    self.word(*value)
-                }
-            }),
-        }
-    }
-
-    fn redir(&mut self, id: RedirId) -> Result<(), HirVerifyError> {
+    fn enter_redir(&mut self, id: RedirId) -> Result<(), HirVerifyError> {
         let idx = id.index();
         if !self.redirs.enter(
             idx,
@@ -396,6 +452,7 @@ impl Verifier<'_> {
         )? {
             return Ok(());
         }
+        self.stack.push(Work::FinishRedir(idx));
         match &self.unit.redirs[idx].0.kind {
             RedirKind::File { target, .. }
             | RedirKind::Dup { target, .. }
@@ -404,18 +461,17 @@ impl Verifier<'_> {
             | RedirKind::HereDoc {
                 body: HereDocBody::Expanded(target),
                 ..
-            } => self.word(*target)?,
+            } => self.stack.push(Work::EnterWord(*target)),
             RedirKind::Close
             | RedirKind::HereDoc {
                 body: HereDocBody::Literal(_),
                 ..
             } => {}
         }
-        self.redirs.finish(idx);
         Ok(())
     }
 
-    fn word(&mut self, id: WordId) -> Result<(), HirVerifyError> {
+    fn enter_word(&mut self, id: WordId) -> Result<(), HirVerifyError> {
         let idx = id.index();
         if !self.words.enter(
             idx,
@@ -424,69 +480,46 @@ impl Verifier<'_> {
         )? {
             return Ok(());
         }
-        for part in &self.unit.words[idx].0.parts {
-            self.word_part(part)?;
+        self.stack.push(Work::FinishWord(idx));
+        for part in self.unit.words[idx].0.parts.iter().rev() {
+            self.stack.push(Work::WordPart(part));
         }
-        self.words.finish(idx);
         Ok(())
     }
 
-    fn word_part(&mut self, part: &WordPart) -> Result<(), HirVerifyError> {
+    fn visit_word_part(&mut self, part: &'a WordPart) {
         match part {
-            WordPart::Literal { .. } | WordPart::Tilde(_) => Ok(()),
-            WordPart::DoubleQuoted(inner) => inner.iter().try_for_each(|p| self.word_part(p)),
-            WordPart::Brace(BraceExpr::Alternation(words)) => self.words(words),
-            WordPart::Brace(BraceExpr::Ccl(w)) => self.word(*w),
-            WordPart::Brace(_) => Ok(()),
-            WordPart::Param(param) => self.param(param),
-            WordPart::CmdSubst { body, .. } | WordPart::ProcSubst { body, .. } => self.stmt(*body),
-            WordPart::Arith(id) => self.arith(*id),
-            WordPart::Glob(glob) => match glob {
-                GlobPart::ExtGlob { patterns, .. } => self.words(patterns),
-                GlobPart::ZshNegate(w) | GlobPart::ZshRepeat { pattern: w, .. } => self.word(*w),
-                GlobPart::ZshExclude { include, exclude } => {
-                    self.word(*include)?;
-                    self.word(*exclude)
+            WordPart::Literal { .. } | WordPart::Tilde(_) => {}
+            WordPart::DoubleQuoted(inner) => {
+                for p in inner.iter().rev() {
+                    self.stack.push(Work::WordPart(p));
                 }
-                _ => Ok(()),
+            }
+            WordPart::Brace(BraceExpr::Alternation(words)) => self.push_words(words),
+            WordPart::Brace(BraceExpr::Ccl(w)) => self.stack.push(Work::EnterWord(*w)),
+            WordPart::Brace(_) => {}
+            WordPart::Param(param) => self.stack.push(Work::Param(param)),
+            WordPart::CmdSubst { body, .. } | WordPart::ProcSubst { body, .. } => {
+                self.stack.push(Work::EnterStmt(*body));
+            }
+            WordPart::Arith(id) => self.stack.push(Work::EnterArith(*id)),
+            WordPart::Glob(glob) => match glob {
+                GlobPart::ExtGlob { patterns, .. } => self.push_words(patterns),
+                GlobPart::ZshNegate(w) | GlobPart::ZshRepeat { pattern: w, .. } => {
+                    self.stack.push(Work::EnterWord(*w));
+                }
+                GlobPart::ZshExclude { include, exclude } => {
+                    self.stack.push(Work::EnterWord(*exclude));
+                    self.stack.push(Work::EnterWord(*include));
+                }
+                _ => {}
             },
         }
     }
 
-    fn param(&mut self, param: &ParamExpand) -> Result<(), HirVerifyError> {
-        if let ParamTarget::Nested(inner) = &param.target {
-            self.param(inner)?;
-        }
-        if let Some(sub) = &param.subscript {
-            match sub {
-                Subscript::At | Subscript::Star => {}
-                Subscript::Index(id) => self.arith(*id)?,
-                Subscript::IndexOrKey { arith, key } => {
-                    self.arith(*arith)?;
-                    self.word(*key)?;
-                }
-                Subscript::Slice {
-                    start,
-                    end,
-                    raw_key,
-                } => {
-                    self.arith(*start)?;
-                    self.opt_arith(*end)?;
-                    self.opt_word(*raw_key)?;
-                }
-                Subscript::Key(w) => self.word(*w)?,
-                Subscript::Fish(indices) => {
-                    for item in indices {
-                        match item {
-                            FishIndex::Single(id) => self.arith(*id)?,
-                            FishIndex::Range { start, end } => {
-                                self.opt_arith(*start)?;
-                                self.opt_arith(*end)?;
-                            }
-                        }
-                    }
-                }
-            }
+    fn visit_param(&mut self, param: &'a ParamExpand) {
+        for m in param.modifiers.iter().rev() {
+            self.stack.push(Work::Modifier(m));
         }
         match &param.op {
             ParamOp::None
@@ -497,43 +530,73 @@ impl Verifier<'_> {
             ParamOp::Default { word, .. }
             | ParamOp::AssignDefault { word, .. }
             | ParamOp::Alternate { word, .. }
-            | ParamOp::Trim { pattern: word, .. } => self.word(*word)?,
+            | ParamOp::Trim { pattern: word, .. } => self.stack.push(Work::EnterWord(*word)),
             ParamOp::ErrorIfUnset { msg, .. } | ParamOp::CaseMod { pattern: msg, .. } => {
-                self.opt_word(*msg)?;
+                self.push_opt_word(*msg);
             }
             ParamOp::Replace {
                 pattern,
                 replacement,
                 ..
             } => {
-                self.word(*pattern)?;
-                self.word(*replacement)?;
+                self.stack.push(Work::EnterWord(*replacement));
+                self.stack.push(Work::EnterWord(*pattern));
             }
         }
-        param
-            .modifiers
-            .iter()
-            .try_for_each(|m| self.verify_modifier(m))
+        if let Some(sub) = &param.subscript {
+            match sub {
+                Subscript::At | Subscript::Star => {}
+                Subscript::Index(id) => self.stack.push(Work::EnterArith(*id)),
+                Subscript::IndexOrKey { arith, key } => {
+                    self.stack.push(Work::EnterWord(*key));
+                    self.stack.push(Work::EnterArith(*arith));
+                }
+                Subscript::Slice {
+                    start,
+                    end,
+                    raw_key,
+                } => {
+                    self.push_opt_word(*raw_key);
+                    self.push_opt_arith(*end);
+                    self.stack.push(Work::EnterArith(*start));
+                }
+                Subscript::Key(w) => self.stack.push(Work::EnterWord(*w)),
+                Subscript::Fish(indices) => {
+                    for item in indices.iter().rev() {
+                        match item {
+                            FishIndex::Single(id) => self.stack.push(Work::EnterArith(*id)),
+                            FishIndex::Range { start, end } => {
+                                self.push_opt_arith(*end);
+                                self.push_opt_arith(*start);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let ParamTarget::Nested(inner) = &param.target {
+            self.stack.push(Work::Param(inner));
+        }
     }
 
-    fn verify_modifier(&mut self, modifier: &ZshModifier) -> Result<(), HirVerifyError> {
+    fn visit_modifier(&mut self, modifier: &'a ZshModifier) {
         match modifier {
             ZshModifier::Substitute {
                 pattern,
                 replacement,
                 ..
             } => {
-                self.word(*pattern)?;
-                self.word(*replacement)
+                self.stack.push(Work::EnterWord(*replacement));
+                self.stack.push(Work::EnterWord(*pattern));
             }
             ZshModifier::Repeat { inner, .. } | ZshModifier::WordApply { inner, .. } => {
-                self.verify_modifier(inner)
+                self.stack.push(Work::Modifier(inner));
             }
-            _ => Ok(()),
+            _ => {}
         }
     }
 
-    fn arith(&mut self, id: ArithId) -> Result<(), HirVerifyError> {
+    fn enter_arith(&mut self, id: ArithId) -> Result<(), HirVerifyError> {
         let idx = id.index();
         if !self.ariths.enter(
             idx,
@@ -542,6 +605,7 @@ impl Verifier<'_> {
         )? {
             return Ok(());
         }
+        self.stack.push(Work::FinishArith(idx));
         match &self.unit.ariths[idx].0 {
             ArithExpr::Int(_)
             | ArithExpr::Float(_)
@@ -552,36 +616,39 @@ impl Verifier<'_> {
             | ArithExpr::Error(_) => {}
             ArithExpr::Subscript { index, .. }
             | ArithExpr::Unary { expr: index, .. }
-            | ArithExpr::Format { expr: index, .. } => self.arith(*index)?,
-            ArithExpr::Word(w) | ArithExpr::Dynamic(w) => self.word(*w)?,
-            ArithExpr::Call { args, .. } => args.iter().try_for_each(|&a| self.arith(a))?,
+            | ArithExpr::Format { expr: index, .. } => self.stack.push(Work::EnterArith(*index)),
+            ArithExpr::Word(w) | ArithExpr::Dynamic(w) => self.stack.push(Work::EnterWord(*w)),
+            ArithExpr::Call { args, .. } => {
+                for &a in args.iter().rev() {
+                    self.stack.push(Work::EnterArith(a));
+                }
+            }
             ArithExpr::Binary { lhs, rhs, .. } | ArithExpr::Comma { lhs, rhs } => {
-                self.arith(*lhs)?;
-                self.arith(*rhs)?;
+                self.stack.push(Work::EnterArith(*rhs));
+                self.stack.push(Work::EnterArith(*lhs));
             }
             ArithExpr::Assign { index, value, .. } => {
-                self.opt_arith(*index)?;
-                self.arith(*value)?;
+                self.stack.push(Work::EnterArith(*value));
+                self.push_opt_arith(*index);
             }
             ArithExpr::Ternary {
                 cond,
                 then_expr,
                 else_expr,
             } => {
-                self.arith(*cond)?;
-                self.arith(*then_expr)?;
-                self.arith(*else_expr)?;
+                self.stack.push(Work::EnterArith(*else_expr));
+                self.stack.push(Work::EnterArith(*then_expr));
+                self.stack.push(Work::EnterArith(*cond));
             }
             ArithExpr::PreInc { index, .. }
             | ArithExpr::PreDec { index, .. }
             | ArithExpr::PostInc { index, .. }
-            | ArithExpr::PostDec { index, .. } => self.opt_arith(*index)?,
+            | ArithExpr::PostDec { index, .. } => self.push_opt_arith(*index),
         }
-        self.ariths.finish(idx);
         Ok(())
     }
 
-    fn cond(&mut self, id: CondId) -> Result<(), HirVerifyError> {
+    fn enter_cond(&mut self, id: CondId) -> Result<(), HirVerifyError> {
         let idx = id.index();
         if !self.conds.enter(
             idx,
@@ -590,19 +657,21 @@ impl Verifier<'_> {
         )? {
             return Ok(());
         }
+        self.stack.push(Work::FinishCond(idx));
         match &self.unit.conds[idx].0 {
-            CondExpr::WordNonEmpty(w) | CondExpr::Unary { arg: w, .. } => self.word(*w)?,
-            CondExpr::Binary { lhs, rhs, .. } => {
-                self.word(*lhs)?;
-                self.word(*rhs)?;
+            CondExpr::WordNonEmpty(w) | CondExpr::Unary { arg: w, .. } => {
+                self.stack.push(Work::EnterWord(*w));
             }
-            CondExpr::Not(inner) => self.cond(*inner)?,
+            CondExpr::Binary { lhs, rhs, .. } => {
+                self.stack.push(Work::EnterWord(*rhs));
+                self.stack.push(Work::EnterWord(*lhs));
+            }
+            CondExpr::Not(inner) => self.stack.push(Work::EnterCond(*inner)),
             CondExpr::And(lhs, rhs) | CondExpr::Or(lhs, rhs) => {
-                self.cond(*lhs)?;
-                self.cond(*rhs)?;
+                self.stack.push(Work::EnterCond(*rhs));
+                self.stack.push(Work::EnterCond(*lhs));
             }
         }
-        self.conds.finish(idx);
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{FlockEntry, PrivateFdKind, ShellState, Value};
+use osh_state::{PrivateFdKind, ShellState, Value};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
@@ -357,17 +357,14 @@ fn acquire_fd_lock<W: OsWorld>(
 ) -> Result<bool, osh_sys::SysError> {
     let exclusive = !read_only;
     match timeout_secs {
-        None => {
-            world.flock_fd(fd, exclusive)?;
-            Ok(true)
-        }
+        None => world.fcntl_lock_fd(fd, exclusive, true),
         Some(timeout) => {
             let interval = interval_secs.unwrap_or(1.0);
             let deadline = Duration::from_secs_f64(timeout);
             let step_dur = Duration::from_secs_f64(interval);
             let start = Instant::now();
             loop {
-                if world.try_flock_fd(fd, exclusive)? {
+                if world.fcntl_lock_fd(fd, exclusive, false)? {
                     return Ok(true);
                 }
                 let elapsed = start.elapsed();
@@ -453,10 +450,6 @@ fn zsystem_flock<W: OsWorld>(
             );
             return Ok(ExitStatus::FAILURE);
         }
-        state
-            .private_fds
-            .flock_locks
-            .retain(|entry| entry.user_fd != Some(fd));
         let _ = world.close_fd(fd);
         return Ok(ExitStatus::SUCCESS);
     }
@@ -485,7 +478,6 @@ fn zsystem_flock<W: OsWorld>(
         world
             .open_fd(&nfb, rw_create, 0o666)
             .or_else(|_| world.open_fd(&nfb, OpenFlags::WRITE_CREATE, 0o666))
-            .or_else(|_| world.open_fd(&nfb, OpenFlags::READ_ONLY, 0o666))
     };
     let raw_fd = match raw_fd {
         Ok(fd) => fd,
@@ -494,31 +486,25 @@ fn zsystem_flock<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let (dev, ino) = match world.fstat_fd(raw_fd) {
-        Ok(meta) => (meta.dev, meta.ino),
+    // Lift to final protected high slot BEFORE acquiring the POSIX fcntl lock so closing
+    // `raw_fd` during promotion cannot drop the newly acquired record lock.
+    let lock_fd = match osh_vm::lift_to_protected_slot(state, world, raw_fd) {
+        Ok(fd) => fd,
         Err(err) => {
-            let _ = world.close_fd(raw_fd);
             write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let already_held = state
-        .private_fds
-        .flock_locks
-        .iter()
-        .any(|e| e.dev == dev && e.ino == ino);
-    if !already_held {
-        match acquire_fd_lock(world, raw_fd, read_only, timeout_secs, interval_secs) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = world.close_fd(raw_fd);
-                return Ok(ExitStatus(2));
-            }
-            Err(err) => {
-                let _ = world.close_fd(raw_fd);
-                write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
-                return Ok(ExitStatus::FAILURE);
-            }
+    match acquire_fd_lock(world, lock_fd, read_only, timeout_secs, interval_secs) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = world.close_fd(lock_fd);
+            return Ok(ExitStatus(2));
+        }
+        Err(err) => {
+            let _ = world.close_fd(lock_fd);
+            write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
+            return Ok(ExitStatus::FAILURE);
         }
     }
     if let Some(ref var_name) = fd_var
@@ -528,27 +514,20 @@ fn zsystem_flock<W: OsWorld>(
         let policy = state.policy.clone();
         if let Err(err) = state.scopes.set_var(
             sym,
-            Value::Scalar(SmallBytes::from(raw_fd.as_raw().to_string())),
+            Value::Scalar(SmallBytes::from(lock_fd.as_raw().to_string())),
             AssignScope::Default,
             &policy,
         ) {
-            let _ = world.close_fd(raw_fd);
+            let _ = world.close_fd(lock_fd);
             return Err(err.into());
         }
-        state.private_fds.flock_locks.push(FlockEntry {
-            dev,
-            ino,
-            private_handle: None,
-            user_fd: Some(raw_fd),
-        });
     } else {
-        let handle = osh_vm::promote_private_fd(state, world, raw_fd, PrivateFdKind::FlockLock)?;
-        state.private_fds.flock_locks.push(FlockEntry {
-            dev,
-            ino,
-            private_handle: Some(handle),
-            user_fd: None,
-        });
+        let _ = state.private_fds.register(
+            PrivateFdKind::FlockLock {
+                exclusive: !read_only,
+            },
+            lock_fd,
+        );
     }
     Ok(ExitStatus::SUCCESS)
 }

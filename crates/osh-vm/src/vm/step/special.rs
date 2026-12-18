@@ -49,10 +49,10 @@ fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
 fn detach_permanent_proc_subs<W: OsWorld>(
     vm: &mut ShellVm,
     world: &mut W,
-    psubs: Vec<(Fd, osh_core::Pid)>,
+    psubs: Vec<crate::vm::fd_ops::ProcSubEntry>,
 ) {
-    for (fd, pid) in psubs {
-        let _ = world.close_fd(fd);
+    for (fd, pid, identity) in psubs {
+        crate::vm::fd_ops::close_proc_sub_fd(world, fd, identity);
         vm.detached_proc_subs.push(pid);
     }
     if !vm.detached_proc_subs.is_empty() {
@@ -111,7 +111,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let exec_hint = usize::from(is_builtin_exec);
-    ctx.vm.push_proc_sub_scope();
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, &cmd.redirs);
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
     let (mut in_opts, mut next_no_glob) = (true, false);
     let expand_res: Result<(), VmError> = (|| {
@@ -134,7 +135,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(())
     })();
     if let Err(err) = expand_res {
-        let ps = ctx.vm.pop_proc_sub_scope();
+        let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Err(err);
     }
@@ -146,7 +147,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if argv.first().map(SmallBytes::as_bytes) == Some(b"exec") {
         0usize
     } else {
-        let ps = ctx.vm.pop_proc_sub_scope();
+        let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Ok(None);
     };
@@ -190,7 +191,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
-    let ps = ctx.vm.pop_proc_sub_scope();
+    let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
     let saved = match redir_res {
         Ok(s) => s,
         Err(err) => {
@@ -710,7 +711,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Ok(())
     })();
-    let (psubs, temps) = vm.pop_proc_sub_scope();
+    let (psubs, temps) = vm.pop_proc_sub_scope(state);
     let anon_chunk =
         match expand_res.and_then(|()| compile_hir_subroot(Arc::clone(unit), *body, None, None)) {
             Ok(c) => c,

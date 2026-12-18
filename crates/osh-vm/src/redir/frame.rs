@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::error::VmError;
 use crate::redir::{SAVED_FD_MIN, is_ebadf};
-use crate::vm::fd_ops::{dup_protected_slot, relocate_private_fd};
+use crate::vm::fd_ops::{ProcSubEntry, close_proc_sub_fd, dup_protected_slot, relocate_private_fd};
 
 #[derive(Clone, Debug)]
 enum OriginalBinding {
@@ -36,7 +36,7 @@ struct SavedFdEntry {
 #[derive(Default, Debug)]
 pub struct SavedFdFrame {
     entries: SmallVec<[SavedFdEntry; 4]>,
-    proc_subs: SmallVec<[(Fd, Pid); 2]>,
+    proc_subs: SmallVec<[ProcSubEntry; 2]>,
     multio_children: SmallVec<[Pid; 2]>,
 }
 
@@ -91,7 +91,7 @@ impl SavedFdFrame {
         }
     }
 
-    pub(crate) fn extend_proc_subs(&mut self, items: impl IntoIterator<Item = (Fd, Pid)>) {
+    pub(crate) fn extend_proc_subs(&mut self, items: impl IntoIterator<Item = ProcSubEntry>) {
         self.proc_subs.extend(items);
     }
 
@@ -120,7 +120,14 @@ impl SavedFdFrame {
         let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
         let original = match dup_protected_slot(state, world, target, min_fd, Some(target)) {
             Ok(hi) => {
-                let orig_cloexec = world.get_cloexec(target).unwrap_or(false);
+                let orig_cloexec = match world.get_cloexec(target) {
+                    Ok(flag) => flag,
+                    Err(err) => {
+                        let _ = world.close_fd(hi);
+                        state.private_fds.release_target(target);
+                        return Err(VmError::Sys(err));
+                    }
+                };
                 let handle = state.private_fds.register(PrivateFdKind::SavedBackup, hi);
                 OriginalBinding::Open {
                     handle,
@@ -202,11 +209,11 @@ impl SavedFdFrame {
             }
             state.private_fds.release_target(entry.target);
         }
-        let proc_subs: SmallVec<[(Fd, Pid); 2]> = self.proc_subs.drain(..).collect();
-        for (fd, _) in &proc_subs {
-            let _ = world.close_fd(*fd);
+        let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
+        for &(fd, _, identity) in &proc_subs {
+            close_proc_sub_fd(world, fd, identity);
         }
-        for (_, pid) in proc_subs {
+        for (_, pid, _) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,
@@ -245,11 +252,11 @@ impl SavedFdFrame {
             }
             state.private_fds.release_target(entry.target);
         }
-        let proc_subs: SmallVec<[(Fd, Pid); 2]> = self.proc_subs.drain(..).collect();
-        for (fd, _) in &proc_subs {
-            let _ = world.close_fd(*fd);
+        let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
+        for &(fd, _, identity) in &proc_subs {
+            close_proc_sub_fd(world, fd, identity);
         }
-        for (_, pid) in proc_subs {
+        for (_, pid, _) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,

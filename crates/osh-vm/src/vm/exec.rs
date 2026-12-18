@@ -110,9 +110,14 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stmt_id: StmtId,
 ) -> Result<SimpleOutcome, VmError> {
-    ctx.vm.push_proc_sub_scope();
+    let redirs: &[osh_hir::RedirId] = match unit.stmt(stmt_id).map(|(s, _)| s) {
+        Some(Stmt::Simple(sc)) => &sc.redirs,
+        _ => &[],
+    };
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
     let res = exec_simple_cmd_inner(ctx, unit, stmt_id);
-    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     match res {
         Ok(SimpleOutcome::PushFunctionCall {
             entry,

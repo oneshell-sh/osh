@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
+use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
 use osh_sys::OsWorld;
+use smallvec::SmallVec;
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
@@ -15,7 +17,9 @@ use crate::redir::{
 };
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use crate::vm::fd_ops::{check_user_fd, dup_high_unreserved};
+use crate::vm::fd_ops::{
+    check_user_fd, close_private_handle, dup_high_unreserved, promote_private_fd,
+};
 
 const MIN_DUP_FD: i32 = 10;
 
@@ -73,20 +77,23 @@ enum ExpandedRedir {
     Single(Redir),
 }
 
+/// Owns all staged MULTIOS descriptors as relocatable `PrivateFdKind::MultioStage` handles
+/// until handed off to helper forks, guaranteeing cleanup on any error and automatic relocation
+/// if a mixed single redirection in the same command claims a staged slot.
 #[derive(Default)]
 struct MultioStaging {
-    out_groups: BTreeMap<Fd, Vec<Fd>>,
-    in_groups: BTreeMap<Fd, Vec<Fd>>,
+    out_groups: BTreeMap<Fd, Vec<PrivateFdHandle>>,
+    in_groups: BTreeMap<Fd, Vec<PrivateFdHandle>>,
 }
 
 impl MultioStaging {
-    fn close_all<W: OsWorld>(&mut self, world: &mut W) {
-        for fds in std::mem::take(&mut self.out_groups)
+    fn close_all<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
+        for handles in std::mem::take(&mut self.out_groups)
             .into_values()
             .chain(std::mem::take(&mut self.in_groups).into_values())
         {
-            for fd in fds {
-                let _ = world.close_fd(fd);
+            for h in &handles {
+                close_private_handle(state, world, h);
             }
         }
     }
@@ -102,27 +109,14 @@ fn parse_dup_fd(raw: &[u8]) -> Option<Fd> {
         .and_then(|n| Fd::new(n).ok())
 }
 
-/// Lifts a newly opened multios staging FD to an unreserved high `O_CLOEXEC` slot (`>= 10`)
-/// so staged members never occupy any user redirection target slot in the same command.
-fn lift_staged_fd<W: OsWorld>(
-    state: &osh_state::ShellState,
+/// Promotes a newly opened multios staging FD into an unreserved `PrivateFdKind::MultioStage`
+/// handle so it never collides with command targets and relocates automatically if targeted.
+fn stage_opened_fd<W: OsWorld>(
+    state: &mut ShellState,
     world: &mut W,
     opened: Fd,
-) -> Result<Fd, VmError> {
-    let min_fd = Fd::new(MIN_DUP_FD).expect("MIN_DUP_FD is non-negative");
-    if opened.as_raw() >= MIN_DUP_FD && !state.private_fds.is_reserved(opened) {
-        return Ok(opened);
-    }
-    match dup_high_unreserved(state, world, opened, min_fd, None) {
-        Ok(hi) => {
-            let _ = world.close_fd(opened);
-            Ok(hi)
-        }
-        Err(err) => {
-            let _ = world.close_fd(opened);
-            Err(err)
-        }
-    }
+) -> Result<PrivateFdHandle, VmError> {
+    promote_private_fd(state, world, opened, PrivateFdKind::MultioStage)
 }
 
 pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -226,8 +220,9 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     }
 
-    // Reserve & snapshot every multi-group target FD BEFORE opening any group members so
-    // newly opened members can neither land on nor be mis-saved as the user's original target.
+    // Reserve & snapshot every multi-group target FD BEFORE opening any group members, AND
+    // temporarily reserve every single-redirection explicit target & numeric dup source FD so
+    // staged `MultioStage` descriptors never land on any FD touched by the same command.
     for (&fd, &cnt) in &out_counts {
         if cnt > 1 {
             frame.save_user_fd(ctx.state, ctx.world, fd)?;
@@ -238,6 +233,27 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             frame.save_user_fd(ctx.state, ctx.world, fd)?;
         }
     }
+    let mut temp_reserved: SmallVec<[Fd; 4]> = SmallVec::new();
+    let mut reserve_once = |state: &mut ShellState, fd: Fd| {
+        if !temp_reserved.contains(&fd) {
+            state.private_fds.reserve_target(fd);
+            temp_reserved.push(fd);
+        }
+    };
+    for item in &expanded {
+        match item {
+            ExpandedRedir::FileMulti { fd, .. } => reserve_once(ctx.state, *fd),
+            ExpandedRedir::DupOutMulti { fd, src_fd, .. } => {
+                reserve_once(ctx.state, *fd);
+                reserve_once(ctx.state, *src_fd);
+            }
+            ExpandedRedir::Single(r) => {
+                if let Some(fd) = fixed_target_fd(r) {
+                    reserve_once(ctx.state, fd);
+                }
+            }
+        }
+    }
 
     let mut staging = MultioStaging::default();
     let min_fd = Fd::new(MIN_DUP_FD).expect("MIN_DUP_FD is non-negative");
@@ -245,15 +261,19 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     let stage_res = (|| -> Result<(), VmError> {
         if add_pipe_in {
             let dup_in = dup_high_unreserved(ctx.state, ctx.world, Fd::STDIN, min_fd, None)?;
-            staging.in_groups.entry(Fd::STDIN).or_default().push(dup_in);
+            let h = ctx
+                .state
+                .private_fds
+                .register(PrivateFdKind::MultioStage, dup_in);
+            staging.in_groups.entry(Fd::STDIN).or_default().push(h);
         }
         if add_pipe_out {
             let dup_out = dup_high_unreserved(ctx.state, ctx.world, Fd::STDOUT, min_fd, None)?;
-            staging
-                .out_groups
-                .entry(Fd::STDOUT)
-                .or_default()
-                .push(dup_out);
+            let h = ctx
+                .state
+                .private_fds
+                .register(PrivateFdKind::MultioStage, dup_out);
+            staging.out_groups.entry(Fd::STDOUT).or_default().push(h);
         }
         for item in &expanded {
             match item {
@@ -276,7 +296,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                         };
                         for p in iter_paths {
                             let opened = open_file_for_mode(ctx, p.as_bytes(), *mode)?;
-                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
+                            let staged = stage_opened_fd(ctx.state, ctx.world, opened)?;
                             if *dir == RedirDir::Output {
                                 staging.out_groups.entry(*fd).or_default().push(staged);
                             } else {
@@ -306,7 +326,11 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                                     )),
                                     other => other,
                                 })?;
-                        staging.out_groups.entry(*fd).or_default().push(dup_copy);
+                        let h = ctx
+                            .state
+                            .private_fds
+                            .register(PrivateFdKind::MultioStage, dup_copy);
+                        staging.out_groups.entry(*fd).or_default().push(h);
                     } else {
                         apply_single_redir(ctx, unit, redir, frame)?;
                     }
@@ -317,13 +341,13 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                         if dir == RedirDir::Output && out_counts.get(&fd).copied().unwrap_or(0) > 1
                         {
                             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
+                            let staged = stage_opened_fd(ctx.state, ctx.world, opened)?;
                             staging.out_groups.entry(fd).or_default().push(staged);
                             continue;
                         }
                         if dir == RedirDir::Input && in_counts.get(&fd).copied().unwrap_or(0) > 1 {
                             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
+                            let staged = stage_opened_fd(ctx.state, ctx.world, opened)?;
                             staging.in_groups.entry(fd).or_default().push(staged);
                             continue;
                         }
@@ -335,8 +359,12 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(())
     })();
 
+    for fd in temp_reserved {
+        ctx.state.private_fds.release_target(fd);
+    }
+
     if let Err(err) = stage_res {
-        staging.close_all(ctx.world);
+        staging.close_all(ctx.state, ctx.world);
         return Err(err);
     }
 
@@ -346,16 +374,20 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             let (pipe_r, pipe_w) = match pipe_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    for out_fd in outputs {
-                        let _ = ctx.world.close_fd(out_fd);
+                    for h in &outputs {
+                        close_private_handle(ctx.state, ctx.world, h);
                     }
                     return Err(VmError::Sys(err));
                 }
             };
-            let tee_pid = ctx.world.spawn_multio_tee(pipe_r, &outputs);
+            let out_fds: Vec<Fd> = outputs
+                .iter()
+                .filter_map(PrivateFdHandle::current)
+                .collect();
+            let tee_pid = ctx.world.spawn_multio_tee(pipe_r, &out_fds);
             let _ = ctx.world.close_fd(pipe_r);
-            for out_fd in outputs {
-                let _ = ctx.world.close_fd(out_fd);
+            for h in &outputs {
+                close_private_handle(ctx.state, ctx.world, h);
             }
             let pid = match tee_pid {
                 Ok(pid) => pid,
@@ -382,15 +414,16 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             let (pipe_r, pipe_w) = match pipe_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    for in_fd in inputs {
-                        let _ = ctx.world.close_fd(in_fd);
+                    for h in &inputs {
+                        close_private_handle(ctx.state, ctx.world, h);
                     }
                     return Err(VmError::Sys(err));
                 }
             };
-            let cat_pid = ctx.world.spawn_multio_cat(&inputs, pipe_w);
-            for in_fd in inputs {
-                let _ = ctx.world.close_fd(in_fd);
+            let in_fds: Vec<Fd> = inputs.iter().filter_map(PrivateFdHandle::current).collect();
+            let cat_pid = ctx.world.spawn_multio_cat(&in_fds, pipe_w);
+            for h in &inputs {
+                close_private_handle(ctx.state, ctx.world, h);
             }
             let _ = ctx.world.close_fd(pipe_w);
             let pid = match cat_pid {
@@ -416,7 +449,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     })();
 
     if let Err(err) = install_res {
-        staging.close_all(ctx.world);
+        staging.close_all(ctx.state, ctx.world);
         return Err(err);
     }
 

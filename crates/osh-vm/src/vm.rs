@@ -254,8 +254,9 @@ pub struct ShellVm {
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
-    pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
+    pub(crate) proc_sub_scopes: Vec<Vec<fd_ops::ProcSubEntry>>,
     pub(crate) temp_file_scopes: Vec<Vec<tempfile::OwnedTempFile>>,
+    pub(crate) redir_target_scopes: Vec<smallvec::SmallVec<[Fd; 4]>>,
     pub(crate) detached_proc_subs: Vec<Pid>,
     pub(crate) pipe_multio_in: bool,
     pub(crate) pipe_multio_out: bool,
@@ -307,6 +308,7 @@ impl ShellVm {
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
             temp_file_scopes: Vec::new(),
+            redir_target_scopes: Vec::new(),
             detached_proc_subs: Vec::new(),
             pipe_multio_in: false,
             pipe_multio_out: false,
@@ -734,7 +736,7 @@ impl ShellVm {
                 }
             }
         })();
-        let chunk_psubs = self.pop_proc_sub_scope();
+        let chunk_psubs = self.pop_proc_sub_scope(state);
         self.cleanup_proc_subs(state, world, chunk_psubs);
         frames.clear();
         if self.reusable_frames.capacity() < frames.capacity() {

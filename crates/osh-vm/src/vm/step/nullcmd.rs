@@ -96,9 +96,10 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .last()
             .is_some_and(|e| e.as_bytes() == b"cmdsubst")
     {
-        ctx.vm.push_proc_sub_scope();
+        ctx.vm
+            .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
         let redir_res = apply_redirs(ctx, unit, redirs);
-        let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+        let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
         let mut saved = match redir_res {
             Ok(s) => s,
             Err(err) => {
@@ -167,9 +168,10 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if null_cmd.as_bytes() == b":" {
         return Ok(None);
     }
-    ctx.vm.push_proc_sub_scope();
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
     let redir_res = apply_redirs(ctx, unit, redirs);
-    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved = match redir_res {
         Ok(s) => s,
         Err(err) => {

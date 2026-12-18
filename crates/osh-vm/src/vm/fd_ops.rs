@@ -4,12 +4,49 @@
 //! relocation away from explicit user targets, and unified child-process sanitization across
 //! all `fork_subshell()` sites.
 
-use osh_core::Fd;
+use osh_core::{Fd, Pid};
+use osh_hir::{HirUnit, RedirFd, RedirId};
 use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
 use crate::error::VmError;
+
+/// Ownership-aware process-substitution descriptor `(exposed_fd, child_pid, fstat_identity)`.
+///
+/// Storing `(dev, ino)` from `fstat_fd(exposed_fd)` at creation ensures cleanup and permanent
+/// `exec` detach never close an unrelated user descriptor that later replaced the same FD slot.
+pub(crate) type ProcSubEntry = (Fd, Pid, Option<(u64, u64)>);
+
+/// Closes a process-substitution `/dev/fd/N` descriptor only if its OS identity still matches
+/// the original pipe (or if `identity` was unavailable at creation).
+pub(crate) fn close_proc_sub_fd<W: OsWorld>(world: &mut W, fd: Fd, identity: Option<(u64, u64)>) {
+    if let Some((dev, ino)) = identity
+        && let Ok(meta) = world.fstat_fd(fd)
+        && (meta.dev, meta.ino) != (dev, ino)
+    {
+        return;
+    }
+    let _ = world.close_fd(fd);
+}
+
+/// Collects every static explicit target descriptor referenced by `redirs` so command expansion
+/// reserves them before any `<(...)` / `>(...)` or `MULTIOS` allocation runs.
+pub(crate) fn collect_static_redir_targets(
+    unit: &HirUnit,
+    redirs: &[RedirId],
+) -> SmallVec<[Fd; 4]> {
+    let mut targets = SmallVec::new();
+    for &rid in redirs {
+        if let Some((r, _)) = unit.redir(rid)
+            && let RedirFd::Explicit(fd) = r.fd
+            && !targets.contains(&fd)
+        {
+            targets.push(fd);
+        }
+    }
+    targets
+}
 
 /// Minimum preferred descriptor slot for shell-private descriptors (`>= 10`).
 pub(crate) const PRIVATE_FD_MIN: i32 = 10;
@@ -115,6 +152,38 @@ pub fn dup_protected_slot<W: OsWorld>(
         .or_else(|_| dup_high_unreserved(state, world, src, min_lo, avoid))
 }
 
+/// Moves a newly opened `O_CLOEXEC` descriptor `raw` into an unreserved high slot (`>= 10`,
+/// emergency fallback `>= 3`, never `0..=2` and never a reserved target).
+///
+/// Always called **before** `fork_subshell()` for parent-owned helper descriptors so post-fork
+/// registration is purely in-memory and infallible. On failure, closes `raw` if `raw` would
+/// violate stdio (`< 3`) or reservation invariants; otherwise keeps `raw`.
+pub fn lift_to_protected_slot<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    raw: Fd,
+) -> Result<Fd, VmError> {
+    let must_move = raw.as_raw() < ABOVE_STDIO_MIN || state.private_fds.is_reserved(raw);
+    let want_move = must_move || raw.as_raw() < PRIVATE_FD_MIN;
+    if !want_move {
+        return Ok(raw);
+    }
+    let min_hi = Fd::new(PRIVATE_FD_MIN).expect("PRIVATE_FD_MIN is valid");
+    match dup_protected_slot(state, world, raw, min_hi, None) {
+        Ok(promoted) => {
+            let _ = world.close_fd(raw);
+            Ok(promoted)
+        }
+        Err(err) => {
+            if must_move {
+                let _ = world.close_fd(raw);
+                return Err(err);
+            }
+            Ok(raw)
+        }
+    }
+}
+
 /// Promotes a newly opened `O_CLOEXEC` descriptor `raw` into an unreserved high slot (`>= 10`,
 /// fallback `>= 3`) and registers it in `state.private_fds` as `kind`.
 ///
@@ -126,26 +195,7 @@ pub fn promote_private_fd<W: OsWorld>(
     raw: Fd,
     kind: PrivateFdKind,
 ) -> Result<PrivateFdHandle, VmError> {
-    let must_move = raw.as_raw() < ABOVE_STDIO_MIN || state.private_fds.is_reserved(raw);
-    let want_move = must_move || raw.as_raw() < PRIVATE_FD_MIN;
-    let final_fd = if !want_move {
-        raw
-    } else {
-        let min_hi = Fd::new(PRIVATE_FD_MIN).expect("PRIVATE_FD_MIN is valid");
-        match dup_protected_slot(state, world, raw, min_hi, None) {
-            Ok(promoted) => {
-                let _ = world.close_fd(raw);
-                promoted
-            }
-            Err(err) => {
-                if must_move {
-                    let _ = world.close_fd(raw);
-                    return Err(err);
-                }
-                raw
-            }
-        }
-    };
+    let final_fd = lift_to_protected_slot(state, world, raw)?;
     Ok(state.private_fds.register(kind, final_fd))
 }
 
@@ -158,7 +208,7 @@ pub fn relocate_private_fd<W: OsWorld>(
     world: &mut W,
     target: Fd,
 ) -> Result<(), VmError> {
-    let Some(handle) = state.private_fds.find_by_fd(target) else {
+    let Some((kind, handle)) = state.private_fds.find_entry_by_fd(target) else {
         return Ok(());
     };
     let preferred = Fd::new(target.as_raw().saturating_add(1).max(PRIVATE_FD_MIN))
@@ -166,6 +216,9 @@ pub fn relocate_private_fd<W: OsWorld>(
     let new_fd = dup_protected_slot(state, world, target, preferred, Some(target))?;
     handle.store(new_fd);
     let _ = world.close_fd(target);
+    if let PrivateFdKind::FlockLock { exclusive } = kind {
+        let _ = world.fcntl_lock_fd(new_fd, exclusive, false);
+    }
     Ok(())
 }
 
@@ -188,21 +241,22 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
     world: &mut W,
     policy: ForkChildPolicy,
 ) {
-    for kind in [
-        PrivateFdKind::TempDirAnchor,
-        PrivateFdKind::SavedBackup,
-        PrivateFdKind::ZptyMaster,
-        PrivateFdKind::FlockLock,
-    ] {
-        for handle in state.private_fds.drain_kind(kind) {
-            if let Some(fd) = handle.take() {
-                let _ = world.close_fd(fd);
-            }
+    for handle in state.private_fds.drain_matching(|k| {
+        matches!(
+            k,
+            PrivateFdKind::TempDirAnchor
+                | PrivateFdKind::SavedBackup
+                | PrivateFdKind::ZptyMaster
+                | PrivateFdKind::FlockLock { .. }
+                | PrivateFdKind::MultioStage
+        )
+    }) {
+        if let Some(fd) = handle.take() {
+            let _ = world.close_fd(fd);
         }
     }
     state.xtrace_fd = TraceSink::CurrentStderr;
     state.zpty_table.clear();
-    state.private_fds.flock_locks.clear();
     if !policy.keep_coproc {
         for handle in state.private_fds.drain_kind(PrivateFdKind::CoprocPipe) {
             if let Some(fd) = handle.take() {
@@ -242,6 +296,76 @@ pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), Vm
 }
 
 impl crate::vm::ShellVm {
+    /// Pushes a command-scoped process-substitution/tempfile cleanup frame without pre-reserved
+    /// redirection targets.
+    pub(crate) fn push_proc_sub_scope(&mut self) {
+        self.proc_sub_scopes.push(Vec::new());
+        self.temp_file_scopes.push(Vec::new());
+        self.redir_target_scopes.push(SmallVec::new());
+    }
+
+    /// Pushes a command-scoped process-substitution/tempfile cleanup frame while reserving every
+    /// static explicit redirection target in `redirs` so `<(...)`/`>(...)` never collides with
+    /// explicit targets like `exec 10< <(...)` or `cmd <(...) 10>out`.
+    pub(crate) fn push_proc_sub_scope_for_redirs(
+        &mut self,
+        state: &mut ShellState,
+        unit: &HirUnit,
+        redirs: &[RedirId],
+    ) {
+        let targets = collect_static_redir_targets(unit, redirs);
+        for &fd in &targets {
+            state.private_fds.reserve_target(fd);
+        }
+        self.proc_sub_scopes.push(Vec::new());
+        self.temp_file_scopes.push(Vec::new());
+        self.redir_target_scopes.push(targets);
+    }
+
+    pub(crate) fn record_proc_sub(&mut self, entry: ProcSubEntry) {
+        match self.proc_sub_scopes.last_mut() {
+            Some(top) => top.push(entry),
+            None => self.proc_sub_scopes.push(vec![entry]),
+        }
+    }
+
+    pub(crate) fn record_temp_file(&mut self, entry: crate::vm::tempfile::OwnedTempFile) {
+        match self.temp_file_scopes.last_mut() {
+            Some(top) => top.push(entry),
+            None => self.temp_file_scopes.push(vec![entry]),
+        }
+    }
+
+    pub(crate) fn pop_proc_sub_scope(
+        &mut self,
+        state: &mut ShellState,
+    ) -> (Vec<ProcSubEntry>, Vec<crate::vm::tempfile::OwnedTempFile>) {
+        if let Some(targets) = self.redir_target_scopes.pop() {
+            for fd in targets {
+                state.private_fds.release_target(fd);
+            }
+        }
+        (
+            self.proc_sub_scopes.pop().unwrap_or_default(),
+            self.temp_file_scopes.pop().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn cleanup_proc_subs<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        (items, temps): (Vec<ProcSubEntry>, Vec<crate::vm::tempfile::OwnedTempFile>),
+    ) {
+        for &(fd, _, identity) in &items {
+            close_proc_sub_fd(world, fd, identity);
+        }
+        for (_, pid, _) in items {
+            let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
+        }
+        self.cleanup_temp_files(state, world, temps);
+    }
+
     /// Sanitizes inherited VM and shell-state private descriptors immediately after `fork_subshell`.
     pub(crate) fn prepare_forked_child<W: OsWorld>(
         &mut self,
@@ -250,9 +374,10 @@ impl crate::vm::ShellVm {
         policy: ForkChildPolicy,
     ) {
         self.temp_file_scopes.clear();
+        self.redir_target_scopes.clear();
         if !policy.keep_proc_subs {
-            for (fd, _) in self.proc_sub_scopes.drain(..).flatten() {
-                let _ = world.close_fd(fd);
+            for (fd, _, identity) in self.proc_sub_scopes.drain(..).flatten() {
+                close_proc_sub_fd(world, fd, identity);
             }
         }
         prepare_forked_child_fds(state, world, policy);

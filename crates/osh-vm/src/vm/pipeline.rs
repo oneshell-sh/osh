@@ -559,6 +559,21 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let read_from = dir == ProcSubstDir::ReadFrom;
+    let (raw_exposed, child_end, dst) = if read_from {
+        (rfd, wfd, Fd::STDOUT)
+    } else {
+        (wfd, rfd, Fd::STDIN)
+    };
+    // Place parent's exposed `/dev/fd/N` slot into an unreserved high FD BEFORE `fork_subshell()`
+    // so allocation/reservation failure aborts cleanly with zero spawned child.
+    let exposed = match crate::vm::fd_ops::lift_to_protected_slot(ctx.state, ctx.world, raw_exposed)
+    {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = ctx.world.close_fd(child_end);
+            return Err(err);
+        }
+    };
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
@@ -569,42 +584,20 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             );
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
-            let (keep, drop_fd, dst) = if read_from {
-                (wfd, rfd, Fd::STDOUT)
-            } else {
-                (rfd, wfd, Fd::STDIN)
-            };
-            bind_child_pipe_end(ctx.world, keep, drop_fd, dst);
+            bind_child_pipe_end(ctx.world, child_end, exposed, dst);
             let res = ctx.exec_substatement_in_current_shell(unit, body);
             finish_child_and_exit(ctx, res, false, false);
         }
         Ok(ForkOutcome::Parent { child }) => {
-            let (raw_exposed, drop_fd) = if read_from { (rfd, wfd) } else { (wfd, rfd) };
-            let _ = ctx.world.close_fd(drop_fd);
-            let min_hi = Fd::new(crate::vm::fd_ops::PRIVATE_FD_MIN).expect("valid min fd");
-            let exposed = if raw_exposed.as_raw() >= crate::vm::fd_ops::PRIVATE_FD_MIN
-                && !ctx.state.private_fds.is_reserved(raw_exposed)
-            {
-                raw_exposed
-            } else if let Ok(hi) = crate::vm::fd_ops::dup_protected_slot(
-                ctx.state,
-                ctx.world,
-                raw_exposed,
-                min_hi,
-                None,
-            ) {
-                let _ = ctx.world.close_fd(raw_exposed);
-                hi
-            } else {
-                raw_exposed
-            };
+            let _ = ctx.world.close_fd(child_end);
             let _ = ctx.world.set_cloexec(exposed, false);
-            ctx.vm.record_proc_sub(exposed, child);
+            let identity = ctx.world.fstat_fd(exposed).ok().map(|m| (m.dev, m.ino));
+            ctx.vm.record_proc_sub((exposed, child, identity));
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
         }
         Err(err) => {
-            let _ = ctx.world.close_fd(rfd);
-            let _ = ctx.world.close_fd(wfd);
+            let _ = ctx.world.close_fd(exposed);
+            let _ = ctx.world.close_fd(child_end);
             if is_enosys(err) {
                 Ok(SmallBytes::from("/dev/null"))
             } else {
@@ -688,50 +681,5 @@ pub(crate) const fn negate_status(status: ExitStatus) -> ExitStatus {
         ExitStatus::FAILURE
     } else {
         ExitStatus::SUCCESS
-    }
-}
-
-impl crate::vm::ShellVm {
-    pub(crate) fn push_proc_sub_scope(&mut self) {
-        self.proc_sub_scopes.push(Vec::new());
-        self.temp_file_scopes.push(Vec::new());
-    }
-
-    pub(crate) fn record_proc_sub(&mut self, fd: Fd, pid: Pid) {
-        match self.proc_sub_scopes.last_mut() {
-            Some(top) => top.push((fd, pid)),
-            None => self.proc_sub_scopes.push(vec![(fd, pid)]),
-        }
-    }
-
-    pub(crate) fn record_temp_file(&mut self, entry: crate::vm::tempfile::OwnedTempFile) {
-        match self.temp_file_scopes.last_mut() {
-            Some(top) => top.push(entry),
-            None => self.temp_file_scopes.push(vec![entry]),
-        }
-    }
-
-    pub(crate) fn pop_proc_sub_scope(
-        &mut self,
-    ) -> (Vec<(Fd, Pid)>, Vec<crate::vm::tempfile::OwnedTempFile>) {
-        (
-            self.proc_sub_scopes.pop().unwrap_or_default(),
-            self.temp_file_scopes.pop().unwrap_or_default(),
-        )
-    }
-
-    pub(crate) fn cleanup_proc_subs<W: OsWorld>(
-        &mut self,
-        state: &mut osh_state::ShellState,
-        world: &mut W,
-        (items, temps): (Vec<(Fd, Pid)>, Vec<crate::vm::tempfile::OwnedTempFile>),
-    ) {
-        for &(fd, _) in &items {
-            let _ = world.close_fd(fd);
-        }
-        for (_, pid) in items {
-            let _ = wait_for_exit_status(world, pid);
-        }
-        self.cleanup_temp_files(state, world, temps);
     }
 }

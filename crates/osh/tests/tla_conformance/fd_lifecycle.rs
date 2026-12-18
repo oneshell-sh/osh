@@ -181,4 +181,31 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         r#"{"action":"AllocPrivateAnchor","state":{"openFds":[0,1,2,3,4],"cloexecFds":[3,4],"anchorFd":4}}"#,
     ];
     super::check_spec("FdTableLifecycle", &trace2, 2, &bad2);
+
+    // Trace 3: `get_cloexec` failure during `SavedFdFrame::save_fd` on O_CLOEXEC FD 3 must
+    // close the backup FD, release FD 3's reservation, return Err, and preserve O_CLOEXEC.
+    let g0 = format!(
+        r#"{{"state":{{"openFds":{},"cloexecFds":{},"anchorFd":-1,"backupFd":-1,"reservedFds":[],"frameTarget":-1,"frameOrigOpen":false,"frameOrigCloexec":false,"restoreNeededAlloc":false,"cloexecMismatch":false,"userSawPrivate":false}}}}"#,
+        open_set_json(&world),
+        cloexec_set_json(&world),
+    );
+    world.set_fail_get_cloexec(true);
+    let mut frame3 = SavedFdFrame::new();
+    let err = frame3.save_fd(&mut state, &mut world, fd3);
+    assert!(err.is_err(), "save_fd must propagate get_cloexec error");
+    world.set_fail_get_cloexec(false);
+    assert!(frame3.is_empty());
+    assert!(!state.private_fds.is_reserved(fd3));
+    assert!(state.private_fds.is_empty());
+    assert_eq!(world.is_fd_cloexec(fd3), Some(true));
+    let g1 = format!(
+        r#"{{"action":"EnterFrameOpenGetCloexecErr","params":[3],"state":{{"openFds":{},"cloexecFds":{},"backupFd":-1,"reservedFds":[],"frameTarget":-1,"cloexecMismatch":false}}}}"#,
+        open_set_json(&world),
+        cloexec_set_json(&world),
+    );
+    let trace3: Vec<&str> = vec![&g0, &g1];
+    let bad3 = [
+        r#"{"action":"EnterFrameOpenGetCloexecErr","params":[3],"state":{"openFds":[0,1,2,3,4],"cloexecFds":[4],"backupFd":4,"reservedFds":[3],"frameTarget":3,"frameOrigOpen":true,"frameOrigCloexec":false,"cloexecMismatch":true}}"#,
+    ];
+    super::check_spec("FdTableLifecycle", &trace3, 1, &bad3);
 }

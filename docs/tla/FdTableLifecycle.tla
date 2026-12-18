@@ -15,7 +15,8 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     AllowPrivateInReserved,
     DropOrigCloexecOnRestore,
-    SkipPrivateVisibilityGuard
+    SkipPrivateVisibilityGuard,
+    IgnoreGetCloexecErr
 
 VARIABLES
     openFds,
@@ -104,6 +105,31 @@ EnterFrameOpen(t) ==
           /\ frameOrigOpen' = TRUE
           /\ frameOrigCloexec' = (t \in cloexecFds)
     /\ UNCHANGED <<anchorFd, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
+
+\* `get_cloexec(t)` fails during `SavedFdFrame::save_fd` after allocating backup `b`.
+\* Real code closes `b`, releases `t`'s reservation, and returns `Err` (no state mutated).
+\* Mutant `IgnoreGetCloexecErr` defaults `orig_cloexec` to `FALSE`, corrupting `O_CLOEXEC` FDs.
+EnterFrameOpenGetCloexecErr(t) ==
+    /\ frameTarget = -1
+    /\ t \in Targets
+    /\ t \in openFds
+    /\ t /= anchorFd
+    /\ t /= backupFd
+    /\ LET nextRes == reservedFds \union {t} IN
+       /\ EligiblePrivate(openFds, nextRes) /= {}
+       /\ IF IgnoreGetCloexecErr THEN
+              LET b == LowestEligible(openFds, nextRes) IN
+              /\ openFds' = openFds \union {b}
+              /\ cloexecFds' = (cloexecFds \ {t}) \union {b}
+              /\ backupFd' = b
+              /\ reservedFds' = nextRes
+              /\ frameTarget' = t
+              /\ frameOrigOpen' = TRUE
+              /\ frameOrigCloexec' = FALSE
+              /\ cloexecMismatch' = (t \in cloexecFds)
+              /\ UNCHANGED <<anchorFd, restoreNeededAlloc, userSawPrivate>>
+          ELSE
+              UNCHANGED vars
 
 \* Enter a `SavedFdFrame` targeting a slot `t` that is user-CLOSED (either truly closed
 \* or occupied by `anchorFd`, which is first relocated away to an unreserved private slot).
@@ -195,6 +221,7 @@ Next ==
     \/ AllocPrivateAnchor
     \/ ClosePrivateAnchor
     \/ \E t \in Targets : EnterFrameOpen(t)
+    \/ \E t \in Targets : EnterFrameOpenGetCloexecErr(t)
     \/ \E t \in Targets : EnterFrameClosed(t)
     \/ UserInstallTargetInFrame
     \/ RestoreFrame

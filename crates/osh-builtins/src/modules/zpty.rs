@@ -158,34 +158,26 @@ fn zpty_spawn<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
-    pending.master_fd = Some(raw_master);
     pending.slave_fd = Some(slave_fd);
-
-    let min_fd = Fd::new(10).unwrap_or(Fd::STDERR);
-    let master_fd = if raw_master.as_raw() >= 10 && !state.private_fds.is_reserved(raw_master) {
-        raw_master
-    } else {
-        match osh_vm::dup_protected_slot(state, world, raw_master, min_fd, None) {
-            Ok(high) => {
-                let _ = world.close_fd(raw_master);
-                pending.master_fd = Some(high);
-                high
-            }
-            Err(err) => {
-                if raw_master.as_raw() < 3 || state.private_fds.is_reserved(raw_master) {
-                    pending.cleanup(world);
-                    write_builtin_stderr(
-                        state,
-                        world,
-                        "zpty",
-                        &format!("can't open pseudo terminal: {err}"),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-                raw_master
-            }
+    // Lift `master_fd` into its final unreserved protected slot BEFORE `fork_subshell()` so
+    // post-fork registration is purely in-memory and infallible.
+    let master_fd = match osh_vm::lift_to_protected_slot(state, world, raw_master) {
+        Ok(fd) => {
+            pending.master_fd = Some(fd);
+            fd
+        }
+        Err(err) => {
+            pending.cleanup(world);
+            write_builtin_stderr(
+                state,
+                world,
+                "zpty",
+                &format!("can't open pseudo terminal: {err}"),
+            );
+            return Ok(ExitStatus::FAILURE);
         }
     };
+    let min_fd = Fd::new(10).unwrap_or(Fd::STDERR);
 
     let (sync_r, raw_sync_w) = match world.pipe_cloexec() {
         Ok(pair) => pair,
@@ -284,24 +276,9 @@ fn zpty_spawn<W: OsWorld>(
                 write_builtin_stderr(state, world, "zpty", "can't open pseudo terminal");
                 return Ok(ExitStatus::FAILURE);
             };
-            let master_handle = match osh_vm::promote_private_fd(
-                state,
-                world,
-                master_fd,
-                osh_state::PrivateFdKind::ZptyMaster,
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    pending.cleanup(world);
-                    write_builtin_stderr(
-                        state,
-                        world,
-                        "zpty",
-                        &format!("can't open pseudo terminal: {err}"),
-                    );
-                    return Ok(ExitStatus::FAILURE);
-                }
-            };
+            let master_handle = state
+                .private_fds
+                .register(osh_state::PrivateFdKind::ZptyMaster, master_fd);
             let _ = pending.child.take();
             state.zpty_table.insert(
                 name.clone(),

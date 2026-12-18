@@ -166,33 +166,50 @@ impl OsWorld for UnixWorld {
     }
 
     fn set_cloexec(&mut self, fd: Fd, cloexec: bool) -> Result<(), SysError> {
-        // SAFETY: `fcntl(F_GETFD)` / `fcntl(F_SETFD)` operate only on integer FD flags.
-        let cur = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
-        if cur < 0 {
-            return Err(SysError::last_os_error("fcntl(F_GETFD)"));
-        }
+        let cur = loop {
+            // SAFETY: `fcntl(F_GETFD)` operates only on an integer FD number.
+            let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
+            if rc >= 0 {
+                break rc;
+            }
+            let err = SysError::last_os_error("fcntl(F_GETFD)");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        };
         let next = if cloexec {
             cur | libc::FD_CLOEXEC
         } else {
             cur & !libc::FD_CLOEXEC
         };
         if next != cur {
-            // SAFETY: `fd` is a valid open descriptor and `next` is a valid FD flag bitmask.
-            let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_SETFD, next) };
-            if rc < 0 {
-                return Err(SysError::last_os_error("fcntl(F_SETFD)"));
+            loop {
+                // SAFETY: `fd` is a valid open descriptor and `next` is a valid FD flag bitmask.
+                let rc = unsafe { libc::fcntl(fd.as_raw(), libc::F_SETFD, next) };
+                if rc >= 0 {
+                    break;
+                }
+                let err = SysError::last_os_error("fcntl(F_SETFD)");
+                if !err.is_interrupted() {
+                    return Err(err);
+                }
             }
         }
         Ok(())
     }
 
     fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
-        // SAFETY: `fcntl(F_GETFD)` operates only on an integer FD number.
-        let cur = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
-        if cur < 0 {
-            return Err(SysError::last_os_error("fcntl(F_GETFD)"));
+        loop {
+            // SAFETY: `fcntl(F_GETFD)` operates only on an integer FD number.
+            let cur = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
+            if cur >= 0 {
+                return Ok((cur & libc::FD_CLOEXEC) != 0);
+            }
+            let err = SysError::last_os_error("fcntl(F_GETFD)");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
         }
-        Ok((cur & libc::FD_CLOEXEC) != 0)
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
@@ -601,22 +618,33 @@ impl OsWorld for UnixWorld {
         }
     }
 
-    fn try_flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<bool, SysError> {
-        let op = (if exclusive {
-            libc::LOCK_EX
+    fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
+        let lck = libc::flock {
+            l_type: if exclusive {
+                libc::F_WRLCK as libc::c_short
+            } else {
+                libc::F_RDLCK as libc::c_short
+            },
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        let cmd = if blocking {
+            libc::F_SETLKW
         } else {
-            libc::LOCK_SH
-        }) | libc::LOCK_NB;
+            libc::F_SETLK
+        };
         loop {
-            // SAFETY: `flock` operates only on an integer file descriptor and lock flag.
-            if unsafe { libc::flock(fd.as_raw(), op) } == 0 {
+            // SAFETY: `lck` is a valid initialized `libc::flock` pointer for `fcntl`.
+            if unsafe { libc::fcntl(fd.as_raw(), cmd, &lck) } == 0 {
                 return Ok(true);
             }
-            let err = SysError::last_os_error("flock");
+            let err = SysError::last_os_error("fcntl(F_SETLK)");
             if err.is_interrupted() {
                 continue;
             }
-            if err.errno() == libc::EWOULDBLOCK || err.errno() == libc::EAGAIN {
+            if !blocking && (err.errno() == libc::EAGAIN || err.errno() == libc::EACCES) {
                 return Ok(false);
             }
             return Err(err);

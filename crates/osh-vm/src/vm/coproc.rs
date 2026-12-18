@@ -1,8 +1,8 @@
 //! Unix Zsh `coproc` bidirectional pipe launcher (`>&p` / `<&p`).
 //!
-//! Both pipes are lifted above stdio before `fork_subshell()` so child `dup2` onto FD 0/1
-//! never collides when stdio starts closed, and parent endpoints are registered in
-//! `state.private_fds` (`PrivateFdKind::CoprocPipe`) only after the fork succeeds.
+//! Both pipes are lifted above stdio and both parent endpoints are placed in unreserved
+//! protected high slots **before** `fork_subshell()` so post-fork parent registration in
+//! `state.private_fds` (`PrivateFdKind::CoprocPipe`) is purely in-memory and infallible.
 
 use osh_core::{ExitStatus, Fd};
 use osh_hir::{HirUnit, StmtId};
@@ -14,24 +14,44 @@ use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::pipe_above_stdio;
-use crate::vm::fd_ops::{ForkChildPolicy, close_private_handle, promote_private_fd};
+use crate::vm::fd_ops::{ForkChildPolicy, close_private_handle, lift_to_protected_slot};
 use crate::vm::pipeline::exec_async;
 
 /// Launches `body` as a Zsh coprocess wired to two CLOEXEC private pipes stored in
 /// `ctx.state.coproc_fds`.
 ///
-/// Replaces any previously active coprocess only after the new pipes and child succeed.
+/// Places both parent endpoints into unreserved high slots before `fork_subshell()` so any
+/// `EMFILE` / reservation failure aborts cleanly without spawning an unmanaged child, and
+/// replaces any previously active coprocess only after the fork succeeds.
 pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
-    let (to_child_r, to_child_w) = pipe_above_stdio(ctx.world)?;
-    let (from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {
+    let (to_child_r, raw_to_child_w) = pipe_above_stdio(ctx.world)?;
+    let (raw_from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {
         Ok(pair) => pair,
         Err(err) => {
             let _ = ctx.world.close_fd(to_child_r);
+            let _ = ctx.world.close_fd(raw_to_child_w);
+            return Err(err);
+        }
+    };
+    let to_child_w = match lift_to_protected_slot(ctx.state, ctx.world, raw_to_child_w) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = ctx.world.close_fd(to_child_r);
+            let _ = ctx.world.close_fd(raw_from_child_r);
+            let _ = ctx.world.close_fd(from_child_w);
+            return Err(err);
+        }
+    };
+    let from_child_r = match lift_to_protected_slot(ctx.state, ctx.world, raw_from_child_r) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = ctx.world.close_fd(to_child_r);
             let _ = ctx.world.close_fd(to_child_w);
+            let _ = ctx.world.close_fd(from_child_w);
             return Err(err);
         }
     };
@@ -71,30 +91,16 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Parent { child }) => {
             let _ = ctx.world.close_fd(to_child_r);
             let _ = ctx.world.close_fd(from_child_w);
-            let read_h = match promote_private_fd(
-                ctx.state,
-                ctx.world,
-                from_child_r,
-                PrivateFdKind::CoprocPipe,
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    let _ = ctx.world.close_fd(to_child_w);
-                    return Err(err);
-                }
-            };
-            let write_h = match promote_private_fd(
-                ctx.state,
-                ctx.world,
-                to_child_w,
-                PrivateFdKind::CoprocPipe,
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    close_private_handle(ctx.state, ctx.world, &read_h);
-                    return Err(err);
-                }
-            };
+            // Both endpoints were placed in unreserved protected slots before `fork_subshell()`,
+            // so post-fork registration is purely in-memory and infallible.
+            let read_h = ctx
+                .state
+                .private_fds
+                .register(PrivateFdKind::CoprocPipe, from_child_r);
+            let write_h = ctx
+                .state
+                .private_fds
+                .register(PrivateFdKind::CoprocPipe, to_child_w);
             if let Some((old_in, old_out)) = ctx.state.coproc_fds.take() {
                 if let Some(h) = old_in {
                     close_private_handle(ctx.state, ctx.world, &h);

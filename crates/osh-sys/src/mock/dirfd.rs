@@ -14,6 +14,38 @@ impl MockWorld {
         self.fail_fstat = fail;
     }
 
+    /// Replaces the buffered bytes available on virtual `STDIN` (FD 0).
+    pub fn set_stdin(&mut self, bytes: &[u8]) {
+        if let MockDesc::Buffer { data, offset, .. } = &mut self.descs[self.stdin_desc].desc {
+            data.clear();
+            data.extend_from_slice(bytes);
+            *offset = 0;
+        }
+    }
+
+    /// Returns bytes written to the initial virtual `STDOUT` buffer.
+    #[must_use]
+    pub fn stdout_bytes(&self) -> &[u8] {
+        match &self.descs[self.stdout_desc].desc {
+            MockDesc::Buffer { data, .. } => data.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns bytes written to the initial virtual `STDERR` buffer.
+    #[must_use]
+    pub fn stderr_bytes(&self) -> &[u8] {
+        match &self.descs[self.stderr_desc].desc {
+            MockDesc::Buffer { data, .. } => data.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Forces [`crate::OsWorld::get_cloexec`] to return `EIO` when `fail` is `true`.
+    pub fn set_fail_get_cloexec(&mut self, fail: bool) {
+        self.fail_get_cloexec = fail;
+    }
+
     /// Returns the `FD_CLOEXEC` flag for an open virtual descriptor, or `None` if closed.
     #[must_use]
     pub fn is_fd_cloexec(&self, fd: Fd) -> Option<bool> {

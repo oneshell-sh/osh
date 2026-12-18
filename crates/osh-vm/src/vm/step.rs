@@ -60,12 +60,12 @@ impl ShellVm {
                 Op::PushRedirs { idx, fail_target } => {
                     state.zerr_already_fired = false;
                     let redirs = &chunk.redir_lists[idx as usize];
-                    self.push_proc_sub_scope();
+                    self.push_proc_sub_scope_for_redirs(state, unit, redirs);
                     let res = {
                         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                         apply_redirs(&mut ctx, unit, redirs)
                     };
-                    let (psubs, temps) = self.pop_proc_sub_scope();
+                    let (psubs, temps) = self.pop_proc_sub_scope(state);
                     let mut saved = match res {
                         Ok(s) => s,
                         Err(

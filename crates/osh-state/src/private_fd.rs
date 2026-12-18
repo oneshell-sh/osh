@@ -26,7 +26,9 @@ pub enum PrivateFdKind {
     /// PTY master descriptor owned by `ShellState::zpty_table`.
     ZptyMaster,
     /// File-lock descriptor owned by `zsystem flock` when no `-f var` hands it to user space.
-    FlockLock,
+    FlockLock { exclusive: bool },
+    /// Temporary staged target descriptor owned by `MULTIOS` before helper fork/install.
+    MultioStage,
 }
 
 /// Destination for `XTRACE` output inside redirected builtins (`.`/`source`/`eval`).
@@ -39,17 +41,6 @@ pub enum TraceSink {
     Saved(PrivateFdHandle),
     /// `STDERR` was originally closed before redirection; suppress fallback to redirected FD 2.
     Closed,
-}
-
-/// Per-shell `zsystem flock` record avoiding process-global `std::fs::File` double-close hazards.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FlockEntry {
-    pub dev: u64,
-    pub ino: u64,
-    /// `Some(handle)` when locked without `-f var` (private FD); `None` when user owns `user_fd`.
-    pub private_handle: Option<PrivateFdHandle>,
-    /// User-visible FD number when `-f var` transferred ownership to user space.
-    pub user_fd: Option<Fd>,
 }
 
 /// Shared, generation-tagged handle to a live shell-private descriptor whose OS FD number
@@ -122,7 +113,6 @@ impl PrivateFdHandle {
 pub struct PrivateFdTable {
     entries: Vec<(PrivateFdKind, PrivateFdHandle)>,
     reservations: FxHashMap<Fd, u32>,
-    pub flock_locks: Vec<FlockEntry>,
 }
 
 impl PrivateFdTable {
@@ -164,14 +154,20 @@ impl PrivateFdTable {
             .any(|(_, h)| h.current().is_some_and(|cur| cur.as_raw() == raw))
     }
 
-    /// Returns the live private-FD handle currently occupying `target`, if any.
+    /// Returns the live private-FD kind and handle currently occupying `target`, if any.
     #[must_use]
-    pub fn find_by_fd(&self, target: Fd) -> Option<PrivateFdHandle> {
+    pub fn find_entry_by_fd(&self, target: Fd) -> Option<(PrivateFdKind, PrivateFdHandle)> {
         let raw = target.as_raw();
         self.entries
             .iter()
             .find(|(_, h)| h.current().is_some_and(|fd| fd.as_raw() == raw))
-            .map(|(_, h)| h.clone())
+            .map(|(k, h)| (*k, h.clone()))
+    }
+
+    /// Returns the live private-FD handle currently occupying `target`, if any.
+    #[must_use]
+    pub fn find_by_fd(&self, target: Fd) -> Option<PrivateFdHandle> {
+        self.find_entry_by_fd(target).map(|(_, h)| h)
     }
 
     /// Reserves `target` as an outstanding `SavedFdFrame` restoration slot so no private
@@ -219,18 +215,26 @@ impl PrivateFdTable {
         self.reservations.len()
     }
 
-    /// Removes and returns every registered handle matching `kind`.
-    pub fn drain_kind(&mut self, kind: PrivateFdKind) -> Vec<PrivateFdHandle> {
+    /// Removes and returns every registered handle whose kind satisfies `pred`.
+    pub fn drain_matching(
+        &mut self,
+        mut pred: impl FnMut(PrivateFdKind) -> bool,
+    ) -> Vec<PrivateFdHandle> {
         let mut drained = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
-            if self.entries[i].0 == kind {
+            if pred(self.entries[i].0) {
                 drained.push(self.entries.swap_remove(i).1);
             } else {
                 i += 1;
             }
         }
         drained
+    }
+
+    /// Removes and returns every registered handle matching `kind`.
+    pub fn drain_kind(&mut self, kind: PrivateFdKind) -> Vec<PrivateFdHandle> {
+        self.drain_matching(|k| k == kind)
     }
 
     /// Clears active restore-target reservations (called after physical `fork_subshell`).

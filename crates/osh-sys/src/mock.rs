@@ -87,6 +87,7 @@ pub struct MockWorld {
     queued_spawn_statuses: VecDeque<WaitStatus>,
     spawn_hook: Option<MockSpawnHook>,
     fail_fstat: bool,
+    fail_get_cloexec: bool,
     fail_getcwd: bool,
     fail_next_file_close: Option<i32>,
     max_fds: Option<u32>,
@@ -178,37 +179,11 @@ impl MockWorld {
             queued_spawn_statuses: VecDeque::new(),
             spawn_hook: None,
             fail_fstat: false,
+            fail_get_cloexec: false,
             fail_getcwd: false,
             fail_next_file_close: None,
             max_fds: None,
             unlinked_paths: BTreeSet::new(),
-        }
-    }
-
-    /// Replaces the buffered bytes available on virtual `STDIN` (FD 0).
-    pub fn set_stdin(&mut self, bytes: &[u8]) {
-        if let MockDesc::Buffer { data, offset, .. } = &mut self.descs[self.stdin_desc].desc {
-            data.clear();
-            data.extend_from_slice(bytes);
-            *offset = 0;
-        }
-    }
-
-    /// Returns bytes written to the initial virtual `STDOUT` buffer.
-    #[must_use]
-    pub fn stdout_bytes(&self) -> &[u8] {
-        match &self.descs[self.stdout_desc].desc {
-            MockDesc::Buffer { data, .. } => data.as_slice(),
-            _ => &[],
-        }
-    }
-
-    /// Returns bytes written to the initial virtual `STDERR` buffer.
-    #[must_use]
-    pub fn stderr_bytes(&self) -> &[u8] {
-        match &self.descs[self.stderr_desc].desc {
-            MockDesc::Buffer { data, .. } => data.as_slice(),
-            _ => &[],
         }
     }
 
@@ -398,6 +373,9 @@ impl OsWorld for MockWorld {
     }
 
     fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
+        if self.fail_get_cloexec {
+            return Err(SysError::new(libc::EIO, "fcntl(F_GETFD)"));
+        }
         self.fds
             .get(&fd)
             .map(|s| s.cloexec)
@@ -738,5 +716,17 @@ impl OsWorld for MockWorld {
 
     fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {
         Ok(())
+    }
+
+    fn fcntl_lock_fd(
+        &mut self,
+        fd: Fd,
+        _exclusive: bool,
+        _blocking: bool,
+    ) -> Result<bool, SysError> {
+        if !self.fds.contains_key(&fd) {
+            return Err(SysError::new(libc::EBADF, "fcntl(F_SETLK)"));
+        }
+        Ok(true)
     }
 }

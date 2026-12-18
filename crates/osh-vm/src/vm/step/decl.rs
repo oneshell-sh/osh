@@ -83,20 +83,21 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     cmd: &DeclCmd,
 ) -> Result<(), VmError> {
-    ctx.vm.push_proc_sub_scope();
+    ctx.vm
+        .push_proc_sub_scope_for_redirs(ctx.state, unit, &cmd.redirs);
 
     // Phase 1: expand header + all operands in source order before any mutations or redirs.
     let expanded = match expand_decl_phase1(ctx, unit, cmd) {
         Ok(exp) => exp,
         Err(err) => {
-            let psubs = ctx.vm.pop_proc_sub_scope();
+            let psubs = ctx.vm.pop_proc_sub_scope(ctx.state);
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, psubs);
             return Err(err);
         }
     };
 
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
-    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved_redirs = match redir_res {
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
