@@ -60,13 +60,18 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
             try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
         {
             sts
-        } else if let Some(sts) =
-            exec_pipeline_forked(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)
-                .inspect_err(|_| close_all_pipes(ctx.world, &pipes))?
-        {
-            sts
         } else {
-            exec_pipeline_in_process(ctx, unit, stages, pipe_stderr, &pipes)?
+            let mut live_pipes: Vec<(Option<Fd>, Option<Fd>)> =
+                pipes.into_iter().map(|(r, w)| (Some(r), Some(w))).collect();
+            if let Some(sts) =
+                exec_pipeline_forked(ctx, unit, stmt_id, stages, pipe_stderr, &mut live_pipes)
+                    .inspect_err(|_| close_opt_pipes(ctx.world, &mut live_pipes))?
+            {
+                sts
+            } else {
+                exec_pipeline_in_process(ctx, unit, stages, pipe_stderr, &mut live_pipes)
+                    .inspect_err(|_| close_opt_pipes(ctx.world, &mut live_pipes))?
+            }
         };
         ctx.state.pipestatus = statuses.clone();
         let raw = if ctx.state.policy.pipefail {
@@ -193,7 +198,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     stmt_id: StmtId,
     stages: &[StmtId],
     pipe_stderr: &[bool],
-    pipes: &[(Fd, Fd)],
+    pipes: &mut [(Option<Fd>, Option<Fd>)],
 ) -> Result<Option<Vec<ExitStatus>>, VmError> {
     let n = stages.len();
     let run_last_in_parent = ctx.state.policy.lastpipe;
@@ -212,16 +217,20 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ctx.state.reset_subshell_exit_traps();
                 ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
                 (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
-                if i > 0 {
-                    let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
+                if i > 0
+                    && let Some(r) = pipes[i - 1].0
+                {
+                    let _ = ctx.world.dup2(r, Fd::STDIN);
                 }
-                if i + 1 < n {
-                    let _ = ctx.world.dup2(pipes[i].1, Fd::STDOUT);
+                if i + 1 < n
+                    && let Some(w) = pipes[i].1
+                {
+                    let _ = ctx.world.dup2(w, Fd::STDOUT);
                     if pipe_stderr.get(i).copied().unwrap_or(false) {
-                        let _ = ctx.world.dup2(pipes[i].1, Fd::STDERR);
+                        let _ = ctx.world.dup2(w, Fd::STDERR);
                     }
                 }
-                close_all_pipes(ctx.world, pipes);
+                close_opt_pipes(ctx.world, pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
                 let res = ctx.exec_substatement_in_current_shell(unit, stages[i]);
                 finish_child_and_exit(ctx, res, true, false);
@@ -234,6 +243,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) if is_enosys(err) && i == 0 => return Ok(None),
             Err(err) => {
+                close_opt_pipes(ctx.world, pipes);
                 if let Some(job) = fg.as_ref() {
                     job.reclaim_tty(ctx.world);
                 }
@@ -246,9 +256,11 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let last_res = if run_last_in_parent {
-        let last_read = pipes[n - 2].0;
-        close_all_pipes(ctx.world, &pipes[..n - 2]);
-        let _ = ctx.world.close_fd(pipes[n - 2].1);
+        let last_read = pipes[n - 2].0.take().expect("last read pipe open");
+        close_opt_pipes(ctx.world, &mut pipes[..n - 2]);
+        if let Some(w) = pipes[n - 2].1.take() {
+            let _ = ctx.world.close_fd(w);
+        }
         let mut saved = SavedFdFrame::new();
         let setup = saved
             .save_fd(ctx.state, ctx.world, Fd::STDIN)
@@ -268,7 +280,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = saved.restore(ctx.state, ctx.world);
         Some(res)
     } else {
-        close_all_pipes(ctx.world, pipes);
+        close_opt_pipes(ctx.world, pipes);
         None
     };
 
@@ -296,18 +308,22 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     stages: &[StmtId],
     pipe_stderr: &[bool],
-    pipes: &[(Fd, Fd)],
+    pipes: &mut [(Option<Fd>, Option<Fd>)],
 ) -> Result<Vec<ExitStatus>, VmError> {
     let n = stages.len();
     let mut statuses = Vec::with_capacity(n);
     for (i, &stage_id) in stages.iter().enumerate() {
         let mut saved = SavedFdFrame::new();
         for (dst, src) in [
-            (Fd::STDIN, (i > 0).then(|| pipes[i - 1].0)),
-            (Fd::STDOUT, (i + 1 < n).then(|| pipes[i].1)),
+            (Fd::STDIN, if i > 0 { pipes[i - 1].0 } else { None }),
+            (Fd::STDOUT, if i + 1 < n { pipes[i].1 } else { None }),
             (
                 Fd::STDERR,
-                (i + 1 < n && pipe_stderr.get(i).copied().unwrap_or(false)).then(|| pipes[i].1),
+                if i + 1 < n && pipe_stderr.get(i).copied().unwrap_or(false) {
+                    pipes[i].1
+                } else {
+                    None
+                },
             ),
         ] {
             if let Some(fd) = src
@@ -327,18 +343,22 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.exec_substatement_isolated(unit, stage_id)
         };
         let _ = saved.restore(ctx.state, ctx.world);
-        if i > 0 {
-            let _ = ctx.world.close_fd(pipes[i - 1].0);
+        if i > 0
+            && let Some(r) = pipes[i - 1].0.take()
+        {
+            let _ = ctx.world.close_fd(r);
         }
-        if i + 1 < n {
-            let _ = ctx.world.close_fd(pipes[i].1);
+        if i + 1 < n
+            && let Some(w) = pipes[i].1.take()
+        {
+            let _ = ctx.world.close_fd(w);
         }
         let st_res = if is_last_parent {
             stage_res
         } else {
             unwrap_isolated_status(stage_res)
         };
-        statuses.push(st_res.inspect_err(|_| close_all_pipes(ctx.world, &pipes[i..]))?);
+        statuses.push(st_res.inspect_err(|_| close_opt_pipes(ctx.world, &mut pipes[i..]))?);
     }
     Ok(statuses)
 }
@@ -542,12 +562,13 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
-            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
+            ctx.vm.prepare_forked_child(
+                ctx.state,
+                ctx.world,
+                crate::vm::fd_ops::ForkChildPolicy::HELPER,
+            );
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
-            for (fd, _) in ctx.vm.proc_sub_scopes.drain(..).flatten() {
-                let _ = ctx.world.close_fd(fd);
-            }
             let (keep, drop_fd, dst) = if read_from {
                 (wfd, rfd, Fd::STDOUT)
             } else {
@@ -558,8 +579,25 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             finish_child_and_exit(ctx, res, false, false);
         }
         Ok(ForkOutcome::Parent { child }) => {
-            let (exposed, drop_fd) = if read_from { (rfd, wfd) } else { (wfd, rfd) };
+            let (raw_exposed, drop_fd) = if read_from { (rfd, wfd) } else { (wfd, rfd) };
             let _ = ctx.world.close_fd(drop_fd);
+            let min_hi = Fd::new(crate::vm::fd_ops::PRIVATE_FD_MIN).expect("valid min fd");
+            let exposed = if raw_exposed.as_raw() >= crate::vm::fd_ops::PRIVATE_FD_MIN
+                && !ctx.state.private_fds.is_reserved(raw_exposed)
+            {
+                raw_exposed
+            } else if let Ok(hi) = crate::vm::fd_ops::dup_protected_slot(
+                ctx.state,
+                ctx.world,
+                raw_exposed,
+                min_hi,
+                None,
+            ) {
+                let _ = ctx.world.close_fd(raw_exposed);
+                hi
+            } else {
+                raw_exposed
+            };
             let _ = ctx.world.set_cloexec(exposed, false);
             ctx.vm.record_proc_sub(exposed, child);
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
@@ -610,6 +648,17 @@ pub(crate) fn wait_for_exit_status<W: OsWorld>(world: &mut W, pid: Pid) -> ExitS
 fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {
     for &(r, w) in pipes {
         let _ = (world.close_fd(r), world.close_fd(w));
+    }
+}
+
+fn close_opt_pipes<W: OsWorld>(world: &mut W, pipes: &mut [(Option<Fd>, Option<Fd>)]) {
+    for (r, w) in pipes {
+        if let Some(fd) = r.take() {
+            let _ = world.close_fd(fd);
+        }
+        if let Some(fd) = w.take() {
+            let _ = world.close_fd(fd);
+        }
     }
 }
 

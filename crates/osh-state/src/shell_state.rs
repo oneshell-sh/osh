@@ -4,14 +4,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use osh_core::{
-    DialectId, ExitStatus, Fd, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
+    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
     SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hot_options::HotOptions;
-use crate::private_fd::{PrivateFdHandle, PrivateFdTable};
+use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
     AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
@@ -94,8 +94,8 @@ pub struct ShellState {
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
     pub xtrace_local: bool,
-    /// Preserved pre-redirection stderr FD used for `XTRACE` inside redirected builtins (`.`/`source`/`eval`).
-    pub xtrace_fd: Option<PrivateFdHandle>,
+    /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
+    pub xtrace_fd: TraceSink,
     pub no_exec: bool,
     pub noerrexit: u32,
     pub noerrreturn: u32,
@@ -108,8 +108,8 @@ pub struct ShellState {
     pub rand48_seed: u64,
     /// Stack of Zsh `$ZSH_EVAL_CONTEXT` / `$zsh_eval_context` tokens (`toplevel`, `shfunc`, `eval`, ...).
     pub eval_context: Vec<SmallBytes>,
-    /// Active Zsh coprocess pipe descriptors `(from_child_read, to_child_write)`.
-    pub coproc_fds: Option<(Fd, Fd)>,
+    /// Active Zsh coprocess pipe handles `(from_child_read, to_child_write)`.
+    pub coproc_fds: Option<(Option<PrivateFdHandle>, Option<PrivateFdHandle>)>,
     /// Active `zsh/zpty` pseudo-terminal sessions keyed by session name.
     pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
     /// Call-site stack `(caller_label_or_file, call_line)` for `$functrace` / `$funcfiletrace`.
@@ -184,7 +184,7 @@ impl ShellState {
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
             xtrace_local: false,
-            xtrace_fd: None,
+            xtrace_fd: TraceSink::CurrentStderr,
             no_exec: false,
             noerrexit: 0,
             noerrreturn: 0,

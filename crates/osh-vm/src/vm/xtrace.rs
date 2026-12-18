@@ -132,16 +132,19 @@ pub(crate) fn emit_xtrace_assigns<W: OsWorld>(
         return;
     }
     line.push(b'\n');
-    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
+    write_xtrace_line(state, world, &line);
 }
 
 #[inline]
-fn xtrace_out_fd(state: &ShellState) -> Fd {
-    state
-        .xtrace_fd
-        .as_ref()
-        .and_then(osh_state::PrivateFdHandle::current)
-        .unwrap_or(Fd::STDERR)
+fn write_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
+    let out_fd = match &state.xtrace_fd {
+        osh_state::TraceSink::CurrentStderr => Some(Fd::STDERR),
+        osh_state::TraceSink::Saved(h) => h.current(),
+        osh_state::TraceSink::Closed => None,
+    };
+    if let Some(fd) = out_fd {
+        let _ = write_all_fd(world, fd, line);
+    }
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -182,7 +185,7 @@ pub(crate) fn emit_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, bo
     line.extend_from_slice(ps4.as_bytes());
     line.extend_from_slice(body);
     line.push(b'\n');
-    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
+    write_xtrace_line(state, world, &line);
 }
 
 /// Emits an `xtrace` line for a simple command's expanded `argv` (and optional prefix assigns).
@@ -211,7 +214,7 @@ pub(crate) fn emit_xtrace_argv<W: OsWorld>(state: &ShellState, world: &mut W, ar
         }
     }
     line.push(b'\n');
-    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
+    write_xtrace_line(state, world, &line);
 }
 
 /// Emits an `xtrace` line for a `[[ ... ]]` conditional command.
@@ -694,24 +697,16 @@ fn find_cmdstack_path(
                 stack.pop();
                 false
             }
-            LoopStmt::ForIn { body, .. } | LoopStmt::CFor { body, .. } => {
-                stack.push("for");
-                if find_cmdstack_path(unit, *body, target, stack) {
-                    return true;
-                }
-                stack.pop();
-                false
-            }
-            LoopStmt::Select { body, .. } => {
-                stack.push("select");
-                if find_cmdstack_path(unit, *body, target, stack) {
-                    return true;
-                }
-                stack.pop();
-                false
-            }
-            LoopStmt::Repeat { body, .. } => {
-                stack.push("repeat");
+            LoopStmt::ForIn { body, .. }
+            | LoopStmt::CFor { body, .. }
+            | LoopStmt::Select { body, .. }
+            | LoopStmt::Repeat { body, .. } => {
+                let label = match ls {
+                    LoopStmt::Select { .. } => "select",
+                    LoopStmt::Repeat { .. } => "repeat",
+                    _ => "for",
+                };
+                stack.push(label);
                 if find_cmdstack_path(unit, *body, target, stack) {
                     return true;
                 }

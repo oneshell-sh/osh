@@ -47,6 +47,12 @@ pub(super) fn zle_fd_handler<W: OsWorld>(
             write_builtin_stderr(state, world, "zle", "empty handler name for -F");
             return Ok(ExitStatus::FAILURE);
         }
+        if let Ok(fd_val) = osh_core::Fd::new(fd)
+            && !osh_vm::check_user_fd(state, fd_val)
+        {
+            write_builtin_stderr(state, world, "zle", &format!("bad file descriptor: {fd}"));
+            return Ok(ExitStatus::FAILURE);
+        }
         state.zle_fd_handlers.insert(fd, handler.clone());
     } else {
         state.zle_fd_handlers.remove(&fd);

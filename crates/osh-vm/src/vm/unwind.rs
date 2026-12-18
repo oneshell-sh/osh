@@ -237,14 +237,18 @@ impl ShellVm {
                         && state.noerrexit == 0
                         && !state.zerr_already_fired
                         && has_zerr_trap(state)
-                        && let Some(tf) = try_run_zerr_trap(state, world, host, effective_st)?
                     {
-                        match tf {
-                            ControlFlow::Return(r) => {
+                        let zerr_res = try_run_zerr_trap(state, world, host, effective_st);
+                        match zerr_res {
+                            Err(err) => {
+                                let _ = self.cleanup_finished_frame(finished, state, world, host);
+                                return Err(err);
+                            }
+                            Ok(Some(ControlFlow::Return(r))) => {
                                 effective_st = r;
                                 state.last_status = effective_st;
                             }
-                            ControlFlow::Exit(e) => {
+                            Ok(Some(ControlFlow::Exit(e))) => {
                                 state.last_status = e;
                                 let _ =
                                     self.cleanup_finished_frame(finished, state, world, host)?;
@@ -254,7 +258,7 @@ impl ShellVm {
                                 }
                                 continue;
                             }
-                            _ => {}
+                            Ok(_) => {}
                         }
                     }
                     let trap_flow = self.cleanup_finished_frame(finished, state, world, host)?;
@@ -361,17 +365,12 @@ impl ShellVm {
     ) -> Result<Option<ControlFlow>, VmError> {
         let mut first_err: Option<VmError> = None;
         let mut trap_flow: Option<ControlFlow> = None;
-        while let Some(saved) = frame.saved_redirs.pop() {
+        while let Some((saved, temps)) = frame.saved_redirs.pop() {
             if let Err(err) = saved.restore(state, world)
                 && first_err.is_none()
             {
                 first_err = Some(err);
             }
-            if let Some(temps) = frame.redir_temp_files.pop() {
-                self.cleanup_temp_files(state, world, temps);
-            }
-        }
-        while let Some(temps) = frame.redir_temp_files.pop() {
             self.cleanup_temp_files(state, world, temps);
         }
         self.cleanup_temp_files(state, world, frame.caller_temp_files);
@@ -481,11 +480,10 @@ impl ShellVm {
             }
             match entry.kind {
                 UnwindKind::RestoreRedir => {
-                    if let Some(saved) = frame.saved_redirs.pop() {
-                        saved.restore(state, world)?;
-                    }
-                    if let Some(temps) = frame.redir_temp_files.pop() {
+                    if let Some((saved, temps)) = frame.saved_redirs.pop() {
+                        let res = saved.restore(state, world);
                         self.cleanup_temp_files(state, world, temps);
+                        res?;
                     }
                 }
                 UnwindKind::PopScope => {
@@ -517,11 +515,10 @@ impl ShellVm {
         world: &mut W,
     ) -> Result<(), VmError> {
         while frame.saved_redirs.len() > redir_depth {
-            if let Some(saved) = frame.saved_redirs.pop() {
-                saved.restore(state, world)?;
-            }
-            if let Some(temps) = frame.redir_temp_files.pop() {
+            if let Some((saved, temps)) = frame.saved_redirs.pop() {
+                let res = saved.restore(state, world);
                 self.cleanup_temp_files(state, world, temps);
+                res?;
             }
         }
         while frame.lexical_scopes > lexical_depth {

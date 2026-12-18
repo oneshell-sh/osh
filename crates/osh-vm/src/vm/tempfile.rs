@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use osh_core::{Fd, NulFreeBytes, SmallBytes};
+use osh_core::{NulFreeBytes, SmallBytes};
 use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 
@@ -10,12 +10,13 @@ use crate::error::VmError;
 use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::fd_ops::{ForkChildPolicy, promote_private_fd};
 
 /// Owned `=(...)` temporary file anchored to its creation directory descriptor (`O_CLOEXEC`).
 ///
-/// Retaining a shared atomic `dirfd` lets user redirections relocate the anchor FD safely if a
-/// command explicitly redirects the same descriptor number (e.g. `10>out`), while ensuring
-/// `unlink_at(dirfd, leaf)` removes the exact created inode even across `cd` or dir rename.
+/// Retaining a generational [`PrivateFdHandle`] lets user redirections relocate the anchor FD
+/// safely while ensuring `unlink_at(dirfd, leaf)` removes the exact created entry even across
+/// `cd` or directory rename.
 #[derive(Debug)]
 pub(crate) struct OwnedTempFile {
     pub(crate) dirfd: PrivateFdHandle,
@@ -31,7 +32,8 @@ pub(crate) fn split_tmpprefix(pfx: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// Exclusively creates and populates a `=(...)` tempfile anchored by an `O_CLOEXEC` `dirfd`.
+/// Exclusively creates and populates a `=(...)` tempfile anchored by an unreserved `O_CLOEXEC`
+/// `dirfd` registered in `state.private_fds`.
 ///
 /// Both `write_all_fd` and `close_fd` errors are checked before registering the tempfile; on
 /// either failure the file is immediately unlinked via `unlink_at`, `dirfd` is closed, and
@@ -64,7 +66,16 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let parent_dir = NulFreeBytes::new(parent_dir_bytes)
         .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
-    let dirfd = ctx.world.open_dir_fd(&parent_dir).map_err(VmError::Sys)?;
+    let raw_dirfd = ctx.world.open_dir_fd(&parent_dir).map_err(VmError::Sys)?;
+    let dirfd_handle = promote_private_fd(
+        ctx.state,
+        ctx.world,
+        raw_dirfd,
+        PrivateFdKind::TempDirAnchor,
+    )?;
+    let Some(dirfd) = dirfd_handle.current() else {
+        return Err(VmError::Runtime("invalid temp dir anchor".to_owned()));
+    };
     let pid = ctx.world.pid().0;
 
     for attempt in 0..MAX_ATTEMPTS {
@@ -74,7 +85,7 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
         leaf_bytes.extend_from_slice(file_prefix);
         leaf_bytes.extend_from_slice(suffix.as_bytes());
         let Ok(leaf) = NulFreeBytes::new(leaf_bytes) else {
-            let _ = ctx.world.close_fd(dirfd);
+            crate::vm::fd_ops::close_private_handle(ctx.state, ctx.world, &dirfd_handle);
             return Err(VmError::Runtime("invalid temp path".to_owned()));
         };
         match ctx.world.open_fd_at(dirfd, &leaf, EXCL_FLAGS, 0o600) {
@@ -83,13 +94,9 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let close_res = ctx.world.close_fd(fd);
                 if let Err(err) = write_res.and(close_res) {
                     let _ = ctx.world.unlink_at(dirfd, &leaf);
-                    let _ = ctx.world.close_fd(dirfd);
+                    crate::vm::fd_ops::close_private_handle(ctx.state, ctx.world, &dirfd_handle);
                     return Err(VmError::Sys(err));
                 }
-                let dirfd_handle = ctx
-                    .state
-                    .private_fds
-                    .register(PrivateFdKind::TempDirAnchor, dirfd);
                 ctx.vm.record_temp_file(OwnedTempFile {
                     dirfd: dirfd_handle,
                     leaf,
@@ -106,52 +113,20 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
                 continue;
             }
             Err(err) => {
-                let _ = ctx.world.close_fd(dirfd);
+                crate::vm::fd_ops::close_private_handle(ctx.state, ctx.world, &dirfd_handle);
                 return Err(VmError::Sys(err));
             }
         }
     }
-    let _ = ctx.world.close_fd(dirfd);
+    crate::vm::fd_ops::close_private_handle(ctx.state, ctx.world, &dirfd_handle);
     Err(VmError::Runtime(
         "failed to create unique temp file".to_owned(),
     ))
 }
 
-/// Relocates any live shell-private descriptor (temp directory anchor or saved backup FD)
-/// occupying `target` to a fresh high `O_CLOEXEC` descriptor before a user redirection or
-/// `SavedFdFrame::restore` overwrites, duplicates, stats, or closes `target`.
-pub fn relocate_private_fd<W: OsWorld>(
-    state: &mut ShellState,
-    world: &mut W,
-    target: Fd,
-) -> Result<(), VmError> {
-    let Some(handle) = state.private_fds.find_by_fd(target) else {
-        return Ok(());
-    };
-    let preferred = Fd::new(target.as_raw().saturating_add(1).max(10))
-        .unwrap_or_else(|_| Fd::new(10).expect("10 is non-negative"));
-    let fallback = Fd::new(10).expect("10 is non-negative");
-    let new_fd = world
-        .dup_high_cloexec(target, preferred)
-        .or_else(|_| world.dup_high_cloexec(target, fallback))?;
-    handle.store(new_fd);
-    let _ = world.close_fd(target);
-    Ok(())
-}
-
-/// Closes every inherited `=(...)` directory descriptor tracked on `state` in a forked child
-/// without unlinking parent-owned tempfiles.
-pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    for handle in state.private_fds.drain_kind(PrivateFdKind::TempDirAnchor) {
-        if let Some(fd) = handle.take() {
-            let _ = world.close_fd(fd);
-        }
-    }
-}
-
 impl crate::vm::ShellVm {
-    /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, removes its
-    /// descriptor handle from `state.private_fds`, and closes `dirfd`.
+    /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, unregisters its
+    /// handle from `state.private_fds`, and closes `dirfd`.
     pub(crate) fn cleanup_temp_files<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -167,14 +142,13 @@ impl crate::vm::ShellVm {
         }
     }
 
-    /// Closes every inherited `=(...)` directory descriptor in a forked child without unlinking
-    /// the parent's tempfiles (covering scope-owned, `CallFrame`-owned, and enclosing `eval`/`source` descriptors).
+    /// Closes inherited parent-private descriptors in a forked child without unlinking
+    /// parent-owned tempfiles.
     pub(crate) fn discard_inherited_temp_files<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
         world: &mut W,
     ) {
-        self.temp_file_scopes.clear();
-        discard_live_temp_dirfds(state, world);
+        self.prepare_forked_child(state, world, ForkChildPolicy::SUBSHELL);
     }
 }

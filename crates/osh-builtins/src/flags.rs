@@ -236,7 +236,7 @@ impl<'a> FlagParser<'a> {
             );
             return Err(ExitStatus::FAILURE);
         };
-        i32::try_from(n)
+        let fd = i32::try_from(n)
             .ok()
             .and_then(|fd| Fd::new(fd).ok())
             .ok_or_else(|| {
@@ -247,7 +247,17 @@ impl<'a> FlagParser<'a> {
                     &format!("bad file number: {}", String::from_utf8_lossy(raw)),
                 );
                 ExitStatus::FAILURE
-            })
+            })?;
+        if !osh_vm::check_user_fd(state, fd) {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd,
+                &format!("{}: bad file descriptor", fd.as_raw()),
+            );
+            return Err(ExitStatus::FAILURE);
+        }
+        Ok(fd)
     }
 
     /// Emits `bad option: -x` (or `+x`) to stderr and returns [`ExitStatus::FAILURE`].

@@ -3,11 +3,11 @@
 pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
-pub(crate) fn word_is_pure_no_side_effect(unit: &HirUnit, word_id: osh_hir::WordId) -> bool {
-    cmd_subst_fast::word_is_pure_no_side_effect(unit, word_id)
-}
+mod purity;
+pub(crate) use purity::word_is_pure_no_side_effect;
 mod coproc;
 pub(crate) mod exec;
+pub mod fd_ops;
 pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_fast;
@@ -175,8 +175,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
-    pub(super) saved_redirs: Vec<SavedFdFrame>,
-    pub(super) redir_temp_files: Vec<Vec<tempfile::OwnedTempFile>>,
+    pub(super) saved_redirs: Vec<(SavedFdFrame, Vec<tempfile::OwnedTempFile>)>,
     pub(super) caller_temp_files: Vec<tempfile::OwnedTempFile>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
@@ -207,7 +206,6 @@ impl CallFrame {
             pushed_eval_context: false,
             pushed_call_trace: false,
             saved_redirs: Vec::new(),
-            redir_temp_files: Vec::new(),
             caller_temp_files: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),

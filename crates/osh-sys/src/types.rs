@@ -431,6 +431,12 @@ pub trait OsWorld {
         Ok(())
     }
 
+    /// Queries whether `FD_CLOEXEC` is currently set on `fd`.
+    fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
+        let _ = fd;
+        Ok(false)
+    }
+
     /// Reads up to `buf.len()` bytes from `fd`. Returns `0` on EOF.
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError>;
 
@@ -631,6 +637,13 @@ pub trait OsWorld {
     fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
         let _ = (fd, exclusive);
         Ok(())
+    }
+
+    /// Attempts a non-blocking BSD file lock (`LOCK_NB`) on `fd`. Returns `Ok(true)` if
+    /// acquired, `Ok(false)` on `EWOULDBLOCK`/`EAGAIN`.
+    fn try_flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<bool, SysError> {
+        let _ = (fd, exclusive);
+        Ok(true)
     }
 
     /// Allocates a Unix pseudo-terminal pair `(master_fd, slave_fd)` with `FD_CLOEXEC`.

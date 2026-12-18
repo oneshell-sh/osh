@@ -71,7 +71,12 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
             }
             b'p' => {
-                let Some((read_fd, _)) = state.coproc_fds else {
+                let Some(read_fd) = state
+                    .coproc_fds
+                    .as_ref()
+                    .and_then(|(r, _)| r.as_ref())
+                    .and_then(osh_state::PrivateFdHandle::current)
+                else {
                     write_builtin_stderr(state, world, "read", "no coprocess");
                     return Ok(ExitStatus::FAILURE);
                 };

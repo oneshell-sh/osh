@@ -198,7 +198,7 @@ impl SignalBridge {
         PENDING_MASK.as_ptr().cast_const()
     }
 
-    fn uninstall_self_pipe(&mut self) {
+    pub(crate) fn uninstall_self_pipe(&mut self) {
         if let Some(write_fd) = self.wake_write.take() {
             let _ = WAKE_WRITE_FD.compare_exchange(
                 write_fd.as_raw(),

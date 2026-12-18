@@ -96,9 +96,14 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .last()
             .is_some_and(|e| e.as_bytes() == b"cmdsubst")
     {
-        let saved = match apply_redirs(ctx, unit, redirs) {
+        ctx.vm.push_proc_sub_scope();
+        let redir_res = apply_redirs(ctx, unit, redirs);
+        let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+        let mut saved = match redir_res {
             Ok(s) => s,
             Err(err) => {
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
                 crate::vm::xtrace::write_diag_stderr(
                     ctx.state,
                     ctx.world,
@@ -109,8 +114,11 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(Some(ExitStatus::FAILURE));
             }
         };
+        saved.extend_proc_subs(psubs);
         let status = copy_fd_to_fd(ctx.world, Fd::STDIN, Fd::STDOUT);
-        saved.restore(ctx.state, ctx.world)?;
+        let restore_res = saved.restore(ctx.state, ctx.world);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+        restore_res?;
         ctx.state.last_status = status;
         return Ok(Some(status));
     }
@@ -159,9 +167,14 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if null_cmd.as_bytes() == b":" {
         return Ok(None);
     }
-    let saved = match apply_redirs(ctx, unit, redirs) {
+    ctx.vm.push_proc_sub_scope();
+    let redir_res = apply_redirs(ctx, unit, redirs);
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+    let mut saved = match redir_res {
         Ok(s) => s,
         Err(err) => {
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             crate::vm::xtrace::write_diag_stderr(
                 ctx.state,
                 ctx.world,
@@ -172,6 +185,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
+    saved.extend_proc_subs(psubs);
     let is_fn_or_builtin = ctx
         .state
         .interner
@@ -180,36 +194,42 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         || ctx
             .builtins
             .is_builtin(null_cmd.as_bytes(), ctx.state.policy.dialect);
-    let status = if is_fn_or_builtin {
+    let run_res: Result<ExitStatus, VmError> = if is_fn_or_builtin {
         let dialect = ctx.state.policy.dialect;
         ctx.host
-            .eval_bytes(ctx.state, ctx.world, dialect, null_cmd.as_bytes())?
+            .eval_bytes(ctx.state, ctx.world, dialect, null_cmd.as_bytes())
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
-        let argv0 = NulFreeBytes::new(null_cmd.as_bytes())
-            .map_err(|_| VmError::Runtime("nullcmd contains NUL".to_owned()))?;
-        let mut fg = FgJobControl::enter(ctx.state, ctx.world);
-        let spec = build_external_spawn_spec(
-            ctx.state,
-            prog,
-            vec![argv0],
-            ctx.state.scopes.export_env_pairs(&ctx.state.interner),
-            Vec::new(),
-            fg.as_ref().map(FgJobControl::next_spawn_pgid),
-        );
-        match ctx.world.spawn_external(&spec) {
-            Ok(pid) => match fg.as_mut() {
-                Some(job) => {
-                    job.attach_child(ctx.world, pid, true);
-                    job.wait_single(ctx.state, ctx.world, pid, |_| null_cmd.clone())
-                }
-                None => wait_for_exit_status(ctx.world, pid),
-            },
-            Err(_) => ExitStatus::NOT_FOUND,
+        match NulFreeBytes::new(null_cmd.as_bytes()) {
+            Ok(argv0) => {
+                let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+                let spec = build_external_spawn_spec(
+                    ctx.state,
+                    prog,
+                    vec![argv0],
+                    ctx.state.scopes.export_env_pairs(&ctx.state.interner),
+                    Vec::new(),
+                    fg.as_ref().map(FgJobControl::next_spawn_pgid),
+                );
+                Ok(match ctx.world.spawn_external(&spec) {
+                    Ok(pid) => match fg.as_mut() {
+                        Some(job) => {
+                            job.attach_child(ctx.world, pid, true);
+                            job.wait_single(ctx.state, ctx.world, pid, |_| null_cmd.clone())
+                        }
+                        None => wait_for_exit_status(ctx.world, pid),
+                    },
+                    Err(_) => ExitStatus::NOT_FOUND,
+                })
+            }
+            Err(_) => Err(VmError::Runtime("nullcmd contains NUL".to_owned())),
         }
     } else {
-        ExitStatus::NOT_FOUND
+        Ok(ExitStatus::NOT_FOUND)
     };
-    saved.restore(ctx.state, ctx.world)?;
+    let restore_res = saved.restore(ctx.state, ctx.world);
+    ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+    let status = run_res?;
+    restore_res?;
     ctx.state.last_status = status;
     Ok(Some(status))
 }
@@ -287,9 +307,25 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
         }
     });
-    Ok(Some(special::finish_inproc_status(
-        ctx.state, ctx.world, res,
-    )))
+    Ok(Some(finish_inproc_status(ctx.state, ctx.world, res)))
+}
+
+pub(super) fn finish_inproc_status<W: OsWorld>(
+    state: &osh_state::ShellState,
+    world: &mut W,
+    res: Result<ExitStatus, VmError>,
+) -> ExitStatus {
+    match crate::vm::pipeline::unwrap_isolated_status(res) {
+        Ok(st) => st,
+        Err(err) => {
+            let text = match &err {
+                VmError::State(se) => se.format_with_interner(&state.interner),
+                other => other.to_string(),
+            };
+            crate::vm::xtrace::write_diag_stderr(state, world, None, text.as_bytes());
+            ExitStatus::FAILURE
+        }
+    }
 }
 
 /// Executes `Stmt::Flow` (`return`, `exit`, `break`, `continue`), validating active loop context

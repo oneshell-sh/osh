@@ -150,6 +150,9 @@ pub(super) fn eval_systell<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Ok(fd) = Fd::new(fd_num as i32) else {
         return Err(VmError::Runtime("file descriptor out of range".to_owned()));
     };
+    if !crate::vm::fd_ops::check_user_fd(ctx.state, fd) {
+        return Ok(ArithVal::Int(-1));
+    }
     match ctx.world.fstat_fd(fd) {
         Ok(meta) if meta.is_file => Ok(ArithVal::Int(0)),
         _ => Ok(ArithVal::Int(-1)),

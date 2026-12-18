@@ -84,17 +84,15 @@ impl ShellVm {
                     };
                     saved.extend_proc_subs(psubs);
                     let frame = frames.last_mut().expect("active frame");
-                    frame.saved_redirs.push(saved);
-                    frame.redir_temp_files.push(temps);
+                    frame.saved_redirs.push((saved, temps));
                     Ok(ControlFlow::Normal)
                 }
                 Op::PopRedirs => {
                     let frame = frames.last_mut().expect("active frame");
-                    if let Some(saved) = frame.saved_redirs.pop() {
-                        saved.restore(state, world)?;
-                    }
-                    if let Some(temps) = frame.redir_temp_files.pop() {
+                    if let Some((saved, temps)) = frame.saved_redirs.pop() {
+                        let res = saved.restore(state, world);
                         self.cleanup_temp_files(state, world, temps);
+                        res?;
                     }
                     Ok(ControlFlow::Normal)
                 }
@@ -160,10 +158,19 @@ impl ShellVm {
                                 state.last_status = ExitStatus::FAILURE;
                                 return Ok(ControlFlow::Normal);
                             }
-                            let fn_chunk = crate::vm::xtrace::adjust_braceless_fn_chunk(
-                                self.get_or_compile_function(&entry)?,
-                                entry.root,
-                            );
+                            let compiled = match self.get_or_compile_function(&entry) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    if has_temp_env {
+                                        let _ = state.scopes.pop_frame();
+                                    }
+                                    let _ = saved_redirs.restore(state, world);
+                                    self.cleanup_temp_files(state, world, temp_files);
+                                    return Err(err);
+                                }
+                            };
+                            let fn_chunk =
+                                crate::vm::xtrace::adjust_braceless_fn_chunk(compiled, entry.root);
                             if is_empty_stmt(&fn_chunk.unit, entry.root) {
                                 state.last_status = ExitStatus::SUCCESS;
                             }
@@ -206,7 +213,7 @@ impl ShellVm {
                                 .clone()
                                 .map(|sf| state.current_source_file.replace(sf));
                             let mut cf =
-                                CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
+                                CallFrame::new_function(fn_chunk, *saved_redirs, has_temp_env);
                             cf.caller_temp_files = temp_files;
                             (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
                                 (saved_xtrace, Some(state.current_lineno), saved_source_file);

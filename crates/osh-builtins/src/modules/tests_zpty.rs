@@ -181,7 +181,7 @@ fn zpty_test_reaps_child_and_delete_does_not_signal_reaped_pid() {
         .expect("zpty spawn");
     assert_eq!(st, ExitStatus::SUCCESS);
     let entry = state.zpty_table.get(b"demo".as_slice()).expect("entry");
-    let master_fd = entry.master_fd;
+    let master_fd = entry.master_fd.current().expect("live master_fd");
     let child_pid = entry.pid;
     assert!(!entry.reaped);
     assert_eq!(entry.exit_status, None);

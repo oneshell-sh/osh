@@ -153,7 +153,12 @@ pub(crate) fn builtin_print<W: OsWorld>(
             },
             b'a' => across = true,
             b'p' => {
-                let Some((_, write_fd)) = state.coproc_fds else {
+                let Some(write_fd) = state
+                    .coproc_fds
+                    .as_ref()
+                    .and_then(|(_, w)| w.as_ref())
+                    .and_then(osh_state::PrivateFdHandle::current)
+                else {
                     write_builtin_stderr(state, world, "print", "no coprocess");
                     return Ok(ExitStatus::FAILURE);
                 };

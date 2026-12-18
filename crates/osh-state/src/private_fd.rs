@@ -1,41 +1,91 @@
-//! Registry of shell-private OS file descriptors (`>= 10`, `O_CLOEXEC`).
+//! Reservation-backed, generational registry of shell-private OS file descriptors (`>= 10`, `O_CLOEXEC`).
 //!
-//! Shell-private descriptors include `=(...)` directory anchors and `SavedFdFrame`
-//! backup copies. Registering every private descriptor in [`PrivateFdTable`] ensures
-//! user redirections, `SavedFdFrame::restore`, and `SavedFdFrame::commit_permanent`
-//! relocate colliding internal descriptors instead of observing, overwriting, or
-//! closing them.
+//! Every shell-internal descriptor (`=(...)` directory anchors, `SavedFdFrame` backups,
+//! `coproc` pipes, `zpty` PTY masters, and `zsystem flock` private locks) is registered in
+//! [`PrivateFdTable`] with a monotonic generation. Active `SavedFdFrame` restoration targets
+//! are reserved in `reservations` so private allocations and relocations never occupy an
+//! outstanding restore target — guaranteeing allocation-free rollback under `EMFILE`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use osh_core::Fd;
+use rustc_hash::FxHashMap;
+
+static NEXT_FD_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Classification of a shell-private OS file descriptor (`>= 10`, `O_CLOEXEC`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PrivateFdKind {
     /// Directory anchor (`O_PATH | O_DIRECTORY | O_CLOEXEC`) for `=(...)` tempfile cleanup.
-    /// Relocated on collision and closed without unlinking on `fork_subshell`.
     TempDirAnchor,
     /// Saved backup descriptor (`F_DUPFD_CLOEXEC`) owned by an active `SavedFdFrame`.
-    /// Relocated on collision and unregistered/closed on `restore` or `commit_permanent`.
     SavedBackup,
+    /// Coprocess pipe endpoint owned by `ShellState::coproc_fds`.
+    CoprocPipe,
+    /// PTY master descriptor owned by `ShellState::zpty_table`.
+    ZptyMaster,
+    /// File-lock descriptor owned by `zsystem flock` when no `-f var` hands it to user space.
+    FlockLock,
 }
 
-/// Shared handle to a live shell-private descriptor whose OS FD number may change
-/// dynamically when relocated away from user redirections.
+/// Destination for `XTRACE` output inside redirected builtins (`.`/`source`/`eval`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum TraceSink {
+    /// Trace to the current process `STDERR` (FD 2).
+    #[default]
+    CurrentStderr,
+    /// Trace to a live saved backup of the pre-redirection `STDERR`.
+    Saved(PrivateFdHandle),
+    /// `STDERR` was originally closed before redirection; suppress fallback to redirected FD 2.
+    Closed,
+}
+
+/// Per-shell `zsystem flock` record avoiding process-global `std::fs::File` double-close hazards.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FlockEntry {
+    pub dev: u64,
+    pub ino: u64,
+    /// `Some(handle)` when locked without `-f var` (private FD); `None` when user owns `user_fd`.
+    pub private_handle: Option<PrivateFdHandle>,
+    /// User-visible FD number when `-f var` transferred ownership to user space.
+    pub user_fd: Option<Fd>,
+}
+
+/// Shared, generation-tagged handle to a live shell-private descriptor whose OS FD number
+/// may change dynamically when relocated away from user redirections.
+///
+/// Constructible only via [`PrivateFdTable::register`] so unregistered or duplicate handles
+/// cannot exist.
 #[derive(Clone, Debug)]
 pub struct PrivateFdHandle {
+    generation: u64,
     raw: Arc<AtomicI32>,
 }
 
+impl PartialEq for PrivateFdHandle {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && Arc::ptr_eq(&self.raw, &other.raw)
+    }
+}
+
+impl Eq for PrivateFdHandle {}
+
 impl PrivateFdHandle {
-    /// Wraps a live OS descriptor in a shared atomic handle.
-    #[must_use]
-    pub fn new(fd: Fd) -> Self {
+    fn alloc(fd: Fd) -> Self {
+        let generation = NEXT_FD_GEN.fetch_add(1, Ordering::Relaxed);
         Self {
+            generation,
             raw: Arc::new(AtomicI32::new(fd.as_raw())),
         }
+    }
+
+    /// Monotonic generation identifying this descriptor registration.
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns the current live descriptor number, or `None` once closed/taken.
@@ -58,32 +108,38 @@ impl PrivateFdHandle {
         Fd::new(self.raw.swap(-1, Ordering::Relaxed)).ok()
     }
 
-    /// Returns `true` if `self` and `other` refer to the same underlying allocation.
+    /// Returns `true` if `self` and `other` refer to the same underlying registration.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.raw, &other.raw)
+        self == other
     }
 }
 
-/// Per-shell registry of every live shell-private file descriptor.
+/// Per-shell registry of every live shell-private file descriptor and active restore-target
+/// reservations.
 #[derive(Clone, Debug, Default)]
 pub struct PrivateFdTable {
     entries: Vec<(PrivateFdKind, PrivateFdHandle)>,
+    reservations: FxHashMap<Fd, u32>,
+    pub flock_locks: Vec<FlockEntry>,
 }
 
 impl PrivateFdTable {
     /// Creates an empty private-FD table.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Registers a newly opened shell-private descriptor and returns its shared handle.
+    /// Registers a newly opened shell-private descriptor and returns its generational handle.
     pub fn register(&mut self, kind: PrivateFdKind, fd: Fd) -> PrivateFdHandle {
-        let handle = PrivateFdHandle::new(fd);
+        debug_assert!(
+            !self.contains_fd(fd),
+            "duplicate PrivateFdTable registration for FD {}",
+            fd.as_raw()
+        );
+        let handle = PrivateFdHandle::alloc(fd);
         self.entries.push((kind, handle.clone()));
         handle
     }
@@ -95,6 +151,19 @@ impl PrivateFdTable {
         }
     }
 
+    /// Returns `true` if any live shell-private descriptor currently occupies `fd`.
+    ///
+    /// User-FD builtins (`print -u`, `read -u`, `mapfile`, `sysread`, `zselect`, `[[ -t ]]`,
+    /// `systell`, `zle -F`) treat private FDs as logically closed (`EBADF`) without relocating.
+    #[inline]
+    #[must_use]
+    pub fn contains_fd(&self, fd: Fd) -> bool {
+        let raw = fd.as_raw();
+        self.entries
+            .iter()
+            .any(|(_, h)| h.current().is_some_and(|cur| cur.as_raw() == raw))
+    }
+
     /// Returns the live private-FD handle currently occupying `target`, if any.
     #[must_use]
     pub fn find_by_fd(&self, target: Fd) -> Option<PrivateFdHandle> {
@@ -103,6 +172,51 @@ impl PrivateFdTable {
             .iter()
             .find(|(_, h)| h.current().is_some_and(|fd| fd.as_raw() == raw))
             .map(|(_, h)| h.clone())
+    }
+
+    /// Reserves `target` as an outstanding `SavedFdFrame` restoration slot so no private
+    /// allocation or relocation can occupy `target` until released.
+    pub fn reserve_target(&mut self, target: Fd) {
+        *self.reservations.entry(target).or_insert(0) += 1;
+    }
+
+    /// Releases one reservation on `target` when its owning `SavedFdFrame` finishes.
+    pub fn release_target(&mut self, target: Fd) {
+        if let Some(count) = self.reservations.get_mut(&target) {
+            if *count <= 1 {
+                self.reservations.remove(&target);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Returns `true` if `fd` is currently reserved as an outstanding restoration target.
+    #[inline]
+    #[must_use]
+    pub fn is_reserved(&self, fd: Fd) -> bool {
+        self.reservations.get(&fd).is_some_and(|&c| c > 0)
+    }
+
+    /// Returns the number of live registered private descriptors.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no private descriptors are registered.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the number of distinct reserved restore target slots.
+    #[inline]
+    #[must_use]
+    pub fn reservation_count(&self) -> usize {
+        self.reservations.len()
     }
 
     /// Removes and returns every registered handle matching `kind`.
@@ -117,5 +231,10 @@ impl PrivateFdTable {
             }
         }
         drained
+    }
+
+    /// Clears active restore-target reservations (called after physical `fork_subshell`).
+    pub fn clear_reservations(&mut self) {
+        self.reservations.clear();
     }
 }

@@ -9,6 +9,17 @@ use crate::types::{DirEntry, OpenFlags, SysError};
 const MIN_MOCK_DIRFD: u32 = 10;
 
 impl MockWorld {
+    /// Forces [`crate::OsWorld::fstat_fd`] to return `EIO` when `fail` is `true`.
+    pub fn set_fail_fstat(&mut self, fail: bool) {
+        self.fail_fstat = fail;
+    }
+
+    /// Returns the `FD_CLOEXEC` flag for an open virtual descriptor, or `None` if closed.
+    #[must_use]
+    pub fn is_fd_cloexec(&self, fd: Fd) -> Option<bool> {
+        self.fds.get(&fd).map(|s| s.cloexec)
+    }
+
     /// Forces [`crate::OsWorld::getcwd`] to return `ENOENT` when `fail` is `true`.
     pub fn set_fail_getcwd(&mut self, fail: bool) {
         self.fail_getcwd = fail;
@@ -18,6 +29,12 @@ impl MockWorld {
     /// targeting a virtual regular file descriptor (still releasing the FD slot).
     pub fn fail_next_file_close(&mut self, errno: i32) {
         self.fail_next_file_close = Some(errno);
+    }
+
+    /// Sets a deterministic `RLIMIT_NOFILE`-style upper bound (`fd < limit`) for `MockWorld`
+    /// allocations so tests can exercise `EMFILE` rollback paths.
+    pub fn set_max_fds(&mut self, limit: Option<u32>) {
+        self.max_fds = limit;
     }
 
     /// Returns the number of currently open file descriptors in this `MockWorld`.

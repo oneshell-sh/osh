@@ -294,14 +294,20 @@ check_va =(print -n VARALLOC_OK)
     );
 
     // 3a. MULTIOS input (`pipe_r == target_fd == 10`) verified across an EXTERNAL `exec`
-    //     (`/bin/sh -c 'cat <&10'`) to prove FD_CLOEXEC was cleared.
+    //     (portable `python3` raw FD 10 read, avoiding POSIX/dash single-digit `<&10` limits)
+    //     to prove FD_CLOEXEC was cleared.
     //     FDs 0..=7 open -> `in1`=8, `in2`=9, anchor=10 -> relocate 10->11 -> `pipe2` gets (10, 12).
     let multio_in_script = format!(
         r#"
 TMPPREFIX={d}/mi
 exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null
 read_mi() {{
-  local data=$(/bin/sh -c 'cat <&10')
+  local data=$(python3 -c 'import os,sys; chunks=[];
+while True:
+  b=os.read(10,4096)
+  if not b: break
+  chunks.append(b)
+sys.stdout.buffer.write(b"".join(chunks))')
   print -r -- "DATA=${{data//$'\n'/,}}|PAYLOAD=$(<"$1")"
 }}
 read_mi =(print -n MI_OK) 10<{w}/in1 10<{w}/in2
@@ -320,7 +326,7 @@ read_mi =(print -n MI_OK) 10<{w}/in1 10<{w}/in2
     );
 
     // 3b. MULTIOS output (`pipe_w == target_fd == 10`) verified across an EXTERNAL `exec`
-    //     (`/bin/sh -c 'printf ... >&10'`) to prove BOTH the `pipe_w == target_fd` guard AND
+    //     (portable `python3` raw FD 10 write) to prove BOTH the `pipe_w == target_fd` guard AND
     //     FD_CLOEXEC clearing.
     //     FDs 0..=6 open -> `out1`=7, `out2`=8, anchor=10 -> relocate 10->11 -> `pipe2` gets (9, 10).
     let multio_out_script = format!(
@@ -328,7 +334,7 @@ read_mi =(print -n MI_OK) 10<{w}/in1 10<{w}/in2
 TMPPREFIX={d}/mo
 exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null
 write_mo() {{
-  /bin/sh -c 'printf "MO_EXT_DATA\n" >&10'
+  python3 -c 'import os; os.write(10, b"MO_EXT_DATA\n")'
   local ext_rc=$?
   print -r -- "RC=$ext_rc|PAYLOAD=$(<"$1")"
 }}
@@ -454,7 +460,7 @@ print -r -- "rc11=$rc11|rc_new11=$rc_new11"
     //    external commands AND close FD 3 on restore (no leaked open FD 3 after command).
     let direct_fd3_script = format!(
         r#"
-/bin/sh -c 'printf "DIRECT_FD3\n" >&3' 3>{w}/fd3.out
+python3 -c 'import os; os.write(3, b"DIRECT_FD3\n")' 3>{w}/fd3.out
 local rc_ext=$?
 print -r -- "LEAK3" >&3 2>/dev/null
 local rc_after=$?

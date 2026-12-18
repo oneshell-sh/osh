@@ -17,6 +17,9 @@ use osh_sys::{
 };
 use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
+#[path = "tla_conformance/fd_lifecycle.rs"]
+mod fd_lifecycle;
+
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn run_everystate_conform(spec: &str, lines: &[&str]) -> Option<Output> {

@@ -216,7 +216,9 @@ pub(crate) fn is_inproc_pure_subshell(
                 return false;
             }
             if sc.args.is_empty() {
-                return true;
+                return sc.redirs.is_empty()
+                    || state.policy.dialect != osh_core::DialectId::Zsh
+                    || state.policy.sh_nullcmd;
             }
             if !sc.args.iter().all(|&w| pure_w(w)) {
                 return false;
@@ -382,7 +384,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let Ok(fd) = Fd::new(fd_num) else {
                 return Ok(CondOutcome::False);
             };
-            ctx.world.isatty(fd)
+            crate::vm::fd_ops::check_user_fd(ctx.state, fd) && ctx.world.isatty(fd)
         }
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {

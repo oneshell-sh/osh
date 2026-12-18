@@ -17,6 +17,7 @@ run_tla() {
     everystate docs/tla/OsrDeoptBridge.tla
     everystate docs/tla/ZleFdWatchFairness.tla
     everystate docs/tla/PipeAboveStdio.tla
+    everystate docs/tla/FdTableLifecycle.tla
 
     echo "==> Checking TLA+ negative-control mutants (each must exit 12)"
     local count=0

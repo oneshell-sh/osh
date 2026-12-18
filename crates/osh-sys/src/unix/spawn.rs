@@ -476,20 +476,47 @@ fn spawn_via_fork_exec(
                     oflags,
                     mode,
                 } => {
-                    let opened = libc::open(path, oflags, mode);
-                    if opened < 0 {
-                        libc::_exit(127);
-                    }
+                    let opened = loop {
+                        let res = libc::open(path, oflags, mode);
+                        if res >= 0 {
+                            break res;
+                        }
+                        if *crate::signal::errno_ptr() != libc::EINTR {
+                            libc::_exit(1);
+                        }
+                    };
                     if opened != fd {
-                        if libc::dup2(opened, fd) < 0 {
-                            libc::_exit(127);
+                        loop {
+                            if libc::dup2(opened, fd) >= 0 {
+                                break;
+                            }
+                            if *crate::signal::errno_ptr() != libc::EINTR {
+                                libc::_exit(1);
+                            }
                         }
                         let _ = libc::close(opened);
                     }
                 }
                 PreparedFdAction::Dup2 { from, to } => {
-                    if libc::dup2(from, to) < 0 {
-                        libc::_exit(127);
+                    if from == to {
+                        let cur = libc::fcntl(to, libc::F_GETFD);
+                        if cur < 0 {
+                            libc::_exit(1);
+                        }
+                        if (cur & libc::FD_CLOEXEC) != 0
+                            && libc::fcntl(to, libc::F_SETFD, cur & !libc::FD_CLOEXEC) < 0
+                        {
+                            libc::_exit(1);
+                        }
+                    } else {
+                        loop {
+                            if libc::dup2(from, to) >= 0 {
+                                break;
+                            }
+                            if *crate::signal::errno_ptr() != libc::EINTR {
+                                libc::_exit(1);
+                            }
+                        }
                     }
                 }
                 PreparedFdAction::Close(fd) => {

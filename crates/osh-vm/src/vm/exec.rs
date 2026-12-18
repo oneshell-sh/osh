@@ -72,28 +72,8 @@ pub(crate) fn build_external_spawn_spec(
     }
 }
 
+pub(crate) use crate::vm::fd_ops::pipe_above_stdio;
 pub(crate) use crate::vm::sticky::{append_shell_quoted, is_zsh_decl_builtin};
-
-/// Opens a `FD_CLOEXEC` pipe whose descriptors are guaranteed strictly `> 2`.
-pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), VmError> {
-    let (r, w) = world.pipe_cloexec()?;
-    let min_fd = Fd::new(3).expect("fd 3 is valid");
-    let lift = |world: &mut W, fd: Fd| -> Result<Fd, VmError> {
-        if fd.as_raw() > 2 {
-            return Ok(fd);
-        }
-        let hi = world.dup_high_cloexec(fd, min_fd).map_err(VmError::Sys)?;
-        let _ = world.close_fd(fd);
-        Ok(hi)
-    };
-    let r2 = lift(world, r).inspect_err(|_| {
-        let _ = (world.close_fd(r), world.close_fd(w));
-    })?;
-    let w2 = lift(world, w).inspect_err(|_| {
-        let _ = (world.close_fd(r2), world.close_fd(w));
-    })?;
-    Ok((r2, w2))
-}
 
 /// Returns `true` when `print` arguments use only pure, non-expanding flags.
 pub(crate) fn is_safe_print_inproc(args: &[SmallBytes]) -> bool {
@@ -117,7 +97,7 @@ pub(crate) enum SimpleOutcome {
     PushFunctionCall {
         entry: Arc<osh_state::FunctionEntry>,
         args: Vec<SmallBytes>,
-        saved_redirs: SavedFdFrame,
+        saved_redirs: Box<SavedFdFrame>,
         temp_files: Vec<crate::vm::tempfile::OwnedTempFile>,
         has_temp_env: bool,
     },
@@ -222,7 +202,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(err);
             }
             Err(err) => {
-                let _ = write_redir_error(ctx.state, ctx.world, &err);
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    err.to_string().as_bytes(),
+                );
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
@@ -311,7 +296,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(err);
         }
         Err(err) => {
-            let _ = write_redir_error(ctx.state, ctx.world, &err);
+            crate::vm::xtrace::write_diag_stderr(
+                ctx.state,
+                ctx.world,
+                None,
+                err.to_string().as_bytes(),
+            );
             ctx.state.last_status = ExitStatus::FAILURE;
             if is_posix_special
                 && !ctx.state.interactive
@@ -340,19 +330,24 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::PushFunctionCall {
             entry,
             args: argv,
-            saved_redirs,
+            saved_redirs: Box::new(saved_redirs),
             temp_files: Vec::new(),
             has_temp_env,
         });
     }
 
     // 5. Module builtin autoload check & builtin dispatch.
-    if try_autoload_module_feature(ctx, ModuleFeatureKind::Builtin, argv[0].as_bytes())?
-        == ModAutoloadOutcome::Failed
-    {
-        let _ = saved_redirs.restore(ctx.state, ctx.world);
-        ctx.state.last_status = ExitStatus::FAILURE;
-        return Err(VmError::Exit(ExitStatus::FAILURE));
+    match try_autoload_module_feature(ctx, ModuleFeatureKind::Builtin, argv[0].as_bytes()) {
+        Ok(ModAutoloadOutcome::Failed) => {
+            let _ = saved_redirs.restore(ctx.state, ctx.world);
+            ctx.state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
+        Err(err) => {
+            let _ = saved_redirs.restore(ctx.state, ctx.world);
+            return Err(err);
+        }
+        Ok(_) => {}
     }
     let decl_resword_active = is_zsh_decl_builtin(argv[0].as_bytes())
         && !ctx.state.disabled_reswords.contains(argv[0].as_bytes());
@@ -384,10 +379,10 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                     })
                 });
                 let prev_xtrace_fd = ctx.state.xtrace_fd.clone();
-                if prev_xtrace_fd.is_none()
-                    && let Some(saved_err) = saved_redirs.saved_fd_for(Fd::STDERR)
+                if matches!(prev_xtrace_fd, osh_state::TraceSink::CurrentStderr)
+                    && let Some(sink) = saved_redirs.trace_sink_for(Fd::STDERR)
                 {
-                    ctx.state.xtrace_fd = Some(saved_err);
+                    ctx.state.xtrace_fd = sink;
                 }
                 let pushed_source_trace = matches!(cmd_name, b"." | b"source");
                 if pushed_source_trace {
@@ -733,15 +728,9 @@ fn write_stderr_msg<W: OsWorld>(
     cmd: &[u8],
     msg: &str,
 ) -> Result<(), osh_sys::SysError> {
-    let buf = crate::vm::xtrace::format_exec_stderr_msg(state, cmd, msg);
-    write_all_fd(world, Fd::STDERR, &buf)
-}
-
-fn write_redir_error<W: OsWorld>(
-    state: &osh_state::ShellState,
-    world: &mut W,
-    err: &VmError,
-) -> Result<(), osh_sys::SysError> {
-    crate::vm::xtrace::write_diag_stderr(state, world, None, err.to_string().as_bytes());
-    Ok(())
+    write_all_fd(
+        world,
+        Fd::STDERR,
+        &crate::vm::xtrace::format_exec_stderr_msg(state, cmd, msg),
+    )
 }

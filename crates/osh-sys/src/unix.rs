@@ -103,18 +103,24 @@ impl OsWorld for UnixWorld {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Fd, SysError> {
-        // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string; variadic `mode`
-        // is passed as `libc::c_uint` per C default argument promotions.
-        let raw = unsafe {
-            libc::open(
-                path.as_c_str().as_ptr(),
-                flags.to_libc_flags(),
-                mode as libc::c_uint,
-            )
+        let raw = loop {
+            // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string; variadic `mode`
+            // is passed as `libc::c_uint` per C default argument promotions.
+            let fd = unsafe {
+                libc::open(
+                    path.as_c_str().as_ptr(),
+                    flags.to_libc_flags(),
+                    mode as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = SysError::last_os_error("open");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
         };
-        if raw < 0 {
-            return Err(SysError::last_os_error("open"));
-        }
         Fd::new(raw).map_err(|_| SysError::new(libc::EBADF, "open"))
     }
 
@@ -137,12 +143,17 @@ impl OsWorld for UnixWorld {
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
-        // SAFETY: `dup2` operates only on integer file descriptor numbers.
-        let rc = unsafe { libc::dup2(from.as_raw(), to.as_raw()) };
-        if rc < 0 {
-            return Err(SysError::last_os_error("dup2"));
+        loop {
+            // SAFETY: `dup2` operates only on integer file descriptor numbers.
+            let rc = unsafe { libc::dup2(from.as_raw(), to.as_raw()) };
+            if rc >= 0 {
+                return Ok(());
+            }
+            let err = SysError::last_os_error("dup2");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
         }
-        Ok(())
     }
 
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
@@ -173,6 +184,15 @@ impl OsWorld for UnixWorld {
             }
         }
         Ok(())
+    }
+
+    fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
+        // SAFETY: `fcntl(F_GETFD)` operates only on an integer FD number.
+        let cur = unsafe { libc::fcntl(fd.as_raw(), libc::F_GETFD) };
+        if cur < 0 {
+            return Err(SysError::last_os_error("fcntl(F_GETFD)"));
+        }
+        Ok((cur & libc::FD_CLOEXEC) != 0)
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
@@ -222,6 +242,7 @@ impl OsWorld for UnixWorld {
         if rc < 0 {
             Err(SysError::last_os_error("fork"))
         } else if rc == 0 {
+            self.signals.uninstall_self_pipe();
             Ok(ForkOutcome::Child)
         } else {
             Ok(ForkOutcome::Parent { child: Pid(rc) })
@@ -577,6 +598,28 @@ impl OsWorld for UnixWorld {
             if !err.is_interrupted() {
                 return Err(err);
             }
+        }
+    }
+
+    fn try_flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<bool, SysError> {
+        let op = (if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        }) | libc::LOCK_NB;
+        loop {
+            // SAFETY: `flock` operates only on an integer file descriptor and lock flag.
+            if unsafe { libc::flock(fd.as_raw(), op) } == 0 {
+                return Ok(true);
+            }
+            let err = SysError::last_os_error("flock");
+            if err.is_interrupted() {
+                continue;
+            }
+            if err.errno() == libc::EWOULDBLOCK || err.errno() == libc::EAGAIN {
+                return Ok(false);
+            }
+            return Err(err);
         }
     }
 

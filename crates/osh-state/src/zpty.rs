@@ -1,11 +1,13 @@
 //! Typed runtime table entry for the `zsh/zpty` module.
 
-use osh_core::{Fd, Pgid, Pid, SmallBytes};
+use osh_core::{Pgid, Pid, SmallBytes};
+
+use crate::private_fd::PrivateFdHandle;
 
 /// Typed lifecycle record for an active `zsh/zpty` pseudo-terminal session.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct ZptyEntry {
-    pub master_fd: Fd,
+    pub master_fd: PrivateFdHandle,
     pub pid: Pid,
     pub pgid: Pgid,
     pub reaped: bool,

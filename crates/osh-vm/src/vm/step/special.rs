@@ -21,7 +21,7 @@ use crate::vm::assign::special::{
     word_has_attached_exec_a,
 };
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
-use crate::vm::pipeline::{unwrap_isolated_status, wait_for_exit_status};
+use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
@@ -111,23 +111,32 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let exec_hint = usize::from(is_builtin_exec);
+    ctx.vm.push_proc_sub_scope();
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
     let (mut in_opts, mut next_no_glob) = (true, false);
-    for (i, &wid) in cmd.args.iter().enumerate() {
-        let is_opt_arg = next_no_glob;
-        let attached_a =
-            !is_opt_arg && in_opts && i > exec_hint && word_has_attached_exec_a(unit, wid);
-        let no_glob = is_opt_arg || attached_a;
-        next_no_glob = false;
-        let fields = if no_glob {
-            expand_word_fields_with_glob(ctx, unit, wid, GlobMode::Disabled)?
-        } else {
-            expand_word_fields(ctx, unit, wid)?
-        };
-        if !is_opt_arg && !attached_a && in_opts && i > exec_hint {
-            advance_exec_opt_scan(&fields, &mut in_opts, &mut next_no_glob);
+    let expand_res: Result<(), VmError> = (|| {
+        for (i, &wid) in cmd.args.iter().enumerate() {
+            let is_opt_arg = next_no_glob;
+            let attached_a =
+                !is_opt_arg && in_opts && i > exec_hint && word_has_attached_exec_a(unit, wid);
+            let no_glob = is_opt_arg || attached_a;
+            next_no_glob = false;
+            let fields = if no_glob {
+                expand_word_fields_with_glob(ctx, unit, wid, GlobMode::Disabled)?
+            } else {
+                expand_word_fields(ctx, unit, wid)?
+            };
+            if !is_opt_arg && !attached_a && in_opts && i > exec_hint {
+                advance_exec_opt_scan(&fields, &mut in_opts, &mut next_no_glob);
+            }
+            argv.extend(fields);
         }
-        argv.extend(fields);
+        Ok(())
+    })();
+    if let Err(err) = expand_res {
+        let ps = ctx.vm.pop_proc_sub_scope();
+        ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
+        return Err(err);
     }
     let exec_pos = if is_builtin_exec
         && argv.first().map(SmallBytes::as_bytes) == Some(b"builtin")
@@ -137,6 +146,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if argv.first().map(SmallBytes::as_bytes) == Some(b"exec") {
         0usize
     } else {
+        let ps = ctx.vm.pop_proc_sub_scope();
+        ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Ok(None);
     };
 
@@ -178,7 +189,6 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         idx += 1;
     }
 
-    ctx.vm.push_proc_sub_scope();
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
     let ps = ctx.vm.pop_proc_sub_scope();
     let saved = match redir_res {
@@ -207,14 +217,21 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
-            if ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS) {
-                let _ = apply_assignments(ctx, unit, &cmd.assigns, false)?;
+            let assign_res = if ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS) {
+                apply_assignments(ctx, unit, &cmd.assigns, false)
             } else {
-                let sf = ScopeFrame::new(ScopeKind::TempEnv);
-                ctx.state.scopes.push_frame(sf);
-                let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
+                ctx.state
+                    .scopes
+                    .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+                let r = apply_assignments(ctx, unit, &cmd.assigns, true);
                 let _ = ctx.state.scopes.pop_frame();
-                let _ = assign_res?;
+                r
+            };
+            if let Err(err) = assign_res {
+                let _ = saved.restore(ctx.state, ctx.world);
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+                return Err(err);
             }
         }
         saved.commit_permanent(ctx.state, ctx.world);
@@ -254,11 +271,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             append_shell_quoted(&mut line, a.as_bytes());
         }
-        let st = ctx
+        let eval_res = ctx
             .host
-            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
+            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line);
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+        let st = eval_res?;
         ctx.state.last_status = st;
         return Err(VmError::Exit(st));
     }
@@ -650,25 +668,9 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let res = with_subshell_vm_guard(ctx, false, |c| {
         c.vm.exec_chunk(&mut child, c.world, c.builtins, c.host, chunk)
     });
-    Ok(Some(finish_inproc_status(&child, ctx.world, res)))
-}
-
-pub(super) fn finish_inproc_status<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    res: Result<ExitStatus, VmError>,
-) -> ExitStatus {
-    match unwrap_isolated_status(res) {
-        Ok(st) => st,
-        Err(err) => {
-            let text = match &err {
-                VmError::State(se) => se.format_with_interner(&state.interner),
-                other => other.to_string(),
-            };
-            write_diag_stderr(state, world, None, text.as_bytes());
-            ExitStatus::FAILURE
-        }
-    }
+    Ok(Some(super::nullcmd::finish_inproc_status(
+        &child, ctx.world, res,
+    )))
 }
 
 /// Executes `Op::CallAnonFunc`, pushing a heap call frame with optional `function -T` tracing.

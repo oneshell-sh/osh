@@ -1,16 +1,21 @@
 //! `zsh/zpty` module builtin (`zpty`).
 
-use std::time::Duration;
+#[path = "zpty_reap.rs"]
+mod reap;
 
 use osh_core::{ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ShellState, Value, ZptyEntry};
-use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, SysError, WaitOpts, WaitStatus};
+use osh_sys::{ForkOutcome, OsWorld, SigDisp, SysError};
 use osh_vm::{EvalHost, VmError};
 
+use self::reap::{
+    ReapPoll, format_quoted_command, poll_reap_entry, terminate_and_reap_entry,
+    terminate_and_reap_pid,
+};
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, single_quote_bytes, write_all_fd, write_builtin_stderr};
+use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr};
 
 const ERRNO_EIO: i32 = 5;
 const ZPTY_SYNC_OK: u8 = 0;
@@ -19,13 +24,7 @@ const ZPTY_CHILD_SETUP_EXIT: ExitStatus = ExitStatus(127);
 const SIG_HUP: Signal = Signal(1);
 const SIG_INT: Signal = Signal(2);
 const SIG_QUIT: Signal = Signal(3);
-const SIG_KILL: Signal = Signal(9);
 const SIG_TERM: Signal = Signal(15);
-const WAITPID_EINTR_MAX_RETRIES: usize = 16;
-/// 1 + 2 + 5 + 20 * 10 ms = 208 ms grace window after `SIGHUP` before `SIGKILL`.
-const SIGHUP_POLL_STEPS: usize = 23;
-/// Bounded post-`SIGKILL` reap window (~478 ms max) so `zpty -d` never hangs indefinitely.
-const SIGKILL_POLL_STEPS: usize = 50;
 
 #[derive(Default)]
 struct ZptyFlags {
@@ -62,17 +61,7 @@ impl PendingPty {
             }
         }
         if let Some(pid) = self.child.take() {
-            let mut tmp = ZptyEntry {
-                master_fd: Fd::STDIN,
-                pid,
-                pgid: Pgid(0),
-                reaped: false,
-                exit_status: None,
-                nonblocking: false,
-                echo: false,
-                cmdline: SmallBytes::empty(),
-            };
-            terminate_and_reap_entry(world, &mut tmp);
+            terminate_and_reap_pid(world, pid, Pgid(0), &mut false, &mut None);
         }
     }
 }
@@ -173,13 +162,29 @@ fn zpty_spawn<W: OsWorld>(
     pending.slave_fd = Some(slave_fd);
 
     let min_fd = Fd::new(10).unwrap_or(Fd::STDERR);
-    let master_fd = match world.dup_high_cloexec(raw_master, min_fd) {
-        Ok(high) => {
-            let _ = world.close_fd(raw_master);
-            pending.master_fd = Some(high);
-            high
+    let master_fd = if raw_master.as_raw() >= 10 && !state.private_fds.is_reserved(raw_master) {
+        raw_master
+    } else {
+        match osh_vm::dup_protected_slot(state, world, raw_master, min_fd, None) {
+            Ok(high) => {
+                let _ = world.close_fd(raw_master);
+                pending.master_fd = Some(high);
+                high
+            }
+            Err(err) => {
+                if raw_master.as_raw() < 3 || state.private_fds.is_reserved(raw_master) {
+                    pending.cleanup(world);
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "zpty",
+                        &format!("can't open pseudo terminal: {err}"),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+                raw_master
+            }
         }
-        Err(_) => raw_master,
     };
 
     let (sync_r, raw_sync_w) = match world.pipe_cloexec() {
@@ -224,12 +229,9 @@ fn zpty_spawn<W: OsWorld>(
     let cmdline = format_quoted_command(cmd_args);
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
-            osh_vm::discard_live_temp_dirfds(state, world);
+            osh_vm::prepare_forked_child_fds(state, world, osh_vm::ForkChildPolicy::HELPER);
             let _ = world.close_fd(sync_r);
             let _ = world.close_fd(master_fd);
-            for (_, existing) in std::mem::take(&mut state.zpty_table) {
-                let _ = world.close_fd(existing.master_fd);
-            }
             if let Err(err) = world.setup_pty_child(slave_fd) {
                 write_sync_err(world, sync_w, err);
                 let _ = world.close_fd(sync_w);
@@ -282,11 +284,29 @@ fn zpty_spawn<W: OsWorld>(
                 write_builtin_stderr(state, world, "zpty", "can't open pseudo terminal");
                 return Ok(ExitStatus::FAILURE);
             };
+            let master_handle = match osh_vm::promote_private_fd(
+                state,
+                world,
+                master_fd,
+                osh_state::PrivateFdKind::ZptyMaster,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    pending.cleanup(world);
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "zpty",
+                        &format!("can't open pseudo terminal: {err}"),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+            };
             let _ = pending.child.take();
             state.zpty_table.insert(
                 name.clone(),
                 ZptyEntry {
-                    master_fd,
+                    master_fd: master_handle,
                     pid: child,
                     pgid: Pgid(child.0),
                     reaped: false,
@@ -361,7 +381,11 @@ fn zpty_write<W: OsWorld>(
         write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
+    let Some(master_fd) = state
+        .zpty_table
+        .get(name)
+        .and_then(|e| e.master_fd.current())
+    else {
         report_no_such_pty(state, world, name);
         return Ok(ExitStatus::FAILURE);
     };
@@ -415,7 +439,11 @@ fn zpty_read<W: OsWorld>(
         write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
+    let Some(master_fd) = state
+        .zpty_table
+        .get(name)
+        .and_then(|e| e.master_fd.current())
+    else {
         report_no_such_pty(state, world, name);
         return Ok(ExitStatus::FAILURE);
     };
@@ -542,7 +570,7 @@ fn zpty_delete<W: OsWorld>(
             status = ExitStatus::FAILURE;
             continue;
         };
-        let _ = world.close_fd(entry.master_fd);
+        osh_vm::close_private_handle(state, world, &entry.master_fd);
         terminate_and_reap_entry(world, &mut entry);
     }
     Ok(status)
@@ -598,112 +626,6 @@ fn zpty_list<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, &out)?;
     }
     Ok(ExitStatus::SUCCESS)
-}
-
-enum ReapPoll {
-    Alive,
-    Reaped,
-    Error,
-}
-
-fn wait_pid_eintr<W: OsWorld>(
-    world: &mut W,
-    pid: Pid,
-    opts: WaitOpts,
-) -> Result<WaitStatus, SysError> {
-    let mut retries = 0usize;
-    loop {
-        match world.wait_pid(pid, opts) {
-            Err(err) if err.is_interrupted() && retries < WAITPID_EINTR_MAX_RETRIES => {
-                retries += 1;
-            }
-            other => return other,
-        }
-    }
-}
-
-fn poll_reap_entry<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry) -> ReapPoll {
-    if entry.reaped {
-        return ReapPoll::Reaped;
-    }
-    match wait_pid_eintr(
-        world,
-        entry.pid,
-        WaitOpts {
-            nohang: true,
-            untraced: false,
-        },
-    ) {
-        Ok(WaitStatus::Running | WaitStatus::Stopped(_)) => ReapPoll::Alive,
-        Ok(WaitStatus::Exited(code)) => {
-            entry.mark_reaped(Some(code.code()));
-            ReapPoll::Reaped
-        }
-        Ok(WaitStatus::Signaled(sig)) => {
-            entry.mark_reaped(Some(128 + sig.0));
-            ReapPoll::Reaped
-        }
-        Err(err) if err.is_no_child() => {
-            entry.mark_reaped(None);
-            ReapPoll::Reaped
-        }
-        Err(_) => ReapPoll::Error,
-    }
-}
-
-fn terminate_and_reap_entry<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry) {
-    if entry.reaped {
-        return;
-    }
-    if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
-        return;
-    }
-    send_pty_signal(world, entry.pgid, entry.pid, SIG_HUP);
-    if wait_reap_bounded(world, entry, SIGHUP_POLL_STEPS) {
-        return;
-    }
-    send_pty_signal(world, entry.pgid, entry.pid, SIG_KILL);
-    let _ = wait_reap_bounded(world, entry, SIGKILL_POLL_STEPS);
-}
-
-fn send_pty_signal<W: OsWorld>(world: &mut W, pgid: Pgid, pid: Pid, sig: Signal) {
-    if pgid.0 > 0 {
-        let _ = world.send_signal(KillTarget::Pgid(pgid), sig);
-    }
-    let _ = world.send_signal(KillTarget::Pid(pid), sig);
-}
-
-fn wait_reap_bounded<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry, max_steps: usize) -> bool {
-    if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
-        return true;
-    }
-    for step in 0..max_steps {
-        std::thread::sleep(Duration::from_millis(poll_delay_ms(step)));
-        if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
-            return true;
-        }
-    }
-    false
-}
-
-const fn poll_delay_ms(step: usize) -> u64 {
-    match step {
-        0 => 1,
-        1 => 2,
-        2 => 5,
-        _ => 10,
-    }
-}
-
-fn format_quoted_command(args: &[SmallBytes]) -> SmallBytes {
-    let mut out = Vec::new();
-    for (idx, arg) in args.iter().enumerate() {
-        if idx > 0 {
-            out.push(b' ');
-        }
-        out.extend_from_slice(&single_quote_bytes(arg.as_bytes()));
-    }
-    SmallBytes::from(out)
 }
 
 #[cfg(test)]

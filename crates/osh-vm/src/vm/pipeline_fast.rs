@@ -585,6 +585,9 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                     RedirFd::Explicit(fd) => fd,
                     RedirFd::VarAlloc(_) => return None,
                 };
+                if *mode != OpenMode::Read && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+                    return None;
+                }
                 if !claim_fd(&mut seen_fds, dst) {
                     return None;
                 }
@@ -619,6 +622,7 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
             } => {
                 let both_mask = (1u64 << Fd::STDOUT.as_raw()) | (1u64 << Fd::STDERR.as_raw());
                 if (seen_fds & both_mask) != 0
+                    || ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
                     || (!*clobber && !*append && ctx.state.policy.noclobber)
                 {
                     return None;

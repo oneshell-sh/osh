@@ -1,34 +1,57 @@
-//! Saved file-descriptor frame (`SavedFdFrame`) backed by [`osh_state::PrivateFdTable`].
+//! Reservation-backed saved file-descriptor frame (`SavedFdFrame`) with allocation-free rollback.
 //!
-//! Every saved backup descriptor is registered as [`PrivateFdKind::SavedBackup`] while live,
-//! ensuring nested user redirections and `SavedFdFrame::restore` / `commit_permanent`
-//! relocate colliding internal descriptors instead of observing, overwriting, or closing them.
+//! Every target descriptor recorded in a `SavedFdFrame` is reserved in `state.private_fds`
+//! for the lifetime of the frame, preventing any private descriptor from ever occupying an
+//! outstanding restore target. Restoring therefore performs **zero fresh FD allocations**,
+//! eliminating `EMFILE` rollback failures and restoring exact original `FD_CLOEXEC` flags.
 
 use osh_core::{Fd, Pid};
-use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
+use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
 use osh_sys::{OsWorld, WaitOpts};
 use smallvec::SmallVec;
 
 use crate::error::VmError;
 use crate::redir::{SAVED_FD_MIN, is_ebadf};
+use crate::vm::fd_ops::{dup_protected_slot, relocate_private_fd};
+
+#[derive(Clone, Debug)]
+enum OriginalBinding {
+    Closed,
+    Open {
+        handle: PrivateFdHandle,
+        orig_cloexec: bool,
+    },
+}
 
 #[derive(Clone, Debug)]
 struct SavedFdEntry {
     target: Fd,
-    /// `Some(handle)` restores `dup2(hi, target)` + `close(hi)`; `None` closes `target`.
-    /// Registered in `ShellState::private_fds` as [`PrivateFdKind::SavedBackup`] while live.
-    saved: Option<PrivateFdHandle>,
+    original: OriginalBinding,
 }
 
-/// RAII-style record of file descriptors saved before applying redirections.
+/// Transactional record of file descriptors saved before applying redirections.
 ///
-/// Always restored via [`Self::restore`] (or committed via [`Self::commit_permanent`]) so
-/// saved descriptors never leak across commands or child `exec` calls.
+/// Always finalized via [`Self::restore`] or [`Self::commit_permanent`]. In debug builds,
+/// dropping a non-empty frame panics immediately to catch unguarded early-return `?` leaks.
 #[derive(Default, Debug)]
 pub struct SavedFdFrame {
     entries: SmallVec<[SavedFdEntry; 4]>,
     proc_subs: SmallVec<[(Fd, Pid); 2]>,
     multio_children: SmallVec<[Pid; 2]>,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for SavedFdFrame {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_assert!(
+                self.entries.is_empty(),
+                "SavedFdFrame dropped with {} unfinalized entries: {:?}",
+                self.entries.len(),
+                self.entries
+            );
+        }
+    }
 }
 
 impl SavedFdFrame {
@@ -45,20 +68,25 @@ impl SavedFdFrame {
         self.entries.is_empty() && self.proc_subs.is_empty() && self.multio_children.is_empty()
     }
 
-    /// Returns the shared handle to the saved high-FD copy of `target` if backed up in this frame.
+    /// Returns the [`TraceSink`] corresponding to the original binding of `target` (typically
+    /// `Fd::STDERR`), distinguishing originally-closed stderr from ordinary stderr.
     #[must_use]
-    pub(crate) fn saved_fd_for(&self, target: Fd) -> Option<PrivateFdHandle> {
+    pub(crate) fn trace_sink_for(&self, target: Fd) -> Option<TraceSink> {
         self.entries
             .iter()
             .find(|e| e.target == target)
-            .and_then(|e| e.saved.clone())
+            .map(|e| match &e.original {
+                OriginalBinding::Closed => TraceSink::Closed,
+                OriginalBinding::Open { handle, .. } => TraceSink::Saved(handle.clone()),
+            })
     }
 
-    pub(super) fn record_was_closed(&mut self, target: Fd) {
+    pub(super) fn record_was_closed(&mut self, state: &mut ShellState, target: Fd) {
         if !self.entries.iter().any(|e| e.target == target) {
+            state.private_fds.reserve_target(target);
             self.entries.push(SavedFdEntry {
                 target,
-                saved: None,
+                original: OriginalBinding::Closed,
             });
         }
     }
@@ -71,8 +99,9 @@ impl SavedFdFrame {
         self.multio_children.push(pid);
     }
 
-    /// Saves `target` to a high `FD_CLOEXEC` descriptor (`>= 10`) unless already saved in this frame,
-    /// registering the backup in `state.private_fds` so nested redirections relocate it safely.
+    /// Relocates any private descriptor occupying `target`, reserves `target` in
+    /// `state.private_fds`, snapshots its original open/closed state and `FD_CLOEXEC` flag,
+    /// and backs up any open user descriptor to an unreserved protected slot.
     ///
     /// # Errors
     ///
@@ -86,13 +115,25 @@ impl SavedFdFrame {
         if self.entries.iter().any(|e| e.target == target) {
             return Ok(());
         }
+        relocate_private_fd(state, world, target)?;
+        state.private_fds.reserve_target(target);
         let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-        let saved = match world.dup_high_cloexec(target, min_fd) {
-            Ok(hi) => Some(state.private_fds.register(PrivateFdKind::SavedBackup, hi)),
-            Err(err) if is_ebadf(err) => None,
-            Err(err) => return Err(VmError::Sys(err)),
+        let original = match dup_protected_slot(state, world, target, min_fd, Some(target)) {
+            Ok(hi) => {
+                let orig_cloexec = world.get_cloexec(target).unwrap_or(false);
+                let handle = state.private_fds.register(PrivateFdKind::SavedBackup, hi);
+                OriginalBinding::Open {
+                    handle,
+                    orig_cloexec,
+                }
+            }
+            Err(VmError::Sys(err)) if is_ebadf(err) => OriginalBinding::Closed,
+            Err(err) => {
+                state.private_fds.release_target(target);
+                return Err(err);
+            }
         };
-        self.entries.push(SavedFdEntry { target, saved });
+        self.entries.push(SavedFdEntry { target, original });
         Ok(())
     }
 
@@ -102,65 +143,70 @@ impl SavedFdFrame {
         world: &mut W,
         target: Fd,
     ) -> Result<(), VmError> {
-        crate::vm::tempfile::relocate_private_fd(state, world, target)?;
         self.save_fd(state, world, target)
     }
 
-    /// Restores every saved descriptor in reverse order and waits for any multio helper children.
+    /// Restores every saved descriptor in reverse order with **zero fresh FD allocations**,
+    /// restores exact original `FD_CLOEXEC` flags, releases target reservations, and waits
+    /// for any process-substitution / multio helper children.
     ///
     /// # Errors
     ///
     /// Returns the first non-benign [`VmError`] encountered while restoring descriptors.
-    pub fn restore<W: OsWorld>(self, state: &mut ShellState, world: &mut W) -> Result<(), VmError> {
+    pub fn restore<W: OsWorld>(
+        mut self,
+        state: &mut ShellState,
+        world: &mut W,
+    ) -> Result<(), VmError> {
         let mut first_err: Option<VmError> = None;
-        for entry in self.entries.into_iter().rev() {
-            match entry.saved {
-                Some(handle) => {
+        let entries: SmallVec<[SavedFdEntry; 4]> = self.entries.drain(..).collect();
+        for entry in entries.into_iter().rev() {
+            match entry.original {
+                OriginalBinding::Open {
+                    handle,
+                    orig_cloexec,
+                } => {
                     state.private_fds.unregister(&handle);
-                    let Some(hi) = handle.take() else {
-                        continue;
-                    };
-                    if hi == entry.target {
-                        if let Err(err) = world.set_cloexec(hi, false)
-                            && first_err.is_none()
-                        {
-                            first_err = Some(VmError::Sys(err));
+                    if let Some(hi) = handle.take() {
+                        if hi == entry.target {
+                            if let Err(err) = world.set_cloexec(hi, orig_cloexec)
+                                && first_err.is_none()
+                            {
+                                first_err = Some(VmError::Sys(err));
+                            }
+                        } else {
+                            if let Err(err) = world.dup2(hi, entry.target) {
+                                if first_err.is_none() {
+                                    first_err = Some(VmError::Sys(err));
+                                }
+                            } else if orig_cloexec
+                                && let Err(err) = world.set_cloexec(entry.target, true)
+                                && first_err.is_none()
+                            {
+                                first_err = Some(VmError::Sys(err));
+                            }
+                            let _ = world.close_fd(hi);
                         }
-                        continue;
                     }
-                    if let Err(err) =
-                        crate::vm::tempfile::relocate_private_fd(state, world, entry.target)
-                    {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        let _ = world.close_fd(hi);
-                        continue;
-                    }
-                    if let Err(err) = world.dup2(hi, entry.target)
-                        && first_err.is_none()
-                    {
-                        first_err = Some(VmError::Sys(err));
-                    }
-                    let _ = world.close_fd(hi);
                 }
-                None => {
-                    if let Err(err) =
-                        crate::vm::tempfile::relocate_private_fd(state, world, entry.target)
-                    {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        continue;
-                    }
+                OriginalBinding::Closed => {
+                    // Because `entry.target` was reserved for the entire frame, no private FD
+                    // can occupy it here; closing directly requires zero allocation.
+                    debug_assert!(
+                        !state.private_fds.contains_fd(entry.target),
+                        "reserved restore target FD {} unexpectedly held by private FD",
+                        entry.target.as_raw()
+                    );
                     let _ = world.close_fd(entry.target);
                 }
             }
+            state.private_fds.release_target(entry.target);
         }
-        for (fd, _) in &self.proc_subs {
+        let proc_subs: SmallVec<[(Fd, Pid); 2]> = self.proc_subs.drain(..).collect();
+        for (fd, _) in &proc_subs {
             let _ = world.close_fd(*fd);
         }
-        for (_, pid) in self.proc_subs {
+        for (_, pid) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,
@@ -169,7 +215,8 @@ impl SavedFdFrame {
                 }
             }
         }
-        for pid in self.multio_children {
+        let multio_children: SmallVec<[Pid; 2]> = self.multio_children.drain(..).collect();
+        for pid in multio_children {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,
@@ -185,20 +232,24 @@ impl SavedFdFrame {
     }
 
     /// Commits redirected descriptors permanently (used by `exec` without a command),
-    /// unregistering and closing only the live high backup copies and waiting for helper children.
-    pub fn commit_permanent<W: OsWorld>(self, state: &mut ShellState, world: &mut W) {
-        for entry in self.entries {
-            if let Some(handle) = entry.saved {
+    /// unregistering and closing only the live high backup copies, releasing target
+    /// reservations, and waiting for any process-substitution children.
+    pub fn commit_permanent<W: OsWorld>(mut self, state: &mut ShellState, world: &mut W) {
+        let entries: SmallVec<[SavedFdEntry; 4]> = self.entries.drain(..).collect();
+        for entry in entries {
+            if let OriginalBinding::Open { handle, .. } = entry.original {
                 state.private_fds.unregister(&handle);
                 if let Some(hi) = handle.take() {
                     let _ = world.close_fd(hi);
                 }
             }
+            state.private_fds.release_target(entry.target);
         }
-        for (fd, _) in &self.proc_subs {
+        let proc_subs: SmallVec<[(Fd, Pid); 2]> = self.proc_subs.drain(..).collect();
+        for (fd, _) in &proc_subs {
             let _ = world.close_fd(*fd);
         }
-        for (_, pid) in self.proc_subs {
+        for (_, pid) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,
@@ -207,12 +258,12 @@ impl SavedFdFrame {
                 }
             }
         }
-        // Leave `self.multio_children` running until the permanent descriptor is closed.
+        self.multio_children.clear();
     }
 }
 
 /// Installs an already-opened `O_CLOEXEC` descriptor onto `target_fd`, preserving `frame`
-/// restoration state and clearing `FD_CLOEXEC` when `opened == target_fd`.
+/// restoration state, clearing `FD_CLOEXEC` on `target_fd`, and closing `opened` on any error.
 pub(super) fn install_opened_fd<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
@@ -221,7 +272,7 @@ pub(super) fn install_opened_fd<W: OsWorld>(
     target_fd: Fd,
 ) -> Result<(), VmError> {
     if opened == target_fd {
-        frame.record_was_closed(target_fd);
+        frame.record_was_closed(state, target_fd);
         world.set_cloexec(opened, false)?;
         return Ok(());
     }

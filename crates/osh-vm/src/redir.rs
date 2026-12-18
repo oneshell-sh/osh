@@ -17,6 +17,10 @@ use crate::expand::expand_word_scalar;
 use crate::redir::multios::{apply_redirs_multios, default_fd_for};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::fd_ops::{
+    ForkChildPolicy, check_user_fd, close_private_handle, dup_high_unreserved,
+    prepare_forked_child_fds,
+};
 
 /// Minimum descriptor used for shell-internal saved FDs (`fcntl(F_DUPFD_CLOEXEC, 10)`).
 pub(super) const SAVED_FD_MIN: u32 = 10;
@@ -121,30 +125,47 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             } else if raw == b"p" || raw == b"p-" {
                 let close_coproc = *move_fd || raw == b"p-";
-                let Some((coproc_in, coproc_out)) = ctx.state.coproc_fds else {
+                let handle = match ctx.state.coproc_fds.as_ref() {
+                    Some((read_h, write_h)) => {
+                        if target_fd == Fd::STDIN {
+                            read_h.clone()
+                        } else {
+                            write_h.clone()
+                        }
+                    }
+                    None => None,
+                };
+                let Some(handle) = handle else {
                     return Err(VmError::Runtime(
                         "coprocess: bad file descriptor".to_owned(),
                     ));
                 };
-                let src_fd = if target_fd == Fd::STDIN {
-                    coproc_in
-                } else {
-                    coproc_out
+                let Some(src_fd) = handle.current() else {
+                    return Err(VmError::Runtime(
+                        "coprocess: bad file descriptor".to_owned(),
+                    ));
                 };
                 let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-                let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
-                    if is_ebadf(err) {
-                        VmError::Runtime("coprocess: bad file descriptor".to_owned())
-                    } else {
-                        VmError::Sys(err)
-                    }
-                })?;
-                frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
-                let dup_res = ctx.world.dup2(dup_copy, target_fd);
-                let _ = ctx.world.close_fd(dup_copy);
-                dup_res?;
+                let dup_copy = dup_high_unreserved(ctx.state, ctx.world, src_fd, min_fd, None)
+                    .map_err(|err| match err {
+                        VmError::Sys(se) if is_ebadf(se) => {
+                            VmError::Runtime("coprocess: bad file descriptor".to_owned())
+                        }
+                        other => other,
+                    })?;
+                install_opened_fd(ctx.state, ctx.world, frame, dup_copy, target_fd)?;
                 if close_coproc {
-                    let _ = ctx.world.close_fd(src_fd);
+                    close_private_handle(ctx.state, ctx.world, &handle);
+                    if let Some((read_h, write_h)) = ctx.state.coproc_fds.as_mut() {
+                        if target_fd == Fd::STDIN {
+                            *read_h = None;
+                        } else {
+                            *write_h = None;
+                        }
+                        if read_h.is_none() && write_h.is_none() {
+                            ctx.state.coproc_fds = None;
+                        }
+                    }
                 }
                 Ok(())
             } else {
@@ -153,9 +174,12 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     None => (raw, false),
                 };
                 if let Some(src_fd) = parse_fd_bytes(num_bytes) {
-                    crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, src_fd)?;
-                    // Validate/copy `src_fd` BEFORE `frame.save_user_fd`, so saving `target_fd`
-                    // onto a free FD >= 10 cannot accidentally re-open a closed `src_fd`.
+                    if !check_user_fd(ctx.state, src_fd) {
+                        return Err(VmError::Runtime(format!(
+                            "{}: bad file descriptor",
+                            src_fd.as_raw()
+                        )));
+                    }
                     let min_fd =
                         Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
                     let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
@@ -165,26 +189,19 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                             VmError::Sys(err)
                         }
                     })?;
-                    frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
-                    let dup_res = ctx.world.dup2(dup_copy, target_fd);
-                    let _ = ctx.world.close_fd(dup_copy);
-                    dup_res?;
-                    if (*move_fd || trailing_close) && src_fd != target_fd {
+                    let is_move = (*move_fd || trailing_close) && src_fd != target_fd;
+                    if is_move && let Err(err) = frame.save_user_fd(ctx.state, ctx.world, src_fd) {
+                        let _ = ctx.world.close_fd(dup_copy);
+                        return Err(err);
+                    }
+                    install_opened_fd(ctx.state, ctx.world, frame, dup_copy, target_fd)?;
+                    if is_move {
                         let _ = ctx.world.close_fd(src_fd);
                     }
                     Ok(())
                 } else {
                     let opened = open_file_for_mode(ctx, raw, OpenMode::Write)?;
-                    frame.save_user_fd(ctx.state, ctx.world, Fd::STDOUT)?;
-                    frame.save_user_fd(ctx.state, ctx.world, Fd::STDERR)?;
-                    let r1 = ctx.world.dup2(opened, Fd::STDOUT);
-                    let r2 = ctx.world.dup2(opened, Fd::STDERR);
-                    if opened != Fd::STDOUT && opened != Fd::STDERR {
-                        let _ = ctx.world.close_fd(opened);
-                    }
-                    r1?;
-                    r2?;
-                    Ok(())
+                    install_both_out(ctx.state, ctx.world, frame, opened)
                 }
             }
         }
@@ -201,18 +218,44 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 (false, false) => OpenMode::Write,
             };
             let opened = open_file_for_mode(ctx, expanded.as_bytes(), mode)?;
-            frame.save_user_fd(ctx.state, ctx.world, Fd::STDOUT)?;
-            frame.save_user_fd(ctx.state, ctx.world, Fd::STDERR)?;
-            let r1 = ctx.world.dup2(opened, Fd::STDOUT);
-            let r2 = ctx.world.dup2(opened, Fd::STDERR);
-            if opened != Fd::STDOUT && opened != Fd::STDERR {
-                let _ = ctx.world.close_fd(opened);
-            }
-            r1?;
-            r2?;
-            Ok(())
+            install_both_out(ctx.state, ctx.world, frame, opened)
         }
     }
+}
+
+fn install_both_out<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    frame: &mut SavedFdFrame,
+    opened: Fd,
+) -> Result<(), VmError> {
+    if opened == Fd::STDOUT {
+        frame.record_was_closed(state, Fd::STDOUT);
+        world.set_cloexec(Fd::STDOUT, false)?;
+        frame.save_user_fd(state, world, Fd::STDERR)?;
+        world.dup2(Fd::STDOUT, Fd::STDERR)?;
+        return Ok(());
+    }
+    if opened == Fd::STDERR {
+        frame.record_was_closed(state, Fd::STDERR);
+        world.set_cloexec(Fd::STDERR, false)?;
+        frame.save_user_fd(state, world, Fd::STDOUT)?;
+        world.dup2(Fd::STDERR, Fd::STDOUT)?;
+        return Ok(());
+    }
+    if let Err(err) = frame
+        .save_user_fd(state, world, Fd::STDOUT)
+        .and_then(|()| frame.save_user_fd(state, world, Fd::STDERR))
+    {
+        let _ = world.close_fd(opened);
+        return Err(err);
+    }
+    let r1 = world.dup2(opened, Fd::STDOUT);
+    let r2 = world.dup2(opened, Fd::STDERR);
+    let _ = world.close_fd(opened);
+    r1?;
+    r2?;
+    Ok(())
 }
 
 fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -222,11 +265,12 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     kind: &RedirKind,
 ) -> Result<(), VmError> {
     let var_name = String::from_utf8_lossy(ctx.state.interner.resolve(sym)).into_owned();
-    let is_close = match kind {
-        RedirKind::Close => true,
-        RedirKind::Dup { target, .. } => expand_word_scalar(ctx, unit, *target)?.as_bytes() == b"-",
-        _ => false,
+    let dup_expanded = match kind {
+        RedirKind::Dup { target, .. } => Some(expand_word_scalar(ctx, unit, *target)?),
+        _ => None,
     };
+    let is_close = matches!(kind, RedirKind::Close)
+        || dup_expanded.as_ref().is_some_and(|s| s.as_bytes() == b"-");
     if is_close {
         if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) {
             if slot.flags.contains(VarFlags::READONLY) {
@@ -235,13 +279,19 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )));
             }
             if let Some(ref val) = slot.value {
-                let raw = val.to_int();
-                if let Ok(fd) = Fd::new(raw as i32) {
-                    crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, fd)?;
+                let scalar = val.to_scalar_bytes(b' ');
+                if let Some(fd) = parse_fd_bytes(scalar.as_bytes()) {
+                    if !check_user_fd(ctx.state, fd) {
+                        return Err(VmError::Runtime(format!(
+                            "failed to close file descriptor {}: bad file descriptor",
+                            fd.as_raw()
+                        )));
+                    }
                     if let Err(err) = ctx.world.close_fd(fd) {
                         if is_ebadf(err) {
                             return Err(VmError::Runtime(format!(
-                                "failed to close file descriptor {raw}: bad file descriptor"
+                                "failed to close file descriptor {}: bad file descriptor",
+                                fd.as_raw()
                             )));
                         }
                         return Err(VmError::Sys(err));
@@ -266,21 +316,23 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(ref val) = slot.value
     {
         let scalar = val.to_scalar_bytes(b' ');
-        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes()) {
-            crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, existing_fd)?;
-            if ctx.world.fstat_fd(existing_fd).is_ok() {
-                return Err(VmError::Runtime(format!(
-                    "can't clobber parameter {var_name} containing file descriptor {}",
-                    existing_fd.as_raw()
-                )));
-            }
+        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes())
+            && check_user_fd(ctx.state, existing_fd)
+            && ctx.world.fstat_fd(existing_fd).is_ok()
+        {
+            return Err(VmError::Runtime(format!(
+                "can't clobber parameter {var_name} containing file descriptor {}",
+                existing_fd.as_raw()
+            )));
         }
     }
     let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
+    let mut close_move_src: Option<Fd> = None;
     let hi_fd = match kind {
-        RedirKind::Dup { target, move_fd } => {
-            let expanded = expand_word_scalar(ctx, unit, *target)?;
-            let raw = expanded.as_bytes();
+        RedirKind::Dup { move_fd, .. } => {
+            let raw = dup_expanded
+                .as_ref()
+                .map_or(b"".as_slice(), osh_core::SmallBytes::as_bytes);
             let (num_bytes, trailing_close) = match raw.strip_suffix(b"-") {
                 Some(prefix) => (prefix, true),
                 None => (raw, false),
@@ -291,40 +343,63 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     String::from_utf8_lossy(raw)
                 ))
             })?;
-            crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, src_fd)?;
-            let hi = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
-                if is_ebadf(err) {
-                    VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
-                } else {
-                    VmError::Sys(err)
-                }
-            })?;
+            if !check_user_fd(ctx.state, src_fd) {
+                return Err(VmError::Runtime(format!(
+                    "{}: bad file descriptor",
+                    src_fd.as_raw()
+                )));
+            }
+            let hi =
+                dup_high_unreserved(ctx.state, ctx.world, src_fd, min_fd, None).map_err(|err| {
+                    match err {
+                        VmError::Sys(se) if is_ebadf(se) => {
+                            VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
+                        }
+                        other => other,
+                    }
+                })?;
             if (*move_fd || trailing_close) && src_fd != hi {
-                let _ = ctx.world.close_fd(src_fd);
+                close_move_src = Some(src_fd);
             }
             hi
         }
         _ => {
             let opened = open_redir_source_fd(ctx, unit, kind)?;
-            if opened.as_u32() >= SAVED_FD_MIN {
+            if opened.as_u32() >= SAVED_FD_MIN && !ctx.state.private_fds.is_reserved(opened) {
                 opened
             } else {
-                let hi = ctx.world.dup_high_cloexec(opened, min_fd)?;
-                let _ = ctx.world.close_fd(opened);
-                hi
+                match dup_high_unreserved(ctx.state, ctx.world, opened, min_fd, None) {
+                    Ok(hi) => {
+                        let _ = ctx.world.close_fd(opened);
+                        hi
+                    }
+                    Err(err) => {
+                        let _ = ctx.world.close_fd(opened);
+                        return Err(err);
+                    }
+                }
             }
         }
     };
+    if let Err(err) = ctx.world.set_cloexec(hi_fd, false) {
+        let _ = ctx.world.close_fd(hi_fd);
+        return Err(VmError::Sys(err));
+    }
     let policy = ctx.state.policy.clone();
-    ctx.state
-        .scopes
-        .set_var(
-            sym,
-            Value::Integer(i64::from(hi_fd.as_raw())),
-            AssignScope::Default,
-            &policy,
-        )
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+    if let Err(e) = ctx.state.scopes.set_var(
+        sym,
+        Value::Integer(i64::from(hi_fd.as_raw())),
+        AssignScope::Default,
+        &policy,
+    ) {
+        let _ = ctx.world.close_fd(hi_fd);
+        return Err(VmError::Runtime(
+            e.format_with_interner(&ctx.state.interner),
+        ));
+    }
+    if let Some(src_fd) = close_move_src {
+        let _ = ctx.world.close_fd(src_fd);
+    }
     Ok(())
 }
 
@@ -449,7 +524,7 @@ fn open_pipe_with_payload<W: OsWorld>(
 
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
-            crate::vm::tempfile::discard_live_temp_dirfds(state, world);
+            prepare_forked_child_fds(state, world, ForkChildPolicy::HELPER);
             let _ = world.close_fd(rfd);
             let _ = write_all_fd(world, wfd, payload);
             let _ = world.close_fd(wfd);

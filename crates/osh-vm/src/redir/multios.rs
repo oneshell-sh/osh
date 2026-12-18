@@ -1,17 +1,21 @@
-//! Zsh `MULTIOS` tee/cat fan-out and fan-in redirection orchestration (including globbing and pipe+file multios).
+//! Zsh `MULTIOS` tee/cat fan-out and fan-in redirection orchestration (including globbing and
+//! pipe+file multios) with deterministic save-before-open isolation and leak-free error rollback.
+
+use std::collections::BTreeMap;
 
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_sys::OsWorld;
-use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::{
-    SavedFdFrame, apply_single_redir, install_opened_fd, open_file_for_mode, open_redir_source_fd,
+    SavedFdFrame, apply_single_redir, install_opened_fd, is_ebadf, open_file_for_mode,
+    open_redir_source_fd,
 };
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::fd_ops::{check_user_fd, dup_high_unreserved};
 
 const MIN_DUP_FD: i32 = 10;
 
@@ -69,6 +73,25 @@ enum ExpandedRedir {
     Single(Redir),
 }
 
+#[derive(Default)]
+struct MultioStaging {
+    out_groups: BTreeMap<Fd, Vec<Fd>>,
+    in_groups: BTreeMap<Fd, Vec<Fd>>,
+}
+
+impl MultioStaging {
+    fn close_all<W: OsWorld>(&mut self, world: &mut W) {
+        for fds in std::mem::take(&mut self.out_groups)
+            .into_values()
+            .chain(std::mem::take(&mut self.in_groups).into_values())
+        {
+            for fd in fds {
+                let _ = world.close_fd(fd);
+            }
+        }
+    }
+}
+
 fn parse_dup_fd(raw: &[u8]) -> Option<Fd> {
     if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
         return None;
@@ -77,6 +100,29 @@ fn parse_dup_fd(raw: &[u8]) -> Option<Fd> {
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
         .and_then(|n| Fd::new(n).ok())
+}
+
+/// Lifts a newly opened multios staging FD to an unreserved high `O_CLOEXEC` slot (`>= 10`)
+/// so staged members never occupy any user redirection target slot in the same command.
+fn lift_staged_fd<W: OsWorld>(
+    state: &osh_state::ShellState,
+    world: &mut W,
+    opened: Fd,
+) -> Result<Fd, VmError> {
+    let min_fd = Fd::new(MIN_DUP_FD).expect("MIN_DUP_FD is non-negative");
+    if opened.as_raw() >= MIN_DUP_FD && !state.private_fds.is_reserved(opened) {
+        return Ok(opened);
+    }
+    match dup_high_unreserved(state, world, opened, min_fd, None) {
+        Ok(hi) => {
+            let _ = world.close_fd(opened);
+            Ok(hi)
+        }
+        Err(err) => {
+            let _ = world.close_fd(opened);
+            Err(err)
+        }
+    }
 }
 
 pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -89,8 +135,8 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     let pipe_out = std::mem::replace(&mut ctx.vm.pipe_multio_out, false);
     let glob_redirs = ctx.state.policy.dialect == DialectId::Zsh;
 
-    let mut out_counts: FxHashMap<Fd, usize> = FxHashMap::default();
-    let mut in_counts: FxHashMap<Fd, usize> = FxHashMap::default();
+    let mut out_counts: BTreeMap<Fd, usize> = BTreeMap::new();
+    let mut in_counts: BTreeMap<Fd, usize> = BTreeMap::new();
     let mut expanded: Vec<ExpandedRedir> = Vec::with_capacity(redirs.len());
 
     for &redir_id in redirs {
@@ -116,19 +162,6 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
                 let count = paths.len().max(1);
-                if fd != Fd::STDIN
-                    && let RedirKind::Dup {
-                        target,
-                        move_fd: false,
-                    } = redir.kind
-                {
-                    let target_bytes = expand_word_scalar(ctx, unit, target)?;
-                    if let Some(src_fd) = parse_dup_fd(target_bytes.as_bytes()) {
-                        *out_counts.entry(fd).or_insert(0) += 1;
-                        expanded.push(ExpandedRedir::DupOutMulti { fd, src_fd, redir });
-                        continue;
-                    }
-                }
                 match dir {
                     RedirDir::Output => *out_counts.entry(fd).or_insert(0) += count,
                     RedirDir::Input => *in_counts.entry(fd).or_insert(0) += count,
@@ -193,18 +226,34 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     }
 
-    let mut out_groups: FxHashMap<Fd, Vec<Fd>> = FxHashMap::default();
-    let mut in_groups: FxHashMap<Fd, Vec<Fd>> = FxHashMap::default();
+    // Reserve & snapshot every multi-group target FD BEFORE opening any group members so
+    // newly opened members can neither land on nor be mis-saved as the user's original target.
+    for (&fd, &cnt) in &out_counts {
+        if cnt > 1 {
+            frame.save_user_fd(ctx.state, ctx.world, fd)?;
+        }
+    }
+    for (&fd, &cnt) in &in_counts {
+        if cnt > 1 {
+            frame.save_user_fd(ctx.state, ctx.world, fd)?;
+        }
+    }
+
+    let mut staging = MultioStaging::default();
     let min_fd = Fd::new(MIN_DUP_FD).expect("MIN_DUP_FD is non-negative");
 
-    let open_res = (|| -> Result<(), VmError> {
+    let stage_res = (|| -> Result<(), VmError> {
         if add_pipe_in {
-            let dup_in = ctx.world.dup_high_cloexec(Fd::STDIN, min_fd)?;
-            in_groups.entry(Fd::STDIN).or_default().push(dup_in);
+            let dup_in = dup_high_unreserved(ctx.state, ctx.world, Fd::STDIN, min_fd, None)?;
+            staging.in_groups.entry(Fd::STDIN).or_default().push(dup_in);
         }
         if add_pipe_out {
-            let dup_out = ctx.world.dup_high_cloexec(Fd::STDOUT, min_fd)?;
-            out_groups.entry(Fd::STDOUT).or_default().push(dup_out);
+            let dup_out = dup_high_unreserved(ctx.state, ctx.world, Fd::STDOUT, min_fd, None)?;
+            staging
+                .out_groups
+                .entry(Fd::STDOUT)
+                .or_default()
+                .push(dup_out);
         }
         for item in &expanded {
             match item {
@@ -220,12 +269,18 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                         RedirDir::Other => false,
                     };
                     if is_multi {
-                        for p in paths {
+                        let iter_paths: &[SmallBytes] = if paths.is_empty() {
+                            &[SmallBytes::empty()]
+                        } else {
+                            paths.as_slice()
+                        };
+                        for p in iter_paths {
                             let opened = open_file_for_mode(ctx, p.as_bytes(), *mode)?;
+                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
                             if *dir == RedirDir::Output {
-                                out_groups.entry(*fd).or_default().push(opened);
+                                staging.out_groups.entry(*fd).or_default().push(staged);
                             } else {
-                                in_groups.entry(*fd).or_default().push(opened);
+                                staging.in_groups.entry(*fd).or_default().push(staged);
                             }
                         }
                     } else {
@@ -236,9 +291,22 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 ExpandedRedir::DupOutMulti { fd, src_fd, redir } => {
                     if out_counts.get(fd).copied().unwrap_or(0) > 1 {
-                        crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, *src_fd)?;
-                        let dup_copy = ctx.world.dup_high_cloexec(*src_fd, min_fd)?;
-                        out_groups.entry(*fd).or_default().push(dup_copy);
+                        if !check_user_fd(ctx.state, *src_fd) {
+                            return Err(VmError::Runtime(format!(
+                                "{}: bad file descriptor",
+                                src_fd.as_raw()
+                            )));
+                        }
+                        let dup_copy =
+                            dup_high_unreserved(ctx.state, ctx.world, *src_fd, min_fd, None)
+                                .map_err(|err| match err {
+                                    VmError::Sys(se) if is_ebadf(se) => VmError::Runtime(format!(
+                                        "{}: bad file descriptor",
+                                        src_fd.as_raw()
+                                    )),
+                                    other => other,
+                                })?;
+                        staging.out_groups.entry(*fd).or_default().push(dup_copy);
                     } else {
                         apply_single_redir(ctx, unit, redir, frame)?;
                     }
@@ -249,12 +317,14 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                         if dir == RedirDir::Output && out_counts.get(&fd).copied().unwrap_or(0) > 1
                         {
                             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                            out_groups.entry(fd).or_default().push(opened);
+                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
+                            staging.out_groups.entry(fd).or_default().push(staged);
                             continue;
                         }
                         if dir == RedirDir::Input && in_counts.get(&fd).copied().unwrap_or(0) > 1 {
                             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-                            in_groups.entry(fd).or_default().push(opened);
+                            let staged = lift_staged_fd(ctx.state, ctx.world, opened)?;
+                            staging.in_groups.entry(fd).or_default().push(staged);
                             continue;
                         }
                     }
@@ -265,63 +335,89 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(())
     })();
 
-    if let Err(err) = open_res {
-        for fds in out_groups.into_values().chain(in_groups.into_values()) {
-            for fd in fds {
-                let _ = ctx.world.close_fd(fd);
-            }
-        }
+    if let Err(err) = stage_res {
+        staging.close_all(ctx.world);
         return Err(err);
     }
 
-    for (target_fd, outputs) in out_groups {
-        frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
-        let (pipe_r, pipe_w) = ctx.world.pipe_cloexec()?;
-        let tee_pid = ctx.world.spawn_multio_tee(pipe_r, &outputs);
-        let _ = ctx.world.close_fd(pipe_r);
-        for out_fd in outputs {
-            let _ = ctx.world.close_fd(out_fd);
-        }
-        let pid = match tee_pid {
-            Ok(pid) => pid,
-            Err(err) => {
-                let _ = ctx.world.close_fd(pipe_w);
-                return Err(VmError::Sys(err));
-            }
-        };
-        frame.push_multio_child(pid);
-        if pipe_w == target_fd {
-            ctx.world.set_cloexec(pipe_w, false)?;
-        } else {
-            let dup_res = ctx.world.dup2(pipe_w, target_fd);
-            let _ = ctx.world.close_fd(pipe_w);
-            dup_res?;
-        }
-    }
-
-    for (target_fd, inputs) in in_groups {
-        frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
-        let (pipe_r, pipe_w) = ctx.world.pipe_cloexec()?;
-        let cat_pid = ctx.world.spawn_multio_cat(&inputs, pipe_w);
-        for in_fd in inputs {
-            let _ = ctx.world.close_fd(in_fd);
-        }
-        let _ = ctx.world.close_fd(pipe_w);
-        let pid = match cat_pid {
-            Ok(pid) => pid,
-            Err(err) => {
-                let _ = ctx.world.close_fd(pipe_r);
-                return Err(VmError::Sys(err));
-            }
-        };
-        frame.push_multio_child(pid);
-        if pipe_r == target_fd {
-            ctx.world.set_cloexec(pipe_r, false)?;
-        } else {
-            let dup_res = ctx.world.dup2(pipe_r, target_fd);
+    let install_res = (|| -> Result<(), VmError> {
+        while let Some((target_fd, outputs)) = staging.out_groups.pop_first() {
+            let pipe_res = ctx.world.pipe_cloexec();
+            let (pipe_r, pipe_w) = match pipe_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    for out_fd in outputs {
+                        let _ = ctx.world.close_fd(out_fd);
+                    }
+                    return Err(VmError::Sys(err));
+                }
+            };
+            let tee_pid = ctx.world.spawn_multio_tee(pipe_r, &outputs);
             let _ = ctx.world.close_fd(pipe_r);
-            dup_res?;
+            for out_fd in outputs {
+                let _ = ctx.world.close_fd(out_fd);
+            }
+            let pid = match tee_pid {
+                Ok(pid) => pid,
+                Err(err) => {
+                    let _ = ctx.world.close_fd(pipe_w);
+                    return Err(VmError::Sys(err));
+                }
+            };
+            frame.push_multio_child(pid);
+            if pipe_w == target_fd {
+                if let Err(err) = ctx.world.set_cloexec(pipe_w, false) {
+                    let _ = ctx.world.close_fd(pipe_w);
+                    return Err(VmError::Sys(err));
+                }
+            } else {
+                let dup_res = ctx.world.dup2(pipe_w, target_fd);
+                let _ = ctx.world.close_fd(pipe_w);
+                dup_res?;
+            }
         }
+
+        while let Some((target_fd, inputs)) = staging.in_groups.pop_first() {
+            let pipe_res = ctx.world.pipe_cloexec();
+            let (pipe_r, pipe_w) = match pipe_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    for in_fd in inputs {
+                        let _ = ctx.world.close_fd(in_fd);
+                    }
+                    return Err(VmError::Sys(err));
+                }
+            };
+            let cat_pid = ctx.world.spawn_multio_cat(&inputs, pipe_w);
+            for in_fd in inputs {
+                let _ = ctx.world.close_fd(in_fd);
+            }
+            let _ = ctx.world.close_fd(pipe_w);
+            let pid = match cat_pid {
+                Ok(pid) => pid,
+                Err(err) => {
+                    let _ = ctx.world.close_fd(pipe_r);
+                    return Err(VmError::Sys(err));
+                }
+            };
+            frame.push_multio_child(pid);
+            if pipe_r == target_fd {
+                if let Err(err) = ctx.world.set_cloexec(pipe_r, false) {
+                    let _ = ctx.world.close_fd(pipe_r);
+                    return Err(VmError::Sys(err));
+                }
+            } else {
+                let dup_res = ctx.world.dup2(pipe_r, target_fd);
+                let _ = ctx.world.close_fd(pipe_r);
+                dup_res?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = install_res {
+        staging.close_all(ctx.world);
+        return Err(err);
     }
 
     Ok(())

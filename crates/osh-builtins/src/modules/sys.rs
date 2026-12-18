@@ -1,16 +1,10 @@
 //! `zsh/system` and `zsh/zselect` builtins: `sysopen`, `sysread`, `syswrite`, `zsystem`, `zselect`.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{FlockEntry, PrivateFdKind, ShellState, Value};
 use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
@@ -18,16 +12,6 @@ use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 const MAX_FLOCK_SECS: f64 = 1_073_741_824.0;
-
-struct LockedFileEntry {
-    fd: i32,
-    dev: u64,
-    ino: u64,
-    pid: u32,
-    _file: File,
-}
-
-static LOCKED_FILES: Mutex<Vec<LockedFileEntry>> = Mutex::new(Vec::new());
 
 /// `sysopen [-rwacxt] [-o opts] [-m mode] -u var file`
 pub(crate) fn builtin_sysopen<W: OsWorld>(
@@ -125,12 +109,15 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
     };
     let sym = state.intern(var_name.as_bytes());
     let policy = state.policy.clone();
-    state.scopes.set_var(
+    if let Err(err) = state.scopes.set_var(
         sym,
         Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
         AssignScope::Default,
         &policy,
-    )?;
+    ) {
+        let _ = world.close_fd(fd);
+        return Err(err.into());
+    }
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -361,35 +348,17 @@ fn parse_flock_time(raw: &[u8], allow_zero: bool) -> Option<f64> {
     (v.is_finite() && low_ok && v < MAX_FLOCK_SECS).then_some(v)
 }
 
-fn resolve_host_path<W: OsWorld>(path: &[u8], world: &W) -> PathBuf {
-    let raw = std::ffi::OsStr::from_bytes(path);
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        p
-    } else if let Ok(cwd) = world.getcwd() {
-        PathBuf::from(std::ffi::OsStr::from_bytes(cwd.as_bytes())).join(p)
-    } else {
-        p
-    }
-}
-
-#[expect(
-    clippy::incompatible_msrv,
-    reason = "std::fs::File::lock (1.89+) provides safe OS file locking; CI targets stable/nightly"
-)]
-fn acquire_file_lock(
-    file: &File,
+fn acquire_fd_lock<W: OsWorld>(
+    world: &mut W,
+    fd: Fd,
     read_only: bool,
     timeout_secs: Option<f64>,
     interval_secs: Option<f64>,
-) -> Result<bool, std::io::Error> {
+) -> Result<bool, osh_sys::SysError> {
+    let exclusive = !read_only;
     match timeout_secs {
         None => {
-            if read_only {
-                file.lock_shared()?;
-            } else {
-                file.lock()?;
-            }
+            world.flock_fd(fd, exclusive)?;
             Ok(true)
         }
         Some(timeout) => {
@@ -398,23 +367,15 @@ fn acquire_file_lock(
             let step_dur = Duration::from_secs_f64(interval);
             let start = Instant::now();
             loop {
-                let res = if read_only {
-                    file.try_lock_shared()
-                } else {
-                    file.try_lock()
-                };
-                match res {
-                    Ok(()) => return Ok(true),
-                    Err(TryLockError::WouldBlock) => {
-                        let elapsed = start.elapsed();
-                        if elapsed >= deadline {
-                            return Ok(false);
-                        }
-                        let rem = deadline.saturating_sub(elapsed);
-                        std::thread::sleep(step_dur.min(rem));
-                    }
-                    Err(TryLockError::Error(err)) => return Err(err),
+                if world.try_flock_fd(fd, exclusive)? {
+                    return Ok(true);
                 }
+                let elapsed = start.elapsed();
+                if elapsed >= deadline {
+                    return Ok(false);
+                }
+                let rem = deadline.saturating_sub(elapsed);
+                std::thread::sleep(step_dur.min(rem));
             }
         }
     }
@@ -483,15 +444,20 @@ fn zsystem_flock<W: OsWorld>(
     }
 
     if let Some(fd) = unlock_fd {
-        let mut removed = false;
-        if let Ok(mut guard) = LOCKED_FILES.lock() {
-            let before = guard.len();
-            guard.retain(|entry| entry.fd != fd.as_raw());
-            removed = guard.len() < before;
+        if !osh_vm::check_user_fd(state, fd) {
+            write_builtin_stderr(
+                state,
+                world,
+                "zsystem",
+                &format!("flock: {}: bad file descriptor", fd.as_raw()),
+            );
+            return Ok(ExitStatus::FAILURE);
         }
-        if !removed && osh_vm::relocate_private_fd(state, world, fd).is_ok() {
-            let _ = world.close_fd(fd);
-        }
+        state
+            .private_fds
+            .flock_locks
+            .retain(|entry| entry.user_fd != Some(fd));
+        let _ = world.close_fd(fd);
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -499,81 +465,90 @@ fn zsystem_flock<W: OsWorld>(
         write_builtin_stderr(state, world, "zsystem", "flock: missing file path");
         return Ok(ExitStatus::FAILURE);
     };
-    if NulFreeBytes::new(path.as_bytes()).is_err() {
+    let Ok(nfb) = NulFreeBytes::new(path.as_bytes()) else {
         write_builtin_stderr(state, world, "zsystem", "flock: invalid file path");
         return Ok(ExitStatus::FAILURE);
-    }
-    let fs_path = resolve_host_path(path.as_bytes(), world);
-    let file = if read_only {
-        OpenOptions::new().read(true).open(&fs_path)
+    };
+    let rw_create = OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        trunc: false,
+        append: false,
+        excl: false,
+        cloexec: true,
+        nonblock: false,
+    };
+    let raw_fd = if read_only {
+        world.open_fd(&nfb, OpenFlags::READ_ONLY, 0o666)
     } else {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&fs_path)
-            .or_else(|_| {
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&fs_path)
-            })
-            .or_else(|_| OpenOptions::new().read(true).open(&fs_path))
+        world
+            .open_fd(&nfb, rw_create, 0o666)
+            .or_else(|_| world.open_fd(&nfb, OpenFlags::WRITE_CREATE, 0o666))
+            .or_else(|_| world.open_fd(&nfb, OpenFlags::READ_ONLY, 0o666))
     };
-    let file = match file {
-        Ok(f) => f,
+    let raw_fd = match raw_fd {
+        Ok(fd) => fd,
         Err(err) => {
             write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let (dev, ino) = match file.metadata() {
-        Ok(meta) => (meta.dev(), meta.ino()),
+    let (dev, ino) = match world.fstat_fd(raw_fd) {
+        Ok(meta) => (meta.dev, meta.ino),
         Err(err) => {
+            let _ = world.close_fd(raw_fd);
             write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let pid = std::process::id();
-    let already_held_by_self = LOCKED_FILES.lock().is_ok_and(|g| {
-        g.iter()
-            .any(|e| e.pid == pid && e.dev == dev && e.ino == ino)
-    });
-
-    if !already_held_by_self {
-        match acquire_file_lock(&file, read_only, timeout_secs, interval_secs) {
+    let already_held = state
+        .private_fds
+        .flock_locks
+        .iter()
+        .any(|e| e.dev == dev && e.ino == ino);
+    if !already_held {
+        match acquire_fd_lock(world, raw_fd, read_only, timeout_secs, interval_secs) {
             Ok(true) => {}
-            Ok(false) => return Ok(ExitStatus(2)),
+            Ok(false) => {
+                let _ = world.close_fd(raw_fd);
+                return Ok(ExitStatus(2));
+            }
             Err(err) => {
+                let _ = world.close_fd(raw_fd);
                 write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
                 return Ok(ExitStatus::FAILURE);
             }
         }
-    }
-
-    let raw_fd = file.as_raw_fd();
-    if let Ok(mut guard) = LOCKED_FILES.lock() {
-        guard.push(LockedFileEntry {
-            fd: raw_fd,
-            dev,
-            ino,
-            pid,
-            _file: file,
-        });
     }
     if let Some(ref var_name) = fd_var
         && is_valid_ident(var_name.as_bytes())
     {
         let sym = state.intern(var_name.as_bytes());
         let policy = state.policy.clone();
-        state.scopes.set_var(
+        if let Err(err) = state.scopes.set_var(
             sym,
-            Value::Scalar(SmallBytes::from(raw_fd.to_string())),
+            Value::Scalar(SmallBytes::from(raw_fd.as_raw().to_string())),
             AssignScope::Default,
             &policy,
-        )?;
+        ) {
+            let _ = world.close_fd(raw_fd);
+            return Err(err.into());
+        }
+        state.private_fds.flock_locks.push(FlockEntry {
+            dev,
+            ino,
+            private_handle: None,
+            user_fd: Some(raw_fd),
+        });
+    } else {
+        let handle = osh_vm::promote_private_fd(state, world, raw_fd, PrivateFdKind::FlockLock)?;
+        state.private_fds.flock_locks.push(FlockEntry {
+            dev,
+            ino,
+            private_handle: Some(handle),
+            user_fd: None,
+        });
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -667,6 +642,7 @@ pub(crate) fn builtin_zselect<W: OsWorld>(
         if let Some(n) = parse_int_arg(arg)
             && let Ok(fd_i32) = i32::try_from(n)
             && let Ok(fd) = Fd::new(fd_i32)
+            && osh_vm::check_user_fd(state, fd)
             && mode == b'r'
         {
             read_fds.push(fd);

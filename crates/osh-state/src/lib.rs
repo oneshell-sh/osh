@@ -64,7 +64,7 @@ mod tests_zsh;
 
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
-pub use private_fd::{PrivateFdHandle, PrivateFdKind, PrivateFdTable};
+pub use private_fd::{FlockEntry, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
     VarSlot,

@@ -89,6 +89,7 @@ pub struct MockWorld {
     fail_fstat: bool,
     fail_getcwd: bool,
     fail_next_file_close: Option<i32>,
+    max_fds: Option<u32>,
     unlinked_paths: BTreeSet<Vec<u8>>,
 }
 
@@ -179,13 +180,9 @@ impl MockWorld {
             fail_fstat: false,
             fail_getcwd: false,
             fail_next_file_close: None,
+            max_fds: None,
             unlinked_paths: BTreeSet::new(),
         }
-    }
-
-    /// Forces [`OsWorld::fstat_fd`] to return `EIO` when `fail` is `true` (for fault-injection tests).
-    pub fn set_fail_fstat(&mut self, fail: bool) {
-        self.fail_fstat = fail;
     }
 
     /// Replaces the buffered bytes available on virtual `STDIN` (FD 0).
@@ -215,15 +212,12 @@ impl MockWorld {
         }
     }
 
-    /// Returns whether `fd` is currently open with `FD_CLOEXEC`.
-    #[must_use]
-    pub fn is_fd_cloexec(&self, fd: Fd) -> Option<bool> {
-        self.fds.get(&fd).map(|s| s.cloexec)
-    }
-
     fn alloc_fd(&self, min_fd: u32) -> Result<Fd, SysError> {
         let mut candidate = min_fd;
         loop {
+            if self.max_fds.is_some_and(|lim| candidate >= lim) {
+                return Err(SysError::new(libc::EMFILE, "fd"));
+            }
             let raw = i32::try_from(candidate).map_err(|_| SysError::new(libc::EMFILE, "fd"))?;
             let fd = Fd::new(raw).map_err(|_| SysError::new(libc::EMFILE, "fd"))?;
             if !self.fds.contains_key(&fd) {
@@ -280,9 +274,10 @@ impl OsWorld for MockWorld {
             readers: 1,
             writers: 1,
         });
+        let rfd = self.alloc_fd(0)?;
+        let wfd = self.alloc_fd(rfd.as_u32() + 1)?;
         let read_desc = self.push_desc(MockDesc::PipeRead { pipe_id });
         let write_desc = self.push_desc(MockDesc::PipeWrite { pipe_id });
-        let rfd = self.alloc_fd(0)?;
         self.fds.insert(
             rfd,
             FdSlot {
@@ -290,7 +285,6 @@ impl OsWorld for MockWorld {
                 cloexec: true,
             },
         );
-        let wfd = self.alloc_fd(rfd.as_u32() + 1)?;
         self.fds.insert(
             wfd,
             FdSlot {
@@ -401,6 +395,13 @@ impl OsWorld for MockWorld {
         };
         slot.cloexec = cloexec;
         Ok(())
+    }
+
+    fn get_cloexec(&self, fd: Fd) -> Result<bool, SysError> {
+        self.fds
+            .get(&fd)
+            .map(|s| s.cloexec)
+            .ok_or_else(|| SysError::new(libc::EBADF, "fcntl(F_GETFD)"))
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
