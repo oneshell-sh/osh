@@ -149,9 +149,7 @@ impl<W: OsWorld> ShellSession<W> {
     /// Evaluates a `-c` command string by parsing all top-level units up front (matching Zsh `-c`).
     pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
         let prev_tail = self.vm.tail_exit_eligible;
-        self.vm.tail_exit_eligible = !self.state.interactive
-            && self.state.eval_context.is_empty()
-            && !source.trim_ascii().contains(&b'\n');
+        self.vm.tail_exit_eligible = !self.state.interactive && self.state.eval_context.is_empty();
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,

@@ -9,6 +9,7 @@ tests (including `P*`, `W*`, `X*`, `Y*`, `Z*`, stdin `<`, stateful `%prep`/`%tes
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
 import fnmatch
@@ -18,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,11 +87,12 @@ STANDARD_ZSH_MODULES: tuple[str, ...] = (
 )
 
 TEST_FAILED_RE = re.compile(r"^Test .+ failed: .*")
+TEST_FAILED_REASON_RE = re.compile(r"^Test .+ failed: (.+)$")
 TEST_XPASSED_RE = re.compile(r"^Test .+ was expected to fail, but passed\.$")
 WAS_TESTING_RE = re.compile(r"^Was testing: (.*)$")
-FILE_SKIPPED_RE = re.compile(r"^.+: skipped \((.*)\)$")
 CASE_SKIPPED_RE = re.compile(r"^Test case skipped: (.*)$")
-END_FAIL_RE = re.compile(r"^.+: test (?:failed|XPassed)\.$")
+
+POST_KILL_DRAIN_TIMEOUT_SEC = 2.0
 
 StatusKind = Literal["pass", "fail", "skip", "timeout"]
 
@@ -121,6 +124,21 @@ class FileResult:
     skip_reason: str = ""
     failures: list[FailureSnippet] = field(default_factory=list)
     stderr_tail: str = ""
+    completed: bool = False
+    harness_error: str = ""
+
+
+def failure_identity(snip: FailureSnippet) -> str:
+    """Returns a stable, path-independent identity string for a failure block."""
+    if snip.was_testing:
+        return snip.was_testing
+    m = TEST_FAILED_REASON_RE.match(snip.header)
+    if m:
+        reason = m.group(1).strip()
+        if reason == "non-zero status from preparation code:":
+            return "%prep: non-zero status from preparation code"
+        return reason
+    return snip.header
 
 
 @dataclass
@@ -369,24 +387,50 @@ def parse_ztst_output(
     timed_out: bool = False,
 ) -> FileResult:
     """Parses stdout/stderr and exit code from `Test/ztst.zsh` into a FileResult."""
+    escaped_name = re.escape(file_name)
+    starting_re = re.compile(rf"^(?:.+/)?{escaped_name}: starting\.$")
+    all_successful_re = re.compile(rf"^(?:.+/)?{escaped_name}: all tests successful\.$")
+    file_skipped_re = re.compile(rf"^(?:.+/)?{escaped_name}: skipped \((.*)\)$")
+    end_fail_re = re.compile(rf"^(?:.+/)?{escaped_name}: test (?:failed|XPassed)\.$")
+
     lines = stdout.splitlines()
     failures: list[FailureSnippet] = []
     skipped_cases = 0
     skip_reason = ""
+    saw_starting = False
+    saw_all_successful = False
+    saw_file_skipped = False
+    saw_empty_file_skip = False
+    unclosed_failure_blocks = 0
 
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
+        if starting_re.match(line):
+            saw_starting = True
+            i += 1
+            continue
+
+        if all_successful_re.match(line):
+            saw_all_successful = True
+            i += 1
+            continue
+
         m_case_skip = CASE_SKIPPED_RE.match(line)
         if m_case_skip:
             skipped_cases += 1
             i += 1
             continue
 
-        m_file_skip = FILE_SKIPPED_RE.match(line)
+        m_file_skip = file_skipped_re.match(line)
         if m_file_skip:
-            skip_reason = m_file_skip.group(1)
+            reason = m_file_skip.group(1).strip()
+            if reason:
+                saw_file_skipped = True
+                skip_reason = reason
+            else:
+                saw_empty_file_skip = True
             i += 1
             continue
 
@@ -394,6 +438,7 @@ def parse_ztst_output(
             header = line
             was_testing = ""
             body_lines: list[str] = []
+            block_closed = False
             i += 1
             while i < n:
                 cur = lines[i]
@@ -402,12 +447,15 @@ def parse_ztst_output(
                 m_was = WAS_TESTING_RE.match(cur)
                 if m_was and not was_testing:
                     was_testing = m_was.group(1)
-                if END_FAIL_RE.match(cur):
+                if end_fail_re.match(cur):
+                    block_closed = True
                     i += 1
                     break
                 if len(body_lines) < 12:
                     body_lines.append(cur)
                 i += 1
+            if not block_closed:
+                unclosed_failure_blocks += 1
             failures.append(
                 FailureSnippet(
                     header=header,
@@ -434,24 +482,86 @@ def parse_ztst_output(
             skip_reason=skip_reason,
             failures=failures,
             stderr_tail=stderr_tail,
+            completed=False,
+            harness_error="timed out",
         )
 
-    if failures:
+    excerpt = stderr_tail or "\n".join(lines[-10:]).strip()
+    completed = False
+    harness_error = ""
+
+    if exit_code < 0:
         status = "fail"
-    elif exit_code == 2:
-        status = "skip"
-    elif exit_code == 0:
-        status = "pass"
-    else:
-        status = "fail"
+        harness_error = f"terminated by signal {-exit_code} (rc={exit_code})"
         if not failures:
-            excerpt = stderr_tail or "\n".join(lines[-10:]).strip()
             failures.append(
                 FailureSnippet(
-                    header=f"ztst.zsh exited with status {exit_code} without a Test failure block",
+                    header=f"ztst.zsh {harness_error}",
                     excerpt=excerpt,
                 )
             )
+    elif unclosed_failure_blocks > 0:
+        status = "fail"
+        harness_error = (
+            f"{unclosed_failure_blocks} incomplete failure block(s) "
+            f"missing upstream completion marker (rc={exit_code})"
+        )
+    elif failures:
+        status = "fail"
+        if exit_code != 1:
+            harness_error = (
+                f"reported {len(failures)} failure(s) with unexpected exit code {exit_code}"
+            )
+        elif not saw_starting:
+            harness_error = "failure reported without upstream starting marker"
+        else:
+            completed = True
+    elif saw_file_skipped:
+        if exit_code in (0, 2) and saw_starting:
+            status = "skip"
+            completed = True
+        else:
+            status = "fail"
+            if not saw_starting:
+                harness_error = "skipped marker emitted without upstream starting marker"
+            else:
+                harness_error = f"skipped marker emitted with unexpected exit code {exit_code}"
+            failures.append(
+                FailureSnippet(
+                    header=f"ztst.zsh harness error: {harness_error}",
+                    excerpt=excerpt,
+                )
+            )
+    elif exit_code == 0:
+        if saw_all_successful and saw_starting:
+            status = "pass"
+            completed = True
+        else:
+            status = "fail"
+            if not saw_all_successful:
+                harness_error = "exited 0 without upstream completion marker"
+            else:
+                harness_error = "exited 0 without upstream starting marker"
+            failures.append(
+                FailureSnippet(
+                    header=f"ztst.zsh harness error: {harness_error}",
+                    excerpt=excerpt,
+                )
+            )
+    else:
+        status = "fail"
+        if saw_empty_file_skip:
+            harness_error = f"exited {exit_code} with empty upstream skipped () reason"
+        elif exit_code == 2:
+            harness_error = "exited 2 without upstream skipped (...) marker"
+        else:
+            harness_error = f"exited {exit_code} without recognized upstream failure block"
+        failures.append(
+            FailureSnippet(
+                header=f"ztst.zsh harness error: {harness_error}",
+                excerpt=excerpt,
+            )
+        )
 
     failed_cases = len(failures) if status == "fail" else 0
     return FileResult(
@@ -464,7 +574,133 @@ def parse_ztst_output(
         skip_reason=skip_reason,
         failures=failures,
         stderr_tail=stderr_tail if status != "pass" else "",
+        completed=completed,
+        harness_error=harness_error,
     )
+
+
+def _find_scoped_descendants(root_pid: int, temp_root: Path) -> set[int]:
+    """Best-effort Linux /proc scan for descendants of `root_pid` or processes scoped to `temp_root`."""
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return set()
+
+    self_pid = os.getpid()
+    ppid_map: dict[int, int] = {}
+    env_marker = f"TMPPREFIX={temp_root / 'tmp' / 'zsh'}".encode("utf-8", errors="surrogateescape")
+    root_prefix = str(temp_root)
+    scoped: set[int] = set()
+
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    ppid_map[pid] = int(fields[1])
+        except OSError:
+            continue
+
+        try:
+            raw_env = (entry / "environ").read_bytes()
+            if env_marker in raw_env.split(b"\x00"):
+                scoped.add(pid)
+                continue
+        except OSError:
+            pass
+        try:
+            cwd = os.readlink(entry / "cwd")
+            if cwd == root_prefix or cwd.startswith(root_prefix + os.sep):
+                scoped.add(pid)
+        except OSError:
+            pass
+
+    ancestors: set[int] = {self_pid}
+    cur = ppid_map.get(self_pid)
+    while cur and cur > 1 and cur not in ancestors:
+        ancestors.add(cur)
+        cur = ppid_map.get(cur)
+
+    children: dict[int, list[int]] = {}
+    for pid, ppid in ppid_map.items():
+        children.setdefault(ppid, []).append(pid)
+
+    stack = [root_pid]
+    seen = {root_pid}
+    while stack:
+        node = stack.pop()
+        for child in children.get(node, ()):
+            if child not in seen and child not in ancestors:
+                seen.add(child)
+                scoped.add(child)
+                stack.append(child)
+
+    scoped.difference_update(ancestors)
+    scoped.discard(root_pid)
+    return scoped
+
+
+def _coerce_bytes(chunk: bytes | str | None) -> bytes:
+    if chunk is None:
+        return b""
+    if isinstance(chunk, bytes):
+        return chunk
+    return chunk.encode("utf-8", errors="replace")
+
+
+def _terminate_and_drain_timed_out_proc(
+    proc: subprocess.Popen[bytes],
+    temp_root: Path,
+    first_exc: subprocess.TimeoutExpired,
+    drain_timeout: float = POST_KILL_DRAIN_TIMEOUT_SEC,
+) -> tuple[bytes, bytes]:
+    """Kills a timed-out test process group + scoped descendants and drains output with a hard bound."""
+    descendants = _find_scoped_descendants(proc.pid, temp_root)
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    for pid in descendants:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    try:
+        return proc.communicate(timeout=drain_timeout)
+    except subprocess.TimeoutExpired as drain_exc:
+        raw_out = _coerce_bytes(drain_exc.output) or _coerce_bytes(first_exc.output)
+        raw_err = _coerce_bytes(drain_exc.stderr) or _coerce_bytes(first_exc.stderr)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.wait(timeout=drain_timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        return raw_out, raw_err
 
 
 def run_single_file(
@@ -512,18 +748,17 @@ def run_single_file(
         )
         try:
             raw_out, raw_err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raw_out, raw_err = proc.communicate()
+        except subprocess.TimeoutExpired as exc:
+            raw_out, raw_err = _terminate_and_drain_timed_out_proc(
+                proc, temp_root, exc, drain_timeout=POST_KILL_DRAIN_TIMEOUT_SEC
+            )
             duration = time.monotonic() - start
             stdout = raw_out.decode("utf-8", errors="replace")
             stderr = raw_err.decode("utf-8", errors="replace")
             parsed = parse_ztst_output(
                 ztst_file.name, -9, stdout, stderr, duration, timed_out=True
             )
+            parsed.harness_error = f"timed out after {timeout:.1f}s"
             parsed.failures.append(
                 FailureSnippet(
                     header=f"Timed out after {timeout:.1f}s",
@@ -609,7 +844,11 @@ def print_report(report: SuiteReport, label: str, show_failures: int) -> None:
         if res.status == "skip" and res.skip_reason:
             extra = f" ({res.skip_reason})"
         elif res.status == "fail":
-            extra = f" ({res.failed_cases} failed case{'s' if res.failed_cases != 1 else ''}, rc={res.exit_code})"
+            err_suffix = f", harness_error={res.harness_error}" if res.harness_error else ""
+            extra = (
+                f" ({res.failed_cases} failed case{'s' if res.failed_cases != 1 else ''}, "
+                f"rc={res.exit_code}{err_suffix})"
+            )
         elif res.status == "timeout":
             extra = f" (timeout, {res.failed_cases} failed cases before kill)"
         elif res.skipped_cases:
@@ -725,7 +964,43 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="Optional pinned upstream baseline JSON enforcing required_pass / xpass_only / allowed_skip / known_gaps.",
     )
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="Run negative-control self-checks verifying harness error, gap identity, skip ceiling, and bounded timeout handling.",
+    )
     return parser.parse_args(argv)
+
+
+def _check_expected_failures(
+    section: str,
+    fname: str,
+    res: FileResult,
+    expected_raw: object,
+    *,
+    require_non_empty: bool,
+) -> list[str]:
+    errs: list[str] = []
+    if require_non_empty and (not isinstance(expected_raw, list) or not expected_raw):
+        errs.append(f"{section} {fname}: baseline missing non-empty expected_failures list")
+        return errs
+    if not isinstance(expected_raw, list):
+        return errs
+
+    expected_counts = Counter(str(item) for item in expected_raw)
+    actual_counts = Counter(failure_identity(snip) for snip in res.failures)
+    for ident, count in sorted(actual_counts.items()):
+        if ident not in expected_counts:
+            errs.append(
+                f"{section} {fname}: unexpected failure identity {ident!r} "
+                f"(not in pinned expected_failures)"
+            )
+        elif count > expected_counts[ident]:
+            errs.append(
+                f"{section} {fname}: failure identity {ident!r} occurred {count} times "
+                f"(expected at most {expected_counts[ident]})"
+            )
+    return errs
 
 
 def evaluate_baseline(report: SuiteReport, baseline_path: Path) -> list[str]:
@@ -742,19 +1017,38 @@ def evaluate_baseline(report: SuiteReport, baseline_path: Path) -> list[str]:
     xpass_only: dict[str, dict[str, object]] = dict(data.get("xpass_only", {}))
     allowed_skip: dict[str, str] = dict(data.get("allowed_skip", {}))
     known_gaps: dict[str, dict[str, object]] = dict(data.get("known_gaps", {}))
+    max_skipped_cases_map: dict[str, int] = {
+        str(k): int(v) for k, v in dict(data.get("max_skipped_cases", {})).items()
+    }
 
+    # Global fail-closed invariants: timeouts, signal exits, and harness errors
+    # ALWAYS fail evaluation regardless of known_gaps / xpass_only / allowed_skip.
     for r in report.results:
         if r.status == "timeout":
             errors.append(f"{r.file}: timed out")
+        if r.exit_code is not None and r.exit_code < 0:
+            errors.append(f"{r.file}: abnormal signal exit rc={r.exit_code}")
+        if r.harness_error and r.status != "timeout":
+            errors.append(f"{r.file}: harness error: {r.harness_error}")
 
     for fname in required_pass:
         res = by_file.get(fname)
         if res is None:
             errors.append(f"required_pass {fname}: missing from run")
-        elif res.status != "pass":
+            continue
+        if res.status != "pass":
             errors.append(
                 f"required_pass {fname}: expected pass, got {res.status} "
                 f"(failed_cases={res.failed_cases}, rc={res.exit_code})"
+            )
+            continue
+        if not res.completed:
+            errors.append(f"required_pass {fname}: missing upstream completion marker")
+        max_skip = max_skipped_cases_map.get(fname, 0)
+        if res.skipped_cases > max_skip:
+            errors.append(
+                f"required_pass {fname}: skipped_cases={res.skipped_cases} "
+                f"exceeds max_skipped_cases={max_skip}"
             )
 
     for fname, spec in xpass_only.items():
@@ -762,32 +1056,69 @@ def evaluate_baseline(report: SuiteReport, baseline_path: Path) -> list[str]:
         if res is None:
             errors.append(f"xpass_only {fname}: missing from run")
             continue
+        max_skip = int(spec.get("max_skipped_cases", max_skipped_cases_map.get(fname, 0)))
+        if res.skipped_cases > max_skip:
+            errors.append(
+                f"xpass_only {fname}: skipped_cases={res.skipped_cases} "
+                f"exceeds max_skipped_cases={max_skip}"
+            )
         if res.status == "pass":
+            if not res.completed:
+                errors.append(f"xpass_only {fname}: missing upstream completion marker")
             continue
         if res.status != "fail":
             errors.append(f"xpass_only {fname}: unexpected status {res.status}")
+            continue
+        if not res.completed:
+            errors.append(
+                f"xpass_only {fname}: did not complete cleanly (completed=False, rc={res.exit_code})"
+            )
+            continue
+        if res.harness_error or (res.exit_code is not None and res.exit_code < 0):
             continue
         max_xpass = int(spec.get("max_xpass", 0))
         non_xpass = [f for f in res.failures if not TEST_XPASSED_RE.match(f.header)]
         if non_xpass:
             errors.append(
                 f"xpass_only {fname}: {len(non_xpass)} real failure(s): "
-                f"{non_xpass[0].was_testing or non_xpass[0].header}"
+                f"{failure_identity(non_xpass[0])}"
             )
         if res.failed_cases > max_xpass or len(res.failures) != res.failed_cases:
             errors.append(
                 f"xpass_only {fname}: failed_cases={res.failed_cases} "
                 f"(blocks={len(res.failures)}) exceeds max_xpass={max_xpass}"
             )
+        if "expected_failures" in spec:
+            errors.extend(
+                _check_expected_failures(
+                    "xpass_only",
+                    fname,
+                    res,
+                    spec.get("expected_failures"),
+                    require_non_empty=max_xpass > 0,
+                )
+            )
 
     for fname in allowed_skip:
         res = by_file.get(fname)
         if res is None:
             errors.append(f"allowed_skip {fname}: missing from run")
-        elif res.status not in ("skip", "pass"):
+            continue
+        if res.status not in ("skip", "pass"):
             errors.append(
                 f"allowed_skip {fname}: expected skip/pass, got {res.status} "
-                f"(failed_cases={res.failed_cases})"
+                f"(failed_cases={res.failed_cases}, rc={res.exit_code})"
+            )
+            continue
+        if not res.completed:
+            errors.append(f"allowed_skip {fname}: missing upstream completion marker")
+        if res.status == "skip" and not res.skip_reason.strip():
+            errors.append(f"allowed_skip {fname}: empty skip reason")
+        max_skip = max_skipped_cases_map.get(fname, 0)
+        if res.skipped_cases > max_skip:
+            errors.append(
+                f"allowed_skip {fname}: skipped_cases={res.skipped_cases} "
+                f"exceeds max_skipped_cases={max_skip}"
             )
 
     for fname, spec in known_gaps.items():
@@ -795,27 +1126,458 @@ def evaluate_baseline(report: SuiteReport, baseline_path: Path) -> list[str]:
         if res is None:
             errors.append(f"known_gaps {fname}: missing from run")
             continue
+        max_skip = int(spec.get("max_skipped_cases", max_skipped_cases_map.get(fname, 0)))
+        if res.skipped_cases > max_skip:
+            errors.append(
+                f"known_gaps {fname}: skipped_cases={res.skipped_cases} "
+                f"exceeds max_skipped_cases={max_skip}"
+            )
         if res.status == "pass":
+            if not res.completed:
+                errors.append(f"known_gaps {fname}: missing upstream completion marker")
             continue
         if res.status != "fail":
             errors.append(f"known_gaps {fname}: unexpected status {res.status}")
             continue
-        max_fails = int(spec.get("max_failed_cases", 0))
-        if res.failed_cases > max_fails:
+        if not res.completed:
             errors.append(
-                f"known_gaps {fname}: regressed failed_cases={res.failed_cases} > max={max_fails}"
+                f"known_gaps {fname}: did not complete cleanly (completed=False, rc={res.exit_code})"
             )
+            continue
+        if res.harness_error or (res.exit_code is not None and res.exit_code < 0):
+            continue
+        max_fails = int(spec.get("max_failed_cases", 0))
+        if res.failed_cases > max_fails or len(res.failures) != res.failed_cases:
+            errors.append(
+                f"known_gaps {fname}: regressed failed_cases={res.failed_cases} "
+                f"(blocks={len(res.failures)}) > max={max_fails}"
+            )
+        errors.extend(
+            _check_expected_failures(
+                "known_gaps",
+                fname,
+                res,
+                spec.get("expected_failures"),
+                require_non_empty=max_fails > 0,
+            )
+        )
 
     accounted = set(required_pass) | set(xpass_only) | set(allowed_skip) | set(known_gaps)
     for fname, res in sorted(by_file.items()):
-        if fname not in accounted and res.status != "pass":
-            errors.append(f"untracked {fname}: status={res.status} failed_cases={res.failed_cases}")
+        if fname not in accounted:
+            if res.status != "pass":
+                errors.append(
+                    f"untracked {fname}: status={res.status} failed_cases={res.failed_cases}"
+                )
+            elif not res.completed:
+                errors.append(f"untracked {fname}: missing upstream completion marker")
+            else:
+                max_skip = max_skipped_cases_map.get(fname, 0)
+                if res.skipped_cases > max_skip:
+                    errors.append(
+                        f"untracked {fname}: skipped_cases={res.skipped_cases} "
+                        f"exceeds max_skipped_cases={max_skip}"
+                    )
 
     return errors
 
 
+def _write_executable(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def _make_stub_probe(script_path: Path) -> ShellProbe:
+    return ShellProbe(
+        shell_path=script_path.resolve(),
+        module_dir=None,
+        loaded_modules=("zsh/main",),
+        dynamic_modules=(),
+        module_deps={},
+    )
+
+
+def _make_single_report(res: FileResult, shell_name: str, ztst_root: Path) -> SuiteReport:
+    return SuiteReport(
+        shell=shell_name,
+        ztst_root=str(ztst_root),
+        glob=res.file,
+        continue_on_fail=True,
+        total=1,
+        passed=1 if res.status == "pass" else 0,
+        failed=1 if res.status == "fail" else 0,
+        skipped=1 if res.status == "skip" else 0,
+        timed_out=1 if res.status == "timeout" else 0,
+        total_failed_cases=res.failed_cases,
+        duration_sec=res.duration_sec,
+        results=[res],
+    )
+
+
+def run_self_check() -> int:
+    """Runs 6 negative-control checks (plus positive controls) proving harness & baseline integrity."""
+    with tempfile.TemporaryDirectory(prefix="upstream-ztst-selfcheck-") as tmpdir:
+        tmp = Path(tmpdir)
+        fake_root = tmp / "fake_ztst"
+        fake_test = fake_root / "Test"
+        fake_test.mkdir(parents=True, exist_ok=True)
+        (fake_test / "ztst.zsh").write_text("# stub ztst.zsh\n", encoding="utf-8")
+        for name in (
+            "S01empty.ztst",
+            "S02skip.ztst",
+            "S03crash.ztst",
+            "S04gap.ztst",
+            "S05pass.ztst",
+            "S06timeout.ztst",
+        ):
+            (fake_test / name).write_text("%test\n  true\n0:stub\n", encoding="utf-8")
+
+        def eval_with(res: FileResult, baseline_obj: dict[str, object]) -> list[str]:
+            bpath = tmp / f"baseline-{res.file}.json"
+            bpath.write_text(json.dumps(baseline_obj), encoding="utf-8")
+            return evaluate_baseline(_make_single_report(res, "stub", fake_root), bpath)
+
+        # (1) Empty stdout with rc=0 must NOT be classified as pass.
+        stub_empty = _write_executable(tmp / "stub_empty_rc0.sh", "#!/bin/sh\nexit 0\n")
+        res_empty = run_single_file(
+            fake_test / "S01empty.ztst", fake_root, _make_stub_probe(stub_empty), 5.0, True
+        )
+        if res_empty.status == "pass" or res_empty.completed or not res_empty.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(1a): empty rc=0 was not rejected as harness_error: {res_empty}",
+                file=sys.stderr,
+            )
+            return 2
+        viol_empty = eval_with(res_empty, {"min_total_files": 1, "required_pass": ["S01empty.ztst"]})
+        if not viol_empty:
+            print("UPSTREAM_SELF_CHECK_FAIL(1b): evaluate_baseline accepted empty rc=0", file=sys.stderr)
+            return 2
+
+        # Also reject rc=0 with completion marker but missing starting marker.
+        stub_no_start = _write_executable(
+            tmp / "stub_no_start.sh",
+            "#!/bin/sh\nprintf 'S01empty.ztst: all tests successful.\\n'\nexit 0\n",
+        )
+        res_no_start = run_single_file(
+            fake_test / "S01empty.ztst", fake_root, _make_stub_probe(stub_no_start), 5.0, True
+        )
+        if res_no_start.status == "pass" or res_no_start.completed or not res_no_start.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(1c): rc=0 without starting marker was not rejected: {res_no_start}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (2) Bare rc=2 without `: skipped (...)` marker must NOT be classified as skip.
+        stub_bare_rc2 = _write_executable(tmp / "stub_bare_rc2.sh", "#!/bin/sh\nexit 2\n")
+        res_bare_rc2 = run_single_file(
+            fake_test / "S02skip.ztst", fake_root, _make_stub_probe(stub_bare_rc2), 5.0, True
+        )
+        if res_bare_rc2.status == "skip" or res_bare_rc2.completed or not res_bare_rc2.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(2a): bare rc=2 was not rejected as harness_error: {res_bare_rc2}",
+                file=sys.stderr,
+            )
+            return 2
+        viol_bare_rc2 = eval_with(
+            res_bare_rc2, {"min_total_files": 1, "allowed_skip": {"S02skip.ztst": "stub"}}
+        )
+        if not viol_bare_rc2:
+            print("UPSTREAM_SELF_CHECK_FAIL(2b): evaluate_baseline accepted bare rc=2", file=sys.stderr)
+            return 2
+
+        # Also reject rc=2 with empty `: skipped (   )` reason, and accept valid skip with reason.
+        stub_empty_reason = _write_executable(
+            tmp / "stub_empty_skip_reason.sh",
+            "#!/bin/sh\nprintf 'S02skip.ztst: starting.\\nS02skip.ztst: skipped (   )\\n'\nexit 2\n",
+        )
+        res_empty_reason = run_single_file(
+            fake_test / "S02skip.ztst", fake_root, _make_stub_probe(stub_empty_reason), 5.0, True
+        )
+        if res_empty_reason.status == "skip" or not res_empty_reason.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(2c): empty skip reason was not rejected: {res_empty_reason}",
+                file=sys.stderr,
+            )
+            return 2
+
+        stub_good_skip = _write_executable(
+            tmp / "stub_good_skip.sh",
+            "#!/bin/sh\nprintf 'S02skip.ztst: starting.\\nS02skip.ztst: skipped (requires root)\\n'\nexit 2\n",
+        )
+        res_good_skip = run_single_file(
+            fake_test / "S02skip.ztst", fake_root, _make_stub_probe(stub_good_skip), 5.0, True
+        )
+        viol_good_skip = eval_with(
+            res_good_skip, {"min_total_files": 1, "allowed_skip": {"S02skip.ztst": "requires root"}}
+        )
+        if res_good_skip.status != "skip" or not res_good_skip.completed or viol_good_skip:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(2d): valid skip rejected: res={res_good_skip} viol={viol_good_skip}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (3) Signal crash (rc=-11 / SIGSEGV) on a known_gaps file must be rejected by evaluate_baseline.
+        stub_segv = _write_executable(
+            tmp / "stub_sigsegv.py",
+            f"#!{sys.executable}\n"
+            "import os, signal, sys\n"
+            "sys.stdout.write('S03crash.ztst: starting.\\n')\n"
+            "sys.stdout.write('Test S03crash.ztst failed: output differs from expected as shown above for:\\n')\n"
+            "sys.stdout.write('  echo fail\\n')\n"
+            "sys.stdout.write('Was testing: Known gap A\\n')\n"
+            "sys.stdout.write('S03crash.ztst: test failed.\\n')\n"
+            "sys.stdout.flush()\n"
+            "os.kill(os.getpid(), signal.SIGSEGV)\n",
+        )
+        res_segv = run_single_file(
+            fake_test / "S03crash.ztst", fake_root, _make_stub_probe(stub_segv), 5.0, True
+        )
+        if res_segv.exit_code != -signal.SIGSEGV or res_segv.completed or not res_segv.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(3a): SIGSEGV not flagged as signal harness_error: {res_segv}",
+                file=sys.stderr,
+            )
+            return 2
+        viol_segv = eval_with(
+            res_segv,
+            {
+                "min_total_files": 1,
+                "known_gaps": {
+                    "S03crash.ztst": {
+                        "max_failed_cases": 1,
+                        "expected_failures": ["Known gap A"],
+                        "reason": "stub",
+                    }
+                },
+            },
+        )
+        if not viol_segv or not any("signal" in v for v in viol_segv):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(3b): evaluate_baseline failed to reject SIGSEGV on known_gap: {viol_segv}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (4) Swapped failure identity on a known_gaps file (same count 1 <= max_failed_cases,
+        # different Was testing) must be rejected; exact pinned identity must pass.
+        stub_swapped = _write_executable(
+            tmp / "stub_swapped_gap.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "S04gap.ztst: starting.\n"
+            "Test S04gap.ztst failed: output differs from expected as shown above for:\n"
+            "  echo regression\n"
+            "Was testing: Unexpected new regression B\n"
+            "S04gap.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_swapped = run_single_file(
+            fake_test / "S04gap.ztst", fake_root, _make_stub_probe(stub_swapped), 5.0, True
+        )
+        gap_baseline = {
+            "min_total_files": 1,
+            "known_gaps": {
+                "S04gap.ztst": {
+                    "max_failed_cases": 1,
+                    "expected_failures": ["Known gap A"],
+                    "reason": "stub",
+                }
+            },
+        }
+        viol_swapped = eval_with(res_swapped, gap_baseline)
+        if (
+            res_swapped.failed_cases != 1
+            or not res_swapped.completed
+            or not viol_swapped
+            or not any("unexpected failure identity" in v for v in viol_swapped)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(4a): swapped gap identity not rejected: res={res_swapped} viol={viol_swapped}",
+                file=sys.stderr,
+            )
+            return 2
+
+        stub_pinned = _write_executable(
+            tmp / "stub_pinned_gap.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "S04gap.ztst: starting.\n"
+            "Test S04gap.ztst failed: output differs from expected as shown above for:\n"
+            "  echo known\n"
+            "Was testing: Known gap A\n"
+            "S04gap.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_pinned = run_single_file(
+            fake_test / "S04gap.ztst", fake_root, _make_stub_probe(stub_pinned), 5.0, True
+        )
+        viol_pinned = eval_with(res_pinned, gap_baseline)
+        if not res_pinned.completed or viol_pinned:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(4b): pinned known_gap rejected: res={res_pinned} viol={viol_pinned}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (5) Unexpected case-skip spike (`Test case skipped: ...`) on a required_pass file
+        # must be rejected; explicitly budgeted skip count must pass.
+        stub_skip_spike = _write_executable(
+            tmp / "stub_skip_spike.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "S05pass.ztst: starting.\n"
+            "Test case skipped: unexpected skip spike\n"
+            "S05pass.ztst: all tests successful.\n"
+            "EOF\n"
+            "exit 0\n",
+        )
+        res_skip_spike = run_single_file(
+            fake_test / "S05pass.ztst", fake_root, _make_stub_probe(stub_skip_spike), 5.0, True
+        )
+        viol_spike = eval_with(
+            res_skip_spike, {"min_total_files": 1, "required_pass": ["S05pass.ztst"]}
+        )
+        if (
+            res_skip_spike.status != "pass"
+            or res_skip_spike.skipped_cases != 1
+            or not viol_spike
+            or not any("max_skipped_cases=0" in v for v in viol_spike)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(5a): skip spike not rejected: res={res_skip_spike} viol={viol_spike}",
+                file=sys.stderr,
+            )
+            return 2
+
+        viol_budgeted = eval_with(
+            res_skip_spike,
+            {
+                "min_total_files": 1,
+                "required_pass": ["S05pass.ztst"],
+                "max_skipped_cases": {"S05pass.ztst": 1},
+            },
+        )
+        if viol_budgeted:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(5b): budgeted skip rejected: viol={viol_budgeted}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (6) Timeout with a surviving detached descendant in a NEW process group (os.setsid)
+        # holding stdout/stderr open for 30s must return status=="timeout" within <4s.
+        pidfile = tmp / "detached_sleeper.pid"
+        sleeper_code = (
+            "import os, time\n"
+            f"with open({str(pidfile)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            "    f.flush()\n"
+            "time.sleep(30)\n"
+        )
+        stub_timeout = _write_executable(
+            tmp / "stub_detached_timeout.py",
+            f"#!{sys.executable}\n"
+            "import os, subprocess, sys, time\n"
+            "sys.stdout.write('S06timeout.ztst: starting.\\n')\n"
+            "sys.stdout.flush()\n"
+            "if os.fork() == 0:\n"
+            "    os.setsid()\n"
+            "    subprocess.Popen(\n"
+            f"        [{sys.executable!r}, '-c', {sleeper_code!r}],\n"
+            "        cwd='/',\n"
+            "        env={},\n"
+            "        stdin=subprocess.DEVNULL,\n"
+            "        start_new_session=True,\n"
+            "        close_fds=False,\n"
+            "    )\n"
+            "    os._exit(0)\n"
+            "time.sleep(30)\n",
+        )
+        sleeper_pid: int | None = None
+        try:
+            t0 = time.monotonic()
+            res_timeout = run_single_file(
+                fake_test / "S06timeout.ztst",
+                fake_root,
+                _make_stub_probe(stub_timeout),
+                0.4,
+                True,
+            )
+            elapsed = time.monotonic() - t0
+            if pidfile.is_file():
+                pid_text = pidfile.read_text(encoding="utf-8").strip()
+                if pid_text.isdigit():
+                    sleeper_pid = int(pid_text)
+        finally:
+            if sleeper_pid is None and pidfile.is_file():
+                pid_text = pidfile.read_text(encoding="utf-8").strip()
+                if pid_text.isdigit():
+                    sleeper_pid = int(pid_text)
+            if sleeper_pid is not None and sleeper_pid > 1 and sleeper_pid != os.getpid():
+                try:
+                    os.kill(sleeper_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and Path(f"/proc/{sleeper_pid}").exists():
+                    time.sleep(0.02)
+
+        if sleeper_pid is None:
+            print(
+                "UPSTREAM_SELF_CHECK_FAIL(6a): detached sleeper did not record its PID",
+                file=sys.stderr,
+            )
+            return 2
+        if res_timeout.status != "timeout" or res_timeout.completed or not res_timeout.harness_error:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(6b): detached timeout misclassified: {res_timeout}",
+                file=sys.stderr,
+            )
+            return 2
+        if elapsed >= 4.0:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(6c): detached timeout hung for {elapsed:.2f}s (>= 4.0s)",
+                file=sys.stderr,
+            )
+            return 2
+        viol_timeout = eval_with(
+            res_timeout,
+            {
+                "min_total_files": 1,
+                "known_gaps": {
+                    "S06timeout.ztst": {
+                        "max_failed_cases": 5,
+                        "expected_failures": ["Timed out after 0.4s"],
+                        "reason": "stub",
+                    }
+                },
+            },
+        )
+        if not viol_timeout or not any("timed out" in v for v in viol_timeout):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(6d): evaluate_baseline failed to reject timeout on known_gap: {viol_timeout}",
+                file=sys.stderr,
+            )
+            return 2
+
+    print(
+        "UPSTREAM_SELF_CHECK_OK: caught empty rc=0, bare rc=2, signal crash on known_gap, "
+        "swapped gap identity, required_pass skip spike, and detached-descendant bounded timeout "
+        f"({elapsed:.2f}s < 4.0s)"
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+
+    if args.self_check:
+        return run_self_check()
 
     osh_path = args.osh if args.osh is not None else find_default_osh()
     if osh_path is None or not osh_path.is_file() or not os.access(osh_path, os.X_OK):

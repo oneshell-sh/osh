@@ -400,16 +400,8 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
             }
         }
     }
-    if let Some(prev_optind) = frame.saved_optind
-        && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
-    {
-        if let Some(val) = prev_optind {
-            let _ = state
-                .scopes
-                .set_var(optind_sym, val, AssignScope::Default, &state.policy);
-        } else {
-            let _ = state.scopes.unset_var(optind_sym, state.policy.scope_mode);
-        }
+    if let Some(prev_getopts) = frame.saved_optind {
+        restore_zsh_getopts(state, prev_getopts);
     }
     if let Some(saved_sticky) = frame.saved_sticky {
         crate::vm::sticky::leave_sticky_emulation(state, *saved_sticky);
@@ -568,6 +560,81 @@ fn unwind_frame_to_depths<W: OsWorld>(
     Ok(())
 }
 
+pub(crate) fn save_zsh_getopts_for_call(
+    vm: &mut crate::vm::ShellVm,
+    state: &mut ShellState,
+    dialect: osh_core::DialectId,
+) -> Option<(Option<Value>, Option<Value>)> {
+    if dialect != osh_core::DialectId::Zsh {
+        return None;
+    }
+    let mode = state.policy.scope_mode;
+    let saved_optind = vm.lookup_optind_sym(&state.interner).and_then(|sym| {
+        let prev = state.scopes.get(sym, mode).and_then(|s| s.value.clone())?;
+        let _ = state
+            .scopes
+            .set_var(sym, Value::Integer(1), AssignScope::Default, &state.policy);
+        Some(prev)
+    });
+    let saved_off = vm.lookup_getopts_off_sym(&state.interner).and_then(|sym| {
+        let prev = state.scopes.get(sym, mode).and_then(|s| s.value.clone())?;
+        let _ = state.scopes.unset_var(sym, mode);
+        Some(prev)
+    });
+    Some((saved_optind, saved_off))
+}
+
+fn restore_zsh_getopts(
+    state: &mut ShellState,
+    (prev_optind, prev_off): (Option<Value>, Option<Value>),
+) {
+    let mode = state.policy.scope_mode;
+    if let Some(sym) = state.interner.lookup(b"OPTIND") {
+        let _ = match prev_optind {
+            Some(v) => state
+                .scopes
+                .set_var(sym, v, AssignScope::Default, &state.policy),
+            None => state.scopes.unset_var(sym, mode).map(|_| ()),
+        };
+    }
+    if let Some(sym) = state.interner.lookup(b"__osh_getopts_off") {
+        if let Some(v) = prev_off {
+            let _ = state
+                .scopes
+                .set_var(sym, v, AssignScope::Global, &state.policy);
+            if let Some(fi) = state.scopes.frames.first_mut()
+                && let Some(si) = fi.find_slot(sym)
+                && let osh_state::ScopeCell::Slot(ref mut slot) = fi.slots[si]
+            {
+                slot.flags |= osh_state::VarFlags::HIDE;
+            }
+        } else {
+            let _ = state.scopes.unset_var(sym, mode);
+        }
+    }
+}
+
+pub(crate) fn anchor_temp_cleanup_path(
+    cwd: Option<&osh_core::NulFreeBytes>,
+    path: &osh_core::NulFreeBytes,
+) -> osh_core::NulFreeBytes {
+    let mut raw = path.as_bytes();
+    let Some(cwd) = cwd.filter(|_| !raw.starts_with(b"/")) else {
+        return path.clone();
+    };
+    while let Some(rest) = raw.strip_prefix(b"./") {
+        raw = rest;
+    }
+    let cwd_b = cwd.as_bytes();
+    let mut joined = Vec::with_capacity(cwd_b.len() + 1 + raw.len());
+    joined.extend_from_slice(cwd_b);
+    if !cwd_b.ends_with(b"/") {
+        joined.push(b'/');
+    }
+    joined.extend_from_slice(raw);
+    osh_core::NulFreeBytes::new(joined).unwrap_or_else(|_| path.clone())
+}
+
 pub(crate) fn cleanup_temp_files(temps: Vec<osh_core::NulFreeBytes>) {
     for path in temps {
         #[cfg(unix)]
@@ -620,7 +687,14 @@ pub(super) fn is_tail_exit_op(
         })
 }
 
-/// Extracts and strips `ARGV0=` and optionally decrements `SHLVL=` for spawned external children.
+/// Returns `true` when `ARGV0=` is active (Zsh dialect only) and present in `envp`.
+pub(crate) fn needs_zsh_argv0_strip(state: &ShellState, envp: &[osh_core::NulFreeBytes]) -> bool {
+    state.policy.dialect == osh_core::DialectId::Zsh
+        && state.interner.lookup(b"ARGV0").is_some()
+        && envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0="))
+}
+
+/// Extracts and strips `ARGV0=` (Zsh only) and optionally decrements `SHLVL=` for spawned children.
 /// Returns `(argv0_override, optional_modified_envp)` without allocating on the common path.
 pub(crate) fn prepare_child_env_and_argv0(
     state: &ShellState,
@@ -630,26 +704,30 @@ pub(crate) fn prepare_child_env_and_argv0(
     Option<osh_core::SmallBytes>,
     Option<Vec<osh_core::NulFreeBytes>>,
 ) {
-    let has_argv0 = state.interner.lookup(b"ARGV0").is_some()
-        && envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0="));
+    let has_argv0 = needs_zsh_argv0_strip(state, envp);
     if !has_argv0 && !decrement_shlvl {
         return (None, None);
     }
     let mut owned = envp.to_vec();
-    let argv0 = adjust_owned_child_env(&mut owned, decrement_shlvl);
+    let argv0 = adjust_owned_child_env(state, &mut owned, decrement_shlvl);
     (argv0, Some(owned))
 }
 
-/// Strips `ARGV0=` (returning its value) and optionally decrements `SHLVL=` in-place on `envp`.
+/// Strips `ARGV0=` (Zsh only, returning its value) and optionally decrements `SHLVL=` in-place.
 pub(crate) fn adjust_owned_child_env(
+    state: &ShellState,
     envp: &mut Vec<osh_core::NulFreeBytes>,
     decrement_shlvl: bool,
 ) -> Option<osh_core::SmallBytes> {
+    let strip_argv0 = state.policy.dialect == osh_core::DialectId::Zsh;
+    if !strip_argv0 && !decrement_shlvl {
+        return None;
+    }
     let mut argv0 = None;
     let mut i = 0usize;
     while i < envp.len() {
         let b = envp[i].as_bytes();
-        if let Some(val) = b.strip_prefix(b"ARGV0=") {
+        if strip_argv0 && let Some(val) = b.strip_prefix(b"ARGV0=") {
             argv0 = Some(osh_core::SmallBytes::from_slice(val));
             envp.remove(i);
             continue;

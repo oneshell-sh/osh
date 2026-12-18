@@ -1,0 +1,325 @@
+//! End-to-end regressions for Codex Wave 20-1 architectural fixes:
+//! - High #1: `=(...)` tempfile exclusive creation (`O_CREAT | O_EXCL`), monotonic sequence counter,
+//!   and `EEXIST` collision retry (safe across nested `eval` and preexisting files/symlinks).
+//! - High #2: Relative `TMPPREFIX` cleanup anchored to creation-time `cwd` (immune to `cd` in
+//!   callees and never deleting same-named decoy files in the new directory).
+//! - High #5: `ARGV0` extraction/stripping strictly gated on Zsh dialect (preserving exported
+//!   `ARGV0` in Bash and POSIX across external exec, explicit `exec`, cmd-subst, and pipeline fast
+//!   paths while keeping `exec -a` working everywhere).
+//! - Medium #7: Save/reset/restore `__osh_getopts_off` alongside `OPTIND` on Zsh named and
+//!   anonymous function entry/exit (preserving mid-cluster and end-of-word cursors and `HIDE`).
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
+const BASH_BIN: &str = "/usr/bin/bash";
+const ZSH_BIN: &str = "/usr/bin/zsh";
+
+fn fresh_temp_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("osh-w20-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_shell(bin: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
+    let out = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run shell");
+    (out.stdout, out.stderr, out.status.code().unwrap_or(-1))
+}
+
+fn shell_vm_next_random(state: &mut u64) -> u16 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    ((x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 49) & 0x7fff) as u16
+}
+
+#[test]
+fn wave20_high1_proc_subst_tempfile_nested_eval_and_collision_retry() {
+    let dir = fresh_temp_dir("proc-subst-excl");
+    let d = dir.to_str().expect("utf8 temp dir");
+
+    // 1. Nested `eval` with overlapping `=(...)` tempfiles must never collide or clobber outer.
+    let nested_script = format!(
+        r#"
+TMPPREFIX={d}/nest_
+inner_fn() {{
+    print -r -- "inner_path=$1"
+    print -r -- "inner_val=$(cat "$1")"
+}}
+outer_fn() {{
+    local outer_path="$1"
+    print -r -- "outer_before=$(cat "$outer_path")"
+    eval 'inner_fn =(print -n INNER_PAYLOAD)'
+    print -r -- "outer_after=$(cat "$outer_path")"
+    print -r -- "outer_path=$outer_path"
+}}
+outer_fn =(print -n OUTER_PAYLOAD)
+"#
+    );
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &nested_script]);
+    assert_eq!(
+        rc,
+        0,
+        "nested eval =(..) failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let out = String::from_utf8_lossy(&stdout);
+    assert!(out.contains("outer_before=OUTER_PAYLOAD\n"), "out={out}");
+    assert!(out.contains("inner_val=INNER_PAYLOAD\n"), "out={out}");
+    assert!(out.contains("outer_after=OUTER_PAYLOAD\n"), "out={out}");
+    let outer_path = out
+        .lines()
+        .find_map(|l| l.strip_prefix("outer_path="))
+        .expect("outer_path line");
+    let inner_path = out
+        .lines()
+        .find_map(|l| l.strip_prefix("inner_path="))
+        .expect("inner_path line");
+    assert_ne!(outer_path, inner_path, "nested eval tempfiles collided");
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "leaked tempfiles after nested eval: {remaining:?}"
+    );
+
+    // 2. Preexisting files and dangling symlink at the exact deterministic first attempts must
+    //    NOT be truncated, followed, or deleted; creation must retry past EEXIST cleanly.
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let r0 = shell_vm_next_random(&mut rng);
+    let r1 = shell_vm_next_random(&mut rng);
+    let r2 = shell_vm_next_random(&mut rng);
+    let sym_target = dir.join("symlink_target_must_not_exist");
+    let collision_script = format!(
+        r#"
+TMPPREFIX={d}/p
+p0="{d}/p$$-0-{r0:04x}"
+p1="{d}/p$$-1-{r1:04x}"
+p2="{d}/p$$-2-{r2:04x}"
+print -n "PRECIOUS_0" > "$p0"
+print -n "PRECIOUS_1" > "$p1"
+ln -s "{sym}" "$p2"
+got=$(cat =(print -n "FRESH_TEMP"))
+print -r -- "got=$got"
+print -r -- "p0=$(cat "$p0")"
+print -r -- "p1=$(cat "$p1")"
+"#,
+        sym = sym_target.display()
+    );
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &collision_script]);
+    assert_eq!(
+        rc,
+        0,
+        "collision retry failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let out = String::from_utf8_lossy(&stdout);
+    assert_eq!(out, "got=FRESH_TEMP\np0=PRECIOUS_0\np1=PRECIOUS_1\n");
+    assert!(
+        !sym_target.exists(),
+        "O_EXCL must not follow dangling symlink"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        3,
+        "only the 3 preexisting collision entries should remain, got {entries:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave20_high2_relative_tmpprefix_cleanup_anchored_across_cd() {
+    for rel_prefix in ["a/p", "./a/p"] {
+        let dir = fresh_temp_dir("rel-tmpprefix");
+        let d = dir.to_str().expect("utf8 temp dir");
+        std::fs::create_dir_all(dir.join("a")).expect("mkdir a");
+        std::fs::create_dir_all(dir.join("b/a")).expect("mkdir b/a");
+
+        let script = format!(
+            r#"
+cd "{d}"
+TMPPREFIX={rel_prefix}
+f() {{
+    print -r -- "arg=$1"
+    local base="${{1##*/}}"
+    print -n "DECOY_KEEP" > "{d}/b/a/$base"
+    cd "{d}/b"
+    print -r -- "read=$(cat "{d}/a/$base")"
+}}
+f =(print -n "REAL_TEMP")
+"#
+        );
+        let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+        assert_eq!(
+            rc,
+            0,
+            "relative TMPPREFIX={rel_prefix} failed: stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let out = String::from_utf8_lossy(&stdout);
+        let arg = out
+            .lines()
+            .find_map(|l| l.strip_prefix("arg="))
+            .expect("arg line");
+        assert!(
+            arg.starts_with(rel_prefix),
+            "expected relative arg starting with {rel_prefix:?}, got {arg:?}"
+        );
+        assert!(out.contains("read=REAL_TEMP\n"), "out={out}");
+
+        // Real tempfile in `$d/a` must be removed.
+        let a_entries: Vec<_> = std::fs::read_dir(dir.join("a"))
+            .expect("read a")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert!(
+            a_entries.is_empty(),
+            "real tempfile in a/ was not cleaned up for {rel_prefix}: {a_entries:?}"
+        );
+
+        // Decoy file in `$d/b/a` must remain completely untouched.
+        let base = arg.rsplit('/').next().expect("basename");
+        let decoy = dir.join("b/a").join(base);
+        let decoy_contents = std::fs::read_to_string(&decoy).expect("decoy file must still exist");
+        assert_eq!(decoy_contents, "DECOY_KEEP");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn wave20_high5_argv0_gated_strictly_on_zsh_dialect() {
+    let bash_cases = [
+        r#"export ARGV0=foo_exp; env | grep '^ARGV0='; /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+        r#"ARGV0=foo_inline /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+        r#"out=$(ARGV0=foo_subst /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'); echo "$out""#,
+        r#"export ARGV0=foo_pipe; env | grep '^ARGV0='"#,
+        r#"ARGV0=foo_exec exec /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+        r#"export ARGV0=keep_env; exec -a custom_exec /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+    ];
+    for script in bash_cases {
+        let (b_out, _b_err, b_rc) = run_shell(BASH_BIN, &["--norc", "--noprofile", "-c", script]);
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["--dialect", "bash", "-c", script]);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (b_out.clone(), b_rc),
+            "bash ARGV0 mismatch for `{script}`:\n  osh={:?} ({o_rc}) err={:?}\n  bash={:?} ({b_rc})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&o_err),
+            String::from_utf8_lossy(&b_out),
+        );
+    }
+
+    // Strict POSIX dialect must also preserve exported ARGV0 and leave argv[0] untouched,
+    // while explicit `exec -a` still sets argv[0].
+    let posix_cases = [
+        (
+            r#"export ARGV0=posix_val; env | grep '^ARGV0='; /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+            "ARGV0=posix_val\nzero=/bin/sh env=posix_val\n",
+        ),
+        (
+            r#"out=$(ARGV0=posix_sub /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'); echo "$out""#,
+            "zero=/bin/sh env=posix_sub\n",
+        ),
+        (
+            r#"ARGV0=posix_exec exec /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+            "zero=/bin/sh env=posix_exec\n",
+        ),
+        (
+            r#"export ARGV0=posix_keep; exec -a custom_posix /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+            "zero=custom_posix env=posix_keep\n",
+        ),
+    ];
+    for (script, expected) in posix_cases {
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["--dialect", "posix", "-c", script]);
+        assert_eq!(
+            (String::from_utf8_lossy(&o_out).as_ref(), o_rc),
+            (expected, 0),
+            "posix ARGV0 mismatch for `{script}`: stderr={:?}",
+            String::from_utf8_lossy(&o_err),
+        );
+    }
+
+    // Zsh dialect (both native and `--emulate sh`) must continue stripping ARGV0 and setting argv[0].
+    let zsh_cases = [
+        r#"export ARGV0=zsh_val; env | grep '^ARGV0=' || echo stripped; /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+        r#"ARGV0=zsh_exec exec /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+        r#"export ARGV0=zsh_overridden; exec -a explicit_a /bin/sh -c 'echo "zero=$0 env=${ARGV0:-unset}"'"#,
+    ];
+    for flags in [&["-fc"][..], &["--emulate", "sh", "-fc"][..]] {
+        for script in zsh_cases {
+            let mut z_args = flags.to_vec();
+            z_args.push(script);
+            let (z_out, _z_err, z_rc) = run_shell(ZSH_BIN, &z_args);
+            let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &z_args);
+            assert_eq!(
+                (o_out.clone(), o_rc),
+                (z_out.clone(), z_rc),
+                "zsh ARGV0 mismatch ({flags:?}) for `{script}`:\n  osh={:?} ({o_rc}) err={:?}\n  zsh={:?} ({z_rc})",
+                String::from_utf8_lossy(&o_out),
+                String::from_utf8_lossy(&o_err),
+                String::from_utf8_lossy(&z_out),
+            );
+        }
+    }
+}
+
+#[test]
+fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
+    let cases = [
+        // 2-level nested clustered getopts
+        r#"f() { while getopts xy o -xy; do print "f:$o:$OPTIND"; done; }; while getopts ab o -ab; do print "m:$o:$OPTIND"; f; done; print "end:$OPTIND""#,
+        // 3-level nested clustered getopts
+        r#"g() { while getopts pq o -pq; do print "g:$o"; done; }; f() { while getopts xy o -xy; do print "f:$o"; g; done; }; while getopts ab o -ab; do print "m:$o"; f; done"#,
+        // Anonymous function inside clustered getopts loop
+        r#"while getopts ab o -ab; do print "m:$o"; () { while getopts xy o -xy; do print "a:$o"; done; }; done"#,
+        // Early return inside nested function mid-cluster still restores caller cursor
+        r#"f() { getopts xy o -xy; print "f:$o"; return 0; }; while getopts ab o -ab; do print "m:$o"; f; done"#,
+        // End-of-word cursor (END_OF_WORD_OFF) restored across nested function call
+        r#"f() { while getopts xy o -xy; do print "f:$o"; done; }; getopts a o -a; print "1:$o:$OPTIND"; f; getopts a o -a; print "2:$?:$OPTIND""#,
+        // Callee using getopts when caller never used getopts must not leak cursor/OPTIND
+        r#"f() { getopts ab o -ab; }; f; getopts ab o -ab; print "after:$o:$OPTIND""#,
+    ];
+
+    for script in cases {
+        let (z_out, _z_err, z_rc) = run_shell(ZSH_BIN, &["-fc", script]);
+        let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["-fc", script]);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (z_out.clone(), z_rc),
+            "nested getopts mismatch for `{script}`:\n  osh={:?} ({o_rc}) err={:?}\n  zsh={:?} ({z_rc})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&o_err),
+            String::from_utf8_lossy(&z_out),
+        );
+    }
+
+    // Verify internal `__osh_getopts_off` preserves `VarFlags::HIDE` after restore (omitted from
+    // `set` and value-hidden in `typeset`).
+    let hide_script = r#"f() { while getopts xy o -xy; do :; done; }; while getopts ab o -ab; do f; done; { set | grep __osh_getopts_off; typeset | grep '__osh_getopts_off='; } || echo clean"#;
+    let (o_out, o_err, o_rc) = run_shell(OSH_BIN, &["-fc", hide_script]);
+    assert_eq!(
+        (String::from_utf8_lossy(&o_out).as_ref(), o_rc),
+        ("clean\n", 0),
+        "__osh_getopts_off lost HIDE flag after restore: stderr={:?}",
+        String::from_utf8_lossy(&o_err),
+    );
+}

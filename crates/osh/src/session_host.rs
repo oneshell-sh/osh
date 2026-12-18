@@ -8,6 +8,7 @@ use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
+use osh_vm::bytecode::{BytecodeChunk, Op};
 use osh_vm::vm::SharedChunkCache;
 use osh_vm::{ControlFlow, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
@@ -80,7 +81,8 @@ impl SessionHost {
         vm
     }
 
-    pub(crate) fn return_vm(&mut self, vm: ShellVm) {
+    pub(crate) fn return_vm(&mut self, mut vm: ShellVm) {
+        vm.tail_exit_eligible = false;
         if self.vm_pool.len() < MAX_POOLED_VMS {
             self.vm_pool.push(vm);
         }
@@ -102,22 +104,25 @@ impl SessionHost {
         world: &mut W,
         vm: &mut ShellVm,
         builtins: &mut BuiltinRegistry,
-        chunks: impl IntoIterator<Item = Arc<osh_vm::BytecodeChunk>>,
+        chunks: Vec<RecordedChunk>,
         track_eval_lineno: bool,
     ) -> Result<ExitStatus, VmError> {
-        let mut last_status = state.last_status;
-        for chunk in chunks {
-            if track_eval_lineno
-                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
-                && let Some(&line) = chunk.pc_lines.first()
-                && line > 0
-            {
-                state.current_lineno = line;
-            }
-            last_status = vm.exec_chunk(state, world, builtins, self, chunk)?;
-            state.last_status = last_status;
-        }
-        Ok(last_status)
+        exec_batch_items(
+            vm,
+            state,
+            chunks,
+            |r| chunk_is_noop(&r.chunk),
+            |vm, state, rec| {
+                if track_eval_lineno
+                    && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                    && let Some(&line) = rec.chunk.pc_lines.first()
+                    && line > 0
+                {
+                    state.current_lineno = line;
+                }
+                vm.exec_chunk(state, world, builtins, self, rec.chunk)
+            },
+        )
     }
 
     fn exec_cached_entries<W: OsWorld>(
@@ -126,21 +131,24 @@ impl SessionHost {
         world: &mut W,
         vm: &mut ShellVm,
         builtins: &mut BuiltinRegistry,
-        entries: impl IntoIterator<Item = CachedEntry>,
+        entries: Vec<CachedEntry>,
         eval_lineno_source: Option<&[u8]>,
     ) -> Result<ExitStatus, VmError> {
-        let mut last_status = state.last_status;
-        for entry in entries {
-            if let Some(src) = eval_lineno_source
-                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
-                && let Some(line) = cached_entry_start_line(src, &entry)
-            {
-                state.current_lineno = line;
-            }
-            last_status = exec_cached_entry(vm, state, world, builtins, self, entry)?;
-            state.last_status = last_status;
-        }
-        Ok(last_status)
+        exec_batch_items(
+            vm,
+            state,
+            entries,
+            |e| matches!(e, CachedEntry::Chunk(c) if chunk_is_noop(&c.chunk)),
+            |vm, state, entry| {
+                if let Some(src) = eval_lineno_source
+                    && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                    && let Some(line) = cached_entry_start_line(src, &entry)
+                {
+                    state.current_lineno = line;
+                }
+                exec_cached_entry(vm, state, world, builtins, self, entry)
+            },
+        )
     }
 
     #[allow(
@@ -484,14 +492,8 @@ impl SessionHost {
                 .iter()
                 .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
             {
-                return self.exec_cached_entries(
-                    state,
-                    world,
-                    vm,
-                    builtins,
-                    entries,
-                    track_eval_lineno.then_some(source),
-                );
+                let lineno_src = track_eval_lineno.then_some(source);
+                return self.exec_cached_entries(state, world, vm, builtins, entries, lineno_src);
             }
             Some((eval_fp, key, stamp, init_alias_fp, init_dis_fp))
         } else {
@@ -520,14 +522,7 @@ impl SessionHost {
                 .store_recorded(&key, stamp, &recorded, &state.interner);
         }
 
-        self.exec_chunks(
-            state,
-            world,
-            vm,
-            builtins,
-            recorded.into_iter().map(|r| r.chunk),
-            track_eval_lineno,
-        )
+        self.exec_chunks(state, world, vm, builtins, recorded, track_eval_lineno)
     }
 
     /// Batch-evaluates a file-backed `$fpath` autoload file with `bc-v1` / `.zwc` caching.
@@ -624,15 +619,39 @@ impl SessionHost {
             self.bc_cache
                 .store_recorded(&key, stamp, &recorded, &state.interner);
         }
-        self.exec_chunks(
-            state,
-            world,
-            vm,
-            builtins,
-            recorded.into_iter().map(|r| r.chunk),
-            false,
-        )
+        self.exec_chunks(state, world, vm, builtins, recorded, false)
     }
+}
+
+fn chunk_is_noop(chunk: &BytecodeChunk) -> bool {
+    chunk
+        .ops
+        .iter()
+        .all(|o| matches!(o, Op::Nop | Op::ReturnFrame))
+}
+
+fn exec_batch_items<T>(
+    vm: &mut ShellVm,
+    state: &mut ShellState,
+    items: Vec<T>,
+    is_noop: impl Fn(&T) -> bool,
+    mut run_one: impl FnMut(&mut ShellVm, &mut ShellState, T) -> Result<ExitStatus, VmError>,
+) -> Result<ExitStatus, VmError> {
+    let allow_tail = vm.tail_exit_eligible;
+    let last_exec = allow_tail
+        .then(|| items.iter().rposition(|it| !is_noop(it)))
+        .flatten();
+    let mut res = Ok(state.last_status);
+    for (idx, item) in items.into_iter().enumerate() {
+        vm.tail_exit_eligible = allow_tail && last_exec == Some(idx);
+        res = run_one(vm, state, item);
+        match res {
+            Ok(st) => state.last_status = st,
+            Err(_) => break,
+        }
+    }
+    vm.tail_exit_eligible = allow_tail;
+    res
 }
 
 fn cached_entry_start_line(source: &[u8], entry: &CachedEntry) -> Option<u32> {
@@ -642,15 +661,12 @@ fn cached_entry_start_line(source: &[u8], entry: &CachedEntry) -> Option<u32> {
     {
         return Some(ln);
     }
-    let mut pos = (entry.start_byte() as usize).min(source.len());
-    while let Some(&b) = source.get(pos) {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            pos += 1;
-        } else {
-            break;
-        }
-    }
-    Some(1 + source[..pos].iter().filter(|&&b| b == b'\n').count() as u32)
+    let pos = (entry.start_byte() as usize).min(source.len());
+    let ws = source[pos..]
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    Some(1 + source[..pos + ws].iter().filter(|&&b| b == b'\n').count() as u32)
 }
 
 /// Formats a parse diagnostic for user-facing stderr output.
@@ -670,11 +686,11 @@ fn format_parse_diag(
             raw.as_str(),
             "unmatched '" | "unmatched \"" | "parse error near `$('"
         );
-    let offset = if use_end {
+    let offset = (if use_end {
         diag.span.end
     } else {
         diag.span.start
-    } as usize;
+    }) as usize;
     let line = 1 + source[..offset.min(source.len())]
         .iter()
         .filter(|&&b| b == b'\n')
@@ -700,9 +716,6 @@ fn format_parse_diag(
 
 fn diag_prog_name(state: &ShellState) -> String {
     let raw = state.arg0.as_bytes();
-    if raw.is_empty() {
-        return "osh".to_owned();
-    }
     let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
     let clean = base.strip_prefix(b"-").unwrap_or(base);
     if clean.is_empty() {

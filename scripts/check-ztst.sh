@@ -57,7 +57,7 @@ while [[ $# -gt 0 ]]; do
       UPSTREAM_ARGS+=("$1" "$2")
       shift 2
       ;;
-    --continue|--compare-zsh)
+    --continue|--compare-zsh|--self-check)
       if [[ "$UPSTREAM_MODE" -ne 1 ]]; then usage; exit 2; fi
       UPSTREAM_ARGS+=("$1")
       shift
@@ -203,6 +203,9 @@ python3 "$ROOT_DIR/scripts/run-ztst.py" \
   --zsh "$ZSH_BIN" \
   --ztst-dir "$ZTST_CACHE_DIR/Test" \
   --baseline "$BASELINE_FILE"
+
+echo "==> Running upstream Test/ztst.zsh harness self-check"
+python3 "$ROOT_DIR/scripts/run-upstream-ztst.py" --self-check
 
 echo "==> Running official upstream Zsh $ZTST_TAG Test/ztst.zsh harness (65 files + pinned baseline)"
 python3 "$ROOT_DIR/scripts/run-upstream-ztst.py" \

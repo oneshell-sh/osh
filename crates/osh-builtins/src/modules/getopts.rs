@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -263,20 +263,6 @@ fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {
 fn set_getopts_offset(state: &mut ShellState, optind: usize, off: usize) {
     let sym = state.intern_str(GETOPTS_OFF_VAR);
     let encoded = SmallBytes::from(format!("{optind}:{off}"));
-    if state.policy.dialect == DialectId::Zsh
-        && let Some(frame) = state
-            .scopes
-            .frames
-            .iter()
-            .rev()
-            .find(|f| !matches!(f.kind, ScopeKind::TempEnv))
-        && matches!(frame.kind, ScopeKind::Function { .. })
-    {
-        let _ = state
-            .scopes
-            .declare_local(sym, Some(Value::Scalar(encoded)), VarFlags::HIDE);
-        return;
-    }
     let policy = state.policy.clone();
     let _ = state
         .scopes

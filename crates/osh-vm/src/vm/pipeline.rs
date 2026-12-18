@@ -7,6 +7,7 @@ pub(crate) use jobs::{FgJobControl, exec_async};
 
 use std::io::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid, Signal, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId, format_zsh_stmt};
@@ -531,32 +532,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<SmallBytes, VmError> {
     if dir == ProcSubstDir::TempFile {
         let data = exec_cmd_subst_raw(ctx, unit, body, None)?;
-        let prefix = ctx
-            .state
-            .interner
-            .lookup(b"TMPPREFIX")
-            .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-            .and_then(|slot| slot.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' '))
-            .filter(|s| !s.is_empty());
-        let suffix = format!("{}-{}", ctx.world.pid().0, ctx.vm.next_random());
-        let pfx = prefix
-            .as_ref()
-            .map_or(b"/tmp/zsh".as_slice(), SmallBytes::as_bytes);
-        let mut path = Vec::with_capacity(pfx.len() + suffix.len());
-        path.extend_from_slice(pfx);
-        path.extend_from_slice(suffix.as_bytes());
-        let nfb = NulFreeBytes::new(path.as_slice())
-            .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
-        let fd = ctx.world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o600)?;
-        let write_res = write_all_fd(ctx.world, fd, &data);
-        let _ = ctx.world.close_fd(fd);
-        if let Err(err) = write_res {
-            crate::vm::unwind::cleanup_temp_files(vec![nfb]);
-            return Err(VmError::Sys(err));
-        }
-        ctx.vm.record_temp_file(nfb);
-        return Ok(SmallBytes::from(path));
+        return create_proc_subst_tempfile(ctx, &data);
     }
     let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let read_from = dir == ProcSubstDir::ReadFrom;
@@ -601,6 +577,65 @@ pub(crate) fn sub_unit_for_stmt(unit: &HirUnit, stmt: StmtId) -> Arc<HirUnit> {
     let mut sub = unit.clone();
     sub.set_root(stmt);
     Arc::new(sub)
+}
+
+fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    data: &[u8],
+) -> Result<SmallBytes, VmError> {
+    static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_ATTEMPTS: usize = 64;
+    const EXCL_FLAGS: OpenFlags = OpenFlags {
+        excl: true,
+        ..OpenFlags::WRITE_CREATE
+    };
+    let prefix = ctx
+        .state
+        .interner
+        .lookup(b"TMPPREFIX")
+        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b' '))
+        .filter(|s| !s.is_empty());
+    let pfx = prefix
+        .as_ref()
+        .map_or(b"/tmp/zsh".as_slice(), SmallBytes::as_bytes);
+    let cwd = (!pfx.starts_with(b"/"))
+        .then(|| ctx.world.getcwd().ok())
+        .flatten();
+    let pid = ctx.world.pid().0;
+    for attempt in 0..MAX_ATTEMPTS {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!("{pid}-{seq}-{:04x}", ctx.vm.next_random());
+        let mut path = Vec::with_capacity(pfx.len() + suffix.len());
+        path.extend_from_slice(pfx);
+        path.extend_from_slice(suffix.as_bytes());
+        let nfb = NulFreeBytes::new(path.as_slice())
+            .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
+        match ctx.world.open_fd(&nfb, EXCL_FLAGS, 0o600) {
+            Ok(fd) => {
+                let cleanup_nfb = crate::vm::unwind::anchor_temp_cleanup_path(cwd.as_ref(), &nfb);
+                let write_res = write_all_fd(ctx.world, fd, data);
+                let _ = ctx.world.close_fd(fd);
+                if let Err(err) = write_res {
+                    crate::vm::unwind::cleanup_temp_files(vec![cleanup_nfb]);
+                    return Err(VmError::Sys(err));
+                }
+                ctx.vm.record_temp_file(cleanup_nfb);
+                return Ok(SmallBytes::from(path));
+            }
+            Err(err)
+                if err.to_io_error().kind() == std::io::ErrorKind::AlreadyExists
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(VmError::Sys(err)),
+        }
+    }
+    Err(VmError::Runtime(
+        "failed to create unique temp file".to_owned(),
+    ))
 }
 
 fn wait_pid_blocking<W: OsWorld>(

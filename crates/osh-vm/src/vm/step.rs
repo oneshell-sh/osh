@@ -6,10 +6,10 @@ pub(crate) mod special;
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus};
+use osh_core::ExitStatus;
 use osh_hir::{LoopStmt, Stmt};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeFrame, ScopeKind, ShellState, Value};
+use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -199,23 +199,11 @@ impl ShellVm {
                                 func_dialect,
                                 entry.sticky_emulation.as_deref(),
                             );
-                            let saved_optind = (func_dialect == DialectId::Zsh).then(|| {
-                                self.lookup_optind_sym(&state.interner).and_then(|sym| {
-                                    let existing = state
-                                        .scopes
-                                        .get(sym, state.policy.scope_mode)
-                                        .and_then(|s| s.value.clone());
-                                    if existing.is_some() {
-                                        let _ = state.scopes.set_var(
-                                            sym,
-                                            Value::Integer(1),
-                                            osh_hir::AssignScope::Default,
-                                            &state.policy,
-                                        );
-                                    }
-                                    existing
-                                })
-                            });
+                            let saved_optind = crate::vm::unwind::save_zsh_getopts_for_call(
+                                self,
+                                state,
+                                func_dialect,
+                            );
                             let saved_source_file = entry
                                 .source_file
                                 .clone()

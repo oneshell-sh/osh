@@ -284,7 +284,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.scopes.export_env_pairs(&ctx.state.interner)
     };
     let dec_shlvl = !clear_env && (ctx.state.subshell_depth == 0 || ctx.vm.in_tail_exec);
-    let argv0_env = crate::vm::unwind::adjust_owned_child_env(&mut envp, dec_shlvl);
+    let argv0_env = crate::vm::unwind::adjust_owned_child_env(ctx.state, &mut envp, dec_shlvl);
 
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
         let _ = saved.restore(ctx.world);
@@ -741,6 +741,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut saved_redirs = SavedFdFrame::new();
     saved_redirs.extend_proc_subs(psubs);
     let mut cf = CallFrame::new_function(anon_chunk, saved_redirs, false);
+    cf.saved_optind = crate::vm::unwind::save_zsh_getopts_for_call(vm, state, unit.dialect);
     (cf.caller_temp_files, cf.saved_xtrace, cf.saved_underscore) =
         (temps, saved_xtrace, Some(anon_last_arg));
     (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);

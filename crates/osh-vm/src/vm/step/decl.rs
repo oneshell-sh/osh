@@ -20,6 +20,8 @@ use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::AssignOutcome;
 use crate::vm::{ExecCtx, ShellVm};
 
+const MAX_DENSE_ARRAY_LEN: usize = 1_048_576;
+
 struct DeclHeaderInfo<'a> {
     is_readonly: bool,
     is_global: bool,
@@ -182,7 +184,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ctx.world,
                         ctx.host,
                     )?;
-                    if pre_st.is_success() {
+                    let op_status = if pre_st.is_success() {
                         commit_expanded_array(
                             ctx,
                             sym,
@@ -191,11 +193,13 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                             is_assoc,
                             payload,
                             target_scope,
-                        )?;
-                    }
+                        )?
+                    } else {
+                        pre_st
+                    };
                     expanded_ops.push(ExpandedDeclOperand::ArrayFinalize {
                         name,
-                        pre_status: pre_st,
+                        pre_status: op_status,
                     });
                 }
                 AssignTarget::Subscript { .. } => {
@@ -413,7 +417,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     is_assoc: bool,
     payload: ExpandedArrayPayload,
     scope: AssignScope,
-) -> Result<(), VmError> {
+) -> Result<ExitStatus, VmError> {
     let val = if is_assoc {
         let mut map = if append {
             match lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref()) {
@@ -457,10 +461,31 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             Vec::new()
         };
         let base = ctx.state.policy.array_base;
-        match payload {
-            ExpandedArrayPayload::IndexedValues(values) => elems.extend(values),
-            ExpandedArrayPayload::IndexedOps(ops) => apply_indexed_ops(&mut elems, ops, base),
-            ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => {}
+        let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
+        let bounds_res = match payload {
+            ExpandedArrayPayload::IndexedValues(values) => {
+                if elems
+                    .len()
+                    .checked_add(values.len())
+                    .is_none_or(|n| n > MAX_DENSE_ARRAY_LEN)
+                {
+                    Err(format!(
+                        "{}: array length exceeds maximum dense array length ({MAX_DENSE_ARRAY_LEN})",
+                        String::from_utf8_lossy(name.as_bytes()),
+                    ))
+                } else {
+                    elems.extend(values);
+                    Ok(())
+                }
+            }
+            ExpandedArrayPayload::IndexedOps(ops) => {
+                apply_indexed_ops(name, &mut elems, ops, base, ksh_zero)
+            }
+            ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => Ok(()),
+        };
+        if let Err(msg) = bounds_res {
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            return Ok(ExitStatus::FAILURE);
         }
         Value::DenseArray(elems)
     };
@@ -472,35 +497,83 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(name.as_bytes(), b"PATH" | b"path") {
         ctx.state.path_cache.clear();
     }
-    Ok(())
+    Ok(ExitStatus::SUCCESS)
 }
 
-fn apply_indexed_ops(elems: &mut Vec<SmallBytes>, ops: Vec<ExpandedIndexedOp>, base: ArrayBase) {
+fn resolve_indexed_pos(
+    name: &SmallBytes,
+    idx: i64,
+    len: usize,
+    base: ArrayBase,
+    ksh_zero: bool,
+) -> Result<usize, String> {
+    let var = String::from_utf8_lossy(name.as_bytes());
+    let pos = if idx < 0 {
+        usize::try_from(idx.unsigned_abs())
+            .ok()
+            .and_then(|d| len.checked_sub(d))
+            .ok_or_else(|| format!("{var}: [{idx}]: bad array subscript"))?
+    } else if base == ArrayBase::OneBased {
+        if idx == 0 {
+            if ksh_zero {
+                0
+            } else {
+                return Err(format!("{var}: [{idx}]: bad array subscript"));
+            }
+        } else {
+            usize::try_from(idx - 1)
+                .map_err(|_| format!("{var}: [{idx}]: array subscript out of range"))?
+        }
+    } else {
+        usize::try_from(idx).map_err(|_| format!("{var}: [{idx}]: array subscript out of range"))?
+    };
+    let needed = pos
+        .checked_add(1)
+        .ok_or_else(|| format!("{var}: [{idx}]: array subscript out of range"))?;
+    if needed > MAX_DENSE_ARRAY_LEN {
+        return Err(format!(
+            "{var}: [{idx}]: array subscript exceeds maximum dense array length ({MAX_DENSE_ARRAY_LEN})"
+        ));
+    }
+    Ok(pos)
+}
+
+fn apply_indexed_ops(
+    name: &SmallBytes,
+    elems: &mut Vec<SmallBytes>,
+    ops: Vec<ExpandedIndexedOp>,
+    base: ArrayBase,
+    ksh_zero: bool,
+) -> Result<(), String> {
     let mut next_pos = elems.len();
     for op in ops {
         let (pos, val, append) = match op {
             ExpandedIndexedOp::Push(field) => (next_pos, field, false),
             ExpandedIndexedOp::Keyed { idx, val, append } => {
-                let pos = if idx < 0 {
-                    elems.len().saturating_sub(idx.unsigned_abs() as usize)
-                } else if base == ArrayBase::OneBased {
-                    idx.saturating_sub(1).max(0) as usize
-                } else {
-                    idx as usize
-                };
+                let pos = resolve_indexed_pos(name, idx, elems.len(), base, ksh_zero)?;
                 (pos, val, append)
             }
         };
-        if pos >= elems.len() {
-            elems.resize(pos + 1, SmallBytes::empty());
+        let needed = pos
+            .checked_add(1)
+            .filter(|&n| n <= MAX_DENSE_ARRAY_LEN)
+            .ok_or_else(|| {
+                format!(
+                    "{}: array length exceeds maximum dense array length ({MAX_DENSE_ARRAY_LEN})",
+                    String::from_utf8_lossy(name.as_bytes()),
+                )
+            })?;
+        if needed > elems.len() {
+            elems.resize(needed, SmallBytes::empty());
         }
         elems[pos] = if append {
             concat_small_bytes(elems[pos].as_bytes(), val.as_bytes())
         } else {
             val
         };
-        next_pos = pos + 1;
+        next_pos = needed;
     }
+    Ok(())
 }
 
 fn concat_small_bytes(a: &[u8], b: &[u8]) -> SmallBytes {

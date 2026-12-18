@@ -108,7 +108,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
-    if envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0=")) {
+    if crate::vm::unwind::needs_zsh_argv0_strip(ctx.state, &envp) {
         return None;
     }
     let mut children = Vec::with_capacity(stages.len());

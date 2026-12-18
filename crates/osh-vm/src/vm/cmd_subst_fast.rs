@@ -167,10 +167,7 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
     let envp_slice: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
-    if envp_slice
-        .iter()
-        .any(|e| e.as_bytes().starts_with(b"ARGV0="))
-    {
+    if crate::vm::unwind::needs_zsh_argv0_strip(ctx.state, envp_slice) {
         return Ok(None);
     }
 

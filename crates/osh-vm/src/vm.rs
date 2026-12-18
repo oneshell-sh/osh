@@ -172,7 +172,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_source_file: Option<Option<SmallBytes>>,
     pub(super) saved_underscore: Option<SmallBytes>,
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
-    pub(super) saved_optind: Option<Option<osh_state::Value>>,
+    pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
@@ -264,7 +264,7 @@ pub struct ShellVm {
     pub tail_exit_eligible: bool,
     pub(crate) in_tail_exec: bool,
     pub(crate) sym_underscore: Option<Symbol>,
-    sym_cache: [SymCacheSlot; 3],
+    sym_cache: [SymCacheSlot; 4],
     pub(crate) last_line_scan: Option<(usize, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
@@ -315,7 +315,7 @@ impl ShellVm {
             tail_exit_eligible: false,
             in_tail_exec: false,
             sym_underscore: None,
-            sym_cache: [None; 3],
+            sym_cache: [None; 4],
             last_line_scan: None,
             cmd_subst_ran: false,
             autoload_sticky: FxHashMap::default(),
@@ -361,6 +361,11 @@ impl ShellVm {
     #[inline]
     pub(crate) fn lookup_optind_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
         self.lookup_sym_cached(2, interner, b"OPTIND")
+    }
+
+    #[inline]
+    pub(crate) fn lookup_getopts_off_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
+        self.lookup_sym_cached(3, interner, b"__osh_getopts_off")
     }
 
     /// Computes 1-based file line at `offset` in O(N) amortized forward passes across `unit`.
