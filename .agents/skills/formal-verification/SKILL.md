@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `bdefc98e4f55317281637112c7f8c3a56b78f463` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 15 architectural hardening: single-fd `open_fd`->`fstat_fd`->`read_fd` history inspection/sync, fail-closed `fstat_fd` in `fc -W` and required `OsWorld::{fstat_fd,ftruncate_fd}`, hardlink `startup_failed_inode` recovery, single-eval/single-redir Bash `declare`/`readonly` array lowering + `Op::PushRedirs` non-fatal error recovery, and `mapfile` associative-array preflight rejection).
+- `sync_commit`: `f58cbff7389923e2b17f5fcf7da8d789b8252e6e` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 16 hardening: `O_NONBLOCK` single-fd `$HISTFILE` open preventing FIFO stalls, `Op::PushRedirs` `check_err_action` + `TrapTrigger::Err` dispatch, source-ordered Bash declaration array lowering with non-dumping prefix evaluation and Bash `declare` silent semantics).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
