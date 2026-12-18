@@ -49,9 +49,10 @@ def wait_and_drain(pid, master, buf, timeout=5.0):
     deadline = time.monotonic() + timeout
     status = None
     while time.monotonic() < deadline:
-        wpid, st = os.waitpid(pid, os.WNOHANG)
-        if wpid == pid:
-            status = st
+        if status is None:
+            wpid, st = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                status = st
         r, _, _ = select.select([master], [], [], 0.05)
         if r:
             try:

@@ -86,6 +86,18 @@ pub(crate) fn builtin_return<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let in_func_or_source =
+        state.in_function() || state.eval_context.iter().any(|c| c.as_bytes() == b"file");
+    if state.policy.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+        write_builtin_stderr(
+            state,
+            world,
+            "return",
+            "can only `return' from a function or sourced script",
+        );
+        state.last_status = ExitStatus(2);
+        return Ok(ExitStatus(2));
+    }
     let code = match args.first() {
         None => state.last_status,
         Some(arg) => match eval_arith_int_arg(arg.as_bytes(), state, world, host)? {
@@ -292,7 +304,30 @@ fn run_source<W: OsWorld>(
         && !state.interactive
         && (state.policy.dialect == DialectId::Posix
             || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS));
-    let Some(file) = args.first() else {
+    let mut arg_idx = 0usize;
+    let mut explicit_dialect = None;
+    if let Some(first) = args.first() {
+        if let Some(rest) = first.as_bytes().strip_prefix(b"--dialect=") {
+            explicit_dialect = match rest {
+                b"zsh" => Some(DialectId::Zsh),
+                b"bash" => Some(DialectId::Bash),
+                b"posix" | b"sh" => Some(DialectId::Posix),
+                _ => {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd_name,
+                        &format!("unknown dialect: {}", String::from_utf8_lossy(rest)),
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+            };
+            arg_idx = 1;
+        } else if first.as_bytes() == b"--" {
+            arg_idx = 1;
+        }
+    }
+    let Some(file) = args.get(arg_idx) else {
         write_builtin_stderr(state, world, cmd_name, "not enough arguments");
         if posix_fatal {
             state.last_status = ExitStatus::FAILURE;
@@ -320,7 +355,7 @@ fn run_source<W: OsWorld>(
         .ok()
         .and_then(|p| world.stat(&p).ok())
         .is_some_and(|m| m.size == 0);
-    let script_args = &args[1..];
+    let script_args = &args[arg_idx + 1..];
     let saved_pos = if !script_args.is_empty() {
         let prev = state.scopes.positional_params().to_vec();
         state.scopes.set_positional_params(script_args.to_vec());
@@ -332,7 +367,7 @@ fn run_source<W: OsWorld>(
     if is_empty_source {
         state.last_status = ExitStatus::SUCCESS;
     }
-    let res = host.source_file(state, world, &resolved, None, script_args);
+    let res = host.source_file(state, world, &resolved, explicit_dialect, script_args);
     if let Some(prev) = saved_pos {
         state.scopes.set_positional_params(prev);
     }

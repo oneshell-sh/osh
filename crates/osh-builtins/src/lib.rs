@@ -37,6 +37,7 @@
 //! ```
 
 pub mod bash;
+mod bash_ext;
 mod comp;
 pub mod control;
 pub(crate) mod flags;

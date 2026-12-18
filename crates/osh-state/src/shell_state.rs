@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -418,6 +417,9 @@ impl ShellState {
             lexical_barrier,
         });
         self.scopes.push_frame(frame);
+        if dialect != self.policy.dialect {
+            let _ = self.switch_dialect_runtime(dialect);
+        }
     }
 
     /// Pops the current function scope frame and restores saved options/traps if
@@ -447,7 +449,10 @@ impl ShellState {
             }
             self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
             self.noerrreturn = saved_noerrreturn;
-            let restore_options = self.policy.local_options;
+            let restore_options = self.policy.local_options
+                || saved_policy
+                    .as_ref()
+                    .is_some_and(|p| p.dialect != self.policy.dialect);
             let restore_traps = self.policy.local_traps;
             let restore_patterns = (!self.disabled_patterns.is_empty()
                 || saved_disabled_patterns.is_some())
@@ -645,7 +650,7 @@ impl ShellState {
         let policy = Arc::clone(&self.policy);
         let mut sync_lower = existing.is_none();
         if self.fpath.is_empty() {
-            self.fpath = existing.unwrap_or_else(discover_system_fpath_dirs);
+            self.fpath = existing.unwrap_or_else(crate::zsh_options::discover_system_fpath_dirs);
             sync_lower = sync_lower && !self.fpath.is_empty();
         }
         if sync_lower {
@@ -698,51 +703,4 @@ impl ShellState {
             }
         }
     }
-}
-
-fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
-    let mut dirs = vec![
-        SmallBytes::from("/usr/local/share/zsh/site-functions"),
-        SmallBytes::from("/usr/share/zsh/site-functions"),
-    ];
-    if Path::new("/usr/share/zsh/vendor-functions").is_dir() {
-        dirs.push(SmallBytes::from("/usr/share/zsh/vendor-functions"));
-        if Path::new("/usr/share/zsh/vendor-completions").is_dir() {
-            dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
-        }
-    }
-    let func_root = Path::new("/usr/share/zsh/functions");
-    if func_root.is_dir() {
-        let subdirs = sorted_child_dirs(func_root);
-        if subdirs.is_empty() {
-            dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
-        } else {
-            for sub in subdirs {
-                dirs.push(SmallBytes::from(sub.to_string_lossy().as_ref()));
-                if sub
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| matches!(n, "Completion" | "VCS_Info"))
-                {
-                    for nested in sorted_child_dirs(&sub) {
-                        dirs.push(SmallBytes::from(nested.to_string_lossy().as_ref()));
-                    }
-                }
-            }
-        }
-    }
-    dirs
-}
-
-fn sorted_child_dirs(dir: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<_> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort_unstable();
-    dirs
 }

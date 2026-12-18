@@ -1,6 +1,6 @@
 //! Command and named-directory hash table builtins (`hash`, `rehash`, `unhash`).
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -16,6 +16,9 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        return builtin_hash_bash(args, state, world);
+    }
     let mut dir_mode = false;
     let mut clear_table = false;
     let mut list_cmd = false;
@@ -115,6 +118,130 @@ pub(crate) fn builtin_hash<W: OsWorld>(
         }
     }
 
+    if !out.is_empty() {
+        write_all_fd(world, Fd::STDOUT, &out)?;
+    }
+    Ok(status)
+}
+
+fn builtin_hash_bash<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut clear_table = false;
+    let mut delete_mode = false;
+    let mut list_reusable = false;
+    let mut print_targets = false;
+    let mut custom_path: Option<SmallBytes> = None;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' => clear_table = true,
+            b'd' => delete_mode = true,
+            b'l' => list_reusable = true,
+            b't' => print_targets = true,
+            b'p' => match fp.take_arg_or_err(state, world, "hash", b'p') {
+                Ok(p) => custom_path = Some(SmallBytes::from_slice(p)),
+                Err(st) => return Ok(st),
+            },
+            _ => return Ok(fp.bad_option(state, world, "hash", c)),
+        }
+    }
+    if clear_table {
+        state.path_cache.clear();
+    }
+    let rest = fp.rest();
+    if rest.is_empty() {
+        if clear_table && !list_reusable {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        if print_targets {
+            write_builtin_stderr(state, world, "hash", "-t: option requires an argument");
+            return Ok(ExitStatus::FAILURE);
+        }
+        let mut items: Vec<(&[u8], &[u8])> = state
+            .path_cache
+            .iter()
+            .filter_map(|(&sym, path)| {
+                let n = state.interner.try_resolve(sym)?;
+                Some((n, path.as_bytes()))
+            })
+            .collect();
+        items.sort_unstable_by_key(|(k, _)| *k);
+        let mut out = Vec::new();
+        for (k, v) in items {
+            if list_reusable {
+                out.extend_from_slice(b"builtin hash -p ");
+                out.extend_from_slice(v);
+                out.push(b' ');
+                out.extend_from_slice(k);
+                out.push(b'\n');
+            } else {
+                out.extend_from_slice(v);
+                out.push(b'\n');
+            }
+        }
+        if !out.is_empty() {
+            write_all_fd(world, Fd::STDOUT, &out)?;
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let mut status = ExitStatus::SUCCESS;
+    let mut out = Vec::new();
+    for arg in rest {
+        let name = arg.as_bytes();
+        if delete_mode {
+            if let Some(sym) = state.interner.lookup(name)
+                && state.path_cache.remove(&sym).is_some()
+            {
+                continue;
+            }
+            write_builtin_stderr(
+                state,
+                world,
+                "hash",
+                &format!("{}: not found", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+        } else if print_targets {
+            if let Some(sym) = state.interner.lookup(name)
+                && let Some(path) = state.path_cache.get(&sym)
+            {
+                if rest.len() > 1 {
+                    out.extend_from_slice(name);
+                    out.push(b'\t');
+                }
+                out.extend_from_slice(path.as_bytes());
+                out.push(b'\n');
+            } else {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "hash",
+                    &format!("{}: not found", String::from_utf8_lossy(name)),
+                );
+                status = ExitStatus::FAILURE;
+            }
+        } else if let Some(ref p) = custom_path {
+            if let Ok(nfb) = NulFreeBytes::new(p.as_bytes()) {
+                let sym = state.intern(name);
+                state.path_cache.insert(sym, nfb);
+            }
+        } else if let Some(path) = resolve_path_exec(state, world, name, None) {
+            let sym = state.intern(name);
+            state.path_cache.insert(sym, path);
+        } else {
+            write_builtin_stderr(
+                state,
+                world,
+                "hash",
+                &format!("{}: not found", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+        }
+    }
     if !out.is_empty() {
         write_all_fd(world, Fd::STDOUT, &out)?;
     }

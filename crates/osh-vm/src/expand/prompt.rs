@@ -535,17 +535,36 @@ fn resolve_prompt_x(state: &ShellState) -> SmallBytes {
     resolve_prompt_n(state)
 }
 
-fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
-    if let Some(sym) = state.interner.lookup(b"USER")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
-        && let Some(ref val) = slot.value
-    {
-        let s = val.to_scalar_bytes(b' ');
-        if !s.is_empty() {
-            return s;
+pub(crate) fn resolve_uid_username(uid: u32) -> SmallBytes {
+    if let Ok(passwd) = std::fs::read("/etc/passwd") {
+        let uid_str = uid.to_string();
+        for line in passwd.split(|&b| b == b'\n') {
+            let mut fields = line.split(|&b| b == b':');
+            let Some(name) = fields.next() else {
+                continue;
+            };
+            let _pw = fields.next();
+            if fields.next() == Some(uid_str.as_bytes()) && !name.is_empty() {
+                return SmallBytes::from_slice(name);
+            }
         }
     }
-    SmallBytes::from(world.uid().to_string())
+    SmallBytes::from(uid.to_string())
+}
+
+fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
+    for key in [b"USERNAME".as_slice(), b"USER".as_slice()] {
+        if let Some(sym) = state.interner.lookup(key)
+            && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+            && let Some(ref val) = slot.value
+        {
+            let s = val.to_scalar_bytes(b' ');
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    resolve_uid_username(world.euid())
 }
 
 fn resolve_shlvl(state: &ShellState) -> i32 {

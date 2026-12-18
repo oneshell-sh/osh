@@ -518,3 +518,50 @@ impl ShellState {
         }
     }
 }
+
+pub(crate) fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
+    let mut dirs = vec![
+        SmallBytes::from("/usr/local/share/zsh/site-functions"),
+        SmallBytes::from("/usr/share/zsh/site-functions"),
+    ];
+    if std::path::Path::new("/usr/share/zsh/vendor-functions").is_dir() {
+        dirs.push(SmallBytes::from("/usr/share/zsh/vendor-functions"));
+        if std::path::Path::new("/usr/share/zsh/vendor-completions").is_dir() {
+            dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
+        }
+    }
+    let func_root = std::path::Path::new("/usr/share/zsh/functions");
+    if func_root.is_dir() {
+        let subdirs = sorted_child_dirs(func_root);
+        if subdirs.is_empty() {
+            dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
+        } else {
+            for sub in subdirs {
+                dirs.push(SmallBytes::from(sub.to_string_lossy().as_ref()));
+                if sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| matches!(n, "Completion" | "VCS_Info"))
+                {
+                    for nested in sorted_child_dirs(&sub) {
+                        dirs.push(SmallBytes::from(nested.to_string_lossy().as_ref()));
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn sorted_child_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort_unstable();
+    dirs
+}

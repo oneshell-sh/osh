@@ -444,14 +444,27 @@ pub(crate) fn builtin_set<W: OsWorld>(
                     write_all_fd(world, Fd::STDOUT, &out)?;
                 }
                 Some(name_b) => {
-                    if let Err(err) = state.set_zsh_option(&String::from_utf8_lossy(name_b), enable)
+                    let opt_s = String::from_utf8_lossy(name_b);
+                    if state.policy.dialect == DialectId::Bash
+                        && matches!(opt_s.as_ref(), "functrace" | "errtrace")
                     {
+                        std::sync::Arc::make_mut(&mut state.extra_options)
+                            .insert(SmallBytes::from(opt_s.as_ref()), enable);
+                    } else if let Err(err) = state.set_zsh_option(&opt_s, enable) {
                         let msg = format_opt_err(err);
                         write_builtin_stderr(state, world, "set", &msg);
                         return Ok(ExitStatus::FAILURE);
                     }
                 }
             },
+            b'T' if state.policy.dialect == DialectId::Bash => {
+                std::sync::Arc::make_mut(&mut state.extra_options)
+                    .insert(SmallBytes::from("functrace"), enable);
+            }
+            b'E' if state.policy.dialect == DialectId::Bash => {
+                std::sync::Arc::make_mut(&mut state.extra_options)
+                    .insert(SmallBytes::from("errtrace"), enable);
+            }
             other => {
                 let sh_letters = state.policy.dialect == DialectId::Posix
                     || state.extra_option("shoptionletters", false);

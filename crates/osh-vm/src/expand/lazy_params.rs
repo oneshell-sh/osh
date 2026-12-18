@@ -397,7 +397,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"USERNAME" => ParamVal::Scalar(
             lookup_scope_scalar(ctx, b"USER")
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| SmallBytes::from(ctx.world.uid().to_string())),
+                .unwrap_or_else(|| crate::expand::prompt::resolve_uid_username(ctx.world.euid())),
         ),
         b"UID" => ParamVal::Scalar(SmallBytes::from(ctx.world.uid().to_string())),
         b"EUID" => ParamVal::Scalar(SmallBytes::from(ctx.world.euid().to_string())),

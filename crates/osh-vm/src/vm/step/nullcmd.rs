@@ -355,6 +355,22 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     match fc {
         osh_hir::FlowControl::Return(w) => {
+            let in_func_or_source = ctx.state.in_function()
+                || ctx
+                    .state
+                    .eval_context
+                    .iter()
+                    .any(|c| c.as_bytes() == b"file");
+            if ctx.state.policy.dialect == osh_core::DialectId::Bash && !in_func_or_source {
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    Some("return"),
+                    b"can only `return' from a function or sourced script",
+                );
+                ctx.state.last_status = ExitStatus(2);
+                return Ok(crate::error::ControlFlow::Normal);
+            }
             let code =
                 eval_opt_num(ctx, *w)?.map_or(ctx.state.last_status, |n| ExitStatus(n as i32));
             ctx.state.zerr_already_fired = false;

@@ -175,6 +175,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_underscore: Option<SmallBytes>,
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
     pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
+    pub(super) saved_return_trap: Option<Option<osh_state::TrapAction>>,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<(SavedFdFrame, Vec<tempfile::OwnedTempFile>)>,
@@ -205,6 +206,7 @@ impl CallFrame {
             saved_underscore: None,
             saved_sticky: None,
             saved_optind: None,
+            saved_return_trap: None,
             pushed_eval_context: false,
             pushed_call_trace: false,
             saved_redirs: Vec::new(),
@@ -233,7 +235,6 @@ impl CallFrame {
 pub struct SharedChunkCache(Arc<Mutex<FxHashMap<u64, Arc<BytecodeChunk>>>>);
 
 impl SharedChunkCache {
-    /// Creates an empty shared chunk cache.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

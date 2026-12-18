@@ -218,22 +218,42 @@ pub(crate) fn builtin_enable<W: OsWorld>(
 fn toggle_disabled<W: OsWorld>(
     cmd_name: &str,
     args: &[SmallBytes],
-    disable: bool,
+    mut disable: bool,
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
+    let is_bash_enable = cmd_name == "enable" && state.policy.dialect == osh_core::DialectId::Bash;
     let mut reswords = false;
     let mut patterns = false;
+    let mut show_all = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'r' => reswords = true,
-            b'p' => patterns = true,
+            b'n' if is_bash_enable => disable = true,
+            b'a' if is_bash_enable => show_all = true,
+            b'r' if !is_bash_enable => reswords = true,
+            b'p' if !is_bash_enable => patterns = true,
+            b'p' if is_bash_enable => {}
             b'a' | b'f' | b'm' | b's' => {}
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
     let rest = fp.rest();
+    if is_bash_enable && rest.is_empty() {
+        let mut out = Vec::new();
+        for name in
+            crate::registry::BuiltinRegistry::builtin_names_for_dialect(osh_core::DialectId::Bash)
+        {
+            let is_dis = state.disabled_builtins.contains(name);
+            if show_all || is_dis == disable {
+                out.extend_from_slice(if is_dis { b"enable -n " } else { b"enable " });
+                out.extend_from_slice(name);
+                out.push(b'\n');
+            }
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
     if rest.is_empty() {
         if patterns {
             if !state.disabled_patterns.is_empty() {

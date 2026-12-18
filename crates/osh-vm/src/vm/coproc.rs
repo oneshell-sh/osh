@@ -4,9 +4,11 @@
 //! protected high slots **before** `fork_subshell()` so post-fork parent registration in
 //! `state.private_fds` (`PrivateFdKind::CoprocPipe`) is purely in-memory and infallible.
 
-use osh_core::{ExitStatus, Fd};
-use osh_hir::{HirUnit, StmtId};
-use osh_state::PrivateFdKind;
+use std::collections::BTreeMap;
+
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_hir::{AssignScope, HirUnit, StmtId};
+use osh_state::{PrivateFdKind, Value};
 use osh_sys::{ForkOutcome, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
@@ -26,8 +28,10 @@ use crate::vm::pipeline::exec_async;
 pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    name: Option<Symbol>,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
     let (to_child_r, raw_to_child_w) = pipe_above_stdio(ctx.world)?;
     let (raw_from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {
         Ok(pair) => pair,
@@ -37,23 +41,28 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(err);
         }
     };
-    let to_child_w = match lift_to_protected_slot(ctx.state, ctx.world, raw_to_child_w) {
-        Ok(fd) => fd,
-        Err(err) => {
-            let _ = ctx.world.close_fd(to_child_r);
-            let _ = ctx.world.close_fd(raw_from_child_r);
-            let _ = ctx.world.close_fd(from_child_w);
-            return Err(err);
-        }
-    };
-    let from_child_r = match lift_to_protected_slot(ctx.state, ctx.world, raw_from_child_r) {
-        Ok(fd) => fd,
-        Err(err) => {
-            let _ = ctx.world.close_fd(to_child_r);
-            let _ = ctx.world.close_fd(to_child_w);
-            let _ = ctx.world.close_fd(from_child_w);
-            return Err(err);
-        }
+    let (to_child_w, from_child_r) = if is_bash {
+        (raw_to_child_w, raw_from_child_r)
+    } else {
+        let w = match lift_to_protected_slot(ctx.state, ctx.world, raw_to_child_w) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = ctx.world.close_fd(to_child_r);
+                let _ = ctx.world.close_fd(raw_from_child_r);
+                let _ = ctx.world.close_fd(from_child_w);
+                return Err(err);
+            }
+        };
+        let r = match lift_to_protected_slot(ctx.state, ctx.world, raw_from_child_r) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = ctx.world.close_fd(to_child_r);
+                let _ = ctx.world.close_fd(w);
+                let _ = ctx.world.close_fd(from_child_w);
+                return Err(err);
+            }
+        };
+        (w, r)
     };
 
     match ctx.world.fork_subshell() {
@@ -91,25 +100,53 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Parent { child }) => {
             let _ = ctx.world.close_fd(to_child_r);
             let _ = ctx.world.close_fd(from_child_w);
-            // Both endpoints were placed in unreserved protected slots before `fork_subshell()`,
-            // so post-fork registration is purely in-memory and infallible.
-            let read_h = ctx
-                .state
-                .private_fds
-                .register(PrivateFdKind::CoprocPipe, from_child_r);
-            let write_h = ctx
-                .state
-                .private_fds
-                .register(PrivateFdKind::CoprocPipe, to_child_w);
-            if let Some((old_in, old_out)) = ctx.state.coproc_fds.take() {
-                if let Some(h) = old_in {
-                    close_private_handle(ctx.state, ctx.world, &h);
+            if is_bash {
+                let arr_sym = name.unwrap_or_else(|| ctx.state.intern(b"COPROC"));
+                let mut map = BTreeMap::new();
+                map.insert(0, SmallBytes::from(from_child_r.as_raw().to_string()));
+                map.insert(1, SmallBytes::from(to_child_w.as_raw().to_string()));
+                let policy = ctx.state.policy.clone();
+                let _ = ctx.state.scopes.set_var(
+                    arr_sym,
+                    Value::SparseArray(Box::new(map)),
+                    AssignScope::Global,
+                    &policy,
+                );
+                let mut pid_name = ctx
+                    .state
+                    .interner
+                    .try_resolve(arr_sym)
+                    .unwrap_or(b"COPROC")
+                    .to_vec();
+                pid_name.extend_from_slice(b"_PID");
+                let pid_sym = ctx.state.intern(&pid_name);
+                let _ = ctx.state.scopes.set_var(
+                    pid_sym,
+                    Value::Scalar(SmallBytes::from(child.0.to_string())),
+                    AssignScope::Global,
+                    &policy,
+                );
+            } else {
+                // Both endpoints were placed in unreserved protected slots before `fork_subshell()`,
+                // so post-fork registration is purely in-memory and infallible.
+                let read_h = ctx
+                    .state
+                    .private_fds
+                    .register(PrivateFdKind::CoprocPipe, from_child_r);
+                let write_h = ctx
+                    .state
+                    .private_fds
+                    .register(PrivateFdKind::CoprocPipe, to_child_w);
+                if let Some((old_in, old_out)) = ctx.state.coproc_fds.take() {
+                    if let Some(h) = old_in {
+                        close_private_handle(ctx.state, ctx.world, &h);
+                    }
+                    if let Some(h) = old_out {
+                        close_private_handle(ctx.state, ctx.world, &h);
+                    }
                 }
-                if let Some(h) = old_out {
-                    close_private_handle(ctx.state, ctx.world, &h);
-                }
+                ctx.state.coproc_fds = Some((Some(read_h), Some(write_h)));
             }
-            ctx.state.coproc_fds = Some((Some(read_h), Some(write_h)));
             ctx.state.last_bg_pid = Some(child);
             ctx.state.last_status = ExitStatus::SUCCESS;
             Ok(ExitStatus::SUCCESS)

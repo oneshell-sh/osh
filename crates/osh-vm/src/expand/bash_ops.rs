@@ -71,6 +71,20 @@ pub(crate) fn try_resolve_bash_special<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Some(ParamVal::Array(names))
             }
         }
+        b"BASH_LINENO" => {
+            if ctx.state.call_trace.is_empty() {
+                Some(ParamVal::Unset)
+            } else {
+                let lines: Vec<SmallBytes> = ctx
+                    .state
+                    .call_trace
+                    .iter()
+                    .rev()
+                    .map(|(_, ln)| SmallBytes::from(ln.to_string()))
+                    .collect();
+                Some(ParamVal::Array(lines))
+            }
+        }
         b"BASH_SOURCE" => {
             let mut sources = Vec::new();
             for frame in ctx.state.scopes.frames.iter().rev() {
@@ -98,8 +112,8 @@ pub(crate) fn try_resolve_bash_special<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Returns the nameref target string (`x` or `a[1]`) if `sym` is a Bash nameref.
-/// Used by `${!r}` so namerefs expand to their target name even when the target is unset.
+/// Returns the final nameref target string (`x` or `a[1]`) if `sym` is a Bash nameref.
+/// Follows nameref chains (up to 64 hops) matching GNU bash 5.3 `${!r}` even when unset.
 pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
@@ -107,10 +121,19 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.dialect != DialectId::Bash {
         return None;
     }
-    let (target, sub, _) = ctx
-        .state
-        .scopes
-        .lookup_nameref_direct(sym, ctx.state.policy.scope_mode)?;
+    let mode = ctx.state.policy.scope_mode;
+    let (mut target, mut sub, _) = ctx.state.scopes.lookup_nameref_direct(sym, mode)?;
+    for _ in 0..64 {
+        if sub.is_some() {
+            break;
+        }
+        let Some((next_target, next_sub, _)) = ctx.state.scopes.lookup_nameref_direct(target, mode)
+        else {
+            break;
+        };
+        target = next_target;
+        sub = next_sub;
+    }
     let name = ctx.state.interner.try_resolve(target)?;
     let out = match sub {
         Some(s) => {

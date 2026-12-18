@@ -113,19 +113,15 @@ pub(super) fn check_var_set<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
     }
 
-    if let Some(sym) = ctx.state.interner.lookup(raw)
-        && let Ok(Some((target_sym, sub))) = ctx
+    // GNU bash 5.3: `[[ -v r ]]` returns false when `r` is a subscripted nameref (`declare -n r='a[1]'`).
+    if ctx.state.policy.dialect == DialectId::Bash
+        && let Some(sym) = ctx.state.interner.lookup(raw)
+        && let Ok(Some(_)) = ctx
             .state
             .scopes
             .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
-        && let Some(target_name) = ctx.state.interner.try_resolve(target_sym)
     {
-        let mut combined = Vec::with_capacity(target_name.len() + sub.len() + 2);
-        combined.extend_from_slice(target_name);
-        combined.push(b'[');
-        combined.extend_from_slice(sub.as_bytes());
-        combined.push(b']');
-        return check_var_set(ctx, &combined);
+        return false;
     }
 
     if raw == b"0" {

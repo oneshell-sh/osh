@@ -236,6 +236,44 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
     }
 }
 
+/// Runs a Bash `RETURN` trap on function exit, preserving `state.last_status` unless the trap
+/// explicitly executes `return` or `exit`.
+pub(super) fn run_return_trap<W: OsWorld>(
+    action: TrapAction,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<Option<ControlFlow>, VmError> {
+    let TrapAction::Run { source, dialect } = action else {
+        return Ok(None);
+    };
+    let saved_status = state.last_status;
+    let res = match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+        Ok(_) => Ok(None),
+        Err(VmError::Control(cf)) => Ok(Some(cf)),
+        Err(VmError::Exit(code)) => Ok(Some(ControlFlow::Exit(code))),
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(Some(ControlFlow::Return(r))) => {
+            state.last_status = r;
+            Ok(Some(ControlFlow::Return(r)))
+        }
+        Ok(Some(ControlFlow::Exit(e))) => {
+            state.last_status = e;
+            Ok(Some(ControlFlow::Exit(e)))
+        }
+        Ok(other) => {
+            state.last_status = saved_status;
+            Ok(other)
+        }
+        Err(e) => {
+            state.last_status = saved_status;
+            Err(e)
+        }
+    }
+}
+
 /// Runs any `EXIT` trap registered inside a forked subshell, pipeline stage, or `$(...)`.
 pub(super) fn run_subshell_exit_traps<W: OsWorld>(
     state: &mut ShellState,

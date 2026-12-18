@@ -166,7 +166,12 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
+        let saved_runtime = (state.policy.dialect != target_dialect)
+            .then(|| state.switch_dialect_runtime(target_dialect));
         let res = self.eval_bytes(state, world, target_dialect, &bytes);
+        if let Some(prev) = saved_runtime {
+            state.restore_dialect_runtime(prev);
+        }
         state.eval_context.pop();
         state.current_lineno = prev_lineno;
         state.current_source_file = prev_source;

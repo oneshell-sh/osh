@@ -460,6 +460,38 @@ impl ShellState {
         }
         found
     }
+    /// Switches `policy`, `syntax`, and `hot_opts` to `target` defaults (used for cross-dialect
+    /// sourcing and cross-dialect function calls), returning the previous runtime tuple.
+    pub fn switch_dialect_runtime(
+        &mut self,
+        target: DialectId,
+    ) -> (
+        Arc<osh_core::SemanticsPolicy>,
+        osh_core::SyntaxOptions,
+        HotOptions,
+    ) {
+        let prev = (Arc::clone(&self.policy), self.syntax, self.hot_opts);
+        self.policy = Arc::new(osh_core::SemanticsPolicy::for_dialect(target));
+        self.syntax = osh_core::SyntaxOptions::for_dialect(target, self.interactive);
+        self.hot_opts = HotOptions::for_dialect(target, self.interactive);
+        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
+        prev
+    }
+
+    /// Restores `(policy, syntax, hot_opts)` saved by [`Self::switch_dialect_runtime`].
+    pub fn restore_dialect_runtime(
+        &mut self,
+        saved: (
+            Arc<osh_core::SemanticsPolicy>,
+            osh_core::SyntaxOptions,
+            HotOptions,
+        ),
+    ) {
+        self.policy = saved.0;
+        self.syntax = saved.1;
+        self.hot_opts = saved.2;
+        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
+    }
 }
 
 #[cfg(test)]

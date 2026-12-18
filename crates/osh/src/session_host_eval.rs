@@ -85,11 +85,9 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
+        let saved_runtime = (state.policy.dialect != target_dialect)
+            .then(|| state.switch_dialect_runtime(target_dialect));
         state.syntax.interactive_comments = true;
-        let prev_dialect = state.policy.dialect;
-        if prev_dialect != target_dialect {
-            state.policy_mut().dialect = target_dialect;
-        }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let fctx = meta.map(|m| FileCacheCtx {
@@ -107,8 +105,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             fctx,
         );
         self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
+        if let Some(prev) = saved_runtime {
+            state.restore_dialect_runtime(prev);
         }
         state.syntax.interactive_comments = prev_comments;
         state.eval_context.pop();

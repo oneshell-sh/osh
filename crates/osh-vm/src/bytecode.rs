@@ -368,8 +368,10 @@ impl Compiler<'_> {
             }
         };
         Some(match self.func_line_base {
-            Some(base) => file_line.saturating_sub(base),
-            None => file_line,
+            Some(base) if self.unit.dialect != osh_core::DialectId::Bash => {
+                file_line.saturating_sub(base)
+            }
+            _ => file_line,
         })
     }
 

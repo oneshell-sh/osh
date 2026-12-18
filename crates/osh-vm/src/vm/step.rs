@@ -219,6 +219,12 @@ impl ShellVm {
                                 (saved_xtrace, Some(state.current_lineno), saved_source_file);
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
                                 (fn_last_arg, saved_sticky, saved_optind);
+                            if state.policy.dialect == osh_core::DialectId::Bash
+                                && !state.extra_option("functrace", false)
+                            {
+                                cf.saved_return_trap =
+                                    Some(state.traps.remove(osh_state::TrapTrigger::Return));
+                            }
                             (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
                             frames.push(cf);
                             Ok(ControlFlow::Normal)
@@ -253,9 +259,9 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecCoproc(stmt_id) => {
-                    if let Some((Stmt::Coproc { body, .. }, _)) = unit.stmt(stmt_id) {
+                    if let Some((Stmt::Coproc { name, body }, _)) = unit.stmt(stmt_id) {
                         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                        let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *body)?;
+                        let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *name, *body)?;
                     }
                     Ok(ControlFlow::Normal)
                 }

@@ -612,6 +612,14 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 ))
             }
             RedirOp::LessAnd | RedirOp::GreaterAnd => {
+                let fd = match fd {
+                    RedirFd::Default => RedirFd::Explicit(if op == RedirOp::LessAnd {
+                        osh_core::Fd::STDIN
+                    } else {
+                        osh_core::Fd::STDOUT
+                    }),
+                    other => other,
+                };
                 let kind = if !target_tok.quoted && target_raw.as_bytes() == b"-" {
                     RedirKind::Close
                 } else {

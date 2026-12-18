@@ -298,6 +298,24 @@ fn expand_bash_prompt_escapes<W: OsWorld, B: BuiltinDispatcher<W>>(
     SmallBytes::from(out)
 }
 
+fn resolve_nameref_final_sym<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    sym: Symbol,
+) -> Symbol {
+    let mode = ctx.state.policy.scope_mode;
+    let mut current = sym;
+    for _ in 0..64 {
+        let Some((next, sub, _)) = ctx.state.scopes.lookup_nameref_direct(current, mode) else {
+            break;
+        };
+        if sub.is_some() {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
 fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     target_sym: Option<Symbol>,
@@ -306,16 +324,8 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
         return SmallBytes::empty();
     };
     let mut out = Vec::new();
-    let is_nameref = ctx
-        .state
-        .scopes
-        .lookup_nameref_direct(sym, ctx.state.policy.scope_mode)
-        .is_some();
     let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
-        if is_nameref {
-            out.push(b'n');
-        }
-        return SmallBytes::from(out);
+        return SmallBytes::empty();
     };
     let f = slot.flags;
     if matches!(
@@ -332,9 +342,6 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if f.contains(VarFlags::LOWERCASE) {
         out.push(b'l');
-    }
-    if is_nameref {
-        out.push(b'n');
     }
     if f.contains(VarFlags::READONLY) {
         out.push(b'r');
@@ -357,9 +364,10 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
     val: &ParamVal,
     has_array_sub: bool,
 ) -> SmallBytes {
-    let Some(sym) = target_sym else {
+    let Some(raw_sym) = target_sym else {
         return SmallBytes::empty();
     };
+    let sym = resolve_nameref_final_sym(ctx, raw_sym);
     let Some(name) = ctx.state.interner.try_resolve(sym) else {
         return SmallBytes::empty();
     };
@@ -387,7 +395,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                             out.push(b' ');
                         }
                         out.extend_from_slice(format!("[{idx}]=").as_bytes());
-                        out.extend_from_slice(bash_quote_value(elem.as_bytes()).as_bytes());
+                        out.extend_from_slice(bash_double_quote_value(elem.as_bytes()).as_bytes());
                     }
                 } else {
                     for (idx, elem) in elems.iter().enumerate() {
@@ -395,7 +403,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                             out.push(b' ');
                         }
                         out.extend_from_slice(format!("[{idx}]=").as_bytes());
-                        out.extend_from_slice(bash_quote_value(elem.as_bytes()).as_bytes());
+                        out.extend_from_slice(bash_double_quote_value(elem.as_bytes()).as_bytes());
                     }
                 }
                 out.push(b')');
@@ -409,7 +417,10 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
                     out.push(b'[');
                     out.extend_from_slice(k.as_bytes());
                     out.extend_from_slice(b"]=");
-                    out.extend_from_slice(bash_quote_value(v.as_bytes()).as_bytes());
+                    out.extend_from_slice(bash_double_quote_value(v.as_bytes()).as_bytes());
+                }
+                if !pairs.is_empty() {
+                    out.push(b' ');
                 }
                 out.push(b')');
             }

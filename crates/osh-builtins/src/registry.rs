@@ -99,6 +99,11 @@ define_builtins![
     (b"bindkey", zle_comp::builtin_bindkey),
     (b"break", control::builtin_break),
     (b"builtin", system::builtin_builtin),
+    (
+        b"caller",
+        crate::bash_ext::builtin_caller,
+        DialectMask::BASH_ONLY
+    ),
     (b"cd", system::builtin_cd),
     (b"chdir", system::builtin_cd),
     (b"command", system::builtin_command),
@@ -108,6 +113,11 @@ define_builtins![
     (b"compdef", zle_comp::builtin_compdef),
     (b"compdescribe", crate::comp::builtin_compdescribe),
     (b"compfiles", crate::comp::builtin_compfiles),
+    (
+        b"compgen",
+        crate::bash_ext::builtin_compgen,
+        DialectMask::BASH_ONLY
+    ),
     (b"compgroups", crate::comp::builtin_compgroups),
     (b"compinit", zle_comp::builtin_compinit),
     (b"compquote", zle_comp::builtin_compquote),
