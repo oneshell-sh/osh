@@ -69,5 +69,5 @@ pub use expand::{
 pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};
 pub use traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
-pub use vm::tempfile::discard_live_temp_dirfds;
+pub use vm::tempfile::{discard_live_temp_dirfds, relocate_private_fd};
 pub use vm::{ExecCtx, ShellVm};

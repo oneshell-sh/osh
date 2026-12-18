@@ -489,7 +489,7 @@ fn zsystem_flock<W: OsWorld>(
             guard.retain(|entry| entry.fd != fd.as_raw());
             removed = guard.len() < before;
         }
-        if !removed {
+        if !removed && osh_vm::relocate_private_fd(state, world, fd).is_ok() {
             let _ = world.close_fd(fd);
         }
         return Ok(ExitStatus::SUCCESS);

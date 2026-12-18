@@ -45,6 +45,7 @@ pub mod bash_options;
 mod exec_tables;
 pub mod hot_options;
 pub mod module_features;
+pub mod private_fd;
 pub mod scope;
 mod scope_ops;
 pub mod shell_state;
@@ -63,6 +64,7 @@ mod tests_zsh;
 
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
+pub use private_fd::{PrivateFdHandle, PrivateFdKind, PrivateFdTable};
 pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
     VarSlot,

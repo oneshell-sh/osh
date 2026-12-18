@@ -7,7 +7,9 @@ use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
-use crate::redir::{SavedFdFrame, apply_single_redir, open_file_for_mode, open_redir_source_fd};
+use crate::redir::{
+    SavedFdFrame, apply_single_redir, install_opened_fd, open_file_for_mode, open_redir_source_fd,
+};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -181,12 +183,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } => {
                     let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
                     let opened = open_file_for_mode(ctx, path, *mode)?;
-                    frame.save_user_fd(ctx.state, ctx.world, *fd)?;
-                    if opened != *fd {
-                        let dup_res = ctx.world.dup2(opened, *fd);
-                        let _ = ctx.world.close_fd(opened);
-                        dup_res?;
-                    }
+                    install_opened_fd(ctx.state, ctx.world, frame, opened, *fd)?;
                 }
                 ExpandedRedir::DupOutMulti { redir, .. } | ExpandedRedir::Single(redir) => {
                     apply_single_redir(ctx, unit, redir, frame)?;
@@ -234,19 +231,12 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                     } else {
                         let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
                         let opened = open_file_for_mode(ctx, path, *mode)?;
-                        frame.save_user_fd(ctx.state, ctx.world, *fd)?;
-                        if opened != *fd {
-                            let dup_res = ctx.world.dup2(opened, *fd);
-                            let _ = ctx.world.close_fd(opened);
-                            dup_res?;
-                        }
+                        install_opened_fd(ctx.state, ctx.world, frame, opened, *fd)?;
                     }
                 }
                 ExpandedRedir::DupOutMulti { fd, src_fd, redir } => {
                     if out_counts.get(fd).copied().unwrap_or(0) > 1 {
-                        crate::vm::tempfile::relocate_live_temp_dirfd(
-                            ctx.state, ctx.world, *src_fd,
-                        )?;
+                        crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, *src_fd)?;
                         let dup_copy = ctx.world.dup_high_cloexec(*src_fd, min_fd)?;
                         out_groups.entry(*fd).or_default().push(dup_copy);
                     } else {
@@ -301,10 +291,11 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         frame.push_multio_child(pid);
         if pipe_w == target_fd {
-            let _ = ctx.world.set_cloexec(pipe_w, false);
+            ctx.world.set_cloexec(pipe_w, false)?;
         } else {
-            ctx.world.dup2(pipe_w, target_fd)?;
+            let dup_res = ctx.world.dup2(pipe_w, target_fd);
             let _ = ctx.world.close_fd(pipe_w);
+            dup_res?;
         }
     }
 
@@ -325,10 +316,11 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         frame.push_multio_child(pid);
         if pipe_r == target_fd {
-            let _ = ctx.world.set_cloexec(pipe_r, false);
+            ctx.world.set_cloexec(pipe_r, false)?;
         } else {
-            ctx.world.dup2(pipe_r, target_fd)?;
+            let dup_res = ctx.world.dup2(pipe_r, target_fd);
             let _ = ctx.world.close_fd(pipe_r);
+            dup_res?;
         }
     }
 

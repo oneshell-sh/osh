@@ -11,6 +11,7 @@ use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hot_options::HotOptions;
+use crate::private_fd::{PrivateFdHandle, PrivateFdTable};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
     AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
@@ -94,7 +95,7 @@ pub struct ShellState {
     pub hot_opts: HotOptions,
     pub xtrace_local: bool,
     /// Preserved pre-redirection stderr FD used for `XTRACE` inside redirected builtins (`.`/`source`/`eval`).
-    pub xtrace_fd: Option<Fd>,
+    pub xtrace_fd: Option<PrivateFdHandle>,
     pub no_exec: bool,
     pub noerrexit: u32,
     pub noerrreturn: u32,
@@ -119,7 +120,7 @@ pub struct ShellState {
     pub suppress_next_xtrace: bool,
     pub has_tty: bool,
     pub seconds_start: Instant,
-    pub live_temp_dirfds: Vec<Arc<std::sync::atomic::AtomicI32>>,
+    pub private_fds: PrivateFdTable,
 }
 
 impl Default for ShellState {
@@ -202,7 +203,7 @@ impl ShellState {
             suppress_next_xtrace: false,
             has_tty: false,
             seconds_start: Instant::now(),
-            live_temp_dirfds: Vec::new(),
+            private_fds: PrivateFdTable::new(),
         }
     }
 
@@ -280,7 +281,6 @@ impl ShellState {
     pub fn fork_logical(&self) -> Self {
         let mut child = self.clone();
         child.subshell_depth = child.subshell_depth.saturating_add(1);
-        child.live_temp_dirfds.clear();
         child
     }
 

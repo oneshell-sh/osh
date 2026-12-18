@@ -251,7 +251,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.world.close_fd(pipes[n - 2].1);
         let mut saved = SavedFdFrame::new();
         let setup = saved
-            .save_fd(ctx.world, Fd::STDIN)
+            .save_fd(ctx.state, ctx.world, Fd::STDIN)
             .and_then(|()| ctx.world.dup2(last_read, Fd::STDIN).map_err(VmError::Sys));
         let _ = ctx.world.close_fd(last_read);
         if let Err(err) = setup {
@@ -310,9 +310,13 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
                 (i + 1 < n && pipe_stderr.get(i).copied().unwrap_or(false)).then(|| pipes[i].1),
             ),
         ] {
-            if let Some(fd) = src {
-                saved.save_fd(ctx.world, dst)?;
-                ctx.world.dup2(fd, dst)?;
+            if let Some(fd) = src
+                && let Err(err) = saved
+                    .save_fd(ctx.state, ctx.world, dst)
+                    .and_then(|()| ctx.world.dup2(fd, dst).map_err(VmError::Sys))
+            {
+                let _ = saved.restore(ctx.state, ctx.world);
+                return Err(err);
             }
         }
 
@@ -405,7 +409,7 @@ fn capture_stdout_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(Vec<u8>, Result<ExitStatus, VmError>), VmError> {
     let mut saved = SavedFdFrame::new();
     let setup = saved
-        .save_fd(ctx.world, Fd::STDOUT)
+        .save_fd(ctx.state, ctx.world, Fd::STDOUT)
         .and_then(|()| ctx.world.dup2(wfd, Fd::STDOUT).map_err(VmError::Sys));
     let _ = ctx.world.close_fd(wfd);
     if let Err(err) = setup {
@@ -651,14 +655,7 @@ impl crate::vm::ShellVm {
         }
     }
 
-    pub(crate) fn record_temp_file(
-        &mut self,
-        state: &mut osh_state::ShellState,
-        entry: crate::vm::tempfile::OwnedTempFile,
-    ) {
-        state
-            .live_temp_dirfds
-            .push(std::sync::Arc::clone(&entry.dirfd));
+    pub(crate) fn record_temp_file(&mut self, entry: crate::vm::tempfile::OwnedTempFile) {
         match self.temp_file_scopes.last_mut() {
             Some(top) => top.push(entry),
             None => self.temp_file_scopes.push(vec![entry]),

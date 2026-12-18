@@ -217,7 +217,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let _ = assign_res?;
             }
         }
-        saved.commit_permanent(ctx.world);
+        saved.commit_permanent(ctx.state, ctx.world);
         detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         ctx.state.last_status = ExitStatus::SUCCESS;

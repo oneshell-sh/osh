@@ -1,10 +1,9 @@
 //! Directory-descriptor-anchored `=(...)` tempfile creation and cleanup (`openat`/`unlinkat`).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{Fd, NulFreeBytes, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
 use osh_sys::{OpenFlags, OsWorld};
 
 use crate::error::VmError;
@@ -19,7 +18,7 @@ use crate::vm::ExecCtx;
 /// `unlink_at(dirfd, leaf)` removes the exact created inode even across `cd` or dir rename.
 #[derive(Debug)]
 pub(crate) struct OwnedTempFile {
-    pub(crate) dirfd: Arc<AtomicI32>,
+    pub(crate) dirfd: PrivateFdHandle,
     pub(crate) leaf: NulFreeBytes,
 }
 
@@ -87,13 +86,14 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let _ = ctx.world.close_fd(dirfd);
                     return Err(VmError::Sys(err));
                 }
-                ctx.vm.record_temp_file(
-                    ctx.state,
-                    OwnedTempFile {
-                        dirfd: Arc::new(AtomicI32::new(dirfd.as_raw())),
-                        leaf,
-                    },
-                );
+                let dirfd_handle = ctx
+                    .state
+                    .private_fds
+                    .register(PrivateFdKind::TempDirAnchor, dirfd);
+                ctx.vm.record_temp_file(OwnedTempFile {
+                    dirfd: dirfd_handle,
+                    leaf,
+                });
                 let mut full_path = Vec::with_capacity(pfx.len() + suffix.len());
                 full_path.extend_from_slice(pfx);
                 full_path.extend_from_slice(suffix.as_bytes());
@@ -117,29 +117,24 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
     ))
 }
 
-/// Relocates any live internal `=(...)` directory anchor occupying `target` to a fresh high
-/// `O_CLOEXEC` descriptor before a user redirection overwrites, duplicates, or closes `target`.
-pub(crate) fn relocate_live_temp_dirfd<W: OsWorld>(
+/// Relocates any live shell-private descriptor (temp directory anchor or saved backup FD)
+/// occupying `target` to a fresh high `O_CLOEXEC` descriptor before a user redirection or
+/// `SavedFdFrame::restore` overwrites, duplicates, stats, or closes `target`.
+pub fn relocate_private_fd<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     target: Fd,
 ) -> Result<(), VmError> {
-    let target_raw = target.as_raw();
-    let Some(handle) = state
-        .live_temp_dirfds
-        .iter()
-        .find(|h| h.load(Ordering::Relaxed) == target_raw)
-        .cloned()
-    else {
+    let Some(handle) = state.private_fds.find_by_fd(target) else {
         return Ok(());
     };
-    let preferred = Fd::new(target_raw.saturating_add(1).max(10))
+    let preferred = Fd::new(target.as_raw().saturating_add(1).max(10))
         .unwrap_or_else(|_| Fd::new(10).expect("10 is non-negative"));
     let fallback = Fd::new(10).expect("10 is non-negative");
     let new_fd = world
         .dup_high_cloexec(target, preferred)
         .or_else(|_| world.dup_high_cloexec(target, fallback))?;
-    handle.store(new_fd.as_raw(), Ordering::Relaxed);
+    handle.store(new_fd);
     let _ = world.close_fd(target);
     Ok(())
 }
@@ -147,8 +142,8 @@ pub(crate) fn relocate_live_temp_dirfd<W: OsWorld>(
 /// Closes every inherited `=(...)` directory descriptor tracked on `state` in a forked child
 /// without unlinking parent-owned tempfiles.
 pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    for handle in state.live_temp_dirfds.drain(..) {
-        if let Ok(fd) = Fd::new(handle.swap(-1, Ordering::Relaxed)) {
+    for handle in state.private_fds.drain_kind(PrivateFdKind::TempDirAnchor) {
+        if let Some(fd) = handle.take() {
             let _ = world.close_fd(fd);
         }
     }
@@ -156,7 +151,7 @@ pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut 
 
 impl crate::vm::ShellVm {
     /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, removes its
-    /// descriptor handle from `state.live_temp_dirfds`, and closes `dirfd`.
+    /// descriptor handle from `state.private_fds`, and closes `dirfd`.
     pub(crate) fn cleanup_temp_files<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -164,14 +159,8 @@ impl crate::vm::ShellVm {
         temps: Vec<OwnedTempFile>,
     ) {
         for entry in temps {
-            if let Some(pos) = state
-                .live_temp_dirfds
-                .iter()
-                .rposition(|h| Arc::ptr_eq(h, &entry.dirfd))
-            {
-                state.live_temp_dirfds.swap_remove(pos);
-            }
-            if let Ok(fd) = Fd::new(entry.dirfd.swap(-1, Ordering::Relaxed)) {
+            state.private_fds.unregister(&entry.dirfd);
+            if let Some(fd) = entry.dirfd.take() {
                 let _ = world.unlink_at(fd, &entry.leaf);
                 let _ = world.close_fd(fd);
             }

@@ -1,15 +1,17 @@
 //! I/O redirection applicator with CLOEXEC FD restoration, heredocs, and Zsh `MULTIOS`.
 
+mod frame;
 mod multios;
 
 use std::io;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, Pid};
+use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{Value, VarFlags};
-use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError, WaitOpts};
-use smallvec::SmallVec;
+use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError};
 
+pub use self::frame::SavedFdFrame;
+use self::frame::install_opened_fd;
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::redir::multios::{apply_redirs_multios, default_fd_for};
@@ -17,176 +19,10 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Minimum descriptor used for shell-internal saved FDs (`fcntl(F_DUPFD_CLOEXEC, 10)`).
-const SAVED_FD_MIN: u32 = 10;
+pub(super) const SAVED_FD_MIN: u32 = 10;
 
 /// Maximum heredoc/herestring payload written directly into a pipe without forking a feeder.
 const INLINE_HEREDOC_MAX: usize = 32 * 1024;
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-struct SavedFdEntry {
-    target: Fd,
-    /// `Some(hi)` restores `dup2(hi, target)` + `close(hi)`; `None` closes `target`.
-    saved: Option<Fd>,
-}
-
-/// RAII-style record of file descriptors saved before applying redirections.
-///
-/// Always restored via [`Self::restore`] so saved descriptors never leak across commands
-/// or child `exec` calls.
-#[derive(Default, Debug)]
-pub struct SavedFdFrame {
-    entries: SmallVec<[SavedFdEntry; 4]>,
-    proc_subs: SmallVec<[(Fd, Pid); 2]>,
-    multio_children: SmallVec<[Pid; 2]>,
-}
-
-impl SavedFdFrame {
-    /// Creates an empty saved-FD frame.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns `true` when no descriptors, process substitutions, or multio helpers were recorded.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.proc_subs.is_empty() && self.multio_children.is_empty()
-    }
-
-    /// Returns the saved high-FD copy of `target` if `target` was backed up in this frame.
-    #[must_use]
-    pub(crate) fn saved_fd_for(&self, target: Fd) -> Option<Fd> {
-        self.entries
-            .iter()
-            .find(|e| e.target == target)
-            .and_then(|e| e.saved)
-    }
-
-    pub(crate) fn extend_proc_subs(&mut self, items: impl IntoIterator<Item = (Fd, Pid)>) {
-        self.proc_subs.extend(items);
-    }
-
-    pub(super) fn push_multio_child(&mut self, pid: Pid) {
-        self.multio_children.push(pid);
-    }
-
-    /// Saves `target` to a high `FD_CLOEXEC` descriptor (`>= 10`) unless already saved in this frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VmError::Sys`] on unexpected `fcntl` errors other than `EBADF`.
-    pub fn save_fd<W: OsWorld>(&mut self, world: &mut W, target: Fd) -> Result<(), VmError> {
-        if self.entries.iter().any(|e| e.target == target) {
-            return Ok(());
-        }
-        let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-        let saved = match world.dup_high_cloexec(target, min_fd) {
-            Ok(hi) => Some(hi),
-            Err(err) if is_ebadf(err) => None,
-            Err(err) => return Err(VmError::Sys(err)),
-        };
-        self.entries.push(SavedFdEntry { target, saved });
-        Ok(())
-    }
-
-    pub(crate) fn save_user_fd<W: OsWorld>(
-        &mut self,
-        state: &mut osh_state::ShellState,
-        world: &mut W,
-        target: Fd,
-    ) -> Result<(), VmError> {
-        crate::vm::tempfile::relocate_live_temp_dirfd(state, world, target)?;
-        self.save_fd(world, target)
-    }
-
-    /// Restores every saved descriptor in reverse order and waits for any multio helper children.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first non-benign [`VmError`] encountered while restoring descriptors.
-    pub fn restore<W: OsWorld>(
-        self,
-        state: &mut osh_state::ShellState,
-        world: &mut W,
-    ) -> Result<(), VmError> {
-        let mut first_err: Option<VmError> = None;
-        for entry in self.entries.into_iter().rev() {
-            if let Err(err) =
-                crate::vm::tempfile::relocate_live_temp_dirfd(state, world, entry.target)
-            {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                if let Some(hi) = entry.saved {
-                    let _ = world.close_fd(hi);
-                }
-                continue;
-            }
-            match entry.saved {
-                Some(hi) => {
-                    if let Err(err) = world.dup2(hi, entry.target)
-                        && first_err.is_none()
-                    {
-                        first_err = Some(VmError::Sys(err));
-                    }
-                    let _ = world.close_fd(hi);
-                }
-                None => {
-                    let _ = world.close_fd(entry.target);
-                }
-            }
-        }
-        for (fd, _) in &self.proc_subs {
-            let _ = world.close_fd(*fd);
-        }
-        for (_, pid) in self.proc_subs {
-            loop {
-                match world.wait_pid(pid, WaitOpts::default()) {
-                    Ok(_) => break,
-                    Err(err) if err.is_interrupted() => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-        for pid in self.multio_children {
-            loop {
-                match world.wait_pid(pid, WaitOpts::default()) {
-                    Ok(_) => break,
-                    Err(err) if err.is_interrupted() => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
-    /// Commits redirected descriptors permanently (used by `exec` without a command),
-    /// closing only the high backup copies and waiting for any helper children.
-    pub fn commit_permanent<W: OsWorld>(self, world: &mut W) {
-        for entry in self.entries {
-            if let Some(hi) = entry.saved {
-                let _ = world.close_fd(hi);
-            }
-        }
-        for (fd, _) in &self.proc_subs {
-            let _ = world.close_fd(*fd);
-        }
-        for (_, pid) in self.proc_subs {
-            loop {
-                match world.wait_pid(pid, WaitOpts::default()) {
-                    Ok(_) => break,
-                    Err(err) if err.is_interrupted() => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-        // Leave `self.multio_children` running until the permanent descriptor is closed.
-    }
-}
 
 /// Applies an ordered slice of HIR redirections, returning a [`SavedFdFrame`] for restoration.
 ///
@@ -263,13 +99,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     match &redir.kind {
         RedirKind::File { .. } | RedirKind::HereDoc { .. } | RedirKind::HereString(_) => {
             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-            frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
-            if opened != target_fd {
-                let dup_res = ctx.world.dup2(opened, target_fd);
-                let _ = ctx.world.close_fd(opened);
-                dup_res?;
-            }
-            Ok(())
+            install_opened_fd(ctx.state, ctx.world, frame, opened, target_fd)
         }
         RedirKind::Close => {
             frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
@@ -323,7 +153,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     None => (raw, false),
                 };
                 if let Some(src_fd) = parse_fd_bytes(num_bytes) {
-                    crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, src_fd)?;
+                    crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, src_fd)?;
                     // Validate/copy `src_fd` BEFORE `frame.save_user_fd`, so saving `target_fd`
                     // onto a free FD >= 10 cannot accidentally re-open a closed `src_fd`.
                     let min_fd =
@@ -371,8 +201,8 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 (false, false) => OpenMode::Write,
             };
             let opened = open_file_for_mode(ctx, expanded.as_bytes(), mode)?;
-            frame.save_fd(ctx.world, Fd::STDOUT)?;
-            frame.save_fd(ctx.world, Fd::STDERR)?;
+            frame.save_user_fd(ctx.state, ctx.world, Fd::STDOUT)?;
+            frame.save_user_fd(ctx.state, ctx.world, Fd::STDERR)?;
             let r1 = ctx.world.dup2(opened, Fd::STDOUT);
             let r2 = ctx.world.dup2(opened, Fd::STDERR);
             if opened != Fd::STDOUT && opened != Fd::STDERR {
@@ -407,7 +237,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(ref val) = slot.value {
                 let raw = val.to_int();
                 if let Ok(fd) = Fd::new(raw as i32) {
-                    crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, fd)?;
+                    crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, fd)?;
                     if let Err(err) = ctx.world.close_fd(fd) {
                         if is_ebadf(err) {
                             return Err(VmError::Runtime(format!(
@@ -437,7 +267,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let scalar = val.to_scalar_bytes(b' ');
         if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes()) {
-            crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, existing_fd)?;
+            crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, existing_fd)?;
             if ctx.world.fstat_fd(existing_fd).is_ok() {
                 return Err(VmError::Runtime(format!(
                     "can't clobber parameter {var_name} containing file descriptor {}",
@@ -461,7 +291,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     String::from_utf8_lossy(raw)
                 ))
             })?;
-            crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, src_fd)?;
+            crate::vm::tempfile::relocate_private_fd(ctx.state, ctx.world, src_fd)?;
             let hi = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
                 if is_ebadf(err) {
                     VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
@@ -693,7 +523,7 @@ fn parse_fd_bytes(raw: &[u8]) -> Option<Fd> {
 const ERRNO_EBADF: i32 = 9;
 
 #[inline]
-fn is_ebadf(err: SysError) -> bool {
+pub(super) fn is_ebadf(err: SysError) -> bool {
     err.errno() == ERRNO_EBADF
 }
 

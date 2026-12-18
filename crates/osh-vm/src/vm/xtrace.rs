@@ -132,8 +132,16 @@ pub(crate) fn emit_xtrace_assigns<W: OsWorld>(
         return;
     }
     line.push(b'\n');
-    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
-    let _ = write_all_fd(world, out_fd, &line);
+    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
+}
+
+#[inline]
+fn xtrace_out_fd(state: &ShellState) -> Fd {
+    state
+        .xtrace_fd
+        .as_ref()
+        .and_then(osh_state::PrivateFdHandle::current)
+        .unwrap_or(Fd::STDERR)
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -174,8 +182,7 @@ pub(crate) fn emit_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, bo
     line.extend_from_slice(ps4.as_bytes());
     line.extend_from_slice(body);
     line.push(b'\n');
-    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
-    let _ = write_all_fd(world, out_fd, &line);
+    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
 }
 
 /// Emits an `xtrace` line for a simple command's expanded `argv` (and optional prefix assigns).
@@ -204,8 +211,7 @@ pub(crate) fn emit_xtrace_argv<W: OsWorld>(state: &ShellState, world: &mut W, ar
         }
     }
     line.push(b'\n');
-    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
-    let _ = write_all_fd(world, out_fd, &line);
+    let _ = write_all_fd(world, xtrace_out_fd(state), &line);
 }
 
 /// Emits an `xtrace` line for a `[[ ... ]]` conditional command.

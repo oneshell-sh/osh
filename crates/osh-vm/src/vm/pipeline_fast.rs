@@ -383,7 +383,7 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     for &dst in targets {
         if let Err(err) = saved
-            .save_fd(ctx.world, dst)
+            .save_fd(ctx.state, ctx.world, dst)
             .and_then(|()| ctx.world.dup2(pipe0_w, dst).map_err(VmError::Sys))
         {
             let _ = saved.restore(ctx.state, ctx.world);

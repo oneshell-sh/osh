@@ -377,13 +377,13 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let mut saved = SavedFdFrame::new();
     let setup = saved
-        .save_fd(ctx.world, Fd::STDOUT)
+        .save_fd(ctx.state, ctx.world, Fd::STDOUT)
         .and_then(|()| ctx.world.dup2(wfd, Fd::STDOUT).map_err(VmError::Sys))
         .and_then(|()| {
             if redirs.stderr_actions.is_empty() {
                 Ok(true)
             } else {
-                saved.save_fd(ctx.world, Fd::STDERR)?;
+                saved.save_fd(ctx.state, ctx.world, Fd::STDERR)?;
                 Ok(apply_inproc_stderr_actions(
                     ctx.world,
                     &redirs.stderr_actions,

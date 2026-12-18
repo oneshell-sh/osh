@@ -383,7 +383,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ) && matches!(r.kind, osh_hir::RedirKind::Close)
                     })
                 });
-                let prev_xtrace_fd = ctx.state.xtrace_fd;
+                let prev_xtrace_fd = ctx.state.xtrace_fd.clone();
                 if prev_xtrace_fd.is_none()
                     && let Some(saved_err) = saved_redirs.saved_fd_for(Fd::STDERR)
                 {
