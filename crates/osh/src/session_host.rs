@@ -3,21 +3,20 @@
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes, SourceId, SyntaxOptions};
+use osh_core::{ExitStatus, SourceId, SyntaxOptions};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::HirUnit;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
 use osh_vm::vm::SharedChunkCache;
-use osh_vm::{ControlFlow, EvalHost, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
+use osh_vm::{ControlFlow, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
 use crate::alias_snapshot::AliasSnapshot;
 pub(crate) use crate::bc_cache::read_file_with_meta_via_world;
 use crate::bc_cache::{
     BytecodeDiskCache, CacheMode, FileCacheCtx, RecordedChunk, compute_eval_cache_key,
-    compute_file_cache_key, disabled_reswords_fp, encode_recorded_bundle, format_file_syntax_error,
-    load_zwc_or_warn, write_file_via_world, write_stderr_all,
+    compute_file_cache_key, disabled_reswords_fp, format_file_syntax_error, load_zwc_or_warn,
+    write_stderr_all,
 };
 use crate::dialect_dispatch::AnyFrontend;
 use crate::histfile::HistFileTracker;
@@ -52,13 +51,13 @@ impl SessionHost {
         }
     }
 
-    fn alloc_source_id(&mut self) -> SourceId {
+    pub(crate) fn alloc_source_id(&mut self) -> SourceId {
         let id = SourceId(self.next_source_id);
         self.next_source_id = self.next_source_id.wrapping_add(1);
         id
     }
 
-    fn take_vm(&mut self) -> ShellVm {
+    pub(crate) fn take_vm(&mut self) -> ShellVm {
         let mut vm = self.vm_pool.pop().unwrap_or_else(|| {
             let mut v = ShellVm::new_lazy_jit(self.jit_enabled);
             v.set_arith_parser(osh_parse_zsh::parse_arith_str);
@@ -70,14 +69,14 @@ impl SessionHost {
         vm
     }
 
-    fn return_vm(&mut self, vm: ShellVm) {
+    pub(crate) fn return_vm(&mut self, vm: ShellVm) {
         if self.vm_pool.len() < MAX_POOLED_VMS {
             self.vm_pool.push(vm);
         }
     }
 
     #[inline]
-    fn current_alias_content_fp(&mut self, state: &ShellState) -> u64 {
+    pub(crate) fn current_alias_content_fp(&mut self, state: &ShellState) -> u64 {
         if state.aliases.is_empty() {
             0
         } else {
@@ -312,7 +311,7 @@ impl SessionHost {
         clippy::too_many_arguments,
         reason = "batch parse+compile helper carries fixed syntax and cache fingerprints"
     )]
-    fn parse_compile_batch(
+    pub(crate) fn parse_compile_batch(
         &mut self,
         state: &mut ShellState,
         source_id: SourceId,
@@ -463,7 +462,7 @@ impl SessionHost {
         clippy::too_many_arguments,
         reason = "autoload cache path carries file identity and wrapper mode"
     )]
-    fn eval_autoload_file<W: OsWorld>(
+    pub(crate) fn eval_autoload_file<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
         world: &mut W,
@@ -558,193 +557,5 @@ impl SessionHost {
             builtins,
             recorded.into_iter().map(|r| r.chunk),
         )
-    }
-}
-
-impl<W: OsWorld> EvalHost<W> for SessionHost {
-    fn eval_bytes(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        dialect: DialectId,
-        source: &[u8],
-    ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.policy.dialect;
-        if prev_dialect != dialect {
-            state.policy_mut().dialect = dialect;
-        }
-        let mut nested_vm = self.take_vm();
-        let mut builtins = BuiltinRegistry::new();
-        let res = self.eval_batch(state, world, &mut nested_vm, &mut builtins, source, false);
-        self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
-        }
-        res
-    }
-
-    fn source_file(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        path: &SmallBytes,
-        dialect: Option<DialectId>,
-        args: &[SmallBytes],
-    ) -> Result<ExitStatus, VmError> {
-        let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
-        let target_dialect = dialect.unwrap_or(state.policy.dialect);
-        let prev_comments = state.syntax.interactive_comments;
-        let prev_source = state.current_source_file.replace(path.clone());
-        let prev_script_name = state.script_name.replace(path.clone());
-        let prev_arg0 = if state.get_zsh_option("function_argzero").unwrap_or(true) {
-            Some(std::mem::replace(&mut state.arg0, path.clone()))
-        } else {
-            None
-        };
-        let prev_positional = if args.is_empty() {
-            None
-        } else {
-            let old = state.scopes.positional_params().to_vec();
-            state.scopes.set_positional_params(args.to_vec());
-            Some(old)
-        };
-        state.syntax.interactive_comments = true;
-        let prev_dialect = state.policy.dialect;
-        if prev_dialect != target_dialect {
-            state.policy_mut().dialect = target_dialect;
-        }
-        let mut nested_vm = self.take_vm();
-        let mut builtins = BuiltinRegistry::new();
-        let fctx = meta.map(|m| FileCacheCtx {
-            path: path.as_bytes(),
-            meta: m,
-        });
-        let res = self.eval_incremental(
-            state,
-            world,
-            &mut nested_vm,
-            &mut builtins,
-            &bytes,
-            true,
-            fctx,
-        );
-        self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
-        }
-        state.syntax.interactive_comments = prev_comments;
-        state.current_source_file = prev_source;
-        state.script_name = prev_script_name;
-        if let Some(prev) = prev_arg0 {
-            state.arg0 = prev;
-        }
-        if let Some(old) = prev_positional {
-            state.scopes.set_positional_params(old);
-        }
-        match res {
-            Err(VmError::Control(ControlFlow::Return(status))) => {
-                state.last_status = status;
-                Ok(status)
-            }
-            other => other,
-        }
-    }
-
-    fn exec_hir_unit(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        unit: &HirUnit,
-    ) -> Result<ExitStatus, VmError> {
-        let mut nested_vm = self.take_vm();
-        let mut builtins = BuiltinRegistry::new();
-        let res = nested_vm.exec_hir(state, world, &mut builtins, self, unit);
-        self.return_vm(nested_vm);
-        res
-    }
-
-    fn eval_autoload_bytes(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        dialect: DialectId,
-        path: &SmallBytes,
-        meta: FileMeta,
-        source: &[u8],
-        wrapped: bool,
-    ) -> Result<ExitStatus, VmError> {
-        let prev_dialect = state.policy.dialect;
-        if prev_dialect != dialect {
-            state.policy_mut().dialect = dialect;
-        }
-        let mut nested_vm = self.take_vm();
-        let mut builtins = BuiltinRegistry::new();
-        let res = self.eval_autoload_file(
-            state,
-            world,
-            &mut nested_vm,
-            &mut builtins,
-            path.as_bytes(),
-            meta,
-            source,
-            wrapped,
-        );
-        self.return_vm(nested_vm);
-        if state.policy.dialect != prev_dialect {
-            state.policy_mut().dialect = prev_dialect;
-        }
-        res
-    }
-
-    fn compile_zwc_file(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        src_path: &SmallBytes,
-        zwc_path: &SmallBytes,
-        unaliased: bool,
-    ) -> Result<ExitStatus, VmError> {
-        let (bytes, meta_opt) = read_file_with_meta_via_world(world, src_path.as_bytes())?;
-        let meta = meta_opt.unwrap_or(FileMeta {
-            size: bytes.len() as u64,
-            is_file: true,
-            ..FileMeta::default()
-        });
-        let source_id = self.alloc_source_id();
-        let mut syntax_opts = state.syntax;
-        syntax_opts.interactive_comments = true;
-        if unaliased {
-            syntax_opts.alias_mode = AliasMode::Disabled;
-        }
-        let alias_fp = if unaliased {
-            0
-        } else {
-            self.current_alias_content_fp(state)
-        };
-        let dis_fp = disabled_reswords_fp(&state.disabled_reswords);
-        let recorded = self.parse_compile_batch(
-            state,
-            source_id,
-            &bytes,
-            syntax_opts,
-            alias_fp,
-            dis_fp,
-            !unaliased,
-            Some((src_path.as_bytes(), false)),
-        )?;
-        let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
-        let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);
-        write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
-        Ok(ExitStatus::SUCCESS)
-    }
-
-    fn ensure_history_loaded(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-    ) -> Option<SmallBytes> {
-        self.interactive_hist_enabled
-            .then(|| self.hist_tracker.ensure_started_for_scope(state, world))
-            .flatten()
     }
 }

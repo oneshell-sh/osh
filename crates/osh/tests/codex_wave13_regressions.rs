@@ -274,3 +274,141 @@ fn finding5_mapfile_and_readarray_preserve_target_on_invalid_fd() {
         );
     }
 }
+
+#[test]
+fn finding_hist_identity_blocks_aliases_links_and_histfile_switch_until_read_succeeds() {
+    let dir = std::env::temp_dir().join(format!("osh-w14-hist-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let hist_a = dir.join("hist_a");
+    let hist_b = dir.join("hist_b");
+    let hist_dot = dir.join(".").join("hist_a");
+    let hist_sym = dir.join("hist_sym");
+    let hist_hard = dir.join("hist_hard");
+    let seed = b"echo important_history_1\necho important_history_2\n";
+    std::fs::write(&hist_a, seed).expect("seed hist_a");
+    std::os::unix::fs::symlink(&hist_a, &hist_sym).expect("symlink hist_sym");
+    std::fs::hard_link(&hist_a, &hist_hard).expect("hardlink hist_hard");
+    std::fs::set_permissions(&hist_a, std::fs::Permissions::from_mode(0o200)).expect("chmod 0200");
+
+    let mut sess = ShellSession::new_fast(UnixWorld::new(), DialectId::Zsh, true);
+    let setup = format!(
+        "HISTFILE='{a}'\nHISTSIZE=100\nSAVEHIST=0\nprecmd() {{\n  if (( ! _did )); then\n    _did=1\n    fc -l >/dev/null 2>&1\n    fc -W '{dot}' 2>/dev/null; RC_DOT=$?\n    fc -W '{sym}' 2>/dev/null; RC_SYM=$?\n    fc -W '{hard}' 2>/dev/null; RC_HARD=$?\n    HISTFILE='{b}'\n    fc -l >/dev/null 2>&1\n    fc -W '{a}' 2>/dev/null; RC_AFTER_SWITCH=$?\n    fc -W '{dot}' 2>/dev/null; RC_AFTER_SWITCH_DOT=$?\n  fi\n}}\n",
+        a = hist_a.display(),
+        b = hist_b.display(),
+        dot = hist_dot.display(),
+        sym = hist_sym.display(),
+        hard = hist_hard.display(),
+    );
+    assert_eq!(sess.eval_source(setup.as_bytes()), ExitStatus::SUCCESS);
+    let _ = sess.run_interactive_zle();
+
+    for var in [
+        "RC_DOT",
+        "RC_SYM",
+        "RC_HARD",
+        "RC_AFTER_SWITCH",
+        "RC_AFTER_SWITCH_DOT",
+    ] {
+        let sym = sess.state.intern_str(var);
+        let val = sess
+            .state
+            .scopes
+            .get(sym, sess.state.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '));
+        assert_eq!(
+            val.as_ref().map(SmallBytes::as_bytes),
+            Some(b"1".as_slice()),
+            "{var} must fail instead of truncating protected hist_a"
+        );
+    }
+
+    // Restore read permission, confirm original bytes survived every alias/link/switch attack,
+    // then verify explicit `fc -R` clears protection so subsequent `fc -W` succeeds.
+    std::fs::set_permissions(&hist_a, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert_eq!(std::fs::read(&hist_a).expect("read hist_a"), seed);
+
+    let recover = format!("fc -R '{a}' && fc -W '{a}'\n", a = hist_a.display(),);
+    assert_eq!(sess.eval_source(recover.as_bytes()), ExitStatus::SUCCESS);
+    assert_eq!(std::fs::read(&hist_a).expect("read recovered hist_a"), seed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finding_cfor_first_entry_and_subsequent_status_parity_across_bash_and_zsh() {
+    let script = concat!(
+        "false; for ((;;)); do echo \"c1:$?\"; break; done\n",
+        "false; for (( i=0; i<1; i++ )); do echo \"c2:$?\"; done\n",
+        "false; for (( ; 1; )); do echo \"c3:$?\"; break; done\n",
+        "false; for (( i=0; i<0; i++ )); do echo x; done; echo \"c4:$?\"\n",
+        "for (( i=0; i<2; i++ )); do echo \"c5:$?\"; (exit 7); done; echo \"c5end:$?\"\n",
+    );
+
+    let (b_out, b_rc) = run_bash(script);
+    let (ob_out, ob_rc) = run_osh_bash(script);
+    assert_eq!(
+        (ob_out, ob_rc),
+        (b_out, b_rc),
+        "osh --dialect bash CFor must match /usr/bin/bash"
+    );
+
+    let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
+    let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
+    let (oz_nojit_out, _, oz_nojit_rc) = common::run_cmd(OSH_BIN, &["--no-jit", "-fc", script]);
+    assert_eq!(
+        (oz_out, oz_rc),
+        (z_out.clone(), z_rc),
+        "osh zsh CFor must match /usr/bin/zsh"
+    );
+    assert_eq!(
+        (oz_nojit_out, oz_nojit_rc),
+        (z_out, z_rc),
+        "osh --no-jit zsh CFor must match /usr/bin/zsh"
+    );
+}
+
+#[test]
+fn finding_mapfile_readonly_destination_preserves_entire_stdin_stream() {
+    let cases = [
+        "readonly -a a=(old); mapfile a 2>/dev/null; rc=$?; read -r x; echo \"ro:$rc:${a[*]}:$x\"",
+        "readonly -a tgt=(old); declare -n ref=tgt; mapfile ref 2>/dev/null; rc=$?; read -r x; echo \"roref:$rc:${tgt[*]}:$x\"",
+    ];
+    for script in cases {
+        let bash_out = Command::new(BASH_BIN)
+            .args(["--norc", "--noprofile", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(b"hello\n");
+                }
+                child.wait_with_output()
+            })
+            .expect("run bash piped mapfile");
+        let osh_out = Command::new(OSH_BIN)
+            .args(["--dialect", "bash", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(b"hello\n");
+                }
+                child.wait_with_output()
+            })
+            .expect("run osh piped mapfile");
+        assert_eq!(
+            (osh_out.stdout.clone(), osh_out.status.code()),
+            (bash_out.stdout.clone(), bash_out.status.code()),
+            "piped readonly mapfile mismatch for `{script}`:\n  osh={:?}\n  bash={:?}",
+            String::from_utf8_lossy(&osh_out.stdout),
+            String::from_utf8_lossy(&bash_out.stdout),
+        );
+    }
+}

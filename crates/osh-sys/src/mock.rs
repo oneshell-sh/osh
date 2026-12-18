@@ -558,43 +558,11 @@ impl OsWorld for MockWorld {
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
-        let mut buf = [0u8; 4096];
-        loop {
-            match self.read_fd(input, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    for &out_fd in outputs {
-                        self.write_fd(out_fd, &buf[..n])?;
-                    }
-                }
-                Err(e) if e.is_would_block() => break,
-                Err(e) => return Err(e),
-            }
-        }
-        let child = self.alloc_child_pid();
-        self.child_statuses
-            .insert(child, WaitStatus::Exited(ExitStatus::SUCCESS));
-        Ok(child)
+        self.relay_fds(&[input], outputs)
     }
 
     fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
-        let mut buf = [0u8; 4096];
-        for &in_fd in inputs {
-            loop {
-                match self.read_fd(in_fd, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        self.write_fd(output, &buf[..n])?;
-                    }
-                    Err(e) if e.is_would_block() => break,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let child = self.alloc_child_pid();
-        self.child_statuses
-            .insert(child, WaitStatus::Exited(ExitStatus::SUCCESS));
-        Ok(child)
+        self.relay_fds(inputs, &[output])
     }
 
     fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
@@ -605,6 +573,35 @@ impl OsWorld for MockWorld {
         self.fs.chdir(path)
     }
 
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        let slot = self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
+        match &self.descs[slot.desc_id].desc {
+            MockDesc::File { path, .. } => self.fs.stat_resolved(path),
+            _ => Err(SysError::new(libc::EINVAL, "fstat")),
+        }
+    }
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        let slot = *self
+            .fds
+            .get(&fd)
+            .ok_or_else(|| SysError::new(libc::EBADF, "ftruncate"))?;
+        match &mut self.descs[slot.desc_id].desc {
+            MockDesc::File {
+                path,
+                writable: true,
+                offset,
+                ..
+            } => {
+                self.fs.truncate_resolved(path, len)?;
+                *offset = (*offset).min(len as usize);
+                Ok(())
+            }
+            _ => Err(SysError::new(libc::EBADF, "ftruncate")),
+        }
+    }
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         self.fs.stat(path, true)
     }
@@ -693,48 +690,7 @@ impl OsWorld for MockWorld {
     }
 
     fn poll_readable(&mut self, fds: &[Fd], _timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
-        let mut ready = Vec::new();
-        for &fd in fds {
-            let Some(&slot) = self.fds.get(&fd) else {
-                ready.push(PollReady {
-                    fd,
-                    readable: false,
-                    hangup: false,
-                    error: true,
-                });
-                continue;
-            };
-            let ev = match &self.descs[slot.desc_id].desc {
-                MockDesc::PipeRead { pipe_id } => {
-                    let pipe = &self.pipes[*pipe_id];
-                    let (readable, hangup) = (!pipe.buf.is_empty(), pipe.writers == 0);
-                    (readable || hangup).then_some((readable, hangup, false))
-                }
-                MockDesc::PipeWrite { pipe_id } => {
-                    (self.pipes[*pipe_id].readers == 0).then_some((false, false, true))
-                }
-                MockDesc::File { readable: true, .. } => Some((true, false, false)),
-                MockDesc::Buffer {
-                    data,
-                    offset,
-                    readable: true,
-                    ..
-                } => {
-                    let has_bytes = *offset < data.len();
-                    Some((has_bytes, !has_bytes, false))
-                }
-                _ => None,
-            };
-            if let Some((readable, hangup, error)) = ev {
-                ready.push(PollReady {
-                    fd,
-                    readable,
-                    hangup,
-                    error,
-                });
-            }
-        }
-        Ok(ready)
+        Ok(self.poll_readable_impl(fds))
     }
 
     fn flock_fd(&mut self, _fd: Fd, _exclusive: bool) -> Result<(), SysError> {

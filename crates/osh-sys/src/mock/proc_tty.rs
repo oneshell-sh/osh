@@ -298,4 +298,75 @@ impl MockWorld {
     pub fn set_file_nlink(&mut self, path: impl AsRef<[u8]>, nlink: u64) -> bool {
         self.fs.set_nlink(path.as_ref(), nlink)
     }
+
+    pub(super) fn relay_fds(&mut self, inputs: &[Fd], outputs: &[Fd]) -> Result<Pid, SysError> {
+        use crate::types::{OsWorld, WaitStatus};
+        use osh_core::ExitStatus;
+        let mut buf = [0u8; 4096];
+        for &in_fd in inputs {
+            loop {
+                match self.read_fd(in_fd, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for &out_fd in outputs {
+                            self.write_fd(out_fd, &buf[..n])?;
+                        }
+                    }
+                    Err(e) if e.is_would_block() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let child = self.alloc_child_pid();
+        self.child_statuses
+            .insert(child, WaitStatus::Exited(ExitStatus::SUCCESS));
+        Ok(child)
+    }
+
+    pub(super) fn poll_readable_impl(&self, fds: &[Fd]) -> Vec<crate::types::PollReady> {
+        use crate::mock::MockDesc;
+        use crate::types::PollReady;
+        let mut ready = Vec::new();
+        for &fd in fds {
+            let Some(&slot) = self.fds.get(&fd) else {
+                ready.push(PollReady {
+                    fd,
+                    readable: false,
+                    hangup: false,
+                    error: true,
+                });
+                continue;
+            };
+            let ev = match &self.descs[slot.desc_id].desc {
+                MockDesc::PipeRead { pipe_id } => {
+                    let pipe = &self.pipes[*pipe_id];
+                    let (readable, hangup) = (!pipe.buf.is_empty(), pipe.writers == 0);
+                    (readable || hangup).then_some((readable, hangup, false))
+                }
+                MockDesc::PipeWrite { pipe_id } => {
+                    (self.pipes[*pipe_id].readers == 0).then_some((false, false, true))
+                }
+                MockDesc::File { readable: true, .. } => Some((true, false, false)),
+                MockDesc::Buffer {
+                    data,
+                    offset,
+                    readable: true,
+                    ..
+                } => {
+                    let has_bytes = *offset < data.len();
+                    Some((has_bytes, !has_bytes, false))
+                }
+                _ => None,
+            };
+            if let Some((readable, hangup, error)) = ev {
+                ready.push(PollReady {
+                    fd,
+                    readable,
+                    hangup,
+                    error,
+                });
+            }
+        }
+        ready
+    }
 }

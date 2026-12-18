@@ -17,7 +17,9 @@ enum DiskHistState {
         total: u64,
         stamp: FileStamp,
     },
-    Unreadable,
+    Unreadable {
+        file_id: Option<(u64, u64)>,
+    },
 }
 
 /// Tracks `$HISTFILE` synchronization state across one interactive `osh` session.
@@ -40,6 +42,12 @@ pub(crate) struct HistFileTracker {
     file_entry_count: usize,
     startup_read_failed: bool,
     started: bool,
+    /// Filesystem identities `(dev, ino)` whose history read failed in this session and have
+    /// not yet been read cleanly; persists across `$HISTFILE` reassignments so `fc -W` (via
+    /// any path alias, symlink, or hardlink) and `NO_APPEND_HISTORY` exit never truncate them.
+    protected_unreadable_inodes: HashSet<(u64, u64)>,
+    /// Raw-path fallback for unreadable history files whose `stat(2)` also failed.
+    protected_unreadable_paths: HashSet<SmallBytes>,
 }
 
 impl HistFileTracker {
@@ -53,35 +61,48 @@ impl HistFileTracker {
     /// Ensures deferred `$HISTFILE` startup loading has completed for the active execution scope.
     ///
     /// Inside logical subshells (`MockWorld`, where `SessionHost` is shared with the parent),
-    /// loads into a cloned tracker so the parent session still performs its own startup load.
-    ///
-    /// Returns `Some(path)` when startup reading for that tracked `$HISTFILE` path failed and
-    /// has not subsequently succeeded, so explicit `fc -W` refuses to truncate an unreadable file.
+    /// loads into a cloned tracker so the parent session still performs its own startup load,
+    /// while preserving any discovered unreadable file identities.
     pub(crate) fn ensure_started_for_scope<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
         world: &mut W,
-    ) -> Option<SmallBytes> {
+    ) {
         if state.subshell_depth > 0 && !world.spawn_validates_program() {
             if !self.started && state.history.last_id() == 0 {
                 let mut sub_tracker = self.clone();
                 sub_tracker.on_startup(state, world);
-                return sub_tracker.failed_startup_path();
+                self.protected_unreadable_inodes
+                    .extend(sub_tracker.protected_unreadable_inodes);
+                self.protected_unreadable_paths
+                    .extend(sub_tracker.protected_unreadable_paths);
             }
-            return self.failed_startup_path();
+            return;
         }
         if !self.started || (self.startup_read_failed && state.history.last_id() == 0) {
             self.on_startup(state, world);
         }
-        self.failed_startup_path()
     }
 
-    fn failed_startup_path(&self) -> Option<SmallBytes> {
-        if self.startup_read_failed {
-            self.tracked_path.clone()
-        } else {
-            None
+    pub(crate) fn record_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
+        if let Some(id) = file_id {
+            self.protected_unreadable_inodes.insert(id);
         }
+        self.protected_unreadable_paths
+            .insert(SmallBytes::from_slice(path));
+    }
+
+    pub(crate) fn clear_unreadable(&mut self, file_id: Option<(u64, u64)>, path: &[u8]) {
+        if let Some(id) = file_id {
+            self.protected_unreadable_inodes.remove(&id);
+        }
+        self.protected_unreadable_paths.remove(path);
+    }
+
+    #[must_use]
+    pub(crate) fn is_write_protected(&self, file_id: Option<(u64, u64)>, path: &[u8]) -> bool {
+        file_id.is_some_and(|id| self.protected_unreadable_inodes.contains(&id))
+            || self.protected_unreadable_paths.contains(path)
     }
 
     /// Applies `$HISTSIZE` and loads existing `$HISTFILE` entries once at startup.
@@ -98,6 +119,7 @@ impl HistFileTracker {
                 stamp,
             } => {
                 self.startup_read_failed = false;
+                self.clear_unreadable(Some((stamp.0, stamp.1)), path.as_bytes());
                 self.file_entry_count = state.history.load_from_bytes(&bytes);
                 let last = state.history.last_id();
                 self.last_persisted_id = last;
@@ -109,8 +131,9 @@ impl HistFileTracker {
             DiskHistState::Missing => {
                 self.startup_read_failed = false;
             }
-            DiskHistState::Unreadable => {
+            DiskHistState::Unreadable { file_id } => {
                 self.startup_read_failed = true;
+                self.record_unreadable(file_id, path.as_bytes());
             }
         }
     }
@@ -215,7 +238,10 @@ impl HistFileTracker {
         };
         let (file_exists, disk_bytes, disk_size, disk_stamp) =
             match inspect_disk_hist(lock.world_mut(), &path) {
-                DiskHistState::Unreadable => return,
+                DiskHistState::Unreadable { file_id } => {
+                    self.record_unreadable(file_id, path.as_bytes());
+                    return;
+                }
                 DiskHistState::Missing => (false, None, 0, None),
                 DiskHistState::Readable {
                     bytes,
@@ -223,7 +249,11 @@ impl HistFileTracker {
                     stamp,
                 } => (true, Some(bytes), total, Some(stamp)),
             };
-        if !append_mode && self.startup_read_failed && file_exists {
+        if !append_mode
+            && file_exists
+            && (self.startup_read_failed
+                || self.is_write_protected(disk_stamp.map(|s| (s.0, s.1)), path.as_bytes()))
+        {
             return;
         }
         let unsaved = self.unsaved_entries(&state.history);
@@ -291,9 +321,13 @@ impl HistFileTracker {
         let m = match world.stat(path) {
             Ok(m) => m,
             Err(e) if e.is_not_found() => return true,
-            Err(_) => return false,
+            Err(_) => {
+                self.record_unreadable(None, path.as_bytes());
+                return false;
+            }
         };
         if !m.is_file {
+            self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
             return false;
         }
         let cur = (m.dev, m.ino, m.mtime_sec, m.mtime_nsec);
@@ -317,12 +351,17 @@ impl HistFileTracker {
                     return true;
                 }
                 Ok(_) => {}
-                Err(_) => return false,
+                Err(_) => {
+                    self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
+                    return false;
+                }
             }
         }
         let Ok((bytes, total)) = read_from_offset(world, path, 0) else {
+            self.record_unreadable(Some((m.dev, m.ino)), path.as_bytes());
             return false;
         };
+        self.clear_unreadable(Some((m.dev, m.ino)), path.as_bytes());
         let mut incoming = HistoryStore::new();
         let loaded = incoming.load_from_bytes(&bytes);
         let existing = state.history.entries();
@@ -412,10 +451,11 @@ fn inspect_disk_hist<W: OsWorld>(world: &mut W, path: &NulFreeBytes) -> DiskHist
     let meta = match world.stat(path) {
         Ok(m) => m,
         Err(e) if e.is_not_found() => return DiskHistState::Missing,
-        Err(_) => return DiskHistState::Unreadable,
+        Err(_) => return DiskHistState::Unreadable { file_id: None },
     };
+    let file_id = Some((meta.dev, meta.ino));
     if !meta.is_file {
-        return DiskHistState::Unreadable;
+        return DiskHistState::Unreadable { file_id };
     }
     match read_from_offset(world, path, 0) {
         Ok((bytes, total)) => DiskHistState::Readable {
@@ -424,7 +464,7 @@ fn inspect_disk_hist<W: OsWorld>(world: &mut W, path: &NulFreeBytes) -> DiskHist
             stamp: (meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec),
         },
         Err(e) if e.is_not_found() => DiskHistState::Missing,
-        Err(_) => DiskHistState::Unreadable,
+        Err(_) => DiskHistState::Unreadable { file_id },
     }
 }
 

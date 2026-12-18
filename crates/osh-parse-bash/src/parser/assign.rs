@@ -206,6 +206,7 @@ impl BashParser<'_, '_, '_, '_> {
         mut decl_array_assigns: SmallVec<[Assignment; 2]>,
         decl_has_other_args: bool,
         decl_needs_predeclare: bool,
+        decl_is_readonly: bool,
         start_span: Span,
     ) -> StmtId {
         if !decl_has_other_args && assigns.is_empty() && !decl_needs_predeclare {
@@ -231,6 +232,89 @@ impl BashParser<'_, '_, '_, '_> {
         }
         for a in &mut assigns {
             a.scope = AssignScope::EnvPrefix;
+        }
+        if decl_is_readonly {
+            let mut pre_args: SmallVec<[WordId; 4]> = SmallVec::with_capacity(args.len());
+            for (i, &wid) in args.iter().enumerate() {
+                if i == 0
+                    && let Some((w, _)) = self.unit.word(wid)
+                    && w.parts.len() == 1
+                    && let osh_hir::WordPart::Literal { bytes, .. } = &w.parts[0]
+                    && bytes.as_bytes() == b"readonly"
+                {
+                    pre_args.push(
+                        self.unit
+                            .alloc_word(WordExpr::literal(b"declare".to_vec(), true), start_span),
+                    );
+                    continue;
+                }
+                if i > 0
+                    && let Some((w, _)) = self.unit.word(wid)
+                    && w.parts.len() == 1
+                    && let osh_hir::WordPart::Literal {
+                        bytes,
+                        quoted: false,
+                    } = &w.parts[0]
+                    && bytes.as_bytes().starts_with(b"-")
+                    && bytes.as_bytes() != b"--"
+                    && bytes.as_bytes().contains(&b'r')
+                {
+                    let stripped: Vec<u8> = bytes
+                        .as_bytes()
+                        .iter()
+                        .copied()
+                        .filter(|&b| b != b'r')
+                        .collect();
+                    if stripped.len() > 1 {
+                        pre_args.push(
+                            self.unit
+                                .alloc_word(WordExpr::literal(stripped, false), start_span),
+                        );
+                    }
+                    continue;
+                }
+                pre_args.push(wid);
+            }
+            let pre_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: assigns.clone(),
+                    args: pre_args,
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
+            );
+            let array_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns: decl_array_assigns,
+                    args: SmallVec::new(),
+                    redirs: SmallVec::new(),
+                }),
+                start_span,
+            );
+            let ro_stmt = self.unit.alloc_stmt(
+                Stmt::Simple(SimpleCmd {
+                    assigns,
+                    args,
+                    redirs,
+                }),
+                start_span,
+            );
+            let pre_and_arr = self.unit.alloc_stmt(
+                Stmt::List {
+                    first: pre_stmt,
+                    op: ListOp::And,
+                    second: array_stmt,
+                },
+                start_span,
+            );
+            return self.unit.alloc_stmt(
+                Stmt::List {
+                    first: pre_and_arr,
+                    op: ListOp::And,
+                    second: ro_stmt,
+                },
+                start_span,
+            );
         }
         let first = self.unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {

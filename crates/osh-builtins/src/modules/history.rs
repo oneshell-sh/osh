@@ -37,7 +37,7 @@ fn run_fc<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let failed_hist_path = host.ensure_history_loaded(state, world);
+    host.ensure_history_loaded(state, world);
     let mut list_mode = default_list;
     let mut no_numbers = false;
     let mut reverse = false;
@@ -79,23 +79,17 @@ fn run_fc<W: OsWorld>(
     if push_local {
         state.history.clear();
         if let Some(file) = rest.first() {
-            let _ = load_history_file(file.as_bytes(), state, world);
+            let _ = load_history_file(file.as_bytes(), state, world, host);
         }
         return Ok(ExitStatus::SUCCESS);
     }
     if read_file {
         let path = resolve_histfile(rest.first(), state);
-        return load_history_file(path.as_bytes(), state, world);
+        return load_history_file(path.as_bytes(), state, world, host);
     }
     if write_file || append_file {
         let path = resolve_histfile(rest.first(), state);
-        if write_file
-            && failed_hist_path.as_ref().map(SmallBytes::as_bytes) == Some(path.as_bytes())
-        {
-            write_stderr(world, "fc", "refusing to overwrite unreadable history file");
-            return Ok(ExitStatus::FAILURE);
-        }
-        return save_history_file(path.as_bytes(), append_file, state, world);
+        return save_history_file(path.as_bytes(), append_file, state, world, host);
     }
 
     if !list_mode && rest.is_empty() {
@@ -156,6 +150,7 @@ fn load_history_file<W: OsWorld>(
     path: &[u8],
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
         write_stderr(world, "fc", "invalid history file path");
@@ -168,18 +163,26 @@ fn load_history_file<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
+    let file_id = world.fstat_fd(fd).ok().map(|m| (m.dev, m.ino));
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut read_ok = true;
     loop {
         match world.read_fd(fd, &mut buf) {
             Ok(0) => break,
             Ok(n) => data.extend_from_slice(&buf[..n]),
             Err(err) if err.is_interrupted() => continue,
-            Err(_) => break,
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
         }
     }
     let _ = world.close_fd(fd);
     let _ = state.history.load_from_bytes(&data);
+    if read_ok {
+        host.mark_history_file_loaded(file_id, path);
+    }
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -188,6 +191,7 @@ fn save_history_file<W: OsWorld>(
     append: bool,
     state: &ShellState,
     world: &mut W,
+    host: &dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
         write_stderr(world, "fc", "invalid history file path");
@@ -196,7 +200,7 @@ fn save_history_file<W: OsWorld>(
     let flags = if append {
         OpenFlags::WRITE_APPEND
     } else {
-        OpenFlags::WRITE_TRUNC
+        OpenFlags::WRITE_CREATE
     };
     let fd = match world.open_fd(&nfb, flags, 0o600) {
         Ok(fd) => fd,
@@ -205,6 +209,19 @@ fn save_history_file<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
+    if !append {
+        let file_id = world.fstat_fd(fd).ok().map(|m| (m.dev, m.ino));
+        if host.is_history_file_write_protected(file_id, path) {
+            let _ = world.close_fd(fd);
+            write_stderr(world, "fc", "refusing to overwrite unreadable history file");
+            return Ok(ExitStatus::FAILURE);
+        }
+        if let Err(err) = world.ftruncate_fd(fd, 0) {
+            let _ = world.close_fd(fd);
+            write_stderr(world, "fc", &err.to_string());
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
     let extended = state.get_zsh_option("extendedhistory") == Some(true);
     let mut data = Vec::new();
     for entry in state.history.entries() {

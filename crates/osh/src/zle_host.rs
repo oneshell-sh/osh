@@ -212,7 +212,7 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     }
 
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
-        let _ = self.host.ensure_history_loaded(state, world);
+        self.host.ensure_history_loaded(state, world);
     }
 }
 

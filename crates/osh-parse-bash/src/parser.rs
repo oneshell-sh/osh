@@ -427,6 +427,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
         let mut decl_has_other_args = false;
         let mut decl_needs_predeclare = false;
+        let mut decl_is_readonly = false;
 
         loop {
             let cmd_pos = args.is_empty() && assigns.is_empty() && redirs.is_empty();
@@ -469,9 +470,21 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                     // Declaration builtin tracking (`declare`, `typeset`, `local`, `export`, `readonly`)
                     if args.is_empty() && !tok.quoted {
                         decl_scope = decl_builtin_base_scope(raw.as_bytes());
+                        if matches!(raw.as_bytes(), b"readonly" | b"export") {
+                            decl_needs_predeclare = true;
+                        }
+                        if raw.as_bytes() == b"readonly" {
+                            decl_is_readonly = true;
+                        }
                     } else if let Some(scope) = decl_scope {
                         if let Some(next_sc) = update_decl_scope(scope, raw.as_bytes()) {
                             decl_scope = Some(next_sc);
+                            if raw.as_bytes().starts_with(b"-")
+                                && raw.as_bytes() != b"--"
+                                && raw.as_bytes().contains(&b'r')
+                            {
+                                decl_is_readonly = true;
+                            }
                             if raw.as_bytes().iter().any(|&b| {
                                 matches!(b, b'r' | b'x' | b'i' | b'u' | b'l' | b'g' | b'n')
                             }) {
@@ -521,6 +534,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 decl_array_assigns,
                 decl_has_other_args,
                 decl_needs_predeclare,
+                decl_is_readonly,
                 start_span,
             ));
         }

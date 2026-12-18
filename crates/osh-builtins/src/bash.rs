@@ -317,8 +317,17 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    // Validate that `in_fd` is open before modifying the destination array (matches Bash
-    // `mapfile -u 99 a` and `mapfile -n 0 -u 99 a`, which fail and leave `a` intact).
+    // Phase 1 (zero-side-effect preflight): validate target writability (including readonly
+    // variables and nameref chains) and input FD openness BEFORE consuming any stream bytes or
+    // mutating the destination array.
+    let sym = state.intern(target_name);
+    if let Err(err) = state
+        .scopes
+        .check_writable(sym, AssignScope::Array, state.policy.scope_mode)
+    {
+        write_stderr(world, "mapfile", &err.format_with_interner(&state.interner));
+        return Ok(ExitStatus::FAILURE);
+    }
     match world.dup_high_cloexec(in_fd, Fd::new(10).unwrap_or(Fd::STDERR)) {
         Ok(probe) => {
             let _ = world.close_fd(probe);
@@ -333,7 +342,6 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         }
     }
 
-    let sym = state.intern(target_name);
     let init_policy = state.policy.clone();
     let mut cleared = origin.is_some();
     let clear_target = |state: &mut ShellState, cleared: &mut bool| -> Result<(), VmError> {

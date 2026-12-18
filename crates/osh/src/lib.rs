@@ -13,6 +13,7 @@ mod histfile;
 pub mod interactive;
 pub mod session;
 mod session_host;
+mod session_host_eval;
 mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};

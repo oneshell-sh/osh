@@ -11,6 +11,31 @@ use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 
+fn is_cfor_loop(chunk: &crate::bytecode::BytecodeChunk, break_pc: u32) -> bool {
+    chunk.loop_meta.iter().any(|m| {
+        m.exit_pc == break_pc
+            && matches!(
+                chunk.unit.stmt(m.stmt_id),
+                Some((osh_hir::Stmt::Loop(osh_hir::LoopStmt::CFor { .. }), _))
+            )
+    })
+}
+
+/// Computes the initial `last_body_status` seed for `Op::LoopEnter`: Bash `for ((;;))` preserves
+/// the incoming `$?` on the first iteration (with or without `init`/`cond`), whereas Zsh starts
+/// at `0`. Zero-iteration loops still exit `0` via `Op::LoopExit` checking `ran_body`.
+pub(super) fn initial_loop_body_status(
+    chunk: &crate::bytecode::BytecodeChunk,
+    break_pc: u32,
+    state: &osh_state::ShellState,
+) -> ExitStatus {
+    if state.policy.dialect == osh_core::DialectId::Bash && is_cfor_loop(chunk, break_pc) {
+        state.last_status
+    } else {
+        ExitStatus::SUCCESS
+    }
+}
+
 /// Marks the active loop as having entered its body, restoring `last_body_status` for C-style
 /// `for ((;;))` loops whose condition evaluation must not overwrite `$?` between iterations.
 pub(super) fn mark_loop_body(
@@ -19,14 +44,7 @@ pub(super) fn mark_loop_body(
     state: &mut osh_state::ShellState,
 ) {
     if let Some(lp) = frame.loop_stack.last_mut() {
-        let is_cfor = chunk.loop_meta.iter().any(|m| {
-            m.exit_pc == lp.break_pc
-                && matches!(
-                    chunk.unit.stmt(m.stmt_id),
-                    Some((osh_hir::Stmt::Loop(osh_hir::LoopStmt::CFor { .. }), _))
-                )
-        });
-        if is_cfor {
+        if is_cfor_loop(chunk, lp.break_pc) {
             state.last_status = lp.last_body_status;
         }
         lp.ran_body = true;

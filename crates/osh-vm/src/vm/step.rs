@@ -289,7 +289,7 @@ impl ShellVm {
                     lexical_depth: frame.lexical_scopes,
                     case_depth: frame.case_stack.len(),
                     ran_body: false,
-                    last_body_status: ExitStatus::SUCCESS,
+                    last_body_status: nullcmd::initial_loop_body_status(chunk, break_pc, state),
                 };
                 frame.loop_stack.push(active);
                 Ok(ControlFlow::Normal)

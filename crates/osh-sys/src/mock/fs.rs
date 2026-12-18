@@ -295,6 +295,23 @@ impl MockFs {
         Ok(entry_to_meta(entry))
     }
 
+    pub(super) fn stat_resolved(&self, resolved: &[u8]) -> Result<FileMeta, SysError> {
+        let entry = self
+            .nodes
+            .get(resolved)
+            .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
+        Ok(entry_to_meta(entry))
+    }
+
+    pub(super) fn truncate_resolved(&mut self, resolved: &[u8], len: u64) -> Result<(), SysError> {
+        let target = usize::try_from(len).map_err(|_| SysError::new(libc::EINVAL, "ftruncate"))?;
+        let Some(data) = self.file_bytes_mut(resolved) else {
+            return Err(SysError::new(libc::EINVAL, "ftruncate"));
+        };
+        data.resize(target, 0);
+        Ok(())
+    }
+
     pub(super) fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
         let resolved = self.resolve_path(path.as_bytes(), true)?;
         match self.nodes.get(&resolved).map(|e| &e.node) {

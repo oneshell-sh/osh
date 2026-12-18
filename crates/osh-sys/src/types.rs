@@ -140,6 +140,17 @@ impl OpenFlags {
         cloexec: true,
     };
 
+    /// Write-only, create if missing, without truncating existing bytes, with `O_CLOEXEC`.
+    pub const WRITE_CREATE: Self = Self {
+        read: false,
+        write: true,
+        create: true,
+        trunc: false,
+        append: false,
+        excl: false,
+        cloexec: true,
+    };
+
     /// Write-only, create if missing, truncate existing, with `O_CLOEXEC`.
     pub const WRITE_TRUNC: Self = Self {
         read: false,
@@ -564,6 +575,18 @@ pub trait OsWorld {
 
     /// Changes the current working directory to `path`.
     fn chdir(&mut self, path: &NulFreeBytes) -> Result<(), SysError>;
+
+    /// Retrieves metadata for an already-open descriptor (`fstat`).
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        let _ = fd;
+        Err(SysError::new(libc::ENOSYS, "fstat"))
+    }
+
+    /// Truncates an already-open writable descriptor to `len` bytes (`ftruncate`).
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        let _ = (fd, len);
+        Err(SysError::new(libc::ENOSYS, "ftruncate"))
+    }
 
     /// Retrieves metadata for `path`, following symbolic links.
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError>;

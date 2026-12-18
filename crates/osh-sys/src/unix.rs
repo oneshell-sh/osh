@@ -322,6 +322,33 @@ impl OsWorld for UnixWorld {
         Ok(())
     }
 
+    fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `st` points to valid writable storage for `fstat`.
+        let rc = unsafe { libc::fstat(fd.as_raw(), st.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(SysError::last_os_error("fstat"));
+        }
+        // SAFETY: `fstat` returned 0, initializing `st`.
+        Ok(stat_to_meta(&unsafe { st.assume_init() }))
+    }
+
+    fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        let raw_len =
+            libc::off_t::try_from(len).map_err(|_| SysError::new(libc::EINVAL, "ftruncate"))?;
+        loop {
+            // SAFETY: `ftruncate` operates only on an OS file descriptor and byte length.
+            let rc = unsafe { libc::ftruncate(fd.as_raw(), raw_len) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = SysError::last_os_error("ftruncate");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
+        }
+    }
+
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
         stat_impl(path, true)
     }
@@ -559,9 +586,12 @@ fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, Sys
         return Err(SysError::last_os_error(label));
     }
     // SAFETY: `stat`/`lstat` returned 0, initializing `st`.
-    let st = unsafe { st.assume_init() };
+    Ok(stat_to_meta(&unsafe { st.assume_init() }))
+}
+
+fn stat_to_meta(st: &libc::stat) -> FileMeta {
     let ftype = st.st_mode & libc::S_IFMT;
-    Ok(FileMeta {
+    FileMeta {
         size: st.st_size.max(0) as u64,
         mode: mode_to_u32(st.st_mode),
         is_dir: ftype == libc::S_IFDIR,
@@ -576,7 +606,7 @@ fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, Sys
         mtime_sec: tty::time_to_i64(st.st_mtime),
         mtime_nsec: nsec_to_i64(st.st_mtime_nsec),
         ctime_sec: tty::time_to_i64(st.st_ctime),
-    })
+    }
 }
 
 #[inline]
