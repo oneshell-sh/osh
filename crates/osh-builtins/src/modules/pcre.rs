@@ -11,7 +11,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_utf8_locale, is_valid_ident, parse_int_arg, write_stderr};
+use crate::util::{is_utf8_locale, is_valid_ident, parse_int_arg, write_builtin_stderr};
 
 const PCRE_SPEC_VAR: &str = "__osh_pcre_spec";
 
@@ -53,7 +53,7 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
             b'm' => flags |= FLAG_MULTILINE,
             b'x' => flags |= FLAG_EXTENDED,
             b's' => flags |= FLAG_DOTALL,
-            _ => return Ok(fp.bad_option(world, "pcre_compile", c)),
+            _ => return Ok(fp.bad_option(state, world, "pcre_compile", c)),
         }
     }
     let rest = fp.rest();
@@ -63,7 +63,7 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
         } else {
             "too many arguments"
         };
-        write_stderr(world, "pcre_compile", msg);
+        write_builtin_stderr(state, world, "pcre_compile", msg);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -71,7 +71,7 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
     let re = match compile_pcre_regex(flags, pat.as_bytes(), unicode) {
         Ok(re) => re,
         Err(err) => {
-            write_stderr(world, "pcre_compile", &err);
+            write_builtin_stderr(state, world, "pcre_compile", &err);
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -96,11 +96,12 @@ pub(crate) fn builtin_pcre_study<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if !args.is_empty() {
-        write_stderr(world, "pcre_study", "too many arguments");
+        write_builtin_stderr(state, world, "pcre_study", "too many arguments");
         return Ok(ExitStatus::FAILURE);
     }
     if load_pcre_spec(state).is_none() {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "pcre_study",
             "no pattern has been compiled for study",
@@ -125,26 +126,26 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'v' => match fp.take_arg_or_err(world, "pcre_match", b'v') {
+            b'v' => match fp.take_arg_or_err(state, world, "pcre_match", b'v') {
                 Ok(v) => match_var = SmallBytes::from_slice(v),
                 Err(st) => return Ok(st),
             },
-            b'a' => match fp.take_arg_or_err(world, "pcre_match", b'a') {
+            b'a' => match fp.take_arg_or_err(state, world, "pcre_match", b'a') {
                 Ok(v) => submatch_arr = SmallBytes::from_slice(v),
                 Err(st) => return Ok(st),
             },
-            b'n' => match fp.take_arg_or_err(world, "pcre_match", b'n') {
+            b'n' => match fp.take_arg_or_err(state, world, "pcre_match", b'n') {
                 Ok(v) => match parse_int_arg(v) {
                     Some(n) if n >= 0 => offset = n as usize,
                     _ => {
-                        write_stderr(world, "pcre_match", "invalid offset");
+                        write_builtin_stderr(state, world, "pcre_match", "invalid offset");
                         return Ok(ExitStatus::FAILURE);
                     }
                 },
                 Err(st) => return Ok(st),
             },
             b'b' => want_offsets = true,
-            _ => return Ok(fp.bad_option(world, "pcre_match", c)),
+            _ => return Ok(fp.bad_option(state, world, "pcre_match", c)),
         }
     }
 
@@ -155,17 +156,17 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
         } else {
             "too many arguments"
         };
-        write_stderr(world, "pcre_match", msg);
+        write_builtin_stderr(state, world, "pcre_match", msg);
         return Ok(ExitStatus::FAILURE);
     };
 
     if !is_valid_ident(match_var.as_bytes()) || !is_valid_ident(submatch_arr.as_bytes()) {
-        write_stderr(world, "pcre_match", "invalid parameter name");
+        write_builtin_stderr(state, world, "pcre_match", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
 
     let Some((flags, pattern)) = load_pcre_spec(state) else {
-        write_stderr(world, "pcre_match", "no pattern has been compiled");
+        write_builtin_stderr(state, world, "pcre_match", "no pattern has been compiled");
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -178,7 +179,7 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
     let regex = match get_or_compile_pcre(flags, &pattern, unicode) {
         Ok(re) => re,
         Err(err) => {
-            write_stderr(world, "pcre_match", &err);
+            write_builtin_stderr(state, world, "pcre_match", &err);
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -188,7 +189,7 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
         Ok(Some(spans)) => spans,
         Ok(None) => return Ok(ExitStatus::FAILURE),
         Err(err) => {
-            write_stderr(world, "pcre_match", &err);
+            write_builtin_stderr(state, world, "pcre_match", &err);
             return Ok(ExitStatus::FAILURE);
         }
     };

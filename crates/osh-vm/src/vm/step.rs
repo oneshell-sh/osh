@@ -30,6 +30,7 @@ use crate::vm::unwind::{
     cleanup_finished_frame, drain_all_frames, read_try_block_error, set_try_block_error,
     unwind_frames,
 };
+use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{
     ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
     word_is_pure_no_side_effect,
@@ -76,11 +77,7 @@ impl ShellVm {
                         }
                         Err(err) => {
                             Self::cleanup_proc_subs(world, psubs);
-                            let _ = crate::redir::write_all_fd(
-                                world,
-                                osh_core::Fd::STDERR,
-                                format!("osh: {err}\n").as_bytes(),
-                            );
+                            write_diag_stderr(state, world, None, err.to_string().as_bytes());
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
                             return check_err_action(state, world, host);
@@ -678,11 +675,16 @@ pub(super) fn unwind_or_drain<W: OsWorld>(
         .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
     if let Err(e) = unwind_frames(frames, flow, err, state, world, host) {
         drain_all_frames(frames, state, world, host);
-        if let Some((fn_name, in_eval)) = fn_err_ctx
+        if let Some((mut prefix, in_eval)) = fn_err_ctx
             && !matches!(e, VmError::Exit(_) | VmError::Control(_))
         {
-            let msg = format!("{fn_name}: {e}\n");
-            let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+            let text = match &e {
+                VmError::State(se) => se.format_with_interner(&state.interner),
+                other => other.to_string(),
+            };
+            prefix.extend_from_slice(text.as_bytes());
+            prefix.push(b'\n');
+            let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
             state.last_status = ExitStatus::FAILURE;
             return if in_eval {
                 Ok(())
@@ -736,8 +738,7 @@ pub(super) fn report_no_exec_bad_subst<W: OsWorld>(
             if let osh_hir::WordPart::Param(p) = part
                 && let osh_hir::ParamOp::BadSubst(ref msg) = p.op
             {
-                let line = format!("osh: {}\n", String::from_utf8_lossy(msg.as_bytes()));
-                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, line.as_bytes());
+                write_diag_stderr(state, world, None, msg.as_bytes());
                 state.last_status = ExitStatus::FAILURE;
                 return;
             }

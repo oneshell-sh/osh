@@ -10,7 +10,7 @@ use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, SysError, WaitOpts, Wai
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, single_quote_bytes, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, single_quote_bytes, write_all_fd, write_builtin_stderr};
 
 const ERRNO_EIO: i32 = 5;
 const ZPTY_SYNC_OK: u8 = 0;
@@ -98,7 +98,7 @@ pub(crate) fn builtin_zpty<W: OsWorld>(
             b't' => flags.test_alive = true,
             b'L' => flags.list_cmds = true,
             b'm' => flags.mute_pattern = true,
-            _ => return Ok(fp.bad_option(world, "zpty", c)),
+            _ => return Ok(fp.bad_option(state, world, "zpty", c)),
         }
     }
     let rest = fp.rest();
@@ -119,7 +119,7 @@ pub(crate) fn builtin_zpty<W: OsWorld>(
         return zpty_list(flags.list_cmds, state, world);
     }
     if rest.len() < 2 {
-        write_stderr(world, "zpty", "not enough arguments");
+        write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -144,7 +144,8 @@ fn zpty_spawn<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if state.zpty_table.contains_key(name) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zpty",
             &format!(
@@ -159,7 +160,12 @@ fn zpty_spawn<W: OsWorld>(
     let (raw_master, slave_fd) = match world.open_pty(echo, nonblocking) {
         Ok(pair) => pair,
         Err(err) => {
-            write_stderr(world, "zpty", &format!("can't open pseudo terminal: {err}"));
+            write_builtin_stderr(
+                state,
+                world,
+                "zpty",
+                &format!("can't open pseudo terminal: {err}"),
+            );
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -180,7 +186,12 @@ fn zpty_spawn<W: OsWorld>(
         Ok(pair) => pair,
         Err(err) => {
             pending.cleanup(world);
-            write_stderr(world, "zpty", &format!("can't create sync pipe: {err}"));
+            write_builtin_stderr(
+                state,
+                world,
+                "zpty",
+                &format!("can't create sync pipe: {err}"),
+            );
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -197,7 +208,12 @@ fn zpty_spawn<W: OsWorld>(
             }
             Err(err) => {
                 pending.cleanup(world);
-                write_stderr(world, "zpty", &format!("can't create sync pipe: {err}"));
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "zpty",
+                    &format!("can't create sync pipe: {err}"),
+                );
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -252,7 +268,8 @@ fn zpty_spawn<W: OsWorld>(
             };
             if let Err(err) = handshake {
                 pending.cleanup(world);
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zpty",
                     &format!("can't set up pseudo terminal: {err}"),
@@ -261,7 +278,7 @@ fn zpty_spawn<W: OsWorld>(
             }
             let Some(master_fd) = pending.master_fd.take() else {
                 pending.cleanup(world);
-                write_stderr(world, "zpty", "can't open pseudo terminal");
+                write_builtin_stderr(state, world, "zpty", "can't open pseudo terminal");
                 return Ok(ExitStatus::FAILURE);
             };
             let _ = pending.child.take();
@@ -282,7 +299,7 @@ fn zpty_spawn<W: OsWorld>(
         }
         Err(err) => {
             pending.cleanup(world);
-            write_stderr(world, "zpty", &format!("fork failed: {err}"));
+            write_builtin_stderr(state, world, "zpty", &format!("fork failed: {err}"));
             Ok(ExitStatus::FAILURE)
         }
     }
@@ -321,8 +338,9 @@ fn read_sync_handshake<W: OsWorld>(world: &mut W, sync_r: Fd) -> Result<(), SysE
     Err(SysError::new(ERRNO_EIO, "setup_pty_child"))
 }
 
-fn report_no_such_pty<W: OsWorld>(world: &mut W, name: &SmallBytes) {
-    write_stderr(
+fn report_no_such_pty<W: OsWorld>(state: &ShellState, world: &mut W, name: &SmallBytes) {
+    write_builtin_stderr(
+        state,
         world,
         "zpty",
         &format!(
@@ -339,11 +357,11 @@ fn zpty_write<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(name) = rest.first() else {
-        write_stderr(world, "zpty", "not enough arguments");
+        write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
-        report_no_such_pty(world, name);
+        report_no_such_pty(state, world, name);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -393,11 +411,11 @@ fn zpty_read<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(name) = rest.first() else {
-        write_stderr(world, "zpty", "not enough arguments");
+        write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
-        report_no_such_pty(world, name);
+        report_no_such_pty(state, world, name);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -405,7 +423,7 @@ fn zpty_read<W: OsWorld>(
     if let Some(p) = param_name
         && !is_valid_ident(p.as_bytes())
     {
-        write_stderr(world, "zpty", "invalid parameter name");
+        write_builtin_stderr(state, world, "zpty", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
     let pattern = rest.get(2);
@@ -519,7 +537,7 @@ fn zpty_delete<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     for name in targets {
         let Some(mut entry) = state.zpty_table.remove(&name) else {
-            report_no_such_pty(world, &name);
+            report_no_such_pty(state, world, &name);
             status = ExitStatus::FAILURE;
             continue;
         };
@@ -535,7 +553,7 @@ fn zpty_test<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(name) = rest.first() else {
-        write_stderr(world, "zpty", "not enough arguments");
+        write_builtin_stderr(state, world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let Some(entry) = state.zpty_table.get_mut(name) else {

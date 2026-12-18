@@ -12,7 +12,7 @@ use osh_vm::{ControlFlow, EvalHost, VmError};
 use crate::test_expr::run_test;
 use crate::util::{
     eval_arith_int_arg, get_var_scalar, parse_int_arg, parse_signal, signal_name,
-    single_quote_bytes, write_all_fd, write_stderr,
+    single_quote_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 
 /// `:` (null utility)
@@ -57,7 +57,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         Some(arg) => match parse_int_arg(arg.as_bytes()) {
             Some(n) => ExitStatus((n & 0xff) as i32),
             None => {
-                write_stderr(world, "exit", "numeric argument required");
+                write_builtin_stderr(state, world, "exit", "numeric argument required");
                 ExitStatus::MISUSE
             }
         },
@@ -78,7 +78,7 @@ pub(crate) fn builtin_return<W: OsWorld>(
         Some(arg) => match eval_arith_int_arg(arg.as_bytes(), state, world, host)? {
             Some(n) => ExitStatus(n as i32),
             None => {
-                write_stderr(world, "return", "numeric argument required");
+                write_builtin_stderr(state, world, "return", "numeric argument required");
                 return Ok(ExitStatus::FAILURE);
             }
         },
@@ -99,7 +99,8 @@ fn run_loop_flow<W: OsWorld>(
         Some(arg) => match parse_int_arg(arg.as_bytes()) {
             Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
             _ => {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     cmd,
                     &format!(
@@ -163,17 +164,39 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     }
     let dialect = state.policy.dialect;
     let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
+    let prev_lineno = state.current_lineno;
+    if state.hot_opt(osh_state::HotOptions::EVAL_LINENO) {
+        state.current_lineno = 1;
+    }
     let res = host.eval_bytes(state, world, dialect, &joined);
-    state.script_name = prev_script_name;
-    match res {
+    let outcome = match res {
         Ok(status) => Ok(status),
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => Err(err),
-        Err(VmError::Runtime(msg) | VmError::SyntaxError(msg)) => {
-            write_stderr(world, "eval", &msg);
+        Err(VmError::Runtime(msg)) => {
+            write_shell_stderr(state, world, &msg);
+            Ok(ExitStatus::FAILURE)
+        }
+        Err(VmError::State(se)) => {
+            let msg = se.format_with_interner(&state.interner);
+            write_shell_stderr(state, world, &msg);
+            Ok(ExitStatus::FAILURE)
+        }
+        Err(VmError::SyntaxError(msg)) => {
+            if msg.starts_with("(eval):") {
+                let mut line = Vec::with_capacity(msg.len() + 1);
+                line.extend_from_slice(msg.as_bytes());
+                line.push(b'\n');
+                let _ = write_all_fd(world, Fd::STDERR, &line);
+            } else {
+                write_shell_stderr(state, world, &msg);
+            }
             Ok(ExitStatus::FAILURE)
         }
         Err(err) => Err(err),
-    }
+    };
+    state.current_lineno = prev_lineno;
+    state.script_name = prev_script_name;
+    outcome
 }
 
 /// `. file [args...]` (searches `$PATH` first unless path contains `/`, then current dir).
@@ -205,11 +228,12 @@ fn run_source<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Some(file) = args.first() else {
-        write_stderr(world, cmd_name, "not enough arguments");
+        write_builtin_stderr(state, world, cmd_name, "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let Some(resolved) = resolve_source_path(state, world, file.as_bytes(), cwd_first) else {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             cmd_name,
             &format!(
@@ -372,7 +396,7 @@ pub(crate) fn builtin_trap<W: OsWorld>(
     for sig_arg in sig_args {
         let spec = String::from_utf8_lossy(sig_arg.as_bytes());
         let Some(trigger) = parse_trigger(&spec) else {
-            write_stderr(world, "trap", &format!("undefined signal: {spec}"));
+            write_builtin_stderr(state, world, "trap", &format!("undefined signal: {spec}"));
             return Ok(ExitStatus::FAILURE);
         };
         if trigger == TrapTrigger::Exit && in_fn && !posix_traps {
@@ -478,21 +502,21 @@ fn format_trigger(trigger: TrapTrigger) -> String {
 /// `test expr...`
 pub(crate) fn builtin_test<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_test(args, world, false)
+    run_test(args, state, world, false)
 }
 
 /// `[ expr... ]`
 pub(crate) fn builtin_bracket<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_test(args, world, true)
+    run_test(args, state, world, true)
 }
 
 /// `let expr [expr ...]`
@@ -506,13 +530,22 @@ pub(crate) fn builtin_let<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let dialect = state.policy.dialect;
+    let saved_lineno = state.current_lineno;
+    let pad_lines = if saved_lineno > 1 && saved_lineno <= 4096 {
+        (saved_lineno - 1) as usize
+    } else {
+        0
+    };
     let mut last = ExitStatus::FAILURE;
     for expr in args {
-        let mut snippet = Vec::with_capacity(expr.len() + 6);
+        let mut snippet = Vec::with_capacity(pad_lines + expr.len() + 6);
+        snippet.resize(pad_lines, b'\n');
         snippet.extend_from_slice(b"(( ");
         snippet.extend_from_slice(expr.as_bytes());
         snippet.extend_from_slice(b" ))");
-        last = host.eval_bytes(state, world, dialect, &snippet)?;
+        let res = host.eval_bytes(state, world, dialect, &snippet);
+        state.current_lineno = saved_lineno;
+        last = res?;
         if !last.is_success() {
             last = ExitStatus::FAILURE;
         }

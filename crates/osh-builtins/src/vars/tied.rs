@@ -9,7 +9,7 @@ use osh_vm::VmError;
 use super::TypesetOpts;
 use super::apply::{GLOBAL_FRAME_IDX, local_frame_idx, split_name_val, update_slot_flags};
 use super::is_in_function;
-use crate::util::{is_valid_ident, write_stderr};
+use crate::util::{is_valid_ident, write_builtin_stderr};
 
 /// Built-in Zsh special tied `(SCALAR, array)` pairs (always joined with `:`).
 pub(super) const SPECIAL_TIED_PAIRS: &[(&[u8], &[u8])] = &[
@@ -101,17 +101,17 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if rest.len() < 2 {
-        write_stderr(world, cmd_name, "-T requires scalar and array names");
+        write_builtin_stderr(state, world, cmd_name, "-T requires scalar and array names");
         return Ok(ExitStatus::FAILURE);
     }
     if rest.len() > 3 {
-        write_stderr(world, cmd_name, "too many arguments for -T");
+        write_builtin_stderr(state, world, cmd_name, "too many arguments for -T");
         return Ok(ExitStatus::FAILURE);
     }
     let (scalar_name, init_val) = split_name_val(rest[0].as_bytes());
     let (array_name, _) = split_name_val(rest[1].as_bytes());
     if !is_valid_ident(scalar_name) || !is_valid_ident(array_name) {
-        write_stderr(world, cmd_name, "not valid in this context");
+        write_builtin_stderr(state, world, cmd_name, "not valid in this context");
         return Ok(ExitStatus::FAILURE);
     }
     let sep = match rest.get(2) {
@@ -128,7 +128,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         if let Some((expected_arr, true)) = scalar_special
             && (array_name != expected_arr || is_hidden_special(state, array_name))
         {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -142,7 +143,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         if let Some((expected_scalar, false)) = array_special
             && (scalar_name != expected_scalar || is_hidden_special(state, scalar_name))
         {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -155,7 +157,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         }
         if scalar_special.is_some() || array_special.is_some() {
             if sep != b':' {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     cmd_name,
                     "cannot change the join character of special tied parameters",
@@ -186,7 +189,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         && (slot.flags.contains(VarFlags::ARRAY)
             || matches!(slot.value, Some(Value::DenseArray(_))))
     {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             cmd_name,
             &format!(
@@ -202,7 +206,8 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
         && !slot.flags.contains(VarFlags::ARRAY)
         && !matches!(slot.value, Some(Value::DenseArray(_)))
     {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             cmd_name,
             &format!(

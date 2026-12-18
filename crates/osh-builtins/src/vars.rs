@@ -24,7 +24,7 @@ use osh_vm::{EvalHost, VmError};
 use tied::{ensure_special_tied_initialized, handle_tied_typeset};
 
 use crate::flags::FlagParser;
-use crate::util::write_stderr;
+use crate::util::write_builtin_stderr;
 
 /// `export [-pnap...] [name[=value] ...]`
 pub(crate) fn builtin_export<W: OsWorld>(
@@ -135,7 +135,7 @@ fn run_typeset<W: OsWorld>(
         };
         let adding = !is_plus;
         match c {
-            b'g' if cmd_name == "local" => return Ok(fp.bad_option(world, cmd_name, b'g')),
+            b'g' if cmd_name == "local" => return Ok(fp.bad_option(state, world, cmd_name, b'g')),
             b'g' => {
                 opts.global_flag = Some(adding);
                 opts.has_attr_flags = true;
@@ -252,7 +252,7 @@ fn run_typeset<W: OsWorld>(
                     opts.justify_width = Some(w as u16);
                 }
             }
-            _ => return Ok(fp.bad_option(world, cmd_name, c)),
+            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
 
@@ -282,7 +282,7 @@ fn run_typeset<W: OsWorld>(
         );
     }
     if opts.untie_error {
-        write_stderr(world, cmd_name, "use unset to remove tied variables");
+        write_builtin_stderr(state, world, cmd_name, "use unset to remove tied variables");
         return Ok(ExitStatus::FAILURE);
     }
     if opts.tied {

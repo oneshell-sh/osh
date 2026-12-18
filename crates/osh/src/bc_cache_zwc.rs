@@ -49,10 +49,15 @@ fn validate_zsh_zwc_header(raw: &[u8]) -> Option<bool> {
     Some(start.saturating_add(len) <= total_words && npats <= len)
 }
 
-/// Writes Zsh-compatible `osh: <zwc_path>: invalid description: <name>\n` diagnostic to stderr.
-pub(crate) fn write_zwc_corrupted_diag<W: OsWorld>(world: &mut W, zwc_path: &[u8], name: &[u8]) {
-    let mut line = Vec::with_capacity(zwc_path.len() + name.len() + 30);
-    line.extend_from_slice(b"osh: ");
+/// Writes Zsh-compatible `<prefix><zwc_path>: invalid description: <name>\n` diagnostic to stderr.
+pub(crate) fn write_zwc_corrupted_diag<W: OsWorld>(
+    world: &mut W,
+    diag_prefix: &[u8],
+    zwc_path: &[u8],
+    name: &[u8],
+) {
+    let mut line = Vec::with_capacity(diag_prefix.len() + zwc_path.len() + name.len() + 25);
+    line.extend_from_slice(diag_prefix);
     line.extend_from_slice(zwc_path);
     line.extend_from_slice(b": invalid description: ");
     line.extend_from_slice(name);
@@ -200,6 +205,7 @@ pub(crate) fn try_load_zwc<W: OsWorld>(
 /// Probes `<src_path>.zwc`, emitting Zsh's `invalid description` warning if corrupted.
 pub(crate) fn load_zwc_or_warn<W: OsWorld>(
     world: &mut W,
+    diag_prefix: &[u8],
     src_path: &[u8],
     src_meta: FileMeta,
     source: &[u8],
@@ -209,7 +215,7 @@ pub(crate) fn load_zwc_or_warn<W: OsWorld>(
     match try_load_zwc(world, src_path, src_meta, source, source_id, interner) {
         ZwcLoadResult::Valid(chunks) => Some(chunks),
         ZwcLoadResult::Corrupted { zwc_path, name } => {
-            write_zwc_corrupted_diag(world, zwc_path.as_bytes(), name.as_bytes());
+            write_zwc_corrupted_diag(world, diag_prefix, zwc_path.as_bytes(), name.as_bytes());
             None
         }
         ZwcLoadResult::Absent | ZwcLoadResult::Stale | ZwcLoadResult::ForeignValid => None,

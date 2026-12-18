@@ -7,7 +7,7 @@ use osh_sys::{FdAction, OpenFlags, OsWorld};
 
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_scalar};
-use crate::redir::{SavedFdFrame, is_enosys, write_all_fd};
+use crate::redir::{SavedFdFrame, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{MAX_INPROC_BUILTIN_ARG_BYTES, word_is_pure_no_side_effect};
@@ -132,8 +132,12 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) => {
                 on_stage_pipes(ctx.world, stage_idx);
-                let msg = format!("osh: {err}\n");
-                let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    err.to_string().as_bytes(),
+                );
                 children.push(Err(ExitStatus::FAILURE));
             }
         }

@@ -164,7 +164,12 @@ impl<W: OsWorld> ShellSession<W> {
                 let prev_comments = self.state.syntax.interactive_comments;
                 let prev_source = self.state.current_source_file.replace(path_sb);
                 self.state.syntax.interactive_comments = true;
-                let fctx = meta.map(|m| FileCacheCtx { path, meta: m });
+                let diag_prefix = self.state.zsh_diag_prefix(None);
+                let fctx = meta.map(|m| FileCacheCtx {
+                    path,
+                    meta: m,
+                    diag_prefix: &diag_prefix,
+                });
                 let status = self.eval_source_with_comments(&bytes, true, fctx);
                 self.state.syntax.interactive_comments = prev_comments;
                 self.state.current_source_file = prev_source;
@@ -217,7 +222,12 @@ impl<W: OsWorld> ShellSession<W> {
                 None
             };
             self.state.syntax.interactive_comments = true;
-            let fctx = meta.map(|m| FileCacheCtx { path, meta: m });
+            let diag_prefix = self.state.zsh_diag_prefix(None);
+            let fctx = meta.map(|m| FileCacheCtx {
+                path,
+                meta: m,
+                diag_prefix: &diag_prefix,
+            });
             let _ = self.eval_source_with_comments(&bytes, true, fctx);
             self.state.syntax.interactive_comments = prev_comments;
             self.state.current_source_file = prev_source;

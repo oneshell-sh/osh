@@ -9,7 +9,7 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `autoload [-UzkqXdRr+] [name ...]`
 pub(crate) fn builtin_autoload<W: OsWorld>(
@@ -51,7 +51,7 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
             b'X' => load_and_exec = true,
             b'w' => wordcode_mode = true,
             b't' | b'T' | b'M' | b'c' | b'm' | b'p' | b'C' | b'D' | b'W' | b'u' => {}
-            _ => return Ok(fp.bad_option(world, "autoload", c)),
+            _ => return Ok(fp.bad_option(state, world, "autoload", c)),
         }
     }
     if wordcode_mode {
@@ -105,7 +105,8 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
                 entry_spec.explicit_path = Some(absolutize_path(world, path.as_bytes()));
             } else if resolve_strict {
                 if !spec.silent {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         &String::from_utf8_lossy(fn_name),
                         "function definition file not found",
@@ -124,7 +125,8 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
         if load_eager {
             if !eager_load_autoload(fn_name, sym, &entry_spec, state, world, host)? {
                 if !spec.silent {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "autoload",
                         &format!(
@@ -164,7 +166,7 @@ fn exec_autoload_dash_x<W: OsWorld>(
             _ => None,
         });
     let Some((sym, fn_name, positional)) = fn_info else {
-        write_stderr(world, "autoload", "not inside a function");
+        write_builtin_stderr(state, world, "autoload", "not inside a function");
         return Ok(ExitStatus::FAILURE);
     };
     let mut load_spec = spec.clone();
@@ -178,11 +180,11 @@ fn exec_autoload_dash_x<W: OsWorld>(
     }
     if !eager_load_autoload(&fn_name, sym, &load_spec, state, world, host)? {
         if !spec.silent {
-            write_stderr(
-                world,
-                &String::from_utf8_lossy(&fn_name),
-                "function definition file not found",
-            );
+            let mut line = Vec::with_capacity(fn_name.len() + 48);
+            line.extend_from_slice(b"(eval):1: ");
+            line.extend_from_slice(&fn_name);
+            line.extend_from_slice(b": function definition file not found\n");
+            let _ = write_all_fd(world, Fd::STDERR, &line);
         }
         return Ok(ExitStatus::FAILURE);
     }

@@ -66,11 +66,11 @@ pub(crate) fn builtin_zmodload<W: OsWorld>(
             b'c' => opts.kind_cond = true,
             b'p' => opts.kind_param = true,
             b'f' => opts.kind_mathfunc = true,
-            b'P' => match fp.take_arg_or_err(world, "zmodload", b'P') {
+            b'P' => match fp.take_arg_or_err(state, world, "zmodload", b'P') {
                 Ok(v) => opts.array_param = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            _ => return Ok(fp.bad_option(world, "zmodload", c)),
+            _ => return Ok(fp.bad_option(state, world, "zmodload", c)),
         }
     }
 

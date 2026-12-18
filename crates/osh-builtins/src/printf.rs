@@ -34,7 +34,7 @@ pub(crate) fn run_printf<W: OsWorld>(
             break;
         };
         if c == b'v' {
-            match fp.take_arg_or_err(world, "printf", b'v') {
+            match fp.take_arg_or_err(state, world, "printf", b'v') {
                 Ok(v) => target_var = Some(v),
                 Err(st) => return Ok(st),
             }

@@ -10,12 +10,12 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::write_stderr;
+use crate::util::write_builtin_stderr;
 
 /// `zf_rm [-frRd] file...`
 pub(crate) fn builtin_zf_rm<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -43,7 +43,7 @@ pub(crate) fn builtin_zf_rm<W: OsWorld>(
         if let Err(err) = res
             && !(force && err.kind() == std::io::ErrorKind::NotFound)
         {
-            write_stderr(world, "zf_rm", &format!("{path_str}: {err}"));
+            write_builtin_stderr(state, world, "zf_rm", &format!("{path_str}: {err}"));
             status = ExitStatus::FAILURE;
         }
     }
@@ -53,7 +53,7 @@ pub(crate) fn builtin_zf_rm<W: OsWorld>(
 /// `zf_mv [-fi] src... dst`
 pub(crate) fn builtin_zf_mv<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -61,7 +61,7 @@ pub(crate) fn builtin_zf_mv<W: OsWorld>(
     while fp.next_flag().is_some() {}
     let rest = fp.rest();
     if rest.len() < 2 {
-        write_stderr(world, "zf_mv", "not enough arguments");
+        write_builtin_stderr(state, world, "zf_mv", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let dst_s = String::from_utf8_lossy(rest[rest.len() - 1].as_bytes());
@@ -79,7 +79,7 @@ pub(crate) fn builtin_zf_mv<W: OsWorld>(
             dst_p.to_path_buf()
         };
         if let Err(err) = fs::rename(src_p, &target) {
-            write_stderr(world, "zf_mv", &format!("{src_s}: {err}"));
+            write_builtin_stderr(state, world, "zf_mv", &format!("{src_s}: {err}"));
             status = ExitStatus::FAILURE;
         }
     }
@@ -89,7 +89,7 @@ pub(crate) fn builtin_zf_mv<W: OsWorld>(
 /// `zf_mkdir [-p] [-m mode] dir...`
 pub(crate) fn builtin_zf_mkdir<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -113,7 +113,7 @@ pub(crate) fn builtin_zf_mkdir<W: OsWorld>(
             fs::create_dir(dir_s.as_ref())
         };
         if let Err(err) = res {
-            write_stderr(world, "zf_mkdir", &format!("{dir_s}: {err}"));
+            write_builtin_stderr(state, world, "zf_mkdir", &format!("{dir_s}: {err}"));
             status = ExitStatus::FAILURE;
         }
     }
@@ -123,7 +123,7 @@ pub(crate) fn builtin_zf_mkdir<W: OsWorld>(
 /// `zf_rmdir dir...`
 pub(crate) fn builtin_zf_rmdir<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -131,7 +131,7 @@ pub(crate) fn builtin_zf_rmdir<W: OsWorld>(
     for arg in args {
         let dir_s = String::from_utf8_lossy(arg.as_bytes());
         if let Err(err) = fs::remove_dir(dir_s.as_ref()) {
-            write_stderr(world, "zf_rmdir", &format!("{dir_s}: {err}"));
+            write_builtin_stderr(state, world, "zf_rmdir", &format!("{dir_s}: {err}"));
             status = ExitStatus::FAILURE;
         }
     }
@@ -141,7 +141,7 @@ pub(crate) fn builtin_zf_rmdir<W: OsWorld>(
 /// `zf_ln [-sf] target link_name`
 pub(crate) fn builtin_zf_ln<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -157,7 +157,7 @@ pub(crate) fn builtin_zf_ln<W: OsWorld>(
     }
     let rest = fp.rest();
     if rest.len() < 2 {
-        write_stderr(world, "zf_ln", "not enough arguments");
+        write_builtin_stderr(state, world, "zf_ln", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let target_s = String::from_utf8_lossy(rest[0].as_bytes());
@@ -179,7 +179,7 @@ pub(crate) fn builtin_zf_ln<W: OsWorld>(
         fs::hard_link(target_s.as_ref(), link_p)
     };
     if let Err(err) = res {
-        write_stderr(world, "zf_ln", &err.to_string());
+        write_builtin_stderr(state, world, "zf_ln", &err.to_string());
         return Ok(ExitStatus::FAILURE);
     }
     Ok(ExitStatus::SUCCESS)
@@ -188,17 +188,22 @@ pub(crate) fn builtin_zf_ln<W: OsWorld>(
 /// `zf_chmod mode file...`
 pub(crate) fn builtin_zf_chmod<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zf_chmod", "not enough arguments");
+        write_builtin_stderr(state, world, "zf_chmod", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let mode_s = String::from_utf8_lossy(args[0].as_bytes());
     let Ok(mode) = u32::from_str_radix(mode_s.trim(), 8) else {
-        write_stderr(world, "zf_chmod", &format!("invalid octal mode: {mode_s}"));
+        write_builtin_stderr(
+            state,
+            world,
+            "zf_chmod",
+            &format!("invalid octal mode: {mode_s}"),
+        );
         return Ok(ExitStatus::FAILURE);
     };
     let mut status = ExitStatus::SUCCESS;
@@ -209,7 +214,7 @@ pub(crate) fn builtin_zf_chmod<W: OsWorld>(
             use std::os::unix::fs::PermissionsExt;
             let perms = fs::Permissions::from_mode(mode);
             if let Err(err) = fs::set_permissions(path_s.as_ref(), perms) {
-                write_stderr(world, "zf_chmod", &format!("{path_s}: {err}"));
+                write_builtin_stderr(state, world, "zf_chmod", &format!("{path_s}: {err}"));
                 status = ExitStatus::FAILURE;
             }
         }

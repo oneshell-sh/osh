@@ -174,7 +174,7 @@ fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
                     VmError::State(se) => se.format_with_interner(&ctx.state.interner),
                     other => other.to_string(),
                 };
-                let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {text}\n").as_bytes());
+                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, text.as_bytes());
             }
             ExitStatus::FAILURE
         }

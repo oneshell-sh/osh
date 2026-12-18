@@ -15,7 +15,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{shell_quote_zsh, write_all_fd, write_stderr};
+use crate::util::{shell_quote_zsh, write_all_fd, write_builtin_stderr};
 
 /// `zle [-N widget [func] | -C widget builtin func | -A old new | -D widget... | -l[aL] | ...]`
 pub(crate) fn builtin_zle<W: OsWorld>(
@@ -61,13 +61,14 @@ pub(crate) fn builtin_zle<W: OsWorld>(
         }
         b"-K" => {
             let Some(km) = args.get(1) else {
-                write_stderr(world, "zle", "not enough arguments for -K");
+                write_builtin_stderr(state, world, "zle", "not enough arguments for -K");
                 return Ok(ExitStatus::FAILURE);
             };
             if state.keymaps.select_main(km.clone()) {
                 Ok(ExitStatus::SUCCESS)
             } else {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zle",
                     &format!("no such keymap: {}", String::from_utf8_lossy(km.as_bytes())),
@@ -292,7 +293,7 @@ fn zle_define_user<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(widget) = args.first() else {
-        write_stderr(world, "zle", "not enough arguments for -N");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -N");
         return Ok(ExitStatus::FAILURE);
     };
     let func = args.get(1).unwrap_or(widget);
@@ -306,7 +307,7 @@ fn zle_define_completion<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 3 {
-        write_stderr(world, "zle", "not enough arguments for -C");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -C");
         return Ok(ExitStatus::FAILURE);
     }
     state
@@ -321,7 +322,7 @@ fn zle_alias_widget<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zle", "not enough arguments for -A");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -A");
         return Ok(ExitStatus::FAILURE);
     }
     let old_widget = args[0].as_bytes();
@@ -329,7 +330,8 @@ fn zle_alias_widget<W: OsWorld>(
     if state.widgets.alias_widget(new_widget, old_widget) {
         Ok(ExitStatus::SUCCESS)
     } else {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zle",
             &format!("no such widget: {}", String::from_utf8_lossy(old_widget)),

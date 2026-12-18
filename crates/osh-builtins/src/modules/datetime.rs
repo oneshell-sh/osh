@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr};
 
 const MAX_STRFTIME_WIDTH: usize = 256;
 
@@ -27,9 +27,14 @@ const MONTH_LONG: &[&str] = &[
     "July", "August", "September", "October", "November", "December",
 ];
 
-fn fail_strftime<W: OsWorld>(world: &mut W, quiet: bool, msg: &str) -> Result<ExitStatus, VmError> {
+fn fail_strftime<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    quiet: bool,
+    msg: &str,
+) -> Result<ExitStatus, VmError> {
     if !quiet {
-        write_stderr(world, "strftime", msg);
+        write_builtin_stderr(state, world, "strftime", msg);
     }
     Ok(ExitStatus::FAILURE)
 }
@@ -53,7 +58,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
             b'n' => no_newline = true,
             b's' => {
                 let Some(v) = fp.take_arg() else {
-                    return fail_strftime(world, quiet, "option requires an argument: -s");
+                    return fail_strftime(state, world, quiet, "option requires an argument: -s");
                 };
                 target_var = Some(SmallBytes::from_slice(v));
             }
@@ -61,7 +66,7 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
                 return if quiet {
                     Ok(ExitStatus::FAILURE)
                 } else {
-                    Ok(fp.bad_option(world, "strftime", c))
+                    Ok(fp.bad_option(state, world, "strftime", c))
                 };
             }
         }
@@ -69,15 +74,15 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
 
     let rest = fp.rest();
     let Some(fmt) = rest.first() else {
-        return fail_strftime(world, quiet, "not enough arguments");
+        return fail_strftime(state, world, quiet, "not enough arguments");
     };
 
     let result_bytes: Vec<u8> = if reverse {
         let Some(timestr) = rest.get(1) else {
-            return fail_strftime(world, quiet, "missing timestring for -r");
+            return fail_strftime(state, world, quiet, "missing timestring for -r");
         };
         let Some(epoch) = parse_epoch_utc(fmt.as_bytes(), timestr.as_bytes()) else {
-            return fail_strftime(world, quiet, "failed to parse time string");
+            return fail_strftime(state, world, quiet, "failed to parse time string");
         };
         epoch.to_string().into_bytes()
     } else {
@@ -86,13 +91,14 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
                 let s = String::from_utf8_lossy(arg.as_bytes());
                 let int_part = s.trim().split('.').next().unwrap_or("");
                 let Ok(ep) = int_part.parse::<i64>() else {
-                    return fail_strftime(world, quiet, &format!("invalid epoch time: {s}"));
+                    return fail_strftime(state, world, quiet, &format!("invalid epoch time: {s}"));
                 };
                 let ns = match rest.get(2) {
                     Some(ns_arg) => match parse_nanoseconds(ns_arg.as_bytes()) {
                         Some(v) => v,
                         None => {
                             return fail_strftime(
+                                state,
                                 world,
                                 quiet,
                                 &format!(
@@ -110,13 +116,13 @@ pub(crate) fn builtin_strftime<W: OsWorld>(
         };
         match format_epoch_utc_bytes(fmt.as_bytes(), epoch, nsecs) {
             Ok(bytes) => bytes,
-            Err(msg) => return fail_strftime(world, quiet, msg),
+            Err(msg) => return fail_strftime(state, world, quiet, msg),
         }
     };
 
     if let Some(ref var_name) = target_var {
         if !is_valid_ident(var_name.as_bytes()) {
-            return fail_strftime(world, quiet, "invalid parameter name");
+            return fail_strftime(state, world, quiet, "invalid parameter name");
         }
         let sym = state.intern(var_name.as_bytes());
         let policy = state.policy.clone();

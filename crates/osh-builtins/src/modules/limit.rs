@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{write_all_fd, write_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr};
 
 /// Standard Zsh `limit` resource entries `(name, default_display)`.
 const LIMIT_RESOURCES: &[(&str, &str)] = &[
@@ -31,7 +31,7 @@ const LIMIT_RESOURCES: &[(&str, &str)] = &[
 /// `ulimit [-SHacdfklmnpstuvw] [limit]`
 pub(crate) fn builtin_ulimit<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
@@ -44,7 +44,7 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
             b'H' | b'S' => {}
             b'c' | b'd' | b'f' | b'k' | b'l' | b'm' | b'n' | b'p' | b's' | b't' | b'u' | b'v'
             | b'w' => resource = c,
-            _ => return Ok(fp.bad_option(world, "ulimit", c)),
+            _ => return Ok(fp.bad_option(state, world, "ulimit", c)),
         }
     }
 
@@ -82,14 +82,14 @@ pub(crate) fn builtin_ulimit<W: OsWorld>(
 /// `limit [-hs] [resource [limit]]`
 pub(crate) fn builtin_limit<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         if !matches!(c, b'h' | b's') {
-            return Ok(fp.bad_option(world, "limit", c));
+            return Ok(fp.bad_option(state, world, "limit", c));
         }
     }
 
@@ -110,11 +110,16 @@ pub(crate) fn builtin_limit<W: OsWorld>(
         .filter(|(name, _)| name.starts_with(&query))
         .collect();
     if matches.is_empty() {
-        write_stderr(world, "limit", &format!("no such resource: {query}"));
+        write_builtin_stderr(state, world, "limit", &format!("no such resource: {query}"));
         return Ok(ExitStatus::FAILURE);
     }
     if matches.len() > 1 && !matches.iter().any(|(n, _)| *n == query) {
-        write_stderr(world, "limit", &format!("ambiguous resource: {query}"));
+        write_builtin_stderr(
+            state,
+            world,
+            "limit",
+            &format!("ambiguous resource: {query}"),
+        );
         return Ok(ExitStatus::FAILURE);
     }
     let (name, val) = matches
@@ -131,21 +136,26 @@ pub(crate) fn builtin_limit<W: OsWorld>(
 /// `unlimit [-hs] [resource ...]`
 pub(crate) fn builtin_unlimit<W: OsWorld>(
     args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         if !matches!(c, b'h' | b's') {
-            return Ok(fp.bad_option(world, "unlimit", c));
+            return Ok(fp.bad_option(state, world, "unlimit", c));
         }
     }
 
     for arg in fp.rest() {
         let query = String::from_utf8_lossy(arg.as_bytes()).to_ascii_lowercase();
         if !LIMIT_RESOURCES.iter().any(|(n, _)| n.starts_with(&query)) {
-            write_stderr(world, "unlimit", &format!("no such resource: {query}"));
+            write_builtin_stderr(
+                state,
+                world,
+                "unlimit",
+                &format!("no such resource: {query}"),
+            );
             return Ok(ExitStatus::FAILURE);
         }
     }

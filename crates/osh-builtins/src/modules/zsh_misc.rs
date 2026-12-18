@@ -9,7 +9,9 @@ use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, parse_int_arg, single_quote_bytes, write_all_fd, write_stderr};
+use crate::util::{
+    is_valid_ident, parse_int_arg, single_quote_bytes, write_all_fd, write_builtin_stderr,
+};
 
 /// `functions [-UzkutTm+] [name ...]`
 pub(crate) fn builtin_functions<W: OsWorld>(
@@ -61,14 +63,15 @@ pub(crate) fn builtin_functions<W: OsWorld>(
             b's' => math_string_arg = !is_plus,
             b'x' => {
                 let Some(num_bytes) = fp.take_arg() else {
-                    write_stderr(world, "functions", "number expected after -x");
+                    write_builtin_stderr(state, world, "functions", "number expected after -x");
                     return Ok(ExitStatus::FAILURE);
                 };
                 let Some(n) = std::str::from_utf8(num_bytes)
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                 else {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "functions",
                         &format!(
@@ -82,7 +85,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
             }
             b'w' | b'X' => {}
             b'W' => set_warn_nested = Some(!is_plus),
-            _ => return Ok(fp.bad_option(world, "functions", c)),
+            _ => return Ok(fp.bad_option(state, world, "functions", c)),
         }
     }
 
@@ -227,7 +230,7 @@ fn toggle_disabled<W: OsWorld>(
             b'r' => reswords = true,
             b'p' => patterns = true,
             b'a' | b'f' | b'm' | b's' => {}
-            _ => return Ok(fp.bad_option(world, cmd_name, c)),
+            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
     let rest = fp.rest();
@@ -405,7 +408,7 @@ fn resume_bg_job<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(entry) = state.jobs.get(id).cloned() else {
-        write_stderr(world, "bg", "no such job");
+        write_builtin_stderr(state, world, "bg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
     let _ = world.send_signal(KillTarget::Pgid(entry.pgid), SIG_CONT);
@@ -426,7 +429,7 @@ pub(crate) fn builtin_fg<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let Some(entry) = state.jobs.get(id).cloned() else {
-        write_stderr(world, "fg", "no such job");
+        write_builtin_stderr(state, world, "fg", "no such job");
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -516,7 +519,8 @@ fn resolve_job_or_err<W: OsWorld>(
 ) -> Option<JobId> {
     match spec {
         Some(raw) => resolve_job_spec(state, raw).or_else(|| {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd,
                 &format!("no such job: {}", String::from_utf8_lossy(raw)),
@@ -524,7 +528,7 @@ fn resolve_job_or_err<W: OsWorld>(
             None
         }),
         None => state.jobs.current().or_else(|| {
-            write_stderr(world, cmd, "no current job");
+            write_builtin_stderr(state, world, cmd, "no current job");
             None
         }),
     }
@@ -573,11 +577,11 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     }
 
     let Some(var) = fp.rest().first() else {
-        write_stderr(world, "vared", "missing variable name");
+        write_builtin_stderr(state, world, "vared", "missing variable name");
         return Ok(ExitStatus::FAILURE);
     };
     if !is_valid_ident(var.as_bytes()) {
-        write_stderr(world, "vared", "invalid variable name");
+        write_builtin_stderr(state, world, "vared", "invalid variable name");
         return Ok(ExitStatus::FAILURE);
     }
     let exists = state
@@ -586,7 +590,8 @@ pub(crate) fn builtin_vared<W: OsWorld>(
         .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
         .is_some();
     if !exists && !create {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "vared",
             &format!(

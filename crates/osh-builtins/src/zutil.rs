@@ -15,7 +15,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{is_valid_ident, quote_zsh_minimal, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, quote_zsh_minimal, write_all_fd, write_builtin_stderr};
 
 /// Internal sentinel prefix stored as element 0 of `ZStyleRule::values` for `zstyle -e`.
 const ZSTYLE_EVAL_MARKER: &[u8] = b"\0__osh_zstyle_eval__";
@@ -54,7 +54,8 @@ pub(crate) fn builtin_zstyle<W: OsWorld>(
         b"-g" => get_zstyle(&args[1..], state, world),
         b"--" | b"-" => define_zstyle(&args[1..], false, state, world),
         other if other.starts_with(b"-") => {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zstyle",
                 &format!("bad option: {}", String::from_utf8_lossy(other)),
@@ -72,7 +73,7 @@ fn define_zstyle<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zstyle", "not enough arguments");
+        write_builtin_stderr(state, world, "zstyle", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let pattern = args[0].clone();
@@ -285,12 +286,17 @@ fn lookup_zstyle_into<W: OsWorld>(
         LookupMode::Bool => "-b",
     };
     if args.len() < 3 {
-        write_stderr(world, "zstyle", &format!("not enough arguments for {flag}"));
+        write_builtin_stderr(
+            state,
+            world,
+            "zstyle",
+            &format!("not enough arguments for {flag}"),
+        );
         return Ok(ExitStatus::FAILURE);
     }
     let param = args[2].as_bytes();
     if !is_valid_ident(param) {
-        write_stderr(world, "zstyle", "invalid parameter name");
+        write_builtin_stderr(state, world, "zstyle", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
     let vals = lookup_zstyle_resolved(args[0].as_bytes(), args[1].as_bytes(), state, world, host)?;
@@ -339,7 +345,7 @@ fn test_zstyle<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zstyle", "not enough arguments");
+        write_builtin_stderr(state, world, "zstyle", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let Some(vals) =
@@ -373,7 +379,7 @@ fn match_zstyle<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 3 {
-        write_stderr(world, "zstyle", "not enough arguments for -m");
+        write_builtin_stderr(state, world, "zstyle", "not enough arguments for -m");
         return Ok(ExitStatus::FAILURE);
     }
     let Some(vals) =
@@ -396,11 +402,11 @@ fn get_zstyle<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(param) = args.first() else {
-        write_stderr(world, "zstyle", "not enough arguments for -g");
+        write_builtin_stderr(state, world, "zstyle", "not enough arguments for -g");
         return Ok(ExitStatus::FAILURE);
     };
     if !is_valid_ident(param.as_bytes()) {
-        write_stderr(world, "zstyle", "invalid parameter name");
+        write_builtin_stderr(state, world, "zstyle", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
     let result: Vec<SmallBytes> = match args.len() {

@@ -8,7 +8,9 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::io_columns::{get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
-use crate::util::{is_utf8_locale, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{
+    is_utf8_locale, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
+};
 
 /// `read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`
 pub(crate) fn builtin_read<W: OsWorld>(
@@ -35,7 +37,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             b'r' => raw = true,
             b'A' => array_mode = true,
             b'a' if state.policy.dialect == DialectId::Bash => {
-                match fp.take_arg_or_err(world, "read", b'a') {
+                match fp.take_arg_or_err(state, world, "read", b'a') {
                     Ok(name) => {
                         array_mode = true;
                         bash_array_name = Some(SmallBytes::from_slice(name));
@@ -44,7 +46,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
             }
             b'n' if state.policy.dialect == DialectId::Bash => {
-                match fp.take_arg_or_err(world, "read", b'n') {
+                match fp.take_arg_or_err(state, world, "read", b'n') {
                     Ok(raw_n) => {
                         read_chars = parse_int_arg(raw_n).map(|n| n.max(0) as usize);
                     }
@@ -59,7 +61,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             b'E' => echo_output = true,
             b'p' if state.policy.dialect == DialectId::Bash => {
-                match fp.take_arg_or_err(world, "read", b'p') {
+                match fp.take_arg_or_err(state, world, "read", b'p') {
                     Ok(prompt) => {
                         if state.interactive {
                             let _ = write_all_fd(world, Fd::STDERR, prompt);
@@ -70,7 +72,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             b'p' => {
                 let Some((read_fd, _)) = state.coproc_fds else {
-                    write_stderr(world, "read", "no coprocess");
+                    write_builtin_stderr(state, world, "read", "no coprocess");
                     return Ok(ExitStatus::FAILURE);
                 };
                 in_fd = read_fd;
@@ -82,18 +84,18 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     None => Some(1),
                 };
             }
-            b'd' => match fp.take_arg_or_err(world, "read", b'd') {
+            b'd' => match fp.take_arg_or_err(state, world, "read", b'd') {
                 Ok(dbytes) => delim = first_delim_unit(dbytes, utf8),
                 Err(st) => return Ok(st),
             },
-            b'u' => match fp.take_fd(world, "read", b'u') {
+            b'u' => match fp.take_fd(state, world, "read", b'u') {
                 Ok(fd_val) => in_fd = fd_val,
                 Err(st) => return Ok(st),
             },
             b't' => {
                 let _ = fp.take_opt_arg_if(is_timeout_arg);
             }
-            _ => return Ok(fp.bad_option(world, "read", c)),
+            _ => return Ok(fp.bad_option(state, world, "read", c)),
         }
     }
 
@@ -132,7 +134,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if !no_assign {
             let target = var_names.first().copied().unwrap_or(b"REPLY");
             if !is_valid_ident(target) {
-                write_stderr(world, "read", "invalid identifier");
+                write_builtin_stderr(state, world, "read", "invalid identifier");
                 return Ok(ExitStatus::FAILURE);
             }
             let sym = state.intern(target);
@@ -174,7 +176,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     if array_mode {
         let target = var_names.first().copied().unwrap_or(b"reply");
         if !no_assign && !is_valid_ident(target) {
-            write_stderr(world, "read", "invalid identifier");
+            write_builtin_stderr(state, world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
         let fields = split_ifs_all(&line, &ifs, utf8);
@@ -227,7 +229,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     if var_names.len() == 1 {
         let name = var_names[0];
         if !no_assign && !is_valid_ident(name) {
-            write_stderr(world, "read", "invalid identifier");
+            write_builtin_stderr(state, world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
         let trimmed = trim_ifs_ws(&line, ifs.as_bytes());
@@ -258,7 +260,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if !no_assign {
             for (idx_v, &name) in var_names.iter().enumerate() {
                 if !is_valid_ident(name) {
-                    write_stderr(world, "read", "invalid identifier");
+                    write_builtin_stderr(state, world, "read", "invalid identifier");
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
@@ -316,7 +318,8 @@ fn validate_ifs<W: OsWorld>(
         ifs.as_bytes().iter().any(|&b| b >= 0x80)
     };
     if invalid {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "read",
             "IFS has an invalid character; resetting IFS to default",

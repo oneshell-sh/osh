@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use osh_core::ExitStatus;
 use osh_hir::AssignScope;
-use osh_state::{ScopeKind, ShellState, Value};
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, UnwindKind};
@@ -29,23 +29,15 @@ fn peek_last_err_aborted() -> bool {
     LAST_ERR_ABORTED.with(Cell::get)
 }
 
-pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> String {
-    let prefix = state
-        .scopes
-        .frames
-        .iter()
-        .rev()
-        .find_map(|frame| match frame.kind {
-            ScopeKind::Function { name, .. } => state
-                .interner
-                .try_resolve(name)
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-            _ => None,
-        });
-    match prefix {
-        Some(fn_name) => format!("{fn_name}: {err}\n"),
-        None => format!("osh: {err}\n"),
-    }
+pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> Vec<u8> {
+    let mut out = state.zsh_diag_prefix(None);
+    let text = match err {
+        VmError::State(se) => se.format_with_interner(&state.interner),
+        other => other.to_string(),
+    };
+    out.extend_from_slice(text.as_bytes());
+    out.push(b'\n');
+    out
 }
 
 /// Unwinds active frames using the static PC-range unwind table, running any enclosing Zsh
@@ -72,7 +64,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 && !matches!(err, VmError::Exit(_) | VmError::Control(_))
             {
                 let msg = format_vm_err(state, err);
-                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                 pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
                 set_last_err_aborted(true);
             }
@@ -136,10 +128,11 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
                 if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
-                    let _ = crate::redir::write_all_fd(
+                    crate::vm::xtrace::write_diag_stderr(
+                        state,
                         world,
-                        osh_core::Fd::STDERR,
-                        b"osh: `break' active at end of function scope\n",
+                        None,
+                        b"`break' active at end of function scope",
                     );
                     state.last_status = ExitStatus::SUCCESS;
                     return Ok(());
@@ -153,10 +146,11 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let _ = cleanup_finished_frame(finished, state, world, host)?;
                 if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
-                    let _ = crate::redir::write_all_fd(
+                    crate::vm::xtrace::write_diag_stderr(
+                        state,
                         world,
-                        osh_core::Fd::STDERR,
-                        b"osh: `continue' active at end of function scope\n",
+                        None,
+                        b"`continue' active at end of function scope",
                     );
                     state.last_status = ExitStatus::SUCCESS;
                     return Ok(());
@@ -266,7 +260,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     && !matches!(err, VmError::Exit(_) | VmError::Control(_))
                 {
                     let msg = format_vm_err(state, err);
-                    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                     pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
                     set_last_err_aborted(true);
                 }

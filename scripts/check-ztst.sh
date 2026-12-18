@@ -9,8 +9,11 @@ BASELINE_FILE="${BASELINE_FILE:-$ROOT_DIR/scripts/ztst-baseline.json}"
 ZTST_TAG="zsh-5.9.2"
 ZTST_COMMIT="ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb"
 
+UPSTREAM_MODE=0
+UPSTREAM_ARGS=()
+
 usage() {
-  echo "usage: $0 [--osh <path>] [--zsh <path>] [--ztst-dir <dir>] [--baseline <file>]" >&2
+  echo "usage: $0 [--osh <path>] [--zsh <path>] [--ztst-dir <dir>] [--baseline <file>] [--upstream [run-upstream-ztst.py args...]]" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -34,6 +37,20 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 ]]; then usage; exit 2; fi
       BASELINE_FILE="$2"
       shift 2
+      ;;
+    --upstream)
+      UPSTREAM_MODE=1
+      shift
+      ;;
+    --glob|--timeout|--show-failures|--json-out|--jobs)
+      if [[ "$UPSTREAM_MODE" -ne 1 || $# -lt 2 ]]; then usage; exit 2; fi
+      UPSTREAM_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --continue|--compare-zsh)
+      if [[ "$UPSTREAM_MODE" -ne 1 ]]; then usage; exit 2; fi
+      UPSTREAM_ARGS+=("$1")
+      shift
       ;;
     *)
       usage
@@ -71,7 +88,7 @@ if [[ ! -x "$ZSH_BIN" ]]; then
   exit 2
 fi
 
-if [[ ! -f "$BASELINE_FILE" ]]; then
+if [[ "$UPSTREAM_MODE" -eq 0 && ! -f "$BASELINE_FILE" ]]; then
   echo "error: coverage baseline file not found at $BASELINE_FILE" >&2
   exit 2
 fi
@@ -101,6 +118,16 @@ if [[ -e "$ZTST_CACHE_DIR" || -L "$ZTST_CACHE_DIR" ]]; then
       echo "error: refusing to delete or overwrite '$ZTST_CACHE_DIR': missing Test/A01grammar.ztst at pinned commit $ZTST_COMMIT" >&2
       exit 1
     fi
+    MISSING_SPARSE=()
+    for subdir in Functions Completion Misc; do
+      if [[ ! -d "$ZTST_CACHE_DIR/$subdir" ]]; then
+        MISSING_SPARSE+=("$subdir")
+      fi
+    done
+    if [[ "${#MISSING_SPARSE[@]}" -gt 0 ]]; then
+      echo "==> Adding missing sparse-checkout directories (${MISSING_SPARSE[*]}) to $ZTST_CACHE_DIR"
+      git -C "$ZTST_CACHE_DIR" sparse-checkout add "${MISSING_SPARSE[@]}"
+    fi
   fi
 else
   NEEDS_CLONE=1
@@ -118,10 +145,10 @@ if [[ "$NEEDS_CLONE" -eq 1 ]]; then
   PARENT_DIR="$(dirname "$ZTST_CACHE_DIR")"
   mkdir -p "$PARENT_DIR"
   STAGE_DIR="$(mktemp -d "${PARENT_DIR}/.ztst-stage.XXXXXX")"
-  echo "==> Fetching upstream Zsh $ZTST_TAG ($ZTST_COMMIT) Test/ corpus into $ZTST_CACHE_DIR"
+  echo "==> Fetching upstream Zsh $ZTST_TAG ($ZTST_COMMIT) Test/ Functions/ Completion/ Misc/ corpus into $ZTST_CACHE_DIR"
   git clone --depth 1 --filter=blob:none --sparse --branch "$ZTST_TAG" \
     https://github.com/zsh-users/zsh.git "$STAGE_DIR/repo"
-  git -C "$STAGE_DIR/repo" sparse-checkout set Test
+  git -C "$STAGE_DIR/repo" sparse-checkout set Test Functions Completion Misc
   actual="$(git -C "$STAGE_DIR/repo" rev-parse HEAD)"
   if [[ "$actual" != "$ZTST_COMMIT" ]]; then
     echo "error: ztst commit mismatch: got $actual, expected $ZTST_COMMIT" >&2
@@ -137,6 +164,16 @@ if [[ "$NEEDS_CLONE" -eq 1 ]]; then
   mv "$STAGE_DIR/repo" "$ZTST_CACHE_DIR"
   rmdir "$STAGE_DIR"
   STAGE_DIR=""
+fi
+
+if [[ "$UPSTREAM_MODE" -eq 1 ]]; then
+  echo "==> Running upstream Zsh $ZTST_TAG Test/ztst.zsh suite"
+  python3 "$ROOT_DIR/scripts/run-upstream-ztst.py" \
+    --ztst-root "$ZTST_CACHE_DIR" \
+    --osh "$OSH_BIN" \
+    --zsh "$ZSH_BIN" \
+    "${UPSTREAM_ARGS[@]}"
+  exit $?
 fi
 
 echo "==> Running ztst harness self-check"

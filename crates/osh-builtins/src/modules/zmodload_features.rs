@@ -9,9 +9,7 @@ use osh_sys::OsWorld;
 use osh_vm::VmError;
 use rustc_hash::FxHashMap;
 
-use crate::util::{
-    is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr, write_stderr,
-};
+use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr};
 use crate::zmodload::{ZmodloadOpts, is_module_loaded, resolve_module_name};
 use crate::zmodload_catalog::{
     MODULE_CATALOG, POSIX_ERRNOS, catalog_features, is_vm_lazy_param, lookup_module,
@@ -57,10 +55,12 @@ fn parse_feature_spec_or_err<W: OsWorld>(
     raw_feat: &[u8],
     canon: &[u8],
     valid_list: Option<&[ModuleFeature]>,
+    state: &ShellState,
     world: &mut W,
 ) -> Option<(Option<bool>, ModuleFeature)> {
     let Some((enable_opt, feat)) = ModuleFeature::parse_spec(raw_feat) else {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zmodload",
             &format!("bad feature: {}", String::from_utf8_lossy(raw_feat)),
@@ -70,7 +70,8 @@ fn parse_feature_spec_or_err<W: OsWorld>(
     if let Some(list) = valid_list
         && !list.contains(&feat)
     {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zmodload",
             &format!(
@@ -117,9 +118,13 @@ pub(crate) fn handle_feature_autoloads<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     let valid_list = loaded.then_some(catalog.as_deref().unwrap_or(&[]));
     for raw_feat in &rest[1..] {
-        let Some((enable_opt, feat)) =
-            parse_feature_spec_or_err(raw_feat.as_bytes(), canon.as_bytes(), valid_list, world)
-        else {
+        let Some((enable_opt, feat)) = parse_feature_spec_or_err(
+            raw_feat.as_bytes(),
+            canon.as_bytes(),
+            valid_list,
+            state,
+            world,
+        ) else {
             status = ExitStatus::FAILURE;
             continue;
         };
@@ -197,13 +202,14 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(raw_mod) = rest.first() else {
-        write_stderr(world, "zmodload", "not enough arguments");
+        write_builtin_stderr(state, world, "zmodload", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let canon = resolve_module_name(state, raw_mod.as_bytes());
     let Some(entry) = lookup_module(canon.as_bytes()) else {
         if !opts.silent {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zmodload",
                 &format!(
@@ -251,7 +257,8 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
     }
 
     let Some(all_feats) = catalog_features(entry) else {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zmodload",
             &format!(
@@ -278,6 +285,7 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
             raw_feat.as_bytes(),
             canon.as_bytes(),
             Some(&all_feats),
+            state,
             world,
         ) else {
             status = ExitStatus::FAILURE;
@@ -318,7 +326,8 @@ fn list_module_features<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     let Some(all_feats) = catalog_features(entry) else {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zmodload",
             &format!(
@@ -341,7 +350,7 @@ fn list_module_features<W: OsWorld>(
 
     if let Some(ref var_name) = opts.array_param {
         if !is_valid_ident(var_name.as_bytes()) {
-            write_stderr(world, "zmodload", "invalid parameter name");
+            write_builtin_stderr(state, world, "zmodload", "invalid parameter name");
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());

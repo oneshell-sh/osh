@@ -6,7 +6,7 @@ mod slice;
 pub(crate) mod special;
 mod subscript;
 
-use osh_core::{Fd, SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol};
 use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit};
 use osh_state::{ScopeCell, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -14,7 +14,6 @@ use osh_sys::OsWorld;
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::append::{
@@ -75,8 +74,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<AssignOutcome, VmError> {
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = format!("osh: {}: restricted\n", String::from_utf8_lossy(name));
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            let msg = format!("{}: restricted", String::from_utf8_lossy(name));
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
         if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
@@ -263,7 +262,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     if let Some(uid_bytes) = uid_name
-        && !check_uid_assign(ctx.world, uid_bytes, &val)
+        && !check_uid_assign(ctx.state, ctx.world, uid_bytes, &val)
     {
         return Ok(AssignOutcome::AbortCommand);
     }

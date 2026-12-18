@@ -313,35 +313,27 @@ pub(crate) enum CmdStackTarget {
     Arith(ArithId),
 }
 
+/// Writes `<zsh_diag_prefix><msg>\n` to stderr (best-effort).
+pub(crate) fn write_diag_stderr<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    builtin: Option<&str>,
+    msg: &[u8],
+) {
+    let mut buf = state.zsh_diag_prefix(builtin);
+    buf.reserve(msg.len() + 1);
+    buf.extend_from_slice(msg);
+    buf.push(b'\n');
+    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &buf);
+}
+
 /// Formats a command-not-found / ENOENT / exec diagnostic line respecting dialect word order.
 pub(crate) fn format_exec_stderr_msg(state: &ShellState, cmd: &[u8], msg: &str) -> Vec<u8> {
     if state.policy.dialect != DialectId::Zsh {
         return [b"osh: ", cmd, b": ", msg.as_bytes(), b"\n"].concat();
     }
-    let mut buf = Vec::with_capacity(cmd.len() + msg.len() + 24);
-    if state
-        .eval_context
-        .last()
-        .is_some_and(|t| t.as_bytes() == b"shfunc")
-        && let Some(fn_name) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => state.interner.try_resolve(name),
-            _ => None,
-        })
-    {
-        buf.extend_from_slice(fn_name);
-        buf.extend_from_slice(b": ");
-    } else if let Some(ref sf) = state.current_source_file
-        && !sf.is_empty()
-    {
-        buf.extend_from_slice(sf.as_bytes());
-        if state.current_lineno > 0 {
-            buf.push(b':');
-            buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
-        }
-        buf.extend_from_slice(b": ");
-    } else {
-        buf.extend_from_slice(b"osh: ");
-    }
+    let mut buf = state.zsh_diag_prefix(None);
+    buf.reserve(cmd.len() + msg.len() + 4);
     let vis = format_zsh_visible_bytes(state, cmd);
     let msg_first = matches!(
         msg,
@@ -395,8 +387,8 @@ pub(crate) fn patch_anon_frame_lines(
     Ok(())
 }
 
-/// Captures `(active_fn_name, in_eval)` when a Zsh runtime error unwinds out of a shell function.
-pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(String, bool)> {
+/// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.
+pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool)> {
     if state.policy.dialect != DialectId::Zsh
         || !state
             .eval_context
@@ -405,20 +397,17 @@ pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(String, bool)
     {
         return None;
     }
-    let fn_name = state
+    let has_fn = state
         .scopes
         .frames
         .iter()
         .rev()
-        .find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => state
-                .interner
-                .try_resolve(name)
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-            _ => None,
-        })?;
+        .any(|f| matches!(f.kind, ScopeKind::Function { .. }));
+    if !has_fn {
+        return None;
+    }
     let in_eval = state.eval_context.iter().any(|t| t.as_bytes() == b"eval");
-    Some((fn_name, in_eval))
+    Some((state.zsh_diag_prefix(None), in_eval))
 }
 
 /// Updates `state.prompt_cmdstack` for `op` when `XTRACE` is active or the statement may expand `%_`.

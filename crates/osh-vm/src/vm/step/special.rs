@@ -18,6 +18,7 @@ use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::{unwrap_isolated_status, wait_for_exit_status};
+use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
@@ -168,7 +169,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Err(err) => {
             ShellVm::cleanup_proc_subs(ctx.world, psubs);
-            let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
+            write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
@@ -200,10 +201,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
         let msg = format!(
-            "osh: exec: {}: restricted\n",
+            "{}: restricted",
             String::from_utf8_lossy(rest[0].as_bytes())
         );
-        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+        write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
@@ -255,10 +256,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
         let _ = saved.restore(ctx.world);
         let msg = format!(
-            "osh: exec: command not found: {}\n",
+            "command not found: {}",
             String::from_utf8_lossy(rest[0].as_bytes())
         );
-        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+        write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
         ctx.state.last_status = ExitStatus::NOT_FOUND;
         return Err(VmError::Exit(ExitStatus::NOT_FOUND));
     };
@@ -325,8 +326,7 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 || msg.ends_with(": assignment to invalid subscript range")
                 || msg.ends_with(": parameter not set") =>
         {
-            let line = format!("osh: {msg}\n");
-            let _ = write_all_fd(ctx.world, Fd::STDERR, line.as_bytes());
+            write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             ctx.state.last_status = ExitStatus(2);
             Ok(())
         }
@@ -663,17 +663,22 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let res = with_subshell_vm_guard(ctx, false, |c| {
         c.vm.exec_chunk(&mut child, c.world, c.builtins, c.host, chunk)
     });
-    Ok(Some(finish_inproc_status(ctx.world, res)))
+    Ok(Some(finish_inproc_status(&child, ctx.world, res)))
 }
 
 pub(super) fn finish_inproc_status<W: OsWorld>(
+    state: &ShellState,
     world: &mut W,
     res: Result<ExitStatus, VmError>,
 ) -> ExitStatus {
     match unwrap_isolated_status(res) {
         Ok(st) => st,
         Err(err) => {
-            let _ = write_all_fd(world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
+            let text = match &err {
+                VmError::State(se) => se.format_with_interner(&state.interner),
+                other => other.to_string(),
+            };
+            write_diag_stderr(state, world, None, text.as_bytes());
             ExitStatus::FAILURE
         }
     }

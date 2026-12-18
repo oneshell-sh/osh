@@ -17,7 +17,8 @@ use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
 use crate::util::{
-    is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_shell_stderr, write_stderr,
+    is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_builtin_stderr,
+    write_shell_stderr,
 };
 
 /// `echo [-neE] [args...]`
@@ -125,15 +126,15 @@ pub(crate) fn builtin_print<W: OsWorld>(
             b'D' => dir_replace = true,
             b'z' => to_buffer_stack = true,
             b's' => to_history = true,
-            b'u' => match fp.take_fd(world, "print", b'u') {
+            b'u' => match fp.take_fd(state, world, "print", b'u') {
                 Ok(fd_num) => out_fd = fd_num,
                 Err(st) => return Ok(st),
             },
-            b'f' => match fp.take_arg_or_err(world, "print", b'f') {
+            b'f' => match fp.take_arg_or_err(state, world, "print", b'f') {
                 Ok(v) => printf_fmt = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            b'v' => match fp.take_arg_or_err(world, "print", b'v') {
+            b'v' => match fp.take_arg_or_err(state, world, "print", b'v') {
                 Ok(v) => target_var = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
@@ -143,7 +144,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
                     .unwrap_or(b"1");
                 columns = parse_int_arg(num_b).map(|n| n.max(1) as usize);
             }
-            b'x' | b'X' => match fp.take_arg_or_err(world, "print", c) {
+            b'x' | b'X' => match fp.take_arg_or_err(state, world, "print", c) {
                 Ok(num_b) => {
                     tab_expand =
                         Some((parse_int_arg(num_b).unwrap_or(0).max(0) as usize, c == b'X'));
@@ -153,13 +154,13 @@ pub(crate) fn builtin_print<W: OsWorld>(
             b'a' => across = true,
             b'p' => {
                 let Some((_, write_fd)) = state.coproc_fds else {
-                    write_stderr(world, "print", "no coprocess");
+                    write_builtin_stderr(state, world, "print", "no coprocess");
                     return Ok(ExitStatus::FAILURE);
                 };
                 out_fd = write_fd;
             }
             b'c' => {}
-            _ => return Ok(fp.bad_option(world, "print", c)),
+            _ => return Ok(fp.bad_option(state, world, "print", c)),
         }
     }
 
@@ -340,7 +341,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
 
     if let Some(var_name) = target_var {
         if !is_valid_ident(var_name.as_bytes()) {
-            write_stderr(world, "print", "invalid identifier");
+            write_builtin_stderr(state, world, "print", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());

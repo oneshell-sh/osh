@@ -6,7 +6,9 @@ use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{SIGNALS, parse_int_arg, parse_signal, signal_name, write_all_fd, write_stderr};
+use crate::util::{
+    SIGNALS, parse_int_arg, parse_signal, signal_name, write_all_fd, write_builtin_stderr,
+};
 
 /// `jobs [-lprs] [job ...]`
 pub(crate) fn builtin_jobs<W: OsWorld>(
@@ -27,7 +29,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
             b'r' => running_only = true,
             b's' => stopped_only = true,
             b'd' | b'Z' => {}
-            _ => return Ok(fp.bad_option(world, "jobs", c)),
+            _ => return Ok(fp.bad_option(state, world, "jobs", c)),
         }
     }
 
@@ -38,7 +40,8 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         let mut ids = Vec::with_capacity(rest.len());
         for spec in rest {
             let Some(id) = resolve_jobs_spec(state, spec.as_bytes()) else {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "jobs",
                     &format!("no such job: {}", String::from_utf8_lossy(spec.as_bytes())),
@@ -235,14 +238,14 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         if raw.starts_with(b"%") {
             let Some(id) = resolve_jobs_spec(state, raw) else {
                 if !posix_builtins {
-                    emit_missing_job_warning(world, raw);
+                    emit_missing_job_warning(state, world, raw);
                 }
                 last_status = ExitStatus::NOT_FOUND;
                 continue;
             };
             let Some(entry) = state.jobs.get(id).cloned() else {
                 if !posix_builtins {
-                    emit_missing_job_warning(world, raw);
+                    emit_missing_job_warning(state, world, raw);
                 }
                 last_status = ExitStatus::NOT_FOUND;
                 continue;
@@ -270,7 +273,8 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 Some(st) => last_status = st,
                 None => {
                     if !posix_builtins {
-                        write_stderr(
+                        write_builtin_stderr(
+                            state,
                             world,
                             "wait",
                             &format!("pid {pid_num} is not a child of this shell"),
@@ -284,7 +288,8 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
             }
         } else {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "wait",
                 &format!("invalid pid: {}", String::from_utf8_lossy(raw)),
@@ -295,13 +300,13 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     Ok(last_status)
 }
 
-fn emit_missing_job_warning<W: OsWorld>(world: &mut W, raw: &[u8]) {
+fn emit_missing_job_warning<W: OsWorld>(state: &ShellState, world: &mut W, raw: &[u8]) {
     let s = String::from_utf8_lossy(raw);
     let rest = s.strip_prefix('%').unwrap_or(&s);
     if matches!(rest, "" | "%" | "+" | "-") || rest.chars().all(|c| c.is_ascii_digit()) {
-        write_stderr(world, "wait", &format!("{s}: no such job"));
+        write_builtin_stderr(state, world, "wait", &format!("{s}: no such job"));
     } else {
-        write_stderr(world, "wait", &format!("job not found: {rest}"));
+        write_builtin_stderr(state, world, "wait", &format!("job not found: {rest}"));
     }
 }
 
@@ -326,7 +331,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.is_empty() {
-        write_stderr(world, "kill", "not enough arguments");
+        write_builtin_stderr(state, world, "kill", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -361,11 +366,11 @@ pub(crate) fn builtin_kill<W: OsWorld>(
         if b == b"-s" {
             idx += 1;
             let Some(spec) = args.get(idx) else {
-                write_stderr(world, "kill", "option requires an argument: -s");
+                write_builtin_stderr(state, world, "kill", "option requires an argument: -s");
                 return Ok(ExitStatus::FAILURE);
             };
             let Some(parsed) = parse_signal(&String::from_utf8_lossy(spec.as_bytes())) else {
-                write_stderr(world, "kill", "unknown signal");
+                write_builtin_stderr(state, world, "kill", "unknown signal");
                 return Ok(ExitStatus::FAILURE);
             };
             sig = parsed;
@@ -382,7 +387,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
     }
 
     if idx >= args.len() {
-        write_stderr(world, "kill", "not enough arguments");
+        write_builtin_stderr(state, world, "kill", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -398,7 +403,7 @@ pub(crate) fn builtin_kill<W: OsWorld>(
             match jid.and_then(|id| state.jobs.get(id)) {
                 Some(entry) => KillTarget::Pgid(entry.pgid),
                 None => {
-                    write_stderr(world, "kill", &format!("no such job: {s}"));
+                    write_builtin_stderr(state, world, "kill", &format!("no such job: {s}"));
                     errors = errors.saturating_add(1);
                     continue;
                 }
@@ -410,12 +415,12 @@ pub(crate) fn builtin_kill<W: OsWorld>(
                 KillTarget::Pid(Pid(n))
             }
         } else {
-            write_stderr(world, "kill", &format!("illegal pid: {s}"));
+            write_builtin_stderr(state, world, "kill", &format!("illegal pid: {s}"));
             errors = errors.saturating_add(1);
             continue;
         };
         if let Err(err) = world.send_signal(target, sig) {
-            write_stderr(world, "kill", &err.to_string());
+            write_builtin_stderr(state, world, "kill", &err.to_string());
             errors = errors.saturating_add(1);
             continue;
         }

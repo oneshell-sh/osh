@@ -8,7 +8,7 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, write_stderr};
+use crate::util::{is_valid_ident, write_builtin_stderr};
 
 type OptEntry = (Vec<u8>, Option<SmallBytes>, bool);
 type ArrayResults = FxHashMap<SmallBytes, Vec<OptEntry>>;
@@ -67,11 +67,11 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
             b'K' => flags.keep_defaults = true,
             b'M' => flags.map_equiv = true,
             b'F' => flags.fail_unknown = true,
-            b'A' => match fp.take_arg_or_err(world, "zparseopts", b'A') {
+            b'A' => match fp.take_arg_or_err(state, world, "zparseopts", b'A') {
                 Ok(v) => flags.default_assoc = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            b'a' => match fp.take_arg_or_err(world, "zparseopts", b'a') {
+            b'a' => match fp.take_arg_or_err(state, world, "zparseopts", b'a') {
                 Ok(v) => flags.default_array = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
@@ -124,7 +124,8 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
                 ArgMode::None => {
                     if attached.is_some() {
                         if flags.fail_unknown {
-                            write_stderr(
+                            write_builtin_stderr(
+                                state,
                                 world,
                                 "zparseopts",
                                 &format!("unrecognized option: {}", String::from_utf8_lossy(arg)),
@@ -149,7 +150,8 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
                         pi += 1;
                         Some(next.clone())
                     } else {
-                        write_stderr(
+                        write_builtin_stderr(
+                            state,
                             world,
                             "zparseopts",
                             &format!(
@@ -181,6 +183,7 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
                 &flags,
                 &mut array_results,
                 &mut assoc_results,
+                state,
                 world,
             )? {
                 ClusterMatch::Matched(consumed_next) => {
@@ -193,7 +196,8 @@ pub(crate) fn builtin_zparseopts<W: OsWorld>(
         }
 
         if flags.fail_unknown {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zparseopts",
                 &format!("bad option: {}", String::from_utf8_lossy(arg)),
@@ -338,6 +342,10 @@ enum ClusterMatch {
     FatalError,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "short-option cluster matcher carries option specs, accumulators, and diag state"
+)]
 fn try_match_short_cluster<W: OsWorld>(
     arg: &[u8],
     next_param: Option<&SmallBytes>,
@@ -345,6 +353,7 @@ fn try_match_short_cluster<W: OsWorld>(
     flags: &ZParseFlags,
     array_results: &mut ArrayResults,
     assoc_results: &mut FxHashMap<SmallBytes, SmallBytes>,
+    state: &ShellState,
     world: &mut W,
 ) -> Result<ClusterMatch, VmError> {
     let chars = &arg[1..];
@@ -358,7 +367,8 @@ fn try_match_short_cluster<W: OsWorld>(
         let needle = [b'-', chars[ci]];
         let Some(spec_idx) = specs.iter().rposition(|s| s.opt_token.as_slice() == needle) else {
             if flags.fail_unknown {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zparseopts",
                     &format!("bad option: -{}", chars[ci] as char),
@@ -386,7 +396,8 @@ fn try_match_short_cluster<W: OsWorld>(
                     steps.push((spec_idx, None, true));
                     consumed_next = true;
                 } else {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "zparseopts",
                         &format!("missing argument for option: -{}", chars[ci] as char),
@@ -482,7 +493,7 @@ fn commit_results<W: OsWorld>(
 
     for (name, items) in array_results {
         if !is_valid_ident(name.as_bytes()) {
-            write_stderr(world, "zparseopts", "invalid array parameter name");
+            write_builtin_stderr(state, world, "zparseopts", "invalid array parameter name");
             continue;
         }
         let mut flat = Vec::with_capacity(items.len() * 2);
@@ -506,7 +517,7 @@ fn commit_results<W: OsWorld>(
 
     if let Some(ref assoc_name) = flags.default_assoc {
         if !is_valid_ident(assoc_name.as_bytes()) {
-            write_stderr(world, "zparseopts", "invalid associative array name");
+            write_builtin_stderr(state, world, "zparseopts", "invalid associative array name");
         } else if !assoc_results.is_empty() || !flags.keep_defaults {
             let sym = state.intern(assoc_name.as_bytes());
             let mut merged = if flags.keep_defaults {

@@ -1,14 +1,16 @@
 //! POSIX / Zsh `test` and `[` expression parser and evaluator.
 
 use osh_core::{ExitStatus, NulFreeBytes, SmallBytes};
+use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
-use crate::util::{parse_int_arg, write_stderr};
+use crate::util::{parse_int_arg, write_builtin_stderr};
 
 /// Evaluates `test` (`bracket = false`) or `[` (`bracket = true`).
 pub(crate) fn run_test<W: OsWorld>(
     args: &[SmallBytes],
+    state: &ShellState,
     world: &mut W,
     bracket: bool,
 ) -> Result<ExitStatus, VmError> {
@@ -16,7 +18,7 @@ pub(crate) fn run_test<W: OsWorld>(
         match args.last() {
             Some(last) if last.as_bytes() == b"]" => &args[..args.len() - 1],
             _ => {
-                write_stderr(world, "[", "missing ']'");
+                write_builtin_stderr(state, world, "[", "missing ']'");
                 return Ok(ExitStatus::MISUSE);
             }
         }
@@ -30,7 +32,7 @@ pub(crate) fn run_test<W: OsWorld>(
         2 => match eval_two(expr[0].as_bytes(), expr[1].as_bytes(), world) {
             Ok(v) => v,
             Err(msg) => {
-                write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                write_builtin_stderr(state, world, if bracket { "[" } else { "test" }, &msg);
                 return Ok(ExitStatus::MISUSE);
             }
         },
@@ -42,7 +44,7 @@ pub(crate) fn run_test<W: OsWorld>(
         ) {
             Ok(v) => v,
             Err(msg) => {
-                write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                write_builtin_stderr(state, world, if bracket { "[" } else { "test" }, &msg);
                 return Ok(ExitStatus::MISUSE);
             }
         },
@@ -55,7 +57,7 @@ pub(crate) fn run_test<W: OsWorld>(
             ) {
                 Ok(v) => !v,
                 Err(msg) => {
-                    write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                    write_builtin_stderr(state, world, if bracket { "[" } else { "test" }, &msg);
                     return Ok(ExitStatus::MISUSE);
                 }
             }
@@ -64,7 +66,7 @@ pub(crate) fn run_test<W: OsWorld>(
             match eval_two(expr[1].as_bytes(), expr[2].as_bytes(), world) {
                 Ok(v) => v,
                 Err(msg) => {
-                    write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                    write_builtin_stderr(state, world, if bracket { "[" } else { "test" }, &msg);
                     return Ok(ExitStatus::MISUSE);
                 }
             }
@@ -72,7 +74,7 @@ pub(crate) fn run_test<W: OsWorld>(
         _ => match parse_and_eval(expr, world) {
             Ok(v) => v,
             Err(msg) => {
-                write_stderr(world, if bracket { "[" } else { "test" }, &msg);
+                write_builtin_stderr(state, world, if bracket { "[" } else { "test" }, &msg);
                 return Ok(ExitStatus::MISUSE);
             }
         },

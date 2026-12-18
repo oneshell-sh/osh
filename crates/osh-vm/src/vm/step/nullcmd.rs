@@ -99,8 +99,12 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let saved = match apply_redirs(ctx, unit, redirs) {
             Ok(s) => s,
             Err(err) => {
-                let msg = format!("osh: {err}\n");
-                let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    err.to_string().as_bytes(),
+                );
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(Some(ExitStatus::FAILURE));
             }
@@ -111,7 +115,12 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(status));
     }
     if ctx.state.hot_opt(osh_state::HotOptions::CSH_NULL_CMD) {
-        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
+        crate::vm::xtrace::write_diag_stderr(
+            ctx.state,
+            ctx.world,
+            None,
+            b"redirection with no command",
+        );
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
@@ -131,7 +140,12 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let null_cmd =
         looked_up.unwrap_or_else(|| SmallBytes::from_slice(if has_out { b"cat" } else { b"more" }));
     if explicitly_unset || null_cmd.is_empty() {
-        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: redirection with no command\n");
+        crate::vm::xtrace::write_diag_stderr(
+            ctx.state,
+            ctx.world,
+            None,
+            b"redirection with no command",
+        );
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
@@ -141,8 +155,12 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved = match apply_redirs(ctx, unit, redirs) {
         Ok(s) => s,
         Err(err) => {
-            let msg = format!("osh: {err}\n");
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            crate::vm::xtrace::write_diag_stderr(
+                ctx.state,
+                ctx.world,
+                None,
+                err.to_string().as_bytes(),
+            );
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }
@@ -262,5 +280,7 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => c.builtins.run_builtin(cmd, &args, c.state, c.world, c.host),
         }
     });
-    Ok(Some(special::finish_inproc_status(ctx.world, res)))
+    Ok(Some(special::finish_inproc_status(
+        ctx.state, ctx.world, res,
+    )))
 }

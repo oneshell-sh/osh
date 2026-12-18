@@ -21,7 +21,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{
-    get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr, write_stderr, zsh_errno_msg,
+    get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr, zsh_errno_msg,
 };
 
 #[derive(Copy, Clone, Default)]
@@ -40,7 +40,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if state.extra_option("restricted", false) {
-        write_stderr(world, "cd", "restricted");
+        write_builtin_stderr(state, world, "cd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
     let mut opts = CdOpts {
@@ -75,7 +75,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
         0 => match get_var_scalar(state, b"HOME") {
             Some(home) if !home.is_empty() => home,
             _ => {
-                write_stderr(world, "cd", "HOME not set");
+                write_builtin_stderr(state, world, "cd", "HOME not set");
                 return Ok(ExitStatus::FAILURE);
             }
         },
@@ -84,7 +84,7 @@ pub(crate) fn builtin_cd<W: OsWorld>(
             match get_var_scalar(state, b"OLDPWD") {
                 Some(old) if !old.is_empty() => old,
                 _ => {
-                    write_stderr(world, "cd", "OLDPWD not set");
+                    write_builtin_stderr(state, world, "cd", "OLDPWD not set");
                     return Ok(ExitStatus::FAILURE);
                 }
             }
@@ -95,14 +95,14 @@ pub(crate) fn builtin_cd<W: OsWorld>(
             let new_s = String::from_utf8_lossy(rest[1].as_bytes());
             let cur_s = String::from_utf8_lossy(current_pwd.as_bytes());
             if !cur_s.contains(old_s.as_ref()) {
-                write_stderr(world, "cd", &format!("string not in pwd: {old_s}"));
+                write_builtin_stderr(state, world, "cd", &format!("string not in pwd: {old_s}"));
                 return Ok(ExitStatus::FAILURE);
             }
             opts.print_dir = true;
             SmallBytes::from(cur_s.replacen(old_s.as_ref(), new_s.as_ref(), 1))
         }
         _ => {
-            write_stderr(world, "cd", "too many arguments");
+            write_builtin_stderr(state, world, "cd", "too many arguments");
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -135,7 +135,8 @@ fn change_directory<W: OsWorld>(
     let physical = opts.physical || chase_dots;
     let logical_candidate = normalize_logical_path(old_pwd.as_bytes(), resolved_target.as_bytes());
     if opts.no_symlinks && path_has_symlink(world, logical_candidate.as_bytes()) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "cd",
             &format!(
@@ -151,7 +152,7 @@ fn change_directory<W: OsWorld>(
         logical_candidate.as_bytes()
     };
     let Ok(nfb) = NulFreeBytes::new(chdir_target) else {
-        write_stderr(world, "cd", "invalid path");
+        write_builtin_stderr(state, world, "cd", "invalid path");
         return Ok(ExitStatus::FAILURE);
     };
     if let Err(err) = world.chdir(&nfb) {
@@ -332,11 +333,12 @@ pub(crate) fn builtin_pwd<W: OsWorld>(
         match c {
             b'P' => physical = true,
             b'L' => physical = false,
-            _ => return Ok(fp.bad_option(world, "pwd", c)),
+            _ => return Ok(fp.bad_option(state, world, "pwd", c)),
         }
     }
     if let Some(other) = fp.rest().first() {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "pwd",
             &format!("bad option: {}", String::from_utf8_lossy(other.as_bytes())),
@@ -347,7 +349,7 @@ pub(crate) fn builtin_pwd<W: OsWorld>(
         match world.getcwd() {
             Ok(c) => SmallBytes::from_slice(c.as_bytes()),
             Err(err) => {
-                write_stderr(world, "pwd", &err.to_string());
+                write_builtin_stderr(state, world, "pwd", &err.to_string());
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -368,7 +370,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if state.extra_option("restricted", false) {
-        write_stderr(world, "pushd", "restricted");
+        write_builtin_stderr(state, world, "pushd", "restricted");
         return Ok(ExitStatus::FAILURE);
     }
     let cur = current_logical_pwd(state, world);
@@ -379,7 +381,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
     if args.is_empty() {
         if state.extra_option("pushdtohome", false) {
             let Some(home) = get_var_scalar(state, b"HOME").filter(|h| !h.is_empty()) else {
-                write_stderr(world, "pushd", "HOME not set");
+                write_builtin_stderr(state, world, "pushd", "HOME not set");
                 return Ok(ExitStatus::FAILURE);
             };
             let status = change_directory(&home, cd_opts, state, world, host)?;
@@ -389,7 +391,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             return Ok(status);
         }
         let Some(top) = state.dir_stack.pop() else {
-            write_stderr(world, "pushd", "no other directory");
+            write_builtin_stderr(state, world, "pushd", "no other directory");
             return Ok(ExitStatus::FAILURE);
         };
         let status = change_directory(&top, cd_opts, state, world, host)?;
@@ -414,7 +416,7 @@ pub(crate) fn builtin_pushd<W: OsWorld>(
             stack.push(d.clone());
         }
         if n >= stack.len() {
-            write_stderr(world, "pushd", "no such entry in dir stack");
+            write_builtin_stderr(state, world, "pushd", "no such entry in dir stack");
             return Ok(ExitStatus::FAILURE);
         }
         let from_left = (first[0] == b'+') ^ state.extra_option("pushdminus", false);
@@ -446,7 +448,7 @@ pub(crate) fn builtin_popd<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Some(prev) = state.dir_stack.pop() else {
-        write_stderr(world, "popd", "directory stack empty");
+        write_builtin_stderr(state, world, "popd", "directory stack empty");
         return Ok(ExitStatus::FAILURE);
     };
     let cd_opts = CdOpts {
@@ -559,7 +561,7 @@ pub(crate) fn builtin_umask<W: OsWorld>(
         let _ = world.umask(Some(new_mask));
         return Ok(ExitStatus::SUCCESS);
     }
-    write_stderr(world, "umask", &format!("invalid mask: {raw}"));
+    write_builtin_stderr(state, world, "umask", &format!("invalid mask: {raw}"));
     Ok(ExitStatus::FAILURE)
 }
 

@@ -1,7 +1,7 @@
 //! Unified 2-phase execution of [`DeclCmd`] (`declare`/`typeset`/`local`/`export`/`readonly`
 //! with compound array assignments) as one logical builtin operation.
 
-use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ArrayBase, ExitStatus, SmallBytes, Symbol};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, DeclCmd, DeclOperand, HirUnit,
     Stmt, StmtId,
@@ -14,7 +14,7 @@ use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
-use crate::redir::{apply_redirs, write_all_fd};
+use crate::redir::apply_redirs;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::AssignOutcome;
@@ -103,7 +103,12 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Err(err) => {
             ShellVm::cleanup_proc_subs(ctx.world, psubs);
-            let _ = write_all_fd(ctx.world, Fd::STDERR, format!("osh: {err}\n").as_bytes());
+            crate::vm::xtrace::write_diag_stderr(
+                ctx.state,
+                ctx.world,
+                None,
+                err.to_string().as_bytes(),
+            );
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(());
         }
@@ -230,8 +235,8 @@ fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(ExitStatus::FAILURE);
             }
             Err(VmError::State(err)) => {
-                let msg = format!("osh: {}\n", err.format_with_interner(&ctx.state.interner));
-                let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                let msg = err.format_with_interner(&ctx.state.interner);
+                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 let _ = ctx.state.scopes.pop_frame();
                 return Ok(ExitStatus::FAILURE);
             }
@@ -309,9 +314,13 @@ fn commit_decl_operands<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Ok(AssignOutcome::Ok) => {}
                     Ok(AssignOutcome::AbortCommand) => *agg_status = ExitStatus::FAILURE,
                     Err(VmError::State(err)) => {
-                        let msg =
-                            format!("osh: {}\n", err.format_with_interner(&ctx.state.interner));
-                        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                        let msg = err.format_with_interner(&ctx.state.interner);
+                        crate::vm::xtrace::write_diag_stderr(
+                            ctx.state,
+                            ctx.world,
+                            None,
+                            msg.as_bytes(),
+                        );
                         *agg_status = ExitStatus::FAILURE;
                     }
                     Err(err) => return Err(err),

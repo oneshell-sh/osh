@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 pub(crate) use super::func_format::{format_autoload_entry, format_function_entry};
-use crate::util::{write_all_fd, write_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr};
 
 pub(super) fn list_functions<W: OsWorld>(
     names: &[SmallBytes],
@@ -147,11 +147,11 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if rest.len() != 2 {
-        write_stderr(world, "functions", "-c requires two arguments");
+        write_builtin_stderr(state, world, "functions", "-c requires two arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let Some(src_sym) = state.interner.lookup(rest[0].as_bytes()) else {
-        write_stderr(world, "functions", "no such function");
+        write_builtin_stderr(state, world, "functions", "no such function");
         return Ok(ExitStatus::FAILURE);
     };
     if !state.functions.contains(src_sym)
@@ -165,7 +165,8 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
             host,
         )?
     {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             &String::from_utf8_lossy(rest[0].as_bytes()),
             "function definition file not found",
@@ -206,6 +207,6 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
         }
         return Ok(ExitStatus::SUCCESS);
     }
-    write_stderr(world, "functions", "no such function");
+    write_builtin_stderr(state, world, "functions", "no such function");
     Ok(ExitStatus::FAILURE)
 }

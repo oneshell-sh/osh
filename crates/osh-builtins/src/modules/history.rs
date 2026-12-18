@@ -8,7 +8,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
-use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `history [-nrdfEi] [first [last]]` (Zsh alias for `fc -l`)
 pub(crate) fn builtin_history<W: OsWorld>(
@@ -68,7 +68,7 @@ fn run_fc<W: OsWorld>(
             b'e' | b't' => {
                 let _ = fp.take_arg();
             }
-            _ => return Ok(fp.bad_option(world, "fc", c)),
+            _ => return Ok(fp.bad_option(state, world, "fc", c)),
         }
     }
 
@@ -153,13 +153,13 @@ fn load_history_file<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
-        write_stderr(world, "fc", "invalid history file path");
+        write_builtin_stderr(state, world, "fc", "invalid history file path");
         return Ok(ExitStatus::FAILURE);
     };
     let fd = match world.open_fd(&nfb, OpenFlags::READ_ONLY, 0) {
         Ok(fd) => fd,
         Err(err) => {
-            write_stderr(world, "fc", &err.to_string());
+            write_builtin_stderr(state, world, "fc", &err.to_string());
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -194,7 +194,7 @@ fn save_history_file<W: OsWorld>(
     host: &dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Ok(nfb) = NulFreeBytes::new(path) else {
-        write_stderr(world, "fc", "invalid history file path");
+        write_builtin_stderr(state, world, "fc", "invalid history file path");
         return Ok(ExitStatus::FAILURE);
     };
     let flags = if append {
@@ -205,7 +205,7 @@ fn save_history_file<W: OsWorld>(
     let fd = match world.open_fd(&nfb, flags, 0o600) {
         Ok(fd) => fd,
         Err(err) => {
-            write_stderr(world, "fc", &err.to_string());
+            write_builtin_stderr(state, world, "fc", &err.to_string());
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -214,18 +214,23 @@ fn save_history_file<W: OsWorld>(
             Ok(m) => Some((m.dev, m.ino)),
             Err(err) => {
                 let _ = world.close_fd(fd);
-                write_stderr(world, "fc", &err.to_string());
+                write_builtin_stderr(state, world, "fc", &err.to_string());
                 return Ok(ExitStatus::FAILURE);
             }
         };
         if host.is_history_file_write_protected(file_id, path) {
             let _ = world.close_fd(fd);
-            write_stderr(world, "fc", "refusing to overwrite unreadable history file");
+            write_builtin_stderr(
+                state,
+                world,
+                "fc",
+                "refusing to overwrite unreadable history file",
+            );
             return Ok(ExitStatus::FAILURE);
         }
         if let Err(err) = world.ftruncate_fd(fd, 0) {
             let _ = world.close_fd(fd);
-            write_stderr(world, "fc", &err.to_string());
+            write_builtin_stderr(state, world, "fc", &err.to_string());
             return Ok(ExitStatus::FAILURE);
         }
     }
@@ -241,7 +246,7 @@ fn save_history_file<W: OsWorld>(
     let res = write_all_fd(world, fd, &data);
     let _ = world.close_fd(fd);
     if let Err(err) = res {
-        write_stderr(world, "fc", &err.to_string());
+        write_builtin_stderr(state, world, "fc", &err.to_string());
         return Ok(ExitStatus::FAILURE);
     }
     Ok(ExitStatus::SUCCESS)

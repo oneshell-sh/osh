@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{quote_zsh_minimal, resolve_path_exec, write_all_fd, write_stderr};
+use crate::util::{quote_zsh_minimal, resolve_path_exec, write_all_fd, write_builtin_stderr};
 
 /// `hash [-drfLmv] [name[=value] ...]`
 pub(crate) fn builtin_hash<W: OsWorld>(
@@ -29,7 +29,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
             b'L' => list_cmd = true,
             b'm' => pattern_mode = true,
             b'v' => verbose = true,
-            _ => return Ok(fp.bad_option(world, "hash", c)),
+            _ => return Ok(fp.bad_option(state, world, "hash", c)),
         }
     }
 
@@ -74,7 +74,8 @@ pub(crate) fn builtin_hash<W: OsWorld>(
             let key = &b[..eq];
             let val = &b[eq + 1..];
             if !dir_mode && state.extra_option("restricted", false) && val.contains(&b'/') {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "hash",
                     &format!("restricted: {}", String::from_utf8_lossy(val)),
@@ -197,7 +198,7 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
             b'd' => dir_mode = true,
             b'm' => pattern_mode = true,
             b'a' | b'f' | b's' => {}
-            _ => return Ok(fp.bad_option(world, "unhash", c)),
+            _ => return Ok(fp.bad_option(state, world, "unhash", c)),
         }
     }
 

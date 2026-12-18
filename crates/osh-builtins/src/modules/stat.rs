@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
 use crate::modules::datetime::format_epoch_utc;
-use crate::util::{is_valid_ident, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr};
 
 /// Canonical Zsh `zsh/stat` field names in standard positional order.
 const STAT_FIELDS: &[&str] = &[
@@ -43,7 +43,8 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         if let Some(arg) = fp.take_raw_if(|b| b.starts_with(b"+")) {
             let field_spec = &arg[1..];
             let Some(canonical) = resolve_stat_field(field_spec) else {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zstat",
                     &format!("no such element: {}", String::from_utf8_lossy(field_spec)),
@@ -66,25 +67,25 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
             b't' => opts.show_field_names = Some(true),
             b'T' => opts.show_field_names = Some(false),
             b'g' => {}
-            b'H' => match fp.take_arg_or_err(world, "zstat", b'H') {
+            b'H' => match fp.take_arg_or_err(state, world, "zstat", b'H') {
                 Ok(v) => opts.hash_var = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            b'A' => match fp.take_arg_or_err(world, "zstat", b'A') {
+            b'A' => match fp.take_arg_or_err(state, world, "zstat", b'A') {
                 Ok(v) => opts.array_var = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            b'F' => match fp.take_arg_or_err(world, "zstat", b'F') {
+            b'F' => match fp.take_arg_or_err(state, world, "zstat", b'F') {
                 Ok(v) => opts.time_fmt = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            _ => return Ok(fp.bad_option(world, "zstat", c)),
+            _ => return Ok(fp.bad_option(state, world, "zstat", c)),
         }
     }
 
     let files = fp.rest();
     if files.is_empty() {
-        write_stderr(world, "zstat", "no files given");
+        write_builtin_stderr(state, world, "zstat", "no files given");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -96,13 +97,13 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
 
     if let Some(ref hash_name) = opts.hash_var {
         if !is_valid_ident(hash_name.as_bytes()) {
-            write_stderr(world, "zstat", "invalid hash parameter name");
+            write_builtin_stderr(state, world, "zstat", "invalid hash parameter name");
             return Ok(ExitStatus::FAILURE);
         }
         let meta = match stat_one(world, files[0].as_bytes(), opts.lstat) {
             Ok(m) => m,
             Err(msg) => {
-                write_stderr(world, "zstat", &msg);
+                write_builtin_stderr(state, world, "zstat", &msg);
                 return Ok(ExitStatus::FAILURE);
             }
         };
@@ -132,7 +133,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
         let meta = match stat_one(world, file.as_bytes(), opts.lstat) {
             Ok(m) => m,
             Err(msg) => {
-                write_stderr(world, "zstat", &msg);
+                write_builtin_stderr(state, world, "zstat", &msg);
                 status = ExitStatus::FAILURE;
                 continue;
             }
@@ -162,7 +163,7 @@ pub(crate) fn builtin_zstat<W: OsWorld>(
 
     if let Some(ref arr_name) = opts.array_var {
         if !is_valid_ident(arr_name.as_bytes()) {
-            write_stderr(world, "zstat", "invalid array parameter name");
+            write_builtin_stderr(state, world, "zstat", "invalid array parameter name");
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(arr_name.as_bytes());

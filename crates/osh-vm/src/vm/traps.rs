@@ -95,7 +95,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
             Err(VmError::Control(ControlFlow::Exit(e))) => Ok(Some(ControlFlow::Exit(e))),
             Err(err) => {
                 let msg = crate::vm::unwind::format_vm_err(state, &err);
-                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                 Ok(None)
             }
         }
@@ -126,7 +126,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
             Err(VmError::Control(ControlFlow::Exit(e))) => Ok(Some(ControlFlow::Exit(e))),
             Err(err) => {
                 let msg = crate::vm::unwind::format_vm_err(state, &err);
-                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                 Ok(None)
             }
         }

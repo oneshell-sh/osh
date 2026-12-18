@@ -1,6 +1,6 @@
 //! Regex (`=~`) and Zsh `(#b)` backreference capture helpers for `[[ ... ]]`.
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{DialectId, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
 use osh_state::Value;
 use osh_sys::OsWorld;
@@ -8,7 +8,6 @@ use regex::bytes::RegexBuilder;
 
 use crate::error::VmError;
 use crate::expand::expand_part;
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -64,10 +63,11 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
     let rematch_pcre = ctx.state.hot_opt(osh_state::HotOptions::REMATCH_PCRE);
     if !rematch_pcre && pat_str.contains("[:ascii:]") {
-        let _ = write_all_fd(
+        crate::vm::xtrace::write_diag_stderr(
+            ctx.state,
             ctx.world,
-            Fd::STDERR,
-            b"osh: failed to compile regex: Invalid character class name\n",
+            None,
+            b"failed to compile regex: Invalid character class name",
         );
         return Ok(false);
     }

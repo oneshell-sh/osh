@@ -156,6 +156,9 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
             crate::session_host::read_file_with_meta_via_world(world, path.as_bytes())?;
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
         let prev_source = state.current_source_file.replace(path.clone());
+        let prev_lineno = state.current_lineno;
+        state.current_lineno = 1;
+        state.eval_context.push(SmallBytes::from("file"));
         let prev_pos = if args.is_empty() {
             None
         } else {
@@ -164,6 +167,8 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
             Some(old)
         };
         let res = self.eval_bytes(state, world, target_dialect, &bytes);
+        state.eval_context.pop();
+        state.current_lineno = prev_lineno;
         state.current_source_file = prev_source;
         if let Some(old) = prev_pos {
             state.scopes.set_positional_params(old);

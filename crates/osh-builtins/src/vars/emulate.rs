@@ -11,7 +11,7 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{write_all_fd, write_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum EmulMode {
@@ -114,11 +114,11 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         match c {
             b'L' => local_mode = true,
             b'R' => reset_all = true,
-            b'o' => match fp.take_arg_or_err(world, "emulate", b'o') {
+            b'o' => match fp.take_arg_or_err(state, world, "emulate", b'o') {
                 Ok(v) => extra_opts.push((SmallBytes::from_slice(v), enable)),
                 Err(st) => return Ok(st),
             },
-            b'c' => match fp.take_arg_or_err(world, "emulate", b'c') {
+            b'c' => match fp.take_arg_or_err(state, world, "emulate", b'c') {
                 Ok(v) => eval_code = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
@@ -130,7 +130,8 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         Some(raw) => match EmulMode::parse(raw) {
             Some(m) => Some(m),
             None => {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "emulate",
                     &format!("unknown emulation mode: {}", String::from_utf8_lossy(raw)),
@@ -144,7 +145,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
     for (opt, _) in &extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());
         if ShellState::resolve_option(&name).is_none() {
-            write_stderr(world, "emulate", &format!("no such option: {name}"));
+            write_builtin_stderr(state, world, "emulate", &format!("no such option: {name}"));
             return Ok(ExitStatus::FAILURE);
         }
     }

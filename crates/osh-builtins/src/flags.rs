@@ -1,9 +1,10 @@
 //! Shared zero-allocation CLI option parser for `osh-builtins`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_state::ShellState;
 use osh_sys::OsWorld;
 
-use crate::util::{parse_int_arg, write_stderr};
+use crate::util::{parse_int_arg, write_builtin_stderr};
 
 /// Behavior configuration for [`FlagParser`].
 #[derive(Copy, Clone, Default)]
@@ -159,12 +160,18 @@ impl<'a> FlagParser<'a> {
     /// Consumes a required option argument or writes a standard diagnostic and returns `Err`.
     pub(crate) fn take_arg_or_err<W: OsWorld>(
         &mut self,
+        state: &ShellState,
         world: &mut W,
         cmd: &str,
         flag: u8,
     ) -> Result<&'a [u8], ExitStatus> {
         self.take_arg().ok_or_else(|| {
-            write_stderr(world, cmd, &format!("argument expected: -{}", flag as char));
+            write_builtin_stderr(
+                state,
+                world,
+                cmd,
+                &format!("argument expected: -{}", flag as char),
+            );
             ExitStatus::FAILURE
         })
     }
@@ -210,13 +217,15 @@ impl<'a> FlagParser<'a> {
     /// Consumes and parses a required file descriptor argument (e.g. `-u fd`).
     pub(crate) fn take_fd<W: OsWorld>(
         &mut self,
+        state: &ShellState,
         world: &mut W,
         cmd: &str,
         flag: u8,
     ) -> Result<Fd, ExitStatus> {
-        let raw = self.take_arg_or_err(world, cmd, flag)?;
+        let raw = self.take_arg_or_err(state, world, cmd, flag)?;
         let Some(n) = parse_int_arg(raw) else {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd,
                 &format!(
@@ -231,7 +240,8 @@ impl<'a> FlagParser<'a> {
             .ok()
             .and_then(|fd| Fd::new(fd).ok())
             .ok_or_else(|| {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     cmd,
                     &format!("bad file number: {}", String::from_utf8_lossy(raw)),
@@ -241,9 +251,20 @@ impl<'a> FlagParser<'a> {
     }
 
     /// Emits `bad option: -x` (or `+x`) to stderr and returns [`ExitStatus::FAILURE`].
-    pub(crate) fn bad_option<W: OsWorld>(&self, world: &mut W, cmd: &str, flag: u8) -> ExitStatus {
+    pub(crate) fn bad_option<W: OsWorld>(
+        &self,
+        state: &ShellState,
+        world: &mut W,
+        cmd: &str,
+        flag: u8,
+    ) -> ExitStatus {
         let p = if self.is_plus { '+' } else { '-' };
-        write_stderr(world, cmd, &format!("bad option: {p}{}", flag as char));
+        write_builtin_stderr(
+            state,
+            world,
+            cmd,
+            &format!("bad option: {p}{}", flag as char),
+        );
         ExitStatus::FAILURE
     }
 

@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// Bash `set -o` option names exposed by `shopt -o`.
 const SET_O_NAMES: &[(&str, &str)] = &[
@@ -48,11 +48,12 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             b'q' => quiet = true,
             b'p' => print_reusable = true,
             b'o' => use_set_o = true,
-            _ => return Ok(fp.bad_option(world, "shopt", c)),
+            _ => return Ok(fp.bad_option(state, world, "shopt", c)),
         }
     }
     if set_mode && unset_mode {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "shopt",
             "cannot set and unset shell options simultaneously",
@@ -76,7 +77,7 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
     let mut status = ExitStatus::SUCCESS;
     for raw_name in names {
         let Ok(name) = std::str::from_utf8(raw_name.as_bytes()) else {
-            write_stderr(world, "shopt", "invalid shell option name");
+            write_builtin_stderr(state, world, "shopt", "invalid shell option name");
             status = ExitStatus::FAILURE;
             continue;
         };
@@ -88,7 +89,7 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
                 state.set_bash_shopt(name, val)
             };
             if let Err(msg) = res {
-                write_stderr(world, "shopt", &msg);
+                write_builtin_stderr(state, world, "shopt", &msg);
                 status = ExitStatus::FAILURE;
             }
         } else {
@@ -107,7 +108,8 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
                     }
                 }
                 None => {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "shopt",
                         &format!("{name}: invalid shell option name"),
@@ -243,61 +245,61 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b't' => strip_delim = true,
-            b'd' => match fp.take_arg_or_err(world, "mapfile", b'd') {
+            b'd' => match fp.take_arg_or_err(state, world, "mapfile", b'd') {
                 Ok(raw) => delim = raw.first().copied().unwrap_or(0),
                 Err(st) => return Ok(st),
             },
-            b'n' => match fp.take_arg_or_err(world, "mapfile", b'n') {
+            b'n' => match fp.take_arg_or_err(state, world, "mapfile", b'n') {
                 Ok(raw) => match parse_int_arg(raw) {
                     Some(v) if v >= 0 => {
                         max_lines = (v > 0).then_some(v as usize);
                     }
                     _ => {
-                        write_stderr(world, "mapfile", "invalid line count");
+                        write_builtin_stderr(state, world, "mapfile", "invalid line count");
                         return Ok(ExitStatus::FAILURE);
                     }
                 },
                 Err(st) => return Ok(st),
             },
-            b's' => match fp.take_arg_or_err(world, "mapfile", b's') {
+            b's' => match fp.take_arg_or_err(state, world, "mapfile", b's') {
                 Ok(raw) => match parse_int_arg(raw) {
                     Some(v) if v >= 0 => skip_lines = v as usize,
                     _ => {
-                        write_stderr(world, "mapfile", "invalid skip count");
+                        write_builtin_stderr(state, world, "mapfile", "invalid skip count");
                         return Ok(ExitStatus::FAILURE);
                     }
                 },
                 Err(st) => return Ok(st),
             },
-            b'O' => match fp.take_arg_or_err(world, "mapfile", b'O') {
+            b'O' => match fp.take_arg_or_err(state, world, "mapfile", b'O') {
                 Ok(raw) => match parse_int_arg(raw) {
                     Some(v) if v >= 0 => origin = Some(v as usize),
                     _ => {
-                        write_stderr(world, "mapfile", "invalid array origin");
+                        write_builtin_stderr(state, world, "mapfile", "invalid array origin");
                         return Ok(ExitStatus::FAILURE);
                     }
                 },
                 Err(st) => return Ok(st),
             },
-            b'u' => match fp.take_fd(world, "mapfile", b'u') {
+            b'u' => match fp.take_fd(state, world, "mapfile", b'u') {
                 Ok(fd) => in_fd = fd,
                 Err(st) => return Ok(st),
             },
-            b'c' => match fp.take_arg_or_err(world, "mapfile", b'c') {
+            b'c' => match fp.take_arg_or_err(state, world, "mapfile", b'c') {
                 Ok(raw) => match parse_int_arg(raw) {
                     Some(v) if v > 0 => quantum = v as usize,
                     _ => {
-                        write_stderr(world, "mapfile", "invalid callback quantum");
+                        write_builtin_stderr(state, world, "mapfile", "invalid callback quantum");
                         return Ok(ExitStatus::FAILURE);
                     }
                 },
                 Err(st) => return Ok(st),
             },
-            b'C' => match fp.take_arg_or_err(world, "mapfile", b'C') {
+            b'C' => match fp.take_arg_or_err(state, world, "mapfile", b'C') {
                 Ok(raw) => callback = Some(SmallBytes::from_slice(raw)),
                 Err(st) => return Ok(st),
             },
-            _ => return Ok(fp.bad_option(world, "mapfile", c)),
+            _ => return Ok(fp.bad_option(state, world, "mapfile", c)),
         }
     }
 
@@ -306,7 +308,8 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         .first()
         .map_or(b"MAPFILE".as_slice(), SmallBytes::as_bytes);
     if !is_valid_ident(target_name) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "mapfile",
             &format!(
@@ -328,14 +331,20 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         {
             Ok(slot) => slot,
             Err(err) => {
-                write_stderr(world, "mapfile", &err.format_with_interner(&state.interner));
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "mapfile",
+                    &err.format_with_interner(&state.interner),
+                );
                 return Ok(ExitStatus::FAILURE);
             }
         };
     if existing_slot.is_some_and(|slot| {
         slot.flags.contains(VarFlags::ASSOC) || matches!(slot.value, Some(Value::AssocArray(_)))
     }) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "mapfile",
             &format!(
@@ -350,7 +359,8 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             let _ = world.close_fd(probe);
         }
         Err(e) => {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "mapfile",
                 &format!("{}: invalid file descriptor: {e}", in_fd.as_raw()),
@@ -437,7 +447,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             }
             Err(e) if e.is_interrupted() => continue,
             Err(e) => {
-                write_stderr(world, "mapfile", &format!("read error: {e}"));
+                write_builtin_stderr(state, world, "mapfile", &format!("read error: {e}"));
                 return Ok(ExitStatus::FAILURE);
             }
         }

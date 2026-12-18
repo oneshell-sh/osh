@@ -12,8 +12,8 @@ use osh_vm::{EvalHost, VmError};
 use crate::flags::FlagParser;
 use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
 use crate::util::{
-    quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd, write_shell_stderr,
-    write_stderr,
+    quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd,
+    write_builtin_stderr, write_shell_stderr,
 };
 
 /// Sorted table of Zsh 5.9.2 reserved words for `whence` / `type`.
@@ -40,7 +40,7 @@ pub(crate) fn builtin_command<W: OsWorld>(
             b'p' => use_default_path = true,
             b'v' => describe_short = true,
             b'V' => describe_long = true,
-            _ => return Ok(fp.bad_option(world, "command", c)),
+            _ => return Ok(fp.bad_option(state, world, "command", c)),
         }
     }
     let rest = fp.rest();
@@ -121,7 +121,7 @@ fn describe_command_v<W: OsWorld>(
         }
     } else {
         if verbose {
-            write_stderr(world, "command", &format!("{ns} not found"));
+            write_builtin_stderr(state, world, "command", &format!("{ns} not found"));
         }
         return Ok(false);
     };
@@ -143,7 +143,8 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
         || !state.modules.is_builtin_enabled(name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "builtin",
             &format!(
@@ -169,7 +170,8 @@ pub(crate) fn builtin_exec<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     if state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "exec",
             &format!(
@@ -320,7 +322,7 @@ fn run_whence<W: OsWorld>(
                     .and_then(|n| std::str::from_utf8(n).ok())
                     .and_then(|s| s.parse::<usize>().ok());
             }
-            _ => return Ok(fp.bad_option(world, "whence", c)),
+            _ => return Ok(fp.bad_option(state, world, "whence", c)),
         }
     }
 

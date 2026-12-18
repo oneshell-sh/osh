@@ -6,7 +6,9 @@ use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{get_var_scalar, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{
+    get_var_scalar, is_valid_ident, parse_int_arg, write_builtin_stderr, write_shell_stderr,
+};
 
 const GETOPTS_OFF_VAR: &str = "__osh_getopts_off";
 const END_OF_WORD_OFF: usize = usize::MAX;
@@ -19,13 +21,13 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "getopts", "not enough arguments");
+        write_builtin_stderr(state, world, "getopts", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     }
     let optstring = args[0].as_bytes();
     let var_name = args[1].as_bytes();
     if !is_valid_ident(var_name) {
-        write_stderr(world, "getopts", "invalid identifier");
+        write_builtin_stderr(state, world, "getopts", "invalid identifier");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -235,27 +237,10 @@ fn format_opt_token(prefix: u8, opt_char: u8) -> SmallBytes {
 
 fn write_getopts_stderr<W: OsWorld>(state: &ShellState, world: &mut W, msg: &str) {
     if state.policy.dialect == DialectId::Zsh {
-        let func_name = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-            ScopeKind::Function { name, .. } => state.interner.try_resolve(name),
-            _ => None,
-        });
-        let caller =
-            func_name.or_else(|| (!state.arg0.is_empty()).then_some(state.arg0.as_bytes()));
-        if let Some(name) = caller {
-            let mut buf = Vec::with_capacity(name.len() + msg.len() + 16);
-            buf.extend_from_slice(name);
-            if state.current_lineno > 0 {
-                buf.push(b':');
-                buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
-            }
-            buf.extend_from_slice(b": ");
-            buf.extend_from_slice(msg.as_bytes());
-            buf.push(b'\n');
-            let _ = write_all_fd(world, osh_core::Fd::STDERR, &buf);
-            return;
-        }
+        write_shell_stderr(state, world, msg);
+    } else {
+        write_builtin_stderr(state, world, "getopts", msg);
     }
-    write_stderr(world, "getopts", msg);
 }
 
 fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {

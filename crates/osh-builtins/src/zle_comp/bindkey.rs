@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{write_all_fd, write_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr};
 
 /// `bindkey [-ev] [-a] [-M keymap] [-N new [old]] [-A old new] [-D keymap] [-lL] [-rs] [key [widget]]`
 pub(crate) fn builtin_bindkey<W: OsWorld>(
@@ -44,18 +44,18 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
             b'A' => link_km = true,
             b'D' => delete_km = true,
             b'R' | b'm' => {}
-            b'M' => match fp.take_arg_or_err(world, "bindkey", b'M') {
+            b'M' => match fp.take_arg_or_err(state, world, "bindkey", b'M') {
                 Ok(km) => {
                     keymap = SmallBytes::from_slice(km);
                     explicit_keymap = true;
                 }
                 Err(st) => return Ok(st),
             },
-            b'p' => match fp.take_arg_or_err(world, "bindkey", b'p') {
+            b'p' => match fp.take_arg_or_err(state, world, "bindkey", b'p') {
                 Ok(pfx) => prefix_filter = Some(decode_bindkey_seq(pfx)),
                 Err(st) => return Ok(st),
             },
-            _ => return Ok(fp.bad_option(world, "bindkey", c)),
+            _ => return Ok(fp.bad_option(state, world, "bindkey", c)),
         }
     }
 
@@ -78,13 +78,14 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
 
     if link_km {
         if rest.len() < 2 {
-            write_stderr(world, "bindkey", "not enough arguments for -A");
+            write_builtin_stderr(state, world, "bindkey", "not enough arguments for -A");
             return Ok(ExitStatus::FAILURE);
         }
         if state.keymaps.link_keymap(rest[1].clone(), rest[0].clone()) {
             return Ok(ExitStatus::SUCCESS);
         }
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "bindkey",
             &format!(
@@ -119,7 +120,8 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
 
     if rest.is_empty() {
         let Some(bindings) = state.keymaps.keymap_bindings(keymap.as_bytes()) else {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "bindkey",
                 &format!(
@@ -182,7 +184,8 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
             rest[i + 1].clone()
         };
         if !state.keymaps.bind(keymap.as_bytes(), seq, target) {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "bindkey",
                 &format!(
@@ -233,7 +236,7 @@ fn create_new_keymap<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(new_name) = rest.first() else {
-        write_stderr(world, "bindkey", "not enough arguments for -N");
+        write_builtin_stderr(state, world, "bindkey", "not enough arguments for -N");
         return Ok(ExitStatus::FAILURE);
     };
     let copied: Option<Vec<(SmallBytes, SmallBytes)>> = rest.get(1).and_then(|old| {
@@ -243,7 +246,8 @@ fn create_new_keymap<W: OsWorld>(
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     });
     if rest.len() >= 2 && copied.is_none() {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "bindkey",
             &format!(

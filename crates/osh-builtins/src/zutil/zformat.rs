@@ -6,7 +6,7 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{eval_arith_int_arg, is_valid_ident, parse_int_arg, write_stderr};
+use crate::util::{eval_arith_int_arg, is_valid_ident, parse_int_arg, write_builtin_stderr};
 
 /// `zformat -f param format spec...` | `zformat -a array sep spec...`
 pub(crate) fn builtin_zformat<W: OsWorld>(
@@ -16,7 +16,7 @@ pub(crate) fn builtin_zformat<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Some(mode) = args.first().map(SmallBytes::as_bytes) else {
-        write_stderr(world, "zformat", "not enough arguments");
+        write_builtin_stderr(state, world, "zformat", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     match mode {
@@ -24,7 +24,8 @@ pub(crate) fn builtin_zformat<W: OsWorld>(
         b"-F" => zformat_format(&args[1..], true, state, world, host),
         b"-a" => zformat_align(&args[1..], state, world),
         other => {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zformat",
                 &format!("bad option: {}", String::from_utf8_lossy(other)),
@@ -42,13 +43,13 @@ fn zformat_format<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zformat", "not enough arguments for -f");
+        write_builtin_stderr(state, world, "zformat", "not enough arguments for -f");
         return Ok(ExitStatus::FAILURE);
     }
     let param = args[0].as_bytes();
     let is_positional = !param.is_empty() && param.iter().all(u8::is_ascii_digit);
     if !is_positional && !is_valid_ident(param) {
-        write_stderr(world, "zformat", "invalid parameter name");
+        write_builtin_stderr(state, world, "zformat", "invalid parameter name");
         return Ok(ExitStatus::FAILURE);
     }
     let fmt = args[1].as_bytes();
@@ -63,7 +64,7 @@ fn zformat_format<W: OsWorld>(
 
     let mut out = Vec::with_capacity(fmt.len() + 16);
     if !expand_zformat_slice(fmt, &specs, non_empty_mode, state, world, host, &mut out)? {
-        write_stderr(world, "zformat", "malformed format string");
+        write_builtin_stderr(state, world, "zformat", "malformed format string");
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -308,12 +309,12 @@ fn zformat_align<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
-        write_stderr(world, "zformat", "not enough arguments for -a");
+        write_builtin_stderr(state, world, "zformat", "not enough arguments for -a");
         return Ok(ExitStatus::FAILURE);
     }
     let arr_name = args[0].as_bytes();
     if !is_valid_ident(arr_name) {
-        write_stderr(world, "zformat", "invalid array name");
+        write_builtin_stderr(state, world, "zformat", "invalid array name");
         return Ok(ExitStatus::FAILURE);
     }
     let sep = args[1].as_bytes();

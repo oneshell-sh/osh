@@ -64,6 +64,7 @@ pub(crate) enum CacheMode {
 pub(crate) struct FileCacheCtx<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) meta: FileMeta,
+    pub(crate) diag_prefix: &'a [u8],
 }
 
 /// Recorded compiled chunk captured during a live cache-miss parse+compile pass.

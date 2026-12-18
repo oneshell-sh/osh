@@ -26,73 +26,24 @@ pub(crate) fn write_all_fd<W: OsWorld>(
     Ok(())
 }
 
-/// Writes a formatted diagnostic line `osh: <cmd>: <msg>\n` to stderr (best-effort).
-pub(crate) fn write_stderr<W: OsWorld>(world: &mut W, cmd: &str, msg: &str) {
-    let mut buf = Vec::with_capacity(cmd.len() + msg.len() + 8);
-    buf.extend_from_slice(b"osh: ");
-    buf.extend_from_slice(cmd.as_bytes());
-    buf.extend_from_slice(b": ");
-    buf.extend_from_slice(msg.as_bytes());
-    buf.push(b'\n');
-    let _ = write_all_fd(world, Fd::STDERR, &buf);
-}
-
-fn active_func_diag_ctx(state: &ShellState) -> Option<(&[u8], u32)> {
-    if state.script_name.as_ref().map(SmallBytes::as_bytes) == Some(b"(eval)") {
-        return None;
-    }
-    state.scopes.frames.iter().rev().find_map(|f| match f.kind {
-        osh_state::ScopeKind::Function { name, .. } => state
-            .interner
-            .try_resolve(name)
-            .map(|n| (n, state.current_lineno)),
-        _ => None,
-    })
-}
-
-/// Writes a shell-level diagnostic line without a builtin prefix (`osh: <msg>\n` at top level,
-/// `<fn>:<line>: <msg>\n` or `<fn>: <msg>\n` inside a shell function), matching Zsh `zerr`.
+/// Writes a shell-level diagnostic line without a builtin prefix, matching Zsh `zerr`.
 pub(crate) fn write_shell_stderr<W: OsWorld>(state: &ShellState, world: &mut W, msg: &str) {
-    let mut buf = Vec::with_capacity(msg.len() + 24);
-    if let Some((fn_name, lineno)) = active_func_diag_ctx(state) {
-        buf.extend_from_slice(fn_name);
-        if lineno > 0 {
-            buf.push(b':');
-            buf.extend_from_slice(lineno.to_string().as_bytes());
-        }
-        buf.extend_from_slice(b": ");
-    } else {
-        buf.extend_from_slice(b"osh: ");
-    }
+    let mut buf = state.zsh_diag_prefix(None);
+    buf.reserve(msg.len() + 1);
     buf.extend_from_slice(msg.as_bytes());
     buf.push(b'\n');
     let _ = write_all_fd(world, Fd::STDERR, &buf);
 }
 
-/// Writes a builtin diagnostic line (`osh: <cmd>: <msg>\n` at top level,
-/// `<fn>:<cmd>:<line>: <msg>\n` or `<fn>:<cmd>: <msg>\n` inside a shell function),
-/// matching Zsh `zerrnam`.
+/// Writes a builtin diagnostic line with the active Zsh context prefix, matching Zsh `zerrnam`.
 pub(crate) fn write_builtin_stderr<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
     cmd: &str,
     msg: &str,
 ) {
-    let mut buf = Vec::with_capacity(cmd.len() + msg.len() + 24);
-    if let Some((fn_name, lineno)) = active_func_diag_ctx(state) {
-        buf.extend_from_slice(fn_name);
-        buf.push(b':');
-        buf.extend_from_slice(cmd.as_bytes());
-        if lineno > 0 {
-            buf.push(b':');
-            buf.extend_from_slice(lineno.to_string().as_bytes());
-        }
-        buf.extend_from_slice(b": ");
-    } else {
-        buf.extend_from_slice(b"osh: ");
-        buf.extend_from_slice(cmd.as_bytes());
-        buf.extend_from_slice(b": ");
-    }
+    let mut buf = state.zsh_diag_prefix(Some(cmd));
+    buf.reserve(msg.len() + 1);
     buf.extend_from_slice(msg.as_bytes());
     buf.push(b'\n');
     let _ = write_all_fd(world, Fd::STDERR, &buf);

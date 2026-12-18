@@ -8,7 +8,7 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{single_quote_bytes, write_all_fd, write_shell_stderr, write_stderr};
+use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum AliasKind {
@@ -64,7 +64,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
                     names_only = true;
                 }
             }
-            _ => return Ok(fp.bad_option(world, "alias", c)),
+            _ => return Ok(fp.bad_option(state, world, "alias", c)),
         }
     }
     let rest = fp.rest();
@@ -319,13 +319,13 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
             b'a' => all = true,
             b'm' => pattern_mode = true,
             b's' => suffix_only = true,
-            _ => return Ok(fp.bad_option(world, "unalias", c)),
+            _ => return Ok(fp.bad_option(state, world, "unalias", c)),
         }
     }
     let rest = fp.rest();
     if all {
         if !rest.is_empty() {
-            write_stderr(world, "unalias", "-a: too many arguments");
+            write_builtin_stderr(state, world, "unalias", "-a: too many arguments");
             return Ok(ExitStatus::FAILURE);
         }
         let syms: Vec<Symbol> = if suffix_only {
@@ -374,7 +374,8 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
                 tbl.remove_normal(sym).is_some() || tbl.remove_global(sym).is_some()
             };
             if !removed {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "unalias",
                     &format!(
@@ -385,7 +386,8 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
                 status = ExitStatus::FAILURE;
             }
         } else {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "unalias",
                 &format!(

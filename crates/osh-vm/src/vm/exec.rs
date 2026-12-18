@@ -210,7 +210,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(s) => s,
             Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
             Err(err) => {
-                let _ = write_redir_error(ctx.world, &err);
+                let _ = write_redir_error(ctx.state, ctx.world, &err);
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
@@ -294,7 +294,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
         Err(err) => {
-            let _ = write_redir_error(ctx.world, &err);
+            let _ = write_redir_error(ctx.state, ctx.world, &err);
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
@@ -346,11 +346,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let run_res = match assign_res {
             Ok(AssignOutcome::Ok) => {
                 let cmd_name = argv[0].as_bytes();
-                let eval_tag = match cmd_name {
-                    b"eval" => Some("eval"),
-                    b"." | b"source" => Some("file"),
-                    _ => None,
-                };
+                let eval_tag = (cmd_name == b"eval").then_some("eval");
                 if let Some(tag) = eval_tag {
                     ctx.state.eval_context.push(SmallBytes::from(tag));
                 }
@@ -708,6 +704,11 @@ fn write_stderr_msg<W: OsWorld>(
     write_all_fd(world, Fd::STDERR, &buf)
 }
 
-fn write_redir_error<W: OsWorld>(world: &mut W, err: &VmError) -> Result<(), osh_sys::SysError> {
-    write_all_fd(world, Fd::STDERR, format!("osh: {err}\n").as_bytes())
+fn write_redir_error<W: OsWorld>(
+    state: &osh_state::ShellState,
+    world: &mut W,
+    err: &VmError,
+) -> Result<(), osh_sys::SysError> {
+    crate::vm::xtrace::write_diag_stderr(state, world, None, err.to_string().as_bytes());
+    Ok(())
 }

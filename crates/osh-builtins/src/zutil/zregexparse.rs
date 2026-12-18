@@ -10,7 +10,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, write_stderr};
+use crate::util::{is_valid_ident, write_builtin_stderr};
 
 const ZREGEX_PATTERN_OPTS: PatternOpts = PatternOpts {
     extended_glob: true,
@@ -465,21 +465,21 @@ pub(crate) fn builtin_zregexparse<W: OsWorld>(
         if c == b'c' {
             comp_mode = true;
         } else {
-            let _ = fp.bad_option(world, "zregexparse", c);
+            let _ = fp.bad_option(state, world, "zregexparse", c);
             return Ok(ExitStatus(3));
         }
     }
 
     let rest = fp.rest();
     if rest.len() < 3 {
-        write_stderr(world, "zregexparse", "not enough arguments");
+        write_builtin_stderr(state, world, "zregexparse", "not enough arguments");
         return Ok(ExitStatus(3));
     }
 
     let var1 = rest[0].as_bytes();
     let var2 = rest[1].as_bytes();
     if !is_valid_ident(var1) || !is_valid_ident(var2) {
-        write_stderr(world, "zregexparse", "invalid parameter name");
+        write_builtin_stderr(state, world, "zregexparse", "invalid parameter name");
         return Ok(ExitStatus(3));
     }
 
@@ -487,7 +487,7 @@ pub(crate) fn builtin_zregexparse<W: OsWorld>(
     let nfa = match Parser::new(&rest[3..]).parse_all() {
         Ok(nfa) => nfa,
         Err(msg) => {
-            write_stderr(world, "zregexparse", &msg);
+            write_builtin_stderr(state, world, "zregexparse", &msg);
             return Ok(ExitStatus(3));
         }
     };

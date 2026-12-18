@@ -10,7 +10,6 @@ use osh_vm::{EvalHost, VmError};
 use crate::flags::FlagParser;
 use crate::util::{
     eval_shift_count, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
-    write_stderr,
 };
 use crate::vars::print_vars_matching;
 
@@ -39,7 +38,7 @@ fn run_unset<W: OsWorld>(
             b'f' => funcs = true,
             b'v' => funcs = false,
             b'm' => pattern_mode = true,
-            _ => return Ok(fp.bad_option(world, cmd_name, c)),
+            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
 
@@ -95,7 +94,8 @@ fn run_unset<W: OsWorld>(
                     state.unrecord_trap_fn(sym);
                 }
                 if !existed && strict_unfunc {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         cmd_name,
                         &format!(
@@ -203,7 +203,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         if c == b'p' {
             pop_end = true;
         } else {
-            return Ok(fp.bad_option(world, "shift", c));
+            return Ok(fp.bad_option(state, world, "shift", c));
         }
     }
 
@@ -212,7 +212,7 @@ pub(crate) fn builtin_shift<W: OsWorld>(
         (1, &[])
     } else if let Some(n) = eval_shift_count(rest[0].as_bytes(), state, world, host)? {
         if n < 0 {
-            write_stderr(world, "shift", "negative shift count");
+            write_builtin_stderr(state, world, "shift", "negative shift count");
             return Ok(ExitStatus::FAILURE);
         }
         (n as usize, &rest[1..])
@@ -330,7 +330,8 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 {
                     let _ = state.set_zsh_option(opt_name, enable);
                 } else {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "set",
                         &format!(
@@ -359,7 +360,8 @@ fn apply_set_array<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if !is_valid_ident(arr_name) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "set",
             &format!("not an identifier: {}", String::from_utf8_lossy(arr_name)),

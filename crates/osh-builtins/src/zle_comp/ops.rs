@@ -9,7 +9,7 @@ use osh_vm::VmError;
 
 use super::strip_double_dash;
 use crate::flags::FlagParser;
-use crate::util::{shell_quote_zsh, write_all_fd, write_stderr};
+use crate::util::{shell_quote_zsh, write_all_fd, write_builtin_stderr};
 
 /// `zle -F [-L | -w] [--] [fd [handler]]`
 pub(super) fn zle_fd_handler<W: OsWorld>(
@@ -35,16 +35,16 @@ pub(super) fn zle_fd_handler<W: OsWorld>(
     }
 
     let Some(fd_arg) = rest.first() else {
-        write_stderr(world, "zle", "not enough arguments for -F");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -F");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(fd) = parse_fd_or_err(fd_arg.as_bytes(), world) else {
+    let Some(fd) = parse_fd_or_err(fd_arg.as_bytes(), state, world) else {
         return Ok(ExitStatus::FAILURE);
     };
 
     if let Some(handler) = rest.get(1) {
         if handler.is_empty() {
-            write_stderr(world, "zle", "empty handler name for -F");
+            write_builtin_stderr(state, world, "zle", "empty handler name for -F");
             return Ok(ExitStatus::FAILURE);
         }
         state.zle_fd_handlers.insert(fd, handler.clone());
@@ -62,7 +62,7 @@ fn list_fd_handlers<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let mut filter_fds = Vec::with_capacity(filter.len());
     for arg in filter {
-        let Some(fd) = parse_fd_or_err(arg.as_bytes(), world) else {
+        let Some(fd) = parse_fd_or_err(arg.as_bytes(), state, world) else {
             return Ok(ExitStatus::FAILURE);
         };
         filter_fds.push(fd);
@@ -145,7 +145,7 @@ pub(super) fn zle_message<W: OsWorld>(
     }
     let rest = strip_double_dash(args);
     let Some(msg) = rest.first() else {
-        write_stderr(world, "zle", "not enough arguments for -M");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -M");
         return Ok(ExitStatus::FAILURE);
     };
     state.zle_status_msg = Some(msg.clone());
@@ -165,7 +165,7 @@ pub(super) fn zle_unget<W: OsWorld>(
     }
     let rest = strip_double_dash(args);
     let Some(keys) = rest.first() else {
-        write_stderr(world, "zle", "not enough arguments for -U");
+        write_builtin_stderr(state, world, "zle", "not enough arguments for -U");
         return Ok(ExitStatus::FAILURE);
     };
     for &b in keys.as_bytes().iter().rev() {
@@ -174,7 +174,7 @@ pub(super) fn zle_unget<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-fn parse_fd_or_err<W: OsWorld>(bytes: &[u8], world: &mut W) -> Option<i32> {
+fn parse_fd_or_err<W: OsWorld>(bytes: &[u8], state: &ShellState, world: &mut W) -> Option<i32> {
     if !bytes.is_empty()
         && bytes.iter().all(u8::is_ascii_digit)
         && let Ok(text) = std::str::from_utf8(bytes)
@@ -183,7 +183,8 @@ fn parse_fd_or_err<W: OsWorld>(bytes: &[u8], world: &mut W) -> Option<i32> {
     {
         return Some(fd);
     }
-    write_stderr(
+    write_builtin_stderr(
+        state,
         world,
         "zle",
         &format!(

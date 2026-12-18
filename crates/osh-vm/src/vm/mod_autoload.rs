@@ -1,11 +1,10 @@
 //! Runtime module feature autoloading (`zmodload -aF`, `-ab`, `-ap`, `-ac`).
 
-use osh_core::{Fd, SmallBytes};
+use osh_core::SmallBytes;
 use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -140,11 +139,11 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
     for feat in &pending_feats {
         if !valid_feats.contains(feat) {
             let msg = format!(
-                "osh: module `{}' has no such feature: `{}': autoload cancelled\n",
+                "module `{}' has no such feature: `{}': autoload cancelled",
                 String::from_utf8_lossy(canon.as_bytes()),
                 String::from_utf8_lossy(feat.format_spec().as_bytes()),
             );
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             ctx.state
                 .modules
                 .features
@@ -167,11 +166,11 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         if let Some(label) = kind_label {
             let msg = format!(
-                "osh: autoloading module {} failed to define {label}: {}\n",
+                "autoloading module {} failed to define {label}: {}",
                 String::from_utf8_lossy(canon.as_bytes()),
                 String::from_utf8_lossy(name),
             );
-            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         }
         Ok(ModAutoloadOutcome::Failed)
     }

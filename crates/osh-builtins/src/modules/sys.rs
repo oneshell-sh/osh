@@ -7,7 +7,7 @@ use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `sysopen [-rwacxt] [-o opts] [-m mode] -u var file`
 pub(crate) fn builtin_sysopen<W: OsWorld>(
@@ -34,23 +34,23 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
             b'c' => flags.create = true,
             b'x' => flags.excl = true,
             b't' => flags.trunc = true,
-            b'u' => match fp.take_arg_or_err(world, "sysopen", b'u') {
+            b'u' => match fp.take_arg_or_err(state, world, "sysopen", b'u') {
                 Ok(v) => fd_var = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
             b'm' => {
-                let v = match fp.take_arg_or_err(world, "sysopen", b'm') {
+                let v = match fp.take_arg_or_err(state, world, "sysopen", b'm') {
                     Ok(v) => v,
                     Err(st) => return Ok(st),
                 };
                 let Ok(oct) = u32::from_str_radix(String::from_utf8_lossy(v).trim(), 8) else {
-                    write_stderr(world, "sysopen", "invalid octal mode");
+                    write_builtin_stderr(state, world, "sysopen", "invalid octal mode");
                     return Ok(ExitStatus::FAILURE);
                 };
                 mode = oct;
             }
             b'o' => {
-                let v = match fp.take_arg_or_err(world, "sysopen", b'o') {
+                let v = match fp.take_arg_or_err(state, world, "sysopen", b'o') {
                     Ok(v) => v,
                     Err(st) => return Ok(st),
                 };
@@ -72,7 +72,7 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
                     }
                 }
             }
-            _ => return Ok(fp.bad_option(world, "sysopen", c)),
+            _ => return Ok(fp.bad_option(state, world, "sysopen", c)),
         }
     }
 
@@ -81,25 +81,25 @@ pub(crate) fn builtin_sysopen<W: OsWorld>(
     }
 
     let Some(var_name) = fd_var else {
-        write_stderr(world, "sysopen", "missing -u var");
+        write_builtin_stderr(state, world, "sysopen", "missing -u var");
         return Ok(ExitStatus::FAILURE);
     };
     if !is_valid_ident(var_name.as_bytes()) {
-        write_stderr(world, "sysopen", "invalid variable name");
+        write_builtin_stderr(state, world, "sysopen", "invalid variable name");
         return Ok(ExitStatus::FAILURE);
     }
     let Some(file) = fp.rest().first() else {
-        write_stderr(world, "sysopen", "missing file path");
+        write_builtin_stderr(state, world, "sysopen", "missing file path");
         return Ok(ExitStatus::FAILURE);
     };
     let Ok(nfb) = NulFreeBytes::new(file.as_bytes()) else {
-        write_stderr(world, "sysopen", "invalid file path");
+        write_builtin_stderr(state, world, "sysopen", "invalid file path");
         return Ok(ExitStatus::FAILURE);
     };
     let fd = match world.open_fd(&nfb, flags, mode) {
         Ok(fd) => fd,
         Err(err) => {
-            write_stderr(world, "sysopen", &err.to_string());
+            write_builtin_stderr(state, world, "sysopen", &err.to_string());
             return Ok(ExitStatus::FAILURE);
         }
     };
@@ -128,29 +128,29 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'i' => match fp.take_fd(world, "sysread", b'i') {
+            b'i' => match fp.take_fd(state, world, "sysread", b'i') {
                 Ok(v) => in_fd = v,
                 Err(st) => return Ok(st),
             },
-            b'o' => match fp.take_fd(world, "sysread", b'o') {
+            b'o' => match fp.take_fd(state, world, "sysread", b'o') {
                 Ok(v) => out_fd = Some(v),
                 Err(st) => return Ok(st),
             },
             b's' => {
                 let Some(v) = fp.take_arg().and_then(parse_int_arg).filter(|&n| n >= 0) else {
-                    write_stderr(world, "sysread", "invalid buffer size for -s");
+                    write_builtin_stderr(state, world, "sysread", "invalid buffer size for -s");
                     return Ok(ExitStatus::FAILURE);
                 };
                 bufsize = (v as usize).min(1_048_576);
             }
-            b'c' => match fp.take_arg_or_err(world, "sysread", b'c') {
+            b'c' => match fp.take_arg_or_err(state, world, "sysread", b'c') {
                 Ok(v) => count_param = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
             b't' => {
                 let _ = fp.take_arg();
             }
-            _ => return Ok(fp.bad_option(world, "sysread", c)),
+            _ => return Ok(fp.bad_option(state, world, "sysread", c)),
         }
     }
 
@@ -160,7 +160,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
             Ok(n) => break n,
             Err(err) if err.is_interrupted() => continue,
             Err(err) => {
-                write_stderr(world, "sysread", &err.to_string());
+                write_builtin_stderr(state, world, "sysread", &err.to_string());
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -189,7 +189,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
             .first()
             .map_or(b"REPLY".as_slice(), SmallBytes::as_bytes);
         if !is_valid_ident(param) {
-            write_stderr(world, "sysread", "invalid parameter name");
+            write_builtin_stderr(state, world, "sysread", "invalid parameter name");
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(param);
@@ -215,15 +215,15 @@ pub(crate) fn builtin_syswrite<W: OsWorld>(
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'o' => match fp.take_fd(world, "syswrite", b'o') {
+            b'o' => match fp.take_fd(state, world, "syswrite", b'o') {
                 Ok(v) => out_fd = v,
                 Err(st) => return Ok(st),
             },
-            b'c' => match fp.take_arg_or_err(world, "syswrite", b'c') {
+            b'c' => match fp.take_arg_or_err(state, world, "syswrite", b'c') {
                 Ok(v) => count_param = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            _ => return Ok(fp.bad_option(world, "syswrite", c)),
+            _ => return Ok(fp.bad_option(state, world, "syswrite", c)),
         }
     }
 
@@ -236,7 +236,7 @@ pub(crate) fn builtin_syswrite<W: OsWorld>(
             Ok(n) => break n,
             Err(err) if err.is_interrupted() => continue,
             Err(err) => {
-                write_stderr(world, "syswrite", &err.to_string());
+                write_builtin_stderr(state, world, "syswrite", &err.to_string());
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -265,7 +265,7 @@ pub(crate) fn builtin_zsystem<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Some(sub) = args.first().map(SmallBytes::as_bytes) else {
-        write_stderr(world, "zsystem", "not enough arguments");
+        write_builtin_stderr(state, world, "zsystem", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     match sub {
@@ -281,7 +281,8 @@ pub(crate) fn builtin_zsystem<W: OsWorld>(
         }
         b"flock" => zsystem_flock(&args[1..], state, world),
         other => {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zsystem",
                 &format!("unknown subcommand: {}", String::from_utf8_lossy(other)),
@@ -324,11 +325,11 @@ fn zsystem_flock<W: OsWorld>(
     }
 
     let Some(path) = fp.rest().first() else {
-        write_stderr(world, "zsystem", "flock: missing file path");
+        write_builtin_stderr(state, world, "zsystem", "flock: missing file path");
         return Ok(ExitStatus::FAILURE);
     };
     let Ok(nfb) = NulFreeBytes::new(path.as_bytes()) else {
-        write_stderr(world, "zsystem", "flock: invalid file path");
+        write_builtin_stderr(state, world, "zsystem", "flock: invalid file path");
         return Ok(ExitStatus::FAILURE);
     };
     let open_flags = if read_only {
@@ -345,7 +346,7 @@ fn zsystem_flock<W: OsWorld>(
     let fd = match world.open_fd(&nfb, open_flags, 0o666) {
         Ok(fd) => fd,
         Err(err) => {
-            write_stderr(world, "zsystem", &format!("flock: {err}"));
+            write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
             return Ok(ExitStatus::FAILURE);
         }
     };

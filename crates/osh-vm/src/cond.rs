@@ -16,7 +16,6 @@ use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_byt
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -339,8 +338,13 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if ctx.state.get_zsh_option("posixbuiltins").unwrap_or(false) {
                     Ok(CondOutcome::False)
                 } else {
-                    let msg = format!("osh: no such option: {}\n", String::from_utf8_lossy(raw));
-                    let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                    let msg = format!("no such option: {}", String::from_utf8_lossy(raw));
+                    crate::vm::xtrace::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        None,
+                        msg.as_bytes(),
+                    );
                     Ok(CondOutcome::InvalidOption)
                 }
             }
@@ -388,11 +392,8 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cname,
                 )?;
             }
-            let msg = format!(
-                "osh: unknown condition: {}\n",
-                String::from_utf8_lossy(other)
-            );
-            let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Err(VmError::Exit(osh_core::ExitStatus(2)));
         }
     };
@@ -562,8 +563,12 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"-pcre-match" => {
             if !pcre_cond_enabled(ctx)? {
-                let msg = "osh: unknown condition: -pcre-match\n";
-                let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    b"unknown condition: -pcre-match",
+                );
                 return Err(VmError::Exit(osh_core::ExitStatus(2)));
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
@@ -583,11 +588,8 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     cname,
                 )?;
             }
-            let msg = format!(
-                "osh: unknown condition: {}\n",
-                String::from_utf8_lossy(other)
-            );
-            let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+            let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             Err(VmError::Exit(osh_core::ExitStatus(2)))
         }
     }

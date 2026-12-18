@@ -54,7 +54,7 @@ fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     demoted: bool,
 ) -> Result<AssignOutcome, VmError> {
     if let Some(uid_bytes) = uid_name
-        && !check_uid_assign(ctx.world, uid_bytes, &val)
+        && !check_uid_assign(ctx.state, ctx.world, uid_bytes, &val)
     {
         return Ok(AssignOutcome::AbortCommand);
     }

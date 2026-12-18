@@ -177,6 +177,7 @@ impl SessionHost {
         {
             let zwc_hit = load_zwc_or_warn(
                 world,
+                fctx.diag_prefix,
                 fctx.path,
                 fctx.meta,
                 source,
@@ -279,7 +280,7 @@ impl SessionHost {
                         Some(fctx) => {
                             format_file_syntax_error(fctx.path, source, diag.span.start, false)
                         }
-                        None => format_diag_for_dialect(state.policy.dialect, &diag),
+                        None => format_parse_diag(state, source, &diag),
                     };
                     return Err(VmError::SyntaxError(msg));
                 }
@@ -338,21 +339,22 @@ impl SessionHost {
             SyntaxView::with_options(&syntax_opts)
         };
         let mut recorded = Vec::new();
-        let interner = Arc::make_mut(&mut state.interner);
         let frontend = self.frontend;
         loop {
             let start_byte = cursor.pos() as u32;
-            let Some(u) = frontend
-                .parse_next_unit(&mut cursor, &view, interner)
-                .map_err(|d| {
-                    let msg = match file_diag {
-                        Some((p, wrapped)) => {
-                            format_file_syntax_error(p, source, d.span.start, wrapped)
-                        }
-                        None => format_diag_for_dialect(state.policy.dialect, &d),
-                    };
-                    VmError::SyntaxError(msg)
-                })?
+            let parsed = {
+                let interner = Arc::make_mut(&mut state.interner);
+                frontend.parse_next_unit(&mut cursor, &view, interner)
+            };
+            let Some(u) = parsed.map_err(|d| {
+                let msg = match file_diag {
+                    Some((p, wrapped)) => {
+                        format_file_syntax_error(p, source, d.span.start, wrapped)
+                    }
+                    None => format_parse_diag(state, source, &d),
+                };
+                VmError::SyntaxError(msg)
+            })?
             else {
                 break;
             };
@@ -488,19 +490,19 @@ impl SessionHost {
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if meta.is_file {
-            let zwc_hit = (!wrapped)
-                .then(|| {
-                    load_zwc_or_warn(
-                        world,
-                        path,
-                        meta,
-                        source,
-                        source_id,
-                        Arc::make_mut(&mut state.interner),
-                    )
-                    .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect())
-                })
-                .flatten();
+            let zwc_diag_prefix = (!wrapped).then(|| state.zsh_diag_prefix(None));
+            let zwc_hit = zwc_diag_prefix.as_deref().and_then(|prefix| {
+                load_zwc_or_warn(
+                    world,
+                    prefix,
+                    path,
+                    meta,
+                    source,
+                    source_id,
+                    Arc::make_mut(&mut state.interner),
+                )
+                .map(|chunks| chunks.into_iter().map(CachedEntry::Chunk).collect())
+            });
             let cached = if zwc_hit.is_some() {
                 zwc_hit
             } else {
@@ -564,8 +566,37 @@ impl SessionHost {
 
 /// Formats a parse diagnostic for user-facing stderr output.
 ///
-/// In Zsh dialect, omits the byte-span prefix (`syntax error at X..Y: `) and normalizes
-/// unterminated single/double quotes to Zsh's `unmatched '` / `unmatched "`.
+/// Inside Zsh `eval` (with `EVAL_LINENO`), computes the 1-based line number from `diag.span.start`
+/// and prefixes each line with `(eval):<line>: `, stripping any embedded `osh: ` on continuation
+/// lines (e.g. alias function-definition parse errors).
+fn format_parse_diag(state: &ShellState, source: &[u8], diag: &osh_frontend::Diagnostic) -> String {
+    let raw = format_diag_for_dialect(state.policy.dialect, diag);
+    let in_eval = state.policy.dialect == DialectId::Zsh
+        && state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+        && (state
+            .eval_context
+            .last()
+            .is_some_and(|t| t.as_bytes() == b"eval")
+            || state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"));
+    if !in_eval {
+        return raw;
+    }
+    let clamped = (diag.span.start as usize).min(source.len());
+    let line = 1 + source[..clamped].iter().filter(|&&b| b == b'\n').count();
+    let mut out = String::with_capacity(raw.len() + 16);
+    for (idx, part) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let clean = part.strip_prefix("osh: ").unwrap_or(part);
+        out.push_str("(eval):");
+        out.push_str(&line.to_string());
+        out.push_str(": ");
+        out.push_str(clean);
+    }
+    out
+}
+
 fn format_diag_for_dialect(dialect: DialectId, diag: &osh_frontend::Diagnostic) -> String {
     if dialect != DialectId::Zsh {
         return diag.to_string();

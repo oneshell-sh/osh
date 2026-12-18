@@ -10,7 +10,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, write_stderr};
+use crate::util::{is_valid_ident, write_builtin_stderr};
 use crate::vars;
 
 /// Standard Zsh special and tied parameters that `private` refuses to re-scope without `-h`.
@@ -88,13 +88,13 @@ pub(crate) fn builtin_private<W: OsWorld>(
             b'm' if !adding => plus_mode = true,
             b'm' | b'a' | b'A' | b'x' | b'r' | b'U' | b'l' | b'u' | b'H' | b't' => {}
             b'g' => {
-                write_stderr(world, "private", "bad option: -g");
+                write_builtin_stderr(state, world, "private", "bad option: -g");
                 return Ok(ExitStatus::FAILURE);
             }
             b'i' | b'F' | b'E' | b'L' | b'R' | b'Z' => {
                 let _ = fp.take_opt_num(0, i64::MAX);
             }
-            _ => return Ok(fp.bad_option(world, "private", c)),
+            _ => return Ok(fp.bad_option(state, world, "private", c)),
         }
     }
 
@@ -131,7 +131,8 @@ pub(crate) fn validate_private_operands<W: OsWorld>(
         let raw = op.as_bytes();
         let name = split_assign_name(raw);
         if name.contains(&b'[') {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -142,7 +143,8 @@ pub(crate) fn validate_private_operands<W: OsWorld>(
             return false;
         }
         if !is_valid_ident(name) {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -153,7 +155,8 @@ pub(crate) fn validate_private_operands<W: OsWorld>(
             return false;
         }
         if !hide && is_protected_param(state, name) {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -164,7 +167,8 @@ pub(crate) fn validate_private_operands<W: OsWorld>(
             return false;
         }
         if in_function && exists_in_current_local_frame(state, name) {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(

@@ -213,21 +213,11 @@ impl ShellState {
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
         let mut state = Self::new(dialect, interactive);
-        let strip_nul = state.policy.nul_in_scalar == NulPolicy::StripSilent;
-        let interner = Arc::make_mut(&mut state.interner);
-        for (key, val) in pairs {
-            if key.is_empty() {
-                continue;
+        state.import_env_bulk(pairs.len(), |insert| {
+            for (k, v) in pairs {
+                insert(k.as_bytes(), v.as_bytes());
             }
-            let sym = interner.intern(key.as_bytes());
-            let clean_val = if strip_nul && val.as_bytes().contains(&0) {
-                let bytes: Vec<u8> = val.as_bytes().iter().copied().filter(|&b| b != 0).collect();
-                SmallBytes::from(bytes)
-            } else {
-                val.clone()
-            };
-            state.scopes.seed_global_env(sym, clean_val);
-        }
+        });
         state
     }
 
@@ -483,18 +473,16 @@ impl ShellState {
             }
             if restore_traps {
                 let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);
-                let cur_exit_trap = if keep_posix_exit {
-                    self.traps.get(TrapTrigger::Exit).cloned()
-                } else {
-                    None
-                };
-                let cur_trapexit_fn = if keep_posix_exit {
-                    self.interner
-                        .lookup(b"TRAPEXIT")
-                        .and_then(|s| self.functions.get(s).cloned().map(|e| (s, e)))
-                } else {
-                    None
-                };
+                let cur_exit_trap = keep_posix_exit
+                    .then(|| self.traps.get(TrapTrigger::Exit).cloned())
+                    .flatten();
+                let cur_trapexit_fn = keep_posix_exit
+                    .then(|| {
+                        self.interner
+                            .lookup(b"TRAPEXIT")
+                            .and_then(|s| self.functions.get(s).cloned().map(|e| (s, e)))
+                    })
+                    .flatten();
                 match saved_traps.take() {
                     Some(traps) => self.traps = *traps,
                     None => self.traps.clear(),
@@ -507,24 +495,19 @@ impl ShellState {
                     }
                 }
                 for (sym, entry_opt) in saved_list {
-                    match entry_opt {
-                        Some(entry) => {
-                            self.functions_mut().insert_entry(sym, entry);
-                            self.record_trap_fn(sym);
-                        }
-                        None => {
-                            self.functions_mut().remove(sym);
-                        }
-                    }
-                }
-                if keep_posix_exit {
-                    if let Some(action) = cur_exit_trap {
-                        self.traps.set(TrapTrigger::Exit, action);
-                    }
-                    if let Some((sym, entry)) = cur_trapexit_fn {
+                    if let Some(entry) = entry_opt {
                         self.functions_mut().insert_entry(sym, entry);
                         self.record_trap_fn(sym);
+                    } else {
+                        self.functions_mut().remove(sym);
                     }
+                }
+                if let Some(action) = cur_exit_trap {
+                    self.traps.set(TrapTrigger::Exit, action);
+                }
+                if let Some((sym, entry)) = cur_trapexit_fn {
+                    self.functions_mut().insert_entry(sym, entry);
+                    self.record_trap_fn(sym);
                 }
             }
         }
@@ -532,6 +515,61 @@ impl ShellState {
         let index = popped.index.take();
         self.scopes.recycle_frame_storage(slots, index);
         Some(popped)
+    }
+
+    /// Formats the canonical Zsh 5.9.2 diagnostic prefix for stderr output.
+    #[must_use]
+    pub fn zsh_diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
+        let ctx = (self.policy.dialect == DialectId::Zsh)
+            .then(|| {
+                for frame in self.eval_context.iter().rev() {
+                    match frame.as_bytes() {
+                        b"shfunc" => {
+                            return self.scopes.frames.iter().rev().find_map(|f| match f.kind {
+                                ScopeKind::Function { name, .. } => self
+                                    .interner
+                                    .try_resolve(name)
+                                    .map(|n| (n, self.current_lineno)),
+                                _ => None,
+                            });
+                        }
+                        b"eval" if self.hot_opt(HotOptions::EVAL_LINENO) => {
+                            return Some((b"(eval)".as_slice(), self.current_lineno.max(1)));
+                        }
+                        b"file" => {
+                            return self
+                                .current_source_file
+                                .as_ref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| (s.as_bytes(), self.current_lineno.max(1)));
+                        }
+                        b"toplevel" | b"cmdarg" => return None,
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .flatten();
+        let mut buf = Vec::with_capacity(builtin.map_or(16, |b| b.len() + 20));
+        if let Some((label, lineno)) = ctx {
+            buf.extend_from_slice(label);
+            if let Some(b) = builtin {
+                buf.push(b':');
+                buf.extend_from_slice(b.as_bytes());
+            }
+            if lineno > 0 {
+                buf.push(b':');
+                buf.extend_from_slice(lineno.to_string().as_bytes());
+            }
+            buf.extend_from_slice(b": ");
+        } else {
+            buf.extend_from_slice(b"osh: ");
+            if let Some(b) = builtin {
+                buf.extend_from_slice(b.as_bytes());
+                buf.extend_from_slice(b": ");
+            }
+        }
+        buf
     }
 
     /// Returns `true` when executing inside any active shell function frame.
@@ -577,46 +615,33 @@ impl ShellState {
         let _ = self
             .scopes
             .tie_vars(sym_path_upper, sym_path_lower, b':', false);
-
         let sym_fpath_upper = self.intern_str("FPATH");
         let sym_fpath_lower = self.intern_str("fpath");
-        let existing_fpath = self
-            .scopes
-            .get(sym_fpath_lower, ScopeLookupMode::Dynamic)
-            .and_then(|slot| slot.value.as_ref())
+        let get_val = |sym| {
+            self.scopes
+                .get(sym, ScopeLookupMode::Dynamic)
+                .and_then(|s| s.value.as_ref())
+        };
+        let existing = get_val(sym_fpath_lower)
             .map(Value::as_slice_elements)
             .filter(|v| !v.is_empty())
             .or_else(|| {
-                self.scopes
-                    .get(sym_fpath_upper, ScopeLookupMode::Dynamic)
-                    .and_then(|slot| slot.value.as_ref())
-                    .map(|val| {
-                        let raw = val.to_scalar_bytes(b':');
-                        raw.as_bytes()
-                            .split(|&b| b == b':')
-                            .filter(|s| !s.is_empty())
-                            .map(SmallBytes::from_slice)
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|v| !v.is_empty())
+                let parts: Vec<_> = get_val(sym_fpath_upper)?
+                    .to_scalar_bytes(b':')
+                    .as_bytes()
+                    .split(|&b| b == b':')
+                    .filter(|s| !s.is_empty())
+                    .map(SmallBytes::from_slice)
+                    .collect();
+                (!parts.is_empty()).then_some(parts)
             });
-
         let policy = Arc::clone(&self.policy);
+        let mut sync_lower = existing.is_none();
         if self.fpath.is_empty() {
-            if let Some(dirs) = existing_fpath {
-                self.fpath = dirs;
-            } else {
-                self.fpath = discover_system_fpath_dirs();
-                if !self.fpath.is_empty() {
-                    let _ = self.scopes.set_var(
-                        sym_fpath_lower,
-                        Value::DenseArray(self.fpath.clone()),
-                        AssignScope::Global,
-                        &policy,
-                    );
-                }
-            }
-        } else if existing_fpath.is_none() {
+            self.fpath = existing.unwrap_or_else(discover_system_fpath_dirs);
+            sync_lower = sync_lower && !self.fpath.is_empty();
+        }
+        if sync_lower {
             let _ = self.scopes.set_var(
                 sym_fpath_lower,
                 Value::DenseArray(self.fpath.clone()),
@@ -624,7 +649,6 @@ impl ShellState {
                 &policy,
             );
         }
-
         let _ = self
             .scopes
             .tie_vars(sym_fpath_upper, sym_fpath_lower, b':', false);
@@ -649,31 +673,28 @@ impl ShellState {
             })
             .filter(|&n| n >= 0)
             .unwrap_or(0);
-        self.scopes.seed_global_env(
-            shlvl_sym,
-            SmallBytes::from(cur_shlvl.saturating_add(1).to_string()),
-        );
+        let next_shlvl = SmallBytes::from(cur_shlvl.saturating_add(1).to_string());
+        self.scopes.seed_global_env(shlvl_sym, next_shlvl);
         if self.policy.dialect != DialectId::Zsh {
             return;
         }
         let policy = Arc::clone(&self.policy);
         let mode = policy.scope_mode;
-        for (name, default_val) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
+        for (name, val) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
             let sym = self.intern_str(name);
             if self.scopes.get(sym, mode).is_none() {
                 let _ = self.scopes.set_var(
                     sym,
-                    Value::Scalar(SmallBytes::from(default_val)),
+                    Value::Scalar(SmallBytes::from(val)),
                     AssignScope::Global,
                     &policy,
                 );
             }
         }
-        for (alias_name, expansion) in [("run-help", "man"), ("which-command", "whence")] {
+        for (alias_name, exp) in [("run-help", "man"), ("which-command", "whence")] {
             let sym = self.intern_str(alias_name);
             if self.aliases.get_normal(sym).is_none() {
-                self.aliases_mut()
-                    .set_normal(sym, SmallBytes::from(expansion));
+                self.aliases_mut().set_normal(sym, SmallBytes::from(exp));
             }
         }
     }
@@ -684,16 +705,12 @@ fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
         SmallBytes::from("/usr/local/share/zsh/site-functions"),
         SmallBytes::from("/usr/share/zsh/site-functions"),
     ];
-    // Debian/Ubuntu builds compile vendor-functions and vendor-completions into
-    // default fpath; upstream/Arch Zsh omits vendor-completions when vendor-functions
-    // is absent.
     if Path::new("/usr/share/zsh/vendor-functions").is_dir() {
         dirs.push(SmallBytes::from("/usr/share/zsh/vendor-functions"));
         if Path::new("/usr/share/zsh/vendor-completions").is_dir() {
             dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
         }
     }
-
     let func_root = Path::new("/usr/share/zsh/functions");
     if func_root.is_dir() {
         let subdirs = sorted_child_dirs(func_root);
@@ -701,10 +718,11 @@ fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
             dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
         } else {
             for sub in subdirs {
-                let path_str = sub.to_string_lossy();
-                dirs.push(SmallBytes::from(path_str.as_ref()));
-                if let Some(name) = sub.file_name().and_then(|n| n.to_str())
-                    && matches!(name, "Completion" | "VCS_Info")
+                dirs.push(SmallBytes::from(sub.to_string_lossy().as_ref()));
+                if sub
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| matches!(n, "Completion" | "VCS_Info"))
                 {
                     for nested in sorted_child_dirs(&sub) {
                         dirs.push(SmallBytes::from(nested.to_string_lossy().as_ref()));
@@ -720,10 +738,10 @@ fn sorted_child_dirs(dir: &Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut dirs: Vec<std::path::PathBuf> = entries
+    let mut dirs: Vec<_> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
         .collect();
     dirs.sort_unstable();
     dirs

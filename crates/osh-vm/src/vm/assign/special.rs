@@ -153,7 +153,12 @@ pub(crate) fn is_restricted_param(name: &[u8]) -> bool {
 /// Checks whether assigning `val` to `UID`/`EUID` would fail `setuid()` (unprivileged UID change).
 ///
 /// Emits Zsh's diagnostic to stderr and returns `false` when the change is rejected.
-pub(crate) fn check_uid_assign<W: OsWorld>(world: &mut W, name: &[u8], val: &Value) -> bool {
+pub(crate) fn check_uid_assign<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    name: &[u8],
+    val: &Value,
+) -> bool {
     let is_euid = name == b"EUID";
     if name != b"UID" && !is_euid {
         return true;
@@ -165,10 +170,11 @@ pub(crate) fn check_uid_assign<W: OsWorld>(world: &mut W, name: &[u8], val: &Val
         .unwrap_or(0);
     let current = if is_euid { world.euid() } else { world.uid() };
     if target != current && world.euid() != 0 {
-        let _ = write_all_fd(
+        crate::vm::xtrace::write_diag_stderr(
+            state,
             world,
-            Fd::STDERR,
-            b"osh: failed to change user ID: operation not permitted\n",
+            None,
+            b"failed to change user ID: operation not permitted",
         );
         return false;
     }
@@ -334,10 +340,11 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
         bytes.iter().all(u8::is_ascii)
     };
     if !valid {
-        let _ = write_all_fd(
+        crate::vm::xtrace::write_diag_stderr(
+            state,
             world,
-            Fd::STDERR,
-            b"osh: IFS has an invalid character; resetting IFS to default\n",
+            None,
+            b"IFS has an invalid character; resetting IFS to default",
         );
         *val = Value::Scalar(SmallBytes::from_slice(ZSH_DEFAULT_IFS));
     }
