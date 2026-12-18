@@ -265,6 +265,18 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
     let mode = ctx.state.policy.scope_mode;
+    if let Some((target_sym, sub)) = ctx.state.scopes.resolve_nameref_subscript(sym, mode)? {
+        let val = crate::expand::bash_ops::resolve_nameref_subscript_val(
+            ctx,
+            target_sym,
+            sub.as_bytes(),
+        )?;
+        return Ok(ResolvedTarget {
+            val,
+            type_meta: None,
+            sym: Some(target_sym),
+        });
+    }
     if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
         let Some(ref val) = slot.value else {
             let type_meta = need_meta.then(|| {

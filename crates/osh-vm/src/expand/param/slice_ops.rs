@@ -252,12 +252,21 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         with_zero.push(resolve_arg0(ctx));
         with_zero.extend(val.into_elements());
         val = ParamVal::Array(with_zero);
+    } else if let Some(sparse_sym) =
+        crate::expand::bash_ops::sparse_array_slice_target_sym(ctx, &param.target)
+    {
+        let (offset, length) = eval_colon_slice_args(ctx, unit, sub)?;
+        return crate::expand::bash_ops::slice_sparse_offset_len(ctx, sparse_sym, offset, length);
     } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
         && matches!(param.target, ParamTarget::Named(_))
         && let ParamVal::Array(elems) = val
     {
         // Under `KSH_ARRAYS` / `emulate sh`, bare `${a:0:2}` slices `a[0]` as a scalar.
-        val = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());
+        let target_sym = match param.target {
+            ParamTarget::Named(sym) => Some(sym),
+            _ => None,
+        };
+        val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
     }
 
     let (offset, length) = eval_colon_slice_args(ctx, unit, sub)?;
@@ -412,22 +421,8 @@ fn split_slice_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     (bytes, None)
 }
 
-fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
-    while let Some(&first) = b.first() {
-        if first.is_ascii_whitespace() {
-            b = &b[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = b.last() {
-        if last.is_ascii_whitespace() {
-            b = &b[..b.len() - 1];
-        } else {
-            break;
-        }
-    }
-    b
+fn trim_ascii_ws(b: &[u8]) -> &[u8] {
+    b.trim_ascii()
 }
 
 fn resolve_offset_bounds(
@@ -654,7 +649,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     sub: &Subscript,
 ) -> Result<Option<ParamVal>, VmError> {
     let mode = ctx.state.policy.scope_mode;
-    let is_assoc = {
+    let kind = {
         let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
             return Ok(None);
         };
@@ -669,13 +664,14 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
                 if ctx.state.interner.try_resolve(sym) == Some(b"sysparams") {
                     return Ok(None);
                 }
-                true
+                0u8
             }
-            Some(Value::DenseArray(_)) => false,
+            Some(Value::DenseArray(_)) => 1u8,
+            Some(Value::SparseArray(_)) => 2u8,
             _ => return Ok(None),
         }
     };
-    if is_assoc {
+    if kind == 0 {
         let key = match sub {
             Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
             Subscript::IndexOrKey { key, .. } => expand_assoc_key_word(ctx, unit, *key)?,
@@ -714,18 +710,32 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
             eval_arith(ctx, unit, *a)?.to_int()
         }
+        Subscript::Key(w) if kind == 2 => {
+            let k = expand_word_scalar(ctx, unit, *w)?;
+            coerce_scalar_to_arith(ctx, k.as_bytes(), 0)?.to_int()
+        }
         _ => return Ok(None),
     };
     let mode = ctx.state.policy.scope_mode;
     let base = ctx.state.policy.array_base;
-    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?
-        && let Some(Value::DenseArray(elems)) = slot.value.as_ref()
-    {
-        return Ok(Some(
-            resolve_pos(idx, elems.len(), base)
-                .and_then(|pos| elems.get(pos).cloned())
-                .map_or(ParamVal::Unset, ParamVal::Scalar),
-        ));
+    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
+        match slot.value.as_ref() {
+            Some(Value::DenseArray(elems)) => {
+                return Ok(Some(
+                    resolve_pos(idx, elems.len(), base)
+                        .and_then(|pos| elems.get(pos).cloned())
+                        .map_or(ParamVal::Unset, ParamVal::Scalar),
+                ));
+            }
+            Some(Value::SparseArray(map)) => {
+                return Ok(Some(
+                    osh_state::resolve_sparse_index(idx, map, base)
+                        .and_then(|k| map.get(&k).cloned())
+                        .map_or(ParamVal::Unset, ParamVal::Scalar),
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(None)
 }

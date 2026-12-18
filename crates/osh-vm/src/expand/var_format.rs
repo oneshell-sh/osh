@@ -58,6 +58,13 @@ pub(crate) fn format_borrowed_slot_value(
                 .map(|s| apply_case_bytes(s.clone(), flags))
                 .collect()
         }),
+        Value::SparseArray(m) => ParamVal::Array(if !has_fmt {
+            m.values().cloned().collect()
+        } else {
+            m.values()
+                .map(|s| apply_case_bytes(s.clone(), flags))
+                .collect()
+        }),
         Value::AssocArray(m) => {
             let mut pairs: Vec<(SmallBytes, SmallBytes)> = m
                 .iter()

@@ -87,7 +87,7 @@ fn parse_word_expr_mode(
     let mut pos = 0usize;
 
     if allow_tilde_proc && raw.starts_with(b"~") {
-        if let Some((tilde, consumed)) = try_parse_tilde(raw) {
+        if let Some((tilde, consumed)) = try_parse_tilde(raw, mode == WordMode::AssignRhs) {
             parts.push(WordPart::Tilde(tilde));
             pos = consumed;
         }
@@ -142,6 +142,17 @@ fn parse_word_expr_mode(
                 )?;
                 parts.push(WordPart::ProcSubst { dir, body });
                 pos = end + 1;
+            }
+            b':' if mode == WordMode::AssignRhs => {
+                lit_buf.push(b':');
+                pos += 1;
+                if raw.get(pos) == Some(&b'~')
+                    && let Some((tilde, consumed)) = try_parse_tilde(&raw[pos..], true)
+                {
+                    flush_lit(&mut lit_buf, default_quoted, &mut parts);
+                    parts.push(WordPart::Tilde(tilde));
+                    pos += consumed;
+                }
             }
             b'\'' if mode != WordMode::ArithDynamic => {
                 flush_lit(&mut lit_buf, default_quoted, &mut parts);
@@ -260,7 +271,27 @@ pub(crate) fn parse_dquoted_param_subword(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordExpr, Diagnostic> {
-    let lit_quoted = !is_pattern;
+    parse_dquoted_param_subword_inner(raw, is_pattern, false, span, ctx)
+}
+
+/// Parses a replacement subword inside `"${var/pat/rep}"`, keeping unescaped `&` unquoted
+/// while marking `\\` and `\&` so Bash 5.2+ `patsub_replacement` can distinguish them.
+pub(crate) fn parse_dquoted_replace_subword(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    parse_dquoted_param_subword_inner(raw, false, true, span, ctx)
+}
+
+fn parse_dquoted_param_subword_inner(
+    raw: &[u8],
+    is_pattern: bool,
+    is_replace: bool,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    let lit_quoted = !is_pattern && !is_replace;
     let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
     let mut lit_buf = Vec::new();
     let mut pos = 0usize;
@@ -295,6 +326,15 @@ pub(crate) fn parse_dquoted_param_subword(
                     } else {
                         lit_buf.push(b'\\');
                     }
+                    continue;
+                }
+                if is_replace && raw.get(pos + 1) == Some(&b'\\') {
+                    flush_lit(&mut lit_buf, false, &mut parts);
+                    parts.push(WordPart::Literal {
+                        bytes: SmallBytes::from_slice(b"\\"),
+                        quoted: true,
+                    });
+                    pos += 2;
                     continue;
                 }
                 if let Some(&next) = raw.get(pos + 1)

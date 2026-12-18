@@ -2,7 +2,7 @@
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{CaseMode, ZshParamFlag};
-use osh_state::{ScopeCell, Value, VarFlags};
+use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::expand::param::slice_ops::active_str_indexing;
@@ -40,7 +40,7 @@ pub(crate) fn try_apply_bash_at_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
             &val,
             has_array_sub,
         )),
-        b"bash:@K" | b"bash:@k" => format_bash_kv(val, op_tag == b"bash:@k"),
+        b"bash:@K" | b"bash:@k" => format_bash_kv(ctx, val, target_sym, op_tag == b"bash:@k"),
         _ => val,
     };
     Some(out)
@@ -305,12 +305,24 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(sym) = target_sym else {
         return SmallBytes::empty();
     };
-    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
-        return SmallBytes::empty();
-    };
     let mut out = Vec::new();
+    let is_nameref = ctx
+        .state
+        .scopes
+        .lookup_nameref_direct(sym, ctx.state.policy.scope_mode)
+        .is_some();
+    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
+        if is_nameref {
+            out.push(b'n');
+        }
+        return SmallBytes::from(out);
+    };
     let f = slot.flags;
-    if matches!(slot.value, Some(Value::DenseArray(_))) || f.contains(VarFlags::ARRAY) {
+    if matches!(
+        slot.value,
+        Some(Value::DenseArray(_) | Value::SparseArray(_))
+    ) || f.contains(VarFlags::ARRAY)
+    {
         out.push(b'a');
     } else if matches!(slot.value, Some(Value::AssocArray(_))) || f.contains(VarFlags::ASSOC) {
         out.push(b'A');
@@ -321,12 +333,6 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     if f.contains(VarFlags::LOWERCASE) {
         out.push(b'l');
     }
-    let is_nameref = ctx.state.scopes.frames.iter().rev().any(|frame| {
-        frame
-            .find_slot(sym)
-            .and_then(|idx| frame.slots.get(idx))
-            .is_some_and(|cell| matches!(cell, ScopeCell::Nameref { .. }))
-    });
     if is_nameref {
         out.push(b'n');
     }
@@ -373,12 +379,24 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
         match val {
             ParamVal::Array(elems) => {
                 out.push(b'(');
-                for (idx, elem) in elems.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(b' ');
+                if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    && let Some(Value::SparseArray(map)) = slot.value.as_ref()
+                {
+                    for (pos, (idx, elem)) in map.iter().enumerate() {
+                        if pos > 0 {
+                            out.push(b' ');
+                        }
+                        out.extend_from_slice(format!("[{idx}]=").as_bytes());
+                        out.extend_from_slice(bash_quote_value(elem.as_bytes()).as_bytes());
                     }
-                    out.extend_from_slice(format!("[{idx}]=").as_bytes());
-                    out.extend_from_slice(bash_quote_value(elem.as_bytes()).as_bytes());
+                } else {
+                    for (idx, elem) in elems.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(b' ');
+                        }
+                        out.extend_from_slice(format!("[{idx}]=").as_bytes());
+                        out.extend_from_slice(bash_quote_value(elem.as_bytes()).as_bytes());
+                    }
                 }
                 out.push(b')');
             }
@@ -407,29 +425,88 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
     SmallBytes::from(out)
 }
 
-fn format_bash_kv(val: ParamVal, separate_fields: bool) -> ParamVal {
+fn bash_double_quote_value(input: &[u8]) -> SmallBytes {
+    if input.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return bash_quote_value(input);
+    }
+    let mut out = Vec::with_capacity(input.len() + 2);
+    out.push(b'"');
+    for &b in input {
+        if matches!(b, b'\\' | b'"' | b'$' | b'`') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out.push(b'"');
+    SmallBytes::from(out)
+}
+
+fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    val: ParamVal,
+    target_sym: Option<Symbol>,
+    separate_fields: bool,
+) -> ParamVal {
+    if let Some(sym) = target_sym
+        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(Value::SparseArray(map)) = slot.value.as_ref()
+    {
+        let mut parts: Vec<SmallBytes> = Vec::with_capacity(map.len() * 2);
+        for (&k, v) in map.iter() {
+            parts.push(SmallBytes::from(k.to_string()));
+            parts.push(if separate_fields {
+                v.clone()
+            } else {
+                bash_double_quote_value(v.as_bytes())
+            });
+        }
+        return if separate_fields {
+            ParamVal::Array(parts)
+        } else {
+            ParamVal::Scalar(crate::expand::zsh_flags::join_with_bytes(&parts, b" "))
+        };
+    }
     let mut parts: Vec<SmallBytes> = Vec::new();
+    let is_assoc = matches!(val, ParamVal::Assoc(_));
     match val {
         ParamVal::Array(elems) => {
             for (i, v) in elems.into_iter().enumerate() {
                 parts.push(SmallBytes::from(i.to_string()));
-                parts.push(bash_quote_value(v.as_bytes()));
+                parts.push(if separate_fields {
+                    v
+                } else {
+                    bash_double_quote_value(v.as_bytes())
+                });
             }
         }
         ParamVal::Assoc(pairs) => {
             for (k, v) in pairs {
-                parts.push(bash_quote_value(k.as_bytes()));
-                parts.push(bash_quote_value(v.as_bytes()));
+                parts.push(k);
+                parts.push(if separate_fields {
+                    v
+                } else {
+                    bash_double_quote_value(v.as_bytes())
+                });
             }
         }
         ParamVal::Scalar(s) => {
-            parts.push(bash_quote_value(s.as_bytes()));
+            parts.push(if separate_fields {
+                s
+            } else {
+                bash_quote_value(s.as_bytes())
+            });
         }
         ParamVal::Unset => return ParamVal::Unset,
     }
     if separate_fields {
         ParamVal::Array(parts)
     } else {
-        ParamVal::Scalar(crate::expand::zsh_flags::join_with_bytes(&parts, b" "))
+        let mut joined = crate::expand::zsh_flags::join_with_bytes(&parts, b" ");
+        if is_assoc && !parts.is_empty() {
+            let mut buf = joined.as_bytes().to_vec();
+            buf.push(b' ');
+            joined = SmallBytes::from(buf);
+        }
+        ParamVal::Scalar(joined)
     }
 }

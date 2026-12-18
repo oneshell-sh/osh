@@ -451,6 +451,30 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExpandedArrayPayload::IndexedValues(_) | ExpandedArrayPayload::IndexedOps(_) => {}
         }
         Value::AssocArray(Box::new(map))
+    } else if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+        use crate::vm::assign::array_init as ai;
+        let existing = lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref());
+        let delta = match payload {
+            ExpandedArrayPayload::IndexedValues(v) => Some(ai::IndexedInitDelta::Values(v)),
+            ExpandedArrayPayload::IndexedOps(ops) => Some(ai::IndexedInitDelta::Ops(
+                ops.into_iter()
+                    .map(|op| match op {
+                        ExpandedIndexedOp::Push(v) => ai::IndexedInitOp::Push(v),
+                        ExpandedIndexedOp::Keyed { idx, val, append } => {
+                            ai::IndexedInitOp::Keyed { idx, val, append }
+                        }
+                    })
+                    .collect(),
+            )),
+            ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => None,
+        };
+        match ai::build_bash_sparse_decl(existing, append, delta) {
+            Ok(v) => v,
+            Err(msg) => {
+                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
     } else {
         let mut elems = if append {
             match lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref()) {

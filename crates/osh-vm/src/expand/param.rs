@@ -278,6 +278,13 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(ParamEvalFull::plain(prefix_val));
     }
+    if matches!(param.op, ParamOp::Indirect)
+        && param.subscript.is_none()
+        && let ParamTarget::Named(sym) = param.target
+        && let Some(nr_name) = bash_ops::try_eval_bash_nameref_name(ctx, sym)
+    {
+        return Ok(ParamEvalFull::plain(nr_name));
+    }
     let has_indirect_p = param.zsh_flags.contains(&ZshParamFlag::EvalParam)
         || ops::has_raw_flag(&param.zsh_flags, b"P");
 
@@ -398,7 +405,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             && ctx.state.policy.array_base == ArrayBase::ZeroBased
             && let ParamVal::Array(elems) = val
         {
-            val = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());
+            val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
         }
         (val, type_meta, target_sym)
     };
@@ -548,18 +555,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 param_val_len(&val, indexing).to_string(),
             )))
         }
-        ParamOp::Keys { .. } => Ok(match val {
-            ParamVal::Assoc(pairs) => ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect()),
-            ParamVal::Array(v) => {
-                let start = usize::from(ctx.state.policy.array_base == ArrayBase::OneBased);
-                ParamVal::Array(
-                    (start..start + v.len())
-                        .map(|i| SmallBytes::from(i.to_string()))
-                        .collect(),
-                )
-            }
-            _ => ParamVal::Array(Vec::new()),
-        }),
+        ParamOp::Keys { .. } => Ok(bash_ops::eval_param_keys(ctx, val, target_sym)),
         ParamOp::Indirect => {
             if ctx.state.policy.dialect == DialectId::Bash {
                 let (res, preserve) = bash_ops::eval_bash_indirect(ctx, &val, in_double_quotes)?;

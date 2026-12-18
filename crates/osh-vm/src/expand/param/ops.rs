@@ -87,7 +87,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .set_var(sym, container, AssignScope::Default, &policy)?;
                     return Ok(ParamVal::Scalar(fallback));
                 }
-                Value::DenseArray(_) => {
+                Value::DenseArray(_) | Value::SparseArray(_) => {
                     if let Some(idx) = match sub {
                         Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
                             Some(eval_arith(ctx, unit, *a)?.to_int())

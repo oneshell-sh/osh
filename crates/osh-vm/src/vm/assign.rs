@@ -1,7 +1,7 @@
 //! Variable, positional, subscript, and special alias-table assignment application.
 
 mod append;
-mod array_init;
+pub(crate) mod array_init;
 mod slice;
 pub(crate) mod special;
 mod subscript;
@@ -25,7 +25,7 @@ use crate::vm::assign::special::{
     apply_options_table_assign, check_uid_assign, ensure_special_tied_on_assign,
     is_restricted_param, maybe_warn_nested_var,
 };
-use crate::vm::assign::subscript::apply_subscript_assignment;
+use crate::vm::assign::subscript::{apply_nameref_subscript_write, apply_subscript_assignment};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum PathVarKind {
@@ -185,6 +185,24 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(AssignOutcome::Ok);
     }
 
+    if let Some((target_sym, sub_bytes)) = ctx
+        .state
+        .scopes
+        .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?
+    {
+        apply_nameref_subscript_write(
+            ctx,
+            unit,
+            assign,
+            target_sym,
+            sub_bytes.as_bytes(),
+            scope,
+            env_prefix,
+        )?;
+        return Ok(AssignOutcome::Ok);
+    }
+
     // Inspect existing slot metadata without cloning `VarSlot` or its container `Value`.
     let (
         private_non_array,
@@ -284,7 +302,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         let (appended, demoted) = append_value_fallback(ctx, sym, val)?;
         val = appended;
         clear_numeric |= demoted;
-    } else if matches!(val, Value::DenseArray(_)) && existing_is_numeric {
+    } else if matches!(val, Value::DenseArray(_) | Value::SparseArray(_)) && existing_is_numeric {
         clear_numeric = true;
     }
 

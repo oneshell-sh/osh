@@ -505,7 +505,7 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     assigned_val: &Value,
 ) {
     let kind_label = match assigned_val {
-        Value::DenseArray(_) => "array",
+        Value::DenseArray(_) | Value::SparseArray(_) => "array",
         Value::AssocArray(_) => "association",
         Value::Integer(_) | Value::Float(_) => "numeric",
         Value::Scalar(_) => "scalar",

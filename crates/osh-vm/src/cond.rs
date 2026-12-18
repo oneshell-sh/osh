@@ -2,7 +2,7 @@
 
 mod helpers;
 
-use helpers::{check_var_set, example_infix_ex_enabled, pcre_cond_enabled};
+use helpers::{check_var_nameref, check_var_set, example_infix_ex_enabled, pcre_cond_enabled};
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
@@ -122,6 +122,7 @@ fn cond_is_pure_rec(unit: &HirUnit, id: CondId, depth: u8) -> bool {
                 b"-z"
                     | b"-n"
                     | b"-v"
+                    | b"-R"
                     | b"-o"
                     | b"-e"
                     | b"-a"
@@ -355,6 +356,9 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"-z" => raw.is_empty(),
         b"-n" => !raw.is_empty(),
         b"-v" => check_var_set(ctx, raw),
+        b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
+            check_var_nameref(ctx, raw)
+        }
         b"-e" | b"-a" => stat_path(ctx.world, raw, true).is_some(),
         b"-f" => stat_path(ctx.world, raw, true).is_some_and(|m| m.is_file),
         b"-d" => stat_path(ctx.world, raw, true).is_some_and(|m| m.is_dir),

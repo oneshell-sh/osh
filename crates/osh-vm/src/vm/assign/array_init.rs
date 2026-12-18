@@ -1,8 +1,10 @@
 //! Array and associative-array initializer evaluation (`a=(...)`, `a+=(...)`, `[k]=v`, `[k]+=v`).
 
-use osh_core::{ArrayBase, SmallBytes};
+use std::collections::BTreeMap;
+
+use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
-use osh_state::{Value, strip_nul_bytes};
+use osh_state::{Value, resolve_sparse_index, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
@@ -28,7 +30,7 @@ pub(super) enum AssocInitDelta {
 }
 
 /// One element operation inside a keyed indexed-array initializer (`([k]=v ...)`).
-pub(super) enum IndexedInitOp {
+pub(crate) enum IndexedInitOp {
     Push(SmallBytes),
     Keyed {
         idx: i64,
@@ -38,7 +40,7 @@ pub(super) enum IndexedInitOp {
 }
 
 /// Validated indexed-array initializer delta evaluated before mutating the target slot.
-pub(super) enum IndexedInitDelta {
+pub(crate) enum IndexedInitDelta {
     /// Positional elements only (`a+=(x y z)`).
     Values(Vec<SmallBytes>),
     /// Mixed or keyed elements (`a+=([2]=x [3]+=y)`).
@@ -66,6 +68,11 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(Value::AssocArray(Box::new(map)))
     } else {
         let delta = eval_indexed_array_delta(ctx, unit, items)?;
+        if ctx.state.policy.dialect == DialectId::Bash {
+            let mut map = BTreeMap::new();
+            apply_sparse_delta(&mut map, delta, false).map_err(VmError::Runtime)?;
+            return Ok(Value::SparseArray(Box::new(map)));
+        }
         let base = ctx.state.policy.array_base;
         let elems = match delta {
             IndexedInitDelta::Values(v) => v,
@@ -240,10 +247,85 @@ fn apply_indexed_ops(
     }
 }
 
+/// Applies an [`IndexedInitDelta`] directly into a Bash sparse array map in place.
+///
+/// Returns `Err` with a `"bad array subscript"` diagnostic if a negative keyed subscript
+/// underflows past index `0`.
+pub(crate) fn apply_sparse_delta(
+    map: &mut BTreeMap<usize, SmallBytes>,
+    delta: IndexedInitDelta,
+    strip_nuls: bool,
+) -> Result<(), String> {
+    let mut next_key = map.keys().next_back().map_or(0, |&k| k.saturating_add(1));
+    match delta {
+        IndexedInitDelta::Values(values) => {
+            for v in values {
+                map.insert(next_key, maybe_strip(v, strip_nuls));
+                next_key = next_key.saturating_add(1);
+            }
+        }
+        IndexedInitDelta::Ops(ops) => {
+            for op in ops {
+                let (key, val, append) = match op {
+                    IndexedInitOp::Push(field) => (next_key, maybe_strip(field, strip_nuls), false),
+                    IndexedInitOp::Keyed { idx, val, append } => {
+                        let Some(k) = resolve_sparse_index(idx, map, ArrayBase::ZeroBased) else {
+                            return Err(format!("[{idx}]: bad array subscript"));
+                        };
+                        (k, maybe_strip(val, strip_nuls), append)
+                    }
+                };
+                if append && let Some(existing) = map.get_mut(&key) {
+                    *existing = concat_bytes(existing.as_bytes(), val.as_bytes());
+                } else {
+                    map.insert(key, val);
+                }
+                next_key = key.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds a Bash `Value::SparseArray` from a `DeclCmd` payload, optionally appending to `existing`.
+pub(crate) fn build_bash_sparse_decl(
+    existing: Option<&Value>,
+    append: bool,
+    delta: Option<IndexedInitDelta>,
+) -> Result<Value, String> {
+    let mut map = if append {
+        promote_existing_to_sparse(existing).0
+    } else {
+        BTreeMap::new()
+    };
+    if let Some(d) = delta {
+        apply_sparse_delta(&mut map, d, false)?;
+    }
+    Ok(Value::SparseArray(Box::new(map)))
+}
+
+/// Materializes an existing value into a `BTreeMap<usize, SmallBytes>` for Bash `a+=(...)` fallback.
+pub(crate) fn promote_existing_to_sparse(
+    existing: Option<&Value>,
+) -> (BTreeMap<usize, SmallBytes>, bool) {
+    match existing {
+        Some(Value::SparseArray(old)) => ((**old).clone(), false),
+        Some(Value::DenseArray(old)) => (old.iter().cloned().enumerate().collect(), false),
+        Some(Value::Scalar(s)) => (BTreeMap::from([(0, s.clone())]), false),
+        Some(Value::Integer(n)) => (BTreeMap::from([(0, SmallBytes::from(n.to_string()))]), true),
+        Some(Value::Float(f)) => (
+            BTreeMap::from([(0, SmallBytes::from(format!("{f}")))]),
+            true,
+        ),
+        _ => (BTreeMap::new(), false),
+    }
+}
+
 /// Materializes an existing non-`DenseArray` value into a `Vec<SmallBytes>` for `a+=(...)` fallback.
 pub(super) fn promote_existing_to_dense(existing: Option<&Value>) -> (Vec<SmallBytes>, bool) {
     match existing {
         Some(Value::DenseArray(old)) => (old.clone(), false),
+        Some(Value::SparseArray(old)) => (old.values().cloned().collect(), false),
         Some(Value::Scalar(s)) => (vec![s.clone()], false),
         Some(Value::Integer(n)) => (vec![SmallBytes::from(n.to_string())], true),
         Some(Value::Float(f)) => (vec![SmallBytes::from(format!("{f}"))], true),

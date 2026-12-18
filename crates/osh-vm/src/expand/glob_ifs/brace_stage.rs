@@ -287,9 +287,9 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
                             end,
                             step,
                             pad_width,
-                        } => expand_int_seq(start, end, step, pad_width, &mut items)?,
+                        } => expand_int_seq(start, end, step, pad_width, true, &mut items)?,
                         BraceExpr::CharSeq { start, end, step } => {
-                            expand_char_seq(start, end, step, &mut items)?;
+                            expand_char_seq(start, end, step, true, &mut items)?;
                         }
                         _ => {}
                     }

@@ -98,6 +98,178 @@ pub(crate) fn try_resolve_bash_special<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+/// Returns the nameref target string (`x` or `a[1]`) if `sym` is a Bash nameref.
+/// Used by `${!r}` so namerefs expand to their target name even when the target is unset.
+pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    sym: Symbol,
+) -> Option<ParamVal> {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return None;
+    }
+    let (target, sub, _) = ctx
+        .state
+        .scopes
+        .lookup_nameref_direct(sym, ctx.state.policy.scope_mode)?;
+    let name = ctx.state.interner.try_resolve(target)?;
+    let out = match sub {
+        Some(s) => {
+            let mut buf = Vec::with_capacity(name.len() + s.len() + 2);
+            buf.extend_from_slice(name);
+            buf.push(b'[');
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(b']');
+            SmallBytes::from(buf)
+        }
+        None => SmallBytes::from_slice(name),
+    };
+    Some(ParamVal::Scalar(out))
+}
+
+/// Evaluates `${!a[@]}` / `${!a[*]}` keys, preserving real sparse keys for `Value::SparseArray`.
+pub(crate) fn eval_param_keys<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    val: ParamVal,
+    target_sym: Option<Symbol>,
+) -> ParamVal {
+    if let Some(sym) = target_sym
+        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
+    {
+        return ParamVal::Array(
+            map.keys()
+                .map(|k| SmallBytes::from(k.to_string()))
+                .collect(),
+        );
+    }
+    match val {
+        ParamVal::Assoc(pairs) => ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect()),
+        ParamVal::Array(v) => {
+            let start = usize::from(ctx.state.policy.array_base == ArrayBase::OneBased);
+            ParamVal::Array(
+                (start..start + v.len())
+                    .map(|i| SmallBytes::from(i.to_string()))
+                    .collect(),
+            )
+        }
+        _ => ParamVal::Array(Vec::new()),
+    }
+}
+
+/// Decays a bare zero-based array reference (`$a` / `${#a}`) to element 0, returning
+/// `ParamVal::Unset` when key 0 is absent in a Bash `Value::SparseArray`.
+pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    target_sym: Option<Symbol>,
+    elems: Vec<SmallBytes>,
+) -> ParamVal {
+    if let Some(sym) = target_sym
+        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
+    {
+        return map
+            .get(&0)
+            .cloned()
+            .map_or(ParamVal::Unset, ParamVal::Scalar);
+    }
+    ParamVal::Scalar(elems.into_iter().next().unwrap_or_default())
+}
+
+/// Resolves a subscripted nameref target (`declare -n r='a[1]'`) to its element value.
+pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    target_sym: Symbol,
+    sub_raw: &[u8],
+) -> Result<ParamVal, VmError> {
+    let mode = ctx.state.policy.scope_mode;
+    let base = ctx.state.policy.array_base;
+    let kind = ctx
+        .state
+        .scopes
+        .try_get(target_sym, mode)?
+        .and_then(|s| s.value.as_ref())
+        .map(|v| match v {
+            osh_state::Value::AssocArray(_) => 0u8,
+            osh_state::Value::SparseArray(_) => 1u8,
+            _ => 2u8,
+        });
+    match kind {
+        None => Ok(ParamVal::Unset),
+        Some(0) => Ok(ctx
+            .state
+            .scopes
+            .try_get(target_sym, mode)?
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| v.get_assoc(sub_raw))
+            .map_or(ParamVal::Unset, ParamVal::Scalar)),
+        Some(_) => {
+            let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
+            Ok(ctx
+                .state
+                .scopes
+                .try_get(target_sym, mode)?
+                .and_then(|s| s.value.as_ref())
+                .and_then(|v| v.get_indexed(idx, base))
+                .map_or(ParamVal::Unset, ParamVal::Scalar))
+        }
+    }
+}
+
+/// Returns `Some(sym)` when `target` is `${arr[@]}` / `${arr[*]}` backed by `Value::SparseArray`.
+pub(crate) fn sparse_array_slice_target_sym<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    target: &osh_hir::ParamTarget,
+) -> Option<Symbol> {
+    let osh_hir::ParamTarget::Nested(inner) = target else {
+        return None;
+    };
+    if !matches!(
+        inner.subscript,
+        Some(osh_hir::Subscript::At | osh_hir::Subscript::Star)
+    ) {
+        return None;
+    }
+    let osh_hir::ParamTarget::Named(sym) = inner.target else {
+        return None;
+    };
+    let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
+    matches!(slot.value, Some(osh_state::Value::SparseArray(_))).then_some(sym)
+}
+
+/// Evaluates Bash sparse-array `${arr[@]:offset[:length]}` slicing by key threshold.
+pub(crate) fn slice_sparse_offset_len<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    sym: Symbol,
+    offset: i64,
+    length: Option<i64>,
+) -> Result<ParamVal, VmError> {
+    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
+        return Ok(ParamVal::Array(Vec::new()));
+    };
+    let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref() else {
+        return Ok(ParamVal::Array(Vec::new()));
+    };
+    let start_key = if offset < 0 {
+        let max_plus_1 = map.keys().next_back().map_or(0, |&k| k + 1) as i64;
+        let resolved = max_plus_1 + offset;
+        if resolved < 0 {
+            return Ok(ParamVal::Array(Vec::new()));
+        }
+        resolved as usize
+    } else {
+        offset as usize
+    };
+    let iter = map.range(start_key..).map(|(_, v)| v.clone());
+    let elems: Vec<SmallBytes> = match length {
+        None => iter.collect(),
+        Some(len) if len >= 0 => iter.take(len as usize).collect(),
+        Some(neg) => {
+            return Err(VmError::Runtime(format!("substring expression < 0: {neg}")));
+        }
+    };
+    Ok(ParamVal::Array(elems))
+}
+
 /// Evaluates Bash `${!prefix*}` and `${!prefix@}` variable-name prefix expansion.
 pub(crate) fn try_eval_bash_prefix_names<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
@@ -198,12 +370,20 @@ pub(crate) fn eval_bash_indirect<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             other => {
                 let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
-                index_param_val(
-                    other,
-                    idx,
-                    ctx.state.policy.array_base,
-                    active_str_indexing(ctx),
-                )
+                if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
+                {
+                    osh_state::resolve_sparse_index(idx, map, ctx.state.policy.array_base)
+                        .and_then(|k| map.get(&k).cloned())
+                        .map_or(ParamVal::Unset, ParamVal::Scalar)
+                } else {
+                    index_param_val(
+                        other,
+                        idx,
+                        ctx.state.policy.array_base,
+                        active_str_indexing(ctx),
+                    )
+                }
             }
         };
         return Ok((indexed, false));
@@ -220,7 +400,7 @@ pub(crate) fn eval_bash_indirect<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.array_base == ArrayBase::ZeroBased
         && let ParamVal::Array(elems) = resolved
     {
-        resolved = ParamVal::Scalar(elems.into_iter().next().unwrap_or_default());
+        resolved = decay_bare_zero_based_array(ctx, Some(sym), elems);
     }
     Ok((resolved, false))
 }

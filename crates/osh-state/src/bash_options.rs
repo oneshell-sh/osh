@@ -421,6 +421,45 @@ impl ShellState {
             .map(|spec| (spec.name, self.get_bash_shopt(spec.name).unwrap_or(false)))
             .collect()
     }
+
+    /// Saves the current shell option state on the innermost function frame (`local -` in Bash)
+    /// so any subsequent `set -o`/`set -f`/`set -e` changes are restored upon function return.
+    ///
+    /// Returns `false` if called outside of any active function frame.
+    pub fn enable_bash_local_options(&mut self) -> bool {
+        let cur_policy = Arc::clone(&self.policy);
+        let cur_syntax = self.syntax;
+        let cur_prompt_subst = self.prompt_subst;
+        let cur_no_exec = self.no_exec;
+        let cur_hot_opts = self.hot_opts;
+        let cur_extra = (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
+        let mut found = false;
+        for frame in self.scopes.frames.iter_mut().rev() {
+            if let crate::scope::ScopeKind::Function {
+                ref mut saved_policy,
+                ref mut saved_syntax,
+                ref mut saved_prompt_subst,
+                ref mut saved_no_exec,
+                ref mut saved_extra_options,
+                ref mut saved_hot_opts,
+                ..
+            } = frame.kind
+            {
+                *saved_policy = Some(cur_policy);
+                *saved_syntax = Some(cur_syntax);
+                *saved_prompt_subst = cur_prompt_subst;
+                *saved_no_exec = cur_no_exec;
+                *saved_extra_options = cur_extra;
+                *saved_hot_opts = cur_hot_opts;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            self.policy_mut().local_options = true;
+        }
+        found
+    }
 }
 
 #[cfg(test)]

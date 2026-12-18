@@ -170,7 +170,21 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.policy.glob_nocase,
         );
     }
-    let rep_bytes = expand_word_scalar(ctx, unit, replacement)?;
+    let patsub_amp = ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && ctx
+            .state
+            .get_bash_shopt("patsub_replacement")
+            .unwrap_or(true);
+    let rep_template = if patsub_amp {
+        Some(build_bash_replace_template(ctx, unit, replacement)?)
+    } else {
+        None
+    };
+    let rep_bytes = if rep_template.is_some() {
+        SmallBytes::empty()
+    } else {
+        expand_word_scalar(ctx, unit, replacement)?
+    };
     let pat = compile_pattern_bytes(
         pat_slice,
         PatternOpts {
@@ -180,6 +194,13 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         },
     )
     .with_multibyte(active_str_indexing(ctx).is_utf8());
+    if let Some(ref tmpl) = rep_template {
+        return Ok(val.map_strings(|s| {
+            pat.replace_with(s.as_bytes(), eff_mode, |matched, out| {
+                emit_bash_replace_template(tmpl, matched, out);
+            })
+        }));
+    }
     if matches!(eff_mode, ReplaceMode::Whole)
         && rep_bytes.is_empty()
         && let ParamVal::Array(elems) = val
@@ -197,6 +218,83 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }));
     }
     Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), eff_mode)))
+}
+
+enum BashRepChunk {
+    Literal(Vec<u8>),
+    Match,
+}
+
+fn push_bash_rep_unescaped(raw: &[u8], out: &mut Vec<BashRepChunk>) {
+    let mut buf = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() && matches!(raw[i + 1], b'&' | b'\\') {
+            buf.push(raw[i + 1]);
+            i += 2;
+        } else if raw[i] == b'&' {
+            if !buf.is_empty() {
+                out.push(BashRepChunk::Literal(std::mem::take(&mut buf)));
+            }
+            out.push(BashRepChunk::Match);
+            i += 1;
+        } else {
+            buf.push(raw[i]);
+            i += 1;
+        }
+    }
+    if !buf.is_empty() {
+        out.push(BashRepChunk::Literal(buf));
+    }
+}
+
+fn build_bash_replace_template<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<Vec<BashRepChunk>, VmError> {
+    let word = unit
+        .word(word_id)
+        .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
+        .0
+        .clone();
+    let mut chunks = Vec::new();
+    let mut quals = Vec::new();
+    for part in &word.parts {
+        match part {
+            osh_hir::WordPart::Literal { bytes, quoted } => {
+                if *quoted {
+                    chunks.push(BashRepChunk::Literal(bytes.as_bytes().to_vec()));
+                } else {
+                    push_bash_rep_unescaped(bytes.as_bytes(), &mut chunks);
+                }
+            }
+            osh_hir::WordPart::DoubleQuoted(inner) => {
+                let mut buf = Vec::new();
+                for p in inner {
+                    let frag = crate::expand::expand_part(ctx, unit, p, true, &mut quals)?;
+                    crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                }
+                chunks.push(BashRepChunk::Literal(buf));
+            }
+            other => {
+                let frag = crate::expand::expand_part(ctx, unit, other, false, &mut quals)?;
+                let mut buf = Vec::new();
+                crate::expand::append_fragment_scalar(&frag, Some(b' '), &mut buf);
+                push_bash_rep_unescaped(&buf, &mut chunks);
+            }
+        }
+    }
+    Ok(chunks)
+}
+
+fn emit_bash_replace_template(tmpl: &[BashRepChunk], matched: &[u8], out: &mut Vec<u8>) {
+    for chunk in tmpl {
+        match chunk {
+            BashRepChunk::Literal(bytes) => out.extend_from_slice(bytes),
+            BashRepChunk::Match => out.extend_from_slice(matched),
+        }
+    }
 }
 
 #[expect(

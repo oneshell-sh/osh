@@ -66,6 +66,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             glob_eligible: false,
         }]));
     }
+    let reverse_neg = ctx.state.policy.dialect != osh_core::DialectId::Bash;
     let mut items: Vec<Vec<Segment>> = Vec::new();
     match brace {
         BraceExpr::Alternation(words) => {
@@ -94,10 +95,10 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             step,
             pad_width,
         } => {
-            expand_int_seq(*start, *end, *step, *pad_width, &mut items)?;
+            expand_int_seq(*start, *end, *step, *pad_width, reverse_neg, &mut items)?;
         }
         BraceExpr::CharSeq { start, end, step } => {
-            expand_char_seq(*start, *end, *step, &mut items)?;
+            expand_char_seq(*start, *end, *step, reverse_neg, &mut items)?;
         }
         BraceExpr::Ccl(word_id) => {
             let expanded = expand_word_scalar(ctx, unit, *word_id)?;
@@ -108,9 +109,9 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
                         end,
                         step,
                         pad_width,
-                    } => expand_int_seq(start, end, step, pad_width, &mut items)?,
+                    } => expand_int_seq(start, end, step, pad_width, reverse_neg, &mut items)?,
                     BraceExpr::CharSeq { start, end, step } => {
-                        expand_char_seq(start, end, step, &mut items)?;
+                        expand_char_seq(start, end, step, reverse_neg, &mut items)?;
                     }
                     _ => {}
                 }
@@ -180,6 +181,7 @@ pub(super) fn expand_int_seq(
     end: i64,
     step: Option<i64>,
     pad_width: u8,
+    reverse_neg: bool,
     items: &mut Vec<Vec<Segment>>,
 ) -> Result<(), VmError> {
     let raw_step = step.unwrap_or(if start <= end { 1 } else { -1 });
@@ -193,7 +195,7 @@ pub(super) fn expand_int_seq(
     } else {
         -raw_step.abs()
     };
-    let reverse_order = step.is_some_and(|s| s < 0);
+    let reverse_order = reverse_neg && step.is_some_and(|s| s < 0);
     let mut cur = start;
     let width = usize::from(pad_width);
     while (dir_step > 0 && cur <= end) || (dir_step < 0 && cur >= end) {
@@ -228,6 +230,7 @@ pub(super) fn expand_char_seq(
     start: char,
     end: char,
     step: Option<i64>,
+    reverse_neg: bool,
     items: &mut Vec<Vec<Segment>>,
 ) -> Result<(), VmError> {
     let s = i64::from(u32::from(start));
@@ -243,7 +246,7 @@ pub(super) fn expand_char_seq(
     } else {
         -raw_step.abs()
     };
-    let reverse_order = step.is_some_and(|st| st < 0);
+    let reverse_order = reverse_neg && step.is_some_and(|st| st < 0);
     let mut cur = s;
     while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
         if items.len() >= MAX_BRACE_EXPANSION_ITEMS {

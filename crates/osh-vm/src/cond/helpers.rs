@@ -1,14 +1,31 @@
 //! Auxiliary helpers for `[[ ... ]]` conditional evaluation (`-v` subscript probing and `zsh/pcre` gating).
 
-use osh_core::{ArrayBase, SmallBytes};
+use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::Value;
+use osh_state::{Value, resolve_sparse_index};
 use osh_sys::OsWorld;
 
+use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::param::eval_lazy_exists;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+
+pub(super) fn check_var_nameref<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(sym) = ctx.state.interner.lookup(raw) else {
+        return false;
+    };
+    ctx.state
+        .scopes
+        .lookup_nameref_direct(sym, ctx.state.policy.scope_mode)
+        .is_some()
+}
 
 pub(super) fn check_var_set<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -74,9 +91,41 @@ pub(super) fn check_var_set<W: OsWorld, B: BuiltinDispatcher<W>>(
             Value::DenseArray(elems) => {
                 check_array_subscript_set(elems, key, ctx.state.policy.array_base, popts)
             }
+            Value::SparseArray(map) => {
+                if matches!(key, b"@" | b"*") {
+                    return !map.is_empty();
+                }
+                let map_clone = map.clone();
+                let idx = if ctx.state.policy.dialect == DialectId::Bash {
+                    coerce_scalar_to_arith(ctx, key, 0)
+                        .ok()
+                        .map(|av| av.to_int())
+                } else {
+                    std::str::from_utf8(key)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                };
+                idx.and_then(|i| resolve_sparse_index(i, &map_clone, ctx.state.policy.array_base))
+                    .is_some_and(|k| map_clone.contains_key(&k))
+            }
             // Zsh: `[[ -v scalar[idx] ]]` is always false for scalars/numbers.
             Value::Scalar(_) | Value::Integer(_) | Value::Float(_) => false,
         };
+    }
+
+    if let Some(sym) = ctx.state.interner.lookup(raw)
+        && let Ok(Some((target_sym, sub))) = ctx
+            .state
+            .scopes
+            .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+        && let Some(target_name) = ctx.state.interner.try_resolve(target_sym)
+    {
+        let mut combined = Vec::with_capacity(target_name.len() + sub.len() + 2);
+        combined.extend_from_slice(target_name);
+        combined.push(b'[');
+        combined.extend_from_slice(sub.as_bytes());
+        combined.push(b']');
+        return check_var_set(ctx, &combined);
     }
 
     if raw == b"0" {

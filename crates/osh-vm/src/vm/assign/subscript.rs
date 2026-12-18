@@ -1,11 +1,14 @@
 //! In-place subscript and slice assignment (`_comps[k]=v`, `arr[i]=v`, `arr[i,j]=(...)`, `s[i]=x`).
 
-use osh_core::{NulPolicy, SmallBytes, Symbol};
+use std::collections::BTreeMap;
+
+use osh_core::{ArrayBase, DialectId, NulPolicy, SmallBytes, Symbol};
 use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, Assignment, HirUnit, WordId};
-use osh_state::{InPlaceOutcome, Value, strip_nul_bytes};
+use osh_state::{InPlaceOutcome, Value, resolve_sparse_index, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
+use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
@@ -25,10 +28,12 @@ use crate::vm::assign::special::{
 enum SubscriptTargetKind {
     Assoc,
     Dense,
+    Sparse,
     Scalar,
     Numeric,
     NewAssoc,
     NewDense,
+    NewSparse,
 }
 
 /// Applies `AssignTarget::Subscript { var, index }` in place when the target slot exists.
@@ -118,14 +123,22 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(());
             }
         }
+        let is_bash = ctx.state.policy.dialect == DialectId::Bash;
         match existing_slot.and_then(|s| s.value.as_ref()) {
             Some(Value::AssocArray(_)) => SubscriptTargetKind::Assoc,
+            Some(Value::SparseArray(_)) => SubscriptTargetKind::Sparse,
             Some(Value::DenseArray(_)) => SubscriptTargetKind::Dense,
+            Some(Value::Scalar(_)) if is_bash => SubscriptTargetKind::NewSparse,
             Some(Value::Scalar(_)) => SubscriptTargetKind::Scalar,
+            Some(Value::Integer(_) | Value::Float(_)) if is_bash => SubscriptTargetKind::NewSparse,
             Some(Value::Integer(_) | Value::Float(_)) => SubscriptTargetKind::Numeric,
             None => {
-                if scope == AssignScope::Assoc {
+                let existing_is_assoc =
+                    existing_slot.is_some_and(|s| s.flags.contains(osh_state::VarFlags::ASSOC));
+                if scope == AssignScope::Assoc || existing_is_assoc {
                     SubscriptTargetKind::NewAssoc
+                } else if is_bash {
+                    SubscriptTargetKind::NewSparse
                 } else {
                     SubscriptTargetKind::NewDense
                 }
@@ -159,6 +172,19 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             existing_kind == SubscriptTargetKind::Dense,
             strip_nuls,
         ),
+        SubscriptTargetKind::Sparse | SubscriptTargetKind::NewSparse => {
+            let key = expand_word_scalar(ctx, unit, index)?;
+            apply_sparse_subscript_raw(
+                ctx,
+                var,
+                key.as_bytes(),
+                rhs.into_scalar(),
+                scope,
+                assign.append,
+                existing_kind == SubscriptTargetKind::Sparse,
+                strip_nuls,
+            )
+        }
         SubscriptTargetKind::Numeric | SubscriptTargetKind::Scalar => {
             if rhs.is_array() {
                 let var_name = resolve_var_name_lossy(ctx, var);
@@ -376,5 +402,165 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
         ctx.state.path_cache.clear();
     }
+    Ok(())
+}
+
+/// Applies a write through a subscripted nameref (`declare -n r='a[1]'; r=val` or `r+=val`).
+pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assign: &Assignment,
+    target: Symbol,
+    sub_bytes: &[u8],
+    scope: AssignScope,
+    _env_prefix: bool,
+) -> Result<(), VmError> {
+    let val = match &assign.rhs {
+        AssignRhs::Scalar(w) => expand_word_scalar(ctx, unit, *w)?,
+        AssignRhs::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let ArrayInitItem::Value(w) = item {
+                    parts.extend(expand_word_fields(ctx, unit, *w)?);
+                }
+            }
+            SubscriptRhs::Array(parts).into_scalar()
+        }
+    };
+    let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
+    let is_assoc = ctx
+        .state
+        .scopes
+        .try_get(target, ctx.state.policy.scope_mode)?
+        .is_some_and(|s| {
+            matches!(s.value, Some(Value::AssocArray(_)))
+                || s.flags.contains(osh_state::VarFlags::ASSOC)
+        });
+    if is_assoc {
+        let mut map = match ctx
+            .state
+            .scopes
+            .try_get(target, ctx.state.policy.scope_mode)?
+            .and_then(|s| s.value.as_ref())
+        {
+            Some(Value::AssocArray(old)) => (**old).clone(),
+            _ => FxHashMap::default(),
+        };
+        let k = if strip_nuls {
+            strip_nul_bytes(SmallBytes::from_slice(sub_bytes))
+        } else {
+            SmallBytes::from_slice(sub_bytes)
+        };
+        let v = if strip_nuls {
+            strip_nul_bytes(val)
+        } else {
+            val
+        };
+        insert_assoc_entry(&mut map, k, v, assign.append);
+        ctx.state
+            .scopes
+            .set_var(
+                target,
+                Value::AssocArray(Box::new(map)),
+                scope,
+                &ctx.state.policy,
+            )
+            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        return Ok(());
+    }
+    let existing_sparse = matches!(
+        ctx.state
+            .scopes
+            .try_get(target, ctx.state.policy.scope_mode)?
+            .and_then(|s| s.value.as_ref()),
+        Some(Value::SparseArray(_))
+    );
+    apply_sparse_subscript_raw(
+        ctx,
+        target,
+        sub_bytes,
+        val,
+        scope,
+        assign.append,
+        existing_sparse,
+        strip_nuls,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sparse subscript writer threads target symbol, key bytes, RHS value, and mutation options"
+)]
+fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    var: Symbol,
+    key_bytes: &[u8],
+    val: SmallBytes,
+    scope: AssignScope,
+    append: bool,
+    try_in_place: bool,
+    strip_nuls: bool,
+) -> Result<(), VmError> {
+    let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
+    let val = if strip_nuls {
+        strip_nul_bytes(val)
+    } else {
+        val
+    };
+    let mut val_opt = Some(val);
+    if try_in_place {
+        let outcome = ctx
+            .state
+            .scopes
+            .mutate_var_in_place(var, scope, &ctx.state.policy, |cur| {
+                let Value::SparseArray(map) = cur else {
+                    return false;
+                };
+                let Some(key) = resolve_sparse_index(idx, map, ArrayBase::ZeroBased) else {
+                    return true;
+                };
+                let Some(v) = val_opt.take() else {
+                    return true;
+                };
+                if append && let Some(existing) = map.get_mut(&key) {
+                    *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
+                } else {
+                    map.insert(key, v);
+                }
+                true
+            })
+            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        if outcome == InPlaceOutcome::Mutated {
+            return Ok(());
+        }
+    }
+    let mut map = match ctx
+        .state
+        .scopes
+        .try_get(var, ctx.state.policy.scope_mode)?
+        .and_then(|s| s.value.as_ref())
+    {
+        Some(Value::SparseArray(old)) => (**old).clone(),
+        Some(Value::DenseArray(old)) => old.iter().cloned().enumerate().collect(),
+        Some(other) => BTreeMap::from([(0, other.to_scalar_bytes(b' '))]),
+        None => BTreeMap::new(),
+    };
+    if let Some(key) = resolve_sparse_index(idx, &map, ArrayBase::ZeroBased) {
+        let v = val_opt.unwrap_or_default();
+        if append && let Some(existing) = map.get_mut(&key) {
+            *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
+        } else {
+            map.insert(key, v);
+        }
+    }
+    ctx.state
+        .scopes
+        .set_var(
+            var,
+            Value::SparseArray(Box::new(map)),
+            scope,
+            &ctx.state.policy,
+        )
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     Ok(())
 }

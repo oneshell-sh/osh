@@ -128,26 +128,41 @@ fn wave20_bash_decl_negative_subscript_validation() {
 
 #[test]
 fn wave20_bash_decl_huge_sparse_index_bounded() {
+    // True Bash sparse arrays (`Value::SparseArray`) store keyed elements in O(1) memory
+    // without allocating holes, matching GNU bash on arbitrarily large sparse indices.
     let huge_cases = [
-        "declare -a a=([1000000000]=x)\necho \"rc=$? len=${#a[@]}\"",
-        "declare -a a=([9223372036854775807]=x)\necho \"rc=$? len=${#a[@]}\"",
-        "declare -a a=([1048576]=x)\necho \"rc=$? len=${#a[@]}\"",
-        "declare -a a=([1048575]=x y)\necho \"rc=$? len=${#a[@]}\"",
+        (
+            "declare -a a=([1000000000]=x)\necho \"rc=$? len=${#a[@]}\"",
+            "rc=0 len=1\n",
+        ),
+        (
+            "declare -a a=([9223372036854775807]=x)\necho \"rc=$? len=${#a[@]}\"",
+            "rc=0 len=1\n",
+        ),
+        (
+            "declare -a a=([1048576]=x)\necho \"rc=$? len=${#a[@]}\"",
+            "rc=0 len=1\n",
+        ),
+        (
+            "declare -a a=([1048575]=x y)\necho \"rc=$? len=${#a[@]}\"",
+            "rc=0 len=2\n",
+        ),
     ];
 
-    for script in huge_cases {
+    for (script, expected) in huge_cases {
         let (o_out, o_err, o_rc) =
             run_shell_full(OSH_BIN, &["--dialect", "bash", "-c", script], &[]);
         assert_eq!(o_rc, 0, "shell crashed or aborted on `{script}`");
         assert_eq!(
             String::from_utf8_lossy(&o_out),
-            "rc=1 len=0\n",
-            "expected recoverable rc=1 and empty array for `{script}`, stderr={:?}",
+            expected,
+            "sparse array mismatch for `{script}`, stderr={:?}",
             String::from_utf8_lossy(&o_err)
         );
         assert!(
-            !o_err.is_empty(),
-            "expected diagnostic on stderr for huge index `{script}`"
+            o_err.is_empty(),
+            "unexpected stderr for sparse array `{script}`: {:?}",
+            String::from_utf8_lossy(&o_err)
         );
     }
 }

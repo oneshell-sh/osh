@@ -120,7 +120,7 @@ pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> Sma
     parts.push(match val {
         Value::Integer(_) => "integer",
         Value::Float(_) => "float",
-        Value::DenseArray(_) => "array",
+        Value::DenseArray(_) | Value::SparseArray(_) => "array",
         Value::AssocArray(_) => "association",
         Value::Scalar(_) => {
             if flags.contains(VarFlags::INTEGER) {

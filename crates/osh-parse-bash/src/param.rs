@@ -13,7 +13,10 @@ use crate::scan::{
     find_matching_bracket, find_matching_param_brace, find_matching_paren_shell, is_ident_cont,
     is_ident_start, is_valid_ident, skip_double_quoted, skip_single_quoted,
 };
-use crate::word::{WordCtx, parse_dquoted_param_subword, parse_word_expr, parse_word_no_glob};
+use crate::word::{
+    WordCtx, parse_dquoted_param_subword, parse_dquoted_replace_subword, parse_word_expr,
+    parse_word_no_glob,
+};
 
 /// Constructs a deferred runtime bad-substitution [`ParamExpand`].
 pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut osh_core::Interner) -> ParamExpand {
@@ -480,7 +483,12 @@ fn parse_replace_op(
 ) -> Result<ParamOp, Diagnostic> {
     let (pat_raw, rep_raw) = split_unescaped_slash(after, in_double);
     let pattern = alloc_pattern_subword(pat_raw, in_double, span, ctx)?;
-    let replacement = alloc_subword(rep_raw, in_double, span, ctx)?;
+    let rep_word = if in_double {
+        parse_dquoted_replace_subword(rep_raw, span, ctx)?
+    } else {
+        parse_word_expr(rep_raw, span, ctx)?
+    };
+    let replacement = ctx.unit.alloc_word(rep_word, span);
     Ok(ParamOp::Replace {
         mode,
         pattern,

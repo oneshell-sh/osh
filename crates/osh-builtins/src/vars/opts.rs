@@ -13,14 +13,14 @@ use crate::util::{
 };
 use crate::vars::print_vars_matching;
 
-/// `unset [-fvm] [name ...]`
+/// `unset [-fvm] [-n] [name ...]`
 pub(crate) fn builtin_unset<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_unset("unset", args, false, state, world)
+    run_unset("unset", args, false, state, world, host)
 }
 
 fn run_unset<W: OsWorld>(
@@ -29,15 +29,18 @@ fn run_unset<W: OsWorld>(
     default_funcs: bool,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut funcs = default_funcs;
     let mut pattern_mode = false;
+    let mut unset_nameref = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'f' => funcs = true,
             b'v' => funcs = false,
             b'm' => pattern_mode = true,
+            b'n' if state.policy.dialect == DialectId::Bash => unset_nameref = true,
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
@@ -132,7 +135,7 @@ fn run_unset<W: OsWorld>(
             continue;
         }
 
-        // Handle associative array element removal: `unset 'map[key]'`.
+        // Handle array / associative-array element removal: `unset 'a[1]'` / `unset 'map[key]'`.
         if let Some(lb) = raw.iter().position(|&b| b == b'[')
             && raw.ends_with(b"]")
             && is_valid_ident(&raw[..lb])
@@ -140,21 +143,9 @@ fn run_unset<W: OsWorld>(
             let var_name = &raw[..lb];
             let key = &raw[lb + 1..raw.len() - 1];
             if let Some(sym) = state.interner.lookup(var_name)
-                && let Some(mut val) = state
-                    .scopes
-                    .get(sym, state.policy.scope_mode)
-                    .and_then(|s| s.value.clone())
-                && let Value::AssocArray(ref mut map) = val
+                && !unset_array_element(sym, key, state, world, host)?
             {
-                map.remove(key);
-                let policy = state.policy.clone();
-                if let Err(err) = state
-                    .scopes
-                    .set_var(sym, val, AssignScope::Default, &policy)
-                {
-                    report_unset_err(state, world, "unset", &err);
-                    status = ExitStatus::FAILURE;
-                }
+                status = ExitStatus::FAILURE;
             }
             continue;
         }
@@ -219,7 +210,34 @@ fn run_unset<W: OsWorld>(
         }
 
         if let Some(sym) = state.interner.lookup(raw) {
-            if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
+            if unset_nameref {
+                if let Err(err) = state
+                    .scopes
+                    .unset_nameref_self(sym, state.policy.scope_mode)
+                {
+                    report_unset_err(state, world, cmd_name, &err);
+                    status = ExitStatus::FAILURE;
+                }
+                continue;
+            }
+            if let Ok(Some((target_sym, sub))) = state
+                .scopes
+                .resolve_nameref_subscript(sym, state.policy.scope_mode)
+            {
+                if !unset_array_element(target_sym, sub.as_bytes(), state, world, host)? {
+                    status = ExitStatus::FAILURE;
+                }
+                continue;
+            }
+            let unset_res = if state.policy.dialect == DialectId::Bash {
+                let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
+                state
+                    .scopes
+                    .unset_var_bash(sym, state.policy.scope_mode, reveal_outer)
+            } else {
+                state.scopes.unset_var(sym, state.policy.scope_mode)
+            };
+            if let Err(err) = unset_res {
                 report_unset_err(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
@@ -239,14 +257,67 @@ fn run_unset<W: OsWorld>(
     Ok(status)
 }
 
+fn unset_array_element<W: OsWorld>(
+    sym: Symbol,
+    key: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<bool, VmError> {
+    if state.policy.dialect == DialectId::Bash && matches!(key, b"@" | b"*") {
+        let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
+        if let Err(err) = state
+            .scopes
+            .unset_var_bash(sym, state.policy.scope_mode, reveal_outer)
+        {
+            report_unset_err(state, world, "unset", &err);
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    let Some(mut val) = state
+        .scopes
+        .get(sym, state.policy.scope_mode)
+        .and_then(|s| s.value.clone())
+    else {
+        return Ok(true);
+    };
+    let changed = match &mut val {
+        Value::AssocArray(map) => {
+            map.remove(key);
+            true
+        }
+        Value::SparseArray(_) | Value::DenseArray(_) => {
+            if let Some(idx) = crate::util::eval_arith_int_arg(key, state, world, host)? {
+                val.unset_indexed(idx, state.policy.array_base);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if changed {
+        let policy = state.policy.clone();
+        if let Err(err) = state
+            .scopes
+            .set_var(sym, val, AssignScope::Default, &policy)
+        {
+            report_unset_err(state, world, "unset", &err);
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `unfunction name ...` (Zsh alias for `unhash -f`)
 pub(crate) fn builtin_unfunction<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_unset("unfunction", args, true, state, world)
+    run_unset("unfunction", args, true, state, world, host)
 }
 
 /// `shift [-p] [n] [array_name ...]`

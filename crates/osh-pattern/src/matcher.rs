@@ -3,6 +3,7 @@
 mod approx;
 mod engine;
 mod repeat;
+mod replace;
 
 use osh_core::SmallBytes;
 use osh_hir::ReplaceMode;

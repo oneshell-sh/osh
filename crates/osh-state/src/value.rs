@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bitflags::bitflags;
 use osh_core::{ArrayBase, SmallBytes};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -55,13 +57,15 @@ bitflags! {
 /// Runtime value stored in a shell variable slot.
 ///
 /// Supports Zsh binary-safe scalars (`SmallBytes`), unboxed integers and floats,
-/// dense arrays (Zsh/Fish/Bash), and associative arrays (`typeset -A` / `declare -A`).
+/// dense arrays (Zsh/Fish), sparse indexed arrays (Bash), and associative arrays
+/// (`typeset -A` / `declare -A`).
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
     Scalar(SmallBytes),
     Integer(i64),
     Float(f64),
     DenseArray(Vec<SmallBytes>),
+    SparseArray(Box<BTreeMap<usize, SmallBytes>>),
     AssocArray(Box<FxHashMap<SmallBytes, SmallBytes>>),
 }
 
@@ -75,11 +79,21 @@ impl Default for Value {
 }
 
 impl Value {
-    /// Returns `true` for indexed or associative array variants.
+    /// Returns `true` for indexed (dense or sparse) or associative array variants.
     #[inline]
     #[must_use]
     pub const fn is_array(&self) -> bool {
-        matches!(self, Self::DenseArray(_) | Self::AssocArray(_))
+        matches!(
+            self,
+            Self::DenseArray(_) | Self::SparseArray(_) | Self::AssocArray(_)
+        )
+    }
+
+    /// Returns `true` for dense or sparse indexed array variants.
+    #[inline]
+    #[must_use]
+    pub const fn is_indexed_array(&self) -> bool {
+        matches!(self, Self::DenseArray(_) | Self::SparseArray(_))
     }
 
     /// Converts this value into a single scalar byte string, joining array elements
@@ -93,6 +107,7 @@ impl Value {
             Self::Integer(n) => SmallBytes::from(n.to_string()),
             Self::Float(f) => SmallBytes::from(format!("{f}")),
             Self::DenseArray(elems) => join_small_bytes(elems.iter(), ifs_sep),
+            Self::SparseArray(map) => join_small_bytes(map.values(), ifs_sep),
             Self::AssocArray(map) => {
                 let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
                 pairs.sort_unstable_by_key(|(a, _)| *a);
@@ -111,6 +126,7 @@ impl Value {
             Self::Float(f) => *f as i64,
             Self::Scalar(s) => parse_shell_int(s.as_bytes()),
             Self::DenseArray(v) => v.first().map_or(0, |b| parse_shell_int(b.as_bytes())),
+            Self::SparseArray(m) => m.get(&0).map_or(0, |b| parse_shell_int(b.as_bytes())),
             Self::AssocArray(_) => 0,
         }
     }
@@ -125,6 +141,7 @@ impl Value {
             Self::Integer(n) => *n as f64,
             Self::Scalar(s) => parse_shell_float(s.as_bytes()),
             Self::DenseArray(v) => v.first().map_or(0.0, |b| parse_shell_float(b.as_bytes())),
+            Self::SparseArray(m) => m.get(&0).map_or(0.0, |b| parse_shell_float(b.as_bytes())),
             Self::AssocArray(_) => 0.0,
         }
     }
@@ -139,20 +156,26 @@ impl Value {
         match self {
             Self::Scalar(_) | Self::Integer(_) | Self::Float(_) => 1,
             Self::DenseArray(v) => v.len(),
+            Self::SparseArray(m) => m.len(),
             Self::AssocArray(m) => m.len(),
         }
     }
 
     /// Reads an element by signed index according to `base` (Zsh 1-based or Bash 0-based).
     ///
-    /// Negative indices count backward from the end (`-1` is the last element) under both
-    /// bases. Under [`ArrayBase::OneBased`], index `0` is out of bounds and returns `None`.
+    /// Negative indices count backward from the end (`-1` is the last element; for sparse
+    /// arrays, relative to `max_key + 1`). Under [`ArrayBase::OneBased`], index `0` is out
+    /// of bounds and returns `None`.
     #[must_use]
     pub fn get_indexed(&self, idx: i64, base: ArrayBase) -> Option<SmallBytes> {
         match self {
             Self::DenseArray(v) => {
                 let pos = resolve_dense_read_index(idx, v.len(), base)?;
                 v.get(pos).cloned()
+            }
+            Self::SparseArray(m) => {
+                let key = resolve_sparse_index(idx, m, base)?;
+                m.get(&key).cloned()
             }
             Self::Scalar(s) => {
                 let pos = resolve_dense_read_index(idx, s.len(), base)?;
@@ -179,9 +202,9 @@ impl Value {
     /// Writes `val` at signed index `idx` according to `base`.
     ///
     /// Positive out-of-range indices on a [`Self::DenseArray`] grow the array with empty
-    /// elements. Invalid subscripts (`0` under [`ArrayBase::OneBased`], or negative indices
-    /// underflowing past index `0`) leave the value unchanged. Scalars promote to a
-    /// [`Self::DenseArray`] before writing.
+    /// elements; on a [`Self::SparseArray`] they insert directly at the target key. Invalid
+    /// subscripts (`0` under [`ArrayBase::OneBased`], or negative indices underflowing past
+    /// index `0`) leave the value unchanged. Scalars promote to an indexed array before writing.
     pub fn set_indexed(&mut self, idx: i64, base: ArrayBase, val: SmallBytes) {
         match self {
             Self::DenseArray(v) => {
@@ -193,20 +216,58 @@ impl Value {
                 }
                 v[pos] = val;
             }
+            Self::SparseArray(m) => {
+                let Some(key) = resolve_sparse_index(idx, m, base) else {
+                    return;
+                };
+                m.insert(key, val);
+            }
             Self::AssocArray(m) => {
                 m.insert(SmallBytes::from(idx.to_string()), val);
             }
             Self::Scalar(_) | Self::Integer(_) | Self::Float(_) => {
                 let existing = self.to_scalar_bytes(b' ');
-                let mut arr = vec![existing];
-                if let Some(pos) = resolve_dense_write_index(idx, arr.len(), base) {
-                    if pos >= arr.len() {
-                        arr.resize(pos + 1, SmallBytes::empty());
+                if base == ArrayBase::ZeroBased {
+                    let mut m = BTreeMap::new();
+                    m.insert(0, existing);
+                    if let Some(key) = resolve_sparse_index(idx, &m, base) {
+                        m.insert(key, val);
+                        *self = Self::SparseArray(Box::new(m));
                     }
-                    arr[pos] = val;
-                    *self = Self::DenseArray(arr);
+                } else {
+                    let mut arr = vec![existing];
+                    if let Some(pos) = resolve_dense_write_index(idx, arr.len(), base) {
+                        if pos >= arr.len() {
+                            arr.resize(pos + 1, SmallBytes::empty());
+                        }
+                        arr[pos] = val;
+                        *self = Self::DenseArray(arr);
+                    }
                 }
             }
+        }
+    }
+
+    /// Removes the element at signed index `idx` from a sparse (or dense, promoted to sparse)
+    /// indexed array. Returns `true` if an element existed and was removed.
+    pub fn unset_indexed(&mut self, idx: i64, base: ArrayBase) -> bool {
+        match self {
+            Self::SparseArray(m) => {
+                let Some(key) = resolve_sparse_index(idx, m, base) else {
+                    return false;
+                };
+                m.remove(&key).is_some()
+            }
+            Self::DenseArray(v) => {
+                let mut m: BTreeMap<usize, SmallBytes> =
+                    std::mem::take(v).into_iter().enumerate().collect();
+                let removed = resolve_sparse_index(idx, &m, base)
+                    .and_then(|key| m.remove(&key))
+                    .is_some();
+                *self = Self::SparseArray(Box::new(m));
+                removed
+            }
+            _ => false,
         }
     }
 
@@ -223,13 +284,15 @@ impl Value {
 
     /// Expands this value into a flat list of element byte strings.
     ///
-    /// Associative array values are emitted in sorted key order for determinism.
+    /// Sparse array values are emitted in ascending key order; associative array values are
+    /// emitted in sorted key order for determinism.
     #[must_use]
     pub fn as_slice_elements(&self) -> Vec<SmallBytes> {
         match self {
             Self::Scalar(s) => vec![s.clone()],
             Self::Integer(_) | Self::Float(_) => vec![self.to_scalar_bytes(b' ')],
             Self::DenseArray(v) => v.clone(),
+            Self::SparseArray(m) => m.values().cloned().collect(),
             Self::AssocArray(m) => {
                 let mut pairs: Vec<(&SmallBytes, &SmallBytes)> = m.iter().collect();
                 pairs.sort_unstable_by_key(|(a, _)| *a);
@@ -242,6 +305,10 @@ impl Value {
     pub fn apply_unique(&mut self) {
         match self {
             Self::DenseArray(v) => dedup_small_bytes_in_place(v),
+            Self::SparseArray(m) => {
+                let mut seen = FxHashSet::with_capacity_and_hasher(m.len(), Default::default());
+                m.retain(|_, v| seen.insert(v.clone()));
+            }
             Self::Scalar(_) | Self::Integer(_) | Self::Float(_) | Self::AssocArray(_) => {}
         }
     }
@@ -261,6 +328,9 @@ impl Value {
             Self::Integer(n) => Self::Integer(*n),
             Self::Float(f) => Self::Float(*f),
             Self::DenseArray(v) => Self::DenseArray(v.iter().map(transform).collect()),
+            Self::SparseArray(m) => Self::SparseArray(Box::new(
+                m.iter().map(|(&k, v)| (k, transform(v))).collect(),
+            )),
             Self::AssocArray(m) => Self::AssocArray(Box::new(
                 m.iter().map(|(k, v)| (k.clone(), transform(v))).collect(),
             )),
@@ -273,6 +343,11 @@ impl Value {
         match self {
             Self::Scalar(s) => Self::Scalar(strip_nul_bytes(s)),
             Self::DenseArray(v) => Self::DenseArray(v.into_iter().map(strip_nul_bytes).collect()),
+            Self::SparseArray(m) => Self::SparseArray(Box::new(
+                (*m).into_iter()
+                    .map(|(k, v)| (k, strip_nul_bytes(v)))
+                    .collect(),
+            )),
             Self::AssocArray(m) => Self::AssocArray(Box::new(
                 (*m).into_iter()
                     .map(|(k, v)| (strip_nul_bytes(k), strip_nul_bytes(v)))
@@ -336,6 +411,31 @@ pub(crate) fn split_small_bytes(bytes: &[u8], sep: u8) -> Vec<SmallBytes> {
         .split(|&b| b == sep)
         .map(SmallBytes::from_slice)
         .collect()
+}
+
+/// Resolves a signed index against a sparse indexed array's `max_key + 1` bound.
+#[must_use]
+pub fn resolve_sparse_index(
+    idx: i64,
+    map: &BTreeMap<usize, SmallBytes>,
+    base: ArrayBase,
+) -> Option<usize> {
+    if idx < 0 {
+        let max_plus_1 = map.keys().next_back().map_or(0, |&k| k + 1);
+        let dist = usize::try_from(idx.unsigned_abs()).ok()?;
+        max_plus_1.checked_sub(dist)
+    } else {
+        match base {
+            ArrayBase::ZeroBased => usize::try_from(idx).ok(),
+            ArrayBase::OneBased => {
+                if idx == 0 {
+                    None
+                } else {
+                    usize::try_from(idx - 1).ok()
+                }
+            }
+        }
+    }
 }
 
 fn resolve_dense_read_index(idx: i64, len: usize, base: ArrayBase) -> Option<usize> {

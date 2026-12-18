@@ -557,7 +557,7 @@ impl ScopeStack {
         self.frames.len().saturating_sub(1)
     }
 
-    pub(super) fn is_readonly_in_scope(
+    pub(crate) fn is_readonly_in_scope(
         &self,
         sym: Symbol,
         preferred_frame: usize,
@@ -613,8 +613,10 @@ impl ScopeStack {
 
 fn format_exported_slot(slot: &VarSlot, interner: &Interner) -> Option<NulFreeBytes> {
     let val = slot.value.as_ref()?;
-    if matches!(val, Value::DenseArray(_) | Value::AssocArray(_))
-        && !slot.flags.contains(VarFlags::PATH_SPLIT)
+    if matches!(
+        val,
+        Value::DenseArray(_) | Value::SparseArray(_) | Value::AssocArray(_)
+    ) && !slot.flags.contains(VarFlags::PATH_SPLIT)
     {
         return None;
     }

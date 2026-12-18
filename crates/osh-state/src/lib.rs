@@ -49,6 +49,7 @@ mod jobs;
 pub mod module_features;
 pub mod private_fd;
 pub mod scope;
+mod scope_nameref;
 mod scope_ops;
 pub mod shell_state;
 mod special_vars;
@@ -80,7 +81,7 @@ pub use tables::{
     JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
     ZshHookKind, ZshHookTable,
 };
-pub use value::{Value, VarFlags, strip_nul_bytes};
+pub use value::{Value, VarFlags, resolve_sparse_index, strip_nul_bytes};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeyBinding, KeymapTable,

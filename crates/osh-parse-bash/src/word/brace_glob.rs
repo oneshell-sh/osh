@@ -11,8 +11,11 @@ use crate::scan::{
 
 use super::{WordCtx, parse_word_expr};
 
-pub(super) fn try_parse_tilde(raw: &[u8]) -> Option<(TildePrefix, usize)> {
-    let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
+pub(super) fn try_parse_tilde(raw: &[u8], stop_at_colon: bool) -> Option<(TildePrefix, usize)> {
+    let end = raw
+        .iter()
+        .position(|&b| b == b'/' || (stop_at_colon && b == b':'))
+        .unwrap_or(raw.len());
     let name = &raw[1..end];
     if name.is_empty() {
         return Some((TildePrefix::Home, 1));

@@ -73,6 +73,45 @@ pub(crate) fn run_printf<W: OsWorld>(
     }
 
     if let Some(var_name) = target_var {
+        let mut combined = Vec::new();
+        for p in &pass_outputs {
+            combined.extend_from_slice(p);
+        }
+        if let Some(lb) = var_name.iter().position(|&b| b == b'[')
+            && var_name.ends_with(b"]")
+            && is_valid_ident(&var_name[..lb])
+        {
+            let base = &var_name[..lb];
+            let sub = &var_name[lb + 1..var_name.len() - 1];
+            let sym = state.intern(base);
+            let policy = state.policy.clone();
+            let existing = state
+                .scopes
+                .get(sym, state.policy.scope_mode)
+                .map(|s| (s.value.clone(), s.flags));
+            let is_assoc = existing.as_ref().is_some_and(|(v, f)| {
+                matches!(v, Some(Value::AssocArray(_))) || f.contains(osh_state::VarFlags::ASSOC)
+            });
+            let mut container = existing.and_then(|(v, _)| v).unwrap_or_else(|| {
+                if is_assoc {
+                    Value::AssocArray(Box::default())
+                } else if state.policy.dialect == osh_core::DialectId::Bash {
+                    Value::SparseArray(Box::default())
+                } else {
+                    Value::DenseArray(Vec::new())
+                }
+            });
+            if is_assoc {
+                container.set_assoc(SmallBytes::from_slice(sub), SmallBytes::from(combined));
+            } else {
+                let (idx, _) = eval_int_arg(sub, state);
+                container.set_indexed(idx, state.policy.array_base, SmallBytes::from(combined));
+            }
+            state
+                .scopes
+                .set_var(sym, container, AssignScope::Default, &policy)?;
+            return Ok(status);
+        }
         if !is_valid_ident(var_name) {
             write_builtin_stderr(state, world, "printf", "invalid variable name");
             return Ok(ExitStatus::FAILURE);
@@ -87,10 +126,6 @@ pub(crate) fn run_printf<W: OsWorld>(
         let val = if pass_outputs.len() > 1 && existing_is_array {
             Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect())
         } else {
-            let mut combined = Vec::new();
-            for p in pass_outputs {
-                combined.extend_from_slice(&p);
-            }
             Value::Scalar(SmallBytes::from(combined))
         };
         state
@@ -337,7 +372,8 @@ fn format_arg<W: OsWorld>(
         }
         b'q' => {
             let utf8 = crate::util::is_utf8_locale(state);
-            let quoted = quote_printf_q(raw, utf8);
+            let quote_empty = state.policy.dialect == osh_core::DialectId::Bash;
+            let quoted = quote_printf_q(raw, utf8, quote_empty);
             pad_bytes(&quoted, spec.width, spec.left, b' ', out);
         }
         b'c' => {

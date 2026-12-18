@@ -2,6 +2,7 @@
 //! `integer`, `float`) plus option and emulation re-exports.
 
 mod apply;
+mod bash_format;
 mod emulate;
 pub(crate) mod format;
 mod func_format;
@@ -259,6 +260,27 @@ fn run_typeset<W: OsWorld>(
     }
 
     let rest = fp.rest();
+    let local_dash_filtered: Vec<SmallBytes>;
+    let rest = if cmd_name == "local"
+        && state.policy.dialect == osh_core::DialectId::Bash
+        && rest.iter().any(|a| a.as_bytes() == b"-")
+    {
+        if !state.enable_bash_local_options() {
+            write_builtin_stderr(state, world, cmd_name, "can only be used in a function");
+            return Ok(ExitStatus::FAILURE);
+        }
+        local_dash_filtered = rest
+            .iter()
+            .filter(|a| a.as_bytes() != b"-")
+            .cloned()
+            .collect();
+        if local_dash_filtered.is_empty() {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        local_dash_filtered.as_slice()
+    } else {
+        rest
+    };
     if opts.functions {
         if (opts.func_trace.is_some()
             || opts.func_trace_local.is_some()

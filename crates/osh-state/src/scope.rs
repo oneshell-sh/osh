@@ -111,7 +111,11 @@ impl VarSlot {
 #[derive(Clone, PartialEq, Debug)]
 pub enum ScopeCell {
     Slot(VarSlot),
-    Nameref { target: Symbol, flags: VarFlags },
+    Nameref {
+        target: Symbol,
+        subscript: Option<SmallBytes>,
+        flags: VarFlags,
+    },
     UnsetShadow,
 }
 
@@ -216,7 +220,7 @@ impl ScopeFrame {
         idx
     }
 
-    fn set_non_slot_cell(&mut self, name: Symbol, cell: ScopeCell) -> usize {
+    pub(crate) fn set_non_slot_cell(&mut self, name: Symbol, cell: ScopeCell) -> usize {
         let map = self.ensure_index();
         if let Some(&existing) = map.get(&name) {
             let idx = existing as usize;
@@ -236,7 +240,7 @@ impl ScopeFrame {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-enum LookupHit {
+pub(crate) enum LookupHit {
     Slot { frame: usize, slot: usize },
     UnsetShadow { frame: usize, slot: usize },
     Missing,
@@ -537,10 +541,7 @@ impl ScopeStack {
 
     /// Declares a nameref (`typeset -n` / `declare -n`) in the current frame.
     pub fn declare_nameref(&mut self, name: Symbol, target: Symbol, flags: VarFlags) {
-        let frame_idx = self.local_target_frame_idx();
-        self.frames[frame_idx].set_non_slot_cell(name, ScopeCell::Nameref { target, flags });
-        self.bump_epoch();
-        self.mark_export_change(frame_idx);
+        self.declare_nameref_sub(name, target, None, flags);
     }
 
     /// Unsets `name` in the nearest visible scope, rejecting `readonly` variables.
@@ -700,7 +701,7 @@ impl ScopeStack {
         })
     }
 
-    fn resolve_symbol(
+    pub(crate) fn resolve_symbol(
         &self,
         name: Symbol,
         mode: ScopeLookupMode,
@@ -714,6 +715,11 @@ impl ScopeStack {
                     }
                     ScopeCell::UnsetShadow => {
                         return Ok((current, LookupHit::UnsetShadow { frame, slot }));
+                    }
+                    ScopeCell::Nameref {
+                        subscript: Some(_), ..
+                    } => {
+                        return Ok((current, LookupHit::Missing));
                     }
                     ScopeCell::Nameref { target, .. } => {
                         if hops == MAX_NAMEREF_HOPS {

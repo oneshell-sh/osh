@@ -160,6 +160,8 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
         }
     };
 
+    let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
+    let mut out = Vec::new();
     if let PrintVarMode::ExplicitPrintP { .. } = mode
         && let Some(names) = filter_names
     {
@@ -167,15 +169,30 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             if matches!(want, b"zsh_eval_context" | b"ZSH_EVAL_CONTEXT") {
                 continue;
             }
+            if is_bash
+                && let Some(sym) = state.interner.lookup(want)
+                && let Some((target, sub, flags)) = state
+                    .scopes
+                    .lookup_nameref_direct(sym, state.policy.scope_mode)
+            {
+                super::bash_format::format_bash_declare_p_nameref(
+                    state, want, target, sub, flags, &mut out,
+                );
+                continue;
+            }
             if let Some(sym) = state.interner.lookup(want)
                 && let Some(Some(slot)) = visible.get(&sym)
             {
-                entries.push((want, slot));
+                if is_bash {
+                    super::bash_format::format_bash_declare_p_slot(want, slot, &mut out);
+                } else {
+                    entries.push((want, slot));
+                }
             } else {
                 write_builtin_stderr(
                     state,
                     world,
-                    "typeset",
+                    if is_bash { "declare" } else { "typeset" },
                     &format!("no such variable: {}", String::from_utf8_lossy(want)),
                 );
                 status = ExitStatus::FAILURE;
@@ -252,7 +269,6 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
         entries.sort_unstable_by_key(|(name, _)| *name);
     }
 
-    let mut out = Vec::new();
     for (name, slot) in entries {
         match mode {
             PrintVarMode::PatternAssign => format_var_assign_only(state, name, slot, &mut out),
@@ -265,7 +281,11 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             }
             PrintVarMode::PatternPrintP { one_per_line }
             | PrintVarMode::ExplicitPrintP { one_per_line } => {
-                format_typeset_p_line(state, name, slot, in_fn, one_per_line, false, &mut out);
+                if is_bash {
+                    super::bash_format::format_bash_declare_p_slot(name, slot, &mut out);
+                } else {
+                    format_typeset_p_line(state, name, slot, in_fn, one_per_line, false, &mut out);
+                }
             }
             PrintVarMode::ExportReadonlyP {
                 posix,
@@ -321,7 +341,7 @@ fn format_export_readonly_p(
     out: &mut Vec<u8>,
 ) {
     let is_arr = match slot.value {
-        Some(Value::DenseArray(_)) => true,
+        Some(Value::DenseArray(_) | Value::SparseArray(_)) => true,
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ARRAY),
     };
@@ -386,6 +406,24 @@ pub(super) fn format_var_value_rhs(
             };
             out.extend_from_slice(open);
             for elem in elems {
+                out.extend_from_slice(pre);
+                out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
+                out.push(sep);
+            }
+            out.push(b')');
+        }
+        Value::SparseArray(map) => {
+            if map.is_empty() {
+                out.extend_from_slice(b"()");
+                return;
+            }
+            let (open, pre, sep): (&[u8], &[u8], u8) = if one_per_line {
+                (b"(\n", b"  ", b'\n')
+            } else {
+                (b"( ", b"", b' ')
+            };
+            out.extend_from_slice(open);
+            for elem in map.values() {
                 out.extend_from_slice(pre);
                 out.extend_from_slice(&quote_zsh_minimal(elem.as_bytes()));
                 out.push(sep);
@@ -460,8 +498,10 @@ fn format_var_type_words(
         }
     } else if slot.flags.contains(VarFlags::FLOAT) {
         words.push("float".to_owned());
-    } else if matches!(slot.value, Some(Value::DenseArray(_)))
-        || (slot.value.is_none() && slot.flags.contains(VarFlags::ARRAY))
+    } else if matches!(
+        slot.value,
+        Some(Value::DenseArray(_) | Value::SparseArray(_))
+    ) || (slot.value.is_none() && slot.flags.contains(VarFlags::ARRAY))
     {
         words.push("array".to_owned());
     } else if matches!(slot.value, Some(Value::AssocArray(_)))
@@ -537,7 +577,7 @@ fn format_typeset_p_line(
 ) {
     let mut flag_str = String::new();
     let is_arr = match slot.value {
-        Some(Value::DenseArray(_)) => true,
+        Some(Value::DenseArray(_) | Value::SparseArray(_)) => true,
         Some(_) => false,
         None => slot.flags.contains(VarFlags::ARRAY),
     };

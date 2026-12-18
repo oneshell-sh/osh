@@ -11,8 +11,8 @@ use crate::error::VmError;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::array_init::{
-    apply_assoc_delta, apply_indexed_delta, eval_assoc_array_delta, eval_indexed_array_delta,
-    promote_existing_to_dense,
+    apply_assoc_delta, apply_indexed_delta, apply_sparse_delta, eval_assoc_array_delta,
+    eval_indexed_array_delta, promote_existing_to_dense, promote_existing_to_sparse,
 };
 use crate::vm::assign::slice::concat_bytes;
 use crate::vm::assign::special::{
@@ -154,6 +154,63 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?);
+    let use_sparse = ctx.state.policy.dialect == osh_core::DialectId::Bash
+        || matches!(
+            ctx.state
+                .scopes
+                .try_get(sym, ctx.state.policy.scope_mode)?
+                .and_then(|s| s.value.as_ref()),
+            Some(Value::SparseArray(_))
+        );
+    if use_sparse {
+        if uid_name.is_none() {
+            prepare_in_place_append(ctx, sym, scope, env_prefix, "array", tied_name);
+            let mut sparse_err: Option<String> = None;
+            let outcome =
+                ctx.state
+                    .scopes
+                    .mutate_var_in_place(sym, scope, &ctx.state.policy, |val| {
+                        let Value::SparseArray(map) = val else {
+                            return false;
+                        };
+                        if let Some(d) = delta.take()
+                            && let Err(e) = apply_sparse_delta(map, d, strip_nuls)
+                        {
+                            sparse_err = Some(e);
+                        }
+                        true
+                    })?;
+            if let Some(e) = sparse_err {
+                return Err(VmError::Runtime(e));
+            }
+            if outcome == InPlaceOutcome::Mutated {
+                sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
+                return Ok(AssignOutcome::Ok);
+            }
+        }
+        let (mut map, demoted) = {
+            let existing = ctx
+                .state
+                .scopes
+                .try_get(sym, ctx.state.policy.scope_mode)?
+                .and_then(|s| s.value.as_ref());
+            promote_existing_to_sparse(existing)
+        };
+        if let Some(d) = delta {
+            apply_sparse_delta(&mut map, d, false).map_err(VmError::Runtime)?;
+        }
+        return commit_array_append_fallback(
+            ctx,
+            sym,
+            Value::SparseArray(Box::new(map)),
+            scope,
+            env_prefix,
+            uid_name,
+            path_kind,
+            demoted,
+        );
+    }
+
     let base = ctx.state.policy.array_base;
     if uid_name.is_none() {
         prepare_in_place_append(ctx, sym, scope, env_prefix, "array", tied_name);
@@ -217,7 +274,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(false);
         };
         match (existing, &*rhs) {
-            (Value::DenseArray(_), _) => "array",
+            (Value::DenseArray(_) | Value::SparseArray(_), _) => "array",
             (Value::Scalar(_), Value::Scalar(_)) => "scalar",
             (Value::AssocArray(_), Value::AssocArray(_)) => "association",
             (Value::AssocArray(_), _) => "scalar",
@@ -244,6 +301,16 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                         let s = if strip_nuls { strip_nul_bytes(s) } else { s };
                         append_scalar_to_dense(a, s, ksh_arrays);
                     }
+                }
+                true
+            }
+            Value::SparseArray(map) => {
+                let s = std::mem::take(rhs).to_scalar_bytes(b' ');
+                let s = if strip_nuls { strip_nul_bytes(s) } else { s };
+                if let Some(existing) = map.get_mut(&0) {
+                    *existing = concat_bytes(existing.as_bytes(), s.as_bytes());
+                } else {
+                    map.insert(0, s);
                 }
                 true
             }
@@ -312,6 +379,16 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut out = a.clone();
             append_scalar_to_dense(&mut out, other.to_scalar_bytes(b' '), ksh_arrays);
             Ok((Value::DenseArray(out), false))
+        }
+        (Value::SparseArray(a), other) => {
+            let mut out = (**a).clone();
+            let s = other.to_scalar_bytes(b' ');
+            if let Some(existing) = out.get_mut(&0) {
+                *existing = concat_bytes(existing.as_bytes(), s.as_bytes());
+            } else {
+                out.insert(0, s);
+            }
+            Ok((Value::SparseArray(Box::new(out)), false))
         }
         (Value::AssocArray(a), Value::AssocArray(b)) => {
             let mut out = (**a).clone();

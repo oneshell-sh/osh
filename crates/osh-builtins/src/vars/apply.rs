@@ -166,7 +166,11 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                     String::from_utf8_lossy(key)
                 )));
             };
-            let mut arr = Value::DenseArray(Vec::new());
+            let mut arr = if state.policy.dialect == osh_core::DialectId::Bash {
+                Value::SparseArray(Box::default())
+            } else {
+                Value::DenseArray(Vec::new())
+            };
             arr.set_indexed(n, base_idx, SmallBytes::from_slice(val));
             arr
         };
@@ -186,7 +190,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             slot.flags.contains(VarFlags::READONLY),
             match slot.value.as_ref() {
                 Some(Value::AssocArray(_)) => 0u8,
-                Some(Value::DenseArray(_)) => 1u8,
+                Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
                 Some(Value::Scalar(_)) => 2u8,
                 None if opts.assoc => 0u8,
                 None => 1u8,
@@ -219,6 +223,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         let cur = slot.value.get_or_insert_with(|| {
             if opts.assoc {
                 Value::AssocArray(Box::default())
+            } else if state.policy.dialect == osh_core::DialectId::Bash {
+                Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
             }
@@ -227,7 +233,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             Value::AssocArray(m) => {
                 m.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
             }
-            Value::DenseArray(_) => {
+            Value::DenseArray(_) | Value::SparseArray(_) => {
                 if let Some(n) = parsed_idx {
                     cur.set_indexed(n, base_idx, SmallBytes::from_slice(val));
                 }
@@ -445,7 +451,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let typeset_to_unset = state.hot_opt(osh_state::HotOptions::TYPESET_TO_UNSET);
+    let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
+    let typeset_to_unset = state.hot_opt(osh_state::HotOptions::TYPESET_TO_UNSET) || is_bash;
     let typeset_silent = state.hot_opt(osh_state::HotOptions::TYPESET_SILENT);
     let mut status = ExitStatus::SUCCESS;
 
@@ -494,8 +501,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
 
         if opts.nameref {
             if let Some(target_b) = val_opt {
-                let target = state.intern(target_b);
-                state.scopes.declare_nameref(sym, target, opts.add_flags);
+                super::bash_format::declare_nameref_arg(state, sym, target_b, opts.add_flags);
             }
             continue;
         }
@@ -531,7 +537,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             s.flags.contains(VarFlags::ASSOC) || matches!(s.value, Some(Value::AssocArray(_)))
         });
         let existing_is_arr = existing_in_target.is_some_and(|s| {
-            s.flags.contains(VarFlags::ARRAY) || matches!(s.value, Some(Value::DenseArray(_)))
+            s.flags.contains(VarFlags::ARRAY)
+                || matches!(s.value, Some(Value::DenseArray(_) | Value::SparseArray(_)))
         });
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
@@ -574,6 +581,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             } else if opts.array || is_local_special_arr {
                 if is_local_special_arr && v.is_empty() {
                     Value::DenseArray(Vec::new())
+                } else if is_bash {
+                    Value::SparseArray(Box::new(std::collections::BTreeMap::from([(
+                        0,
+                        SmallBytes::from_slice(v),
+                    )])))
                 } else {
                     Value::DenseArray(vec![SmallBytes::from_slice(v)])
                 }
@@ -597,23 +609,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             } else {
                 Value::Scalar(SmallBytes::from_slice(v))
             }),
-            None => {
-                if opts.assoc {
-                    if existing_is_assoc || typeset_to_unset {
-                        None
-                    } else {
-                        Some(Value::AssocArray(Box::default()))
-                    }
-                } else if opts.array {
-                    if existing_is_arr || typeset_to_unset {
-                        None
-                    } else {
-                        Some(Value::DenseArray(Vec::new()))
-                    }
-                } else {
-                    None
-                }
+            None if opts.assoc && !existing_is_assoc && !typeset_to_unset => {
+                Some(Value::AssocArray(Box::default()))
             }
+            None if opts.array && !existing_is_arr && !typeset_to_unset => {
+                Some(Value::DenseArray(Vec::new()))
+            }
+            None => None,
         };
 
         if make_local {
