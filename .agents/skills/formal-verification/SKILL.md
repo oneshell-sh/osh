@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `c889f72a0e7a08b3dfb9e342ea61b485d2d81706` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 25: `Arc<AtomicI32>` dirfd anchor relocation across `SavedFdFrame::save_user_fd`, `SavedFdFrame::restore`, `apply_var_alloc_redir`, and `multios` `pipe_fd == target_fd` handling, plus all 9/9 production fork paths and 12 fail-closed upstream harness self-checks).
+- `sync_commit`: `9c3575fc820712636119ce248e1cc5984371eb97` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 26: unified `PrivateFdTable`/`PrivateFdHandle` registry covering both `TempDirAnchor` and `SavedBackup` descriptors + `xtrace_fd`, `install_opened_fd` direct-open `FD_CLOEXEC` clearing, `multios` error propagation, and 8 negative-control-verified regressions).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
