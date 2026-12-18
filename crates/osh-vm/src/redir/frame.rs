@@ -12,7 +12,9 @@ use smallvec::SmallVec;
 
 use crate::error::VmError;
 use crate::redir::{SAVED_FD_MIN, is_ebadf};
-use crate::vm::fd_ops::{ProcSubEntry, close_proc_sub_fd, dup_protected_slot, relocate_private_fd};
+use crate::vm::fd_ops::{
+    ProcSubEntry, close_proc_sub_by_id, dup_protected_slot, relocate_private_fd,
+};
 
 #[derive(Clone, Debug)]
 enum OriginalBinding {
@@ -210,10 +212,10 @@ impl SavedFdFrame {
             state.private_fds.release_target(entry.target);
         }
         let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
-        for &(fd, _, identity) in &proc_subs {
-            close_proc_sub_fd(world, fd, identity);
+        for &(id, _) in &proc_subs {
+            close_proc_sub_by_id(state, world, id);
         }
-        for (_, pid, _) in proc_subs {
+        for (_, pid) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,
@@ -250,13 +252,14 @@ impl SavedFdFrame {
                     let _ = world.close_fd(hi);
                 }
             }
+            state.private_fds.invalidate_proc_sub_fd(entry.target);
             state.private_fds.release_target(entry.target);
         }
         let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();
-        for &(fd, _, identity) in &proc_subs {
-            close_proc_sub_fd(world, fd, identity);
+        for &(id, _) in &proc_subs {
+            close_proc_sub_by_id(state, world, id);
         }
-        for (_, pid, _) in proc_subs {
+        for (_, pid) in proc_subs {
             loop {
                 match world.wait_pid(pid, WaitOpts::default()) {
                     Ok(_) => break,

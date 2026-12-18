@@ -601,7 +601,14 @@ impl OsWorld for MockWorld {
             .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
         match &self.descs[slot.desc_id].desc {
             MockDesc::File { path, .. } | MockDesc::Dir { path } => self.fs.stat_resolved(path),
-            _ => Err(SysError::new(libc::EINVAL, "fstat")),
+            MockDesc::PipeRead { pipe_id } | MockDesc::PipeWrite { pipe_id } => Ok(FileMeta {
+                mode: 0o010_600,
+                dev: 0x5049_5045,
+                ino: (*pipe_id as u64) + 1,
+                nlink: 1,
+                ..FileMeta::default()
+            }),
+            MockDesc::Buffer { .. } => Err(SysError::new(libc::EINVAL, "fstat")),
         }
     }
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {

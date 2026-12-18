@@ -13,6 +13,7 @@ use osh_core::Fd;
 use rustc_hash::FxHashMap;
 
 static NEXT_FD_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROC_SUB_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Classification of a shell-private OS file descriptor (`>= 10`, `O_CLOEXEC`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -26,9 +27,31 @@ pub enum PrivateFdKind {
     /// PTY master descriptor owned by `ShellState::zpty_table`.
     ZptyMaster,
     /// File-lock descriptor owned by `zsystem flock` when no `-f var` hands it to user space.
-    FlockLock { exclusive: bool },
+    ///
+    /// Non-relocatable: closing the original FD drops POSIX `fcntl(F_SETLK)` record locks.
+    FlockLock,
     /// Temporary staged target descriptor owned by `MULTIOS` before helper fork/install.
     MultioStage,
+}
+
+impl PrivateFdKind {
+    /// Returns `true` when this private descriptor can be safely relocated via `dup` + `close`
+    /// without breaking kernel-level semantics.
+    #[inline]
+    #[must_use]
+    pub const fn is_relocatable(self) -> bool {
+        !matches!(self, Self::FlockLock)
+    }
+}
+
+/// Live exposed `/dev/fd/N` process-substitution descriptor tracked across ownership transfers
+/// (`ShellVm::proc_sub_scopes`, `SavedFdFrame`, and helper forks like `coproc`/`zpty`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ActiveProcSub {
+    pub id: u64,
+    pub fd: Fd,
+    pub dev: u64,
+    pub ino: u64,
 }
 
 /// Destination for `XTRACE` output inside redirected builtins (`.`/`source`/`eval`).
@@ -107,12 +130,15 @@ impl PrivateFdHandle {
     }
 }
 
-/// Per-shell registry of every live shell-private file descriptor and active restore-target
-/// reservations.
+/// Per-shell registry of every live shell-private file descriptor, active restore-target
+/// reservations (strong disjoint invariant), pending pre-expansion command target avoidances,
+/// and live exposed `/dev/fd/N` process-substitution descriptors.
 #[derive(Clone, Debug, Default)]
 pub struct PrivateFdTable {
     entries: Vec<(PrivateFdKind, PrivateFdHandle)>,
-    reservations: FxHashMap<Fd, u32>,
+    restore_reservations: FxHashMap<Fd, u32>,
+    pending_targets: FxHashMap<Fd, u32>,
+    active_proc_subs: Vec<ActiveProcSub>,
 }
 
 impl PrivateFdTable {
@@ -127,6 +153,11 @@ impl PrivateFdTable {
         debug_assert!(
             !self.contains_fd(fd),
             "duplicate PrivateFdTable registration for FD {}",
+            fd.as_raw()
+        );
+        debug_assert!(
+            !self.is_restore_reserved(fd),
+            "attempted to register private FD {} into an active restore reservation",
             fd.as_raw()
         );
         let handle = PrivateFdHandle::alloc(fd);
@@ -170,28 +201,95 @@ impl PrivateFdTable {
         self.find_entry_by_fd(target).map(|(_, h)| h)
     }
 
-    /// Reserves `target` as an outstanding `SavedFdFrame` restoration slot so no private
-    /// allocation or relocation can occupy `target` until released.
+    /// Reserves `target` as an active `SavedFdFrame` restoration slot (strong invariant:
+    /// `target` must already be free of any live private FD before reserving).
     pub fn reserve_target(&mut self, target: Fd) {
-        *self.reservations.entry(target).or_insert(0) += 1;
+        debug_assert!(
+            !self.contains_fd(target),
+            "restore reservation target FD {} is still occupied by a live private FD",
+            target.as_raw()
+        );
+        *self.restore_reservations.entry(target).or_insert(0) += 1;
     }
 
-    /// Releases one reservation on `target` when its owning `SavedFdFrame` finishes.
+    /// Releases one active `SavedFdFrame` restoration reservation on `target`.
     pub fn release_target(&mut self, target: Fd) {
-        if let Some(count) = self.reservations.get_mut(&target) {
+        if let Some(count) = self.restore_reservations.get_mut(&target) {
             if *count <= 1 {
-                self.reservations.remove(&target);
+                self.restore_reservations.remove(&target);
             } else {
                 *count -= 1;
             }
         }
     }
 
-    /// Returns `true` if `fd` is currently reserved as an outstanding restoration target.
+    /// Marks `target` as a pending pre-expansion command redirection target so new allocations
+    /// (`<(...)`, `MULTIOS`, private FDs) avoid `target` while allowing an already-live outer
+    /// private FD to remain there until `SavedFdFrame::save_fd` atomically relocates it.
+    pub fn reserve_pending_target(&mut self, target: Fd) {
+        *self.pending_targets.entry(target).or_insert(0) += 1;
+    }
+
+    /// Releases one pending pre-expansion command target mark on `target`.
+    pub fn release_pending_target(&mut self, target: Fd) {
+        if let Some(count) = self.pending_targets.get_mut(&target) {
+            if *count <= 1 {
+                self.pending_targets.remove(&target);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Returns `true` if `fd` is an active `SavedFdFrame` restore-target reservation.
+    #[inline]
+    #[must_use]
+    pub fn is_restore_reserved(&self, fd: Fd) -> bool {
+        self.restore_reservations.get(&fd).is_some_and(|&c| c > 0)
+    }
+
+    /// Returns `true` if `fd` is marked as a pending pre-expansion command target.
+    #[inline]
+    #[must_use]
+    pub fn is_pending_target(&self, fd: Fd) -> bool {
+        self.pending_targets.get(&fd).is_some_and(|&c| c > 0)
+    }
+
+    /// Returns `true` if new private/helper allocations must avoid `fd` (either an active
+    /// restore-target reservation or a pending pre-expansion command target).
     #[inline]
     #[must_use]
     pub fn is_reserved(&self, fd: Fd) -> bool {
-        self.reservations.get(&fd).is_some_and(|&c| c > 0)
+        self.is_restore_reserved(fd) || self.is_pending_target(fd)
+    }
+
+    /// Registers a live exposed `/dev/fd/N` process-substitution descriptor with its verified
+    /// `(dev, ino)` identity and returns its monotonic ownership ID.
+    #[must_use]
+    pub fn register_proc_sub(&mut self, fd: Fd, dev: u64, ino: u64) -> u64 {
+        let id = NEXT_PROC_SUB_ID.fetch_add(1, Ordering::Relaxed);
+        self.active_proc_subs
+            .push(ActiveProcSub { id, fd, dev, ino });
+        id
+    }
+
+    /// Removes and returns the live process-substitution entry for `id`, or `None` if ownership
+    /// was already released or invalidated by a permanent user redirection.
+    pub fn take_proc_sub(&mut self, id: u64) -> Option<ActiveProcSub> {
+        let pos = self.active_proc_subs.iter().position(|e| e.id == id)?;
+        Some(self.active_proc_subs.swap_remove(pos))
+    }
+
+    /// Invalidates any live process-substitution ownership record on `fd` when a permanent user
+    /// redirection replaces or closes `fd`.
+    pub fn invalidate_proc_sub_fd(&mut self, fd: Fd) {
+        self.active_proc_subs.retain(|e| e.fd != fd);
+    }
+
+    /// Drains every live process-substitution descriptor (used by helper forks such as `coproc`,
+    /// `zpty`, heredoc feeders, and nested process substitutions).
+    pub fn drain_proc_subs(&mut self) -> Vec<ActiveProcSub> {
+        std::mem::take(&mut self.active_proc_subs)
     }
 
     /// Returns the number of live registered private descriptors.
@@ -208,11 +306,11 @@ impl PrivateFdTable {
         self.entries.is_empty()
     }
 
-    /// Returns the number of distinct reserved restore target slots.
+    /// Returns the number of distinct active restore-target reservations.
     #[inline]
     #[must_use]
     pub fn reservation_count(&self) -> usize {
-        self.reservations.len()
+        self.restore_reservations.len()
     }
 
     /// Removes and returns every registered handle whose kind satisfies `pred`.
@@ -237,8 +335,9 @@ impl PrivateFdTable {
         self.drain_matching(|k| k == kind)
     }
 
-    /// Clears active restore-target reservations (called after physical `fork_subshell`).
+    /// Clears active restore-target and pending-target reservations (called after physical fork).
     pub fn clear_reservations(&mut self) {
-        self.reservations.clear();
+        self.restore_reservations.clear();
+        self.pending_targets.clear();
     }
 }

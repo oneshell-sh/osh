@@ -1,19 +1,28 @@
 ---- MODULE FdTableLifecycle ----
 EXTENDS Integers, FiniteSets
 
-\* Bounded model of Wave 28 transactional FD ownership (`PrivateFdTable` in
+\* Bounded model of Wave 28-30 transactional FD ownership (`PrivateFdTable` in
 \* `crates/osh-state/src/private_fd.rs`, `fd_ops.rs` in `crates/osh-vm/src/vm/fd_ops.rs`,
 \* and `SavedFdFrame` in `crates/osh-vm/src/redir/frame.rs`).
 \*
+\* Distinguishes the two reservation phases present in runtime:
+\* - `pendingTargets` (`PrivateFdTable::pending_targets`): pre-expansion explicit redirection
+\*   targets; may coexist with an already-live outer private anchor until `save_fd` relocates it,
+\*   but NEW private/helper allocations must avoid `pendingTargets`.
+\* - `reservedFds` (`PrivateFdTable::restore_reservations`): active `SavedFdFrame` restore
+\*   targets; strictly disjoint from every live private FD, guaranteeing zero-allocation rollback.
+\*
 \* Verifies:
 \* 1. Private FDs (`TempDirAnchor`, `SavedBackup`) are distinct, >= MinPrivate, and FD_CLOEXEC.
-\* 2. Active `SavedFdFrame` target reservations are disjoint from all live private FDs.
-\* 3. `SavedFdFrame::restore` NEVER requires allocating a fresh FD (EMFILE-safe rollback).
-\* 4. `SavedFdFrame::restore` restores the target's exact original `FD_CLOEXEC` flag.
-\* 5. User FD probes (`check_user_fd`) never observe live private FDs as user-visible.
+\* 2. Active `SavedFdFrame` restore targets (`reservedFds`) are strictly disjoint from live privates.
+\* 3. New private allocations/relocations never land in `pendingTargets`.
+\* 4. `SavedFdFrame::restore` NEVER requires allocating a fresh FD (EMFILE-safe rollback).
+\* 5. `SavedFdFrame::restore` restores exact `FD_CLOEXEC`, and `get_cloexec` errors abort cleanly.
+\* 6. User FD probes (`check_user_fd`) never observe live private FDs as user-visible.
 
 CONSTANTS
     AllowPrivateInReserved,
+    AllowPrivateInPending,
     DropOrigCloexecOnRestore,
     SkipPrivateVisibilityGuard,
     IgnoreGetCloexecErr
@@ -24,29 +33,36 @@ VARIABLES
     anchorFd,
     backupFd,
     reservedFds,
+    pendingTargets,
     frameTarget,
     frameOrigOpen,
     frameOrigCloexec,
     restoreNeededAlloc,
+    allocInPending,
     cloexecMismatch,
     userSawPrivate
 
 vars == <<
-    openFds, cloexecFds, anchorFd, backupFd, reservedFds,
+    openFds, cloexecFds, anchorFd, backupFd, reservedFds, pendingTargets,
     frameTarget, frameOrigOpen, frameOrigCloexec,
-    restoreNeededAlloc, cloexecMismatch, userSawPrivate
+    restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate
 >>
 
 Fds == 0..5
 MinPrivate == 3
 Targets == {1, 3, 4}
 
-EligiblePrivate(S, R) ==
-    { f \in Fds : f >= MinPrivate /\ f \notin S /\ (AllowPrivateInReserved \/ f \notin R) }
+EligiblePrivate(S, R, P) ==
+    { f \in Fds :
+        /\ f >= MinPrivate
+        /\ f \notin S
+        /\ (AllowPrivateInReserved \/ f \notin R)
+        /\ (AllowPrivateInPending \/ f \notin P)
+    }
 
-LowestEligible(S, R) ==
-    CHOOSE f \in EligiblePrivate(S, R) :
-        \A g \in EligiblePrivate(S, R) : f <= g
+LowestEligible(S, R, P) ==
+    CHOOSE f \in EligiblePrivate(S, R, P) :
+        \A g \in EligiblePrivate(S, R, P) : f <= g
 
 Init ==
     /\ openFds \in {{0, 1, 2}, {0, 1, 2, 3}}
@@ -54,24 +70,48 @@ Init ==
     /\ anchorFd = -1
     /\ backupFd = -1
     /\ reservedFds = {}
+    /\ pendingTargets = {}
     /\ frameTarget = -1
     /\ frameOrigOpen = FALSE
     /\ frameOrigCloexec = FALSE
     /\ restoreNeededAlloc = FALSE
+    /\ allocInPending = FALSE
     /\ cloexecMismatch = FALSE
     /\ userSawPrivate = FALSE
 
-\* Allocate a shell-private FD (e.g. `TempDirAnchor`, `ZptyMaster`, `FlockLock`) via
-\* `dup_high_unreserved` / `promote_private_fd`.
+\* Pre-expansion command target avoidance (`push_proc_sub_scope_for_redirs`):
+\* permitted even when `t` is currently occupied by an outer live `anchorFd`.
+EnterPendingTarget(t) ==
+    /\ t \in Targets
+    /\ t \notin pendingTargets
+    /\ pendingTargets' = pendingTargets \union {t}
+    /\ UNCHANGED <<
+        openFds, cloexecFds, anchorFd, backupFd, reservedFds,
+        frameTarget, frameOrigOpen, frameOrigCloexec,
+        restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate
+       >>
+
+\* Release pre-expansion command target avoidance (`pop_proc_sub_scope`).
+LeavePendingTarget(t) ==
+    /\ t \in pendingTargets
+    /\ pendingTargets' = pendingTargets \ {t}
+    /\ UNCHANGED <<
+        openFds, cloexecFds, anchorFd, backupFd, reservedFds,
+        frameTarget, frameOrigOpen, frameOrigCloexec,
+        restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate
+       >>
+
+\* Allocate a shell-private FD via `lift_to_protected_slot` / `promote_private_fd`.
 AllocPrivateAnchor ==
     /\ anchorFd = -1
-    /\ EligiblePrivate(openFds, reservedFds) /= {}
-    /\ LET hi == LowestEligible(openFds, reservedFds) IN
+    /\ EligiblePrivate(openFds, reservedFds, pendingTargets) /= {}
+    /\ LET hi == LowestEligible(openFds, reservedFds, pendingTargets) IN
        /\ openFds' = openFds \union {hi}
        /\ cloexecFds' = cloexecFds \union {hi}
        /\ anchorFd' = hi
+       /\ allocInPending' = (allocInPending \/ (hi \in pendingTargets))
     /\ UNCHANGED <<
-        backupFd, reservedFds, frameTarget, frameOrigOpen, frameOrigCloexec,
+        backupFd, reservedFds, pendingTargets, frameTarget, frameOrigOpen, frameOrigCloexec,
         restoreNeededAlloc, cloexecMismatch, userSawPrivate
        >>
 
@@ -82,12 +122,12 @@ ClosePrivateAnchor ==
     /\ cloexecFds' = cloexecFds \ {anchorFd}
     /\ anchorFd' = -1
     /\ UNCHANGED <<
-        backupFd, reservedFds, frameTarget, frameOrigOpen, frameOrigCloexec,
-        restoreNeededAlloc, cloexecMismatch, userSawPrivate
+        backupFd, reservedFds, pendingTargets, frameTarget, frameOrigOpen, frameOrigCloexec,
+        restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate
        >>
 
 \* Enter a `SavedFdFrame` targeting an originally user-OPEN descriptor `t`.
-\* Reserves `t`, duplicates `t` into a private `SavedBackup` slot, and records `orig_cloexec`.
+\* Reserves `t` in `reservedFds`, duplicates `t` into a private `SavedBackup`, records `orig_cloexec`.
 EnterFrameOpen(t) ==
     /\ frameTarget = -1
     /\ t \in Targets
@@ -95,8 +135,8 @@ EnterFrameOpen(t) ==
     /\ t /= anchorFd
     /\ t /= backupFd
     /\ LET nextRes == reservedFds \union {t} IN
-       /\ EligiblePrivate(openFds, nextRes) /= {}
-       /\ LET b == LowestEligible(openFds, nextRes) IN
+       /\ EligiblePrivate(openFds, nextRes, pendingTargets) /= {}
+       /\ LET b == LowestEligible(openFds, nextRes, pendingTargets) IN
           /\ openFds' = openFds \union {b}
           /\ cloexecFds' = (cloexecFds \ {t}) \union {b}
           /\ backupFd' = b
@@ -104,11 +144,11 @@ EnterFrameOpen(t) ==
           /\ frameTarget' = t
           /\ frameOrigOpen' = TRUE
           /\ frameOrigCloexec' = (t \in cloexecFds)
-    /\ UNCHANGED <<anchorFd, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
+          /\ allocInPending' = (allocInPending \/ (b \in pendingTargets))
+    /\ UNCHANGED <<anchorFd, pendingTargets, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
 
 \* `get_cloexec(t)` fails during `SavedFdFrame::save_fd` after allocating backup `b`.
 \* Real code closes `b`, releases `t`'s reservation, and returns `Err` (no state mutated).
-\* Mutant `IgnoreGetCloexecErr` defaults `orig_cloexec` to `FALSE`, corrupting `O_CLOEXEC` FDs.
 EnterFrameOpenGetCloexecErr(t) ==
     /\ frameTarget = -1
     /\ t \in Targets
@@ -116,9 +156,9 @@ EnterFrameOpenGetCloexecErr(t) ==
     /\ t /= anchorFd
     /\ t /= backupFd
     /\ LET nextRes == reservedFds \union {t} IN
-       /\ EligiblePrivate(openFds, nextRes) /= {}
+       /\ EligiblePrivate(openFds, nextRes, pendingTargets) /= {}
        /\ IF IgnoreGetCloexecErr THEN
-              LET b == LowestEligible(openFds, nextRes) IN
+              LET b == LowestEligible(openFds, nextRes, pendingTargets) IN
               /\ openFds' = openFds \union {b}
               /\ cloexecFds' = (cloexecFds \ {t}) \union {b}
               /\ backupFd' = b
@@ -127,12 +167,13 @@ EnterFrameOpenGetCloexecErr(t) ==
               /\ frameOrigOpen' = TRUE
               /\ frameOrigCloexec' = FALSE
               /\ cloexecMismatch' = (t \in cloexecFds)
-              /\ UNCHANGED <<anchorFd, restoreNeededAlloc, userSawPrivate>>
+              /\ allocInPending' = (allocInPending \/ (b \in pendingTargets))
+              /\ UNCHANGED <<anchorFd, pendingTargets, restoreNeededAlloc, userSawPrivate>>
           ELSE
               UNCHANGED vars
 
-\* Enter a `SavedFdFrame` targeting a slot `t` that is user-CLOSED (either truly closed
-\* or occupied by `anchorFd`, which is first relocated away to an unreserved private slot).
+\* Enter a `SavedFdFrame` targeting a user-CLOSED slot `t` (either truly closed or occupied by
+\* `anchorFd`, which may also be in `pendingTargets` and is relocated atomically before reserving `t`).
 EnterFrameClosed(t) ==
     /\ frameTarget = -1
     /\ t \in Targets
@@ -140,8 +181,8 @@ EnterFrameClosed(t) ==
     /\ (t \notin openFds \/ t = anchorFd)
     /\ LET nextRes == reservedFds \union {t} IN
        IF t = anchorFd THEN
-           /\ EligiblePrivate(openFds, nextRes) /= {}
-           /\ LET hi == LowestEligible(openFds, nextRes) IN
+           /\ EligiblePrivate(openFds, nextRes, pendingTargets) /= {}
+           /\ LET hi == LowestEligible(openFds, nextRes, pendingTargets) IN
               /\ openFds' = (openFds \ {t}) \union {hi}
               /\ cloexecFds' = (cloexecFds \ {t}) \union {hi}
               /\ anchorFd' = hi
@@ -149,13 +190,14 @@ EnterFrameClosed(t) ==
               /\ frameTarget' = t
               /\ frameOrigOpen' = FALSE
               /\ frameOrigCloexec' = FALSE
+              /\ allocInPending' = (allocInPending \/ (hi \in pendingTargets))
        ELSE
-           /\ UNCHANGED <<openFds, cloexecFds, anchorFd>>
+           /\ UNCHANGED <<openFds, cloexecFds, anchorFd, allocInPending>>
            /\ reservedFds' = nextRes
            /\ frameTarget' = t
            /\ frameOrigOpen' = FALSE
            /\ frameOrigCloexec' = FALSE
-    /\ UNCHANGED <<backupFd, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
+    /\ UNCHANGED <<backupFd, pendingTargets, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
 
 \* While a frame targeting a user-closed slot is active, install an opened user FD on `frameTarget`.
 UserInstallTargetInFrame ==
@@ -166,8 +208,8 @@ UserInstallTargetInFrame ==
     /\ openFds' = openFds \union {frameTarget}
     /\ cloexecFds' = cloexecFds \ {frameTarget}
     /\ UNCHANGED <<
-        anchorFd, backupFd, reservedFds, frameTarget, frameOrigOpen, frameOrigCloexec,
-        restoreNeededAlloc, cloexecMismatch, userSawPrivate
+        anchorFd, backupFd, reservedFds, pendingTargets, frameTarget, frameOrigOpen,
+        frameOrigCloexec, restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate
        >>
 
 \* Restore the active `SavedFdFrame` via `dup2` + `set_cloexec` + `close` (zero new FD allocations).
@@ -176,9 +218,9 @@ RestoreFrame ==
     /\ IF frameTarget = anchorFd THEN
            /\ restoreNeededAlloc' = TRUE
            /\ UNCHANGED <<
-                openFds, cloexecFds, anchorFd, backupFd, reservedFds,
+                openFds, cloexecFds, anchorFd, backupFd, reservedFds, pendingTargets,
                 frameTarget, frameOrigOpen, frameOrigCloexec,
-                cloexecMismatch, userSawPrivate
+                allocInPending, cloexecMismatch, userSawPrivate
               >>
        ELSE IF frameOrigOpen THEN
            /\ LET nextClo ==
@@ -194,7 +236,7 @@ RestoreFrame ==
               /\ frameTarget' = -1
               /\ frameOrigOpen' = FALSE
               /\ frameOrigCloexec' = FALSE
-              /\ UNCHANGED <<anchorFd, restoreNeededAlloc, userSawPrivate>>
+              /\ UNCHANGED <<anchorFd, pendingTargets, restoreNeededAlloc, allocInPending, userSawPrivate>>
        ELSE
            /\ openFds' = openFds \ {frameTarget}
            /\ cloexecFds' = cloexecFds \ {frameTarget}
@@ -202,7 +244,7 @@ RestoreFrame ==
            /\ frameTarget' = -1
            /\ frameOrigOpen' = FALSE
            /\ frameOrigCloexec' = FALSE
-           /\ UNCHANGED <<anchorFd, backupFd, restoreNeededAlloc, cloexecMismatch, userSawPrivate>>
+           /\ UNCHANGED <<anchorFd, pendingTargets, backupFd, restoreNeededAlloc, allocInPending, cloexecMismatch, userSawPrivate>>
 
 \* User probes an arbitrary FD (`check_user_fd`, `exec {fd}>&-`, `[[ -t fd ]]`, `print -u fd`).
 UserProbeFd(f) ==
@@ -212,12 +254,14 @@ UserProbeFd(f) ==
        ELSE
            UNCHANGED userSawPrivate
     /\ UNCHANGED <<
-        openFds, cloexecFds, anchorFd, backupFd, reservedFds,
+        openFds, cloexecFds, anchorFd, backupFd, reservedFds, pendingTargets,
         frameTarget, frameOrigOpen, frameOrigCloexec,
-        restoreNeededAlloc, cloexecMismatch
+        restoreNeededAlloc, allocInPending, cloexecMismatch
        >>
 
 Next ==
+    \/ \E t \in Targets : EnterPendingTarget(t)
+    \/ \E t \in Targets : LeavePendingTarget(t)
     \/ AllocPrivateAnchor
     \/ ClosePrivateAnchor
     \/ \E t \in Targets : EnterFrameOpen(t)
@@ -235,10 +279,12 @@ TypeOK ==
     /\ anchorFd \in Fds \union {-1}
     /\ backupFd \in Fds \union {-1}
     /\ reservedFds \subseteq Fds
+    /\ pendingTargets \subseteq Fds
     /\ frameTarget \in Fds \union {-1}
     /\ frameOrigOpen \in BOOLEAN
     /\ frameOrigCloexec \in BOOLEAN
     /\ restoreNeededAlloc \in BOOLEAN
+    /\ allocInPending \in BOOLEAN
     /\ cloexecMismatch \in BOOLEAN
     /\ userSawPrivate \in BOOLEAN
 
@@ -250,6 +296,9 @@ PrivateHandlesValidAndDisjoint ==
 ReservedTargetsDisjointFromPrivate ==
     /\ anchorFd \notin reservedFds
     /\ backupFd \notin reservedFds
+
+NewAllocAvoidsPendingTargets ==
+    ~allocInPending
 
 RollbackRequiresNoAllocation ==
     ~restoreNeededAlloc

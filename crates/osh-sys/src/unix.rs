@@ -381,13 +381,17 @@ impl OsWorld for UnixWorld {
 
     fn fstat_fd(&self, fd: Fd) -> Result<FileMeta, SysError> {
         let mut st = MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `st` points to valid writable storage for `fstat`.
-        let rc = unsafe { libc::fstat(fd.as_raw(), st.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(SysError::last_os_error("fstat"));
+        loop {
+            // SAFETY: `st` points to valid writable storage for `fstat`.
+            if unsafe { libc::fstat(fd.as_raw(), st.as_mut_ptr()) } == 0 {
+                // SAFETY: `fstat` returned 0, initializing `st`.
+                return Ok(dirfd::stat_to_meta(&unsafe { st.assume_init() }));
+            }
+            let err = SysError::last_os_error("fstat");
+            if !err.is_interrupted() {
+                return Err(err);
+            }
         }
-        // SAFETY: `fstat` returned 0, initializing `st`.
-        Ok(dirfd::stat_to_meta(&unsafe { st.assume_init() }))
     }
 
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {

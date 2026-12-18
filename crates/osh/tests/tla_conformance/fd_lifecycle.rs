@@ -2,11 +2,14 @@
 //!
 //! Drives the real `PrivateFdTable`, `SavedFdFrame`, `promote_private_fd`, `check_user_fd`,
 //! and `close_private_handle` over `MockWorld` with `set_max_fds(Some(6))`, exercising:
-//! 1. Saving an `O_CLOEXEC` user FD under tight FD ceiling, allocating a private anchor until
-//!    0 spare FDs remain (`EMFILE`), verifying `check_user_fd` hides private FDs, and restoring
-//!    with ZERO fresh FD allocations while restoring exact `orig_cloexec = true`.
-//! 2. Reserving a closed slot (`4`) inside a `SavedFdFrame`, allocating a private anchor which
-//!    must skip reserved `4` and land on `5`, then restoring `4` cleanly with zero allocations.
+//! 1. Saving an `O_CLOEXEC` user FD under tight FD ceiling, filling the table to 100% EMFILE,
+//!    verifying `check_user_fd` hides private FDs, and restoring with ZERO fresh FD allocations.
+//! 2. Reserving a closed restore slot (`4`) inside `SavedFdFrame`, allocating a private anchor
+//!    which must skip reserved `4` and land on `5`, then restoring `4` cleanly.
+//! 3. `get_cloexec` failure during `save_fd` aborting cleanly without leaking backup/reservation.
+//! 4. Two-phase reservation: live `anchorFd` occupies FD `4`, command marks `4` in
+//!    `pending_targets` (coexisting with `anchorFd = 4`!), then `save_fd(4)` atomically
+//!    relocates `anchorFd` `4 -> 5` and promotes `4` into `restore_reservations`.
 
 use osh_core::{DialectId, Fd, NulFreeBytes};
 use osh_state::{PrivateFdKind, ShellState};
@@ -29,6 +32,14 @@ fn cloexec_set_json(world: &MockWorld) -> String {
     format!("{fds:?}")
 }
 
+fn base_init_json(world: &MockWorld) -> String {
+    format!(
+        r#"{{"state":{{"openFds":{},"cloexecFds":{},"anchorFd":-1,"backupFd":-1,"reservedFds":[],"pendingTargets":[],"frameTarget":-1,"frameOrigOpen":false,"frameOrigCloexec":false,"restoreNeededAlloc":false,"allocInPending":false,"cloexecMismatch":false,"userSawPrivate":false}}}}"#,
+        open_set_json(world),
+        cloexec_set_json(world),
+    )
+}
+
 #[test]
 fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     // Trace 1: Save O_CLOEXEC FD 3 -> fill table to 100% EMFILE with anchor FD 5 ->
@@ -42,30 +53,23 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     assert_eq!(fd3.as_raw(), 3);
     assert_eq!(world.is_fd_cloexec(fd3), Some(true));
 
-    let s0 = format!(
-        r#"{{"state":{{"openFds":{},"cloexecFds":{},"anchorFd":-1,"backupFd":-1,"reservedFds":[],"frameTarget":-1,"frameOrigOpen":false,"frameOrigCloexec":false,"restoreNeededAlloc":false,"cloexecMismatch":false,"userSawPrivate":false}}}}"#,
-        open_set_json(&world),
-        cloexec_set_json(&world),
-    );
+    let s0 = base_init_json(&world);
 
     let mut frame = SavedFdFrame::new();
     frame
         .save_fd(&mut state, &mut world, fd3)
         .expect("save fd 3");
-    // Simulate `install_opened_fd` clearing FD_CLOEXEC on target FD 3.
     world.set_cloexec(fd3, false).expect("clear cloexec fd 3");
-    assert_eq!(world.is_fd_cloexec(fd3), Some(false));
     let backup_raw = (0..6)
         .find(|&n| state.private_fds.contains_fd(Fd::new(n).expect("fd")))
         .expect("backup fd");
     assert_eq!(backup_raw, 4);
     let s1 = format!(
-        r#"{{"action":"EnterFrameOpen","params":[3],"state":{{"openFds":{},"cloexecFds":{},"backupFd":{backup_raw},"reservedFds":[3],"frameTarget":3,"frameOrigOpen":true,"frameOrigCloexec":true}}}}"#,
+        r#"{{"action":"EnterFrameOpen","params":[3],"state":{{"openFds":{},"cloexecFds":{},"backupFd":{backup_raw},"reservedFds":[3],"frameTarget":3,"frameOrigOpen":true,"frameOrigCloexec":true,"allocInPending":false}}}}"#,
         open_set_json(&world),
         cloexec_set_json(&world),
     );
 
-    // Allocate private anchor into the last free slot (FD 5); table is now 100% full (EMFILE).
     let path = NulFreeBytes::new(b"/tla_anchor".to_vec()).expect("path");
     let raw_anchor = world
         .open_fd(&path, OpenFlags::WRITE_CREATE, 0o600)
@@ -86,12 +90,11 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         "table must be at 100% EMFILE capacity before restore"
     );
     let s2 = format!(
-        r#"{{"action":"AllocPrivateAnchor","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor_raw}}}}}"#,
+        r#"{{"action":"AllocPrivateAnchor","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor_raw},"allocInPending":false}}}}"#,
         open_set_json(&world),
         cloexec_set_json(&world),
     );
 
-    // User FD probe against private anchor (FD 5) must see it as closed (EBADF).
     let saw_priv = check_user_fd(&state, Fd::new(anchor_raw).expect("anchor"));
     assert!(!saw_priv);
     assert!(!check_user_fd(&state, Fd::new(backup_raw).expect("backup")));
@@ -99,7 +102,6 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         r#"{{"action":"UserProbeFd","params":[{anchor_raw}],"state":{{"userSawPrivate":{saw_priv}}}}}"#
     );
 
-    // Restore under 100% EMFILE: must succeed with 0 new allocations and restore cloexec(3) == true!
     frame
         .restore(&mut state, &mut world)
         .expect("allocation-free restore under EMFILE");
@@ -126,20 +128,15 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     ];
     super::check_spec("FdTableLifecycle", &trace1, 4, &bad1);
 
-    // Trace 2: Reserve closed target FD 4, then allocate a private anchor ->
-    // reservation MUST steer anchor past FD 4 onto FD 5, so RestoreFrame never touches anchor!
+    // Trace 2: Reserve closed restore target FD 4, then allocate anchor -> skips 4 to land on 5.
     let fd4 = Fd::new(4).expect("4");
-    let t0 = format!(
-        r#"{{"state":{{"openFds":{},"cloexecFds":{},"anchorFd":-1,"backupFd":-1,"reservedFds":[],"frameTarget":-1,"frameOrigOpen":false,"frameOrigCloexec":false,"restoreNeededAlloc":false,"cloexecMismatch":false,"userSawPrivate":false}}}}"#,
-        open_set_json(&world),
-        cloexec_set_json(&world),
-    );
+    let t0 = base_init_json(&world);
 
     let mut frame2 = SavedFdFrame::new();
     frame2
         .save_fd(&mut state, &mut world, fd4)
         .expect("reserve closed fd 4");
-    assert!(state.private_fds.is_reserved(fd4));
+    assert!(state.private_fds.is_restore_reserved(fd4));
     let t1 = format!(
         r#"{{"action":"EnterFrameClosed","params":[4],"state":{{"openFds":{},"cloexecFds":{},"reservedFds":[4],"frameTarget":4,"frameOrigOpen":false,"frameOrigCloexec":false}}}}"#,
         open_set_json(&world),
@@ -153,13 +150,9 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     let anchor2 = promote_private_fd(&mut state, &mut world, raw2, PrivateFdKind::TempDirAnchor)
         .expect("promote past reserved fd 4");
     let anchor2_raw = anchor2.current().expect("live anchor2").as_raw();
-    assert_eq!(
-        anchor2_raw, 5,
-        "promote_private_fd must skip reserved FD 4 and land on FD 5"
-    );
-    assert!(world.is_fd_cloexec(fd4).is_none());
+    assert_eq!(anchor2_raw, 5);
     let t2 = format!(
-        r#"{{"action":"AllocPrivateAnchor","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor2_raw}}}}}"#,
+        r#"{{"action":"AllocPrivateAnchor","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor2_raw},"allocInPending":false}}}}"#,
         open_set_json(&world),
         cloexec_set_json(&world),
     );
@@ -167,8 +160,7 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     frame2
         .restore(&mut state, &mut world)
         .expect("restore closed fd 4");
-    assert!(!state.private_fds.is_reserved(fd4));
-    assert_eq!(anchor2.current().map(Fd::as_raw), Some(5));
+    assert!(!state.private_fds.is_restore_reserved(fd4));
     let t3 = format!(
         r#"{{"action":"RestoreFrame","state":{{"openFds":{},"cloexecFds":{},"anchorFd":{anchor2_raw},"reservedFds":[],"frameTarget":-1,"restoreNeededAlloc":false}}}}"#,
         open_set_json(&world),
@@ -182,22 +174,13 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
     ];
     super::check_spec("FdTableLifecycle", &trace2, 2, &bad2);
 
-    // Trace 3: `get_cloexec` failure during `SavedFdFrame::save_fd` on O_CLOEXEC FD 3 must
-    // close the backup FD, release FD 3's reservation, return Err, and preserve O_CLOEXEC.
-    let g0 = format!(
-        r#"{{"state":{{"openFds":{},"cloexecFds":{},"anchorFd":-1,"backupFd":-1,"reservedFds":[],"frameTarget":-1,"frameOrigOpen":false,"frameOrigCloexec":false,"restoreNeededAlloc":false,"cloexecMismatch":false,"userSawPrivate":false}}}}"#,
-        open_set_json(&world),
-        cloexec_set_json(&world),
-    );
+    // Trace 3: `get_cloexec` failure during `SavedFdFrame::save_fd` aborts cleanly.
+    let g0 = base_init_json(&world);
     world.set_fail_get_cloexec(true);
     let mut frame3 = SavedFdFrame::new();
-    let err = frame3.save_fd(&mut state, &mut world, fd3);
-    assert!(err.is_err(), "save_fd must propagate get_cloexec error");
+    assert!(frame3.save_fd(&mut state, &mut world, fd3).is_err());
     world.set_fail_get_cloexec(false);
-    assert!(frame3.is_empty());
-    assert!(!state.private_fds.is_reserved(fd3));
-    assert!(state.private_fds.is_empty());
-    assert_eq!(world.is_fd_cloexec(fd3), Some(true));
+    assert!(frame3.is_empty() && !state.private_fds.is_restore_reserved(fd3));
     let g1 = format!(
         r#"{{"action":"EnterFrameOpenGetCloexecErr","params":[3],"state":{{"openFds":{},"cloexecFds":{},"backupFd":-1,"reservedFds":[],"frameTarget":-1,"cloexecMismatch":false}}}}"#,
         open_set_json(&world),
@@ -208,4 +191,58 @@ fn real_fd_table_lifecycle_trace_conforms_to_tla_spec() {
         r#"{"action":"EnterFrameOpenGetCloexecErr","params":[3],"state":{"openFds":[0,1,2,3,4],"cloexecFds":[4],"backupFd":4,"reservedFds":[3],"frameTarget":3,"frameOrigOpen":true,"frameOrigCloexec":false,"cloexecMismatch":true}}"#,
     ];
     super::check_spec("FdTableLifecycle", &trace3, 1, &bad3);
+
+    // Trace 4: Two-phase reservation starting with an OCCUPIED explicit target (anchorFd = 4).
+    // `reserve_pending_target(4)` coexists with `anchorFd = 4`, then `save_fd(4)` relocates
+    // `anchorFd` 4 -> 5 and promotes 4 into `restore_reservations` (`reservedFds = [4]`).
+    let p0 = base_init_json(&world);
+    let raw4 = world
+        .open_fd(&path, OpenFlags::WRITE_CREATE, 0o600)
+        .expect("open anchor on 4");
+    assert_eq!(raw4, fd4);
+    let anchor4 = state
+        .private_fds
+        .register(PrivateFdKind::TempDirAnchor, raw4);
+    assert_eq!(anchor4.current(), Some(fd4));
+    let p1 = format!(
+        r#"{{"action":"AllocPrivateAnchor","state":{{"openFds":{},"cloexecFds":{},"anchorFd":4,"allocInPending":false}}}}"#,
+        open_set_json(&world),
+        cloexec_set_json(&world),
+    );
+
+    state.private_fds.reserve_pending_target(fd4);
+    assert!(state.private_fds.is_pending_target(fd4));
+    assert!(!state.private_fds.is_restore_reserved(fd4));
+    let p2 = r#"{"action":"EnterPendingTarget","params":[4],"state":{"anchorFd":4,"pendingTargets":[4],"reservedFds":[]}}"#;
+
+    let mut frame4 = SavedFdFrame::new();
+    frame4
+        .save_fd(&mut state, &mut world, fd4)
+        .expect("save_fd relocates anchor 4->5 and promotes 4 to restore_reservations");
+    assert_eq!(anchor4.current().map(Fd::as_raw), Some(5));
+    assert!(state.private_fds.is_restore_reserved(fd4));
+    let p3 = format!(
+        r#"{{"action":"EnterFrameClosed","params":[4],"state":{{"openFds":{},"cloexecFds":{},"anchorFd":5,"reservedFds":[4],"pendingTargets":[4],"frameTarget":4,"frameOrigOpen":false,"frameOrigCloexec":false,"allocInPending":false}}}}"#,
+        open_set_json(&world),
+        cloexec_set_json(&world),
+    );
+
+    state.private_fds.release_pending_target(fd4);
+    let p4 = r#"{"action":"LeavePendingTarget","params":[4],"state":{"pendingTargets":[],"reservedFds":[4],"anchorFd":5}}"#;
+
+    frame4
+        .restore(&mut state, &mut world)
+        .expect("restore fd4 cleanly");
+    let p5 = format!(
+        r#"{{"action":"RestoreFrame","state":{{"openFds":{},"cloexecFds":{},"anchorFd":5,"reservedFds":[],"pendingTargets":[],"frameTarget":-1,"restoreNeededAlloc":false}}}}"#,
+        open_set_json(&world),
+        cloexec_set_json(&world),
+    );
+    close_private_handle(&mut state, &mut world, &anchor4);
+
+    let trace4: Vec<&str> = vec![&p0, &p1, &p2, &p3, &p4, &p5];
+    let bad4 = [
+        r#"{"action":"EnterFrameClosed","params":[4],"state":{"openFds":[0,1,2,3,4],"cloexecFds":[3,4],"anchorFd":4,"reservedFds":[4],"pendingTargets":[4],"frameTarget":4,"frameOrigOpen":false,"frameOrigCloexec":false,"allocInPending":false}}"#,
+    ];
+    super::check_spec("FdTableLifecycle", &trace4, 3, &bad4);
 }

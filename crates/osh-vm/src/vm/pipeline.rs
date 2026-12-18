@@ -574,13 +574,23 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(err);
         }
     };
+    // Capture verified `(dev, ino)` identity BEFORE `fork_subshell()` so metadata failure aborts
+    // cleanly with zero spawned child and fail-closed cleanup always has positive identity.
+    let meta = match ctx.world.fstat_fd(exposed) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = ctx.world.close_fd(exposed);
+            let _ = ctx.world.close_fd(child_end);
+            return Err(VmError::Sys(err));
+        }
+    };
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.vm.prepare_forked_child(
                 ctx.state,
                 ctx.world,
-                crate::vm::fd_ops::ForkChildPolicy::HELPER,
+                crate::vm::fd_ops::ForkChildPolicy::PROC_SUBST,
             );
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
@@ -591,8 +601,11 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Parent { child }) => {
             let _ = ctx.world.close_fd(child_end);
             let _ = ctx.world.set_cloexec(exposed, false);
-            let identity = ctx.world.fstat_fd(exposed).ok().map(|m| (m.dev, m.ino));
-            ctx.vm.record_proc_sub((exposed, child, identity));
+            let id = ctx
+                .state
+                .private_fds
+                .register_proc_sub(exposed, meta.dev, meta.ino);
+            ctx.vm.record_proc_sub((id, child));
             Ok(SmallBytes::from(format!("/dev/fd/{}", exposed.as_raw())))
         }
         Err(err) => {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, WordId, WordPart};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
-use osh_sys::{OsWorld, WaitOpts, WaitStatus};
+use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
 use crate::arith::static_literal_bytes;
@@ -42,33 +42,6 @@ fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
         }
     }
     buf.as_slice() == expected
-}
-
-/// Closes exposed `/dev/fd/N` descriptors for permanent `exec` process substitutions and detaches
-/// their child PIDs without blocking, reaping any previously exited detached children via `WNOHANG`.
-fn detach_permanent_proc_subs<W: OsWorld>(
-    vm: &mut ShellVm,
-    world: &mut W,
-    psubs: Vec<crate::vm::fd_ops::ProcSubEntry>,
-) {
-    for (fd, pid, identity) in psubs {
-        crate::vm::fd_ops::close_proc_sub_fd(world, fd, identity);
-        vm.detached_proc_subs.push(pid);
-    }
-    if !vm.detached_proc_subs.is_empty() {
-        vm.detached_proc_subs.retain(|&pid| {
-            matches!(
-                world.wait_pid(
-                    pid,
-                    WaitOpts {
-                        nohang: true,
-                        untraced: false
-                    }
-                ),
-                Ok(WaitStatus::Running)
-            )
-        });
-    }
 }
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
@@ -236,13 +209,15 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         saved.commit_permanent(ctx.state, ctx.world);
-        detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
+        ctx.vm
+            .detach_permanent_proc_subs(ctx.state, ctx.world, psubs);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
     if !psubs.is_empty() {
-        detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
+        ctx.vm
+            .detach_permanent_proc_subs(ctx.state, ctx.world, psubs);
     }
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {

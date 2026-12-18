@@ -522,12 +522,9 @@ fn zsystem_flock<W: OsWorld>(
             return Err(err.into());
         }
     } else {
-        let _ = state.private_fds.register(
-            PrivateFdKind::FlockLock {
-                exclusive: !read_only,
-            },
-            lock_fd,
-        );
+        let _ = state
+            .private_fds
+            .register(PrivateFdKind::FlockLock, lock_fd);
     }
     Ok(ExitStatus::SUCCESS)
 }

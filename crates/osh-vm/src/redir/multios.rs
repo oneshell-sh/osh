@@ -236,7 +236,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut temp_reserved: SmallVec<[Fd; 4]> = SmallVec::new();
     let mut reserve_once = |state: &mut ShellState, fd: Fd| {
         if !temp_reserved.contains(&fd) {
-            state.private_fds.reserve_target(fd);
+            state.private_fds.reserve_pending_target(fd);
             temp_reserved.push(fd);
         }
     };
@@ -360,7 +360,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     })();
 
     for fd in temp_reserved {
-        ctx.state.private_fds.release_target(fd);
+        ctx.state.private_fds.release_pending_target(fd);
     }
 
     if let Err(err) = stage_res {
