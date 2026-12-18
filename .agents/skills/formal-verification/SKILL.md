@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `9c3575fc820712636119ce248e1cc5984371eb97` (verified clean against all 5 TLA+ specs, 13 mutants, and 6 real Rust conformance suites after Wave 26: unified `PrivateFdTable`/`PrivateFdHandle` registry covering both `TempDirAnchor` and `SavedBackup` descriptors + `xtrace_fd`, `install_opened_fd` direct-open `FD_CLOEXEC` clearing, `multios` error propagation, and 8 negative-control-verified regressions).
+- `sync_commit`: `d948a05e9220614fe464d5fb65d4a7dee51e2776` (verified clean against all 6 TLA+ specs, 16 negative-control mutants, and 7 real Rust conformance suites after Wave 27 + Wave 28: unified reservation-backed `PrivateFdTable` + `fd_ops` + zero-allocation `SavedFdFrame` rollback, `FdTableLifecycle.tla`, and all 9 workspace gates + PGO).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
