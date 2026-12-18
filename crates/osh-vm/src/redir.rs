@@ -19,7 +19,7 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::fd_ops::{
     ForkChildPolicy, check_user_fd, close_private_handle, dup_high_unreserved,
-    prepare_forked_child_fds,
+    ensure_target_relocatable, prepare_forked_child_fds,
 };
 
 /// Minimum descriptor used for shell-internal saved FDs (`fcntl(F_DUPFD_CLOEXEC, 10)`).
@@ -99,6 +99,8 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         RedirFd::Explicit(fd) => fd,
         RedirFd::VarAlloc(_) => unreachable!(),
     };
+
+    ensure_target_relocatable(ctx.state, target_fd)?;
 
     match &redir.kind {
         RedirKind::File { .. } | RedirKind::HereDoc { .. } | RedirKind::HereString(_) => {
@@ -200,6 +202,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     Ok(())
                 } else {
+                    ensure_target_relocatable(ctx.state, Fd::STDERR)?;
                     let opened = open_file_for_mode(ctx, raw, OpenMode::Write)?;
                     install_both_out(ctx.state, ctx.world, frame, opened)
                 }
@@ -210,6 +213,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             clobber,
             target,
         } => {
+            ensure_target_relocatable(ctx.state, Fd::STDERR)?;
             let expanded = expand_word_scalar(ctx, unit, *target)?;
             let mode = match (*append, *clobber) {
                 (true, true) => OpenMode::AppendClobber,
@@ -296,6 +300,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                         }
                         return Err(VmError::Sys(err));
                     }
+                    let _ = ctx.state.private_fds.take_proc_sub_by_fd(fd);
                     return Ok(());
                 }
             }

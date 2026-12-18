@@ -6,7 +6,7 @@
 
 use osh_core::{Fd, Pid};
 use osh_hir::{HirUnit, RedirFd, RedirId};
-use osh_state::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
+use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
@@ -14,27 +14,31 @@ use crate::error::VmError;
 
 /// Ownership-tracked process-substitution reference `(active_proc_sub_id, child_pid)`.
 ///
-/// The authoritative exposed FD and verified `(dev, ino)` identity live in
-/// `ShellState::private_fds` so helper forks (`coproc`, `zpty`, heredocs) close every live
-/// substitution descriptor even after ownership transfers into a function's `SavedFdFrame`.
+/// The authoritative live exposed FD lives in `ShellState::private_fds` (and travels with
+/// `SavedFdFrame`'s `OriginalBinding` across temporary redirections), so ownership is 100%
+/// deterministic without `fstat` guesswork.
 pub(crate) type ProcSubEntry = (u64, Pid);
 
-/// Fail-closed close for a single live `ActiveProcSub`: closes `entry.fd` ONLY when positive
-/// `fstat_fd` verification confirms `(dev, ino)` still matches the pipe created for it.
-pub(crate) fn close_proc_sub_entry<W: OsWorld>(world: &mut W, entry: ActiveProcSub) {
-    if let Ok(meta) = world.fstat_fd(entry.fd)
-        && (meta.dev, meta.ino) == (entry.dev, entry.ino)
-    {
+/// Takes deterministic ownership of process substitution `id` from `state.private_fds` and
+/// closes its exposed descriptor if it was not permanently replaced by a user redirection.
+pub(crate) fn close_proc_sub_by_id<W: OsWorld>(state: &mut ShellState, world: &mut W, id: u64) {
+    if let Some(entry) = state.private_fds.take_proc_sub(id) {
         let _ = world.close_fd(entry.fd);
     }
 }
 
-/// Takes ownership of process substitution `id` from `state.private_fds` and closes its exposed
-/// descriptor fail-closed if it was not already invalidated by a permanent user redirection.
-pub(crate) fn close_proc_sub_by_id<W: OsWorld>(state: &mut ShellState, world: &mut W, id: u64) {
-    if let Some(entry) = state.private_fds.take_proc_sub(id) {
-        close_proc_sub_entry(world, entry);
+/// Preflight guard rejecting any redirection targeting a non-relocatable private descriptor
+/// (such as a POSIX `FlockLock`) **before** opening or truncating any source file.
+pub(crate) fn ensure_target_relocatable(state: &ShellState, target: Fd) -> Result<(), VmError> {
+    if let Some((kind, _)) = state.private_fds.find_entry_by_fd(target)
+        && !kind.is_relocatable()
+    {
+        return Err(VmError::Sys(osh_sys::SysError::new(
+            16,
+            "relocate_private_fd",
+        )));
     }
+    Ok(())
 }
 
 /// Collects every static explicit target descriptor referenced by `redirs` so command expansion
@@ -288,7 +292,7 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
     }
     if !policy.keep_proc_subs {
         for entry in state.private_fds.drain_proc_subs() {
-            close_proc_sub_entry(world, entry);
+            let _ = world.close_fd(entry.fd);
         }
     }
     state.private_fds.clear_reservations();

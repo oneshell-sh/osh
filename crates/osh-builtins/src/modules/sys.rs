@@ -450,6 +450,7 @@ fn zsystem_flock<W: OsWorld>(
             );
             return Ok(ExitStatus::FAILURE);
         }
+        let _ = state.private_fds.take_proc_sub_by_fd(fd);
         let _ = world.close_fd(fd);
         return Ok(ExitStatus::SUCCESS);
     }

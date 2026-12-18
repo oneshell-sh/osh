@@ -18,7 +18,8 @@ use crate::redir::{
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::fd_ops::{
-    check_user_fd, close_private_handle, dup_high_unreserved, promote_private_fd,
+    check_user_fd, close_private_handle, dup_high_unreserved, ensure_target_relocatable,
+    promote_private_fd,
 };
 
 const MIN_DUP_FD: i32 = 10;
@@ -198,6 +199,20 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if add_pipe_out {
         *out_counts.entry(Fd::STDOUT).or_insert(0) += 1;
+    }
+
+    // Preflight all static target FDs BEFORE opening or truncating any redirection file so a
+    // non-relocatable private descriptor (e.g. POSIX `FlockLock`) fails closed with zero side effects.
+    for item in &expanded {
+        let fd_opt = match item {
+            ExpandedRedir::FileMulti { fd, .. } | ExpandedRedir::DupOutMulti { fd, .. } => {
+                Some(*fd)
+            }
+            ExpandedRedir::Single(r) => fixed_target_fd(r),
+        };
+        if let Some(fd) = fd_opt {
+            ensure_target_relocatable(ctx.state, fd)?;
+        }
     }
 
     let has_multi_out = out_counts.values().any(|&c| c > 1);

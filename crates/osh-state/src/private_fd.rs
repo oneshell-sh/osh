@@ -44,14 +44,12 @@ impl PrivateFdKind {
     }
 }
 
-/// Live exposed `/dev/fd/N` process-substitution descriptor tracked across ownership transfers
-/// (`ShellVm::proc_sub_scopes`, `SavedFdFrame`, and helper forks like `coproc`/`zpty`).
+/// Live exposed `/dev/fd/N` process-substitution descriptor tracked deterministically across
+/// ownership transfers (`ShellVm::proc_sub_scopes`, `SavedFdFrame`, and helper forks).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ActiveProcSub {
     pub id: u64,
     pub fd: Fd,
-    pub dev: u64,
-    pub ino: u64,
 }
 
 /// Destination for `XTRACE` output inside redirected builtins (`.`/`source`/`eval`).
@@ -263,33 +261,66 @@ impl PrivateFdTable {
         self.is_restore_reserved(fd) || self.is_pending_target(fd)
     }
 
-    /// Registers a live exposed `/dev/fd/N` process-substitution descriptor with its verified
-    /// `(dev, ino)` identity and returns its monotonic ownership ID.
+    /// Registers a live exposed `/dev/fd/N` process-substitution descriptor and returns its
+    /// monotonic ownership ID.
     #[must_use]
-    pub fn register_proc_sub(&mut self, fd: Fd, dev: u64, ino: u64) -> u64 {
+    pub fn register_proc_sub(&mut self, fd: Fd) -> u64 {
         let id = NEXT_PROC_SUB_ID.fetch_add(1, Ordering::Relaxed);
-        self.active_proc_subs
-            .push(ActiveProcSub { id, fd, dev, ino });
+        self.active_proc_subs.push(ActiveProcSub { id, fd });
         id
     }
 
     /// Removes and returns the live process-substitution entry for `id`, or `None` if ownership
-    /// was already released or invalidated by a permanent user redirection.
+    /// was already released, parked inside an enclosing `SavedFdFrame`, or permanently replaced.
     pub fn take_proc_sub(&mut self, id: u64) -> Option<ActiveProcSub> {
         let pos = self.active_proc_subs.iter().position(|e| e.id == id)?;
         Some(self.active_proc_subs.swap_remove(pos))
     }
 
-    /// Invalidates any live process-substitution ownership record on `fd` when a permanent user
-    /// redirection replaces or closes `fd`.
-    pub fn invalidate_proc_sub_fd(&mut self, fd: Fd) {
-        self.active_proc_subs.retain(|e| e.fd != fd);
+    /// Detaches and returns the live process-substitution currently occupying `fd`, if any.
+    ///
+    /// Used when `SavedFdFrame::save_fd` temporarily backs up `fd` (parking ownership in
+    /// `OriginalBinding::Open`) or when direct close builtins (`exec {v}>&-`, `zsystem flock -u`)
+    /// close `fd`.
+    pub fn take_proc_sub_by_fd(&mut self, fd: Fd) -> Option<ActiveProcSub> {
+        let pos = self.active_proc_subs.iter().position(|e| e.fd == fd)?;
+        Some(self.active_proc_subs.swap_remove(pos))
+    }
+
+    /// Restores a previously parked process-substitution binding when its enclosing temporary
+    /// `SavedFdFrame` restores `entry.fd`.
+    pub fn restore_proc_sub(&mut self, entry: ActiveProcSub) {
+        self.active_proc_subs.push(entry);
     }
 
     /// Drains every live process-substitution descriptor (used by helper forks such as `coproc`,
-    /// `zpty`, heredoc feeders, and nested process substitutions).
+    /// `zpty`, and heredoc feeders).
     pub fn drain_proc_subs(&mut self) -> Vec<ActiveProcSub> {
         std::mem::take(&mut self.active_proc_subs)
+    }
+
+    /// Returns the sorted list of currently active restore-target reservation FDs.
+    #[must_use]
+    pub fn restore_reserved_fds(&self) -> Vec<Fd> {
+        let mut fds: Vec<Fd> = self
+            .restore_reservations
+            .iter()
+            .filter_map(|(&fd, &c)| (c > 0).then_some(fd))
+            .collect();
+        fds.sort_unstable();
+        fds
+    }
+
+    /// Returns the sorted list of currently active pending pre-expansion target FDs.
+    #[must_use]
+    pub fn pending_target_fds(&self) -> Vec<Fd> {
+        let mut fds: Vec<Fd> = self
+            .pending_targets
+            .iter()
+            .filter_map(|(&fd, &c)| (c > 0).then_some(fd))
+            .collect();
+        fds.sort_unstable();
+        fds
     }
 
     /// Returns the number of live registered private descriptors.

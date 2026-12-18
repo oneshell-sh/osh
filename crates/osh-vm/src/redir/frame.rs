@@ -6,7 +6,7 @@
 //! eliminating `EMFILE` rollback failures and restoring exact original `FD_CLOEXEC` flags.
 
 use osh_core::{Fd, Pid};
-use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
+use osh_state::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, ShellState, TraceSink};
 use osh_sys::{OsWorld, WaitOpts};
 use smallvec::SmallVec;
 
@@ -22,6 +22,7 @@ enum OriginalBinding {
     Open {
         handle: PrivateFdHandle,
         orig_cloexec: bool,
+        saved_proc_sub: Option<ActiveProcSub>,
     },
 }
 
@@ -131,9 +132,11 @@ impl SavedFdFrame {
                     }
                 };
                 let handle = state.private_fds.register(PrivateFdKind::SavedBackup, hi);
+                let saved_proc_sub = state.private_fds.take_proc_sub_by_fd(target);
                 OriginalBinding::Open {
                     handle,
                     orig_cloexec,
+                    saved_proc_sub,
                 }
             }
             Err(VmError::Sys(err)) if is_ebadf(err) => OriginalBinding::Closed,
@@ -174,6 +177,7 @@ impl SavedFdFrame {
                 OriginalBinding::Open {
                     handle,
                     orig_cloexec,
+                    saved_proc_sub,
                 } => {
                     state.private_fds.unregister(&handle);
                     if let Some(hi) = handle.take() {
@@ -196,6 +200,9 @@ impl SavedFdFrame {
                             }
                             let _ = world.close_fd(hi);
                         }
+                    }
+                    if let Some(ps) = saved_proc_sub {
+                        state.private_fds.restore_proc_sub(ps);
                     }
                 }
                 OriginalBinding::Closed => {
@@ -252,7 +259,8 @@ impl SavedFdFrame {
                     let _ = world.close_fd(hi);
                 }
             }
-            state.private_fds.invalidate_proc_sub_fd(entry.target);
+            // Any `saved_proc_sub` parked inside `entry.original` was permanently displaced by this
+            // `exec` commit and is intentionally dropped here without touching outer frames' backups.
             state.private_fds.release_target(entry.target);
         }
         let proc_subs: SmallVec<[ProcSubEntry; 2]> = self.proc_subs.drain(..).collect();

@@ -165,7 +165,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
     let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
-    let saved = match redir_res {
+    let mut saved = match redir_res {
         Ok(s) => s,
         Err(err) => {
             ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
@@ -215,10 +215,9 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
-    if !psubs.is_empty() {
-        ctx.vm
-            .detach_permanent_proc_subs(ctx.state, ctx.world, psubs);
-    }
+    // `exec` with a command keeps argument process-substitution descriptors open until the
+    // spawned command or Zsh function finishes; attaching to `saved` cleans up on every exit path.
+    saved.extend_proc_subs(psubs);
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.state, ctx.world);
@@ -302,10 +301,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         std::iter::once(first_arg.as_bytes()).chain(rest[1..].iter().map(SmallBytes::as_bytes))
     {
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-        c_argv.push(
-            NulFreeBytes::new(&raw[..end])
-                .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))?,
-        );
+        let Ok(nfb) = NulFreeBytes::new(&raw[..end]) else {
+            let _ = saved.restore(ctx.state, ctx.world);
+            ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+            return Err(VmError::Runtime("argument contains NUL".to_owned()));
+        };
+        c_argv.push(nfb);
     }
 
     let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
