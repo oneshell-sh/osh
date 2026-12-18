@@ -174,36 +174,42 @@ pub struct CompDescribeState {
     pub next_index: usize,
 }
 
-/// Minimal `comparguments` parse state for positional/option completion (`_arguments`).
+/// Computed `comparguments -i` state queried by `-D`, `-O`, `-s`, `-L`, `-W`, `-M`, `-a`, `-n`.
 #[derive(Clone, Debug, Default)]
 pub struct CompArgumentsState {
-    pub cur_arg_index: usize,
-    pub specs: Vec<CompArgSpec>,
-    pub opt_specs: Vec<CompOptSpec>,
-    pub used_opts: Vec<SmallBytes>,
-    pub current_is_opt: bool,
-    pub current_opt_arg_idx: Option<(usize, usize)>,
-    pub done: bool,
-}
-
-/// One positional argument spec parsed by `comparguments -i/-I`.
-#[derive(Clone, Debug)]
-pub struct CompArgSpec {
-    /// 1-based position (`None` for rest `*` specs).
-    pub pos: Option<usize>,
-    pub message: SmallBytes,
-    pub action: SmallBytes,
-    pub rest_mode: u8,
-}
-
-/// One option spec parsed by `comparguments -i/-I`.
-#[derive(Clone, Debug)]
-pub struct CompOptSpec {
-    pub name: SmallBytes,
-    pub description: SmallBytes,
-    pub excludes: Vec<SmallBytes>,
-    pub repeatable: bool,
-    pub arg_specs: Vec<(SmallBytes, SmallBytes)>,
+    /// True if `comparguments -i` rejected the command line (e.g., all sets disabled or unexpected arg with no arg specs).
+    pub init_failed: bool,
+    /// Active argument specs at the cursor (`-D descrs actions subcs`).
+    pub descrs: Vec<SmallBytes>,
+    pub actions: Vec<SmallBytes>,
+    pub subcs: Vec<SmallBytes>,
+    /// Option completion lists (`-O next direct odirect equal`).
+    pub opt_next: Vec<SmallBytes>,
+    pub opt_direct: Vec<SmallBytes>,
+    pub opt_odirect: Vec<SmallBytes>,
+    pub opt_equal: Vec<SmallBytes>,
+    /// Whether options may be offered at the cursor (`-O` exit 0 vs 1 vs 2).
+    pub allow_opts: bool,
+    /// When true and no options remain to add, `-O` returns exit status `2` (complete exact option).
+    pub exact_opt_only: bool,
+    /// Single-letter option stacking mode for `-s <var>` (`None` -> returns 1).
+    pub single_mode: Option<SmallBytes>,
+    /// Normal non-option arguments collected before/around cursor (`-W line ...`).
+    pub line_args: Vec<SmallBytes>,
+    /// Option arguments map (`-W ... opt_args`), storing raw argument vectors per option.
+    pub opt_args: FxHashMap<SmallBytes, Vec<SmallBytes>>,
+    /// `-M` matcher string for `comparguments -M <var>`.
+    pub matcher: SmallBytes,
+    /// True if any spec defines normal (positional/rest) arguments (`comparguments -a` returns 0).
+    pub has_normal_args: bool,
+    /// 1-based `$words` index of the first normal argument (`comparguments -n <var>`).
+    pub normarg_idx: Option<usize>,
+    /// Byte prefix to move from `$PREFIX` into `$IPREFIX` on `-D` (e.g. `-a` or `--opt=`).
+    pub prefix_strip_len: usize,
+    /// Optional `$words` slice range `(start_idx, end_idx)` for `*::` / `*:::` / `:*pat:::` on `-D`.
+    pub words_slice: Option<(usize, usize)>,
+    /// Lookup table for `comparguments -L <opt> descrs actions subcs`.
+    pub opt_first_arg: FxHashMap<SmallBytes, (SmallBytes, SmallBytes, SmallBytes)>,
 }
 
 /// Persistent menu-completion state across consecutive `complete-word` invocations.
@@ -219,6 +225,8 @@ pub struct CompMenuState {
     pub current_index: Option<usize>,
     pub last_groups: Vec<CompGroup>,
     pub list_shown: bool,
+    /// True after the first Tab under `BASHAUTOLIST` when listing was deferred to the second Tab.
+    pub bash_pending: bool,
     pub last_lbuffer: SmallBytes,
     pub last_rbuffer: SmallBytes,
 }
@@ -297,6 +305,10 @@ pub struct CompletionRuntime {
     pub menu: CompMenuState,
     /// When set, `zle -R` or the completion driver flushes this formatted list once.
     pub pending_list_output: Option<Vec<u8>>,
+    /// Byte length of an auto-removable suffix just inserted by completion (e.g. `' '` or `'='`).
+    pub auto_suffix_len: usize,
+    /// Trailing suffix byte for `auto_suffix_len` (used by ZLE `iremovesuffix`).
+    pub auto_suffix_char: Option<u8>,
 }
 
 impl CompletionRuntime {
@@ -304,5 +316,11 @@ impl CompletionRuntime {
     pub fn reset_menu(&mut self) {
         self.menu = CompMenuState::default();
         self.pending_list_output = None;
+    }
+
+    /// Clears any pending auto-removable completion suffix.
+    pub fn clear_auto_suffix(&mut self) {
+        self.auto_suffix_len = 0;
+        self.auto_suffix_char = None;
     }
 }

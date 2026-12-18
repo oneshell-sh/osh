@@ -600,6 +600,51 @@ impl EditBuffer {
         true
     }
 
+    /// Transposes the word before the cursor with the word at/after the cursor (`M-t`).
+    pub fn transpose_words(&mut self, wordchars: &str) -> bool {
+        let is_w = |c: char| c.is_alphanumeric() || wordchars.contains(c);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        for (idx, ch) in self.text.char_indices() {
+            if is_w(ch) {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+            } else if let Some(s) = cur_start.take() {
+                spans.push((s, idx));
+            }
+        }
+        if let Some(s) = cur_start {
+            spans.push((s, self.text.len()));
+        }
+        if spans.len() < 2 {
+            return false;
+        }
+        let second_idx = spans
+            .iter()
+            .position(|&(s, e)| e > self.cursor_byte && s >= self.cursor_byte)
+            .or_else(|| {
+                spans
+                    .iter()
+                    .position(|&(s, e)| s <= self.cursor_byte && self.cursor_byte < e)
+            })
+            .unwrap_or(spans.len() - 1)
+            .max(1);
+        let (s1, e1) = spans[second_idx - 1];
+        let (s2, e2) = spans[second_idx];
+        self.push_undo();
+        let repl = format!(
+            "{}{}{}",
+            &self.text[s2..e2],
+            &self.text[e1..s2],
+            &self.text[s1..e1]
+        );
+        self.text.replace_range(s1..e2, &repl);
+        self.cursor_byte = s1 + repl.len();
+        self.mark_byte = clamp_char_boundary(&self.text, self.mark_byte);
+        true
+    }
+
     /// Restores the previous undo snapshot (`^_` / `u`).
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {

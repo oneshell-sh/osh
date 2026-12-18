@@ -577,11 +577,16 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             end,
             raw_key,
         } => {
-            if let Some(key_w) = raw_key
-                && let ParamVal::Assoc(pairs) = val
-            {
-                let k = expand_assoc_key_word(ctx, unit, *key_w)?;
-                return Ok(lookup_assoc_pairs(pairs, &k));
+            if let Some(key_w) = raw_key {
+                if let ParamVal::Assoc(pairs) = val {
+                    let k = expand_assoc_key_word(ctx, unit, *key_w)?;
+                    return Ok(lookup_assoc_pairs(pairs, &k));
+                }
+                if let Some(matched) =
+                    try_apply_pattern_subscript(ctx, unit, &val, *key_w, wants_keys, wants_values)?
+                {
+                    return Ok(matched);
+                }
             }
             let s_idx = eval_arith(ctx, unit, *start)?.to_int();
             let e_idx = match end {

@@ -11,6 +11,61 @@ use crate::input::{KeyEvent, KeyKind};
 use crate::sync::read_wordchars;
 
 impl ZleEditor {
+    /// Implements Zsh `iremovesuffix`: removes an auto-inserted trailing completion suffix
+    /// (space or `-qS<c>` such as `=` / `/`) when the user types a separator or moves away.
+    pub(crate) fn maybe_remove_comp_auto_suffix(
+        &mut self,
+        widget_name: &[u8],
+        event: &KeyEvent,
+        state: &mut ShellState,
+    ) {
+        let Some((suf_len, suf_ch)) = state.comp.as_deref().and_then(|c| {
+            (c.auto_suffix_len > 0).then_some((c.auto_suffix_len, c.auto_suffix_char))
+        }) else {
+            return;
+        };
+        let remove = match widget_name {
+            b"self-insert" | b"self-insert-unmeta" => match (event.kind.clone(), suf_ch) {
+                (KeyKind::Char(ch), Some(b' ')) => {
+                    matches!(ch, ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | ')')
+                }
+                (KeyKind::Char(ch), Some(sc)) => {
+                    u32::from(ch) == u32::from(sc)
+                        || matches!(ch, ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|')
+                }
+                _ => false,
+            },
+            b"magic-space" => suf_ch == Some(b' '),
+            b"backward-delete-char" => false,
+            b"backward-word"
+            | b"forward-word"
+            | b"backward-char"
+            | b"forward-char"
+            | b"beginning-of-line"
+            | b"end-of-line"
+            | b"vi-backward-word"
+            | b"vi-forward-word"
+            | b"vi-backward-char"
+            | b"vi-forward-char"
+            | b"vi-beginning-of-line"
+            | b"vi-end-of-line"
+            | b"backward-kill-word"
+            | b"backward-delete-word"
+            | b"transpose-words"
+            | b"accept-line" => suf_ch == Some(b' '),
+            _ => false,
+        };
+        if remove {
+            let lbuf = self.buffer.lbuffer();
+            if lbuf.len() >= suf_len && suf_ch.is_none_or(|sc| lbuf.as_bytes().ends_with(&[sc])) {
+                for _ in 0..suf_len {
+                    self.buffer.backward_delete_char();
+                }
+            }
+        }
+        state.comp_mut().clear_auto_suffix();
+    }
+
     pub(crate) fn run_builtin_widget<W: OsWorld, H: ZleHost<W>>(
         &mut self,
         name: &[u8],
@@ -133,6 +188,9 @@ impl ZleEditor {
             }
             b"transpose-chars" => {
                 self.buffer.transpose_chars();
+            }
+            b"transpose-words" => {
+                self.buffer.transpose_words(&wordchars);
             }
             b"undo" => {
                 self.buffer.undo();

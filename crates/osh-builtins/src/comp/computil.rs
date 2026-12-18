@@ -181,42 +181,86 @@ pub(crate) fn builtin_comptry<W: OsWorld>(
         (false, args)
     };
 
+    let already_placed: Vec<SmallBytes> = frame
+        .sets
+        .iter()
+        .flat_map(|s| s.iter().map(|(base, _)| base.clone()))
+        .collect();
     let mut set: Vec<(SmallBytes, SmallBytes)> = Vec::new();
-    for spec in specs {
-        let bytes = spec.as_bytes();
-        let (base_pat, label_tail) = match bytes.iter().position(|&b| b == b':') {
-            Some(c) => (&bytes[..c], Some(&bytes[c + 1..])),
-            None => (bytes, None),
+    for raw_spec in specs {
+        let tokens: Vec<SmallBytes> = if pattern_mode {
+            split_comptry_tokens(raw_spec.as_bytes())
+        } else {
+            vec![raw_spec.clone()]
         };
-        if pattern_mode {
-            let opts = PatternOpts {
-                extended_glob: true,
-                ..PatternOpts::default()
+        for spec in &tokens {
+            let bytes = spec.as_bytes();
+            let (base_pat, label_tail) = match bytes.iter().position(|&b| b == b':') {
+                Some(c) => (&bytes[..c], Some(&bytes[c + 1..])),
+                None => (bytes, None),
             };
-            let compiled = compile_pattern_bytes(base_pat, opts);
-            for offered in &frame.offered {
-                let is_match = compiled.is_match(offered.as_bytes());
-                if is_match {
-                    let full = match label_tail {
-                        Some(tail) => SmallBytes::from_slice(tail),
-                        None => offered.clone(),
-                    };
-                    set.push((offered.clone(), full));
+            if pattern_mode {
+                let opts = PatternOpts {
+                    extended_glob: true,
+                    ..PatternOpts::default()
+                };
+                let compiled = compile_pattern_bytes(base_pat, opts);
+                for offered in &frame.offered {
+                    if already_placed.contains(offered) || set.iter().any(|(b, _)| b == offered) {
+                        continue;
+                    }
+                    if compiled.is_match(offered.as_bytes()) {
+                        let full = match label_tail {
+                            Some(tail) => SmallBytes::from_slice(tail),
+                            None => offered.clone(),
+                        };
+                        set.push((offered.clone(), full));
+                    }
                 }
+            } else if frame.offered.iter().any(|o| o.as_bytes() == base_pat) {
+                let base = SmallBytes::from_slice(base_pat);
+                if already_placed.contains(&base) || set.iter().any(|(b, _)| b == &base) {
+                    continue;
+                }
+                let full = match label_tail {
+                    Some(tail) => SmallBytes::from_slice(tail),
+                    None => base.clone(),
+                };
+                set.push((base, full));
             }
-        } else if frame.offered.iter().any(|o| o.as_bytes() == base_pat) {
-            let base = SmallBytes::from_slice(base_pat);
-            let full = match label_tail {
-                Some(tail) => SmallBytes::from_slice(tail),
-                None => base.clone(),
-            };
-            set.push((base, full));
         }
     }
     if !set.is_empty() {
         frame.sets.push(set);
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+/// Splits a `comptry -m` specification string on unescaped ASCII whitespace
+/// (e.g. `'(|*-)argument-* (|*-)option[-+]* values'` -> 3 patterns).
+fn split_comptry_tokens(bytes: &[u8]) -> Vec<SmallBytes> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            cur.push(bytes[i]);
+            cur.push(bytes[i + 1]);
+            i += 2;
+        } else if bytes[i].is_ascii_whitespace() {
+            if !cur.is_empty() {
+                out.push(SmallBytes::from(std::mem::take(&mut cur)));
+            }
+            i += 1;
+        } else {
+            cur.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(SmallBytes::from(cur));
+    }
+    out
 }
 
 /// `compgroups <group_spec>...`
@@ -266,6 +310,13 @@ pub(crate) fn builtin_compdescribe<W: OsWorld>(
             };
             let columns = read_comp_int(state, b"COLUMNS").max(5) as usize;
             let max_line_cols = columns.saturating_sub(4);
+            let expl_args = if show_desc {
+                rest.get(3)
+                    .map(|var| read_comp_array(state, var.as_bytes()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let after_hdr = if show_desc {
                 // Skip hide, mlen, sep, expl_var, and optional `-g` grouping flag.
                 let mut i = 4usize.min(rest.len());
@@ -383,7 +434,8 @@ pub(crate) fn builtin_compdescribe<W: OsWorld>(
                 }
 
                 if !matches.is_empty() {
-                    let mut cargs = extra_opts;
+                    let mut cargs = expl_args.clone();
+                    cargs.extend(extra_opts);
                     if has_desc {
                         cargs.push(SmallBytes::from("-l"));
                     }

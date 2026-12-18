@@ -123,6 +123,7 @@ fn default_emacs_widget(kind: &KeyKind) -> Option<&'static str> {
         KeyKind::Ctrl(b'U') => "backward-kill-line",
         KeyKind::Ctrl(b'Y') => "yank",
         KeyKind::Ctrl(b'T') => "transpose-chars",
+        KeyKind::Alt('t' | 'T') => "transpose-words",
         KeyKind::Ctrl(b'_') => "undo",
         KeyKind::Ctrl(b'L') => "clear-screen",
         KeyKind::Ctrl(b'R') => "history-incremental-search-backward",

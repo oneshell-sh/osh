@@ -590,6 +590,7 @@ impl ZleEditor {
                 }
             }
             WidgetKind::Builtin(builtin_name) => {
+                self.maybe_remove_comp_auto_suffix(builtin_name.as_bytes(), event, state);
                 self.run_builtin_widget(builtin_name.as_bytes(), event, state, world, host)
             }
         };

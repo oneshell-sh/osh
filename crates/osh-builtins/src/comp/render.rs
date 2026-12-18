@@ -185,7 +185,7 @@ pub(crate) fn format_match_insertion(
     before_cursor.extend_from_slice(m.pre.as_bytes());
     if m.no_quote || quote_char.is_some() {
         before_cursor.extend_from_slice(m.text.as_bytes());
-    } else {
+    } else if !m.text.is_empty() {
         before_cursor.extend_from_slice(&shell_quote_zsh(m.text.as_bytes()));
     }
     before_cursor.extend_from_slice(m.hsuf.as_bytes());
@@ -218,7 +218,7 @@ fn full_match_bytes(m: &CompMatch, quote_char: Option<u8>) -> Vec<u8> {
     out.extend_from_slice(m.pre.as_bytes());
     if m.no_quote || quote_char.is_some() {
         out.extend_from_slice(m.text.as_bytes());
-    } else {
+    } else if !m.text.is_empty() {
         out.extend_from_slice(&shell_quote_zsh(m.text.as_bytes()));
     }
     out

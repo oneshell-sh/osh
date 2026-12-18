@@ -18,8 +18,13 @@ use crate::vm::ExecCtx;
 pub(crate) fn zsh_quote_ansi_c(input: &[u8]) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 6);
     out.extend_from_slice(b"$'");
-    for &b in input {
+    for (i, &b) in input.iter().enumerate() {
         match b {
+            0x00 => out.extend_from_slice(if matches!(input.get(i + 1), Some(b'0'..=b'7')) {
+                b"\\000".as_slice()
+            } else {
+                b"\\0".as_slice()
+            }),
             0x07 => out.extend_from_slice(b"\\a"),
             0x08 => out.extend_from_slice(b"\\b"),
             0x1b => out.extend_from_slice(b"\\e"),
@@ -664,58 +669,47 @@ pub(crate) fn apply_zsh_codepoint_flag<
     indexing: StrIndexing,
 ) -> Result<ParamVal, VmError> {
     let multibyte = ctx.state.hot_opt(osh_state::HotOptions::MULTIBYTE);
-    let convert =
-        |ctx: &mut crate::vm::ExecCtx<'_, W, B>, input: &[u8]| -> Result<SmallBytes, VmError> {
-            let n = match eval_arith_strict_bytes(ctx, input) {
-                Ok(v) => v,
-                Err(err) => {
-                    if has_x_flag {
-                        return Err(err);
-                    }
-                    return Ok(SmallBytes::empty());
-                }
-            };
-            if !multibyte {
-                return Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]));
-            }
-            if indexing.is_utf8() {
-                if let Ok(code) = u32::try_from(n)
-                    && let Some(ch) = char::from_u32(code)
-                {
-                    let mut buf = [0u8; 4];
-                    return Ok(SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()));
-                }
-                if has_x_flag {
-                    return Err(VmError::Runtime("character not in range".to_owned()));
-                }
-                return Ok(SmallBytes::empty());
-            }
-            if (0..=0x7f).contains(&n) {
-                return Ok(SmallBytes::from_slice(&[n as u8]));
-            }
-            if has_x_flag {
-                return Err(VmError::Runtime("character not in range".to_owned()));
-            }
-            Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]))
+    let convert = |ctx: &mut ExecCtx<'_, W, B>, input: &[u8]| -> Result<SmallBytes, VmError> {
+        let n = match eval_arith_strict_bytes(ctx, input) {
+            Ok(v) => v,
+            Err(err) if has_x_flag => return Err(err),
+            Err(_) => return Ok(SmallBytes::empty()),
         };
+        if !multibyte {
+            return Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]));
+        }
+        if indexing.is_utf8() {
+            if let Some(ch) = u32::try_from(n).ok().and_then(char::from_u32) {
+                let mut buf = [0u8; 4];
+                return Ok(SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()));
+            }
+            return if has_x_flag {
+                Err(VmError::Runtime("character not in range".to_owned()))
+            } else {
+                Ok(SmallBytes::empty())
+            };
+        }
+        if !(0..=0x7f).contains(&n) && has_x_flag {
+            return Err(VmError::Runtime("character not in range".to_owned()));
+        }
+        Ok(SmallBytes::from_slice(&[(n & 0xff) as u8]))
+    };
 
     match val {
         ParamVal::Unset => Ok(ParamVal::Scalar(convert(ctx, b"")?)),
         ParamVal::Scalar(s) => Ok(ParamVal::Scalar(convert(ctx, s.as_bytes())?)),
-        ParamVal::Array(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(convert(ctx, e.as_bytes())?);
-            }
-            Ok(ParamVal::Array(out))
-        }
-        ParamVal::Assoc(pairs) => {
-            let mut out = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                out.push((k, convert(ctx, v.as_bytes())?));
-            }
-            Ok(ParamVal::Assoc(out))
-        }
+        ParamVal::Array(elems) => Ok(ParamVal::Array(
+            elems
+                .into_iter()
+                .map(|e| convert(ctx, e.as_bytes()))
+                .collect::<Result<_, _>>()?,
+        )),
+        ParamVal::Assoc(pairs) => Ok(ParamVal::Assoc(
+            pairs
+                .into_iter()
+                .map(|(k, v)| Ok((k, convert(ctx, v.as_bytes())?)))
+                .collect::<Result<_, VmError>>()?,
+        )),
     }
 }
 

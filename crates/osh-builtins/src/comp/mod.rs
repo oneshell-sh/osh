@@ -49,6 +49,9 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let norm_builtin = builtin_kind.strip_prefix(b".").unwrap_or(builtin_kind);
     let is_list_only = matches!(norm_builtin, b"list-choices" | b"delete-char-or-list");
+    let bashautolist = state.get_zsh_option("bashautolist").unwrap_or(false);
+    let automenu = state.get_zsh_option("automenu").unwrap_or(true);
+    state.comp_mut().clear_auto_suffix();
 
     let lbuf = read_comp_scalar(state, b"LBUFFER");
     let rbuf = read_comp_scalar(state, b"RBUFFER");
@@ -57,11 +60,11 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     full_buf.extend_from_slice(rbuf.as_bytes());
 
     // Fast path: if menu completion is ALREADY cycling (`current_index.is_some()`) on the
-    // unchanged line, advance to the next menu match directly. When `current_index.is_none()`
-    // (transitioning from a shown list to match 0 on the 2nd Tab), run `_main_complete` with
-    // `entering_menu = true` so completion functions (and tests checking `<COMPADD>`/`<INSERT_POSITIONS>`)
-    // still run before inserting match 0 without re-listing.
+    // unchanged line, advance to the next menu match directly. Otherwise inspect whether a
+    // prior Tab deferred listing (`bashautolist`) or already showed the list (`automenu`).
     let mut entering_menu = false;
+    let mut was_bash_pending = false;
+    let mut suppress_bash_relist = false;
     if !is_list_only {
         let next_menu_step = {
             let rt = state.comp_mut();
@@ -80,8 +83,17 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                     } else {
                         None
                     }
+                } else if rt.menu.bash_pending {
+                    was_bash_pending = true;
+                    None
+                } else if rt.menu.list_shown {
+                    if automenu {
+                        entering_menu = true;
+                    } else if bashautolist {
+                        suppress_bash_relist = true;
+                    }
+                    None
                 } else {
-                    entering_menu = true;
                     None
                 }
             } else {
@@ -176,9 +188,11 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             .any(|tok| tok == b"menu" || tok.starts_with(b"menu:"));
     let want_insert = !is_list_only && !cs_insert.is_empty();
 
-    if all_matches.len() == 1 && want_insert {
-        // Unique match: insert directly (with `-s` + `-S` suffixes and default trailing space).
+    if all_matches.len() == 1 && want_insert && !has_messages {
+        // Unique match without a competing `-x` message: insert directly.
         let m = &all_matches[0];
+        let added_space =
+            !m.explicit_suffix && m.suf.is_empty() && m.isuf.is_empty() && quote_char.is_none();
         let (inserted, cursor_rel) = format_match_insertion(m, quote_char, to_end, true);
         let ws = word_start.min(full_buf.len());
         let we = word_end.min(full_buf.len()).max(ws);
@@ -190,11 +204,19 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         new_rbuf.extend_from_slice(&inserted[cursor_rel..]);
         new_rbuf.extend_from_slice(&full_buf[we..]);
         write_zle_lr(state, &new_lbuf, &new_rbuf);
-        state.comp_mut().reset_menu();
-        if cs_list.as_bytes().windows(5).any(|w| w == b"force") || has_messages {
+        let rt = state.comp_mut();
+        rt.reset_menu();
+        if added_space {
+            rt.auto_suffix_len = 1;
+            rt.auto_suffix_char = Some(b' ');
+        } else if m.auto_remove_suffix && !m.suf.is_empty() {
+            rt.auto_suffix_len = m.suf.len();
+            rt.auto_suffix_char = m.suf.as_bytes().last().copied();
+        }
+        if cs_list.as_bytes().windows(5).any(|w| w == b"force") {
             emit_completion_list(&groups, state, world, host)?;
         }
-    } else if all_matches.len() > 1 {
+    } else if !all_matches.is_empty() {
         let ws = word_start.min(full_buf.len());
         let we = word_end.min(full_buf.len()).max(ws);
         let orig_word = &full_buf[ws..we];
@@ -216,12 +238,21 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         orig_prefix.extend_from_slice(analysis.prefix.as_bytes());
 
         // Check if unambiguous string changes (never shrinks) the word text on the line without entering menu.
+        // Competing `-x` messages (`has_messages`) suppress automatic prefix extension in Zsh.
+        // When the completion function rewrote `$IPREFIX` (e.g. `_arguments` expanding `--=` -> `--prop=`),
+        // any non-empty unambiguous change replaces `orig_word`.
+        let ipre_rewritten = all_matches
+            .first()
+            .is_some_and(|m| m.ipre != analysis.iprefix);
         let unambig_changes_text = !entering_menu
             && !want_menu
             && want_insert
+            && !has_messages
             && !unambig.is_empty()
             && if used_cline {
                 unambig.as_bytes() != orig_word && unambig.len() >= orig_word.len()
+            } else if ipre_rewritten {
+                unambig.as_bytes() != orig_word
             } else {
                 unambig.len() > orig_prefix.len() && unambig.as_bytes().starts_with(&orig_prefix)
             };
@@ -238,7 +269,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             // Reset menu so the next `\t` re-completes from the extended buffer and lists choices!
             state.comp_mut().reset_menu();
         } else if entering_menu || want_menu {
-            // Menu insertion (either immediate `compstate[insert]=menu` or 2nd Tab after listing):
+            // Menu insertion (either immediate `compstate[insert]=menu` or 2nd/3rd Tab after listing):
             // insert match 0; suppress duplicate list when entering from an already-shown list.
             let mut menu = CompMenuState {
                 active: true,
@@ -251,6 +282,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 current_index: Some(0),
                 last_groups: groups.clone(),
                 list_shown: want_list,
+                bash_pending: false,
                 last_lbuffer: lbuf.clone(),
                 last_rbuffer: rbuf.clone(),
             };
@@ -283,6 +315,9 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             } else {
                 (lbuf, rbuf)
             };
+            let defer_for_bash =
+                !is_list_only && bashautolist && (!was_bash_pending || suppress_bash_relist);
+            let show_now = want_list && !defer_for_bash;
             let menu = CompMenuState {
                 active: !is_list_only,
                 orig_buffer: SmallBytes::from(full_buf),
@@ -293,19 +328,50 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 matches: all_matches,
                 current_index: None,
                 last_groups: groups.clone(),
-                list_shown: want_list,
+                list_shown: show_now,
+                bash_pending: defer_for_bash,
                 last_lbuffer: cur_lbuf,
                 last_rbuffer: cur_rbuf,
             };
             state.comp_mut().menu = menu;
-            if want_list {
+            if show_now {
                 emit_completion_list(&groups, state, world, host)?;
             }
         }
-    } else if has_messages || cs_old_list.as_bytes() == b"keep" {
-        if has_messages {
-            emit_completion_list(&groups, state, world, host)?;
+    } else if cs_old_list.as_bytes() == b"keep" {
+        // `_oldlist` requested keeping the previous list/menu across Tab presses.
+        let kept_step = if entering_menu || want_menu {
+            let rt = state.comp_mut();
+            if rt.menu.active && !rt.menu.matches.is_empty() {
+                rt.menu.current_index = Some(0);
+                rt.menu.bash_pending = false;
+                if let Some((nl, nr)) = apply_menu_match(&rt.menu, 0, to_end) {
+                    rt.menu.last_lbuffer = nl.clone();
+                    rt.menu.last_rbuffer = nr.clone();
+                    Some((nl, nr))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((nl, nr)) = kept_step {
+            write_zle_lr(state, nl.as_bytes(), nr.as_bytes());
+        } else if want_list && !suppress_bash_relist {
+            let prev_groups = state
+                .comp
+                .as_deref()
+                .map(|c| c.menu.last_groups.clone())
+                .unwrap_or_default();
+            if !prev_groups.is_empty() {
+                emit_completion_list(&prev_groups, state, world, host)?;
+            }
         }
+    } else if has_messages {
+        emit_completion_list(&groups, state, world, host)?;
         state.comp_mut().reset_menu();
     } else {
         state.comp_mut().reset_menu();
