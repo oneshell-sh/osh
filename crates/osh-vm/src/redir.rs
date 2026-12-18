@@ -513,6 +513,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
             append: true,
             excl: false,
             cloexec: true,
+            nonblock: false,
         },
         OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
         OpenMode::ReadWrite => OpenFlags {
@@ -523,6 +524,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
             append: false,
             excl: false,
             cloexec: true,
+            nonblock: false,
         },
     };
     ctx.world.open_fd(&path, flags, 0o666).map_err(VmError::Sys)

@@ -333,7 +333,7 @@ impl HistFileTracker {
         path: &NulFreeBytes,
         saved_id_cutoff: Option<u64>,
     ) -> bool {
-        let fd = match world.open_fd(path, OpenFlags::READ_ONLY, 0) {
+        let fd = match world.open_fd(path, OpenFlags::READ_ONLY_NONBLOCK, 0) {
             Ok(fd) => fd,
             Err(e) if e.is_not_found() => return true,
             Err(_) => {
@@ -477,7 +477,7 @@ impl HistFileTracker {
 }
 
 fn inspect_disk_hist<W: OsWorld>(world: &mut W, path: &NulFreeBytes) -> DiskHistState {
-    let fd = match world.open_fd(path, OpenFlags::READ_ONLY, 0) {
+    let fd = match world.open_fd(path, OpenFlags::READ_ONLY_NONBLOCK, 0) {
         Ok(fd) => fd,
         Err(e) if e.is_not_found() => return DiskHistState::Missing,
         Err(_) => {

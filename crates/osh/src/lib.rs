@@ -143,4 +143,54 @@ mod tests {
             "fc -W must not truncate or overwrite file bytes when fstat_fd fails"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave16_histfile_fifo_does_not_block_startup_sync_or_exit() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("osh-w16-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fifo = dir.join("hist.fifo");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(mkfifo.success(), "mkfifo failed");
+
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut sess = ShellSession::new_fast(osh_sys::UnixWorld::new(), DialectId::Zsh, true);
+            let setup = format!(
+                "HISTFILE='{}'\nHISTSIZE=100\nSAVEHIST=100\nsetopt SHARE_HISTORY\n",
+                fifo_clone.display()
+            );
+            assert_eq!(sess.eval_source(setup.as_bytes()), ExitStatus::SUCCESS);
+            // None of startup (`inspect_disk_hist`), pre-prompt sync (`sync_locked`), or
+            // exit (`inspect_disk_hist`) may block on a writerless FIFO.
+            sess.host
+                .hist_tracker
+                .on_startup(&mut sess.state, &mut sess.world);
+            sess.host
+                .hist_tracker
+                .on_pre_prompt(&mut sess.state, &mut sess.world);
+            sess.state
+                .history
+                .push(0, SmallBytes::from("echo after_fifo"));
+            sess.host
+                .hist_tracker
+                .on_exit(&mut sess.state, &mut sess.world);
+            let _ = tx.send(());
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "HISTFILE pointing to a writerless FIFO blocked startup/sync/exit"
+        );
+        handle.join().expect("fifo test thread panicked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

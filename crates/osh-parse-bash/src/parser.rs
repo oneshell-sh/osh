@@ -424,11 +424,11 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         let mut args: SmallVec<[WordId; 4]> = SmallVec::new();
         let mut redirs: SmallVec<[RedirId; 2]> = SmallVec::new();
         let mut decl_scope: Option<AssignScope> = None;
-        let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
+        let mut decl_operands: SmallVec<[assign::DeclOperand; 4]> = SmallVec::new();
+        let mut decl_has_array = false;
         let mut decl_has_other_args = false;
         let mut decl_needs_predeclare = false;
         let mut decl_is_readonly = false;
-        let mut decl_flag_count = 0usize;
         let mut decl_options_ended = false;
 
         loop {
@@ -481,12 +481,10 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                     } else if let Some(scope) = decl_scope {
                         if !decl_options_ended && raw.as_bytes() == b"--" {
                             decl_options_ended = true;
-                            decl_flag_count += 1;
                         } else if !decl_options_ended
                             && let Some(next_sc) = update_decl_scope(scope, raw.as_bytes())
                         {
                             decl_scope = Some(next_sc);
-                            decl_flag_count += 1;
                             if raw.as_bytes().starts_with(b"-") && raw.as_bytes().contains(&b'r') {
                                 decl_is_readonly = true;
                             }
@@ -499,16 +497,20 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                             self.try_parse_decl_array_assign(&raw, tok.span, scope)?
                         {
                             decl_options_ended = true;
-                            decl_array_assigns.push(arr_a);
+                            decl_has_array = true;
+                            decl_operands.push(assign::DeclOperand::Array(arr_a));
                             continue;
                         } else if let Some(wid) = self.try_alloc_decl_scalar_word(&raw, tok.span)? {
                             decl_options_ended = true;
                             decl_has_other_args = true;
-                            args.push(wid);
+                            decl_operands.push(assign::DeclOperand::Word(wid));
                             continue;
                         } else {
                             decl_options_ended = true;
                             decl_has_other_args = true;
+                            let wid = self.alloc_word(raw.as_bytes(), tok.span)?;
+                            decl_operands.push(assign::DeclOperand::Word(wid));
+                            continue;
                         }
                     }
 
@@ -518,11 +520,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             }
         }
 
-        if assigns.is_empty()
-            && args.is_empty()
-            && redirs.is_empty()
-            && decl_array_assigns.is_empty()
-        {
+        if assigns.is_empty() && args.is_empty() && redirs.is_empty() && decl_operands.is_empty() {
             let bad = self.next_tok(true)?;
             return Err(Diagnostic::new(bad.span, "unexpected token"));
         }
@@ -534,18 +532,23 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             }
         }
 
-        if !decl_array_assigns.is_empty() {
+        if decl_has_array {
             return Ok(self.finalize_decl_array_assigns(
                 assigns,
                 args,
                 redirs,
-                decl_array_assigns,
+                decl_operands,
                 decl_has_other_args,
                 decl_needs_predeclare,
                 decl_is_readonly,
-                decl_flag_count,
                 start_span,
             ));
+        }
+
+        for op in decl_operands {
+            if let assign::DeclOperand::Word(wid) = op {
+                args.push(wid);
+            }
         }
 
         Ok(self.unit.alloc_stmt(

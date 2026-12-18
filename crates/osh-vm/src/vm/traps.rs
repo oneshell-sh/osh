@@ -47,6 +47,7 @@ pub(super) fn check_err_action<W: OsWorld>(
 
 pub(super) fn has_zerr_trap(state: &ShellState) -> bool {
     state.traps.get(TrapTrigger::Zerr).is_some()
+        || state.traps.get(TrapTrigger::Err).is_some()
         || state
             .interner
             .lookup(b"TRAPZERR")
@@ -59,7 +60,11 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     saved_status: ExitStatus,
 ) -> Result<Option<ControlFlow>, VmError> {
-    let trap_cmd = state.traps.get(TrapTrigger::Zerr).cloned();
+    let trap_cmd = state
+        .traps
+        .get(TrapTrigger::Zerr)
+        .or_else(|| state.traps.get(TrapTrigger::Err))
+        .cloned();
     let has_fn = state
         .interner
         .lookup(b"TRAPZERR")

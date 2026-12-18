@@ -440,6 +440,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             && opts.global_flag.is_none()
             && !make_local
             && !typeset_silent
+            && state.policy.dialect != osh_core::DialectId::Bash
             && matches!(cmd_name, "typeset" | "declare")
             && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
         {

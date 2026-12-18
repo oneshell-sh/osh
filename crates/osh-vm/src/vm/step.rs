@@ -79,7 +79,7 @@ impl ShellVm {
                         );
                         state.last_status = ExitStatus::FAILURE;
                         frames.last_mut().expect("active frame").pc = fail_target as usize;
-                        return Ok(ControlFlow::Normal);
+                        return check_err_action(state, world, host);
                     }
                 };
                 saved.extend_proc_subs(psubs);

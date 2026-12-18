@@ -126,6 +126,7 @@ pub struct OpenFlags {
     pub append: bool,
     pub excl: bool,
     pub cloexec: bool,
+    pub nonblock: bool,
 }
 
 impl OpenFlags {
@@ -138,6 +139,19 @@ impl OpenFlags {
         append: false,
         excl: false,
         cloexec: true,
+        nonblock: false,
+    };
+
+    /// Read-only with `O_CLOEXEC | O_NONBLOCK` (avoids blocking indefinitely on FIFOs before `fstat`).
+    pub const READ_ONLY_NONBLOCK: Self = Self {
+        read: true,
+        write: false,
+        create: false,
+        trunc: false,
+        append: false,
+        excl: false,
+        cloexec: true,
+        nonblock: true,
     };
 
     /// Write-only, create if missing, without truncating existing bytes, with `O_CLOEXEC`.
@@ -149,6 +163,7 @@ impl OpenFlags {
         append: false,
         excl: false,
         cloexec: true,
+        nonblock: false,
     };
 
     /// Write-only, create if missing, truncate existing, with `O_CLOEXEC`.
@@ -160,6 +175,7 @@ impl OpenFlags {
         append: false,
         excl: false,
         cloexec: true,
+        nonblock: false,
     };
 
     /// Write-only, create if missing, append, with `O_CLOEXEC`.
@@ -171,6 +187,7 @@ impl OpenFlags {
         append: true,
         excl: false,
         cloexec: true,
+        nonblock: false,
     };
 
     /// Translates portable flags into platform `libc::O_*` bitflags.
@@ -196,6 +213,9 @@ impl OpenFlags {
         }
         if self.cloexec {
             flags |= libc::O_CLOEXEC;
+        }
+        if self.nonblock {
+            flags |= libc::O_NONBLOCK;
         }
         flags
     }

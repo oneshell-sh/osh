@@ -552,3 +552,84 @@ fn wave15_mapfile_assoc_array_target_preserves_entire_stdin_stream() {
         );
     }
 }
+
+#[test]
+fn wave16_push_redirs_failure_honors_errexit_err_trap_and_suppression() {
+    let cases = [
+        "set -e; declare -ra a=(x) </nonexistent_osh_w16 2>/dev/null; echo continued",
+        "set -e; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo continued",
+        "trap 'echo err_hit:$?' ERR; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo after:$?",
+        "set -e; if { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; then echo then; else echo else:$?; fi; echo ok",
+        "set -e; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null || echo recovered:$?",
+        "{ echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo ordinary:$?",
+    ];
+    for script in cases {
+        let (b_out, b_rc) = run_bash(script);
+        let (o_out, o_rc) = run_osh_bash(script);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (b_out.clone(), b_rc),
+            "bash PushRedirs err handling mismatch for `{script}`:\n  osh={:?} ({o_rc})\n  bash={:?} ({b_rc})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&b_out),
+        );
+    }
+
+    // Also verify Zsh dialect (`setopt ERR_EXIT` + `ZERR` trap + suppressed `if`/`||`).
+    let zsh_cases = [
+        "setopt ERR_EXIT; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo continued",
+        "trap 'echo zerr:$?' ZERR; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null; echo after:$?",
+        "setopt ERR_EXIT; { echo hi; } >/nonexistent_osh_w16/x 2>/dev/null || echo recovered:$?",
+    ];
+    for script in zsh_cases {
+        let (z_out, _, z_rc) = common::run_cmd(common::ZSH_BIN, &["-fc", script]);
+        let (oz_out, _, oz_rc) = common::run_cmd(OSH_BIN, &["-fc", script]);
+        assert_eq!(
+            (oz_out.clone(), oz_rc),
+            (z_out.clone(), z_rc),
+            "zsh PushRedirs err handling mismatch for `{script}`:\n  osh={:?} ({oz_rc})\n  zsh={:?} ({z_rc})",
+            String::from_utf8_lossy(&oz_out),
+            String::from_utf8_lossy(&z_out),
+        );
+    }
+}
+
+#[test]
+fn wave16_bash_prefix_only_and_interleaved_array_declarations() {
+    let dir = std::env::temp_dir().join(format!("osh-w16-decl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let redir_out = dir.join("redir.out");
+
+    let redir_case = format!(
+        "SECRET=topsecret; X=ok declare a=(hello) >'{p}'; echo \"sz=$(wc -c <'{p}' | tr -d ' '):a=${{a[0]}}:X=${{X-unset}}\"",
+        p = redir_out.display(),
+    );
+    let cases = [
+        // Finding #3: prefix-only array declarations must NOT dump shell variables to stdout or redirections.
+        "SECRET=topsecret; out=$(X=ok declare a=(hello)); echo \"len=${#out}:X=${X-unset}\"",
+        "SECRET=topsecret; out=$(X=ok declare -a a=(hello)); echo \"len=${#out}:X=${X-unset}\"",
+        "SECRET=topsecret; out=$(X=ok declare -ra a=(hello)); echo \"len=${#out}:X=${X-unset}\"",
+        &redir_case,
+        // Finding #4: scalar-first, interleaved, and prefix+array side effects must match Bash order.
+        "i=0; declare -a b=$((++i)) a=($((++i))); echo \"$b ${a[0]}\"",
+        "i=0; declare -ra b=$((++i)) a=($((++i))) c=$((++i)); echo \"$b:${a[0]}:$c\"",
+        "i=0; declare -ra b=$((++i)) a=($((++i))) c=$((++i)); (b=x 2>/dev/null); rb=$?; (a=(x) 2>/dev/null); ra=$?; (c=x 2>/dev/null); rc=$?; echo \"ro=$rb,$ra,$rc\"",
+        "i=0; X=$((++i)) declare -a a=($((++i))); echo \"$i:${a[0]}:${X-unset}\"",
+        "i=0; X=$((++i)) declare -ra a=($((++i))); echo \"$i:${a[0]}:${X-unset}\"",
+        "i=0; X=$((++i)) declare -a b=$((++i)) a=($((++i))); echo \"$i:$b:${a[0]}:${X-unset}\"",
+        "f() { X=ok readonly a=(hello); }; f; echo \"fn_ro:${a[0]}:${X-unset}\"",
+    ];
+    for script in cases {
+        let (b_out, b_rc) = run_bash(script);
+        let (o_out, o_rc) = run_osh_bash(script);
+        assert_eq!(
+            (o_out.clone(), o_rc),
+            (b_out.clone(), b_rc),
+            "bash prefix/interleaved decl mismatch for `{script}`:\n  osh={:?} ({o_rc})\n  bash={:?} ({b_rc})",
+            String::from_utf8_lossy(&o_out),
+            String::from_utf8_lossy(&b_out),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
