@@ -530,6 +530,7 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
         return Ok(());
     }
     let saved_status = ctx.state.last_status;
+    let mut interrupt_unhandled = false;
     for sig in pending {
         let runs = if sig == SIG_CHLD {
             reap_completed_bg_jobs(ctx.state, ctx.world)
@@ -550,8 +551,18 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
                 let _ = ctx
                     .host
                     .eval_bytes(ctx.state, ctx.world, dialect, fn_name)?;
+            } else if sig == Signal(2)
+                && ctx.state.interactive
+                && !matches!(action, Some(TrapAction::Ignore))
+            {
+                interrupt_unhandled = true;
             }
         }
+    }
+    if interrupt_unhandled {
+        let status = ExitStatus(130);
+        ctx.state.last_status = status;
+        return Err(VmError::Aborted(status));
     }
     ctx.state.last_status = saved_status;
     Ok(())

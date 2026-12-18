@@ -207,20 +207,17 @@ fn hoist_loop_epoch_guards(
             collect_active_guards_at_end(&func.blocks[preheader.index()].insts);
         let header_params = func.blocks[header.index()].params.clone();
 
-        // Collect candidate loop-invariant GuardEpoch instructions inside the loop in RPO order.
+        // Collect loop-invariant GuardEpoch instructions from the loop header only (guaranteed
+        // to execute on every loop entry, so hoisting into the preheader with header's deopt
+        // state cannot speculatively trap on untaken conditional branches).
         let mut candidates = Vec::new();
-        for &bb in rpo {
-            if !loop_mask[bb.index()] {
-                continue;
-            }
-            for &(ref inst, span) in &func.blocks[bb.index()].insts {
-                if let MirInst::GuardEpoch {
-                    expected_epoch_val,
-                    deopt,
-                } = *inst
-                {
-                    candidates.push((expected_epoch_val, deopt, span));
-                }
+        for &(ref inst, span) in &func.blocks[header.index()].insts {
+            if let MirInst::GuardEpoch {
+                expected_epoch_val,
+                deopt,
+            } = *inst
+            {
+                candidates.push((expected_epoch_val, deopt, span));
             }
         }
 

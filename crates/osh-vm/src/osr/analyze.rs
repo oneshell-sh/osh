@@ -85,10 +85,7 @@ impl<'a> Analyzer<'a> {
         self.state.interner.try_resolve(sym).is_some_and(|name| {
             name.is_empty()
                 || name.iter().all(u8::is_ascii_digit)
-                || matches!(
-                    name,
-                    b"SECONDS" | b"RANDOM" | b"ZSH_SUBSHELL" | b"_" | b"sysparams" | b"FUNCNEST"
-                )
+                || is_lazy_special_name(name)
                 || name.starts_with(b"$+")
         })
     }
@@ -596,4 +593,96 @@ pub(super) fn analyze_osr_loop(
         inlined_funcs: analyzer.inlined_funcs,
         span: *span,
     })
+}
+
+/// Returns `true` when `name` is a lazy/dynamic special parameter synthesized on demand
+/// (matching `expand/lazy_params.rs` and `arith/parse.rs`), so Tier-2 OSR and Whole-Function
+/// JIT must never treat an unmaterialized absence in `state.scopes` as `0` / `""`.
+#[must_use]
+pub(super) fn is_lazy_special_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"0" | b"_"
+            | b"OPTIND"
+            | b"OPTARG"
+            | b"ZSH_VERSION"
+            | b"ZSH_PATCHLEVEL"
+            | b"ZSH_NAME"
+            | b"ZSH_ARGZERO"
+            | b"OSTYPE"
+            | b"MACHTYPE"
+            | b"CPUTYPE"
+            | b"VENDOR"
+            | b"HOST"
+            | b"USERNAME"
+            | b"UID"
+            | b"EUID"
+            | b"GID"
+            | b"EGID"
+            | b"PPID"
+            | b"TTY"
+            | b"LINENO"
+            | b"EPOCHSECONDS"
+            | b"EPOCHREALTIME"
+            | b"epochtime"
+            | b"ZSH_EVAL_CONTEXT"
+            | b"zsh_eval_context"
+            | b"IFS"
+            | b"SECONDS"
+            | b"RANDOM"
+            | b"ZSH_SUBSHELL"
+            | b"PWD"
+            | b"ERRNO"
+            | b"FUNCNEST"
+            | b"TRY_BLOCK_ERROR"
+            | b"PIPESTATUS"
+            | b"pipestatus"
+            | b"status"
+            | b"sysparams"
+            | b"modules"
+            | b"widgets"
+            | b"options"
+            | b"functions"
+            | b"functions_source"
+            | b"funcstack"
+            | b"functrace"
+            | b"funcfiletrace"
+            | b"funcsourcetrace"
+            | b"parameters"
+            | b"aliases"
+            | b"galiases"
+            | b"saliases"
+            | b"dis_aliases"
+            | b"dis_galiases"
+            | b"dis_saliases"
+            | b"dis_builtins"
+            | b"dis_functions"
+            | b"dis_reswords"
+            | b"builtins"
+            | b"reswords"
+            | b"nameddirs"
+            | b"userdirs"
+            | b"langinfo"
+            | b"dirstack"
+            | b"argv"
+            | b"ARGC"
+            | b"path"
+            | b"PATH"
+            | b"fpath"
+            | b"FPATH"
+            | b"CDPATH"
+            | b"MANPATH"
+            | b"MAILPATH"
+            | b"MODULE_PATH"
+            | b"commands"
+            | b"MATCH"
+            | b"MBEGIN"
+            | b"MEND"
+            | b"match"
+            | b"mbegin"
+            | b"mend"
+            | b"signals"
+            | b"histwords"
+            | b"history"
+    )
 }

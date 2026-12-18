@@ -46,20 +46,16 @@ pub(crate) struct SessionHost {
     pub(crate) vm_pool: Vec<ShellVm>,
     pub(crate) hist_tracker: HistFileTracker,
     pub(crate) interactive_hist_enabled: bool,
+    pub(crate) eval_depth: u32,
 }
 
 impl SessionHost {
     pub(crate) fn for_dialect(dialect: DialectId) -> Self {
         Self {
             frontend: AnyFrontend::for_dialect(dialect),
-            aliases: AliasSnapshot::default(),
             bc_cache: BytecodeDiskCache::new(false),
-            next_source_id: 0,
             jit_enabled: true,
-            shared_chunk_cache: SharedChunkCache::new(),
-            vm_pool: Vec::new(),
-            hist_tracker: HistFileTracker::default(),
-            interactive_hist_enabled: false,
+            ..Self::default()
         }
     }
 

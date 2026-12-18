@@ -48,11 +48,11 @@ pub(crate) const FAST_SLICE_LEN_OFFSET: i32 = std::mem::offset_of!(FastSlice, le
 pub(crate) const FAST_SLICE_PAD_OFFSET: i32 = std::mem::offset_of!(FastSlice, _pad) as i32;
 
 /// Root-origin tag bits packed into `FastSlice::_pad` so inline JIT `TrimFast` skips `origins`.
-const FAST_SLICE_TAG_MASK: u32 = 0xC000_0000;
-const FAST_SLICE_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
-const FAST_SLICE_TAG_LITERAL: u32 = 0x4000_0000;
-const FAST_SLICE_TAG_INIT_VAR: u32 = 0x8000_0000;
-const FAST_SLICE_TAG_OWNED: u32 = u32::MAX;
+pub(super) const FAST_SLICE_TAG_MASK: u32 = 0xC000_0000;
+pub(super) const FAST_SLICE_PAYLOAD_MASK: u32 = 0x3FFF_FFFF;
+pub(super) const FAST_SLICE_TAG_LITERAL: u32 = 0x4000_0000;
+pub(super) const FAST_SLICE_TAG_INIT_VAR: u32 = 0x8000_0000;
+pub(super) const FAST_SLICE_TAG_OWNED: u32 = u32::MAX;
 
 /// Byte stride and field offsets of [`FastPatEntry`] for inline JIT `TrimFast` ping-ponging.
 pub(crate) const FAST_PAT_SIZE: i64 = std::mem::size_of::<FastPatEntry>() as i64;
@@ -311,7 +311,7 @@ impl OsrBridge<'_> {
             self.origins[dst_idx] = SliceOrigin::Empty;
             return;
         }
-        if self.origins[src_idx] == SliceOrigin::Owned {
+        if crate::osr_rt::helpers::is_slot_owned(self, src_idx) {
             let Some(end) = start.checked_add(new_len) else {
                 return;
             };
@@ -326,7 +326,7 @@ impl OsrBridge<'_> {
         };
         // SAFETY: `src_idx` and `dst_idx` are in bounds; verify `start + new_len <= src.len`
         // before offsetting `src.ptr`.
-        unsafe {
+        let src_fs = unsafe {
             let src = *self.slices_ptr.add(src_idx);
             let Some(end) = start.checked_add(new_len) else {
                 return;
@@ -339,8 +339,9 @@ impl OsrBridge<'_> {
                 len: len_u32,
                 _pad: src._pad,
             };
-        }
-        self.origins[dst_idx] = self.origins[src_idx];
+            src
+        };
+        self.origins[dst_idx] = crate::osr_rt::helpers::effective_origin(self, src_idx, src_fs);
     }
 
     #[inline]

@@ -696,8 +696,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     };
     let anon_traced = *traced;
-    let depth = frames.iter().filter(|f| f.is_function).count();
-    if depth >= state.max_call_depth as usize {
+    if super::current_function_depth(state) >= super::effective_funcnest(vm, state) {
         return Err(VmError::MaxCallDepth);
     }
     vm.push_proc_sub_scope();

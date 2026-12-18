@@ -636,7 +636,7 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
         check_pc(lm.cond_pc)?;
         check_pc(lm.exit_pc)?;
     }
-    Ok(())
+    osh_hir::verify_hir(&chunk.unit).map_err(|_| BytecodeCodecError::InvalidArchive)
 }
 
 #[cfg(test)]

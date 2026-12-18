@@ -565,6 +565,7 @@ impl FuncLowerCtx<'_> {
 
             self.b.switch_to_block(next_bb);
             cur = after_cond;
+            cur.status = self.b.const_int(1, self.span);
         }
 
         if let Some(eb) = else_body {

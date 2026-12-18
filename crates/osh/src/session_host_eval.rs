@@ -13,6 +13,10 @@ use crate::bc_cache::{
 };
 use crate::session_host::{ParseOrigin, SessionHost};
 
+/// Maximum nested recursive `eval`/`source`/`exec_hir_unit` depth before aborting cleanly
+/// instead of overflowing the native Rust stack.
+const MAX_EVAL_DEPTH: u32 = 200;
+
 impl<W: OsWorld> EvalHost<W> for SessionHost {
     fn eval_bytes(
         &mut self,
@@ -21,6 +25,10 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: DialectId,
         source: &[u8],
     ) -> Result<ExitStatus, VmError> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(VmError::MaxCallDepth);
+        }
+        self.eval_depth += 1;
         let prev_dialect = state.policy.dialect;
         if prev_dialect != dialect {
             state.policy_mut().dialect = dialect;
@@ -40,6 +48,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         if state.policy.dialect != prev_dialect {
             state.policy_mut().dialect = prev_dialect;
         }
+        self.eval_depth -= 1;
         res
     }
 
@@ -51,7 +60,11 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         dialect: Option<DialectId>,
         args: &[SmallBytes],
     ) -> Result<ExitStatus, VmError> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(VmError::MaxCallDepth);
+        }
         let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
+        self.eval_depth += 1;
         let zwc_prefix = state.zsh_diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
         let prev_comments = state.syntax.interactive_comments;
@@ -108,6 +121,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         if let Some(old) = prev_positional {
             state.scopes.set_positional_params(old);
         }
+        self.eval_depth -= 1;
         match res {
             Err(VmError::Control(ControlFlow::Return(status))) => {
                 state.last_status = status;
@@ -123,10 +137,15 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         world: &mut W,
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(VmError::MaxCallDepth);
+        }
+        self.eval_depth += 1;
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let res = nested_vm.exec_hir(state, world, &mut builtins, self, unit);
         self.return_vm(nested_vm);
+        self.eval_depth -= 1;
         res
     }
 

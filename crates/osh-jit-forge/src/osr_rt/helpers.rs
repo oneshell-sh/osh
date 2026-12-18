@@ -222,19 +222,50 @@ pub(super) extern "C" fn osh_rt_bytes_copy(
             break;
         }
     }
-    if bridge.origins[src_idx] == SliceOrigin::Owned {
+    if is_slot_owned(bridge, src_idx) {
         let cloned = bridge.owned_slots[src_idx].clone();
         if !bridge.write_owned(dst_idx, cloned) {
             return bridge.empty_slot_idx as i64;
         }
     } else {
         // SAFETY: `src_idx` and `dst_idx` are in bounds of `slices_ptr`.
-        unsafe {
-            *bridge.slices_ptr.add(dst_idx) = *bridge.slices_ptr.add(src_idx);
-        }
-        bridge.origins[dst_idx] = bridge.origins[src_idx];
+        let src_fs = unsafe {
+            let fs = *bridge.slices_ptr.add(src_idx);
+            *bridge.slices_ptr.add(dst_idx) = fs;
+            fs
+        };
+        bridge.origins[dst_idx] = effective_origin(bridge, src_idx, src_fs);
     }
     dst_idx as i64
+}
+
+#[inline]
+pub(super) fn is_slot_owned(bridge: &OsrBridge<'_>, idx: usize) -> bool {
+    if bridge.origins.get(idx) != Some(&SliceOrigin::Owned) || idx >= bridge.slices_len {
+        return false;
+    }
+    // SAFETY: `idx < bridge.slices_len` verified above.
+    unsafe { (*bridge.slices_ptr.add(idx))._pad == super::FAST_SLICE_TAG_OWNED }
+}
+
+#[inline]
+pub(super) fn effective_origin(bridge: &OsrBridge<'_>, idx: usize, fs: FastSlice) -> SliceOrigin {
+    if fs.len == 0 {
+        return SliceOrigin::Empty;
+    }
+    let tag = fs._pad & super::FAST_SLICE_TAG_MASK;
+    let payload = fs._pad & super::FAST_SLICE_PAYLOAD_MASK;
+    if tag == super::FAST_SLICE_TAG_LITERAL {
+        return SliceOrigin::Literal(payload);
+    }
+    if tag == super::FAST_SLICE_TAG_INIT_VAR {
+        return SliceOrigin::InitVar(payload);
+    }
+    bridge
+        .origins
+        .get(idx)
+        .copied()
+        .unwrap_or(SliceOrigin::Empty)
 }
 
 pub(super) extern "C" fn osh_rt_array_get(

@@ -216,16 +216,18 @@ impl FuncLowerCtx<'_> {
 
         let after_cond = match kind {
             FuncLoopKind::While(cond) => {
-                let (flag, after) = self.lower_cond(cond, hdr_state)?;
+                let (flag, mut after) = self.lower_cond(cond, hdr_state)?;
                 self.b
                     .branch(flag, body_bb, vec![], cond_exit_bb, after.to_args());
+                after.status = self.b.const_int(0, self.span);
                 after
             }
             FuncLoopKind::Until(cond) => {
-                let (flag, after) = self.lower_cond(cond, hdr_state)?;
+                let (flag, mut after) = self.lower_cond(cond, hdr_state)?;
                 let keep = self.b.bool_not(flag, self.span);
                 self.b
                     .branch(keep, body_bb, vec![], cond_exit_bb, after.to_args());
+                after.status = self.b.const_int(1, self.span);
                 after
             }
             FuncLoopKind::CFor { cond, .. } => {

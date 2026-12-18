@@ -37,7 +37,7 @@ impl<W: OsWorld> ShellSession<W> {
     /// Lazily constructs [`ZleEditor`] only when called, keeping non-interactive startup
     /// (`osh -fc ':'`) completely free of ZLE allocations.
     pub fn run_interactive_zle(&mut self) -> ExitStatus {
-        install_interactive_signals(&mut self.world);
+        install_interactive_signals(&self.state, &mut self.world);
 
         let is_tty = self.world.isatty(Fd::STDIN);
         let shell_pgid = capture_shell_pgid(&mut self.world, is_tty);
@@ -122,13 +122,33 @@ impl<W: OsWorld> ShellSession<W> {
     }
 }
 
-fn install_interactive_signals<W: OsWorld>(world: &mut W) {
-    let _ = world.set_signal_disposition(SIG_INT, SigDisp::Catch);
-    let _ = world.set_signal_disposition(SIG_QUIT, SigDisp::Ignore);
-    let _ = world.set_signal_disposition(SIG_TSTP, SigDisp::Ignore);
-    let _ = world.set_signal_disposition(SIG_TTIN, SigDisp::Ignore);
-    let _ = world.set_signal_disposition(SIG_TTOU, SigDisp::Ignore);
-    let _ = world.set_signal_disposition(SIG_WINCH, SigDisp::Catch);
+fn install_interactive_signals<W: OsWorld>(state: &ShellState, world: &mut W) {
+    let defaults: [(Signal, SigDisp, &[u8]); 6] = [
+        (SIG_INT, SigDisp::Catch, b"TRAPINT"),
+        (SIG_QUIT, SigDisp::Ignore, b"TRAPQUIT"),
+        (SIG_TSTP, SigDisp::Ignore, b"TRAPTSTP"),
+        (SIG_TTIN, SigDisp::Ignore, b"TRAPTTIN"),
+        (SIG_TTOU, SigDisp::Ignore, b"TRAPTTOU"),
+        (SIG_WINCH, SigDisp::Catch, b"TRAPWINCH"),
+    ];
+    for (sig, default_disp, trap_fn) in defaults {
+        let has_trap_fn = state
+            .interner
+            .lookup(trap_fn)
+            .is_some_and(|sym| state.functions.contains(sym));
+        let disp = match state.traps.get(osh_state::TrapTrigger::Signal(sig)) {
+            Some(osh_state::TrapAction::Ignore) => SigDisp::Ignore,
+            Some(osh_state::TrapAction::Run { .. }) => SigDisp::Catch,
+            Some(osh_state::TrapAction::Default) | None => {
+                if has_trap_fn {
+                    SigDisp::Catch
+                } else {
+                    default_disp
+                }
+            }
+        };
+        let _ = world.set_signal_disposition(sig, disp);
+    }
 }
 
 fn capture_shell_pgid<W: OsWorld>(world: &mut W, is_tty: bool) -> Option<Pgid> {
@@ -158,7 +178,7 @@ fn restore_interactive_tty<W: OsWorld>(
     shell_pgid: Option<Pgid>,
     initial_termios: Option<&SavedTermios>,
 ) {
-    install_interactive_signals(world);
+    install_interactive_signals(state, world);
     if let Some(pgid) = shell_pgid {
         let _ = world.tcsetpgrp(Fd::STDIN, pgid);
     }

@@ -129,7 +129,7 @@ impl ShellVm {
                             has_temp_env,
                         } => {
                             let (func_name, func_dialect) = (entry.name, entry.dialect);
-                            let depth = frames.iter().filter(|f| f.is_function).count();
+                            let depth = current_function_depth(state);
                             if depth >= effective_funcnest(self, state) {
                                 if has_temp_env {
                                     let _ = state.scopes.pop_frame();
@@ -604,7 +604,16 @@ impl ShellVm {
     }
 }
 
-fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
+pub(super) fn current_function_depth(state: &ShellState) -> usize {
+    state
+        .scopes
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, osh_state::ScopeKind::Function { .. }))
+        .count()
+}
+
+pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
     vm.lookup_funcnest_sym(&state.interner)
         .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
