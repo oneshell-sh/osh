@@ -17,9 +17,10 @@ pub(super) use crate::expand::lazy_tables::resolve_arg0;
 use crate::expand::lazy_tables::{
     LazyKind, TraceMode, ZSH_RESWORDS, build_alias_assoc, build_colon_array, build_fpath_array,
     build_fpath_scalar, build_funcstack, build_functions_assoc, build_functrace,
-    build_modules_assoc, build_parameters_assoc, check_indexed_exists, default_ostype,
-    default_vendor, format_autoload_body, format_widget_kind, is_lazy_assoc_table,
-    is_locally_shadowed, lazy_special_type_meta, lookup_lazy_spec, lookup_scope_scalar,
+    build_jobdirs_assoc, build_jobstates_assoc, build_jobtexts_assoc, build_modules_assoc,
+    build_parameters_assoc, check_indexed_exists, default_ostype, default_vendor,
+    format_autoload_body, format_widget_kind, is_lazy_assoc_table, is_locally_shadowed,
+    lazy_special_type_meta, lookup_job_assoc_entry, lookup_lazy_spec, lookup_scope_scalar,
     lookup_scope_scalar_sep, resolve_single_parameter_type, resolve_special, sorted_assoc,
 };
 use crate::expand::param::slice_ops::{join_with_ifs, split_param_val_by_ifs};
@@ -477,6 +478,9 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         ),
+        b"jobdirs" => build_jobdirs_assoc(&ctx.state.jobs),
+        b"jobstates" => build_jobstates_assoc(&ctx.state.jobs),
+        b"jobtexts" => build_jobtexts_assoc(&ctx.state.jobs),
         b"langinfo" => build_langinfo_assoc(ctx),
         b"dirstack" => ParamVal::Array(ctx.state.dir_stack.clone()),
         b"argv" => ParamVal::Array(ctx.state.scopes.positional_params().to_vec()),
@@ -663,6 +667,9 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             .get(k)
             .map_or(ParamVal::Unset, |v| ParamVal::Scalar(v.clone())),
         b"parameters" => resolve_single_parameter_type(ctx, k),
+        b"jobdirs" | b"jobstates" | b"jobtexts" => {
+            lookup_job_assoc_entry(&ctx.state.jobs, table, k)
+        }
         b"langinfo" => lookup_langinfo_entry(ctx, k).map_or(ParamVal::Unset, ParamVal::Scalar),
         _ => return Ok(None),
     };

@@ -219,6 +219,13 @@ fn zpty_spawn<W: OsWorld>(
     };
 
     let cmdline = format_quoted_command(cmd_args);
+    let mut eval_cmdline = Vec::new();
+    for (i, arg) in cmd_args.iter().enumerate() {
+        if i > 0 {
+            eval_cmdline.push(b' ');
+        }
+        eval_cmdline.extend_from_slice(arg.as_bytes());
+    }
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             osh_vm::prepare_forked_child_fds(state, world, osh_vm::ForkChildPolicy::HELPER);
@@ -241,7 +248,7 @@ fn zpty_spawn<W: OsWorld>(
             state.interactive = false;
             state.subshell_depth = state.subshell_depth.saturating_add(1);
             let status = host
-                .eval_bytes(state, world, state.policy.dialect, cmdline.as_bytes())
+                .eval_bytes(state, world, state.policy.dialect, &eval_cmdline)
                 .unwrap_or(ExitStatus::FAILURE);
             world.exit_subshell(status);
         }
@@ -447,7 +454,6 @@ fn zpty_read<W: OsWorld>(
     }
 
     let mut data = Vec::new();
-    let mut chunk = [0u8; 4096];
     if let Some(pat_arg) = pattern {
         let pat = compile_pattern_bytes(
             pat_arg.as_bytes(),
@@ -457,11 +463,57 @@ fn zpty_read<W: OsWorld>(
                 nocase: state.policy.glob_nocase,
             },
         );
-        loop {
-            match read_pty_chunk(world, master_fd, &mut chunk) {
+        let mut byte = [0u8; 1];
+        let matched = loop {
+            if nonblocking_check && !data.is_empty() && !is_pty_readable(world, master_fd) {
+                break pat.is_match(&data);
+            }
+            match read_pty_chunk(world, master_fd, &mut byte) {
                 PtyRead::Bytes(n) => {
-                    data.extend_from_slice(&chunk[..n]);
+                    data.extend_from_slice(&byte[..n]);
                     if pat.is_match(&data) {
+                        break true;
+                    }
+                }
+                PtyRead::Eof => {
+                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                        let _ = poll_reap_entry(world, entry);
+                    }
+                    break pat.is_match(&data);
+                }
+                PtyRead::WouldBlock => break pat.is_match(&data),
+            }
+        };
+        if let Some(var_name) = param_name {
+            let sym = state.intern(var_name.as_bytes());
+            let policy = state.policy.clone();
+            state.scopes.set_var(
+                sym,
+                Value::Scalar(SmallBytes::from(data)),
+                AssignScope::Default,
+                &policy,
+            )?;
+        }
+        return Ok(if matched {
+            ExitStatus::SUCCESS
+        } else {
+            ExitStatus::FAILURE
+        });
+    }
+
+    if let Some(var_name) = param_name {
+        // `zpty -r name param` (without a pattern) reads a single line (up to and including `\n`)
+        // matching Zsh `Src/Modules/zpty.c`, so sequential `zpty -r name REPLY` calls never
+        // over-consume subsequent lines. Under `-t`, stop immediately once no more bytes are ready.
+        let mut byte = [0u8; 1];
+        loop {
+            if nonblocking_check && !data.is_empty() && !is_pty_readable(world, master_fd) {
+                break;
+            }
+            match read_pty_chunk(world, master_fd, &mut byte) {
+                PtyRead::Bytes(n) => {
+                    data.extend_from_slice(&byte[..n]);
+                    if byte[0] == b'\n' {
                         break;
                     }
                 }
@@ -469,33 +521,14 @@ fn zpty_read<W: OsWorld>(
                     if let Some(entry) = state.zpty_table.get_mut(name) {
                         let _ = poll_reap_entry(world, entry);
                     }
-                    if pat.is_match(&data) {
-                        break;
-                    }
-                    return Ok(ExitStatus::FAILURE);
+                    break;
                 }
-                PtyRead::WouldBlock => {
-                    if pat.is_match(&data) {
-                        break;
-                    }
-                    return Ok(ExitStatus::FAILURE);
-                }
+                PtyRead::WouldBlock => break,
             }
         }
-    } else {
-        match read_pty_chunk(world, master_fd, &mut chunk) {
-            PtyRead::Bytes(n) => data.extend_from_slice(&chunk[..n]),
-            PtyRead::Eof => {
-                if let Some(entry) = state.zpty_table.get_mut(name) {
-                    let _ = poll_reap_entry(world, entry);
-                }
-                return Ok(ExitStatus::FAILURE);
-            }
-            PtyRead::WouldBlock => return Ok(ExitStatus::FAILURE),
+        if data.is_empty() {
+            return Ok(ExitStatus::FAILURE);
         }
-    }
-
-    if let Some(var_name) = param_name {
         let sym = state.intern(var_name.as_bytes());
         let policy = state.policy.clone();
         state.scopes.set_var(
@@ -504,10 +537,43 @@ fn zpty_read<W: OsWorld>(
             AssignScope::Default,
             &policy,
         )?;
-    } else {
-        write_all_fd(world, Fd::STDOUT, &data)?;
+        return Ok(ExitStatus::SUCCESS);
     }
-    Ok(ExitStatus::SUCCESS)
+
+    // `zpty -r name` (no parameter) streams all output until EOF (or until drained under `-t`/`-b`).
+    let mut chunk = [0u8; 4096];
+    let mut saw_any = false;
+    loop {
+        if nonblocking_check && saw_any && !is_pty_readable(world, master_fd) {
+            break;
+        }
+        match read_pty_chunk(world, master_fd, &mut chunk) {
+            PtyRead::Bytes(n) => {
+                saw_any = true;
+                write_all_fd(world, Fd::STDOUT, &chunk[..n])?;
+            }
+            PtyRead::Eof => {
+                if let Some(entry) = state.zpty_table.get_mut(name) {
+                    let _ = poll_reap_entry(world, entry);
+                }
+                break;
+            }
+            PtyRead::WouldBlock => break,
+        }
+    }
+    Ok(if saw_any {
+        ExitStatus::SUCCESS
+    } else {
+        ExitStatus::FAILURE
+    })
+}
+
+fn is_pty_readable<W: OsWorld>(world: &mut W, fd: Fd) -> bool {
+    world
+        .poll_readable(&[fd], 0)
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.readable)
 }
 
 enum PtyRead {

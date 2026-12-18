@@ -384,6 +384,7 @@ pub struct HistoryStore {
     entries: Vec<HistoryEntry>,
     next_id: u64,
     max_entries: usize,
+    last_subst: Option<(SmallBytes, SmallBytes)>,
 }
 
 impl HistoryStore {
@@ -401,6 +402,7 @@ impl HistoryStore {
             entries: Vec::new(),
             next_id: 0,
             max_entries,
+            last_subst: None,
         }
     }
 
@@ -431,6 +433,25 @@ impl HistoryStore {
         self.push(timestamp, SmallBytes::from_slice(cmd))
     }
 
+    /// Formats a single history entry for on-disk Zsh history files, escaping internal newlines
+    /// as `\\\n` and appending a guard space when an entry ends with `\`.
+    pub fn format_entry_for_file(entry: &HistoryEntry, extended: bool, out: &mut Vec<u8>) {
+        if extended {
+            out.extend_from_slice(format!(": {}:0;", entry.timestamp.max(0)).as_bytes());
+        }
+        let cmd = entry.command.as_bytes();
+        for &b in cmd {
+            if b == b'\n' {
+                out.push(b'\\');
+            }
+            out.push(b);
+        }
+        if cmd.ends_with(b"\\") {
+            out.push(b' ');
+        }
+        out.push(b'\n');
+    }
+
     /// Parses and loads history records from `bytes` (plain or Zsh `EXTENDED_HISTORY`, honoring
     /// trailing backslash line continuations). Returns the number of entries loaded.
     pub fn load_from_bytes(&mut self, bytes: &[u8]) -> usize {
@@ -446,10 +467,17 @@ impl HistoryStore {
                 buf.push(b'\n');
                 continue;
             }
-            if buf.is_empty() {
-                self.append_line(line);
+            // Zsh appends a guard space to entries ending in `\` so they aren't parsed as line
+            // continuations; strip that single guard space on read.
+            let final_line = if line.ends_with(b"\\ ") {
+                &line[..line.len() - 1]
             } else {
-                buf.extend_from_slice(line);
+                line
+            };
+            if buf.is_empty() {
+                self.append_line(final_line);
+            } else {
+                buf.extend_from_slice(final_line);
                 self.append_line(&buf);
                 buf.clear();
             }
@@ -503,6 +531,25 @@ impl HistoryStore {
     /// Removes all retained history entries while preserving monotonic IDs.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Resets the history store for a fresh local history stack (`fc -p`), restarting IDs at 1.
+    pub fn reset_local(&mut self) {
+        self.entries.clear();
+        self.next_id = 0;
+    }
+
+    /// Records the most recent `:s/old/new/` bang-history substitution for `:&`.
+    pub fn set_last_subst(&mut self, lhs: SmallBytes, rhs: SmallBytes) {
+        self.last_subst = Some((lhs, rhs));
+    }
+
+    /// Returns the most recent `:s/old/new/` bang-history substitution pair, if any.
+    #[must_use]
+    pub fn last_subst(&self) -> Option<(&[u8], &[u8])> {
+        self.last_subst
+            .as_ref()
+            .map(|(l, r)| (l.as_bytes(), r.as_bytes()))
     }
 
     fn trim_to_limit(&mut self) {

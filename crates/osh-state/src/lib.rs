@@ -44,6 +44,7 @@
 pub mod bash_options;
 mod exec_tables;
 pub mod hot_options;
+mod jobs;
 pub mod module_features;
 pub mod private_fd;
 pub mod scope;

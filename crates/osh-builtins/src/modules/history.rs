@@ -92,7 +92,7 @@ fn run_fc<W: OsWorld>(
             write_builtin_stderr(state, world, "fc", "SAVEHIST must be an integer");
             return Ok(ExitStatus::FAILURE);
         }
-        state.history.clear();
+        state.history.reset_local();
         if let Some(n) = histsize
             && n > 0
         {
@@ -176,7 +176,13 @@ fn run_fc<W: OsWorld>(
             out.extend_from_slice(ts.as_bytes());
             out.extend_from_slice(b"  ");
         }
-        out.extend_from_slice(entry.command.as_bytes());
+        for &b in entry.command.as_bytes() {
+            if b == b'\n' {
+                out.extend_from_slice(b"\\n");
+            } else {
+                out.push(b);
+            }
+        }
         out.push(b'\n');
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
@@ -278,13 +284,17 @@ fn save_history_file<W: OsWorld>(
         }
     }
     let extended = state.get_zsh_option("extendedhistory") == Some(true);
-    let mut data = Vec::new();
-    for entry in state.history.entries() {
-        if extended {
-            data.extend_from_slice(format!(": {}:0;", entry.timestamp).as_bytes());
+    let entries = state.history.entries();
+    let slice = match get_var_scalar(state, b"SAVEHIST").and_then(|v| parse_int_arg(v.as_bytes())) {
+        Some(n) if n > 0 => {
+            let cap = n as usize;
+            &entries[entries.len().saturating_sub(cap)..]
         }
-        data.extend_from_slice(entry.command.as_bytes());
-        data.push(b'\n');
+        _ => entries,
+    };
+    let mut data = Vec::new();
+    for entry in slice {
+        osh_state::HistoryStore::format_entry_for_file(entry, extended, &mut data);
     }
     let res = write_all_fd(world, fd, &data);
     let _ = world.close_fd(fd);

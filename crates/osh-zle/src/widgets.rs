@@ -185,18 +185,26 @@ impl ZleEditor {
         state: &mut ShellState,
         world: &mut W,
         host: &mut H,
-    ) -> LoopAction {
+    ) -> Option<LoopAction> {
         let wordchars = read_wordchars(state);
         let applied = match (op, &event.kind) {
             (b'd', KeyKind::Char('d')) | (b'c', KeyKind::Char('c')) => {
                 self.buffer.kill_whole_line();
                 true
             }
+            (b'd' | b'c', KeyKind::Char('l' | ' ') | KeyKind::Right) => {
+                self.buffer.delete_char();
+                true
+            }
+            (b'd' | b'c', KeyKind::Char('h') | KeyKind::Left | KeyKind::Backspace) => {
+                self.buffer.backward_delete_char();
+                true
+            }
             (b'd' | b'c', KeyKind::Char('$')) => {
                 self.buffer.kill_line();
                 true
             }
-            (b'd' | b'c', KeyKind::Char('0')) => {
+            (b'd' | b'c', KeyKind::Char('0' | '^')) => {
                 self.buffer.backward_kill_line();
                 true
             }
@@ -208,13 +216,14 @@ impl ZleEditor {
                 self.buffer.backward_kill_word(&wordchars);
                 true
             }
-            (_, KeyKind::Ctrl(b'C' | b'G')) => return LoopAction::Interrupt,
+            (_, KeyKind::Ctrl(b'C' | b'G')) => return Some(LoopAction::Interrupt),
+            (_, KeyKind::Ctrl(_)) => return None,
             _ => false,
         };
         if applied && op == b'c' {
             self.switch_keymap(b"viins", state, world, host);
         }
-        LoopAction::Continue
+        Some(LoopAction::Continue)
     }
 
     pub(crate) fn handle_completion_menu_key(

@@ -72,29 +72,35 @@ pub struct ForkChildPolicy {
     pub keep_coproc: bool,
     /// Keep parent `<(...)`/`>(...)` process-substitution FDs open (needed by command children).
     pub keep_proc_subs: bool,
+    /// Keep parent `zpty` master FDs open (subshells/pipelines may run `zpty -r/-w`; external
+    /// commands never inherit them because `ZptyMaster` is `FD_CLOEXEC`).
+    pub keep_zpty: bool,
 }
 
 impl ForkChildPolicy {
-    /// Standard shell subshell or pipeline stage (keeps coprocess & command proc_subs).
+    /// Standard shell subshell or pipeline stage (keeps coprocess, zpty, & command proc_subs).
     pub const SUBSHELL: Self = Self {
         keep_coproc: true,
         keep_proc_subs: true,
+        keep_zpty: true,
     };
 
-    /// Process substitution (`<(...)` / `>(...)`): closes parent coprocess pipes while keeping
-    /// enclosing `<(...)` descriptors open so nested substitutions like `f() { cat <(cat "$@"); }`
-    /// (`D03 #16`) can read their arguments.
+    /// Process substitution (`<(...)` / `>(...)`): closes parent coprocess/zpty pipes while
+    /// keeping enclosing `<(...)` descriptors open so nested substitutions like
+    /// `f() { cat <(cat "$@"); }` (`D03 #16`) can read their arguments.
     pub const PROC_SUBST: Self = Self {
         keep_coproc: false,
         keep_proc_subs: true,
+        keep_zpty: false,
     };
 
     /// Background helper (heredoc feeder, `zpty`, `coproc` child): closes
-    /// parent coprocess and enclosing process-substitution FDs so long-lived helpers cannot
+    /// parent coprocess, zpty, and enclosing process-substitution FDs so long-lived helpers cannot
     /// hold `>(...)` writers open and deadlock function return.
     pub const HELPER: Self = Self {
         keep_coproc: false,
         keep_proc_subs: false,
+        keep_zpty: false,
     };
 }
 
@@ -271,7 +277,6 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
             k,
             PrivateFdKind::TempDirAnchor
                 | PrivateFdKind::SavedBackup
-                | PrivateFdKind::ZptyMaster
                 | PrivateFdKind::FlockLock
                 | PrivateFdKind::MultioStage
         )
@@ -281,7 +286,14 @@ pub fn prepare_forked_child_fds<W: OsWorld>(
         }
     }
     state.xtrace_fd = TraceSink::CurrentStderr;
-    state.zpty_table.clear();
+    if !policy.keep_zpty {
+        for handle in state.private_fds.drain_kind(PrivateFdKind::ZptyMaster) {
+            if let Some(fd) = handle.take() {
+                let _ = world.close_fd(fd);
+            }
+        }
+        state.zpty_table.clear();
+    }
     if !policy.keep_coproc {
         for handle in state.private_fds.drain_kind(PrivateFdKind::CoprocPipe) {
             if let Some(fd) = handle.take() {

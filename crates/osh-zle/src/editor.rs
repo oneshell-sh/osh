@@ -11,7 +11,7 @@ use crate::ZleHost;
 use crate::buffer::EditBuffer;
 use crate::completion::CompletionSession;
 use crate::fd_watch::{FdPollStep, stdin_is_ready};
-use crate::history_expand::expand_history_line;
+use crate::history_expand::expand_history_line_mut;
 use crate::history_search::{HistoryNavigator, ISearchState};
 use crate::input::{
     KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH, ZLE_SIGNAL_MASK,
@@ -276,7 +276,13 @@ impl ZleEditor {
                 } else if self.isearch.is_some() {
                     self.handle_isearch_key(&event, state)
                 } else if let Some(op) = self.pending_vi_op.take() {
-                    self.handle_vi_operator(op, &event, state, raw_guard.world_mut(), host)
+                    if let Some(op_act) =
+                        self.handle_vi_operator(op, &event, state, raw_guard.world_mut(), host)
+                    {
+                        op_act
+                    } else {
+                        self.dispatch_key(&event, state, raw_guard.world_mut(), host)
+                    }
                 } else if self.completion.is_active() {
                     let term_cols = self.current_term_cols(raw_guard.world(), out_fd);
                     if let Some(menu_action) = self.handle_completion_menu_key(&event, term_cols) {
@@ -384,7 +390,16 @@ impl ZleEditor {
                         .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
 
                     let final_line = if state.get_zsh_option("bang_hist").unwrap_or(true) {
-                        match expand_history_line(raw_line.as_bytes(), &state.history) {
+                        let cwd = raw_guard.world().getcwd().map_or_else(
+                            |_| std::path::PathBuf::from("/"),
+                            |c| {
+                                std::path::PathBuf::from(
+                                    String::from_utf8_lossy(c.as_bytes()).into_owned(),
+                                )
+                            },
+                        );
+                        match expand_history_line_mut(raw_line.as_bytes(), &mut state.history, &cwd)
+                        {
                             Ok(outcome) => {
                                 if outcome.expanded {
                                     write_all_fd(

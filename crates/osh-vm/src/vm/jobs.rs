@@ -1,10 +1,10 @@
 //! Interactive foreground job-control coordinator (`FgJobControl`) and asynchronous
 //! background job / multi-stage pipeline launcher (`exec_async`).
 
-use osh_core::{ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
-use osh_state::{HotOptions, JobState, ShellState};
-use osh_sys::{ForkOutcome, OsWorld, SigDisp};
+use osh_state::{HotOptions, JobEntry, JobState, ShellState};
+use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp};
 
 use super::{close_all_pipes, finish_child_and_exit, wait_pid_blocking};
 use crate::error::VmError;
@@ -108,7 +108,11 @@ impl FgJobControl {
                 .or_else(|| live_pids.first().map(|p| Pgid(p.0)))
                 .unwrap_or(self.shell_pgid);
             let cmd_text = command(state);
-            let id = state.jobs.insert(pgid, live_pids, cmd_text.clone(), false);
+            let cwd = current_cwd_bytes(world);
+            let id =
+                state
+                    .jobs
+                    .insert_with_context(pgid, live_pids, cmd_text.clone(), false, cwd, true);
             state.jobs.update_state(id, JobState::Stopped(sig));
             let msg = format!(
                 "\n[{}]  + suspended  {}\n",
@@ -167,10 +171,16 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ctx.state.last_bg_pid = Some(child);
             if !disown {
-                let id = ctx
-                    .state
-                    .jobs
-                    .insert(Pgid(child.0), vec![child], cmd_text, true);
+                let cwd = current_cwd_bytes(ctx.world);
+                let track_current = ctx.state.subshell_depth == 0;
+                let id = ctx.state.jobs.insert_with_context(
+                    Pgid(child.0),
+                    vec![child],
+                    cmd_text,
+                    true,
+                    cwd,
+                    track_current,
+                );
                 if should_emit_bg_launch_notice(ctx.state, monitor) {
                     emit_bg_launch_notice(ctx.world, id.0, &[child]);
                 }
@@ -254,16 +264,29 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_bg_pid = Some(last_pid);
     }
     if !disown && let Some(pgid) = job_pgid {
-        let id = ctx
-            .state
-            .jobs
-            .insert(pgid, child_pids.clone(), cmd_text, true);
+        let cwd = current_cwd_bytes(ctx.world);
+        let track_current = ctx.state.subshell_depth == 0;
+        let id = ctx.state.jobs.insert_with_context(
+            pgid,
+            child_pids.clone(),
+            cmd_text,
+            true,
+            cwd,
+            track_current,
+        );
         if should_emit_bg_launch_notice(ctx.state, monitor) {
             emit_bg_launch_notice(ctx.world, id.0, &child_pids);
         }
     }
     ctx.state.last_status = ExitStatus::SUCCESS;
     Ok(ExitStatus::SUCCESS)
+}
+
+fn current_cwd_bytes<W: OsWorld>(world: &W) -> SmallBytes {
+    world.getcwd().map_or_else(
+        |_| SmallBytes::from("."),
+        |c| SmallBytes::from_slice(c.as_bytes()),
+    )
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
@@ -278,4 +301,165 @@ fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {
     }
     line.push('\n');
     let _ = write_all_fd(world, Fd::STDOUT, line.as_bytes());
+}
+
+/// Formats a job's status string matching Zsh (`running`, `suspended`, `done`, `exit N`, or signal).
+#[must_use]
+pub fn format_job_state_label(entry: &JobEntry) -> String {
+    match entry.state {
+        JobState::Running => "running".to_owned(),
+        JobState::Stopped(_) => "suspended".to_owned(),
+        JobState::Done(st) => {
+            if let Some(sig) = entry.term_signal {
+                return signal_status_label(sig).to_owned();
+            }
+            if st.code() == 0 {
+                "done".to_owned()
+            } else {
+                format!("exit {}", st.code())
+            }
+        }
+    }
+}
+
+fn signal_status_label(sig: Signal) -> &'static str {
+    match sig.0 {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        6 => "abort",
+        9 => "killed",
+        11 => "segmentation fault",
+        13 => "broken pipe",
+        14 => "alarm",
+        15 => "terminated",
+        _ => "terminated",
+    }
+}
+
+/// Prints Zsh interactive completion notifications for finished jobs and removes them from `jobs`.
+pub fn notify_done_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    if !state.interactive || state.subshell_depth > 0 || state.jobs.is_inherited_snapshot() {
+        return;
+    }
+    let long_fmt = state.get_zsh_option("longlistjobs") == Some(true);
+    let done_ids: Vec<JobId> = state
+        .jobs
+        .iter()
+        .filter(|(_, e)| matches!(e.state, JobState::Done(_)) && !e.notified)
+        .map(|(&id, _)| id)
+        .collect();
+    if done_ids.is_empty() {
+        return;
+    }
+    let mut out = Vec::new();
+    for &id in &done_ids {
+        let Some(entry) = state.jobs.get(id) else {
+            continue;
+        };
+        let marker = if state.jobs.current() == Some(id) {
+            '+'
+        } else if state.jobs.previous() == Some(id) {
+            '-'
+        } else {
+            ' '
+        };
+        let label = format_job_state_label(entry);
+        let cmd = String::from_utf8_lossy(entry.command.as_bytes());
+        let line = if long_fmt {
+            format!("[{}]  {marker} {} {label}  {cmd}\n", id.0, entry.pgid.0)
+        } else {
+            format!("[{}]  {marker} {label}  {cmd}\n", id.0)
+        };
+        out.extend_from_slice(line.as_bytes());
+    }
+    for id in done_ids {
+        let _ = state.jobs.remove(id);
+    }
+    if !out.is_empty() {
+        let _ = write_all_fd(world, Fd::STDERR, &out);
+    }
+}
+
+/// Reaps any newly completed background jobs and prints interactive completion notices.
+pub fn reap_and_notify_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    let _ = crate::vm::traps::reap_completed_bg_jobs(state, world);
+    notify_done_jobs(state, world);
+}
+
+/// Enforces Zsh `CHECK_JOBS` / `CHECK_RUNNING_JOBS` / `HUP` when an interactive shell exits.
+///
+/// Returns `false` when `allow_warn` is true and the first `exit` warns without exiting;
+/// returns `true` when the shell should proceed with exit (after SIGHUPing live jobs if `HUP`).
+pub fn check_interactive_exit_jobs<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    allow_warn: bool,
+) -> bool {
+    if !state.interactive || state.subshell_depth > 0 || state.jobs.is_inherited_snapshot() {
+        return true;
+    }
+    reap_and_notify_bg_jobs(state, world);
+
+    let stopped: Vec<JobEntry> = state
+        .jobs
+        .iter()
+        .filter(|(_, e)| matches!(e.state, JobState::Stopped(_)))
+        .map(|(_, e)| e.clone())
+        .collect();
+    let running: Vec<JobEntry> = state
+        .jobs
+        .iter()
+        .filter(|(_, e)| matches!(e.state, JobState::Running))
+        .map(|(_, e)| e.clone())
+        .collect();
+
+    let prog = shell_prog_name(state);
+    let check_jobs = state.get_zsh_option("checkjobs") != Some(false);
+    let check_running = state.get_zsh_option("checkrunningjobs") != Some(false);
+    if allow_warn && check_jobs && !state.jobs.warned_on_exit() {
+        if !stopped.is_empty() {
+            let msg = format!("{prog}: you have suspended jobs.\n");
+            let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
+            state.jobs.set_exit_warning();
+            return false;
+        }
+        if !running.is_empty() && check_running {
+            let msg = format!("{prog}: you have running jobs.\n");
+            let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
+            state.jobs.set_exit_warning();
+            return false;
+        }
+    }
+
+    let send_hup = state.get_zsh_option("hup") != Some(false);
+    if send_hup && !running.is_empty() {
+        for job in &running {
+            if world
+                .send_signal(KillTarget::Pgid(job.pgid), Signal(1))
+                .is_err()
+            {
+                for &pid in &job.pids {
+                    let _ = world.send_signal(KillTarget::Pid(pid), Signal(1));
+                }
+            }
+        }
+        let msg = format!("{prog}: warning: {} jobs SIGHUPed\n", running.len());
+        let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
+    }
+    true
+}
+
+fn shell_prog_name(state: &ShellState) -> String {
+    let raw = state.arg0.as_bytes();
+    if raw.is_empty() {
+        return "osh".to_owned();
+    }
+    let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
+    let clean = base.strip_prefix(b"-").unwrap_or(base);
+    if clean.is_empty() {
+        "osh".to_owned()
+    } else {
+        String::from_utf8_lossy(clean).into_owned()
+    }
 }

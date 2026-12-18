@@ -26,7 +26,21 @@ impl<W: OsWorld> ShellSession<W> {
         if pushed_toplevel {
             self.state.eval_context.push(SmallBytes::from("toplevel"));
         }
+        if self.state.interactive {
+            crate::interactive::install_interactive_signals(&self.state, &mut self.world);
+            let is_tty = self.world.isatty(Fd::STDIN);
+            let _ = crate::interactive::capture_shell_pgid(&mut self.world, is_tty);
+        }
         let status = self.run_stdin_loop();
+        if self.state.interactive {
+            if !self.should_exit() {
+                let _ =
+                    osh_vm::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
+            }
+            self.host
+                .hist_tracker
+                .on_exit(&mut self.state, &mut self.world);
+        }
         if pushed_toplevel {
             self.state.eval_context.pop();
         }
@@ -38,12 +52,20 @@ impl<W: OsWorld> ShellSession<W> {
         let mut line = Vec::new();
 
         loop {
+            if self.state.interactive
+                && pending.is_empty()
+                && self.world.isatty(Fd::STDIN)
+                && self.state.get_zsh_option("zle") == Some(true)
+            {
+                return self.run_interactive_zle();
+            }
             if self.state.interactive {
+                osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
                 self.write_stdin_prompt(pending.is_empty());
             }
 
             line.clear();
-            match read_stdin_line(&mut self.world, &mut line) {
+            match read_stdin_line(&mut self.state, &mut self.world, &mut line) {
                 Ok(0) => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
@@ -51,6 +73,12 @@ impl<W: OsWorld> ShellSession<W> {
                     break;
                 }
                 Ok(_) => {}
+                Err(err) if self.state.interactive && err.errno() == 5 => {
+                    if !pending.is_empty() {
+                        let _ = self.exec_stdin_unit(&pending);
+                    }
+                    break;
+                }
                 Err(err) => {
                     let msg = format!("{}: stdin read error: {err}\n", self.prog_basename());
                     write_stderr_all(&mut self.world, msg.as_bytes());
@@ -70,6 +98,10 @@ impl<W: OsWorld> ShellSession<W> {
 
             let cmd_bytes = std::mem::take(&mut pending);
             let status = self.exec_stdin_unit(&cmd_bytes);
+            self.state.jobs.finish_command_turn();
+            if self.state.interactive && self.state.extra_option("notify", true) {
+                osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
+            }
 
             if self.should_exit() {
                 break;
@@ -107,20 +139,47 @@ impl<W: OsWorld> ShellSession<W> {
     }
 
     fn exec_stdin_unit(&mut self, source: &[u8]) -> ExitStatus {
+        let (effective_src, did_expand) = if self.state.interactive
+            && self.state.get_zsh_option("banghist") != Some(false)
+        {
+            let cwd = self.world.getcwd().map_or_else(
+                |_| std::path::PathBuf::from("/"),
+                |c| std::path::PathBuf::from(String::from_utf8_lossy(c.as_bytes()).into_owned()),
+            );
+            match osh_zle::expand_history_line_mut(source, &mut self.state.history, &cwd) {
+                Ok(outcome) => (outcome.line.as_bytes().to_vec(), outcome.expanded),
+                Err(err) => {
+                    let line = format!("{}: {}\n", self.prog_basename(), err.message);
+                    write_stderr_all(&mut self.world, line.as_bytes());
+                    self.state.last_status = ExitStatus::FAILURE;
+                    return ExitStatus::FAILURE;
+                }
+            }
+        } else {
+            (source.to_vec(), false)
+        };
+        if did_expand {
+            write_stderr_all(&mut self.world, &effective_src);
+            if !effective_src.ends_with(b"\n") {
+                write_stderr_all(&mut self.world, b"\n");
+            }
+        }
         let res = self.host.eval_incremental_with_origin(
             &mut self.state,
             &mut self.world,
             &mut self.vm,
             &mut self.builtins,
-            source,
+            &effective_src,
             false,
             None,
             ParseOrigin::Stdin,
         );
         let status = self.handle_eval_result(res);
         if self.state.interactive {
-            let trimmed = trim_trailing_eol(source);
-            if !trimmed.is_empty() {
+            let trimmed = trim_trailing_eol(&effective_src);
+            let ignore_space = self.state.get_zsh_option("histignorespace") == Some(true)
+                && trimmed.starts_with(b" ");
+            if !trimmed.is_empty() && !ignore_space {
                 let ts = self.world.realtime_now().0;
                 self.state.history.push(ts, SmallBytes::from_slice(trimmed));
             }
@@ -285,6 +344,7 @@ fn current_dir_bytes<W: OsWorld>(state: &ShellState, world: &W) -> Vec<u8> {
 }
 
 fn read_stdin_line<W: OsWorld>(
+    state: &mut ShellState,
     world: &mut W,
     out: &mut Vec<u8>,
 ) -> Result<usize, osh_sys::SysError> {
@@ -300,7 +360,12 @@ fn read_stdin_line<W: OsWorld>(
                     return Ok(total);
                 }
             }
-            Err(e) if e.is_interrupted() => continue,
+            Err(e) if e.is_interrupted() => {
+                if state.interactive && state.extra_option("notify", true) {
+                    osh_vm::reap_and_notify_bg_jobs(state, world);
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         }
     }

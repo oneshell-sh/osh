@@ -29,6 +29,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut echo_output = false;
     let mut no_assign = false;
     let mut in_fd = Fd::STDIN;
+    let mut timeout_ms: Option<i32> = None;
     let utf8 = is_utf8_locale(state);
     let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
@@ -98,7 +99,11 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 Err(st) => return Ok(st),
             },
             b't' => {
-                let _ = fp.take_opt_arg_if(is_timeout_arg);
+                let ms = match fp.take_opt_arg_if(is_timeout_arg) {
+                    Some(raw_t) => parse_timeout_ms(raw_t),
+                    None => 0,
+                };
+                timeout_ms = Some(ms);
             }
             _ => return Ok(fp.bad_option(state, world, "read", c)),
         }
@@ -124,6 +129,13 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     let policy = state.policy.clone();
+
+    if !from_buffer_stack && let Some(ms) = timeout_ms {
+        let ready = world.poll_readable(&[in_fd], ms).unwrap_or_default();
+        if !ready.iter().any(|r| r.readable || r.hangup || r.error) {
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
 
     if yes_no_mode {
         let Some((buf, hit_eof)) = read_one_char(world, in_fd, utf8)? else {
@@ -447,5 +459,23 @@ fn read_until_delim<W: OsWorld>(
             Err(e) if e.errno() == crate::util::ERRNO_EBADF => return Ok(None),
             Err(e) => return Err(VmError::Sys(e)),
         }
+    }
+}
+
+fn parse_timeout_ms(raw: &[u8]) -> i32 {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return 0;
+    };
+    let Ok(secs) = s.trim().parse::<f64>() else {
+        return 0;
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    let ms = (secs * 1000.0).ceil();
+    if ms >= f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        ms as i32
     }
 }

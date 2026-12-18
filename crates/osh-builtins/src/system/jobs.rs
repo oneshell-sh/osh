@@ -1,6 +1,6 @@
 //! Job control and signal builtins (`jobs`, `kill`, `wait`).
 
-use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
 use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
@@ -18,7 +18,8 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut pids_only = false;
-    let mut long_fmt = false;
+    let mut long_fmt = state.get_zsh_option("longlistjobs") == Some(true);
+    let mut show_dirs = false;
     let mut running_only = false;
     let mut stopped_only = false;
     let mut fp = FlagParser::new(args);
@@ -28,7 +29,8 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
             b'l' => long_fmt = true,
             b'r' => running_only = true,
             b's' => stopped_only = true,
-            b'd' | b'Z' => {}
+            b'd' => show_dirs = true,
+            b'Z' => {}
             _ => return Ok(fp.bad_option(state, world, "jobs", c)),
         }
     }
@@ -76,7 +78,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
                 continue;
             }
         }
-        if pids_only {
+        if pids_only && state.policy.dialect != DialectId::Zsh {
             out.extend_from_slice(format!("{}\n", entry.pgid.0).as_bytes());
             continue;
         }
@@ -87,12 +89,9 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
         } else {
             ' '
         };
-        let state_str = match entry.state {
-            JobState::Running => "running",
-            JobState::Stopped(_) => "suspended",
-            JobState::Done(_) => "done",
-        };
-        let line = if long_fmt {
+        let state_str = osh_vm::format_job_state_label(entry);
+        let show_pid = long_fmt || pids_only;
+        let line = if show_pid {
             format!(
                 "[{}]  {marker} {} {state_str}  {}\n",
                 id.0,
@@ -107,15 +106,32 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
             )
         };
         out.extend_from_slice(line.as_bytes());
+        if show_dirs {
+            let dir = if entry.cwd.is_empty() {
+                world.getcwd().map_or_else(
+                    |_| ".".to_owned(),
+                    |c| String::from_utf8_lossy(c.as_bytes()).into_owned(),
+                )
+            } else {
+                String::from_utf8_lossy(entry.cwd.as_bytes()).into_owned()
+            };
+            out.extend_from_slice(format!("(pwd : {dir})\n").as_bytes());
+        }
     }
     for id in shown_done {
         let _ = state.jobs.remove(id);
+    }
+    if state.interactive && state.subshell_depth == 0 {
+        state.jobs.set_exit_warning();
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
 }
 
 fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    if state.jobs.is_inherited_snapshot() {
+        return;
+    }
     let active: Vec<(JobId, Vec<Pid>)> = state
         .jobs
         .iter()
@@ -299,6 +315,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             }
             state.jobs.update_state(id, JobState::Done(last));
         }
+        osh_vm::notify_done_jobs(state, world);
         let _ = state.jobs.reap_done();
         return Ok(ExitStatus::SUCCESS);
     }

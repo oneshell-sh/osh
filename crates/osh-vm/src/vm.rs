@@ -15,8 +15,10 @@ mod step;
 pub(crate) mod sticky;
 pub(crate) mod tempfile;
 mod traps;
-
-#[inline]
+pub use pipeline::{
+    check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
+};
+pub use traps::reap_completed_bg_jobs;
 pub(crate) fn vm_has_debug_trap(state: &ShellState) -> bool {
     traps::has_debug_trap(state)
 }

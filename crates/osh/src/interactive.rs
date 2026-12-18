@@ -13,6 +13,7 @@ use crate::zle_host::SessionZleHost;
 /// Standard POSIX signal numbers used by interactive shells.
 const SIG_INT: Signal = Signal(2);
 const SIG_QUIT: Signal = Signal(3);
+const SIG_CHLD: Signal = Signal(17);
 #[cfg(target_os = "linux")]
 const SIG_TSTP: Signal = Signal(20);
 #[cfg(not(target_os = "linux"))]
@@ -49,6 +50,7 @@ impl<W: OsWorld> ShellSession<W> {
         let mut editor = ZleEditor::new();
 
         loop {
+            osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             self.host
                 .hist_tracker
                 .on_pre_prompt(&mut self.state, &mut self.world);
@@ -79,6 +81,7 @@ impl<W: OsWorld> ShellSession<W> {
                         );
 
                         let _ = self.eval_source(line.as_bytes());
+                        self.state.jobs.finish_command_turn();
 
                         // Restore foreground TTY ownership, cooked termios, signal
                         // dispositions, and current terminal dimensions after any
@@ -105,6 +108,11 @@ impl<W: OsWorld> ShellSession<W> {
                     self.state.last_status = EXIT_INTERRUPTED;
                 }
                 ReadLineResult::Eof => {
+                    let _ = osh_vm::check_interactive_exit_jobs(
+                        &mut self.state,
+                        &mut self.world,
+                        false,
+                    );
                     break;
                 }
             }
@@ -122,10 +130,11 @@ impl<W: OsWorld> ShellSession<W> {
     }
 }
 
-fn install_interactive_signals<W: OsWorld>(state: &ShellState, world: &mut W) {
-    let defaults: [(Signal, SigDisp, &[u8]); 6] = [
+pub(crate) fn install_interactive_signals<W: OsWorld>(state: &ShellState, world: &mut W) {
+    let defaults: [(Signal, SigDisp, &[u8]); 7] = [
         (SIG_INT, SigDisp::Catch, b"TRAPINT"),
         (SIG_QUIT, SigDisp::Ignore, b"TRAPQUIT"),
+        (SIG_CHLD, SigDisp::Catch, b"TRAPCHLD"),
         (SIG_TSTP, SigDisp::Ignore, b"TRAPTSTP"),
         (SIG_TTIN, SigDisp::Ignore, b"TRAPTTIN"),
         (SIG_TTOU, SigDisp::Ignore, b"TRAPTTOU"),
@@ -151,7 +160,7 @@ fn install_interactive_signals<W: OsWorld>(state: &ShellState, world: &mut W) {
     }
 }
 
-fn capture_shell_pgid<W: OsWorld>(world: &mut W, is_tty: bool) -> Option<Pgid> {
+pub(crate) fn capture_shell_pgid<W: OsWorld>(world: &mut W, is_tty: bool) -> Option<Pgid> {
     if !is_tty {
         return None;
     }
@@ -413,7 +422,11 @@ compdef _my_deploy deploy
 
         assert_eq!(sess.eval_source(b"jobs -p\n"), ExitStatus::SUCCESS);
         let out_p = String::from_utf8_lossy(sess.world.stdout_bytes()).into_owned();
-        assert!(out_p.contains("201\n202\n"), "out_p={out_p:?}");
+        assert!(
+            out_p.contains("[1]  - 201 running  sleep 5")
+                && out_p.contains("[2]  + 202 suspended  vim notes"),
+            "out_p={out_p:?}"
+        );
 
         // `fg %2` hands off tty pgid, waits, and always restores shell pgid 100.
         assert_eq!(sess.eval_source(b"fg %2\n"), ExitStatus::SUCCESS);

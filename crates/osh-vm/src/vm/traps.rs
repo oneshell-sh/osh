@@ -486,7 +486,10 @@ pub(super) const fn trap_fn_name_for_signal(sig: Signal) -> Option<&'static [u8]
 const SIG_CHLD: Signal = Signal(17);
 
 /// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
-fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
+pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
+    if state.jobs.is_inherited_snapshot() {
+        return 0;
+    }
     let running: Vec<(osh_core::JobId, Vec<osh_core::Pid>)> = state
         .jobs
         .iter()
@@ -501,10 +504,17 @@ fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> 
     for (id, pids) in running {
         let mut all_done = true;
         let mut last_st = ExitStatus::SUCCESS;
+        let mut last_sig: Option<Signal> = None;
         for pid in pids {
             match world.wait_pid(pid, opts) {
-                Ok(osh_sys::WaitStatus::Exited(st)) => last_st = st,
-                Ok(osh_sys::WaitStatus::Signaled(sig)) => last_st = ExitStatus::from_signal(sig),
+                Ok(osh_sys::WaitStatus::Exited(st)) => {
+                    last_st = st;
+                    last_sig = None;
+                }
+                Ok(osh_sys::WaitStatus::Signaled(sig)) => {
+                    last_st = ExitStatus::from_signal(sig);
+                    last_sig = Some(sig);
+                }
                 Ok(osh_sys::WaitStatus::Running | osh_sys::WaitStatus::Stopped(_)) => {
                     all_done = false;
                 }
@@ -512,9 +522,7 @@ fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> 
             }
         }
         if all_done {
-            state
-                .jobs
-                .update_state(id, osh_state::JobState::Done(last_st));
+            state.jobs.update_done(id, last_st, last_sig);
             completed += 1;
         }
     }

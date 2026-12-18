@@ -224,6 +224,8 @@ impl ZleEditor {
         }
         if invalidated {
             self.renderer.invalidate(world, out_fd);
+        } else if redraw {
+            self.renderer.invalidate_prompt();
         }
         invalidated || redraw || clear_list
     }

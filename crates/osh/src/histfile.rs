@@ -645,16 +645,7 @@ fn select_entries_for_save(
 fn format_entries(entries: &[&HistoryEntry], extended: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(entries.len().saturating_mul(32));
     for e in entries {
-        if extended {
-            out.extend_from_slice(format!(": {}:0;", e.timestamp.max(0)).as_bytes());
-        }
-        for &b in e.command.as_bytes() {
-            if b == b'\n' {
-                out.push(b'\\');
-            }
-            out.push(b);
-        }
-        out.push(b'\n');
+        osh_state::HistoryStore::format_entry_for_file(e, extended, &mut out);
     }
     out
 }

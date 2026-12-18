@@ -543,6 +543,9 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             state.traps.remove(trigger);
             state.record_trap_fn(sym);
             if let osh_state::TrapTrigger::Signal(sig) = trigger {
+                if sig == osh_core::Signal(17) {
+                    let _ = crate::vm::traps::reap_completed_bg_jobs(state, world);
+                }
                 let _ = world.set_signal_disposition(sig, osh_sys::SigDisp::Catch);
             }
         }

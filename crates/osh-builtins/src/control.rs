@@ -69,6 +69,12 @@ pub(crate) fn builtin_exit<W: OsWorld>(
             }
         }
     };
+    if state.interactive
+        && state.subshell_depth == 0
+        && !osh_vm::check_interactive_exit_jobs(state, world, true)
+    {
+        return Ok(ExitStatus::FAILURE);
+    }
     state.last_status = code;
     Err(VmError::Exit(code))
 }
@@ -499,6 +505,9 @@ pub(crate) fn builtin_trap<W: OsWorld>(
             }
         };
         if let TrapTrigger::Signal(sig) = trigger {
+            if sig == osh_core::Signal(17) && matches!(disp, SigDisp::Catch) {
+                let _ = osh_vm::reap_completed_bg_jobs(state, world);
+            }
             let _ = world.set_signal_disposition(sig, disp);
         }
     }

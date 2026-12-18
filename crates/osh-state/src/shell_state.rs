@@ -607,6 +607,7 @@ impl ShellState {
     pub fn reset_subshell_exit_traps(&mut self) {
         self.traps.remove(TrapTrigger::Exit);
         self.func_exit_trap = None;
+        self.jobs.mark_inherited_snapshot();
         if let Some(sym) = self.interner.lookup(b"TRAPEXIT") {
             self.functions_mut().remove(sym);
             self.unrecord_trap_fn(sym);

@@ -68,7 +68,8 @@ const LAZY_SPECS: &[LazySpec] = lazy_specs![
     (b"funcfiletrace", Array, false), (b"funcsourcetrace", Array, false),
     (b"funcstack", Array, false), (b"functions", Assoc, false),
     (b"functions_source", Assoc, false), (b"functrace", Array, false),
-    (b"galiases", Assoc, false), (b"langinfo", Assoc, true), (b"modules", Assoc, false),
+    (b"galiases", Assoc, false), (b"jobdirs", Assoc, false), (b"jobstates", Assoc, false),
+    (b"jobtexts", Assoc, false), (b"langinfo", Assoc, true), (b"modules", Assoc, false),
     (b"nameddirs", Assoc, false), (b"options", Assoc, false), (b"parameters", Assoc, false),
     (b"path", Array, false), (b"pipestatus", Array, false), (b"reswords", Array, false),
     (b"saliases", Assoc, false), (b"widgets", Assoc, false), (b"zsh_eval_context", Array, false),
@@ -124,6 +125,80 @@ pub(super) fn build_modules_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         pairs.push((SmallBytes::from("zsh/main"), SmallBytes::from("loaded")));
     }
     sorted_assoc(pairs)
+}
+
+pub(super) fn format_jobstate_value(
+    jobs: &osh_state::JobTable,
+    id: osh_core::JobId,
+    entry: &osh_state::JobEntry,
+) -> SmallBytes {
+    let top = match entry.state {
+        osh_state::JobState::Running => "running",
+        osh_state::JobState::Stopped(_) => "suspended",
+        osh_state::JobState::Done(_) => "done",
+    };
+    let cur = if jobs.current() == Some(id) {
+        "+"
+    } else if jobs.previous() == Some(id) {
+        "-"
+    } else {
+        ""
+    };
+    let mut s = format!("{top}:{cur}");
+    for &pid in &entry.pids {
+        s.push(':');
+        s.push_str(&pid.0.to_string());
+        s.push('=');
+        s.push_str(top);
+    }
+    SmallBytes::from(s)
+}
+
+pub(super) fn build_jobstates_assoc(jobs: &osh_state::JobTable) -> ParamVal {
+    sorted_assoc(jobs.iter().map(|(&id, e)| {
+        (
+            SmallBytes::from(id.0.to_string()),
+            format_jobstate_value(jobs, id, e),
+        )
+    }))
+}
+
+pub(super) fn build_jobtexts_assoc(jobs: &osh_state::JobTable) -> ParamVal {
+    sorted_assoc(
+        jobs.iter()
+            .map(|(&id, e)| (SmallBytes::from(id.0.to_string()), e.command.clone())),
+    )
+}
+
+pub(super) fn build_jobdirs_assoc(jobs: &osh_state::JobTable) -> ParamVal {
+    sorted_assoc(
+        jobs.iter()
+            .map(|(&id, e)| (SmallBytes::from(id.0.to_string()), e.cwd.clone())),
+    )
+}
+
+pub(super) fn lookup_job_assoc_entry(
+    jobs: &osh_state::JobTable,
+    table: &[u8],
+    k: &[u8],
+) -> ParamVal {
+    let Ok(s) = std::str::from_utf8(k) else {
+        return ParamVal::Unset;
+    };
+    let Ok(n) = s.parse::<u32>() else {
+        return ParamVal::Unset;
+    };
+    let id = osh_core::JobId(n);
+    let Some(entry) = jobs.get(id) else {
+        return ParamVal::Unset;
+    };
+    let val = match table {
+        b"jobstates" => format_jobstate_value(jobs, id, entry),
+        b"jobtexts" => entry.command.clone(),
+        b"jobdirs" => entry.cwd.clone(),
+        _ => return ParamVal::Unset,
+    };
+    ParamVal::Scalar(val)
 }
 
 pub(super) fn format_widget_kind(kind: &WidgetKind) -> SmallBytes {

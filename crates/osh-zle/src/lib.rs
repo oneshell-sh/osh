@@ -44,6 +44,7 @@ pub mod completion;
 pub mod editor;
 mod fd_watch;
 pub mod history_expand;
+mod history_mods;
 pub mod history_search;
 pub mod input;
 pub mod keymap;
@@ -63,7 +64,9 @@ use osh_sys::OsWorld;
 pub use buffer::{DEFAULT_WORDCHARS, EditBuffer};
 pub use completion::{CompletionItem, default_complete_word};
 pub use editor::{ReadLineResult, ZleEditor};
-pub use history_expand::{HistoryExpandError, HistoryExpandOutcome, expand_history_line};
+pub use history_expand::{
+    HistoryExpandError, HistoryExpandOutcome, expand_history_line, expand_history_line_mut,
+};
 pub use history_search::SearchDirection;
 pub use input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome};
 pub use render::{Color, HighlightSpan, HighlightStyle, parse_region_highlight, visible_width};

@@ -4,6 +4,9 @@
 mod jobs;
 
 pub(crate) use jobs::{FgJobControl, exec_async};
+pub use jobs::{
+    check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
+};
 
 use std::io::Write as _;
 use std::sync::Arc;

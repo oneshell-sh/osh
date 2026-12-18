@@ -214,12 +214,19 @@ pub(crate) struct RenderFrame<'a> {
 pub(crate) struct ScreenRenderer {
     prev_cursor_row: usize,
     prev_end_row: usize,
+    last_prompt: Option<Vec<u8>>,
 }
 
 impl ScreenRenderer {
     pub(crate) fn reset(&mut self) {
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.last_prompt = None;
+    }
+
+    /// Forces the next render frame to emit the full prompt text (used by `zle -R`).
+    pub(crate) fn invalidate_prompt(&mut self) {
+        self.last_prompt = None;
     }
 
     /// Clears display below the current line and resets tracked row offsets so the next
@@ -228,6 +235,7 @@ impl ScreenRenderer {
         write_all_fd(world, out_fd, b"\r\x1b[J");
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.last_prompt = None;
     }
 
     /// Moves the cursor to the bottom rendered row of the current frame, writes `suffix`
@@ -244,6 +252,7 @@ impl ScreenRenderer {
         }
         self.prev_cursor_row = 0;
         self.prev_end_row = 0;
+        self.last_prompt = None;
     }
 
     /// Renders `frame` into a single byte buffer and flushes it via one `write_fd` call.
@@ -262,6 +271,11 @@ impl ScreenRenderer {
             prompt_clean.len() + frame.buffer.len() * 2 + frame.postdisplay.len() + 128,
         );
 
+        let reuse_prompt = !frame.clear_screen
+            && prompt_rows == 0
+            && prompt_tail_cols < cols
+            && self.last_prompt.as_deref() == Some(prompt_clean.as_slice());
+
         if frame.clear_screen {
             out.extend_from_slice(b"\x1b[2J\x1b[H");
             self.prev_cursor_row = 0;
@@ -270,10 +284,21 @@ impl ScreenRenderer {
             if self.prev_cursor_row > 0 {
                 let _ = write!(ByteWriter(&mut out), "\x1b[{}A", self.prev_cursor_row);
             }
-            out.extend_from_slice(b"\r\x1b[J");
+            out.push(b'\r');
+            if reuse_prompt {
+                if prompt_tail_cols > 0 {
+                    let _ = write!(ByteWriter(&mut out), "\x1b[{prompt_tail_cols}C");
+                }
+                out.extend_from_slice(b"\x1b[J");
+            } else {
+                out.extend_from_slice(b"\x1b[J");
+            }
         }
 
-        emit_with_crlf(&prompt_clean, &mut out);
+        if !reuse_prompt {
+            emit_with_crlf(&prompt_clean, &mut out);
+            self.last_prompt = Some(prompt_clean);
+        }
         emit_with_crlf(frame.predisplay.as_bytes(), &mut out);
 
         let spans = parse_region_highlight(frame.region_highlight);

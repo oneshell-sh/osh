@@ -2,9 +2,12 @@
 //! `!N`, `!-N`, `!prefix`, plus optional `:word` selectors).
 
 use std::fmt;
+use std::path::Path;
 
 use osh_core::SmallBytes;
 use osh_state::HistoryStore;
+
+use crate::history_mods::apply_modifier;
 
 /// Result of expanding interactive history designators in a command line.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -39,6 +42,22 @@ impl std::error::Error for HistoryExpandError {}
 pub fn expand_history_line(
     line: &[u8],
     history: &HistoryStore,
+) -> Result<HistoryExpandOutcome, HistoryExpandError> {
+    let mut scratch = history.clone();
+    expand_history_line_mut(line, &mut scratch, Path::new("/"))
+}
+
+/// Expands Zsh history designators, word ranges, and chained modifiers (`:s`, `:gs`, `:&`,
+/// `:h[N]`, `:t[N]`, `:P`, `:r`, `:e`, `:l`, `:u`), updating `history`'s last substitution for
+/// `:&` and resolving `:P` against `cwd`.
+///
+/// # Errors
+///
+/// Returns [`HistoryExpandError`] when a referenced event, word, or modifier fails.
+pub fn expand_history_line_mut(
+    line: &[u8],
+    history: &mut HistoryStore,
+    cwd: &Path,
 ) -> Result<HistoryExpandOutcome, HistoryExpandError> {
     if !line.contains(&b'!') {
         return Ok(HistoryExpandOutcome {
@@ -109,7 +128,7 @@ pub fn expand_history_line(
                 i += 1;
                 continue;
             }
-            let (replacement, consumed) = expand_designator(&line[i..], history)?;
+            let (replacement, consumed) = expand_designator(&line[i..], history, cwd)?;
             out.extend_from_slice(&replacement);
             expanded = true;
             i += consumed;
@@ -129,32 +148,30 @@ pub fn expand_history_line(
 const fn is_non_expanding_follower(next: u8, in_double: bool) -> bool {
     matches!(
         next,
-        b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'(' | b';' | b'&' | b'|' | b')' | b'<' | b'>'
+        b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'(' | b';' | b'&' | b'|' | b')' | b'<' | b'>' | b'}'
     ) || (in_double && next == b'"')
         || (!in_double && next == b'\'')
 }
 
 fn expand_designator(
     slice: &[u8],
-    history: &HistoryStore,
+    history: &mut HistoryStore,
+    cwd: &Path,
 ) -> Result<(Vec<u8>, usize), HistoryExpandError> {
     debug_assert_eq!(slice.first(), Some(&b'!'));
     let next = slice[1];
 
-    // Shorthand word designators referring to the previous event (`!$`, `!*`, `!^`).
-    if matches!(next, b'$' | b'*' | b'^') {
+    let (event_bytes, mut consumed): (Vec<u8>, usize) = if matches!(next, b'$' | b'*' | b'^' | b':')
+    {
         let Some(last) = history.entries().last() else {
             return Err(event_not_found(format!("!{}", char::from(next))));
         };
-        let selected = select_word(last.command.as_bytes(), next)?;
-        return Ok((selected, 2));
-    }
-
-    let (event_bytes, mut consumed) = if next == b'!' {
+        (last.command.as_bytes().to_vec(), 1usize)
+    } else if next == b'!' {
         let Some(last) = history.entries().last() else {
             return Err(event_not_found("!!"));
         };
-        (last.command.as_bytes(), 2usize)
+        (last.command.as_bytes().to_vec(), 2usize)
     } else if next == b'-' && slice.get(2).is_some_and(u8::is_ascii_digit) {
         let mut end = 2usize;
         while end < slice.len() && slice[end].is_ascii_digit() {
@@ -170,7 +187,7 @@ fn expand_designator(
         let Some(found) = entry else {
             return Err(event_not_found(format!("!-{num_str}")));
         };
-        (found.command.as_bytes(), end)
+        (found.command.as_bytes().to_vec(), end)
     } else if next.is_ascii_digit() {
         let mut end = 1usize;
         while end < slice.len() && slice[end].is_ascii_digit() {
@@ -181,7 +198,27 @@ fn expand_designator(
         let Some(found) = history.get(id) else {
             return Err(event_not_found(format!("!{num_str}")));
         };
-        (found.command.as_bytes(), end)
+        (found.command.as_bytes().to_vec(), end)
+    } else if next == b'?' {
+        let mut end = 2usize;
+        while end < slice.len() && slice[end] != b'?' && slice[end] != b'\n' {
+            end += 1;
+        }
+        let needle = &slice[2..end];
+        if slice.get(end) == Some(&b'?') {
+            end += 1;
+        }
+        let found = history.entries().iter().rev().find(|e| {
+            !needle.is_empty()
+                && e.command
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+        });
+        let Some(entry) = found else {
+            return Err(event_not_found(String::from_utf8_lossy(needle)));
+        };
+        (entry.command.as_bytes().to_vec(), end)
     } else {
         let mut end = 1usize;
         while end < slice.len() && !is_prefix_delimiter(slice[end]) {
@@ -192,40 +229,137 @@ fn expand_designator(
             .entries()
             .iter()
             .rev()
-            .find(|e| e.command.as_bytes().starts_with(prefix));
+            .find(|e| e.command.as_bytes().trim_ascii_start().starts_with(prefix));
         let Some(entry) = found else {
             return Err(event_not_found(String::from_utf8_lossy(prefix)));
         };
-        (entry.command.as_bytes(), end)
+        (entry.command.as_bytes().to_vec(), end)
     };
 
-    // Optional `:word` selector (e.g., `!!:$`, `!-2:^`, `!echo:1`, `!echo:*`).
-    if slice.get(consumed) == Some(&b':')
-        && let Some(&sel) = slice.get(consumed + 1)
-    {
-        if matches!(sel, b'$' | b'*' | b'^') {
-            let selected = select_word(event_bytes, sel)?;
-            consumed += 2;
-            return Ok((selected, consumed));
-        }
-        if sel.is_ascii_digit() {
-            let mut end = consumed + 1;
-            while end < slice.len() && slice[end].is_ascii_digit() {
-                end += 1;
-            }
-            let idx_str = std::str::from_utf8(&slice[consumed + 1..end]).unwrap_or("");
-            let word_idx = idx_str.parse::<usize>().unwrap_or(usize::MAX);
-            let words = split_history_words(event_bytes);
-            let Some(word) = words.get(word_idx) else {
-                return Err(HistoryExpandError {
-                    message: format!("no such word in event: :{idx_str}"),
-                });
-            };
-            return Ok((word.to_vec(), end));
-        }
+    let mut words: Vec<Vec<u8>> =
+        if let Some((selected, next_pos)) = parse_word_selector(&event_bytes, slice, consumed)? {
+            consumed = next_pos;
+            selected
+        } else {
+            vec![event_bytes.trim_ascii().to_vec()]
+        };
+
+    while slice.get(consumed) == Some(&b':') {
+        let Some(next_pos) = apply_modifier(history, cwd, &mut words, slice, consumed + 1)? else {
+            break;
+        };
+        consumed = next_pos;
     }
 
-    Ok((event_bytes.to_vec(), consumed))
+    let mut joined = Vec::new();
+    for (idx, w) in words.iter().enumerate() {
+        if idx > 0 {
+            joined.push(b' ');
+        }
+        joined.extend_from_slice(w);
+    }
+    Ok((joined, consumed))
+}
+
+type SelectedWords = (Vec<Vec<u8>>, usize);
+
+fn parse_word_selector(
+    event_bytes: &[u8],
+    slice: &[u8],
+    pos: usize,
+) -> Result<Option<SelectedWords>, HistoryExpandError> {
+    let (has_colon, start) = if slice.get(pos) == Some(&b':') {
+        (true, pos + 1)
+    } else {
+        (false, pos)
+    };
+    let Some(&c) = slice.get(start) else {
+        return Ok(None);
+    };
+    let is_word_start = if has_colon {
+        c.is_ascii_digit() || matches!(c, b'^' | b'$' | b'*' | b'-')
+    } else {
+        matches!(c, b'^' | b'$' | b'*')
+    };
+    if !is_word_start {
+        return Ok(None);
+    }
+
+    let words = split_history_words(event_bytes);
+    if words.is_empty() {
+        return Err(HistoryExpandError {
+            message: "no such word in event".to_owned(),
+        });
+    }
+    let last = words.len() - 1;
+    let mut i = start;
+
+    let (first_idx, end_idx) = match slice[i] {
+        b'*' => {
+            i += 1;
+            if words.len() <= 1 {
+                return Ok(Some((Vec::new(), i)));
+            }
+            (1, last)
+        }
+        b'-' => {
+            i += 1;
+            let end =
+                parse_word_bound(slice, &mut i, last).unwrap_or_else(|| last.saturating_sub(1));
+            (0, end)
+        }
+        _ => {
+            let first =
+                parse_word_bound(slice, &mut i, last).ok_or_else(|| HistoryExpandError {
+                    message: "bad word specifier".to_owned(),
+                })?;
+            if slice.get(i) == Some(&b'-') {
+                i += 1;
+                let end =
+                    parse_word_bound(slice, &mut i, last).unwrap_or_else(|| last.saturating_sub(1));
+                (first, end)
+            } else if slice.get(i) == Some(&b'*') {
+                i += 1;
+                (first, last)
+            } else {
+                (first, first)
+            }
+        }
+    };
+
+    if first_idx > last || end_idx > last || first_idx > end_idx {
+        return Err(HistoryExpandError {
+            message: "no such word in event".to_owned(),
+        });
+    }
+    Ok(Some((
+        words[first_idx..=end_idx]
+            .iter()
+            .map(|w| w.to_vec())
+            .collect(),
+        i,
+    )))
+}
+
+fn parse_word_bound(input: &[u8], i: &mut usize, last: usize) -> Option<usize> {
+    match input.get(*i).copied()? {
+        b'^' => {
+            *i += 1;
+            Some(1)
+        }
+        b'$' => {
+            *i += 1;
+            Some(last)
+        }
+        c if c.is_ascii_digit() => {
+            let start = *i;
+            while *i < input.len() && input[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            std::str::from_utf8(&input[start..*i]).ok()?.parse().ok()
+        }
+        _ => None,
+    }
 }
 
 const fn is_prefix_delimiter(b: u8) -> bool {
@@ -246,40 +380,6 @@ const fn is_prefix_delimiter(b: u8) -> bool {
             | b':'
             | b'!'
     )
-}
-
-fn select_word(cmd: &[u8], selector: u8) -> Result<Vec<u8>, HistoryExpandError> {
-    let words = split_history_words(cmd);
-    match selector {
-        b'$' => words
-            .last()
-            .map(|w| w.to_vec())
-            .ok_or_else(|| HistoryExpandError {
-                message: "no such word in event: $".to_owned(),
-            }),
-        b'^' => words
-            .get(1)
-            .map(|w| w.to_vec())
-            .ok_or_else(|| HistoryExpandError {
-                message: "no such word in event: ^".to_owned(),
-            }),
-        b'*' => {
-            if words.len() <= 1 {
-                return Ok(Vec::new());
-            }
-            let mut joined = Vec::new();
-            for (idx, word) in words[1..].iter().enumerate() {
-                if idx > 0 {
-                    joined.push(b' ');
-                }
-                joined.extend_from_slice(word);
-            }
-            Ok(joined)
-        }
-        _ => Err(HistoryExpandError {
-            message: format!("no such word in event: {}", char::from(selector)),
-        }),
-    }
 }
 
 /// Splits a history command into quote-aware shell words for `!$`, `!*`, `!^`, and `:N`.
