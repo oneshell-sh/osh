@@ -1,8 +1,9 @@
 //! Bidirectional synchronization between [`EditBuffer`] and Zsh ZLE special
 //! variables in [`osh_state::ShellState`].
 
-use osh_core::SmallBytes;
+use osh_core::{Fd, SmallBytes};
 use osh_state::{ShellState, Value, VarFlags};
+use osh_sys::OsWorld;
 
 use crate::buffer::EditBuffer;
 
@@ -52,7 +53,7 @@ pub(crate) fn push_to_state(
     set_scalar(state, "POSTDISPLAY", buf.postdisplay().as_bytes());
     set_scalar(state, "PREDISPLAY", buf.predisplay().as_bytes());
     set_scalar(state, "PREDOT", buf.predisplay().as_bytes());
-    set_int(state, "REGION_ACTIVE", i64::from(buf.region_active()));
+    set_int(state, "REGION_ACTIVE", i64::from(buf.region_active_mode()));
     set_int(state, "MARK", buf.mark_char() as i64);
     set_scalar(state, "WIDGET", ctx.widget);
     set_scalar(state, "LASTWIDGET", ctx.last_widget);
@@ -124,7 +125,7 @@ pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: &SyncSnapshot, state: 
     }
 
     if let Some(active) = read_int(state, "REGION_ACTIVE") {
-        buf.set_region_active(active != 0);
+        buf.set_region_active_mode(u8::try_from(active.clamp(0, 2)).unwrap_or(0));
     }
     if let Some(mark) = read_int(state, "MARK") {
         buf.set_mark_char(usize::try_from(mark).unwrap_or(0));
@@ -207,4 +208,56 @@ fn read_array(state: &ShellState, name: &str) -> Vec<SmallBytes> {
         Value::Scalar(s) if s.is_empty() => Vec::new(),
         other => other.as_slice_elements(),
     }
+}
+
+pub(crate) fn sync_term_dimensions<W: OsWorld>(state: &mut ShellState, world: &W, out_fd: Fd) {
+    let Some((cols, rows)) = world
+        .term_size(out_fd)
+        .or_else(|| world.term_size(Fd::STDIN))
+    else {
+        return;
+    };
+    let col_sym = state.intern_str("COLUMNS");
+    let _ = state.scopes.declare_local(
+        col_sym,
+        Some(Value::Integer(i64::from(cols))),
+        VarFlags::empty(),
+    );
+    let row_sym = state.intern_str("LINES");
+    let _ = state.scopes.declare_local(
+        row_sym,
+        Some(Value::Integer(i64::from(rows))),
+        VarFlags::empty(),
+    );
+}
+
+pub(crate) fn select_output_fd<W: OsWorld>(world: &W) -> Fd {
+    if world.isatty(Fd::STDERR) {
+        Fd::STDERR
+    } else if world.isatty(Fd::STDOUT) {
+        Fd::STDOUT
+    } else {
+        Fd::STDERR
+    }
+}
+
+pub(crate) fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line: &SmallBytes) {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
+        return;
+    }
+    if state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
+        && state
+            .history
+            .entries()
+            .last()
+            .is_some_and(|last| last.command == *line)
+    {
+        return;
+    }
+    let timestamp = world.realtime_now().0;
+    state.history.push(timestamp, line.clone());
 }

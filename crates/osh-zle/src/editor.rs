@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{KeyBinding, ShellState, Value, VarFlags, WidgetKind};
+use osh_state::{KeyBinding, ShellState, WidgetKind};
 use osh_sys::{OsWorld, SavedTermios};
 
 use crate::ZleHost;
@@ -17,10 +17,15 @@ use crate::input::{
     KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH, ZLE_SIGNAL_MASK,
 };
 use crate::keymap::{
-    keymap_uses_standalone_esc, read_keytimeout_ms, resolve_widget_kind, resolve_widget_name,
+    has_longer_prefix_with_overlay, keymap_uses_standalone_esc, lookup_binding_with_overlay,
+    read_keytimeout_ms, resolve_widget_kind, resolve_widget_name_with_overlay,
 };
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
-use crate::sync::{WidgetContext, pull_from_state, push_to_state, read_scalar_bytes};
+use crate::sync::{
+    WidgetContext, pull_from_state, push_to_state, read_scalar_bytes, record_history,
+    select_output_fd, sync_term_dimensions,
+};
+use crate::vi::ViState;
 
 /// Default fallback prompt when neither `$PROMPT` nor `$PS1` is set.
 const DEFAULT_PROMPT_SPEC: &[u8] = b"%m%# ";
@@ -104,7 +109,7 @@ pub struct ZleEditor {
     pub(crate) active_keymap: SmallBytes,
     pub(crate) last_widget: SmallBytes,
     pub(crate) quote_next: bool,
-    pub(crate) pending_vi_op: Option<u8>,
+    pub(crate) vi: ViState,
     output_fd_override: Option<Fd>,
     prompt_expanded: SmallBytes,
     rprompt_expanded: SmallBytes,
@@ -157,7 +162,6 @@ impl ZleEditor {
         self.completion.clear();
         self.renderer.reset();
         self.quote_next = false;
-        self.pending_vi_op = None;
         self.clear_next_frame = false;
         self.fd_consec_errors.clear();
         self.fd_burst_cycles.clear();
@@ -168,6 +172,18 @@ impl ZleEditor {
         state.reset_zle_ephemeral();
         self.active_keymap = SmallBytes::from_slice(state.keymaps.main_target());
         self.last_widget = SmallBytes::empty();
+        if let Some(pushed) = state.buffer_stack.pop() {
+            let text = String::from_utf8_lossy(pushed.as_bytes()).into_owned();
+            let end = text.len();
+            self.buffer.set_text_and_cursor_byte(text, end);
+        }
+        let overstrike = state.get_zsh_option("overstrike").unwrap_or(false);
+        self.vi.reset_for_new_line(
+            self.buffer.text(),
+            self.buffer.cursor_byte(),
+            self.active_keymap.as_bytes() == b"viins",
+            overstrike,
+        );
 
         let out_fd = self
             .output_fd_override
@@ -234,8 +250,12 @@ impl ZleEditor {
                 let esc_standalone = self.completion.is_active()
                     || keymap_uses_standalone_esc(state, self.active_keymap.as_bytes());
                 let active_km = self.active_keymap.clone();
+                let overlay_km = self
+                    .vi
+                    .overlay_keymap(active_km.as_bytes(), self.buffer.region_active_mode());
                 let literal_mode = std::mem::take(&mut self.quote_next);
-                let outcome = if literal_mode {
+                let pending_arg = self.vi.pending_arg.take();
+                let outcome = if literal_mode || pending_arg.is_some() {
                     self.decoder.next_literal(raw_guard.world_mut(), Fd::STDIN)
                 } else {
                     if self.decoder.pending_len() == 0 {
@@ -248,12 +268,22 @@ impl ZleEditor {
                         esc_standalone,
                         keytimeout_ms,
                         |seq| {
-                            state
-                                .keymaps
-                                .lookup_binding(active_km.as_bytes(), seq)
-                                .is_some()
+                            lookup_binding_with_overlay(
+                                state,
+                                active_km.as_bytes(),
+                                overlay_km,
+                                seq,
+                            )
+                            .is_some()
                         },
-                        |pfx| state.keymaps.has_longer_prefix(active_km.as_bytes(), pfx),
+                        |pfx| {
+                            has_longer_prefix_with_overlay(
+                                state,
+                                active_km.as_bytes(),
+                                overlay_km,
+                                pfx,
+                            )
+                        },
                     )
                 };
 
@@ -283,21 +313,19 @@ impl ZleEditor {
 
                 let act = if literal_mode {
                     if let KeyKind::Char(ch) = event.kind {
-                        self.buffer.insert_char(ch);
-                        self.history_nav.reset();
+                        if self.active_keymap.as_bytes() == b"viins" {
+                            self.vi_insert_char_raw(ch, self.vi.replace_mode);
+                        } else {
+                            self.buffer.insert_char(ch);
+                            self.history_nav.reset();
+                        }
                     }
                     self.last_widget = SmallBytes::from("quoted-insert");
                     LoopAction::Continue
+                } else if let Some(arg) = pending_arg {
+                    self.handle_vi_char_arg(arg, &event, state, raw_guard.world_mut(), host)
                 } else if self.isearch.is_some() {
                     self.handle_isearch_key(&event, state)
-                } else if let Some(op) = self.pending_vi_op.take() {
-                    if let Some(op_act) =
-                        self.handle_vi_operator(op, &event, state, raw_guard.world_mut(), host)
-                    {
-                        op_act
-                    } else {
-                        self.dispatch_key(&event, state, raw_guard.world_mut(), host)
-                    }
                 } else if self.completion.is_active() {
                     let term_cols = self.current_term_cols(raw_guard.world(), out_fd);
                     if let Some(menu_action) = self.handle_completion_menu_key(&event, term_cols) {
@@ -486,10 +514,17 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> LoopAction {
-        if let Some(KeyBinding::StringMacro(rep)) = state
-            .keymaps
-            .lookup_binding(self.active_keymap.as_bytes(), event.raw.as_bytes())
-            .cloned()
+        let overlay_km = self.vi.overlay_keymap(
+            self.active_keymap.as_bytes(),
+            self.buffer.region_active_mode(),
+        );
+        if let Some(KeyBinding::StringMacro(rep)) = lookup_binding_with_overlay(
+            state,
+            self.active_keymap.as_bytes(),
+            overlay_km,
+            event.raw.as_bytes(),
+        )
+        .cloned()
         {
             if self.macro_depth < 64 {
                 self.macro_depth = self.macro_depth.saturating_add(1);
@@ -497,8 +532,12 @@ impl ZleEditor {
             }
             return LoopAction::Continue;
         }
-        let Some(widget_name) = resolve_widget_name(state, self.active_keymap.as_bytes(), event)
-        else {
+        let Some(widget_name) = resolve_widget_name_with_overlay(
+            state,
+            self.active_keymap.as_bytes(),
+            overlay_km,
+            event,
+        ) else {
             return LoopAction::Continue;
         };
 
@@ -687,56 +726,4 @@ impl ZleEditor {
         };
         self.renderer.render(world, out_fd, &frame);
     }
-}
-
-pub(crate) fn sync_term_dimensions<W: OsWorld>(state: &mut ShellState, world: &W, out_fd: Fd) {
-    let Some((cols, rows)) = world
-        .term_size(out_fd)
-        .or_else(|| world.term_size(Fd::STDIN))
-    else {
-        return;
-    };
-    let col_sym = state.intern_str("COLUMNS");
-    let _ = state.scopes.declare_local(
-        col_sym,
-        Some(Value::Integer(i64::from(cols))),
-        VarFlags::empty(),
-    );
-    let row_sym = state.intern_str("LINES");
-    let _ = state.scopes.declare_local(
-        row_sym,
-        Some(Value::Integer(i64::from(rows))),
-        VarFlags::empty(),
-    );
-}
-
-fn select_output_fd<W: OsWorld>(world: &W) -> Fd {
-    if world.isatty(Fd::STDERR) {
-        Fd::STDERR
-    } else if world.isatty(Fd::STDOUT) {
-        Fd::STDOUT
-    } else {
-        Fd::STDERR
-    }
-}
-
-fn record_history<W: OsWorld>(state: &mut ShellState, world: &W, line: &SmallBytes) {
-    let bytes = line.as_bytes();
-    if bytes.is_empty() {
-        return;
-    }
-    if state.get_zsh_option("hist_ignore_space").unwrap_or(false) && bytes.starts_with(b" ") {
-        return;
-    }
-    if state.get_zsh_option("hist_ignore_dups").unwrap_or(false)
-        && state
-            .history
-            .entries()
-            .last()
-            .is_some_and(|last| last.command == *line)
-    {
-        return;
-    }
-    let timestamp = world.realtime_now().0;
-    state.history.push(timestamp, line.clone());
 }

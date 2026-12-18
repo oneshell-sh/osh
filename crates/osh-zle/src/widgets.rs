@@ -19,12 +19,19 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> LoopAction {
+        if let Some(act) = self.try_run_vi_widget(name, event, state, world, host) {
+            return act;
+        }
         let wordchars = read_wordchars(state);
         match name {
             b"self-insert" | b"self-insert-unmeta" => {
                 if let KeyKind::Char(ch) = event.kind {
-                    self.buffer.insert_char(ch);
-                    self.history_nav.reset();
+                    if self.active_keymap.as_bytes() == b"viins" {
+                        self.vi_insert_char_raw(ch, self.vi.replace_mode);
+                    } else {
+                        self.buffer.insert_char(ch);
+                        self.history_nav.reset();
+                    }
                 }
             }
             b"magic-space" => {
@@ -167,89 +174,12 @@ impl ZleEditor {
                     self.completion.cycle(&mut self.buffer, -1);
                 }
             }
-            b"vi-cmd-mode" => {
-                self.buffer.move_left();
-                self.switch_keymap(b"vicmd", state, world, host);
-            }
-            b"vi-insert" => {
-                self.switch_keymap(b"viins", state, world, host);
-            }
-            b"vi-add-next" => {
-                self.buffer.move_right();
-                self.switch_keymap(b"viins", state, world, host);
-            }
-            b"vi-add-eol" => {
-                self.buffer.move_eol();
-                self.switch_keymap(b"viins", state, world, host);
-            }
-            b"vi-insert-bol" => {
-                self.buffer.move_bol();
-                self.switch_keymap(b"viins", state, world, host);
-            }
-            b"vi-change-eol" => {
-                self.buffer.kill_line();
-                self.switch_keymap(b"viins", state, world, host);
-            }
-            b"vi-delete" => {
-                self.pending_vi_op = Some(b'd');
-            }
-            b"vi-change" => {
-                self.pending_vi_op = Some(b'c');
-            }
             b"reset-prompt" => {
                 self.expand_primary_prompts(state, world, host);
             }
             _ => {}
         }
         LoopAction::Continue
-    }
-
-    pub(crate) fn handle_vi_operator<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        op: u8,
-        event: &KeyEvent,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) -> Option<LoopAction> {
-        let wordchars = read_wordchars(state);
-        let applied = match (op, &event.kind) {
-            (b'd', KeyKind::Char('d')) | (b'c', KeyKind::Char('c')) => {
-                self.buffer.kill_whole_line();
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('l' | ' ') | KeyKind::Right) => {
-                self.buffer.delete_char();
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('h') | KeyKind::Left | KeyKind::Backspace) => {
-                self.buffer.backward_delete_char();
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('$')) => {
-                self.buffer.kill_line();
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('0' | '^')) => {
-                self.buffer.backward_kill_line();
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('w')) => {
-                self.buffer.kill_word(&wordchars);
-                true
-            }
-            (b'd' | b'c', KeyKind::Char('b')) => {
-                self.buffer.backward_kill_word(&wordchars);
-                true
-            }
-            (_, KeyKind::Ctrl(b'C' | b'G')) => return Some(LoopAction::Interrupt),
-            (_, KeyKind::Ctrl(_)) => return None,
-            _ => false,
-        };
-        if applied && op == b'c' {
-            self.switch_keymap(b"viins", state, world, host);
-        }
-        Some(LoopAction::Continue)
     }
 
     pub(crate) fn handle_completion_menu_key(

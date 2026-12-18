@@ -298,6 +298,16 @@ impl KeyDecoder {
             return self.decode_csi(world, fd);
         }
         if second == b'O' {
+            if esc_standalone {
+                let is_ss3 = self.peek(2).is_some_and(|b| {
+                    matches!(b, b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S')
+                        || has_esc_binding(&[0x1b, b'O', b])
+                });
+                if !is_ss3 {
+                    self.consume(1);
+                    return ReadKeyOutcome::Event(KeyEvent::new(b"\x1b", KeyKind::Escape));
+                }
+            }
             return self.decode_ss3(world, fd);
         }
 

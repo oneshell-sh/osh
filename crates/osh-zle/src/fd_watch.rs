@@ -6,8 +6,9 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 
 use crate::ZleHost;
-use crate::editor::{RawModeGuard, ZleEditor, sync_term_dimensions};
+use crate::editor::{RawModeGuard, ZleEditor};
 use crate::input::{SIGINT, SIGWINCH, ZLE_SIGNAL_MASK};
+use crate::sync::sync_term_dimensions;
 use crate::sync::{WidgetContext, pull_from_state, push_to_state};
 
 /// Maximum consecutive polls a watched fd may stay immediately readable while its

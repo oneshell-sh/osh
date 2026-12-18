@@ -2,20 +2,56 @@
 //! [`osh_state::WidgetTable`] with complete Zsh emacs/vi default bindings.
 
 use osh_core::SmallBytes;
-use osh_state::{ShellState, WidgetKind};
+use osh_state::{KeyBinding, ShellState, WidgetKind};
 
 use crate::input::{KeyEvent, KeyKind};
 
-/// Resolves the widget name bound to `event` in `active_keymap`, checking user
-/// `bindkey` definitions in `state.keymaps` first and falling back to Zsh defaults.
+/// Looks up a key binding checking `overlay_keymap` (such as `viopp` or `visual`) first,
+/// then falling back to `active_keymap`.
 #[must_use]
-pub(crate) fn resolve_widget_name(
+pub(crate) fn lookup_binding_with_overlay<'a>(
+    state: &'a ShellState,
+    active_keymap: &[u8],
+    overlay_keymap: Option<&[u8]>,
+    seq: &[u8],
+) -> Option<&'a KeyBinding> {
+    if let Some(ov) = overlay_keymap
+        && let Some(binding) = state.keymaps.lookup_binding(ov, seq)
+    {
+        return Some(binding);
+    }
+    state.keymaps.lookup_binding(active_keymap, seq)
+}
+
+/// Returns `true` if `prefix` has a longer binding in `overlay_keymap` or `active_keymap`.
+#[must_use]
+pub(crate) fn has_longer_prefix_with_overlay(
     state: &ShellState,
     active_keymap: &[u8],
+    overlay_keymap: Option<&[u8]>,
+    prefix: &[u8],
+) -> bool {
+    overlay_keymap.is_some_and(|ov| state.keymaps.has_longer_prefix(ov, prefix))
+        || state.keymaps.has_longer_prefix(active_keymap, prefix)
+}
+
+/// Resolves the widget name bound to `event` in `overlay_keymap` / `active_keymap`,
+/// checking user `bindkey` definitions in `state.keymaps` first and falling back to defaults.
+#[must_use]
+pub(crate) fn resolve_widget_name_with_overlay(
+    state: &ShellState,
+    active_keymap: &[u8],
+    overlay_keymap: Option<&[u8]>,
     event: &KeyEvent,
 ) -> Option<SmallBytes> {
     if matches!(event.kind, KeyKind::Paste(_)) {
         return Some(SmallBytes::from("bracketed-paste"));
+    }
+
+    if let Some(ov) = overlay_keymap
+        && let Some(bound) = state.keymaps.lookup(ov, event.raw.as_bytes())
+    {
+        return Some(bound.clone());
     }
 
     if let Some(bound) = state.keymaps.lookup(active_keymap, event.raw.as_bytes()) {

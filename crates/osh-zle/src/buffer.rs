@@ -30,7 +30,7 @@ pub struct EditBuffer {
     predisplay: String,
     postdisplay: String,
     mark_byte: usize,
-    region_active: bool,
+    region_active_mode: u8,
     region_highlight: Vec<SmallBytes>,
     numeric: Option<i64>,
     kill_ring: Vec<String>,
@@ -53,7 +53,7 @@ impl EditBuffer {
         self.predisplay.clear();
         self.postdisplay.clear();
         self.mark_byte = 0;
-        self.region_active = false;
+        self.region_active_mode = 0;
         self.region_highlight.clear();
         self.numeric = None;
         self.undo_stack.clear();
@@ -143,7 +143,7 @@ impl EditBuffer {
         self.text.clear();
         self.cursor_byte = 0;
         self.mark_byte = 0;
-        self.region_active = false;
+        self.region_active_mode = 0;
         self.postdisplay.clear();
         self.region_highlight.clear();
         self.undo_stack.clear();
@@ -211,16 +211,33 @@ impl EditBuffer {
         self.mark_byte = char_to_byte_offset(&self.text, char_idx);
     }
 
+    /// Sets `$MARK` directly by byte offset, clamped to a valid UTF-8 boundary.
+    pub fn set_mark_byte(&mut self, byte_idx: usize) {
+        self.mark_byte = clamp_char_boundary(&self.text, byte_idx);
+    }
+
     /// Returns whether the active selection region (`$REGION_ACTIVE`) is enabled.
     #[inline]
     #[must_use]
     pub const fn region_active(&self) -> bool {
-        self.region_active
+        self.region_active_mode != 0
     }
 
-    /// Sets `$REGION_ACTIVE`.
+    /// Returns the Zsh integer `$REGION_ACTIVE` mode (`0` = none, `1` = charwise, `2` = linewise).
+    #[inline]
+    #[must_use]
+    pub const fn region_active_mode(&self) -> u8 {
+        self.region_active_mode
+    }
+
+    /// Sets `$REGION_ACTIVE` as a boolean (`false` -> `0`, `true` -> `1`).
     pub fn set_region_active(&mut self, active: bool) {
-        self.region_active = active;
+        self.region_active_mode = u8::from(active);
+    }
+
+    /// Sets `$REGION_ACTIVE` directly (`0` = inactive, `1` = charwise, `2` = linewise).
+    pub fn set_region_active_mode(&mut self, mode: u8) {
+        self.region_active_mode = mode.min(2);
     }
 
     /// Returns raw Zsh `$region_highlight` specifications.
