@@ -4,15 +4,18 @@
 Runs each `%test` block (with its file's `%prep` setup in an isolated temp dir) under
 both `/usr/bin/zsh` (control) and `osh`, comparing exit code and stdout/stderr parity.
 Tests that fail or skip under control `/usr/bin/zsh` (e.g. build-tree-only modules or
-root-only tests) are reported as ENV_SKIP rather than false failures.
+root-only tests) are reported as ENV_SKIP rather than false failures, and coverage is
+checked against a pinned baseline so silent skips cannot inflate pass rates.
 """
 
 import argparse
 import concurrent.futures
 import glob
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,10 +36,11 @@ class ZtstCase:
     expected_out: str
     expected_err: str
     expected_out_spec: list[tuple[bool, str]]
+    expected_err_spec: list[tuple[bool, str]]
 
 
 def ztst_glob_to_regex(pat: str) -> re.Pattern[str]:
-    """Converts a Zsh extended-glob `*>` expectation line into an anchored regex."""
+    """Converts a Zsh extended-glob `*>` / `*?` expectation line into an anchored regex."""
     out = ["^"]
     i = 0
     n = len(pat)
@@ -46,6 +50,14 @@ def ztst_glob_to_regex(pat: str) -> re.Pattern[str]:
             out.append(re.escape(pat[i + 1]))
             i += 2
             continue
+        if pat[i : i + 3] == "(#c":
+            end = pat.find(")", i + 3)
+            if end != -1:
+                inner = pat[i + 3 : end]
+                if re.fullmatch(r"\d+(?:,\d*)?|,\d+", inner):
+                    out.append("{" + inner + "}")
+                    i = end + 1
+                    continue
         if c == "<":
             end = pat.find(">", i + 1)
             if end != -1:
@@ -86,7 +98,7 @@ def ztst_glob_to_regex(pat: str) -> re.Pattern[str]:
 
 
 def matches_expected_spec(raw: bytes, spec: list[tuple[bool, str]]) -> bool:
-    """Returns True if `raw` stdout lines match every `(is_pattern, line)` entry in `spec`."""
+    """Returns True if `raw` lines match every `(is_pattern, line)` entry in `spec`."""
     lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
     if len(lines) != len(spec):
         return False
@@ -164,6 +176,68 @@ def normalize_output(
     return text.encode("utf-8", errors="surrogateescape")
 
 
+def normalize_stderr(
+    raw: bytes,
+    work_dir: Path,
+    shell_bin: str,
+    shell_name: str,
+) -> bytes:
+    """Normalizes only genuine shell-identity, line-number prefix, and workdir differences."""
+    text = raw.decode("utf-8", errors="surrogateescape")
+    text = text.replace(str(work_dir), "<ZTST_TMP>")
+    text = text.replace(shell_bin, "<ZTST_SHELL>")
+    sh_re = rf"(?:<ZTST_SHELL>|{re.escape(shell_name)}|zsh|osh|\(eval\)|\(anon\))"
+    text = re.sub(
+        rf"(?m)^\+(?:<ZTST_SHELL>|{re.escape(shell_name)}|zsh|osh|\(eval\)):(\d+)>",
+        r"+<sh>:\1>",
+        text,
+    )
+    text = re.sub(
+        rf"(?m)^{sh_re}:(?![0-9]+:)([^:\s]+):(?:[0-9]+:)? ",
+        r"<sh>: \1: ",
+        text,
+    )
+    text = re.sub(
+        rf"(?m)^{sh_re}(?::\d+)?: (?:eval: )?",
+        "<sh>: ",
+        text,
+    )
+    text = re.sub(r"(?m)^([A-Za-z_][A-Za-z0-9_-]*):\d+: ", r"\1: ", text)
+    text = re.sub(
+        rf"(?<=: )(?:<ZTST_SHELL>|{re.escape(shell_name)}|zsh|osh|\(eval\))(?::\d+)?: ",
+        "<sh>: ",
+        text,
+    )
+    return text.encode("utf-8", errors="surrogateescape")
+
+
+def normalize_err_spec(spec: list[tuple[bool, str]]) -> list[tuple[bool, str]]:
+    """Normalizes leading shell-identity prefixes in `?` / `*?` expectations."""
+    out: list[tuple[bool, str]] = []
+    for is_pat, line in spec:
+        if is_pat:
+            norm = re.sub(
+                r"^(?:\\\(eval\\\)|\\\(anon\\\)|zsh):(?![0-9]+:)([^:\s]+):(?:(?:\d+|\*|\?):)? ",
+                r"<sh>: \1: ",
+                line,
+            )
+            norm = re.sub(
+                r"^(?:\\\(eval\\\)|\\\(anon\\\)|zsh)(?::(?:\d+|\*|\?))?: ",
+                "<sh>: ",
+                norm,
+            )
+            out.append((True, norm))
+        else:
+            norm = normalize_stderr(
+                line.encode("utf-8", errors="surrogateescape"),
+                Path("/nonexistent"),
+                "/nonexistent",
+                "zsh",
+            ).decode("utf-8", errors="surrogateescape")
+            out.append((False, norm))
+    return out
+
+
 def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
     lines = path.read_text(errors="replace").splitlines()
     section = None
@@ -208,6 +282,7 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                 out_lines: list[str] = []
                 err_lines: list[str] = []
                 out_spec: list[tuple[bool, str]] = []
+                err_spec: list[tuple[bool, str]] = []
                 while i < n:
                     nxt = lines[i]
                     if nxt.startswith(">"):
@@ -216,12 +291,16 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                         i += 1
                     elif nxt.startswith("?"):
                         err_lines.append(nxt[1:])
+                        err_spec.append((False, nxt[1:]))
                         i += 1
                     elif nxt.startswith("*>"):
                         out_spec.append((True, nxt[2:]))
                         i += 1
-                    elif nxt.startswith("<") or nxt.startswith("*?") or nxt.startswith("F:"):
-                        # Stdin, pattern-matched stderr expectations, or ZTST failure explanation.
+                    elif nxt.startswith("*?"):
+                        err_spec.append((True, nxt[2:]))
+                        i += 1
+                    elif nxt.startswith("<") or nxt.startswith("F:"):
+                        # Stdin or ZTST failure explanation.
                         i += 1
                     else:
                         break
@@ -238,6 +317,7 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                             expected_out="\n".join(out_lines),
                             expected_err="\n".join(err_lines),
                             expected_out_spec=out_spec,
+                            expected_err_spec=err_spec,
                         )
                     )
                 break
@@ -424,21 +504,37 @@ def run_file_suite(
                 out_ok = True
             else:
                 out_ok = False
-            err_ok = (
-                ("D" in case.flags)
-                or (not case.expected_err and not zr.stderr and not orr.stderr)
-                or (bool(zr.stderr) == bool(orr.stderr))
-            )
+
+            z_err_norm = normalize_stderr(zr.stderr, z_dir, zsh_bin, zsh_name)
+            o_err_norm = normalize_stderr(orr.stderr, o_dir, osh_bin, osh_name)
+            if "D" in case.flags:
+                err_ok = True
+            elif o_err_norm == z_err_norm:
+                err_ok = True
+            elif case.expected_err_spec and "q" not in case.flags:
+                norm_err_spec = normalize_err_spec(case.expected_err_spec)
+                err_ok = matches_expected_spec(o_err_norm, norm_err_spec)
+            else:
+                err_ok = False
+
             if rc_ok and out_ok and err_ok:
                 passed += 1
             else:
                 failed += 1
-                detail = (
-                    f"rc {orr.returncode}!={zr.returncode} | "
-                    f"out osh={orr.stdout[:80]!r} vs zsh={zr.stdout[:80]!r} | "
-                    f"err osh={orr.stderr[:80]!r} vs zsh={zr.stderr[:80]!r}"
-                )
-                failures.append((case.index, case.desc, detail))
+                kinds = []
+                if not rc_ok:
+                    kinds.append("rc")
+                if not out_ok:
+                    kinds.append("out")
+                if not err_ok:
+                    kinds.append("err")
+                rc_op = "==" if rc_ok else "!="
+                parts = [f"[{'+'.join(kinds)}] rc {orr.returncode}{rc_op}{zr.returncode}"]
+                if not out_ok:
+                    parts.append(f"out osh={o_out_norm[:120]!r} vs zsh={z_out_norm[:120]!r}")
+                if not err_ok:
+                    parts.append(f"err osh={o_err_norm[:160]!r} vs zsh={z_err_norm[:160]!r}")
+                failures.append((case.index, case.desc, " | ".join(parts)))
     finally:
         for root, dirs, files in os.walk(tmp, topdown=False):
             for name in files:
@@ -469,11 +565,231 @@ def run_file_suite(
     }
 
 
+def load_baseline(path: Path) -> dict:
+    """Loads and validates a pinned coverage baseline JSON file."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("baseline root must be a JSON object")
+    min_total = data.get("min_total_executed")
+    files = data.get("files")
+    excluded = data.get("excluded_files", {})
+    if not isinstance(min_total, int) or min_total <= 0:
+        raise ValueError("baseline 'min_total_executed' must be a positive integer")
+    if not isinstance(files, dict) or not all(
+        isinstance(k, str) and isinstance(v, int) and v > 0 for k, v in files.items()
+    ):
+        raise ValueError("baseline 'files' must map filename -> positive int")
+    if not isinstance(excluded, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in excluded.items()
+    ):
+        raise ValueError("baseline 'excluded_files' must map filename -> non-empty reason string")
+    return data
+
+
+def evaluate_coverage(results: list[dict], baseline: dict | None) -> tuple[bool, list[str]]:
+    """Checks zero-executed guard and optional pinned per-file/total coverage baseline."""
+    violations: list[str] = []
+    by_file = {r["file"]: r for r in results}
+    tot_executed = sum(r["passed"] + r["failed"] for r in results)
+
+    if tot_executed <= 0:
+        violations.append("0 test cases executed (all skipped); refusing to report pass")
+
+    if baseline is not None:
+        min_total = baseline["min_total_executed"]
+        expected_files: dict[str, int] = baseline["files"]
+        excluded_files: dict[str, str] = baseline.get("excluded_files", {})
+
+        for fname, min_count in sorted(expected_files.items()):
+            if fname not in by_file:
+                violations.append(f"missing baseline file: {fname} (expected >= {min_count} executed)")
+                continue
+            executed = by_file[fname]["passed"] + by_file[fname]["failed"]
+            if executed < min_count:
+                violations.append(
+                    f"coverage regression in {fname}: executed {executed} < baseline {min_count}"
+                )
+
+        for fname in sorted(excluded_files):
+            if fname not in by_file:
+                violations.append(f"missing excluded baseline file from run: {fname}")
+
+        for fname, r in sorted(by_file.items()):
+            executed = r["passed"] + r["failed"]
+            if executed == 0 and fname not in excluded_files:
+                violations.append(
+                    f"undocumented 0-executed file: {fname} (total={r['total']}, skipped={r['env_skip']})"
+                )
+
+        if tot_executed < min_total:
+            violations.append(
+                f"total executed {tot_executed} < baseline min_total_executed {min_total}"
+            )
+
+    return len(violations) == 0, violations
+
+
+def make_executable_script(path: Path, body: str) -> str:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+def run_self_check(zsh_bin: str, ztst_dir: str | None) -> int:
+    """Runs negative and positive controls proving the harness catches rc, stdout, stderr, and coverage failures."""
+    with tempfile.TemporaryDirectory(prefix="ztst_selfcheck_") as tmpdir:
+        tmp = Path(tmpdir)
+
+        # (a) Wrong rc and wrong stdout negative controls.
+        rc_out_ztst = tmp / "S01rc_out.ztst"
+        rc_out_ztst.write_text(
+            "%test\n"
+            "  print hello\n"
+            "0:stdout and rc check\n"
+            ">hello\n",
+            encoding="utf-8",
+        )
+        res_false = run_file_suite(rc_out_ztst, zsh_bin, "/bin/false", 2.0, 0)
+        if res_false["failed"] != 1 or res_false["passed"] != 0:
+            print("SELF_CHECK_FAIL(a1): harness failed to catch /bin/false rc mismatch", file=sys.stderr)
+            return 2
+
+        wrong_stdout_bin = make_executable_script(
+            tmp / "fake_wrong_stdout.sh",
+            "#!/bin/sh\nprintf 'wrong\\n'\nexit 0\n",
+        )
+        res_out = run_file_suite(rc_out_ztst, zsh_bin, wrong_stdout_bin, 2.0, 0)
+        if res_out["failed"] != 1 or "[out]" not in res_out["failures"][0][2]:
+            print(
+                f"SELF_CHECK_FAIL(a2): harness failed to catch wrong stdout (res={res_out})",
+                file=sys.stderr,
+            )
+            return 2
+
+        if ztst_dir:
+            sample = sorted(Path(ztst_dir).glob("A01grammar.ztst"))
+            if not sample:
+                print("SELF_CHECK_FAIL(a3): missing A01grammar.ztst in --ztst-dir", file=sys.stderr)
+                return 2
+            res_real = run_file_suite(sample[0], zsh_bin, "/bin/false", 2.0, 5)
+            if res_real["failed"] == 0:
+                print(
+                    "SELF_CHECK_FAIL(a3): harness failed to detect /bin/false mismatch on A01grammar.ztst",
+                    file=sys.stderr,
+                )
+                return 2
+
+        # (b) IDENTICAL stdout & exit code (0) with DELIBERATELY WRONG stderr must fail,
+        # while normalized equivalent shell prefix must pass.
+        err_ztst = tmp / "S02stderr.ztst"
+        err_ztst.write_text(
+            "%test\n"
+            "  print ok\n"
+            "  print -u2 'zsh:1: real diagnostic message'\n"
+            "  true\n"
+            "0:strict stderr parity check\n"
+            ">ok\n"
+            "?(eval):1: real diagnostic message\n",
+            encoding="utf-8",
+        )
+        bogus_err_bin = make_executable_script(
+            tmp / "fake_bogus_stderr.sh",
+            "#!/bin/sh\nprintf 'ok\\n'\nprintf 'bogus error\\n' >&2\nexit 0\n",
+        )
+        res_bogus_err = run_file_suite(err_ztst, zsh_bin, bogus_err_bin, 2.0, 0)
+        if (
+            res_bogus_err["failed"] != 1
+            or res_bogus_err["passed"] != 0
+            or "[err]" not in res_bogus_err["failures"][0][2]
+            or "rc 0==0" not in res_bogus_err["failures"][0][2]
+        ):
+            print(
+                f"SELF_CHECK_FAIL(b1): harness failed to catch bogus stderr with identical rc=0 & stdout (res={res_bogus_err})",
+                file=sys.stderr,
+            )
+            return 2
+
+        good_err_bin = make_executable_script(
+            tmp / "osh",
+            "#!/bin/sh\nprintf 'ok\\n'\nprintf 'osh: real diagnostic message\\n' >&2\nexit 0\n",
+        )
+        res_good_err = run_file_suite(err_ztst, zsh_bin, good_err_bin, 2.0, 0)
+        if res_good_err["passed"] != 1 or res_good_err["failed"] != 0:
+            print(
+                f"SELF_CHECK_FAIL(b2): harness rejected equivalent shell-prefix stderr (res={res_good_err})",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (c) Zero-executed and below-baseline coverage negative controls.
+        zero_res = [{"file": "A01grammar.ztst", "total": 5, "passed": 0, "failed": 0, "env_skip": 5}]
+        ok_zero, viol_zero = evaluate_coverage(zero_res, None)
+        if ok_zero or not any("0 test cases executed" in v for v in viol_zero):
+            print(f"SELF_CHECK_FAIL(c1): failed to reject zero-executed run ({viol_zero})", file=sys.stderr)
+            return 2
+
+        sample_baseline = {
+            "min_total_executed": 100,
+            "files": {"A01grammar.ztst": 91, "B01cd.ztst": 9},
+            "excluded_files": {"B06fc.ztst": "build-tree binary"},
+        }
+        below_file_res = [
+            {"file": "A01grammar.ztst", "total": 109, "passed": 90, "failed": 0, "env_skip": 19},
+            {"file": "B01cd.ztst", "total": 10, "passed": 10, "failed": 0, "env_skip": 0},
+            {"file": "B06fc.ztst", "total": 4, "passed": 0, "failed": 0, "env_skip": 4},
+        ]
+        ok_below_file, viol_below_file = evaluate_coverage(below_file_res, sample_baseline)
+        if ok_below_file or not any("A01grammar.ztst" in v for v in viol_below_file):
+            print(
+                f"SELF_CHECK_FAIL(c2): failed to catch per-file coverage drop ({viol_below_file})",
+                file=sys.stderr,
+            )
+            return 2
+
+        missing_file_res = [
+            {"file": "A01grammar.ztst", "total": 109, "passed": 100, "failed": 0, "env_skip": 9},
+            {"file": "B06fc.ztst", "total": 4, "passed": 0, "failed": 0, "env_skip": 4},
+        ]
+        ok_missing, viol_missing = evaluate_coverage(missing_file_res, sample_baseline)
+        if ok_missing or not any("B01cd.ztst" in v for v in viol_missing):
+            print(
+                f"SELF_CHECK_FAIL(c3): failed to catch missing baseline file ({viol_missing})",
+                file=sys.stderr,
+            )
+            return 2
+
+        below_total_res = [
+            {"file": "A01grammar.ztst", "total": 109, "passed": 91, "failed": 0, "env_skip": 18},
+            {"file": "B01cd.ztst", "total": 10, "passed": 9, "failed": 0, "env_skip": 1},
+            {"file": "B06fc.ztst", "total": 4, "passed": 0, "failed": 0, "env_skip": 4},
+        ]
+        ok_valid, viol_valid = evaluate_coverage(below_total_res, sample_baseline)
+        if not ok_valid:
+            print(f"SELF_CHECK_FAIL(c4): rejected valid baseline coverage ({viol_valid})", file=sys.stderr)
+            return 2
+
+        strict_total_baseline = {**sample_baseline, "min_total_executed": 101}
+        ok_below_tot, viol_below_tot = evaluate_coverage(below_total_res, strict_total_baseline)
+        if ok_below_tot or not any("min_total_executed" in v for v in viol_below_tot):
+            print(
+                f"SELF_CHECK_FAIL(c5): failed to catch total coverage drop ({viol_below_tot})",
+                file=sys.stderr,
+            )
+            return 2
+
+    print(
+        "SELF_CHECK_OK: caught rc/stdout mismatch, caught bogus stderr with rc=0 & identical stdout, "
+        "accepted normalized shell-prefix stderr, and caught zero-executed/below-baseline/missing-file coverage"
+    )
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ztst-dir", required=True)
-    ap.add_argument("--osh", required=True)
+    ap.add_argument("--ztst-dir")
+    ap.add_argument("--osh")
     ap.add_argument("--zsh", default="/usr/bin/zsh")
+    ap.add_argument("--baseline")
     ap.add_argument("--glob", default="[ABCDEVZ]*.ztst")
     ap.add_argument("--timeout", type=float, default=3.0)
     ap.add_argument("--max-cases", type=int, default=0)
@@ -481,21 +797,23 @@ def main() -> int:
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args()
 
-    osh_bin = os.path.abspath(args.osh) if "/" in args.osh else args.osh
     zsh_bin = os.path.abspath(args.zsh) if "/" in args.zsh else args.zsh
 
     if args.self_check:
-        # Seed known-bad binary (/bin/false) to prove harness detects mismatches (Build the Lever).
-        sample = sorted(Path(args.ztst_dir).glob("A01grammar.ztst"))
-        if not sample:
-            print("SELF_CHECK_FAIL: missing A01grammar.ztst", file=sys.stderr)
+        return run_self_check(zsh_bin, args.ztst_dir)
+
+    if not args.ztst_dir or not args.osh:
+        ap.error("--ztst-dir and --osh are required unless --self-check is set")
+
+    osh_bin = os.path.abspath(args.osh) if "/" in args.osh else args.osh
+
+    baseline = None
+    if args.baseline:
+        try:
+            baseline = load_baseline(Path(args.baseline))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"ERROR: invalid baseline file '{args.baseline}': {exc}", file=sys.stderr)
             return 2
-        res = run_file_suite(sample[0], zsh_bin, "/bin/false", 2.0, 5)
-        if res["failed"] == 0:
-            print("SELF_CHECK_FAIL: harness failed to detect /bin/false mismatch", file=sys.stderr)
-            return 2
-        print(f"SELF_CHECK_OK: detected {res['failed']} failures on seeded /bin/false")
-        return 0
 
     files = sorted(Path(p) for p in glob.glob(os.path.join(args.ztst_dir, args.glob)))
     if not files:
@@ -523,13 +841,38 @@ def main() -> int:
         denom = r["passed"] + r["failed"]
         rate = f"{(100.0 * r['passed'] / denom):5.1f}%" if denom else "  n/a"
         print(f"{r['file']:<24} {r['passed']:>5} {r['failed']:>5} {r['env_skip']:>5} {rate:>7}")
-        if args.show_failures > 0 and r["failures"]:
-            for idx, desc, detail in r["failures"][: args.show_failures]:
+        if args.show_failures != 0 and r["failures"]:
+            shown = r["failures"] if args.show_failures < 0 else r["failures"][: args.show_failures]
+            for idx, desc, detail in shown:
                 print(f"   #{idx} {desc}: {detail}")
     print("-" * 52)
     denom = tot_p + tot_f
     rate = f"{(100.0 * tot_p / denom):5.1f}%" if denom else "n/a"
     print(f"{'TOTAL':<24} {tot_p:>5} {tot_f:>5} {tot_s:>5} {rate:>7}  (timeouts={tot_t})")
+
+    cov_ok, violations = evaluate_coverage(results, baseline)
+    active_files = sum(1 for r in results if (r["passed"] + r["failed"]) > 0)
+    zero_files = [r for r in results if (r["passed"] + r["failed"]) == 0]
+    total_parsed = denom + tot_s
+    print(
+        f"COVERAGE: files={len(results)} (active={active_files}, excluded/0-exec={len(zero_files)}) "
+        f"executed={denom}/{total_parsed} env_skip={tot_s}"
+    )
+    if baseline is not None:
+        excluded_reasons = baseline.get("excluded_files", {})
+        for r in zero_files:
+            reason = excluded_reasons.get(r["file"], "UNDOCUMENTED")
+            print(f"  EXCLUDED {r['file']} ({r['env_skip']} skipped): {reason}")
+        if cov_ok:
+            print(
+                f"BASELINE_OK: executed={denom} >= min_total_executed={baseline['min_total_executed']} "
+                f"across {len(baseline['files'])} required files"
+            )
+    if not cov_ok:
+        for v in violations:
+            print(f"COVERAGE_FAIL: {v}", file=sys.stderr)
+        return 1
+
     return 0 if tot_f == 0 else 1
 
 

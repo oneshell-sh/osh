@@ -50,6 +50,7 @@ mod scope_ops;
 pub mod shell_state;
 pub mod tables;
 pub mod value;
+pub mod zpty;
 pub mod zsh_ext;
 pub mod zsh_options;
 mod zsh_zle;
@@ -75,6 +76,7 @@ pub use tables::{
     ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags, strip_nul_bytes};
+pub use zpty::ZptyEntry;
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable,
     MathFuncSpec, WidgetKind, WidgetTable, ZStyleRule, ZStyleTable,

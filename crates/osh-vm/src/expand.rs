@@ -99,7 +99,7 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
         active: dialect == DialectId::Zsh
             && ctx.state.policy.glob_nomatch != NoMatchPolicy::NullGlob
             && ctx.state.get_zsh_option("cshnullglob").unwrap_or(false),
-        any_glob: false,
+        any_nomatch: false,
         any_match: false,
     };
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(args.len());
@@ -138,7 +138,7 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
             decl_suppress_assign_glob = true;
         }
     }
-    if csh_tracker.active && csh_tracker.any_glob && !csh_tracker.any_match {
+    if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }
     Ok(argv)

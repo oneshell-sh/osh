@@ -1,70 +1,31 @@
 //! `zsh/zpty` module builtin (`zpty`).
 
+use std::time::Duration;
+
 use osh_core::{ExitStatus, Fd, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ShellState, Value, VarFlags};
-use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, WaitOpts, WaitStatus};
+use osh_state::{ShellState, Value, ZptyEntry};
+use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, SysError, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
-use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, single_quote_bytes, write_all_fd, write_stderr};
 
-const ZPTY_TABLE_VAR: &str = "__osh_zpty_table";
 const ERRNO_EIO: i32 = 5;
+const ZPTY_SYNC_OK: u8 = 0;
+const ZPTY_SYNC_ERR: u8 = 1;
+const ZPTY_CHILD_SETUP_EXIT: ExitStatus = ExitStatus(127);
 const SIG_HUP: Signal = Signal(1);
 const SIG_INT: Signal = Signal(2);
 const SIG_QUIT: Signal = Signal(3);
+const SIG_KILL: Signal = Signal(9);
 const SIG_TERM: Signal = Signal(15);
-
-#[derive(Clone, Debug)]
-struct PtyEntry {
-    master_fd: Fd,
-    child_pid: Pid,
-    nonblocking: bool,
-    echo: bool,
-    cmdline: SmallBytes,
-}
-
-impl PtyEntry {
-    fn encode(&self) -> SmallBytes {
-        let nb = u8::from(self.nonblocking);
-        let ec = u8::from(self.echo);
-        let prefix = format!(
-            "{} {} {nb} {ec} ",
-            self.master_fd.as_raw(),
-            self.child_pid.0
-        );
-        let mut buf = Vec::with_capacity(prefix.len() + self.cmdline.len());
-        buf.extend_from_slice(prefix.as_bytes());
-        buf.extend_from_slice(self.cmdline.as_bytes());
-        SmallBytes::from(buf)
-    }
-
-    fn decode(raw: &[u8]) -> Option<Self> {
-        let mut parts = raw.splitn(5, |&b| b == b' ');
-        let fd_i32 = std::str::from_utf8(parts.next()?)
-            .ok()?
-            .parse::<i32>()
-            .ok()?;
-        let pid_i32 = std::str::from_utf8(parts.next()?)
-            .ok()?
-            .parse::<i32>()
-            .ok()?;
-        let nb = parts.next()? == b"1";
-        let ec = parts.next()? == b"1";
-        let cmd = parts.next()?;
-        let master_fd = Fd::new(fd_i32).ok()?;
-        Some(Self {
-            master_fd,
-            child_pid: Pid(pid_i32),
-            nonblocking: nb,
-            echo: ec,
-            cmdline: SmallBytes::from_slice(cmd),
-        })
-    }
-}
+const WAITPID_EINTR_MAX_RETRIES: usize = 16;
+/// 1 + 2 + 5 + 20 * 10 ms = 208 ms grace window after `SIGHUP` before `SIGKILL`.
+const SIGHUP_POLL_STEPS: usize = 23;
+/// Bounded post-`SIGKILL` reap window (~478 ms max) so `zpty -d` never hangs indefinitely.
+const SIGKILL_POLL_STEPS: usize = 50;
 
 #[derive(Default)]
 struct ZptyFlags {
@@ -77,6 +38,43 @@ struct ZptyFlags {
     test_alive: bool,
     list_cmds: bool,
     mute_pattern: bool,
+}
+
+#[derive(Default)]
+struct PendingPty {
+    master_fd: Option<Fd>,
+    slave_fd: Option<Fd>,
+    sync_r: Option<Fd>,
+    sync_w: Option<Fd>,
+    child: Option<Pid>,
+}
+
+impl PendingPty {
+    fn cleanup<W: OsWorld>(&mut self, world: &mut W) {
+        for slot in [
+            &mut self.sync_r,
+            &mut self.sync_w,
+            &mut self.slave_fd,
+            &mut self.master_fd,
+        ] {
+            if let Some(fd) = slot.take() {
+                let _ = world.close_fd(fd);
+            }
+        }
+        if let Some(pid) = self.child.take() {
+            let mut tmp = ZptyEntry {
+                master_fd: Fd::STDIN,
+                pid,
+                pgid: Pgid(0),
+                reaped: false,
+                exit_status: None,
+                nonblocking: false,
+                echo: false,
+                cmdline: SmallBytes::empty(),
+            };
+            terminate_and_reap_entry(world, &mut tmp);
+        }
+    }
 }
 
 /// `zpty [-eb] name cmd [arg...]` | `zpty -d [name...]` | `zpty -w [-n] name [str...]`
@@ -145,8 +143,7 @@ fn zpty_spawn<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut table = load_zpty_table(state);
-    if table.contains_key(name) {
+    if state.zpty_table.contains_key(name) {
         write_stderr(
             world,
             "zpty",
@@ -158,6 +155,7 @@ fn zpty_spawn<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
+    let mut pending = PendingPty::default();
     let (raw_master, slave_fd) = match world.open_pty(echo, nonblocking) {
         Ok(pair) => pair,
         Err(err) => {
@@ -165,26 +163,70 @@ fn zpty_spawn<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
+    pending.master_fd = Some(raw_master);
+    pending.slave_fd = Some(slave_fd);
 
     let min_fd = Fd::new(10).unwrap_or(Fd::STDERR);
     let master_fd = match world.dup_high_cloexec(raw_master, min_fd) {
         Ok(high) => {
             let _ = world.close_fd(raw_master);
+            pending.master_fd = Some(high);
             high
         }
         Err(_) => raw_master,
     };
 
+    let (sync_r, raw_sync_w) = match world.pipe_cloexec() {
+        Ok(pair) => pair,
+        Err(err) => {
+            pending.cleanup(world);
+            write_stderr(world, "zpty", &format!("can't create sync pipe: {err}"));
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    pending.sync_r = Some(sync_r);
+    pending.sync_w = Some(raw_sync_w);
+
+    // Keep sync_w above stdio (0..=2) so child `dup2(slave_fd, 0..=2)` never clobbers it.
+    let sync_w = if raw_sync_w.as_raw() <= 2 {
+        match world.dup_high_cloexec(raw_sync_w, min_fd) {
+            Ok(high) => {
+                let _ = world.close_fd(raw_sync_w);
+                pending.sync_w = Some(high);
+                high
+            }
+            Err(err) => {
+                pending.cleanup(world);
+                write_stderr(world, "zpty", &format!("can't create sync pipe: {err}"));
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+    } else {
+        raw_sync_w
+    };
+
     let cmdline = format_quoted_command(cmd_args);
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            let _ = world.close_fd(sync_r);
             let _ = world.close_fd(master_fd);
-            if world.setup_pty_child(slave_fd).is_err() {
-                world.exit_subshell(ExitStatus::FAILURE);
+            for (_, existing) in std::mem::take(&mut state.zpty_table) {
+                let _ = world.close_fd(existing.master_fd);
+            }
+            if let Err(err) = world.setup_pty_child(slave_fd) {
+                write_sync_err(world, sync_w, err);
+                let _ = world.close_fd(sync_w);
+                let _ = world.close_fd(slave_fd);
+                world.exit_subshell(ZPTY_CHILD_SETUP_EXIT);
             }
             for sig in [SIG_HUP, SIG_INT, SIG_QUIT, SIG_TERM] {
                 let _ = world.set_signal_disposition(sig, SigDisp::Default);
             }
+            if write_all_fd(world, sync_w, &[ZPTY_SYNC_OK]).is_err() {
+                let _ = world.close_fd(sync_w);
+                world.exit_subshell(ZPTY_CHILD_SETUP_EXIT);
+            }
+            let _ = world.close_fd(sync_w);
             state.interactive = false;
             state.subshell_depth = state.subshell_depth.saturating_add(1);
             let status = host
@@ -193,46 +235,115 @@ fn zpty_spawn<W: OsWorld>(
             world.exit_subshell(status);
         }
         Ok(ForkOutcome::Parent { child }) => {
-            let _ = world.close_fd(slave_fd);
-            let entry = PtyEntry {
-                master_fd,
-                child_pid: child,
-                nonblocking,
-                echo,
-                cmdline,
+            pending.child = Some(child);
+            if let Some(fd) = pending.slave_fd.take() {
+                let _ = world.close_fd(fd);
+            }
+            if let Some(fd) = pending.sync_w.take() {
+                let _ = world.close_fd(fd);
+            }
+            let handshake = match pending.sync_r.take() {
+                Some(rfd) => {
+                    let res = read_sync_handshake(world, rfd);
+                    let _ = world.close_fd(rfd);
+                    res
+                }
+                None => Err(SysError::new(ERRNO_EIO, "setup_pty_child")),
             };
-            table.insert(name.clone(), entry.encode());
-            store_zpty_table(state, table)?;
+            if let Err(err) = handshake {
+                pending.cleanup(world);
+                write_stderr(
+                    world,
+                    "zpty",
+                    &format!("can't set up pseudo terminal: {err}"),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
+            let Some(master_fd) = pending.master_fd.take() else {
+                pending.cleanup(world);
+                write_stderr(world, "zpty", "can't open pseudo terminal");
+                return Ok(ExitStatus::FAILURE);
+            };
+            let _ = pending.child.take();
+            state.zpty_table.insert(
+                name.clone(),
+                ZptyEntry {
+                    master_fd,
+                    pid: child,
+                    pgid: Pgid(child.0),
+                    reaped: false,
+                    exit_status: None,
+                    nonblocking,
+                    echo,
+                    cmdline,
+                },
+            );
             Ok(ExitStatus::SUCCESS)
         }
         Err(err) => {
-            let _ = world.close_fd(master_fd);
-            let _ = world.close_fd(slave_fd);
+            pending.cleanup(world);
             write_stderr(world, "zpty", &format!("fork failed: {err}"));
             Ok(ExitStatus::FAILURE)
         }
     }
 }
 
+fn write_sync_err<W: OsWorld>(world: &mut W, sync_w: Fd, err: SysError) {
+    let mut msg = [0u8; 5];
+    msg[0] = ZPTY_SYNC_ERR;
+    msg[1..5].copy_from_slice(&err.errno().to_le_bytes());
+    let _ = write_all_fd(world, sync_w, &msg);
+}
+
+fn read_sync_handshake<W: OsWorld>(world: &mut W, sync_r: Fd) -> Result<(), SysError> {
+    let mut buf = [0u8; 5];
+    let mut len = 0usize;
+    while len < buf.len() {
+        match world.read_fd(sync_r, &mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                len += n;
+                if buf[0] == ZPTY_SYNC_OK {
+                    break;
+                }
+            }
+            Err(err) if err.is_interrupted() => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if len >= 1 && buf[0] == ZPTY_SYNC_OK {
+        return Ok(());
+    }
+    if len >= 5 && buf[0] == ZPTY_SYNC_ERR {
+        let errno = i32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+        return Err(SysError::new(errno, "setup_pty_child"));
+    }
+    Err(SysError::new(ERRNO_EIO, "setup_pty_child"))
+}
+
+fn report_no_such_pty<W: OsWorld>(world: &mut W, name: &SmallBytes) {
+    write_stderr(
+        world,
+        "zpty",
+        &format!(
+            "no such pty command: {}",
+            String::from_utf8_lossy(name.as_bytes())
+        ),
+    );
+}
+
 fn zpty_write<W: OsWorld>(
     rest: &[SmallBytes],
     no_newline: bool,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(name) = rest.first() else {
         write_stderr(world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = lookup_pty(state, name) else {
-        write_stderr(
-            world,
-            "zpty",
-            &format!(
-                "no such pty command: {}",
-                String::from_utf8_lossy(name.as_bytes())
-            ),
-        );
+    let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
+        report_no_such_pty(world, name);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -247,7 +358,10 @@ fn zpty_write<W: OsWorld>(
         if !no_newline {
             payload.push(b'\n');
         }
-        if write_all_fd(world, entry.master_fd, &payload).is_err() {
+        if write_all_fd(world, master_fd, &payload).is_err() {
+            if let Some(entry) = state.zpty_table.get_mut(name) {
+                let _ = poll_reap_entry(world, entry);
+            }
             return Ok(ExitStatus::FAILURE);
         }
         return Ok(ExitStatus::SUCCESS);
@@ -258,7 +372,10 @@ fn zpty_write<W: OsWorld>(
         match world.read_fd(Fd::STDIN, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if write_all_fd(world, entry.master_fd, &buf[..n]).is_err() {
+                if write_all_fd(world, master_fd, &buf[..n]).is_err() {
+                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                        let _ = poll_reap_entry(world, entry);
+                    }
                     return Ok(ExitStatus::FAILURE);
                 }
             }
@@ -279,15 +396,8 @@ fn zpty_read<W: OsWorld>(
         write_stderr(world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = lookup_pty(state, name) else {
-        write_stderr(
-            world,
-            "zpty",
-            &format!(
-                "no such pty command: {}",
-                String::from_utf8_lossy(name.as_bytes())
-            ),
-        );
+    let Some(master_fd) = state.zpty_table.get(name).map(|e| e.master_fd) else {
+        report_no_such_pty(world, name);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -301,10 +411,13 @@ fn zpty_read<W: OsWorld>(
     let pattern = rest.get(2);
 
     if nonblocking_check {
-        let ready = world
-            .poll_readable(&[entry.master_fd], 0)
-            .unwrap_or_default();
+        let ready = world.poll_readable(&[master_fd], 0).unwrap_or_default();
         if !ready.iter().any(|r| r.readable) {
+            if ready.iter().any(|r| r.hangup || r.error)
+                && let Some(entry) = state.zpty_table.get_mut(name)
+            {
+                let _ = poll_reap_entry(world, entry);
+            }
             return Ok(ExitStatus::FAILURE);
         }
     }
@@ -321,14 +434,23 @@ fn zpty_read<W: OsWorld>(
             },
         );
         loop {
-            match read_pty_chunk(world, entry.master_fd, &mut chunk) {
+            match read_pty_chunk(world, master_fd, &mut chunk) {
                 PtyRead::Bytes(n) => {
                     data.extend_from_slice(&chunk[..n]);
                     if pat.is_match(&data) {
                         break;
                     }
                 }
-                PtyRead::Eof | PtyRead::WouldBlock => {
+                PtyRead::Eof => {
+                    if let Some(entry) = state.zpty_table.get_mut(name) {
+                        let _ = poll_reap_entry(world, entry);
+                    }
+                    if pat.is_match(&data) {
+                        break;
+                    }
+                    return Ok(ExitStatus::FAILURE);
+                }
+                PtyRead::WouldBlock => {
                     if pat.is_match(&data) {
                         break;
                     }
@@ -337,9 +459,15 @@ fn zpty_read<W: OsWorld>(
             }
         }
     } else {
-        match read_pty_chunk(world, entry.master_fd, &mut chunk) {
+        match read_pty_chunk(world, master_fd, &mut chunk) {
             PtyRead::Bytes(n) => data.extend_from_slice(&chunk[..n]),
-            PtyRead::Eof | PtyRead::WouldBlock => return Ok(ExitStatus::FAILURE),
+            PtyRead::Eof => {
+                if let Some(entry) = state.zpty_table.get_mut(name) {
+                    let _ = poll_reap_entry(world, entry);
+                }
+                return Ok(ExitStatus::FAILURE);
+            }
+            PtyRead::WouldBlock => return Ok(ExitStatus::FAILURE),
         }
     }
 
@@ -382,60 +510,38 @@ fn zpty_delete<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let mut table = load_zpty_table(state);
     let targets: Vec<SmallBytes> = if rest.is_empty() {
-        table.keys().cloned().collect()
+        state.zpty_table.keys().cloned().collect()
     } else {
         rest.to_vec()
     };
 
     let mut status = ExitStatus::SUCCESS;
     for name in targets {
-        let Some(encoded) = table.remove(&name) else {
-            write_stderr(
-                world,
-                "zpty",
-                &format!(
-                    "no such pty command: {}",
-                    String::from_utf8_lossy(name.as_bytes())
-                ),
-            );
+        let Some(mut entry) = state.zpty_table.remove(&name) else {
+            report_no_such_pty(world, &name);
             status = ExitStatus::FAILURE;
             continue;
         };
-        if let Some(entry) = PtyEntry::decode(encoded.as_bytes()) {
-            let _ = world.close_fd(entry.master_fd);
-            let _ = world.send_signal(KillTarget::Pgid(Pgid(entry.child_pid.0)), SIG_HUP);
-            let _ = world.send_signal(KillTarget::Pid(entry.child_pid), SIG_HUP);
-            let _ = world.wait_pid(entry.child_pid, WaitOpts::default());
-        }
+        let _ = world.close_fd(entry.master_fd);
+        terminate_and_reap_entry(world, &mut entry);
     }
-    store_zpty_table(state, table)?;
     Ok(status)
 }
 
 fn zpty_test<W: OsWorld>(
     rest: &[SmallBytes],
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let Some(name) = rest.first() else {
         write_stderr(world, "zpty", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
-    let Some(entry) = lookup_pty(state, name) else {
+    let Some(entry) = state.zpty_table.get_mut(name) else {
         return Ok(ExitStatus::FAILURE);
     };
-    let alive = matches!(
-        world.wait_pid(
-            entry.child_pid,
-            WaitOpts {
-                nohang: true,
-                untraced: false,
-            },
-        ),
-        Ok(WaitStatus::Running)
-    );
+    let alive = matches!(poll_reap_entry(world, entry), ReapPoll::Alive);
     Ok(if alive {
         ExitStatus::SUCCESS
     } else {
@@ -448,38 +554,126 @@ fn zpty_list<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let table = load_zpty_table(state);
-    let mut names: Vec<&SmallBytes> = table.keys().collect();
-    names.sort();
     let mut out = Vec::new();
-    for name in names {
-        if let Some(encoded) = table.get(name)
-            && let Some(entry) = PtyEntry::decode(encoded.as_bytes())
-        {
-            if as_commands {
-                out.extend_from_slice(b"zpty ");
-                if entry.echo {
-                    out.extend_from_slice(b"-e ");
-                }
-                if entry.nonblocking {
-                    out.extend_from_slice(b"-b ");
-                }
-                out.extend_from_slice(name.as_bytes());
-                out.push(b' ');
-                out.extend_from_slice(entry.cmdline.as_bytes());
-            } else {
-                out.push(b'(');
-                out.extend_from_slice(name.as_bytes());
-                out.extend_from_slice(b"): ");
-                out.extend_from_slice(entry.cmdline.as_bytes());
+    for (name, entry) in &state.zpty_table {
+        if as_commands {
+            out.extend_from_slice(b"zpty ");
+            if entry.echo {
+                out.extend_from_slice(b"-e ");
             }
-            out.push(b'\n');
+            if entry.nonblocking {
+                out.extend_from_slice(b"-b ");
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(entry.cmdline.as_bytes());
+        } else {
+            out.push(b'(');
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b"): ");
+            out.extend_from_slice(entry.cmdline.as_bytes());
         }
+        out.push(b'\n');
     }
     if !out.is_empty() {
         write_all_fd(world, Fd::STDOUT, &out)?;
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+enum ReapPoll {
+    Alive,
+    Reaped,
+    Error,
+}
+
+fn wait_pid_eintr<W: OsWorld>(
+    world: &mut W,
+    pid: Pid,
+    opts: WaitOpts,
+) -> Result<WaitStatus, SysError> {
+    let mut retries = 0usize;
+    loop {
+        match world.wait_pid(pid, opts) {
+            Err(err) if err.is_interrupted() && retries < WAITPID_EINTR_MAX_RETRIES => {
+                retries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn poll_reap_entry<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry) -> ReapPoll {
+    if entry.reaped {
+        return ReapPoll::Reaped;
+    }
+    match wait_pid_eintr(
+        world,
+        entry.pid,
+        WaitOpts {
+            nohang: true,
+            untraced: false,
+        },
+    ) {
+        Ok(WaitStatus::Running | WaitStatus::Stopped(_)) => ReapPoll::Alive,
+        Ok(WaitStatus::Exited(code)) => {
+            entry.mark_reaped(Some(code.code()));
+            ReapPoll::Reaped
+        }
+        Ok(WaitStatus::Signaled(sig)) => {
+            entry.mark_reaped(Some(128 + sig.0));
+            ReapPoll::Reaped
+        }
+        Err(err) if err.is_no_child() => {
+            entry.mark_reaped(None);
+            ReapPoll::Reaped
+        }
+        Err(_) => ReapPoll::Error,
+    }
+}
+
+fn terminate_and_reap_entry<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry) {
+    if entry.reaped {
+        return;
+    }
+    if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
+        return;
+    }
+    send_pty_signal(world, entry.pgid, entry.pid, SIG_HUP);
+    if wait_reap_bounded(world, entry, SIGHUP_POLL_STEPS) {
+        return;
+    }
+    send_pty_signal(world, entry.pgid, entry.pid, SIG_KILL);
+    let _ = wait_reap_bounded(world, entry, SIGKILL_POLL_STEPS);
+}
+
+fn send_pty_signal<W: OsWorld>(world: &mut W, pgid: Pgid, pid: Pid, sig: Signal) {
+    if pgid.0 > 0 {
+        let _ = world.send_signal(KillTarget::Pgid(pgid), sig);
+    }
+    let _ = world.send_signal(KillTarget::Pid(pid), sig);
+}
+
+fn wait_reap_bounded<W: OsWorld>(world: &mut W, entry: &mut ZptyEntry, max_steps: usize) -> bool {
+    if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
+        return true;
+    }
+    for step in 0..max_steps {
+        std::thread::sleep(Duration::from_millis(poll_delay_ms(step)));
+        if !matches!(poll_reap_entry(world, entry), ReapPoll::Alive) {
+            return true;
+        }
+    }
+    false
+}
+
+const fn poll_delay_ms(step: usize) -> u64 {
+    match step {
+        0 => 1,
+        1 => 2,
+        2 => 5,
+        _ => 10,
+    }
 }
 
 fn format_quoted_command(args: &[SmallBytes]) -> SmallBytes {
@@ -493,48 +687,6 @@ fn format_quoted_command(args: &[SmallBytes]) -> SmallBytes {
     SmallBytes::from(out)
 }
 
-fn lookup_pty(state: &ShellState, name: &SmallBytes) -> Option<PtyEntry> {
-    let table = load_zpty_table(state);
-    let encoded = table.get(name)?;
-    PtyEntry::decode(encoded.as_bytes())
-}
-
-fn load_zpty_table(state: &ShellState) -> FxHashMap<SmallBytes, SmallBytes> {
-    let Some(sym) = state.interner.lookup(ZPTY_TABLE_VAR.as_bytes()) else {
-        return FxHashMap::default();
-    };
-    let Some(frame) = state.scopes.frames.first() else {
-        return FxHashMap::default();
-    };
-    let Some(si) = frame.find_slot(sym) else {
-        return FxHashMap::default();
-    };
-    let ScopeCell::Slot(slot) = &frame.slots[si] else {
-        return FxHashMap::default();
-    };
-    match slot.value {
-        Some(Value::AssocArray(ref map)) => (**map).clone(),
-        _ => FxHashMap::default(),
-    }
-}
-
-fn store_zpty_table(
-    state: &mut ShellState,
-    table: FxHashMap<SmallBytes, SmallBytes>,
-) -> Result<(), VmError> {
-    let sym = state.intern_str(ZPTY_TABLE_VAR);
-    let policy = state.policy.clone();
-    state.scopes.set_var(
-        sym,
-        Value::AssocArray(Box::new(table)),
-        AssignScope::Global,
-        &policy,
-    )?;
-    if let Some(fi) = state.scopes.frames.first_mut()
-        && let Some(si) = fi.find_slot(sym)
-        && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
-    {
-        slot.flags |= VarFlags::HIDE;
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "tests_zpty.rs"]
+mod tests;

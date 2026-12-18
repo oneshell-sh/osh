@@ -4,7 +4,7 @@ use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, DeclCmd, DeclOperand, RedirId,
-    SimpleCmd, Stmt, StmtId, WordExpr, WordId, WordPart,
+    Stmt, StmtId, WordExpr, WordId, WordPart,
 };
 use smallvec::SmallVec;
 
@@ -194,37 +194,14 @@ impl BashParser<'_, '_, '_, '_> {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "finalizes declaration builtin with parsed assigns, header, redirs, and ordered operands"
-    )]
     pub(super) fn finalize_decl_array_assigns(
         &mut self,
         mut assigns: SmallVec<[Assignment; 2]>,
         header: SmallVec<[WordId; 4]>,
         redirs: SmallVec<[RedirId; 2]>,
         operands: SmallVec<[DeclOperand; 4]>,
-        decl_has_other_args: bool,
-        decl_needs_predeclare: bool,
         start_span: Span,
     ) -> StmtId {
-        if !decl_has_other_args && assigns.is_empty() && !decl_needs_predeclare {
-            let array_assigns: SmallVec<[Assignment; 2]> = operands
-                .into_iter()
-                .filter_map(|op| match op {
-                    DeclOperand::Array(a) => Some(a),
-                    DeclOperand::Word(_) => None,
-                })
-                .collect();
-            return self.unit.alloc_stmt(
-                Stmt::Simple(SimpleCmd {
-                    assigns: array_assigns,
-                    args: SmallVec::new(),
-                    redirs,
-                }),
-                start_span,
-            );
-        }
         for a in &mut assigns {
             a.scope = AssignScope::EnvPrefix;
         }

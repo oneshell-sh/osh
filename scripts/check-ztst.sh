@@ -5,28 +5,50 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OSH_BIN="${OSH_BIN:-}"
 ZSH_BIN="${ZSH_BIN:-/usr/bin/zsh}"
 ZTST_CACHE_DIR="${ZTST_CACHE_DIR:-/tmp/zsh-5.9.2-ztst}"
+BASELINE_FILE="${BASELINE_FILE:-$ROOT_DIR/scripts/ztst-baseline.json}"
 ZTST_TAG="zsh-5.9.2"
 ZTST_COMMIT="ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb"
+
+usage() {
+  echo "usage: $0 [--osh <path>] [--zsh <path>] [--ztst-dir <dir>] [--baseline <file>]" >&2
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --osh)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
       OSH_BIN="$2"
       shift 2
       ;;
     --zsh)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
       ZSH_BIN="$2"
       shift 2
       ;;
     --ztst-dir)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
       ZTST_CACHE_DIR="$2"
       shift 2
       ;;
+    --baseline)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
+      BASELINE_FILE="$2"
+      shift 2
+      ;;
     *)
-      echo "usage: $0 [--osh <path>] [--zsh <path>] [--ztst-dir <dir>]" >&2
+      usage
       exit 2
       ;;
   esac
+done
+
+if [[ -z "$ZTST_CACHE_DIR" ]]; then
+  echo "error: --ztst-dir / ZTST_CACHE_DIR must not be empty" >&2
+  exit 2
+fi
+
+while [[ "$ZTST_CACHE_DIR" != "/" && "$ZTST_CACHE_DIR" == */ ]]; do
+  ZTST_CACHE_DIR="${ZTST_CACHE_DIR%/}"
 done
 
 if [[ -z "$OSH_BIN" ]]; then
@@ -49,17 +71,72 @@ if [[ ! -x "$ZSH_BIN" ]]; then
   exit 2
 fi
 
-if [[ ! -f "$ZTST_CACHE_DIR/Test/A01grammar.ztst" ]]; then
+if [[ ! -f "$BASELINE_FILE" ]]; then
+  echo "error: coverage baseline file not found at $BASELINE_FILE" >&2
+  exit 2
+fi
+
+NEEDS_CLONE=0
+EMPTY_TARGET=0
+
+if [[ -e "$ZTST_CACHE_DIR" || -L "$ZTST_CACHE_DIR" ]]; then
+  if [[ ! -d "$ZTST_CACHE_DIR" ]]; then
+    echo "error: refusing to modify or delete '$ZTST_CACHE_DIR': path exists and is not a directory" >&2
+    exit 1
+  fi
+  if [[ -z "$(find "$ZTST_CACHE_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+    NEEDS_CLONE=1
+    EMPTY_TARGET=1
+  else
+    if [[ ! -e "$ZTST_CACHE_DIR/.git" ]]; then
+      echo "error: refusing to delete or overwrite non-empty directory '$ZTST_CACHE_DIR': not a git checkout of $ZTST_TAG ($ZTST_COMMIT)" >&2
+      exit 1
+    fi
+    actual="$(git -C "$ZTST_CACHE_DIR" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "$actual" != "$ZTST_COMMIT" ]]; then
+      echo "error: refusing to delete or overwrite '$ZTST_CACHE_DIR': expected commit $ZTST_COMMIT, found '${actual:-unknown}'" >&2
+      exit 1
+    fi
+    if [[ ! -f "$ZTST_CACHE_DIR/Test/A01grammar.ztst" ]]; then
+      echo "error: refusing to delete or overwrite '$ZTST_CACHE_DIR': missing Test/A01grammar.ztst at pinned commit $ZTST_COMMIT" >&2
+      exit 1
+    fi
+  fi
+else
+  NEEDS_CLONE=1
+fi
+
+STAGE_DIR=""
+cleanup_stage() {
+  if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage EXIT
+
+if [[ "$NEEDS_CLONE" -eq 1 ]]; then
+  PARENT_DIR="$(dirname "$ZTST_CACHE_DIR")"
+  mkdir -p "$PARENT_DIR"
+  STAGE_DIR="$(mktemp -d "${PARENT_DIR}/.ztst-stage.XXXXXX")"
   echo "==> Fetching upstream Zsh $ZTST_TAG ($ZTST_COMMIT) Test/ corpus into $ZTST_CACHE_DIR"
-  rm -rf "$ZTST_CACHE_DIR"
   git clone --depth 1 --filter=blob:none --sparse --branch "$ZTST_TAG" \
-    https://github.com/zsh-users/zsh.git "$ZTST_CACHE_DIR"
-  git -C "$ZTST_CACHE_DIR" sparse-checkout set Test
-  actual="$(git -C "$ZTST_CACHE_DIR" rev-parse HEAD)"
+    https://github.com/zsh-users/zsh.git "$STAGE_DIR/repo"
+  git -C "$STAGE_DIR/repo" sparse-checkout set Test
+  actual="$(git -C "$STAGE_DIR/repo" rev-parse HEAD)"
   if [[ "$actual" != "$ZTST_COMMIT" ]]; then
     echo "error: ztst commit mismatch: got $actual, expected $ZTST_COMMIT" >&2
     exit 1
   fi
+  if [[ ! -f "$STAGE_DIR/repo/Test/A01grammar.ztst" ]]; then
+    echo "error: cloned ztst repo missing Test/A01grammar.ztst" >&2
+    exit 1
+  fi
+  if [[ "$EMPTY_TARGET" -eq 1 ]]; then
+    rmdir "$ZTST_CACHE_DIR"
+  fi
+  mv "$STAGE_DIR/repo" "$ZTST_CACHE_DIR"
+  rmdir "$STAGE_DIR"
+  STAGE_DIR=""
 fi
 
 echo "==> Running ztst harness self-check"
@@ -69,8 +146,9 @@ python3 "$ROOT_DIR/scripts/run-ztst.py" \
   --zsh "$ZSH_BIN" \
   --ztst-dir "$ZTST_CACHE_DIR/Test"
 
-echo "==> Running full upstream Zsh $ZTST_TAG .ztst differential suite (100% required)"
+echo "==> Running full upstream Zsh $ZTST_TAG .ztst differential suite (100% + baseline coverage required)"
 python3 "$ROOT_DIR/scripts/run-ztst.py" \
   --osh "$OSH_BIN" \
   --zsh "$ZSH_BIN" \
-  --ztst-dir "$ZTST_CACHE_DIR/Test"
+  --ztst-dir "$ZTST_CACHE_DIR/Test" \
+  --baseline "$BASELINE_FILE"

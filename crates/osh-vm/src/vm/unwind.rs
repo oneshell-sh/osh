@@ -198,6 +198,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 };
                 state.last_status = effective_st;
                 if was_fn
+                    && state.policy.dialect == osh_core::DialectId::Zsh
                     && !effective_st.is_success()
                     && state.noerrexit == 0
                     && !state.zerr_already_fired

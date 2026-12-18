@@ -162,7 +162,7 @@ pub(super) fn split_field_by_ifs(
 #[derive(Copy, Clone, Default, Debug)]
 pub(super) struct CshNullGlobTracker {
     pub(super) active: bool,
-    pub(super) any_glob: bool,
+    pub(super) any_nomatch: bool,
     pub(super) any_match: bool,
 }
 
@@ -170,7 +170,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     field: &[Segment],
     qualifiers: &[ZshGlobQualifier],
-    mut csh_tracker: Option<&mut CshNullGlobTracker>,
+    csh_tracker: Option<&mut CshNullGlobTracker>,
     out: &mut Vec<SmallBytes>,
 ) -> Result<(), VmError> {
     // Under GLOB_SUBST (`$~a`), a leading unquoted `~`, `~+`, or `~-` undergoes tilde expansion.
@@ -255,12 +255,6 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         mark_dirs: ctx.state.get_zsh_option("markdirs").unwrap_or(false),
     };
 
-    if let Some(tr) = csh_tracker.as_deref_mut()
-        && tr.active
-    {
-        tr.any_glob = true;
-    }
-
     let state = &mut *ctx.state;
     let host = &mut *ctx.host;
     let res = expand_pathname_glob_with_eval(ctx.world, &pat_buf, opts, |world, cmd, cand| {
@@ -312,6 +306,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(tr) = csh_tracker
                 && tr.active
             {
+                tr.any_nomatch = true;
                 return Ok(());
             }
             match ctx.state.policy.glob_nomatch {

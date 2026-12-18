@@ -9,7 +9,7 @@ use crate::types::{SavedTermios, SavedTermiosInner, SysError};
 const TTYNAME_INIT_CAP: usize = 256;
 const TTYNAME_MAX_CAP: usize = 4096;
 const HOSTNAME_CAP: usize = 256;
-const TCSETATTR_MAX_RETRIES: usize = 8;
+const TERMIOS_MAX_RETRIES: usize = 8;
 
 #[inline]
 pub(super) fn isatty(fd: Fd) -> bool {
@@ -112,13 +112,7 @@ pub(super) fn term_size(fd: Fd) -> Option<(u16, u16)> {
 }
 
 pub(super) fn raw_mode_enter(fd: Fd) -> Result<SavedTermios, SysError> {
-    let mut orig = MaybeUninit::<libc::termios>::uninit();
-    // SAFETY: `orig` is a valid writable `libc::termios`.
-    if unsafe { libc::tcgetattr(fd.as_raw(), orig.as_mut_ptr()) } != 0 {
-        return Err(SysError::last_os_error("tcgetattr"));
-    }
-    // SAFETY: `tcgetattr` returned 0, initializing `orig`.
-    let orig = unsafe { orig.assume_init() };
+    let orig = tcgetattr_retry(fd)?;
     let mut raw = orig;
     // SAFETY: `raw` is a valid initialized `libc::termios`.
     unsafe {
@@ -137,14 +131,30 @@ pub(super) fn raw_mode_restore(fd: Fd, saved: &SavedTermios) -> Result<(), SysEr
     tcsetattr_retry(fd, orig)
 }
 
+fn tcgetattr_retry(fd: Fd) -> Result<libc::termios, SysError> {
+    for attempt in 0..=TERMIOS_MAX_RETRIES {
+        let mut termios = MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `termios` is a valid writable `libc::termios`.
+        if unsafe { libc::tcgetattr(fd.as_raw(), termios.as_mut_ptr()) } == 0 {
+            // SAFETY: `tcgetattr` returned 0, initializing `termios`.
+            return Ok(unsafe { termios.assume_init() });
+        }
+        let err = SysError::last_os_error("tcgetattr");
+        if !err.is_interrupted() || attempt == TERMIOS_MAX_RETRIES {
+            return Err(err);
+        }
+    }
+    Err(SysError::new(libc::EINTR, "tcgetattr"))
+}
+
 fn tcsetattr_retry(fd: Fd, termios: &libc::termios) -> Result<(), SysError> {
-    for attempt in 0..=TCSETATTR_MAX_RETRIES {
+    for attempt in 0..=TERMIOS_MAX_RETRIES {
         // SAFETY: `termios` is a valid initialized `libc::termios` reference.
         if unsafe { libc::tcsetattr(fd.as_raw(), libc::TCSANOW, termios) } == 0 {
             return Ok(());
         }
         let err = SysError::last_os_error("tcsetattr");
-        if !err.is_interrupted() || attempt == TCSETATTR_MAX_RETRIES {
+        if !err.is_interrupted() || attempt == TERMIOS_MAX_RETRIES {
             return Err(err);
         }
     }
@@ -201,37 +211,43 @@ pub(super) fn open_pty(echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysErr
     }
 
     let slave_path = pts_slave_path(master_raw)?;
-    // SAFETY: `slave_path` is a NUL-terminated buffer returned by `ptsname_r`/`ptsname`.
-    let slave_raw = unsafe {
-        libc::open(
-            slave_path.as_ptr().cast::<libc::c_char>(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if slave_raw < 0 {
-        return Err(SysError::last_os_error("open(pts)"));
-    }
+    let slave_raw = open_pts_retry(&slave_path)?;
     let slave_guard = OwnedRawFd(slave_raw);
 
-    let mut tio = MaybeUninit::<libc::termios>::uninit();
-    // SAFETY: `slave_raw` is an open PTY slave descriptor and `tio` is writable.
-    if unsafe { libc::tcgetattr(slave_raw, tio.as_mut_ptr()) } == 0 {
-        // SAFETY: `tcgetattr` succeeded, initializing `tio`.
-        let mut tio = unsafe { tio.assume_init() };
-        if echo {
-            tio.c_lflag |= libc::ECHO;
-        } else {
-            tio.c_lflag &= !libc::ECHO;
-        }
-        let slave_fd = Fd::new(slave_raw).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
-        tcsetattr_retry(slave_fd, &tio)?;
-    }
+    let master_fd = Fd::new(master_raw).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
+    let slave_fd = Fd::new(slave_raw).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
 
-    let master_fd =
-        Fd::new(master_guard.into_raw()).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
-    let slave_fd =
-        Fd::new(slave_guard.into_raw()).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
+    let mut tio = tcgetattr_retry(slave_fd)?;
+    if echo {
+        tio.c_lflag |= libc::ECHO;
+    } else {
+        tio.c_lflag &= !libc::ECHO;
+    }
+    tcsetattr_retry(slave_fd, &tio)?;
+
+    let _ = master_guard.into_raw();
+    let _ = slave_guard.into_raw();
     Ok((master_fd, slave_fd))
+}
+
+fn open_pts_retry(slave_path: &[u8]) -> Result<libc::c_int, SysError> {
+    for attempt in 0..=TERMIOS_MAX_RETRIES {
+        // SAFETY: `slave_path` is a NUL-terminated buffer returned by `ptsname_r`/`ptsname`.
+        let raw = unsafe {
+            libc::open(
+                slave_path.as_ptr().cast::<libc::c_char>(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if raw >= 0 {
+            return Ok(raw);
+        }
+        let err = SysError::last_os_error("open(pts)");
+        if !err.is_interrupted() || attempt == TERMIOS_MAX_RETRIES {
+            return Err(err);
+        }
+    }
+    Err(SysError::new(libc::EINTR, "open(pts)"))
 }
 
 fn pts_slave_path(master_raw: libc::c_int) -> Result<Vec<u8>, SysError> {
@@ -269,14 +285,12 @@ pub(super) fn setup_pty_child(slave_fd: Fd) -> Result<(), SysError> {
     if unsafe { libc::setsid() } < 0 {
         return Err(SysError::last_os_error("setsid"));
     }
-    // SAFETY: `slave_fd` is an open PTY slave; `TIOCSCTTY` takes integer arg `0`.
-    let _ = unsafe { libc::ioctl(slave_fd.as_raw(), libc::TIOCSCTTY, 0 as libc::c_int) };
+    ioctl_tiocsctty_retry(slave_fd)?;
     for target in 0..=2 {
         if slave_fd.as_raw() != target {
-            // SAFETY: `dup2` operates only on integer file descriptor numbers.
-            if unsafe { libc::dup2(slave_fd.as_raw(), target) } < 0 {
-                return Err(SysError::last_os_error("dup2"));
-            }
+            dup2_retry(slave_fd.as_raw(), target)?;
+        } else {
+            clear_cloexec_raw(target)?;
         }
     }
     if slave_fd.as_raw() > 2 {
@@ -284,4 +298,105 @@ pub(super) fn setup_pty_child(slave_fd: Fd) -> Result<(), SysError> {
         let _ = unsafe { libc::close(slave_fd.as_raw()) };
     }
     Ok(())
+}
+
+fn ioctl_tiocsctty_retry(slave_fd: Fd) -> Result<(), SysError> {
+    for attempt in 0..=TERMIOS_MAX_RETRIES {
+        // SAFETY: `slave_fd` is an open PTY slave; `TIOCSCTTY` takes integer arg `0`.
+        if unsafe { libc::ioctl(slave_fd.as_raw(), libc::TIOCSCTTY, 0 as libc::c_int) } == 0 {
+            return Ok(());
+        }
+        let err = SysError::last_os_error("ioctl(TIOCSCTTY)");
+        if !err.is_interrupted() || attempt == TERMIOS_MAX_RETRIES {
+            return Err(err);
+        }
+    }
+    Err(SysError::new(libc::EINTR, "ioctl(TIOCSCTTY)"))
+}
+
+fn dup2_retry(from: libc::c_int, to: libc::c_int) -> Result<(), SysError> {
+    for attempt in 0..=TERMIOS_MAX_RETRIES {
+        // SAFETY: `dup2` operates only on integer file descriptor numbers.
+        if unsafe { libc::dup2(from, to) } >= 0 {
+            return Ok(());
+        }
+        let err = SysError::last_os_error("dup2");
+        if !err.is_interrupted() || attempt == TERMIOS_MAX_RETRIES {
+            return Err(err);
+        }
+    }
+    Err(SysError::new(libc::EINTR, "dup2"))
+}
+
+fn clear_cloexec_raw(fd: libc::c_int) -> Result<(), SysError> {
+    // SAFETY: `fcntl(F_GETFD)` / `fcntl(F_SETFD)` operate only on integer FD flags.
+    let cur = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if cur < 0 {
+        return Err(SysError::last_os_error("fcntl(F_GETFD)"));
+    }
+    let next = cur & !libc::FD_CLOEXEC;
+    // SAFETY: `fd` is a valid open descriptor and `next` is a valid FD flag bitmask.
+    if next != cur && unsafe { libc::fcntl(fd, libc::F_SETFD, next) } < 0 {
+        return Err(SysError::last_os_error("fcntl(F_SETFD)"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ForkOutcome, OsWorld, UnixWorld, WaitOpts, WaitStatus};
+    use osh_core::ExitStatus;
+
+    #[test]
+    fn open_pty_applies_echo_and_sets_cloexec() {
+        let mut world = UnixWorld::new();
+        for echo in [false, true] {
+            let (master, slave) = open_pty(echo, false).expect("open_pty");
+            let tio = tcgetattr_retry(slave).expect("tcgetattr on pty slave");
+            assert_eq!((tio.c_lflag & libc::ECHO) != 0, echo);
+            // SAFETY: `master` and `slave` are open descriptors returned by `open_pty`.
+            unsafe {
+                assert_ne!(
+                    libc::fcntl(master.as_raw(), libc::F_GETFD) & libc::FD_CLOEXEC,
+                    0
+                );
+                assert_ne!(
+                    libc::fcntl(slave.as_raw(), libc::F_GETFD) & libc::FD_CLOEXEC,
+                    0
+                );
+            }
+            world.close_fd(master).expect("close master");
+            world.close_fd(slave).expect("close slave");
+        }
+    }
+
+    #[test]
+    fn tcgetattr_and_setup_pty_child_reject_non_tty_fd() {
+        let mut world = UnixWorld::new();
+        let (rfd, wfd) = world.pipe_cloexec().expect("pipe_cloexec");
+
+        let err = tcgetattr_retry(rfd).expect_err("pipe is not a tty");
+        assert_eq!(err.errno(), libc::ENOTTY);
+
+        match world.fork_subshell().expect("fork_subshell") {
+            ForkOutcome::Child => {
+                let code = match setup_pty_child(rfd) {
+                    Err(e) if e.errno() == libc::ENOTTY => 0,
+                    Err(_) => 2,
+                    Ok(()) => 3,
+                };
+                world.exit_subshell(ExitStatus(code));
+            }
+            ForkOutcome::Parent { child } => {
+                let status = world
+                    .wait_pid(child, WaitOpts::default())
+                    .expect("wait child");
+                assert_eq!(status, WaitStatus::Exited(ExitStatus::SUCCESS));
+            }
+        }
+
+        world.close_fd(rfd).expect("close rfd");
+        world.close_fd(wfd).expect("close wfd");
+    }
 }

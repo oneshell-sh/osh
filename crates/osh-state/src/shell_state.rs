@@ -16,6 +16,7 @@ use crate::tables::{
     TrapTrigger, ZshHookTable,
 };
 use crate::value::Value;
+use crate::zpty::ZptyEntry;
 use crate::zsh_ext::{
     AutoloadTable, CompDefTable, HistoryStore, KeymapTable, MathFuncSpec, WidgetTable, ZStyleTable,
 };
@@ -106,6 +107,8 @@ pub struct ShellState {
     pub eval_context: Vec<SmallBytes>,
     /// Active Zsh coprocess pipe descriptors `(from_child_read, to_child_write)`.
     pub coproc_fds: Option<(Fd, Fd)>,
+    /// Active `zsh/zpty` pseudo-terminal sessions keyed by session name.
+    pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
     /// Call-site stack `(caller_label_or_file, call_line)` for `$functrace` / `$funcfiletrace`.
     pub call_trace: Vec<(SmallBytes, u32)>,
     /// Currently active sticky emulation profile (`emulate <mode> -c` or sticky function call).
@@ -184,6 +187,7 @@ impl ShellState {
             rand48_seed: 0x1234_ABCD_330E,
             eval_context: Vec::new(),
             coproc_fds: None,
+            zpty_table: BTreeMap::new(),
             call_trace: Vec::new(),
             active_sticky: None,
         }

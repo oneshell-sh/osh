@@ -87,6 +87,13 @@ impl SysError {
     pub const fn is_not_found(self) -> bool {
         self.errno == libc::ENOENT
     }
+
+    /// Returns `true` if `errno` is `ECHILD`.
+    #[inline]
+    #[must_use]
+    pub const fn is_no_child(self) -> bool {
+        self.errno == libc::ECHILD
+    }
 }
 
 impl From<SysError> for io::Error {

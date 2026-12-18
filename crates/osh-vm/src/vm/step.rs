@@ -601,6 +601,7 @@ impl ShellVm {
         match fc {
             FlowControl::Return(w) => {
                 let code = eval_opt_num(*w)?.map_or(state.last_status, |n| ExitStatus(n as i32));
+                state.zerr_already_fired = false;
                 state.last_status = code;
                 Ok(ControlFlow::Return(code))
             }
