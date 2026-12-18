@@ -477,6 +477,9 @@ pub(crate) fn load_single_module<W: OsWorld>(
         Vec::new()
     };
     state.modules.load(canon.clone());
+    if canon.as_bytes() == b"zsh/complist" {
+        let _ = state.keymaps.new_keymap("menuselect");
+    }
 
     if let Some(all_feats) = catalog_features(entry) {
         let disabled_autoloads: Vec<ModuleFeature> = state

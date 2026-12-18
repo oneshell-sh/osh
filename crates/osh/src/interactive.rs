@@ -33,6 +33,13 @@ impl<W: OsWorld> ShellSession<W> {
         sync_terminal_size_impl(&mut self.state, &self.world, true);
     }
 
+    /// Installs interactive shell signal dispositions (`SIGINT`/`SIGCHLD`/`SIGWINCH` caught,
+    /// `SIGQUIT`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU` ignored) before sourcing startup rc files so
+    /// foreground jobs launched during `.zshrc` can always reclaim the controlling TTY.
+    pub fn init_interactive_signals(&mut self) {
+        install_interactive_signals(&self.state, &mut self.world);
+    }
+
     /// Runs the interactive ZLE REPL loop until `exit`, EOF (`^D`), or fatal read termination.
     ///
     /// Lazily constructs [`ZleEditor`] only when called, keeping non-interactive startup

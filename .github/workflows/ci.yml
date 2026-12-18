@@ -79,7 +79,7 @@ jobs:
         with:
           key: miri
       - name: Miri
-        run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-mir --locked
+        run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-mir -p osh-zle --locked
 
   ztst:
     needs: changes

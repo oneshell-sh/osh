@@ -290,7 +290,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut statuses = match fg.as_mut() {
         Some(job) => {
             let entries: Vec<_> = child_pids.into_iter().map(Ok).collect();
-            job.wait_children(ctx.state, ctx.world, &entries, run_last_in_parent, |st| {
+            job.wait_children(ctx.state, ctx.world, &entries, false, |st| {
                 SmallBytes::from(format_zsh_stmt(unit, stmt_id, &st.interner))
             })
         }

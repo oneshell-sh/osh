@@ -120,10 +120,6 @@ fn zle_invoke_widget<W: OsWorld>(
     let rest = fp_post.rest();
 
     let raw_name = widget.as_bytes();
-    if let Some(builtin_name) = raw_name.strip_prefix(b".") {
-        return Ok(run_builtin_zle_widget(builtin_name, state));
-    }
-
     match state.widgets.get(raw_name).cloned() {
         Some(WidgetKind::User(func_name)) => {
             let saved_widget = if set_widget_name {

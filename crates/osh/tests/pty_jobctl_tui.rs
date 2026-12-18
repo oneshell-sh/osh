@@ -391,3 +391,63 @@ sys.exit(rc)
         "expected JOBS_DONE output after wait in {clean:?}"
     );
 }
+
+#[test]
+fn pty_zshrc_pipeline_menuselect_and_dot_widget_regression() {
+    let root = make_temp_dir("rc_tty_dot");
+    fs::write(
+        root.join(".zshrc"),
+        r#"PROMPT='OSH> '
+RPROMPT=''
+HISTFILE=/dev/null
+# Regression 1: foreground pipeline during `.zshrc` must reclaim TTY (`SIGTTOU` ignored early).
+echo rc_pipe | cat >/dev/null
+# Regression 2: `zmodload zsh/complist` registers the `menuselect` keymap (Oh-My-Zsh).
+zmodload zsh/complist
+bindkey -M menuselect '^I' complete-word
+# Regression 3: dot-prefixed aliased widgets (`fzf-tab` / plugin wrappers) resolve before builtins.
+_inner_dot_widget() { LBUFFER+='DOT_WIDGET_OK'; }
+zle -N _inner_dot_widget
+zle -A _inner_dot_widget .saved-dot-widget
+_outer_dot_widget() { zle .saved-dot-widget; }
+zle -N _outer_dot_widget
+bindkey '^T' _outer_dot_widget
+"#,
+    )
+    .unwrap();
+
+    let body = r#"
+osh_bin, zdotdir = sys.argv[1], sys.argv[2]
+pid, master = spawn_osh_pty(osh_bin, zdotdir, zdotdir)
+buf = bytearray()
+try:
+    pos = read_until(master, buf, b"OSH> ")
+    # Trigger dot-prefixed aliased widget via Ctrl-T and echo its inserted text.
+    os.write(master, b"echo \x14\r")
+    pos = read_until(master, buf, b"OSH> ", start_pos=pos)
+
+    os.write(master, b"exit 0\r")
+    rc = wait_and_drain(pid, master, buf)
+finally:
+    os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+"#;
+
+    let (ok, transcript, stderr) = run_pty_script(body, &[root.to_str().unwrap()]);
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(
+        ok,
+        "PTY rc pipeline / menuselect / dot-widget failed\nstderr={stderr}\ntranscript={transcript:?}"
+    );
+    let clean = strip_ansi(&transcript);
+    assert!(
+        !clean.contains("no such keymap"),
+        "menuselect keymap must exist after zmodload zsh/complist: {clean:?}"
+    );
+    assert!(
+        clean.lines().any(|l| l.trim() == "DOT_WIDGET_OK"),
+        "expected dot-prefixed aliased widget output DOT_WIDGET_OK in {clean:?}"
+    );
+}
