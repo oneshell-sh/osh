@@ -1,9 +1,10 @@
 //! Lazy read-only `$langinfo` associative array for the `zsh/langinfo` module.
 
-use osh_core::SmallBytes;
+use osh_core::{NulFreeBytes, SmallBytes};
 use osh_sys::OsWorld;
+use rustc_hash::FxHashMap;
 
-use crate::expand::lazy_tables::lookup_scope_scalar;
+use crate::expand::lazy_tables::{build_colon_array, lookup_scope_scalar, sorted_assoc};
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -118,4 +119,60 @@ pub(super) fn build_langinfo_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         pairs.push((SmallBytes::from_slice(k), SmallBytes::from_slice(v)));
     }
     ParamVal::Assoc(pairs)
+}
+
+/// Enumerates all executable files across `$PATH` merged with `path_cache` for `$commands`.
+pub(super) fn build_commands_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+) -> ParamVal {
+    let mut map: FxHashMap<SmallBytes, SmallBytes> = FxHashMap::default();
+    let dirs = build_colon_array(ctx, b"PATH").unwrap_or_else(|| {
+        vec![
+            SmallBytes::from("/usr/local/bin"),
+            SmallBytes::from("/usr/bin"),
+            SmallBytes::from("/bin"),
+        ]
+    });
+    for dir in dirs {
+        let dir_bytes = if dir.is_empty() {
+            b".".as_slice()
+        } else {
+            dir.as_bytes()
+        };
+        let Ok(dir_nfb) = NulFreeBytes::new(dir_bytes) else {
+            continue;
+        };
+        let Ok(entries) = ctx.world.read_dir(&dir_nfb) else {
+            continue;
+        };
+        for entry in entries {
+            let name = entry.name.as_bytes();
+            if name.is_empty() || name == b"." || name == b".." || map.contains_key(&entry.name) {
+                continue;
+            }
+            let mut full = Vec::with_capacity(dir_bytes.len() + 1 + name.len());
+            full.extend_from_slice(dir_bytes);
+            if !full.ends_with(b"/") {
+                full.push(b'/');
+            }
+            full.extend_from_slice(name);
+            if let Ok(full_nfb) = NulFreeBytes::new(full)
+                && ctx
+                    .world
+                    .stat(&full_nfb)
+                    .is_ok_and(|st| st.is_file && (st.mode & 0o111) != 0)
+            {
+                map.insert(entry.name, SmallBytes::from_slice(full_nfb.as_bytes()));
+            }
+        }
+    }
+    for (&k, p) in &ctx.state.path_cache {
+        if let Some(name) = ctx.state.interner.try_resolve(k) {
+            map.insert(
+                SmallBytes::from_slice(name),
+                SmallBytes::from_slice(p.as_bytes()),
+            );
+        }
+    }
+    sorted_assoc(map)
 }

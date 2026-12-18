@@ -386,6 +386,9 @@ pub(crate) fn quote_zsh_minimal(bytes: &[u8]) -> Vec<u8> {
                 b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
             )
     });
+    if bytes == b"'" {
+        return b"\\'".to_vec();
+    }
     if all_safe {
         bytes.to_vec()
     } else {

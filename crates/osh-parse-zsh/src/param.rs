@@ -20,7 +20,7 @@ pub(crate) use unbraced::{
 use crate::word::{
     WordCtx, find_arith_end, find_bracket_arith_end, find_matching_param_brace,
     find_matching_paren, find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr,
-    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+    parse_word_pattern, skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 use flags::{find_zsh_flag_end, is_history_modifier_start, parse_modifiers, parse_zsh_flags};
 
@@ -635,7 +635,7 @@ fn alloc_pattern_subword(
     let word = if in_double {
         parse_dquoted_param_subword(raw, true, span, ctx)?
     } else {
-        parse_word_expr(raw, span, ctx)?
+        parse_word_pattern(raw, span, ctx)?
     };
     Ok(ctx.unit.alloc_word(word, span))
 }

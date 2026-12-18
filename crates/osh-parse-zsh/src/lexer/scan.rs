@@ -280,7 +280,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             after_dollar += 2;
         }
         match self.peek_raw_n(after_dollar) {
-            Some(b'\'') if after_dollar == 1 => {
+            Some(b'\'') if after_dollar == 1 && !in_double => {
                 *quoted = true;
                 out.push(self.bump_raw().expect("$"));
                 self.scan_escaped_delim(out, mark, b'\'', "unterminated ANSI-C quoted string")

@@ -43,6 +43,7 @@ pub(crate) struct WordCtx<'view, 'b> {
 enum WordMode {
     Normal,
     AssignRhs,
+    Pattern,
     NoGlob,
 }
 
@@ -68,6 +69,16 @@ pub(crate) fn parse_assign_rhs_word(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<WordExpr, Diagnostic> {
     parse_word_expr_mode(raw, span, ctx, WordMode::AssignRhs)
+}
+
+/// Parses a pattern word (globs and expansions active; tilde and process substitution
+/// suppressed, e.g. `${var#pat}` and glob alternation branches).
+pub(crate) fn parse_word_pattern(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<WordExpr, Diagnostic> {
+    parse_word_expr_mode(raw, span, ctx, WordMode::Pattern)
 }
 
 /// Parses a word with quotes and expansions active, but globbing, brace expansion,
@@ -108,9 +119,9 @@ fn parse_word_expr_mode(
     ctx: &mut WordCtx<'_, '_>,
     mode: WordMode,
 ) -> Result<WordExpr, Diagnostic> {
-    let allow_glob = mode == WordMode::Normal;
-    let allow_tilde_proc = mode != WordMode::NoGlob;
-    let default_quoted = mode != WordMode::Normal;
+    let allow_glob = matches!(mode, WordMode::Normal | WordMode::Pattern);
+    let allow_tilde_proc = matches!(mode, WordMode::Normal | WordMode::AssignRhs);
+    let default_quoted = matches!(mode, WordMode::AssignRhs | WordMode::NoGlob);
     let mut parts: SmallVec<[WordPart; 4]> = SmallVec::new();
     let mut pos = 0usize;
     let mut saw_glob = false;
@@ -369,7 +380,8 @@ pub(crate) fn parse_dquoted_param_subword(
             }
             b'$' => {
                 flush_lit(&mut lit_buf, lit_quoted, &mut parts);
-                let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
+                let dollar_in_double = !(is_pattern && raw.get(pos + 1) == Some(&b'\''));
+                let (part, next) = parse_dollar_part(raw, pos, dollar_in_double, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
@@ -551,7 +563,7 @@ pub(crate) fn parse_dollar_part(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(WordPart, usize), Diagnostic> {
     match raw.get(pos + 1).copied() {
-        Some(b'\'') => {
+        Some(b'\'') if !in_double => {
             let (res, next) = parse_ansi_c_quoted(raw, pos, ctx.view.options.posix_strings, span)?;
             Ok((ansi_c_result_to_part(res, span, ctx), next))
         }

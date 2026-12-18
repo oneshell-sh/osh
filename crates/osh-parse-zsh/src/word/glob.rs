@@ -4,7 +4,7 @@ use osh_hir::{BraceExpr, CharClassItem, GlobPart, TildePrefix, WordId, ZshGlobQu
 use smallvec::SmallVec;
 
 use super::case_paren::CaseParenTracker;
-use super::{WordCtx, parse_word_expr};
+use super::{WordCtx, parse_word_pattern};
 
 pub(super) fn try_parse_tilde(
     raw: &[u8],
@@ -58,7 +58,7 @@ pub(super) fn try_parse_brace(
     if alts.len() >= 2 {
         let mut words: SmallVec<[WordId; 4]> = SmallVec::new();
         for alt in alts {
-            let w = parse_word_expr(alt, span, ctx)?;
+            let w = parse_word_pattern(alt, span, ctx)?;
             words.push(ctx.unit.alloc_word(w, span));
         }
         return Ok(Some((BraceExpr::Alternation(words), close + 1)));
@@ -71,7 +71,7 @@ pub(super) fn try_parse_brace(
         && !inner.contains(&b'}')
         && !inner.iter().any(u8::is_ascii_whitespace)
     {
-        let w = parse_word_expr(inner, span, ctx)?;
+        let w = parse_word_pattern(inner, span, ctx)?;
         return Ok(Some((
             BraceExpr::Ccl(ctx.unit.alloc_word(w, span)),
             close + 1,
@@ -207,7 +207,7 @@ pub(super) fn parse_extglob_alts(
 ) -> Result<SmallVec<[WordId; 2]>, Diagnostic> {
     let mut out = SmallVec::new();
     for alt in split_top_level(inner, b'|') {
-        let w = parse_word_expr(alt, span, ctx)?;
+        let w = parse_word_pattern(alt, span, ctx)?;
         out.push(ctx.unit.alloc_word(w, span));
     }
     Ok(out)

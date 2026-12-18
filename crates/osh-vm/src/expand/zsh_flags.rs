@@ -356,7 +356,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                         consumed,
                         has_sort_dir,
                         has_x_flag,
-                        flag_ctx.in_double_quotes,
+                        flag_ctx.in_double_quotes && !has_at_flag,
                         indexing,
                     )?
                 }

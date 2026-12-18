@@ -23,7 +23,7 @@ pub(super) fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     match val {
         ParamVal::Unset => Ok(ParamVal::Unset),
         ParamVal::Scalar(s) => {
-            if !in_double_quotes && contains_cmd_subst(s.as_bytes()) {
+            if !in_double_quotes && (s.as_bytes().contains(&b'$') || s.as_bytes().contains(&b'`')) {
                 let fields = eval_e_unquoted_fields(ctx, s)?;
                 return Ok(ParamVal::Array(fields));
             }
@@ -32,7 +32,9 @@ pub(super) fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamVal::Array(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {
-                if !in_double_quotes && contains_cmd_subst(elem.as_bytes()) {
+                if !in_double_quotes
+                    && (elem.as_bytes().contains(&b'$') || elem.as_bytes().contains(&b'`'))
+                {
                     out.extend(eval_e_unquoted_fields(ctx, elem)?);
                 } else {
                     out.push(eval_e_string(ctx, elem)?);
@@ -50,21 +52,7 @@ pub(super) fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-fn contains_cmd_subst(raw: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'`' {
-            return true;
-        }
-        if raw[i] == b'$' && raw.get(i + 1) == Some(&b'(') && raw.get(i + 2) != Some(&b'(') {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Evaluates an unquoted `(e)` string that contains `$(...)` or `` `...` `` so command
+/// Evaluates an unquoted `(e)` string that contains `$` or `` ` `` so parameter/command
 /// substitutions undergo normal Zsh IFS splitting while literal segments remain quoted.
 fn eval_e_unquoted_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -100,6 +88,13 @@ fn eval_e_unquoted_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(VmError::Runtime(ref msg)) if msg.contains("NoopEvalHost") => {
             Ok(vec![expand_simple_dollar_lossy(ctx, input.as_bytes())])
         }
+        Err(VmError::SyntaxError(ref msg))
+            if msg == "unmatched \""
+                || msg == "unterminated double-quoted string"
+                || msg.contains("unterminated '${...}'") =>
+        {
+            Err(VmError::Runtime("bad substitution".to_owned()))
+        }
         Err(err) => Err(err),
     }
 }
@@ -111,12 +106,38 @@ fn build_e_unquoted_array_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
     let mut in_dquote = false;
     let mut i = 0usize;
     while i < raw.len() {
-        if raw[i] == b'$' && raw.get(i + 1) == Some(&b'(') && raw.get(i + 2) != Some(&b'(') {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            if !in_dquote {
+                script.push(b'"');
+                in_dquote = true;
+            }
+            let next = raw[i + 1];
+            match next {
+                b'$' | b'`' => {
+                    script.push(b'\\');
+                    script.push(next);
+                }
+                b'"' => {
+                    script.extend_from_slice(b"\\\\\\\"");
+                }
+                b'\\' => {
+                    script.extend_from_slice(b"\\\\\\\\");
+                }
+                _ => {
+                    script.push(b'\\');
+                    script.push(next);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if raw[i] == b'$'
+            && let Some(end) = scan_dollar_subst_end(raw, i)
+        {
             if in_dquote {
                 script.push(b'"');
                 in_dquote = false;
             }
-            let end = scan_cmd_subst_end(raw, i + 2);
             script.extend_from_slice(&raw[i..end]);
             i = end;
             continue;
@@ -148,6 +169,100 @@ fn build_e_unquoted_array_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
     }
     script.push(b')');
     script
+}
+
+fn scan_dollar_subst_end(raw: &[u8], start: usize) -> Option<usize> {
+    let next = *raw.get(start + 1)?;
+    if next == b'(' {
+        if raw.get(start + 2) == Some(&b'(') {
+            // `$((...))` arithmetic expansion
+            let mut i = start + 3;
+            let mut depth = 0usize;
+            while i < raw.len() {
+                if raw[i] == b'(' {
+                    depth += 1;
+                } else if raw[i] == b')' {
+                    if depth == 0 && raw.get(i + 1) == Some(&b')') {
+                        return Some(i + 2);
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                i += 1;
+            }
+            return Some(raw.len());
+        }
+        return Some(scan_cmd_subst_end(raw, start + 2));
+    }
+    if next == b'{' {
+        return Some(scan_brace_param_end(raw, start + 2));
+    }
+    if next.is_ascii_alphabetic() || next == b'_' {
+        let mut i = start + 2;
+        while i < raw.len() && (raw[i].is_ascii_alphanumeric() || raw[i] == b'_') {
+            i += 1;
+        }
+        if raw.get(i) == Some(&b'[') {
+            let mut depth = 1usize;
+            i += 1;
+            while i < raw.len() && depth > 0 {
+                if raw[i] == b'\\' && i + 1 < raw.len() {
+                    i += 2;
+                    continue;
+                }
+                if raw[i] == b'[' {
+                    depth += 1;
+                } else if raw[i] == b']' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+    if next.is_ascii_digit() || matches!(next, b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-') {
+        return Some(start + 2);
+    }
+    None
+}
+
+fn scan_brace_param_end(raw: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < raw.len() {
+        let b = raw[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < raw.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < raw.len() => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    raw.len()
 }
 
 fn scan_cmd_subst_end(raw: &[u8], start: usize) -> usize {

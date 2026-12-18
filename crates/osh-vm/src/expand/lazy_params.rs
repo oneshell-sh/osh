@@ -12,7 +12,9 @@ use osh_sys::OsWorld;
 use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
-use crate::expand::lazy_langinfo::{build_langinfo_assoc, lookup_langinfo_entry};
+use crate::expand::lazy_langinfo::{
+    build_commands_assoc, build_langinfo_assoc, lookup_langinfo_entry,
+};
 pub(super) use crate::expand::lazy_tables::resolve_arg0;
 use crate::expand::lazy_tables::{
     LazyKind, TraceMode, ZSH_RESWORDS, build_alias_assoc, build_colon_array, build_fpath_array,
@@ -490,12 +492,7 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"fpath" => build_fpath_array(ctx),
         b"FPATH" => build_fpath_scalar(ctx),
-        b"commands" => sorted_assoc(ctx.state.path_cache.iter().filter_map(|(&k, p)| {
-            Some((
-                SmallBytes::from_slice(ctx.state.interner.try_resolve(k)?),
-                SmallBytes::from_slice(p.as_bytes()),
-            ))
-        })),
+        b"commands" => build_commands_assoc(ctx),
         _ => ParamVal::Unset,
     })
 }

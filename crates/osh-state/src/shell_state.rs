@@ -10,6 +10,7 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::comp_state::CompletionRuntime;
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
@@ -62,17 +63,11 @@ pub struct ShellState {
     pub zle_active: bool,
     pub zle_accept_line: bool,
     pub zle_send_break: bool,
-    /// Persistent `zle -F` file-descriptor watchers (`fd -> handler function name`).
     pub zle_fd_handlers: BTreeMap<i32, SmallBytes>,
-    /// Unread key queue populated by `zle -U` (consumed front-to-back before raw stdin).
     pub zle_unread_keys: VecDeque<u8>,
-    /// Ephemeral status message displayed below the prompt (`zle -M` / `zle -R`).
     pub zle_status_msg: Option<SmallBytes>,
-    /// Set by `zle -I` to invalidate the current display before redrawing the prompt.
     pub zle_invalidate_requested: bool,
-    /// Set by `zle -R` / `zle -M` to force an immediate ZLE display refresh.
     pub zle_redraw_requested: bool,
-    /// Set by `zle -R -c` to clear any active completion list below the prompt.
     pub zle_clear_list_requested: bool,
     pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
@@ -104,23 +99,18 @@ pub struct ShellState {
     pub active_trap_fns: Vec<Symbol>,
     pub math_funcs: FxHashMap<SmallBytes, MathFuncSpec>,
     pub last_arith_val: (i64, bool, f64),
-    /// Per-session 48-bit POSIX `erand48` PRNG state for `zsh/mathfunc`'s `rand48()`.
     pub rand48_seed: u64,
-    /// Stack of Zsh `$ZSH_EVAL_CONTEXT` / `$zsh_eval_context` tokens (`toplevel`, `shfunc`, `eval`, ...).
     pub eval_context: Vec<SmallBytes>,
-    /// Active Zsh coprocess pipe handles `(from_child_read, to_child_write)`.
     pub coproc_fds: Option<(Option<PrivateFdHandle>, Option<PrivateFdHandle>)>,
-    /// Active `zsh/zpty` pseudo-terminal sessions keyed by session name.
     pub zpty_table: BTreeMap<SmallBytes, ZptyEntry>,
-    /// Call-site stack `(caller_label_or_file, call_line)` for `$functrace` / `$funcfiletrace`.
     pub call_trace: Vec<(SmallBytes, u32)>,
-    /// Currently active sticky emulation profile (`emulate <mode> -c` or sticky function call).
     pub active_sticky: Option<Box<StickyEmulation>>,
     pub prompt_cmdstack: Vec<&'static str>,
     pub suppress_next_xtrace: bool,
     pub has_tty: bool,
     pub seconds_start: Instant,
     pub private_fds: PrivateFdTable,
+    pub comp: Option<Box<CompletionRuntime>>,
 }
 
 impl Default for ShellState {
@@ -204,6 +194,7 @@ impl ShellState {
             has_tty: false,
             seconds_start: Instant::now(),
             private_fds: PrivateFdTable::new(),
+            comp: None,
         }
     }
 
@@ -264,8 +255,6 @@ impl ShellState {
         }
     }
 
-    /// Resets per-prompt ephemeral ZLE flags while keeping persistent `zle -F`
-    /// file-descriptor handlers and queued `zle -U` keys intact.
     pub fn reset_zle_ephemeral(&mut self) {
         self.zle_accept_line = false;
         self.zle_send_break = false;
@@ -273,6 +262,15 @@ impl ShellState {
         self.zle_invalidate_requested = false;
         self.zle_redraw_requested = false;
         self.zle_clear_list_requested = false;
+        if let Some(comp) = self.comp.as_deref_mut() {
+            comp.reset_menu();
+        }
+    }
+
+    /// Lazily initializes and returns the Zsh programmable completion runtime state.
+    pub fn comp_mut(&mut self) -> &mut CompletionRuntime {
+        self.comp
+            .get_or_insert_with(|| Box::new(CompletionRuntime::default()))
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)

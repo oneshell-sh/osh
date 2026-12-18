@@ -132,6 +132,7 @@ fn default_emacs_widget(kind: &KeyKind) -> Option<&'static str> {
         KeyKind::Ctrl(b'I') => "expand-or-complete",
         KeyKind::Backtab => "reverse-menu-complete",
         KeyKind::Ctrl(b'M' | b'J') => "accept-line",
+        KeyKind::Alt('0'..='9') => "digit-argument",
         KeyKind::Escape | KeyKind::Alt(_) | KeyKind::Ctrl(_) | KeyKind::Sequence => {
             return None;
         }

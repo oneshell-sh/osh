@@ -22,6 +22,17 @@ impl ZleEditor {
         if let Some(act) = self.try_run_vi_widget(name, event, state, world, host) {
             return act;
         }
+        if name == b"digit-argument" && self.active_keymap.as_bytes() != b"vicmd" {
+            let digit = match event.kind {
+                KeyKind::Alt(c) | KeyKind::Char(c) => c.to_digit(10),
+                _ => None,
+            };
+            if let Some(d) = digit {
+                self.vi.push_digit(d as u8);
+            }
+            return LoopAction::Continue;
+        }
+        let repeat_count = self.vi.take_numeric().unwrap_or(1);
         let wordchars = read_wordchars(state);
         match name {
             b"self-insert" | b"self-insert-unmeta" => {
@@ -83,10 +94,14 @@ impl ZleEditor {
             b"beginning-of-line" | b"vi-beginning-of-line" => self.buffer.move_bol(),
             b"end-of-line" | b"vi-end-of-line" => self.buffer.move_eol(),
             b"forward-char" | b"vi-forward-char" => {
-                self.buffer.move_right();
+                for _ in 0..repeat_count {
+                    self.buffer.move_right();
+                }
             }
             b"backward-char" | b"vi-backward-char" => {
-                self.buffer.move_left();
+                for _ in 0..repeat_count {
+                    self.buffer.move_left();
+                }
             }
             b"forward-word" => self.buffer.move_forward_word(&wordchars),
             b"backward-word" => self.buffer.move_backward_word(&wordchars),

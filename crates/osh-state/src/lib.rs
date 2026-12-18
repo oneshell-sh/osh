@@ -42,6 +42,7 @@
 //! ```
 
 pub mod bash_options;
+pub mod comp_state;
 mod exec_tables;
 pub mod hot_options;
 mod jobs;

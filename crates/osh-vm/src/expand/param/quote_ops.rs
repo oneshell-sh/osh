@@ -118,8 +118,17 @@ pub(crate) fn zsh_visible_bytes(input: &[u8], indexing: StrIndexing) -> SmallByt
     SmallBytes::from(out)
 }
 
-/// Zsh `(QX)` strict unquoting returning `Err` on unmatched quotes.
+/// Zsh `(QX)` strict unquoting returning `Err` on unmatched quotes (including `$'...'`).
 pub(crate) fn zsh_unquote_strict(input: &[u8]) -> Result<SmallBytes, VmError> {
+    zsh_unquote_impl(input, true)
+}
+
+/// Zsh `(Q)` / `:Q` lenient unquoting (including `$'...'` ANSI-C escape decoding).
+pub(crate) fn zsh_unquote_lenient(input: &[u8]) -> SmallBytes {
+    zsh_unquote_impl(input, false).unwrap_or_else(|_| SmallBytes::from_slice(input))
+}
+
+fn zsh_unquote_impl(input: &[u8], strict: bool) -> Result<SmallBytes, VmError> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     let mut in_single = false;
@@ -144,6 +153,25 @@ pub(crate) fn zsh_unquote_strict(input: &[u8]) -> Result<SmallBytes, VmError> {
                 out.push(b);
                 i += 1;
             }
+        } else if b == b'$' && input.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            let mut closed = false;
+            while i < input.len() {
+                if input[i] == b'\'' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if input[i] == b'\\' && i + 1 < input.len() {
+                    i = decode_ansic_escape(input, i + 1, &mut out);
+                } else {
+                    out.push(input[i]);
+                    i += 1;
+                }
+            }
+            if !closed && strict {
+                return Err(VmError::Runtime("unmatched '".to_owned()));
+            }
         } else if b == b'\'' {
             in_single = true;
             i += 1;
@@ -158,13 +186,85 @@ pub(crate) fn zsh_unquote_strict(input: &[u8]) -> Result<SmallBytes, VmError> {
             i += 1;
         }
     }
-    if in_single {
-        return Err(VmError::Runtime("unmatched '".to_owned()));
-    }
-    if in_double {
-        return Err(VmError::Runtime("unmatched \"".to_owned()));
+    if strict {
+        if in_single {
+            return Err(VmError::Runtime("unmatched '".to_owned()));
+        }
+        if in_double {
+            return Err(VmError::Runtime("unmatched \"".to_owned()));
+        }
     }
     Ok(SmallBytes::from(out))
+}
+
+fn decode_ansic_escape(input: &[u8], mut i: usize, out: &mut Vec<u8>) -> usize {
+    let esc = input[i];
+    i += 1;
+    match esc {
+        b'a' => out.push(7),
+        b'b' => out.push(8),
+        b'e' | b'E' => out.push(27),
+        b'f' => out.push(12),
+        b'n' => out.push(10),
+        b'r' => out.push(13),
+        b't' => out.push(9),
+        b'v' => out.push(11),
+        b'\\' | b'\'' | b'"' | b'?' => out.push(esc),
+        b'x' => {
+            let (val, next) = parse_hex_digits(input, i, 2);
+            out.push(val as u8);
+            i = next;
+        }
+        b'u' | b'U' => {
+            let max_d = if esc == b'u' { 4 } else { 8 };
+            let (val, next) = parse_hex_digits(input, i, max_d);
+            if let Some(ch) = char::from_u32(val) {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            i = next;
+        }
+        b'0'..=b'7' => {
+            let mut val = u32::from(esc - b'0');
+            let mut n = 1;
+            while n < 3 && i < input.len() && matches!(input[i], b'0'..=b'7') {
+                val = (val << 3) | u32::from(input[i] - b'0');
+                i += 1;
+                n += 1;
+            }
+            out.push(val as u8);
+        }
+        b'c' if i < input.len() => {
+            let c = input[i];
+            out.push(if c == b'?' { 0x7f } else { c & 0x1f });
+            i += 1;
+        }
+        b'C' if input.get(i) == Some(&b'-') && i + 1 < input.len() => {
+            let c = input[i + 1];
+            out.push(if c == b'?' { 0x7f } else { c & 0x1f });
+            i += 2;
+        }
+        _ => {
+            out.push(b'\\');
+            out.push(esc);
+        }
+    }
+    i
+}
+
+fn parse_hex_digits(input: &[u8], mut i: usize, max_d: usize) -> (u32, usize) {
+    let mut val = 0u32;
+    let mut n = 0;
+    while n < max_d && i < input.len() {
+        if let Some(d) = (input[i] as char).to_digit(16) {
+            val = (val << 4) | d;
+            i += 1;
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    (val, i)
 }
 
 /// Zsh `(g:opts:)` print/echo/bindkey escape sequence processor.
@@ -235,34 +335,14 @@ pub(crate) fn zsh_decode_g_flag(input: &[u8], raw_flag: &[u8]) -> SmallBytes {
                     return SmallBytes::from(out);
                 }
                 b'x' => {
-                    i += 1;
-                    let mut val = 0u32;
-                    let mut n = 0;
-                    while n < 2 && i < input.len() {
-                        if let Some(d) = (input[i] as char).to_digit(16) {
-                            val = (val << 4) | d;
-                            i += 1;
-                            n += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    let (val, next) = parse_hex_digits(input, i + 1, 2);
                     out.push(val as u8);
+                    i = next;
                 }
                 b'u' | b'U' => {
                     let max_digits = if input[i] == b'u' { 4 } else { 8 };
-                    i += 1;
-                    let mut val = 0u32;
-                    let mut n = 0;
-                    while n < max_digits && i < input.len() {
-                        if let Some(d) = (input[i] as char).to_digit(16) {
-                            val = (val << 4) | d;
-                            i += 1;
-                            n += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    let (val, next) = parse_hex_digits(input, i + 1, max_digits);
+                    i = next;
                     if let Some(ch) = char::from_u32(val) {
                         let mut buf = [0u8; 4];
                         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());

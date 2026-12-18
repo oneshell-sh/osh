@@ -167,7 +167,14 @@ fn zle_invoke_widget<W: OsWorld>(
             status_res
         }
         Some(WidgetKind::Builtin(b)) => Ok(run_builtin_zle_widget(b.as_bytes(), state)),
-        Some(WidgetKind::Completion { .. }) => Ok(ExitStatus::SUCCESS),
+        Some(WidgetKind::Completion { name, builtin }) => crate::comp::invoke_completion_widget(
+            builtin.as_bytes(),
+            name.as_bytes(),
+            rest,
+            state,
+            world,
+            host,
+        ),
         None => Ok(run_builtin_zle_widget(raw_name, state)),
     }
 }
@@ -234,6 +241,9 @@ fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
             ExitStatus::SUCCESS
         }
         b"kill-whole-line" => {
+            if let Some(comp) = state.comp.as_deref_mut() {
+                comp.reset_menu();
+            }
             write_zle_lr(state, "", "");
             ExitStatus::SUCCESS
         }
@@ -492,8 +502,15 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let mut is_prefix = false;
     let mut fp = FlagParser::new(args);
-    while fp.next_flag().is_some() {}
+    while let Some((_, flag)) = fp.next_flag() {
+        if flag == b'p' {
+            is_prefix = true;
+        }
+    }
+    let quote_char = crate::comp::read_compstate_entry(state, b"quote");
+    let q = quote_char.as_bytes().first().copied();
     let policy = state.policy.clone();
     for name in fp.rest() {
         let Some(sym) = state.interner.lookup(name.as_bytes()) else {
@@ -507,11 +524,11 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
             continue;
         };
         let quoted = match val {
-            Value::Scalar(s) => Value::Scalar(SmallBytes::from(shell_quote_zsh(s.as_bytes()))),
+            Value::Scalar(s) => Value::Scalar(compquote_bytes(s.as_bytes(), q, is_prefix)),
             Value::DenseArray(elems) => Value::DenseArray(
                 elems
                     .iter()
-                    .map(|e| SmallBytes::from(shell_quote_zsh(e.as_bytes())))
+                    .map(|e| compquote_bytes(e.as_bytes(), q, is_prefix))
                     .collect(),
             ),
             other => other,
@@ -521,6 +538,36 @@ pub(crate) fn builtin_compquote<W: OsWorld>(
             .set_var(sym, quoted, AssignScope::Default, &policy);
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn compquote_bytes(bytes: &[u8], quote_char: Option<u8>, _is_prefix: bool) -> SmallBytes {
+    if bytes.is_empty() {
+        return SmallBytes::empty();
+    }
+    match quote_char {
+        Some(b'"') => {
+            let mut out = Vec::with_capacity(bytes.len());
+            for &b in bytes {
+                if matches!(b, b'"' | b'\\' | b'$' | b'`') {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
+            SmallBytes::from(out)
+        }
+        Some(b'\'') => {
+            let mut out = Vec::with_capacity(bytes.len());
+            for &b in bytes {
+                if b == b'\'' {
+                    out.extend_from_slice(b"'\\''");
+                } else {
+                    out.push(b);
+                }
+            }
+            SmallBytes::from(out)
+        }
+        _ => SmallBytes::from(shell_quote_zsh(bytes)),
+    }
 }
 
 /// Completion registration helpers (`compadd`, `compctl`, `compgroups`, `compfiles`).
@@ -597,15 +644,4 @@ pub(crate) fn builtin_zcompile<W: OsWorld>(
     }
     let zwc_path = SmallBytes::from_slice(&zwc_bytes);
     host.compile_zwc_file(state, world, src_path, &zwc_path, unaliased)
-}
-
-/// Context-sensitive completion query helpers (`compset`, `compdescribe`, `comptags`,
-/// `comptry`, `compvalues`, `comparguments`) return 1 outside an active completion widget.
-pub(crate) fn builtin_comp_context_check<W: OsWorld>(
-    _args: &[SmallBytes],
-    _state: &mut ShellState,
-    _world: &mut W,
-    _host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    Ok(ExitStatus::FAILURE)
 }

@@ -375,45 +375,7 @@ pub(crate) fn zsh_quote_double(input: &[u8]) -> SmallBytes {
 }
 
 pub(crate) fn zsh_unquote(input: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < input.len() {
-        let b = input[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            } else {
-                out.push(b);
-            }
-            i += 1;
-        } else if in_double {
-            if b == b'"' {
-                in_double = false;
-                i += 1;
-            } else if b == b'\\' && i + 1 < input.len() {
-                out.push(input[i + 1]);
-                i += 2;
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        } else if b == b'\'' {
-            in_single = true;
-            i += 1;
-        } else if b == b'"' {
-            in_double = true;
-            i += 1;
-        } else if b == b'\\' && i + 1 < input.len() {
-            out.push(input[i + 1]);
-            i += 2;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    SmallBytes::from(out)
+    crate::expand::param::quote_ops::zsh_unquote_lenient(input)
 }
 
 /// Zsh `(q+)` minimal readable quoting: unquoted if safe, `$'...'` for unprintable bytes, else `'...'`.

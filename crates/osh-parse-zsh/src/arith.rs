@@ -12,7 +12,7 @@ use crate::arith::helpers::{
     unexpected_primary_diagnostic,
 };
 use crate::param::{find_matching_bracket, parse_braced_param};
-use crate::word::{WordCtx, parse_word_expr};
+use crate::word::{WordCtx, parse_word_expr, parse_word_no_glob};
 
 /// Parses a top-level Zsh `$((...))` / `((...))` expression, deferring math syntax errors
 /// into [`ArithExpr::Error`] so they fail at runtime with exit status `1` (matching Zsh).
@@ -75,7 +75,7 @@ fn parse_arith_expr_with_prec(
     }
     let body = &p.input[p.pos..];
     if allow_dynamic && needs_dynamic_word_expansion(body) {
-        let word = parse_word_expr(body, span, ctx)?;
+        let word = parse_word_no_glob(body, span, ctx)?;
         let wid = ctx.unit.alloc_word(word, span);
         let dyn_id = ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span);
         return Ok(wrap_format(ctx, fmt, dyn_id, span));

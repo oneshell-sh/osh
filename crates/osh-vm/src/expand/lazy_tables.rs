@@ -412,9 +412,27 @@ pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
         let name = ctx.state.interner.try_resolve(slot.name)?;
         Some((
             SmallBytes::from_slice(name),
-            describe_param_type(Some((val, slot.flags, slot.tied_peer.is_some()))),
+            describe_slot_param_type(ctx.state, name, val, slot.flags, slot.tied_peer.is_some()),
         ))
     }))
+}
+
+pub(super) fn describe_slot_param_type(
+    state: &ShellState,
+    name: &[u8],
+    val: &Value,
+    flags: VarFlags,
+    tied: bool,
+) -> SmallBytes {
+    let mut mflags = flags;
+    let mut is_tied = tied;
+    if !mflags.contains(VarFlags::LOCAL)
+        && let Some((_, sf, st)) = lazy_special_type_meta(state, name)
+    {
+        mflags |= sf & VarFlags::SPECIAL;
+        is_tied |= st;
+    }
+    describe_param_type(Some((val, mflags, is_tied)))
 }
 
 pub(super) fn build_alias_assoc(
@@ -628,11 +646,13 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
         && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
         && let Some(ref val) = slot.value
     {
-        return ParamVal::Scalar(describe_param_type(Some((
+        return ParamVal::Scalar(describe_slot_param_type(
+            ctx.state,
+            name,
             val,
             slot.flags,
             slot.tied_peer.is_some(),
-        ))));
+        ));
     }
     let Some(spec) = lookup_lazy_spec(name) else {
         return ParamVal::Unset;

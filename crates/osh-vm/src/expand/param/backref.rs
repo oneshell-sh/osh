@@ -401,6 +401,9 @@ pub(crate) fn glob_to_capture_regex_opts(pat: &[u8], mode: ReplaceMode, multibyt
             if b == b']' {
                 in_bracket = false;
                 out.push(']');
+            } else if matches!(b, b'[' | b'&' | b'~') {
+                out.push('\\');
+                out.push(b as char);
             } else if !(0x20..0x80).contains(&b) {
                 push_hex_byte(&mut out, b);
             } else {

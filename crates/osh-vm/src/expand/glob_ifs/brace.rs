@@ -369,6 +369,8 @@ fn expand_byte_seq(
 
 fn format_zsh_nicebyte(b: u8, utf8_loc: bool) -> SmallBytes {
     match b {
+        b'\t' => SmallBytes::from_slice(b"\\t"),
+        b'\n' => SmallBytes::from_slice(b"\\n"),
         0x00..=0x1f => SmallBytes::from_slice(&[b'^', b + 0x40]),
         0x20..=0x7e => SmallBytes::from_slice(&[b]),
         0x7f => SmallBytes::from_slice(b"^?"),
