@@ -70,8 +70,14 @@ impl SingleBytePred {
     fn from_node(node: &GlobNode, multibyte: bool) -> Option<Self> {
         match node {
             GlobNode::AnyByte if !multibyte => Some(Self::Any),
-            GlobNode::CharClass(set) => Some(Self::Class(*set)),
-            GlobNode::Literal(lit) if lit.len() == 1 => Some(Self::Byte(lit.as_bytes()[0])),
+            GlobNode::CharClass(set) if !multibyte || set.is_ascii_only() => {
+                Some(Self::Class(*set))
+            }
+            GlobNode::Literal(lit)
+                if lit.len() == 1 && (!multibyte || lit.as_bytes()[0] < 0x80) =>
+            {
+                Some(Self::Byte(lit.as_bytes()[0]))
+            }
             _ => None,
         }
     }
@@ -177,6 +183,7 @@ pub(super) fn match_node(node: &GlobNode, text: &[u8], nocase: bool, multibyte: 
             }
         }
         GlobNode::CharClass(set) => text.len() == 1 && set.contains(text[0]),
+        GlobNode::UnicodeClass(uc) => uc.match_at(text, 0, multibyte) == Some(text.len()),
         GlobNode::Star => true,
         GlobNode::Alt(branches) => branches
             .iter()
@@ -206,7 +213,10 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
             match first {
                 GlobNode::Literal(lit) => {
                     let b = lit.as_bytes();
-                    if text.len() < b.len() || !eq_bytes(&text[..b.len()], b, nocase) {
+                    if text.len() < b.len()
+                        || !eq_bytes(&text[..b.len()], b, nocase)
+                        || (multibyte && !is_utf8_boundary(text, b.len()))
+                    {
                         return false;
                     }
                     text = &text[b.len()..];
@@ -221,10 +231,20 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     nodes = rest;
                 }
                 GlobNode::CharClass(set) => {
-                    if text.is_empty() || !set.contains(text[0]) {
+                    if text.is_empty()
+                        || (multibyte && utf8_char_len(text) != 1)
+                        || !set.contains(text[0])
+                    {
                         return false;
                     }
                     text = &text[1..];
+                    nodes = rest;
+                }
+                GlobNode::UnicodeClass(uc) => {
+                    let Some(step) = uc.match_at(text, 0, multibyte) else {
+                        return false;
+                    };
+                    text = &text[step..];
                     nodes = rest;
                 }
                 _ => break,
@@ -234,7 +254,10 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
             match last {
                 GlobNode::Literal(lit) => {
                     let b = lit.as_bytes();
-                    if text.len() < b.len() || !eq_bytes(&text[text.len() - b.len()..], b, nocase) {
+                    if text.len() < b.len()
+                        || !eq_bytes(&text[text.len() - b.len()..], b, nocase)
+                        || (multibyte && !is_utf8_boundary(text, text.len() - b.len()))
+                    {
                         return false;
                     }
                     text = &text[..text.len() - b.len()];
@@ -253,7 +276,10 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     nodes = rest;
                 }
                 GlobNode::CharClass(set) => {
-                    if text.is_empty() || !set.contains(text[text.len() - 1]) {
+                    if text.is_empty()
+                        || (multibyte && prev_utf8_char_len(text) != 1)
+                        || !set.contains(text[text.len() - 1])
+                    {
                         return false;
                     }
                     text = &text[..text.len() - 1];
@@ -441,6 +467,8 @@ fn match_seq(
             let b = lit.as_bytes();
             text.len() - pos >= b.len()
                 && eq_bytes(&text[pos..pos + b.len()], b, nocase)
+                && (!multibyte
+                    || (is_utf8_boundary(text, pos) && is_utf8_boundary(text, pos + b.len())))
                 && match_seq(nodes, idx + 1, text, pos + b.len(), nocase, multibyte, memo)
         }
         GlobNode::AnyByte => {
@@ -457,8 +485,16 @@ fn match_seq(
         }
         GlobNode::CharClass(set) => {
             pos < text.len()
+                && (!multibyte || utf8_char_len(&text[pos..]) == 1)
                 && set.contains(text[pos])
                 && match_seq(nodes, idx + 1, text, pos + 1, nocase, multibyte, memo)
+        }
+        GlobNode::UnicodeClass(uc) => {
+            if let Some(step) = uc.match_at(text, pos, multibyte) {
+                match_seq(nodes, idx + 1, text, pos + step, nocase, multibyte, memo)
+            } else {
+                false
+            }
         }
         GlobNode::Star => (pos..=text.len()).rev().any(|end| {
             (!multibyte || is_utf8_boundary(text, end))

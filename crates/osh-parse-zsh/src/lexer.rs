@@ -1,6 +1,7 @@
 mod cond_scan;
 mod scan;
 
+pub(crate) use cond_scan::{decode_utf8_char_at, is_valid_ident_with, scan_ident_end};
 use osh_core::{AliasMode, Fd, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SourceCursor, SyntaxView};
 

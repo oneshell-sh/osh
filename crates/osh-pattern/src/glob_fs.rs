@@ -19,7 +19,7 @@ use qualifiers::{
 pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 
 /// Options controlling filesystem pathname expansion in [`expand_pathname_glob`].
-#[derive(Clone, Eq, PartialEq, Default, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug)]
 pub struct GlobFsOpts {
     /// Include entries starting with `.` without requiring an explicit leading `.` in the pattern.
     pub dotglob: bool,
@@ -37,6 +37,30 @@ pub struct GlobFsOpts {
     pub qualifiers: Vec<ZshGlobQualifier>,
     /// Optional `LC_COLLATE` locale name for filename sorting (`None` uses `"C"` byte order).
     pub collate_locale: Option<SmallBytes>,
+    /// Enable UTF-8 multibyte character semantics for `?`, `[...]`, and `*` boundaries.
+    pub multibyte: bool,
+    /// Honor trailing bare Zsh glob qualifiers `(...)` (`BARE_GLOB_QUAL`, on by default in Zsh).
+    pub bare_glob_qual: bool,
+    /// Append a trailing `/` to directory names resulting from filename generation (`MARK_DIRS`).
+    pub mark_dirs: bool,
+}
+
+impl Default for GlobFsOpts {
+    fn default() -> Self {
+        Self {
+            dotglob: false,
+            globstar: false,
+            nocase: false,
+            extended_glob: false,
+            ksh_glob: false,
+            numeric_glob_sort: false,
+            qualifiers: Vec::new(),
+            collate_locale: None,
+            multibyte: false,
+            bare_glob_qual: true,
+            mark_dirs: false,
+        }
+    }
 }
 
 enum PathSeg {
@@ -54,6 +78,7 @@ enum PathSeg {
 
 struct WalkCtx {
     trailing_slash: bool,
+    mark_dirs: bool,
     qual: EffectiveQualifiers,
 }
 
@@ -101,7 +126,8 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(qual_err_to_sys)?;
+        strip_inline_qualifiers(pattern, opts.ksh_glob, opts.bare_glob_qual)
+            .map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
@@ -121,14 +147,15 @@ where
     };
     let compiled_excludes: Vec<Pattern> = exclude_pats
         .iter()
-        .map(|exc| compile_pattern_bytes(exc, pat_opts))
+        .map(|exc| compile_pattern_bytes(exc, pat_opts).with_multibyte(opts.multibyte))
         .collect();
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts);
+    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
     let ctx = WalkCtx {
         trailing_slash,
+        mark_dirs: opts.mark_dirs,
         qual,
     };
 
@@ -205,7 +232,8 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob).map_err(qual_err_to_sys)?;
+        strip_inline_qualifiers(pattern, opts.ksh_glob, opts.bare_glob_qual)
+            .map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
     if core_pattern.is_empty() {
@@ -225,14 +253,15 @@ where
     };
     let compiled_excludes: Vec<Pattern> = exclude_pats
         .iter()
-        .map(|exc| compile_pattern_bytes(exc, pat_opts))
+        .map(|exc| compile_pattern_bytes(exc, pat_opts).with_multibyte(opts.multibyte))
         .collect();
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts);
+    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
     let ctx = WalkCtx {
         trailing_slash,
+        mark_dirs: opts.mark_dirs,
         qual,
     };
 
@@ -392,7 +421,12 @@ fn finish_empty(nullglob: bool) -> Result<Vec<SmallBytes>, SysError> {
     }
 }
 
-fn split_path_segments(core: &[u8], globstar: bool, pat_opts: PatternOpts) -> Vec<PathSeg> {
+fn split_path_segments(
+    core: &[u8],
+    globstar: bool,
+    pat_opts: PatternOpts,
+    multibyte: bool,
+) -> Vec<PathSeg> {
     let mut segs: Vec<PathSeg> = Vec::new();
     for raw in core.split(|&b| b == b'/') {
         if raw.is_empty() {
@@ -417,7 +451,7 @@ fn split_path_segments(core: &[u8], globstar: bool, pat_opts: PatternOpts) -> Ve
             }
             continue;
         }
-        let compiled = compile_pattern_bytes(raw, pat_opts);
+        let compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
         if !pat_opts.nocase
             && let Pattern::Literal(lit) = compiled
         {
@@ -627,8 +661,11 @@ fn try_emit_candidate(
     ctx: &WalkCtx,
     out: &mut Vec<SmallBytes>,
 ) {
-    let needs_stat =
-        ctx.trailing_slash || ctx.qual.needs_stat() || origin == CandidateOrigin::DirectPath;
+    let mut append_slash = ctx.trailing_slash;
+    let needs_stat = ctx.trailing_slash
+        || ctx.mark_dirs
+        || ctx.qual.needs_stat()
+        || origin == CandidateOrigin::DirectPath;
     if needs_stat {
         let Ok(nfb) = NulFreeBytes::new(path) else {
             return;
@@ -651,9 +688,16 @@ fn try_emit_candidate(
         {
             return;
         }
+        if ctx.mark_dirs
+            && !append_slash
+            && !path.ends_with(b"/")
+            && world.lstat(&nfb).is_ok_and(|m| m.is_dir)
+        {
+            append_slash = true;
+        }
     }
 
-    if ctx.trailing_slash && !path.ends_with(b"/") {
+    if append_slash && !path.ends_with(b"/") {
         let mut with_slash = Vec::with_capacity(path.len() + 1);
         with_slash.extend_from_slice(path);
         with_slash.push(b'/');

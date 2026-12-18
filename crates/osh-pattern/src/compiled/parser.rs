@@ -3,6 +3,7 @@
 use osh_core::SmallBytes;
 use osh_hir::ExtGlobKind;
 
+use super::char_class::{ClassMask, Utf8Lead, build_unicode_class, decode_leading_utf8};
 use super::{
     ByteSet, GlobNode, PatternCompileFlags, PatternEnv, PatternOpts, pattern_disable, wrap_extglob,
 };
@@ -226,11 +227,11 @@ impl PatternParser<'_> {
                 GlobNode::AnyByte
             }
             b'[' if !self.is_disabled(pattern_disable::BRACKET) => {
-                if let Some((set, next_pos)) =
+                if let Some((node, next_pos)) =
                     parse_bracket(self.src, self.pos + 1, self.opts, self.env)
                 {
                     self.pos = next_pos;
-                    GlobNode::CharClass(set)
+                    node
                 } else {
                     self.pos += 1;
                     self.literal_byte(b'[')
@@ -362,12 +363,17 @@ impl PatternParser<'_> {
     }
 }
 
+enum BracketItem {
+    Byte(u8),
+    Unicode(char),
+}
+
 fn parse_bracket(
     src: &[u8],
     start: usize,
     opts: PatternOpts,
     env: PatternEnv<'_>,
-) -> Option<(ByteSet, usize)> {
+) -> Option<(GlobNode, usize)> {
     let mut i = start;
     if i >= src.len() {
         return None;
@@ -377,53 +383,118 @@ fn parse_bracket(
         i += 1;
     }
     let body_start = i;
-    let mut set = ByteSet::empty();
+    let mut byte_set = ByteSet::empty();
+    let mut positive_raw_bytes = ByteSet::empty();
+    let mut unicode_chars: Vec<char> = Vec::new();
+    let mut unicode_ranges: Vec<(char, char)> = Vec::new();
+    let mut named = ClassMask::default();
+    let mut needs_unicode = negated;
 
     while i < src.len() {
         if src[i] == b']' && i > body_start {
             if opts.nocase {
-                set.fold_ascii_case();
+                byte_set.fold_ascii_case();
+                positive_raw_bytes.fold_ascii_case();
             }
             if negated {
-                set.invert();
+                byte_set.invert();
             }
-            return Some((set, i + 1));
+            let node = if needs_unicode {
+                GlobNode::UnicodeClass(Box::new(build_unicode_class(
+                    byte_set,
+                    positive_raw_bytes,
+                    unicode_chars,
+                    unicode_ranges,
+                    named,
+                    env,
+                    opts.nocase,
+                    negated,
+                )))
+            } else {
+                GlobNode::CharClass(byte_set)
+            };
+            return Some((node, i + 1));
         }
 
         if src[i..].starts_with(b"[:")
             && let Some(rel_end) = src[i + 2..].windows(2).position(|w| w == b":]")
         {
             let class_name = &src[i + 2..i + 2 + rel_end];
-            if set.insert_posix_class_with_env(class_name, env) {
+            let known_named = named.insert_name(class_name);
+            let known_byte = byte_set.insert_posix_class_with_env(class_name, env);
+            if known_named || known_byte {
+                needs_unicode = true;
                 i += 2 + rel_end + 2;
                 continue;
             }
         }
 
-        let lo = read_bracket_byte(src, &mut i)?;
+        let lo = read_bracket_item(src, &mut i)?;
         if i + 1 < src.len() && src[i] == b'-' && src[i + 1] != b']' {
             i += 1;
-            let hi = read_bracket_byte(src, &mut i)?;
-            set.insert_range(lo, hi);
+            let hi = read_bracket_item(src, &mut i)?;
+            match (lo, hi) {
+                (BracketItem::Byte(a), BracketItem::Byte(b)) => {
+                    byte_set.insert_range(a, b);
+                    positive_raw_bytes.insert_range(a, b);
+                }
+                (lo_item, hi_item) => {
+                    needs_unicode = true;
+                    let lo_c = bracket_item_to_char(lo_item);
+                    let hi_c = bracket_item_to_char(hi_item);
+                    if lo_c <= hi_c {
+                        unicode_ranges.push((lo_c, hi_c));
+                    }
+                }
+            }
         } else {
-            set.insert(lo);
+            match lo {
+                BracketItem::Byte(b) => {
+                    byte_set.insert(b);
+                    positive_raw_bytes.insert(b);
+                }
+                BracketItem::Unicode(ch) => {
+                    needs_unicode = true;
+                    unicode_chars.push(ch);
+                    let mut enc = [0u8; 4];
+                    for &b in ch.encode_utf8(&mut enc).as_bytes() {
+                        byte_set.insert(b);
+                    }
+                }
+            }
         }
     }
     None
 }
 
-fn read_bracket_byte(src: &[u8], idx: &mut usize) -> Option<u8> {
+fn bracket_item_to_char(item: BracketItem) -> char {
+    match item {
+        BracketItem::Byte(b) => b as char,
+        BracketItem::Unicode(c) => c,
+    }
+}
+
+fn read_bracket_item(src: &[u8], idx: &mut usize) -> Option<BracketItem> {
     if *idx >= src.len() {
         return None;
     }
-    let b = src[*idx];
-    *idx += 1;
-    if b == b'\\' && *idx < src.len() {
-        let escaped = src[*idx];
+    if src[*idx] == b'\\' && *idx + 1 < src.len() {
         *idx += 1;
-        Some(escaped)
-    } else {
-        Some(b)
+    }
+    let b = src[*idx];
+    if b < 0x80 {
+        *idx += 1;
+        return Some(BracketItem::Byte(b));
+    }
+    match decode_leading_utf8(&src[*idx..]) {
+        Utf8Lead::Valid(ch, len) => {
+            *idx += len;
+            Some(BracketItem::Unicode(ch))
+        }
+        Utf8Lead::Incomplete | Utf8Lead::Invalid => {
+            *idx += 1;
+            Some(BracketItem::Byte(b))
+        }
     }
 }
 

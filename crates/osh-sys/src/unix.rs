@@ -560,6 +560,14 @@ impl OsWorld for UnixWorld {
             }
         }
     }
+
+    fn open_pty(&mut self, echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysError> {
+        tty::open_pty(echo, nonblocking)
+    }
+
+    fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
+        tty::setup_pty_child(slave_fd)
+    }
 }
 
 struct DirGuard(NonNull<libc::DIR>);

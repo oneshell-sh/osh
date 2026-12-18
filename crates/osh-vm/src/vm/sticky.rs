@@ -285,7 +285,13 @@ pub(crate) fn apply_sticky_profile(state: &mut ShellState, sticky: &StickyEmulat
             ] {
                 let _ = state.set_zsh_option(opt, true);
             }
-            for opt in ["cshjunkiequotes", "cshjunkieloops", "cshnullglob"] {
+            for opt in [
+                "cshjunkiequotes",
+                "cshjunkieloops",
+                "cshnullglob",
+                "badpattern",
+                "bareglobqual",
+            ] {
                 let _ = state.set_zsh_option(opt, false);
             }
         }
@@ -322,6 +328,8 @@ pub(crate) fn apply_sticky_profile(state: &mut ShellState, sticky: &StickyEmulat
             ] {
                 let _ = state.set_zsh_option(opt, false);
             }
+            let _ = state.set_zsh_option("badpattern", true);
+            let _ = state.set_zsh_option("bareglobqual", true);
         }
     }
     for (opt, on) in &sticky.option_overrides {

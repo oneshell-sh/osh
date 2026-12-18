@@ -206,6 +206,9 @@ impl HirUnit {
 pub enum Stmt {
     Empty,
     Simple(SimpleCmd),
+    /// Declaration builtin (`declare`/`typeset`/`local`/`export`/`readonly`) with one or more
+    /// compound array assignments, executed as a single logical builtin operation.
+    DeclCmd(Box<DeclCmd>),
     Pipeline {
         stages: SmallVec<[StmtId; 4]>,
         pipe_stderr: SmallVec<[bool; 4]>,
@@ -276,6 +279,26 @@ pub enum Stmt {
 pub struct SimpleCmd {
     pub assigns: SmallVec<[Assignment; 2]>,
     pub args: SmallVec<[WordId; 4]>,
+    pub redirs: SmallVec<[RedirId; 2]>,
+}
+
+/// Source-ordered operand inside a [`DeclCmd`].
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum DeclOperand {
+    /// Non-array word operand expanded via normal word expansion.
+    Word(WordId),
+    /// Compound array assignment (`arr=(...)` / `map=([k]=v)` / `arr+=(...)`).
+    Array(Assignment),
+}
+
+/// Declaration builtin containing compound array operands executed as one atomic command.
+#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct DeclCmd {
+    pub assigns: SmallVec<[Assignment; 2]>,
+    pub header: SmallVec<[WordId; 4]>,
+    pub operands: SmallVec<[DeclOperand; 4]>,
     pub redirs: SmallVec<[RedirId; 2]>,
 }
 

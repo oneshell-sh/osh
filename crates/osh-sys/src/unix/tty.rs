@@ -159,3 +159,129 @@ fn tcsetattr_retry(fd: Fd, termios: &libc::termios) -> Result<(), SysError> {
 pub(super) fn time_to_i64(val: libc::time_t) -> i64 {
     val as i64
 }
+
+struct OwnedRawFd(libc::c_int);
+
+impl OwnedRawFd {
+    fn into_raw(self) -> libc::c_int {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: `self.0` is an owned open descriptor not transferred elsewhere.
+            let _ = unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+pub(super) fn open_pty(echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysError> {
+    let mut flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    if nonblocking {
+        flags |= libc::O_NONBLOCK;
+    }
+    // SAFETY: `posix_openpt` takes only an integer flag mask.
+    let master_raw = unsafe { libc::posix_openpt(flags) };
+    if master_raw < 0 {
+        return Err(SysError::last_os_error("posix_openpt"));
+    }
+    let master_guard = OwnedRawFd(master_raw);
+
+    // SAFETY: `master_raw` is a valid open PTY master descriptor.
+    if unsafe { libc::grantpt(master_raw) } != 0 {
+        return Err(SysError::last_os_error("grantpt"));
+    }
+    // SAFETY: `master_raw` is a valid open PTY master descriptor.
+    if unsafe { libc::unlockpt(master_raw) } != 0 {
+        return Err(SysError::last_os_error("unlockpt"));
+    }
+
+    let slave_path = pts_slave_path(master_raw)?;
+    // SAFETY: `slave_path` is a NUL-terminated buffer returned by `ptsname_r`/`ptsname`.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_path.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(SysError::last_os_error("open(pts)"));
+    }
+    let slave_guard = OwnedRawFd(slave_raw);
+
+    let mut tio = MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `slave_raw` is an open PTY slave descriptor and `tio` is writable.
+    if unsafe { libc::tcgetattr(slave_raw, tio.as_mut_ptr()) } == 0 {
+        // SAFETY: `tcgetattr` succeeded, initializing `tio`.
+        let mut tio = unsafe { tio.assume_init() };
+        if echo {
+            tio.c_lflag |= libc::ECHO;
+        } else {
+            tio.c_lflag &= !libc::ECHO;
+        }
+        let slave_fd = Fd::new(slave_raw).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
+        tcsetattr_retry(slave_fd, &tio)?;
+    }
+
+    let master_fd =
+        Fd::new(master_guard.into_raw()).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
+    let slave_fd =
+        Fd::new(slave_guard.into_raw()).map_err(|_| SysError::new(libc::EBADF, "openpty"))?;
+    Ok((master_fd, slave_fd))
+}
+
+fn pts_slave_path(master_raw: libc::c_int) -> Result<Vec<u8>, SysError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = vec![0u8; TTYNAME_INIT_CAP];
+        // SAFETY: `master_raw` is an open PTY master and `buf` is writable of length `buf.len()`.
+        let rc = unsafe {
+            libc::ptsname_r(
+                master_raw,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(SysError::new(rc, "ptsname_r"));
+        }
+        Ok(buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `master_raw` is an open PTY master; `osh` is single-threaded.
+        let ptr = unsafe { libc::ptsname(master_raw) };
+        if ptr.is_null() {
+            return Err(SysError::last_os_error("ptsname"));
+        }
+        // SAFETY: `ptsname` returned a valid NUL-terminated C string.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(ptr) };
+        Ok(cstr.to_bytes_with_nul().to_vec())
+    }
+}
+
+pub(super) fn setup_pty_child(slave_fd: Fd) -> Result<(), SysError> {
+    // SAFETY: `setsid` is always safe in a newly forked child process.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(SysError::last_os_error("setsid"));
+    }
+    // SAFETY: `slave_fd` is an open PTY slave; `TIOCSCTTY` takes integer arg `0`.
+    let _ = unsafe { libc::ioctl(slave_fd.as_raw(), libc::TIOCSCTTY, 0 as libc::c_int) };
+    for target in 0..=2 {
+        if slave_fd.as_raw() != target {
+            // SAFETY: `dup2` operates only on integer file descriptor numbers.
+            if unsafe { libc::dup2(slave_fd.as_raw(), target) } < 0 {
+                return Err(SysError::last_os_error("dup2"));
+            }
+        }
+    }
+    if slave_fd.as_raw() > 2 {
+        // SAFETY: `slave_fd` is now duplicated onto 0..=2 and can be closed.
+        let _ = unsafe { libc::close(slave_fd.as_raw()) };
+    }
+    Ok(())
+}

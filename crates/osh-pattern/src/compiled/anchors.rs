@@ -106,7 +106,7 @@ pub(crate) fn ends_with_bytes(text: &[u8], suffix: &[u8], nocase: bool) -> bool 
 fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
     match node {
         GlobNode::Literal(b) => (b.len(), Some(b.len())),
-        GlobNode::AnyByte => (1, Some(if multibyte { 4 } else { 1 })),
+        GlobNode::AnyByte | GlobNode::UnicodeClass(_) => (1, Some(if multibyte { 4 } else { 1 })),
         GlobNode::CharClass(_) => (1, Some(1)),
         GlobNode::Star | GlobNode::Negate(_) => (0, None),
         GlobNode::StartAnchor | GlobNode::EndAnchor => (0, Some(0)),
@@ -192,6 +192,7 @@ fn leading_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Exclude { include, .. } => leading_literal(include),
         GlobNode::AnyByte
         | GlobNode::CharClass(_)
+        | GlobNode::UnicodeClass(_)
         | GlobNode::Star
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
@@ -252,6 +253,7 @@ fn trailing_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Exclude { include, .. } => trailing_literal(include),
         GlobNode::AnyByte
         | GlobNode::CharClass(_)
+        | GlobNode::UnicodeClass(_)
         | GlobNode::Star
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
@@ -267,7 +269,9 @@ fn possible_first_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             Some(&byte) => Some(ByteSet::singleton(byte, nocase)),
             None => Some(ByteSet::empty()),
         },
-        GlobNode::AnyByte | GlobNode::Star | GlobNode::Negate(_) => None,
+        GlobNode::AnyByte | GlobNode::UnicodeClass(_) | GlobNode::Star | GlobNode::Negate(_) => {
+            None
+        }
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),
@@ -305,7 +309,9 @@ fn possible_last_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             Some(&byte) => Some(ByteSet::singleton(byte, nocase)),
             None => Some(ByteSet::empty()),
         },
-        GlobNode::AnyByte | GlobNode::Star | GlobNode::Negate(_) => None,
+        GlobNode::AnyByte | GlobNode::UnicodeClass(_) | GlobNode::Star | GlobNode::Negate(_) => {
+            None
+        }
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),

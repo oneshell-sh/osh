@@ -430,6 +430,7 @@ dependencies = [
  "osh-state",
  "osh-sys",
  "osh-vm",
+ "regex",
  "rustc-hash",
 ]
 

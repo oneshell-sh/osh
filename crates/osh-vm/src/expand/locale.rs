@@ -87,6 +87,42 @@ pub(crate) fn decode_first_utf8_char(bytes: &[u8]) -> Option<char> {
     None
 }
 
+/// Returns byte offsets of every UTF-8 character boundary in `bytes` (treating invalid bytes
+/// as single-byte characters), always starting with `0` and ending with `bytes.len()`.
+#[must_use]
+pub(crate) fn utf8_char_boundaries(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push(i);
+        let step = if bytes[i] < 0x80 {
+            1
+        } else {
+            decode_first_utf8_char(&bytes[i..]).map_or(1, char::len_utf8)
+        };
+        i += step;
+    }
+    out.push(bytes.len());
+    out
+}
+
+/// Counts UTF-8 characters (with invalid bytes counted as 1 each) in `bytes[..byte_end]`.
+#[must_use]
+pub(crate) fn utf8_char_count(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let step = if bytes[i] < 0x80 {
+            1
+        } else {
+            decode_first_utf8_char(&bytes[i..]).map_or(1, char::len_utf8)
+        };
+        i += step;
+        count += 1;
+    }
+    count
+}
+
 fn lookup_nonempty_locale_var(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name)?;
     let slot = state.scopes.get(sym, state.policy.scope_mode)?;

@@ -43,7 +43,54 @@ pub(super) fn is_zsh_reserved_word(word: &[u8]) -> bool {
     )
 }
 
-pub(super) fn is_assign_prefix(out: &[u8]) -> bool {
+pub(crate) fn decode_utf8_char_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let rest = bytes.get(pos..)?;
+    let ch = match std::str::from_utf8(rest) {
+        Ok(s) => s.chars().next()?,
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&rest[..e.valid_up_to()])
+            .ok()?
+            .chars()
+            .next()?,
+        Err(_) => return None,
+    };
+    Some((ch, ch.len_utf8()))
+}
+
+pub(crate) fn scan_ident_end(bytes: &[u8], start: usize, posix_identifiers: bool) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            let ok = if i == start {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            };
+            if ok {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if posix_identifiers {
+            break;
+        }
+        if let Some((ch, len)) = decode_utf8_char_at(bytes, i)
+            && ch.is_alphanumeric()
+        {
+            i += len;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+pub(crate) fn is_valid_ident_with(bytes: &[u8], posix_identifiers: bool) -> bool {
+    !bytes.is_empty() && scan_ident_end(bytes, 0, posix_identifiers) == bytes.len()
+}
+
+pub(super) fn is_assign_prefix(out: &[u8], posix_identifiers: bool) -> bool {
     let Some(lhs) = out.strip_suffix(b"+=").or_else(|| out.strip_suffix(b"=")) else {
         return false;
     };
@@ -52,7 +99,7 @@ pub(super) fn is_assign_prefix(out: &[u8]) -> bool {
         Some(_) => return false,
         None => lhs,
     };
-    super::is_valid_ident(name)
+    is_valid_ident_with(name, posix_identifiers)
 }
 
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {

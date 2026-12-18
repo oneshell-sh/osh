@@ -271,9 +271,9 @@ pub(super) enum QualParseError {
 /// Returns `true` when `pattern` ends with a valid unescaped Zsh bare glob qualifier list `(...)`
 /// or an explicit `(#q...)` qualifier list (even if malformed, so the qualifier error surfaces).
 #[must_use]
-pub fn has_inline_qualifiers(pattern: &[u8], ksh_glob: bool) -> bool {
+pub fn has_inline_qualifiers(pattern: &[u8], ksh_glob: bool, bare_glob_qual: bool) -> bool {
     matches!(
-        strip_inline_qualifiers(pattern, ksh_glob),
+        strip_inline_qualifiers(pattern, ksh_glob, bare_glob_qual),
         Ok((_, Some(_))) | Err(_)
     )
 }
@@ -283,8 +283,12 @@ pub fn has_inline_qualifiers(pattern: &[u8], ksh_glob: bool) -> bool {
 /// Used before bracket-balance checks so delimiters inside `(#qe[...])` are not misdiagnosed
 /// as unclosed character classes.
 #[must_use]
-pub fn strip_inline_qualifiers_prefix(pattern: &[u8], ksh_glob: bool) -> &[u8] {
-    match strip_inline_qualifiers(pattern, ksh_glob) {
+pub fn strip_inline_qualifiers_prefix(
+    pattern: &[u8],
+    ksh_glob: bool,
+    bare_glob_qual: bool,
+) -> &[u8] {
+    match strip_inline_qualifiers(pattern, ksh_glob, bare_glob_qual) {
         Ok((core, Some(_))) => core,
         Ok((core, None)) => core,
         Err(_) => {
@@ -298,10 +302,12 @@ pub fn strip_inline_qualifiers_prefix(pattern: &[u8], ksh_glob: bool) -> &[u8] {
     }
 }
 
-/// Extracts trailing Zsh bare glob qualifiers `(...)` from `pattern` if valid.
+/// Extracts trailing Zsh bare glob qualifiers `(...)` (when `bare_glob_qual` is enabled)
+/// or explicit `(#q...)` qualifiers from `pattern` if valid.
 pub(super) fn strip_inline_qualifiers(
     pattern: &[u8],
     ksh_glob: bool,
+    bare_glob_qual: bool,
 ) -> Result<(&[u8], Option<ParsedInlineQualifiers>), QualParseError> {
     if !pattern.ends_with(b")") || is_escaped(pattern, pattern.len() - 1) {
         return Ok((pattern, None));
@@ -314,6 +320,9 @@ pub(super) fn strip_inline_qualifiers(
     }
     let inner = &pattern[open_idx + 1..pattern.len() - 1];
     if inner.is_empty() {
+        return Ok((pattern, None));
+    }
+    if !bare_glob_qual && !inner.starts_with(b"#q") {
         return Ok((pattern, None));
     }
     Ok(match parse_qualifier_list(inner)? {
@@ -630,30 +639,30 @@ mod tests {
     #[test]
     fn eval_qualifier_handles_quoted_and_unquoted_delimiters() {
         // Quoted delimiter `\*` terminates on escaped `\*` (Row 8 Col 2 of D02glob #73).
-        let (core, q) = strip_inline_qualifiers(br"[a](#qe\*reply=\( $s \)\*)", false)
+        let (core, q) = strip_inline_qualifiers(br"[a](#qe\*reply=\( $s \)\*)", false, true)
             .expect("valid quoted delim");
         assert_eq!(core, b"[a]");
         assert_eq!(q.expect("quals").eval_cmds, vec![b"reply=( $s )".to_vec()]);
 
         // Unquoted `*` skips escaped `\\\*` (Row 7 Col 3 of D02glob #73).
-        let (core, q) = strip_inline_qualifiers(br"[a](#qe*reply=( \\\* )*)", false)
+        let (core, q) = strip_inline_qualifiers(br"[a](#qe*reply=( \\\* )*)", false, true)
             .expect("valid unquoted delim");
         assert_eq!(core, b"[a]");
         assert_eq!(q.expect("quals").eval_cmds, vec![br"reply=( \* )".to_vec()]);
 
         // Quoted `\*` hitting inner `\*` leaves `' '` as unknown file attribute (Row 7 Col 2).
-        let err = strip_inline_qualifiers(br"[a](#qe\*reply=\( \\\*  \)\*)", false)
+        let err = strip_inline_qualifiers(br"[a](#qe\*reply=\( \\\*  \)\*)", false, true)
             .expect_err("expected unknown attr");
         assert_eq!(err, QualParseError::UnknownAttr(b' '));
 
         // Unquoted `(` hitting inner `)` leaves `)` as unknown file attribute (Row 6 Col 3).
-        let err = strip_inline_qualifiers(br"[a](#qe(reply=( \\\* )))", false)
+        let err = strip_inline_qualifiers(br"[a](#qe(reply=( \\\* )))", false, true)
             .expect_err("expected unknown attr");
         assert_eq!(err, QualParseError::UnknownAttr(b')'));
 
         // Bracket delimiter inside `(#qe[...])` is stripped before bad-pattern bracket check.
         assert_eq!(
-            strip_inline_qualifiers_prefix(br"[a](#qe[reply=\( \\\*  \)])", false),
+            strip_inline_qualifiers_prefix(br"[a](#qe[reply=\( \\\*  \)])", false, true),
             b"[a]"
         );
     }

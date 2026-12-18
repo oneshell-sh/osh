@@ -486,11 +486,21 @@ fn resolve_prompt_n(state: &ShellState) -> SmallBytes {
     {
         return name.clone();
     }
-    if !state.arg0.is_empty() {
-        return state.arg0.clone();
-    }
-    if let Some(ref src) = state.current_source_file {
+    if let Some(ref src) = state.current_source_file
+        && !src.is_empty()
+    {
         return src.clone();
+    }
+    if !state.arg0.is_empty() {
+        let bytes = state.arg0.as_bytes();
+        let base = bytes
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(bytes, |p| &bytes[p + 1..]);
+        if !base.is_empty() {
+            return SmallBytes::from_slice(base);
+        }
+        return state.arg0.clone();
     }
     SmallBytes::from("osh")
 }

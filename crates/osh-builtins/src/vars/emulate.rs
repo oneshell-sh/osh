@@ -62,7 +62,10 @@ fn current_emulation_mode(state: &ShellState) -> EmulMode {
     if state.get_zsh_option("cshjunkiequotes") == Some(true) {
         return EmulMode::Csh;
     }
-    if state.policy.dialect == DialectId::Posix {
+    if state.policy.dialect == DialectId::Posix
+        || (state.policy.word_split_default
+            && state.get_zsh_option("shoptionletters") == Some(true))
+    {
         if state.syntax.ksh_glob {
             return EmulMode::Ksh;
         }
@@ -148,7 +151,8 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
 
     if let Some(code) = eval_code {
         let target = parsed_mode.unwrap_or_else(|| current_emulation_mode(state));
-        let sticky = build_sticky_profile(target, reset_all, &extra_opts);
+        let host_dialect = state.policy.dialect;
+        let sticky = build_sticky_profile(target, host_dialect, reset_all, &extra_opts);
         let before_ids: FxHashMap<Symbol, u64> = state
             .functions
             .iter()
@@ -162,7 +166,7 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
         let saved_no_exec = state.no_exec;
         let saved_sticky = state.active_sticky.replace(Box::new(sticky.clone()));
         apply_emulation(state, target, false, reset_all, &extra_opts);
-        let res = host.eval_bytes(state, world, target.dialect(), code.as_bytes());
+        let res = host.eval_bytes(state, world, host_dialect, code.as_bytes());
         state.active_sticky = saved_sticky;
         state.policy = saved_policy;
         state.syntax = saved_syntax;
@@ -220,18 +224,26 @@ fn apply_emulation(
     reset_all: bool,
     extra_opts: &[(SmallBytes, bool)],
 ) {
-    let dialect = mode.dialect();
-    let mut policy = SemanticsPolicy::for_dialect(dialect);
+    let host_dialect = state.policy.dialect;
+    let profile_dialect = mode.dialect();
+    let mut policy = SemanticsPolicy::for_dialect(profile_dialect);
+    policy.dialect = host_dialect;
     if mode == EmulMode::Ksh {
         policy.array_base = ArrayBase::ZeroBased;
+    }
+    if mode == EmulMode::Csh {
+        policy.glob_on_expansion = true;
+        policy.multios = false;
     }
     if local_mode {
         policy.local_options = true;
         policy.local_traps = true;
     }
-    let mut syntax = SyntaxOptions::for_dialect(dialect, state.interactive);
+    let mut syntax = SyntaxOptions::for_dialect(profile_dialect, state.interactive);
+    syntax.dialect = host_dialect;
     if mode == EmulMode::Ksh {
         syntax.ksh_glob = true;
+        syntax.ignore_braces = false;
     }
     state.policy = Arc::new(policy);
     state.syntax = syntax;
@@ -242,9 +254,9 @@ fn apply_emulation(
     }
     match mode {
         EmulMode::Sh | EmulMode::Ksh => {
-            if mode == EmulMode::Sh {
-                let _ = state.set_zsh_option("ksharrays", true);
-            }
+            let _ = state.set_zsh_option("ksharrays", true);
+            let _ = state.set_zsh_option("shfileexpansion", true);
+            let _ = state.set_zsh_option("bsdecho", mode == EmulMode::Sh);
             for opt in [
                 "posixbuiltins",
                 "posixaliases",
@@ -260,7 +272,13 @@ fn apply_emulation(
             if reset_all {
                 let _ = state.set_zsh_option("banghist", false);
             }
-            for opt in ["cshjunkiequotes", "cshjunkieloops", "cshnullglob"] {
+            for opt in [
+                "cshjunkiequotes",
+                "cshjunkieloops",
+                "cshnullglob",
+                "badpattern",
+                "bareglobqual",
+            ] {
                 let _ = state.set_zsh_option(opt, false);
             }
         }
@@ -274,6 +292,8 @@ fn apply_emulation(
                 "posixtraps",
                 "shglob",
                 "shoptionletters",
+                "shfileexpansion",
+                "bsdecho",
             ] {
                 let _ = state.set_zsh_option(opt, false);
             }
@@ -291,12 +311,16 @@ fn apply_emulation(
                 "posixtraps",
                 "shglob",
                 "shoptionletters",
+                "shfileexpansion",
+                "bsdecho",
                 "cshjunkiequotes",
                 "cshjunkieloops",
                 "cshnullglob",
             ] {
                 let _ = state.set_zsh_option(opt, false);
             }
+            let _ = state.set_zsh_option("badpattern", true);
+            let _ = state.set_zsh_option("bareglobqual", true);
         }
     }
     if local_mode {
@@ -310,10 +334,47 @@ fn apply_emulation(
 
 fn build_sticky_profile(
     target: EmulMode,
+    host_dialect: DialectId,
     reset_all: bool,
     extra_opts: &[(SmallBytes, bool)],
 ) -> StickyEmulation {
     let mut map: FxHashMap<&'static str, bool> = FxHashMap::default();
+    match target {
+        EmulMode::Sh | EmulMode::Ksh => {
+            for (k, v) in [
+                ("shwordsplit", true),
+                ("globsubst", true),
+                ("nomatch", false),
+                ("multios", false),
+                ("shnullcmd", true),
+                ("shfileexpansion", true),
+                ("ksharrays", true),
+                ("shortloops", false),
+                ("ignorebraces", target == EmulMode::Sh),
+                ("bsdecho", target == EmulMode::Sh),
+                ("kshglob", target == EmulMode::Ksh),
+            ] {
+                map.insert(k, v);
+            }
+            if reset_all {
+                map.insert("banghist", false);
+            }
+        }
+        EmulMode::Csh => {
+            for (k, v) in [
+                ("globsubst", true),
+                ("multios", false),
+                ("shfileexpansion", false),
+                ("bsdecho", false),
+            ] {
+                map.insert(k, v);
+            }
+        }
+        EmulMode::Zsh => {
+            map.insert("shfileexpansion", false);
+            map.insert("bsdecho", false);
+        }
+    }
     for (opt, on) in extra_opts {
         let name = String::from_utf8_lossy(opt.as_bytes());
         if let Some(resolved) = ShellState::resolve_option(&name) {
@@ -329,7 +390,7 @@ fn build_sticky_profile(
     option_overrides.sort_by(|a, b| a.0.cmp(&b.0));
     StickyEmulation {
         mode: target.to_state_mode(),
-        dialect: target.dialect(),
+        dialect: host_dialect,
         reset_all,
         option_overrides,
     }
@@ -364,6 +425,7 @@ const fn canonical_zsh_option_name(opt: ZshOption) -> &'static str {
         ZshOption::Aliases => "aliases",
         ZshOption::ShGlob => "shglob",
         ZshOption::PosixAliases => "posixaliases",
+        ZshOption::PosixIdentifiers => "posixidentifiers",
         ZshOption::PosixStrings => "posixstrings",
         ZshOption::AliasFuncDef => "aliasfuncdef",
         ZshOption::IgnoreCloseBraces => "ignoreclosebraces",

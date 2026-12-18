@@ -93,6 +93,8 @@ pub enum Op {
     PopLexicalScope,
     /// Executes a `Stmt::Simple` (assignments, builtin, function push, or external spawn).
     ExecSimple(StmtId),
+    /// Executes a `Stmt::DeclCmd` (declaration builtin with compound array assignments).
+    ExecDecl(StmtId),
     /// Executes a multi-stage or timed `Stmt::Pipeline`.
     ExecPipeline(StmtId),
     /// Records single-stage pipeline status into `state.pipestatus`.
@@ -523,6 +525,9 @@ impl Compiler<'_> {
             }
             Stmt::Simple(_) => {
                 self.emit(Op::ExecSimple(id));
+            }
+            Stmt::DeclCmd(_) => {
+                self.emit(Op::ExecDecl(id));
             }
             Stmt::Pipeline {
                 stages,

@@ -265,7 +265,11 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
 ) -> Result<SmallBytes, VmError> {
     let base = ctx.state.policy.array_base;
     let raw = scalar.as_bytes();
-    let len = raw.len();
+    let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
+    let bounds: Option<Vec<usize>> = utf8.then(|| crate::expand::locale::utf8_char_boundaries(raw));
+    let len = bounds.as_ref().map_or(raw.len(), |b| b.len() - 1);
+    let to_byte =
+        |pos: usize| -> usize { bounds.as_ref().map_or(pos, |b| b[pos.min(b.len() - 1)]) };
 
     if let Some(comma) = find_top_level_comma(key_bytes) {
         let start = coerce_scalar_to_arith(ctx, &key_bytes[..comma], 0)?.to_int();
@@ -276,19 +280,21 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
         if append {
             let end_idx = end.unwrap_or_else(|| default_end_idx(len, base));
             let pos = resolve_slice_end(end_idx, len, base).min(len);
-            return Ok(splice_bytes(raw, pos, pos, rhs.as_bytes()));
+            let bpos = to_byte(pos);
+            return Ok(splice_bytes(raw, bpos, bpos, rhs.as_bytes()));
         }
         let lo = resolve_start_unclamped(start, len, base).min(len);
         let hi = end
             .map_or(len, |e| resolve_slice_end(e, len, base).min(len))
             .max(lo);
-        return Ok(splice_bytes(raw, lo, hi, rhs.as_bytes()));
+        return Ok(splice_bytes(raw, to_byte(lo), to_byte(hi), rhs.as_bytes()));
     }
 
     let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
     if append {
         let pos = resolve_slice_end(idx, len, base).min(len);
-        return Ok(splice_bytes(raw, pos, pos, rhs.as_bytes()));
+        let bpos = to_byte(pos);
+        return Ok(splice_bytes(raw, bpos, bpos, rhs.as_bytes()));
     }
 
     // Non-append single char replacement.
@@ -307,7 +313,12 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     if pos >= len {
         Ok(concat_bytes(raw, rhs.as_bytes()))
     } else {
-        Ok(splice_bytes(raw, pos, pos + 1, rhs.as_bytes()))
+        Ok(splice_bytes(
+            raw,
+            to_byte(pos),
+            to_byte(pos + 1),
+            rhs.as_bytes(),
+        ))
     }
 }
 

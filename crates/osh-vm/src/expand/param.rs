@@ -1,5 +1,6 @@
 //! Parameter expansion engine (`$x`, `${x#pat}`, subscripts, defaults, trim/replace, flags).
 
+pub(crate) mod backref;
 mod fast;
 pub(crate) mod ops;
 pub(crate) mod quote_ops;
@@ -55,11 +56,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         match param.split_override {
             Some(v) => v,
-            None => {
-                !in_double_quotes
-                    && (ctx.state.policy.word_split_default
-                        || ops::has_raw_flag(&param.zsh_flags, b"e"))
-            }
+            None => !in_double_quotes && ctx.state.policy.word_split_default,
         }
     };
     let glob_eligible = match param.glob_override {
@@ -648,6 +645,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }));
             }
             let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
+            let indexing = active_str_indexing(ctx);
             let pat = compile_pattern_bytes(
                 pat_bytes.as_bytes(),
                 PatternOpts {
@@ -656,10 +654,10 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     nocase: ctx.state.policy.glob_nocase,
                 },
             )
-            .with_multibyte(active_str_indexing(ctx).is_utf8());
+            .with_multibyte(indexing.is_utf8());
             if special_trim {
                 return Ok(ops::apply_substring_trim_op(
-                    val, &pat, *side, *longest, zsh_flags,
+                    val, &pat, *side, *longest, zsh_flags, indexing,
                 ));
             }
             Ok(val.map_strings(|s| {

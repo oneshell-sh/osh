@@ -158,10 +158,19 @@ pub(super) fn split_field_by_ifs(
     }
 }
 
+/// Tracks cross-word match state for Zsh `CSH_NULL_GLOB` across a command's argument list.
+#[derive(Copy, Clone, Default, Debug)]
+pub(super) struct CshNullGlobTracker {
+    pub(super) active: bool,
+    pub(super) any_glob: bool,
+    pub(super) any_match: bool,
+}
+
 pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     field: &[Segment],
     qualifiers: &[ZshGlobQualifier],
+    mut csh_tracker: Option<&mut CshNullGlobTracker>,
     out: &mut Vec<SmallBytes>,
 ) -> Result<(), VmError> {
     // Under GLOB_SUBST (`$~a`), a leading unquoted `~`, `~+`, or `~-` undergoes tilde expansion.
@@ -170,6 +179,8 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
+    let bare_qual = ctx.state.policy.dialect == DialectId::Zsh
+        && ctx.state.get_zsh_option("bareglobqual").unwrap_or(true);
     let has_meta = !qualifiers.is_empty()
         || field
             .iter()
@@ -177,6 +188,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let trailing_bare_qual = !has_meta
         && ctx.state.policy.dialect == DialectId::Zsh
+        && (bare_qual || ext)
         && field
             .iter()
             .rev()
@@ -205,7 +217,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     if bad_pat_opt {
-        let core_pat = strip_inline_qualifiers_prefix(&pat_buf, ksh);
+        let core_pat = strip_inline_qualifiers_prefix(&pat_buf, ksh, bare_qual);
         if has_unclosed_bracket(core_pat) {
             let lit = concat_segments_literal(field);
             return Err(VmError::Runtime(format!(
@@ -215,7 +227,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    if !has_meta && (!trailing_bare_qual || !has_inline_qualifiers(&pat_buf, ksh)) {
+    if !has_meta && (!trailing_bare_qual || !has_inline_qualifiers(&pat_buf, ksh, bare_qual)) {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -238,7 +250,16 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
         qualifiers: effective_quals,
         collate_locale: crate::expand::locale::effective_lc_collate(ctx.state),
+        multibyte: crate::expand::locale::active_str_indexing(ctx).is_utf8(),
+        bare_glob_qual: bare_qual,
+        mark_dirs: ctx.state.get_zsh_option("markdirs").unwrap_or(false),
     };
+
+    if let Some(tr) = csh_tracker.as_deref_mut()
+        && tr.active
+    {
+        tr.any_glob = true;
+    }
 
     let state = &mut *ctx.state;
     let host = &mut *ctx.host;
@@ -278,20 +299,33 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match res {
         Ok(matches) => {
+            if let Some(tr) = csh_tracker
+                && tr.active
+                && !matches.is_empty()
+            {
+                tr.any_match = true;
+            }
             out.extend(matches);
             Ok(())
         }
-        Err(err) if err.context() == "nomatch" => match ctx.state.policy.glob_nomatch {
-            NoMatchPolicy::KeepLiteral => {
-                out.push(concat_segments_literal(field));
-                Ok(())
+        Err(err) if err.context() == "nomatch" => {
+            if let Some(tr) = csh_tracker
+                && tr.active
+            {
+                return Ok(());
             }
-            NoMatchPolicy::NullGlob => Ok(()),
-            NoMatchPolicy::Error => Err(VmError::Runtime(format!(
-                "no matches found: {}",
-                String::from_utf8_lossy(&pat_buf)
-            ))),
-        },
+            match ctx.state.policy.glob_nomatch {
+                NoMatchPolicy::KeepLiteral => {
+                    out.push(concat_segments_literal(field));
+                    Ok(())
+                }
+                NoMatchPolicy::NullGlob => Ok(()),
+                NoMatchPolicy::Error => Err(VmError::Runtime(format!(
+                    "no matches found: {}",
+                    String::from_utf8_lossy(&pat_buf)
+                ))),
+            }
+        }
         Err(err) if err.context() == "bad_qual_attr" => {
             let ch = u8::try_from(err.errno()).unwrap_or(b'?') as char;
             Err(VmError::Runtime(format!("unknown file attribute: {ch}")))
@@ -450,7 +484,7 @@ pub(super) fn has_glob_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -
         if b == b'[' && has_closing_bracket(bytes, i + 1) {
             return true;
         }
-        if extended_glob && matches!(b, b'^' | b'~' | b'#') {
+        if extended_glob && matches!(b, b'^' | b'#') {
             return true;
         }
         if ksh_glob && matches!(b, b'@' | b'+' | b'!') && bytes.get(i + 1) == Some(&b'(') {

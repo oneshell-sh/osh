@@ -1,9 +1,11 @@
 //! Compiled pattern representation with zero-allocation fast paths and Zsh/Ksh glob compiler.
 
 mod anchors;
+pub(crate) mod char_class;
 mod parser;
 
 pub(crate) use anchors::{PatternAnchors, ends_with_bytes, starts_with_bytes};
+pub(crate) use char_class::UnicodeCharClass;
 
 use osh_core::SmallBytes;
 use osh_hir::{CharClassItem, ExtGlobKind, GlobPart, HirUnit, WordExpr, WordId, WordPart};
@@ -76,6 +78,7 @@ pub struct PatternCompileFlags {
 pub struct PatternEnv<'a> {
     pub ifs: &'a [u8],
     pub wordchars: &'a [u8],
+    pub posix_identifiers: bool,
 }
 
 impl Default for PatternEnv<'static> {
@@ -83,6 +86,7 @@ impl Default for PatternEnv<'static> {
         Self {
             ifs: b" \t\n\0",
             wordchars: b"*?_-.[]~=/&;!#$%^(){}<>",
+            posix_identifiers: false,
         }
     }
 }
@@ -119,6 +123,11 @@ impl ByteSet {
         for i in 0..4 {
             self.0[i] |= other.0[i];
         }
+    }
+
+    #[inline]
+    pub(crate) const fn is_ascii_only(&self) -> bool {
+        self.0[2] == 0 && self.0[3] == 0
     }
 
     #[inline]
@@ -243,6 +252,7 @@ pub(crate) enum GlobNode {
     Literal(SmallBytes),
     AnyByte,
     CharClass(ByteSet),
+    UnicodeClass(Box<UnicodeCharClass>),
     Star,
     Alt(Vec<GlobNode>),
     Repeat {
@@ -289,6 +299,16 @@ impl GlobProgram {
     pub(crate) fn set_multibyte(&mut self, multibyte: bool) {
         if self.multibyte != multibyte {
             self.multibyte = multibyte;
+            if multibyte
+                && let Some(ref atoms) = self.linear
+                && atoms.iter().any(|a| match a {
+                    LinearAtom::Byte(b) => *b >= 0x80,
+                    LinearAtom::Class(s) => !s.is_ascii_only(),
+                    LinearAtom::AnyByte | LinearAtom::Star => false,
+                })
+            {
+                self.linear = None;
+            }
             *self.anchors = PatternAnchors::from_node(&self.root, self.nocase, multibyte);
         }
     }
@@ -323,8 +343,30 @@ impl Pattern {
     /// Enables or disables UTF-8 multibyte semantics for `?` matching and split boundaries.
     #[must_use]
     pub fn with_multibyte(self, multibyte: bool) -> Self {
+        if !multibyte {
+            return self;
+        }
         match self {
-            Self::Glob(mut prog) if multibyte => {
+            Self::Glob(mut prog) => {
+                prog.set_multibyte(true);
+                Self::Glob(prog)
+            }
+            Self::PrefixWildcard { suffix } if !suffix.as_bytes().is_ascii() => {
+                let root = GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(suffix)]);
+                let mut prog = GlobProgram::from_node(root, false);
+                prog.set_multibyte(true);
+                Self::Glob(prog)
+            }
+            Self::SuffixWildcard { prefix } if !prefix.as_bytes().is_ascii() => {
+                let root = GlobNode::Seq(vec![GlobNode::Literal(prefix), GlobNode::Star]);
+                let mut prog = GlobProgram::from_node(root, false);
+                prog.set_multibyte(true);
+                Self::Glob(prog)
+            }
+            Self::Contains(mid) if !mid.as_bytes().is_ascii() => {
+                let root =
+                    GlobNode::Seq(vec![GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]);
+                let mut prog = GlobProgram::from_node(root, false);
                 prog.set_multibyte(true);
                 Self::Glob(prog)
             }
@@ -662,6 +704,7 @@ fn collect_linear(node: &GlobNode, out: &mut Vec<LinearAtom>) -> Option<()> {
             Some(())
         }
         GlobNode::Alt(_)
+        | GlobNode::UnicodeClass(_)
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
         | GlobNode::Exclude { .. }

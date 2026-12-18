@@ -52,8 +52,8 @@ pub use lazy::{LazyHirArchive, encode_hir_unit_aligned};
 pub use print::format_hir;
 pub use stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,
-    CaseTerminator, FlowControl, FuncDefAttrs, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode,
-    Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
+    CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit, ListOp,
+    LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
 };
 pub use verify::{HirVerifyError, verify_hir};
 pub use word::{

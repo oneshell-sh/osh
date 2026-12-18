@@ -6,7 +6,7 @@ use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{get_var_scalar, is_valid_ident, parse_int_arg, write_stderr};
+use crate::util::{get_var_scalar, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
 
 const GETOPTS_OFF_VAR: &str = "__osh_getopts_off";
 const END_OF_WORD_OFF: usize = usize::MAX;
@@ -85,7 +85,9 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    if arg_b.len() < 2 || arg_b[0] != b'-' {
+    let allow_plus = state.policy.dialect == DialectId::Zsh;
+    let is_opt_word = arg_b.len() >= 2 && (arg_b[0] == b'-' || (allow_plus && arg_b[0] == b'+'));
+    if !is_opt_word {
         set_optind(state, optind_sym, optind as i64)?;
         set_getopts_offset(state, optind, 0);
         state.scopes.set_var(
@@ -98,8 +100,10 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
+    let prefix = arg_b[0];
     let pos = if char_off == 0 { 1 } else { char_off };
     let opt_char = arg_b[pos];
+    let opt_val_bytes = format_opt_token(prefix, opt_char);
     let spec_pos = spec_bytes.iter().position(|&b| b == opt_char && b != b':');
 
     let Some(sp) = spec_pos else {
@@ -113,16 +117,16 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         if silent {
             state.scopes.set_var(
                 optarg_sym,
-                Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+                Value::Scalar(opt_val_bytes),
                 AssignScope::Default,
                 &policy,
             )?;
         } else {
             let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
-            write_stderr(
+            write_getopts_stderr(
+                state,
                 world,
-                "getopts",
-                &format!("bad option: -{}", opt_char as char),
+                &format!("bad option: {}{}", prefix as char, opt_char as char),
             );
         }
         return Ok(ExitStatus::SUCCESS);
@@ -133,7 +137,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
         state.scopes.set_var(
             var_sym,
-            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            Value::Scalar(opt_val_bytes),
             AssignScope::Default,
             &policy,
         )?;
@@ -148,7 +152,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         set_getopts_offset(state, next_ind, 0);
         state.scopes.set_var(
             var_sym,
-            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            Value::Scalar(opt_val_bytes),
             AssignScope::Default,
             &policy,
         )?;
@@ -167,7 +171,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         set_getopts_offset(state, next_ind, 0);
         state.scopes.set_var(
             var_sym,
-            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            Value::Scalar(opt_val_bytes),
             AssignScope::Default,
             &policy,
         )?;
@@ -197,7 +201,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         )?;
         state.scopes.set_var(
             optarg_sym,
-            Value::Scalar(SmallBytes::from_slice(&[opt_char])),
+            Value::Scalar(opt_val_bytes),
             AssignScope::Default,
             &policy,
         )?;
@@ -209,13 +213,49 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
             &policy,
         )?;
         let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
-        write_stderr(
+        write_getopts_stderr(
+            state,
             world,
-            "getopts",
-            &format!("argument expected after -{} option", opt_char as char),
+            &format!(
+                "argument expected after {}{} option",
+                prefix as char, opt_char as char
+            ),
         );
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+fn format_opt_token(prefix: u8, opt_char: u8) -> SmallBytes {
+    if prefix == b'+' {
+        SmallBytes::from_slice(&[b'+', opt_char])
+    } else {
+        SmallBytes::from_slice(&[opt_char])
+    }
+}
+
+fn write_getopts_stderr<W: OsWorld>(state: &ShellState, world: &mut W, msg: &str) {
+    if state.policy.dialect == DialectId::Zsh {
+        let func_name = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+            ScopeKind::Function { name, .. } => state.interner.try_resolve(name),
+            _ => None,
+        });
+        let caller =
+            func_name.or_else(|| (!state.arg0.is_empty()).then_some(state.arg0.as_bytes()));
+        if let Some(name) = caller {
+            let mut buf = Vec::with_capacity(name.len() + msg.len() + 16);
+            buf.extend_from_slice(name);
+            if state.current_lineno > 0 {
+                buf.push(b':');
+                buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
+            }
+            buf.extend_from_slice(b": ");
+            buf.extend_from_slice(msg.as_bytes());
+            buf.push(b'\n');
+            let _ = write_all_fd(world, osh_core::Fd::STDERR, &buf);
+            return;
+        }
+    }
+    write_stderr(world, "getopts", msg);
 }
 
 fn read_getopts_offset(state: &ShellState, current_optind: usize) -> usize {

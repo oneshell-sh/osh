@@ -162,21 +162,51 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // Inspect existing slot metadata without cloning `VarSlot` or its container `Value`.
-    let (private_non_array, existing_is_assoc, existing_is_int, existing_is_float) = {
+    let (
+        private_non_array,
+        hidden_enclosing_private,
+        existing_is_assoc,
+        existing_is_int,
+        existing_is_float,
+    ) = {
         let existing = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
         match existing {
             Some(slot) => (
                 slot.flags.contains(VarFlags::PRIVATE)
                     && !slot.value.as_ref().is_some_and(Value::is_array),
-                matches!(slot.value, Some(Value::AssocArray(_))),
+                false,
+                matches!(slot.value, Some(Value::AssocArray(_)))
+                    || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC)),
                 slot.flags.contains(VarFlags::INTEGER),
                 slot.flags.contains(VarFlags::FLOAT),
             ),
-            None => (false, false, false, false),
+            None => {
+                let hidden_priv =
+                    scope == AssignScope::Default && ctx.state.scopes.has_private_vars && {
+                        let active = ctx.state.scopes.active_local_frame_idx();
+                        ctx.state.scopes.frames[..active].iter().any(|frame| {
+                            frame.find_slot(sym).is_some_and(|si| {
+                                matches!(
+                                    &frame.slots[si],
+                                    osh_state::ScopeCell::Slot(s)
+                                        if s.flags.contains(VarFlags::PRIVATE)
+                                )
+                            })
+                        })
+                    };
+                (false, hidden_priv, false, false, false)
+            }
         }
     };
     let is_array_rhs = matches!(assign.rhs, AssignRhs::Array(_));
-    // Zsh `zsh/param/private`: a private scalar cannot be converted to an array by assignment.
+    // Zsh `zsh/param/private`: a hidden enclosing private variable blocks global creation via
+    // unqualified assignment from a nested scope, and a private scalar cannot become an array.
+    if hidden_enclosing_private {
+        let var_name = resolve_var_name_lossy(ctx, sym);
+        return Err(VmError::Runtime(format!(
+            "{var_name}: can't change parameter attribute"
+        )));
+    }
     if is_array_rhs && private_non_array {
         let var_name = resolve_var_name_lossy(ctx, sym);
         return Err(VmError::Runtime(format!(

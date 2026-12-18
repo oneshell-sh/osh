@@ -148,6 +148,16 @@ impl Printer<'_> {
                     p.form("args", |p| p.list(&cmd.args, |p, &w| p.word(w)));
                 }
             }),
+            Stmt::DeclCmd(cmd) => self.redir_form("decl", &cmd.redirs, |p| {
+                if !cmd.assigns.is_empty() {
+                    p.out.push(' ');
+                    p.form("assigns", |p| p.list(&cmd.assigns, Self::assign));
+                }
+                if !cmd.header.is_empty() {
+                    p.out.push(' ');
+                    p.form("header", |p| p.list(&cmd.header, |p, &w| p.word(w)));
+                }
+            }),
             Stmt::Pipeline {
                 stages,
                 pipe_stderr,

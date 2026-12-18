@@ -309,18 +309,48 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
         ksh_glob: state.syntax.ksh_glob,
         nocase: state.policy.glob_nocase,
     };
-    let visible = collect_visible_slots(state);
     let mut matched: Vec<(Symbol, Option<Value>, VarFlags)> = Vec::new();
-    for pat_arg in pats {
-        let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
-        for (&sym, slot_opt) in &visible {
-            let Some(slot) = slot_opt else { continue };
-            let Some(name) = state.interner.try_resolve(sym) else {
-                continue;
-            };
-            if pat.is_match(name) && !matched.iter().any(|(s, _, _)| *s == sym) {
-                matched.push((sym, slot.value.clone(), slot.flags));
+    let mut lazy_special_matches: Vec<(&'static [u8], VarFlags)> = Vec::new();
+    {
+        let visible = collect_visible_slots(state);
+        for pat_arg in pats {
+            let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
+            for (&sym, slot_opt) in &visible {
+                let Some(slot) = slot_opt else { continue };
+                let Some(name) = state.interner.try_resolve(sym) else {
+                    continue;
+                };
+                if pat.is_match(name) && !matched.iter().any(|(s, _, _)| *s == sym) {
+                    matched.push((sym, slot.value.clone(), slot.flags));
+                }
             }
+            for &(name, flags) in &[
+                (
+                    b"zsh_eval_context".as_slice(),
+                    VarFlags::ARRAY | VarFlags::READONLY | VarFlags::SPECIAL,
+                ),
+                (
+                    b"ZSH_EVAL_CONTEXT".as_slice(),
+                    VarFlags::READONLY | VarFlags::SPECIAL,
+                ),
+            ] {
+                let already_visible = state
+                    .interner
+                    .lookup(name)
+                    .is_some_and(|sym| visible.contains_key(&sym));
+                if !already_visible
+                    && pat.is_match(name)
+                    && !lazy_special_matches.iter().any(|&(n, _)| n == name)
+                {
+                    lazy_special_matches.push((name, flags));
+                }
+            }
+        }
+    }
+    for (name, flags) in lazy_special_matches {
+        let sym = state.intern(name);
+        if !matched.iter().any(|(s, _, _)| *s == sym) {
+            matched.push((sym, None, flags));
         }
     }
     let mut status = ExitStatus::SUCCESS;
@@ -348,7 +378,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                     new_flags |= VarFlags::READONLY;
                 }
                 if opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
-                    new_flags.remove(VarFlags::SPECIAL);
+                    new_flags.remove(VarFlags::SPECIAL | VarFlags::ARRAY | VarFlags::ASSOC);
                 }
                 let val_to_set = if opts.add_flags.contains(VarFlags::HIDE_SPECIAL) {
                     Some(Value::Scalar(SmallBytes::empty()))

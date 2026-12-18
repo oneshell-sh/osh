@@ -331,15 +331,13 @@ fn parse_param_target(
         let empty = ctx.interner.intern(b"");
         return Ok((ParamTarget::Named(empty), None));
     }
-    let b = body[*pos];
-    if b.is_ascii_alphabetic() || b == b'_' {
-        let start = *pos;
-        while *pos < body.len() && (body[*pos].is_ascii_alphanumeric() || body[*pos] == b'_') {
-            *pos += 1;
-        }
-        let sym = ctx.interner.intern(&body[start..*pos]);
+    let end_id = crate::lexer::scan_ident_end(body, *pos, ctx.view.options.posix_identifiers);
+    if end_id > *pos {
+        let sym = ctx.interner.intern(&body[*pos..end_id]);
+        *pos = end_id;
         return Ok((ParamTarget::Named(sym), None));
     }
+    let b = body[*pos];
     if b.is_ascii_digit() {
         let start = *pos;
         while *pos < body.len() && body[*pos].is_ascii_digit() {

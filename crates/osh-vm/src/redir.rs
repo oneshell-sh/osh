@@ -54,6 +54,15 @@ impl SavedFdFrame {
         self.entries.is_empty() && self.proc_subs.is_empty() && self.multio_children.is_empty()
     }
 
+    /// Returns the saved high-FD copy of `target` if `target` was backed up in this frame.
+    #[must_use]
+    pub(crate) fn saved_fd_for(&self, target: Fd) -> Option<Fd> {
+        self.entries
+            .iter()
+            .find(|e| e.target == target)
+            .and_then(|e| e.saved)
+    }
+
     pub(crate) fn extend_proc_subs(&mut self, items: impl IntoIterator<Item = (Fd, Pid)>) {
         self.proc_subs.extend(items);
     }

@@ -7,7 +7,12 @@ use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
 use crate::arith::parse_arith_expr;
 use crate::word::{WordCtx, parse_word_expr, skip_double_quoted, skip_single_quoted};
 
-pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize, is_posix: bool) -> bool {
+pub(crate) fn has_unbraced_zsh_prefixed_param(
+    raw: &[u8],
+    start: usize,
+    is_posix: bool,
+    posix_identifiers: bool,
+) -> bool {
     let mut i = start;
     let mut saw_prefix = false;
     while let Some(&b) = raw.get(i) {
@@ -30,10 +35,11 @@ pub(crate) fn has_unbraced_zsh_prefixed_param(raw: &[u8], start: usize, is_posix
             _ => break,
         }
     }
+    if crate::lexer::scan_ident_end(raw, i, posix_identifiers) > i {
+        return !is_posix || raw[start] != b'#';
+    }
     match raw.get(i).copied() {
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => {
-            !is_posix || raw[start] != b'#'
-        }
+        Some(b) if b.is_ascii_digit() => !is_posix || raw[start] != b'#',
         Some(b'*' | b'@') if saw_prefix && !is_posix => true,
         _ => false,
     }
@@ -113,14 +119,9 @@ pub(crate) fn parse_unbraced_zsh_prefixed_param(
             }
         }
         _ => {
-            let name_start = i;
-            while i < raw.len() && (raw[i].is_ascii_alphanumeric() || raw[i] == b'_') {
-                i += 1;
-            }
-            (
-                ParamTarget::Named(ctx.interner.intern(&raw[name_start..i])),
-                i,
-            )
+            let end_id = crate::lexer::scan_ident_end(raw, i, ctx.view.options.posix_identifiers);
+            let sym = ctx.interner.intern(&raw[i..end_id]);
+            (ParamTarget::Named(sym), end_id)
         }
     };
 

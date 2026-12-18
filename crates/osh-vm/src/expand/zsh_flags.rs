@@ -349,6 +349,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                         consumed,
                         has_sort_dir,
                         has_x_flag,
+                        flag_ctx.in_double_quotes,
                         indexing,
                     )?
                 }
@@ -440,9 +441,25 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     consumed: ConsumedZshFlags,
     has_sort_dir: bool,
     has_x_flag: bool,
+    in_double_quotes: bool,
     indexing: StrIndexing,
 ) -> Result<ParamVal, VmError> {
     match raw {
+        b"__u" => {
+            if !crate::expand::locale::is_utf8_locale_state(ctx.state) {
+                return Err(VmError::Runtime("character not in range".to_owned()));
+            }
+            let s = val.to_scalar(b"");
+            let code = std::str::from_utf8(s.as_bytes())
+                .ok()
+                .and_then(|t| t.parse::<u32>().ok())
+                .and_then(char::from_u32)
+                .ok_or_else(|| VmError::Runtime("character not in range".to_owned()))?;
+            let mut buf = [0u8; 4];
+            Ok(ParamVal::Scalar(SmallBytes::from_slice(
+                code.encode_utf8(&mut buf).as_bytes(),
+            )))
+        }
         b"F" => Ok(ParamVal::Scalar(val.to_scalar(b"\n"))),
         b"%" => Ok(val.map_strings(|s| {
             expand_prompt_with_host(s.as_bytes(), ctx.state, ctx.world, ctx.host)
@@ -452,12 +469,12 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
                 expand_prompt_with_host(s.as_bytes(), ctx.state, ctx.world, ctx.host)
             });
             if ctx.state.prompt_subst {
-                eval_zsh_e_flag(ctx, expanded)
+                eval_zsh_e_flag(ctx, expanded, true)
             } else {
                 Ok(expanded)
             }
         }
-        b"e" => eval_zsh_e_flag(ctx, val),
+        b"e" => eval_zsh_e_flag(ctx, val, in_double_quotes),
         b"b" => Ok(val.map_strings(|s| zsh_quote_pattern(s.as_bytes()))),
         b"q+" => {
             let rc_quotes = ctx.state.syntax.rc_quotes;

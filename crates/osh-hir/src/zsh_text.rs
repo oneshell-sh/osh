@@ -385,6 +385,21 @@ impl<'a> ZshFormatter<'a> {
         match stmt {
             Stmt::Empty => {}
             Stmt::Simple(sc) => self.fmt_simple(sc, *span),
+            Stmt::DeclCmd(dc) => {
+                for a in &dc.assigns {
+                    self.fmt_assign(a);
+                    self.out.push(b' ');
+                }
+                self.fmt_words(&dc.header, b" ", false);
+                for op in &dc.operands {
+                    self.out.push(b' ');
+                    match op {
+                        crate::stmt::DeclOperand::Word(w) => self.fmt_word(*w),
+                        crate::stmt::DeclOperand::Array(a) => self.fmt_assign(a),
+                    }
+                }
+                self.fmt_redirs(&dc.redirs);
+            }
             Stmt::Pipeline {
                 stages,
                 pipe_stderr,

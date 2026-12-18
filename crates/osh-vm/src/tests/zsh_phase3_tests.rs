@@ -222,7 +222,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
     );
     assert_eq!(
         run_echo_words(&mut state, &mut world, punit, vec![w_arg0, w_prompt_n]),
-        "/plugins/myplugin.zsh /plugins/myplugin.zsh"
+        "/plugins/myplugin.zsh myplugin.zsh"
     );
 
     let policy = state.policy.clone();
@@ -567,7 +567,10 @@ fn zsh_mathfunc_direct_and_arith_word_evaluation() {
         eval_math_func(b"rint", &[ArithVal::Float(3.5)]).unwrap(),
         ArithVal::Float(4.0)
     );
-    assert!(eval_math_func(b"sqrt", &[ArithVal::Float(-1.0)]).is_err());
+    assert!(matches!(
+        eval_math_func(b"sqrt", &[ArithVal::Float(-1.0)]),
+        Ok(ArithVal::Float(v)) if v.is_nan()
+    ));
 
     let mut state = ShellState::new(DialectId::Zsh, false);
     let sym_x = state.intern_str("x");

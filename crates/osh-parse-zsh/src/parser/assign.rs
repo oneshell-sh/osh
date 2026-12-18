@@ -6,7 +6,7 @@ use osh_hir::{
 };
 use smallvec::SmallVec;
 
-use crate::lexer::{TokenKind, is_valid_ident};
+use crate::lexer::{TokenKind, is_valid_ident_with};
 use crate::parser::ZshParser;
 use crate::word::{parse_assign_rhs_word, parse_word_no_glob};
 
@@ -89,7 +89,7 @@ impl ZshParser<'_, '_, '_, '_> {
         let Some((lhs, append, rhs_bytes)) = split_assignment(raw.as_bytes()) else {
             return Ok(None);
         };
-        if !is_valid_decl_assign_lhs(lhs) {
+        if !is_valid_decl_assign_lhs(lhs, self.lexer.view().options.posix_identifiers) {
             return Ok(None);
         }
         let lhs_expr = {
@@ -136,8 +136,9 @@ impl ZshParser<'_, '_, '_, '_> {
         lhs: &[u8],
         span: Span,
     ) -> Result<Option<AssignTarget>, Diagnostic> {
+        let posix_id = self.lexer.view().options.posix_identifiers;
         if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-            if !lhs.ends_with(b"]") || !is_valid_ident(&lhs[..lb]) {
+            if !lhs.ends_with(b"]") || !is_valid_ident_with(&lhs[..lb], posix_id) {
                 return Ok(None);
             }
             let var = self.interner.intern(&lhs[..lb]);
@@ -152,7 +153,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 ctx.unit.alloc_word(word, span)
             };
             Ok(Some(AssignTarget::Subscript { var, index }))
-        } else if is_valid_assign_var(lhs) {
+        } else if is_valid_assign_var(lhs, posix_id) {
             Ok(Some(AssignTarget::Var(self.interner.intern(lhs))))
         } else {
             Ok(None)
@@ -432,22 +433,29 @@ pub(crate) fn update_decl_scope(scope: &mut AssignScope, flag_word: &[u8]) {
 }
 
 #[inline]
-fn is_valid_assign_var(bytes: &[u8]) -> bool {
-    is_valid_ident(bytes) || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
+fn is_valid_assign_var(bytes: &[u8], posix_id: bool) -> bool {
+    is_valid_ident_with(bytes, posix_id)
+        || (!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit))
 }
 
-fn is_valid_decl_assign_lhs(lhs: &[u8]) -> bool {
+fn is_valid_decl_assign_lhs(lhs: &[u8], posix_id: bool) -> bool {
     if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-        lhs.ends_with(b"]") && is_valid_ident(&lhs[..lb])
+        lhs.ends_with(b"]") && is_valid_ident_with(&lhs[..lb], posix_id)
     } else {
-        is_valid_assign_var(lhs)
+        is_valid_assign_var(lhs, posix_id)
     }
 }
 
 fn split_assignment(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
     let mut bracket_depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         match b {
+            b'\\' if bracket_depth > 0 => {
+                i += if i + 1 < bytes.len() { 2 } else { 1 };
+                continue;
+            }
             b'\'' | b'"' | b'\\' | b'$' if bracket_depth == 0 => return None,
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
@@ -462,6 +470,7 @@ fn split_assignment(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }

@@ -221,6 +221,19 @@ impl Verifier<'_> {
                 self.words(&cmd.args)?;
                 self.redirs(&cmd.redirs)?;
             }
+            Stmt::DeclCmd(cmd) => {
+                for a in &cmd.assigns {
+                    self.assignment(a)?;
+                }
+                self.words(&cmd.header)?;
+                for op in &cmd.operands {
+                    match op {
+                        crate::stmt::DeclOperand::Word(w) => self.word(*w)?,
+                        crate::stmt::DeclOperand::Array(a) => self.assignment(a)?,
+                    }
+                }
+                self.redirs(&cmd.redirs)?;
+            }
             Stmt::Pipeline {
                 stages,
                 pipe_stderr,

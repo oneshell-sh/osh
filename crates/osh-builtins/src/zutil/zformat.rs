@@ -6,22 +6,22 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
-use crate::util::{is_valid_ident, parse_int_arg, write_stderr};
+use crate::util::{eval_arith_int_arg, is_valid_ident, parse_int_arg, write_stderr};
 
 /// `zformat -f param format spec...` | `zformat -a array sep spec...`
 pub(crate) fn builtin_zformat<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let Some(mode) = args.first().map(SmallBytes::as_bytes) else {
         write_stderr(world, "zformat", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     match mode {
-        b"-f" => zformat_format(&args[1..], false, state, world),
-        b"-F" => zformat_format(&args[1..], true, state, world),
+        b"-f" => zformat_format(&args[1..], false, state, world, host),
+        b"-F" => zformat_format(&args[1..], true, state, world, host),
         b"-a" => zformat_align(&args[1..], state, world),
         other => {
             write_stderr(
@@ -39,6 +39,7 @@ fn zformat_format<W: OsWorld>(
     non_empty_mode: bool,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     if args.len() < 2 {
         write_stderr(world, "zformat", "not enough arguments for -f");
@@ -61,7 +62,7 @@ fn zformat_format<W: OsWorld>(
         .collect();
 
     let mut out = Vec::with_capacity(fmt.len() + 16);
-    if !expand_zformat_slice(fmt, &specs, non_empty_mode, &mut out) {
+    if !expand_zformat_slice(fmt, &specs, non_empty_mode, state, world, host, &mut out)? {
         write_stderr(world, "zformat", "malformed format string");
         return Ok(ExitStatus::FAILURE);
     }
@@ -95,12 +96,15 @@ fn zformat_format<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
-fn expand_zformat_slice(
+fn expand_zformat_slice<W: OsWorld>(
     fmt: &[u8],
     specs: &[(u8, &[u8])],
     non_empty_mode: bool,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
     out: &mut Vec<u8>,
-) -> bool {
+) -> Result<bool, VmError> {
     let mut i = 0usize;
     while i < fmt.len() {
         if fmt[i] != b'%' || i + 1 >= fmt.len() {
@@ -119,7 +123,7 @@ fn expand_zformat_slice(
             i += 1;
             continue;
         }
-        let left_align = if fmt[i] == b'-' {
+        let has_minus = if fmt[i] == b'-' {
             i += 1;
             true
         } else {
@@ -131,7 +135,7 @@ fn expand_zformat_slice(
         }
         if i < fmt.len() && fmt[i] == b'(' {
             let pre_num: Option<(bool, u64)> = if i > width_start {
-                parse_int_arg(&fmt[width_start..i]).map(|v| (left_align, v.unsigned_abs()))
+                parse_int_arg(&fmt[width_start..i]).map(|v| (has_minus, v.unsigned_abs()))
             } else {
                 None
             };
@@ -162,14 +166,14 @@ fn expand_zformat_slice(
                 abs_num as i64
             };
             if i + 1 >= fmt.len() {
-                return false;
+                return Ok(false);
             }
             let cond_char = fmt[i];
             let delim = fmt[i + 1];
             i += 2;
             let Some((true_part, false_part, end_idx)) = split_ternary_branches(fmt, i, delim)
             else {
-                return false;
+                return Ok(false);
             };
             i = end_idx;
             let spec_val = specs
@@ -186,12 +190,17 @@ fn expand_zformat_slice(
                     }
                 })
             } else {
-                let val_num = spec_val.and_then(parse_int_arg).unwrap_or(0);
+                let val_num = match spec_val {
+                    Some(raw) if !raw.is_empty() => {
+                        eval_arith_int_arg(raw, state, world, host)?.unwrap_or(0)
+                    }
+                    _ => 0,
+                };
                 val_num == test_num
             };
             let branch = if is_true { true_part } else { false_part };
-            if !expand_zformat_slice(branch, specs, non_empty_mode, out) {
-                return false;
+            if !expand_zformat_slice(branch, specs, non_empty_mode, state, world, host, out)? {
+                return Ok(false);
             }
             continue;
         }
@@ -231,18 +240,19 @@ fn expand_zformat_slice(
         };
         if min_width > replacement.len() {
             let pad = min_width - replacement.len();
-            if left_align {
-                out.extend_from_slice(replacement);
+            // Zsh `zformat`: positive min-width pads on the right (left-aligned); `-` pads on the left.
+            if has_minus {
                 out.resize(out.len() + pad, b' ');
+                out.extend_from_slice(replacement);
             } else {
-                out.resize(out.len() + pad, b' ');
                 out.extend_from_slice(replacement);
+                out.resize(out.len() + pad, b' ');
             }
         } else {
             out.extend_from_slice(replacement);
         }
     }
-    true
+    Ok(true)
 }
 
 fn split_ternary_branches(fmt: &[u8], start: usize, delim: u8) -> Option<(&[u8], &[u8], usize)> {

@@ -534,7 +534,7 @@ mod tests {
         // Complex compaudit-style OR/negated/mode/uid qualifier list with (N).
         let uid = world.uid();
         let secure_q = format!("/comp/_git(N-f:g+w:,-f:o+w:,-^u0u{uid})");
-        assert!(has_inline_qualifiers(secure_q.as_bytes(), false));
+        assert!(has_inline_qualifiers(secure_q.as_bytes(), false, true));
         let res = expand_pathname_glob(&world, secure_q.as_bytes(), GlobFsOpts::default()).unwrap();
         assert!(res.is_empty());
 

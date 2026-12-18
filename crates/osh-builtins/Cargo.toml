@@ -15,4 +15,5 @@ osh-hir.workspace = true
 osh-pattern.workspace = true
 osh-state.workspace = true
 osh-vm.workspace = true
+regex.workspace = true
 rustc-hash.workspace = true

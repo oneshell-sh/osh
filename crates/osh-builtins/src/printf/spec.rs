@@ -336,21 +336,78 @@ pub(super) fn quote_printf_q(raw: &[u8], utf8: bool) -> Vec<u8> {
 pub(crate) fn expand_tabs_into(input: &[u8], tab_stop: usize, all_tabs: bool, out: &mut Vec<u8>) {
     let mut col = 0usize;
     let mut leading = true;
-    for &b in input {
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
         if b == b'\n' {
             out.push(b);
             col = 0;
             leading = true;
+            i += 1;
         } else if b == b'\t' && (all_tabs || leading) {
             let spaces = tab_stop - (col % tab_stop);
             out.resize(out.len() + spaces, b' ');
             col += spaces;
-        } else {
+            i += 1;
+        } else if b < 0x80 {
             if b != b' ' {
                 leading = false;
             }
             out.push(b);
             col += 1;
+            i += 1;
+        } else {
+            leading = false;
+            let rest = &input[i..];
+            let decoded = match std::str::from_utf8(rest) {
+                Ok(s) => s.chars().next(),
+                Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&rest[..e.valid_up_to()])
+                    .ok()
+                    .and_then(|s| s.chars().next()),
+                Err(_) => None,
+            };
+            if let Some(ch) = decoded {
+                let len = ch.len_utf8();
+                out.extend_from_slice(&input[i..i + len]);
+                col += char_display_width(ch);
+                i += len;
+            } else {
+                out.push(b);
+                col += 1;
+                i += 1;
+            }
         }
+    }
+}
+
+/// Terminal column display width for a Unicode scalar value (East Asian Wide/Fullwidth = 2).
+fn char_display_width(ch: char) -> usize {
+    let c = ch as u32;
+    if ch.is_control()
+        || matches!(
+            c,
+            0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        c,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F9FF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
     }
 }

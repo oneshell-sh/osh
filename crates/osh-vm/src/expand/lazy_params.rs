@@ -219,8 +219,22 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamTarget::Special(sp) => Ok(ResolvedTarget::plain(resolve_special(ctx, *sp), None)),
         ParamTarget::Nested(inner) => {
-            let mut val = eval_param_value(ctx, unit, inner, in_double_quotes)?;
-            if in_double_quotes && !preserves_array_in_dquotes(unit, inner) {
+            let inner_is_pure_indirect = inner.zsh_flags.iter().any(|f| {
+                matches!(f, osh_hir::ZshParamFlag::EvalParam)
+                    || matches!(f, osh_hir::ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
+            }) && inner.subscript.is_none()
+                && matches!(inner.op, osh_hir::ParamOp::None)
+                && inner.modifiers.is_empty();
+            let mut val = eval_param_value(
+                ctx,
+                unit,
+                inner,
+                in_double_quotes && !inner_is_pure_indirect,
+            )?;
+            if in_double_quotes
+                && !inner_is_pure_indirect
+                && !preserves_array_in_dquotes(unit, inner)
+            {
                 if matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_)) {
                     val = ParamVal::Scalar(join_with_ifs(ctx, &val));
                 }
@@ -252,7 +266,18 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mode = ctx.state.policy.scope_mode;
     if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
         let Some(ref val) = slot.value else {
-            return Ok(ResolvedTarget::plain(ParamVal::Unset, Some(sym)));
+            let type_meta = need_meta.then(|| {
+                (
+                    Value::Scalar(SmallBytes::empty()),
+                    slot.flags,
+                    slot.tied_peer.is_some(),
+                )
+            });
+            return Ok(ResolvedTarget {
+                val: ParamVal::Unset,
+                type_meta,
+                sym: Some(sym),
+            });
         };
         let is_sysparams = matches!(val, Value::AssocArray(_))
             && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")

@@ -34,6 +34,7 @@ fn syntax_options_pack_round_trip() {
         csh_junkie_quotes: v,
         short_repeat: v,
         ksh_typeset: v,
+        posix_identifiers: v,
     };
     for dialect in [
         DialectId::Zsh,
@@ -718,33 +719,23 @@ fn finalize_decoded_hir_unit_slices_zero_copy_from_single_backing() {
     let (p2, hs2) = remap_hir_unit_for_archive(&u2, &mut remapper);
     let sym_table = remapper.into_table(&interner);
 
-    let mut d1 = rkyv_roundtrip(&p1);
-    let mut d2 = rkyv_roundtrip(&p2);
+    let (mut d1, mut d2) = (rkyv_roundtrip(&p1), rkyv_roundtrip(&p2));
     let shared = SmallBytes::from_slice(source);
-    let local_syms: Vec<Symbol> = sym_table.iter().map(|b| interner.intern(b)).collect();
-    finalize_decoded_hir_unit(&mut d1, &local_syms, SourceId(7), &shared, hs1, 0, 25).unwrap();
-    finalize_decoded_hir_unit(
-        &mut d2,
-        &local_syms,
-        SourceId(7),
-        &shared,
-        hs2,
-        25,
-        source.len() as u32,
-    )
-    .unwrap();
+    let syms: Vec<Symbol> = sym_table.iter().map(|b| interner.intern(b)).collect();
+    let (sid, n) = (SourceId(7), source.len() as u32);
+    finalize_decoded_hir_unit(&mut d1, &syms, sid, &shared, hs1, 0, 25).unwrap();
+    finalize_decoded_hir_unit(&mut d2, &syms, sid, &shared, hs2, 25, n).unwrap();
 
-    let s1 = d1.source.as_ref().unwrap();
-    let s2 = d2.source.as_ref().unwrap();
-    assert_eq!(s1.as_bytes(), &source[0..25]);
-    assert_eq!(s2.as_bytes(), &source[25..]);
-    assert!(s1.shares_backing(&shared));
-    assert!(s2.shares_backing(&shared));
-    assert!(s1.shares_backing(s2));
+    let (s1, s2) = (d1.source.as_ref().unwrap(), d2.source.as_ref().unwrap());
+    assert_eq!(
+        (s1.as_bytes(), s2.as_bytes()),
+        (&source[0..25], &source[25..])
+    );
+    assert!(s1.shares_backing(&shared) && s2.shares_backing(&shared) && s1.shares_backing(s2));
 
     let mut d_bad = p1;
     assert_eq!(
-        finalize_decoded_hir_unit(&mut d_bad, &local_syms, SourceId(7), &shared, true, 30, 20),
+        finalize_decoded_hir_unit(&mut d_bad, &syms, sid, &shared, true, 30, 20),
         Err(CodecError::InvalidSourceRange)
     );
 }

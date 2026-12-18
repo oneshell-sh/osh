@@ -118,11 +118,23 @@ pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> Sma
     };
     let mut parts: Vec<&str> = Vec::new();
     parts.push(match val {
-        Value::Scalar(_) => "scalar",
         Value::Integer(_) => "integer",
         Value::Float(_) => "float",
         Value::DenseArray(_) => "array",
         Value::AssocArray(_) => "association",
+        Value::Scalar(_) => {
+            if flags.contains(VarFlags::INTEGER) {
+                "integer"
+            } else if flags.contains(VarFlags::FLOAT) {
+                "float"
+            } else if flags.contains(VarFlags::ASSOC) {
+                "association"
+            } else if flags.contains(VarFlags::ARRAY) {
+                "array"
+            } else {
+                "scalar"
+            }
+        }
     });
     if flags.contains(VarFlags::LOCAL) {
         parts.push("local");

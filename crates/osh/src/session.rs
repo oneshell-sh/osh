@@ -38,7 +38,7 @@ impl<W: OsWorld> ShellSession<W> {
             world,
             vm,
             builtins: BuiltinRegistry::new(),
-            host: SessionHost::new(),
+            host: SessionHost::for_dialect(dialect),
             exit_requested: false,
         }
     }
@@ -60,7 +60,7 @@ impl<W: OsWorld> ShellSession<W> {
             world,
             vm,
             builtins: BuiltinRegistry::new(),
-            host: SessionHost::new(),
+            host: SessionHost::for_dialect(dialect),
             exit_requested: false,
         }
     }

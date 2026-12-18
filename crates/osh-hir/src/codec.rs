@@ -247,6 +247,24 @@ fn remap_hir_symbols_mut(
                     }
                 }
             }
+            Stmt::DeclCmd(dc) => {
+                for assign in &mut dc.assigns {
+                    match &mut assign.target {
+                        AssignTarget::Var(sym) | AssignTarget::Subscript { var: sym, .. } => {
+                            *sym = map(*sym)?;
+                        }
+                    }
+                }
+                for op in &mut dc.operands {
+                    if let crate::stmt::DeclOperand::Array(assign) = op {
+                        match &mut assign.target {
+                            AssignTarget::Var(sym) | AssignTarget::Subscript { var: sym, .. } => {
+                                *sym = map(*sym)?;
+                            }
+                        }
+                    }
+                }
+            }
             Stmt::Loop(loop_stmt) => match loop_stmt {
                 LoopStmt::ForIn { var, .. } | LoopStmt::Select { var, .. } => {
                     *var = map(*var)?;
@@ -383,6 +401,7 @@ pub const fn pack_syntax_options(opts: SyntaxOptions) -> [u8; 4] {
         csh_junkie_quotes,
         short_repeat,
         ksh_typeset,
+        posix_identifiers,
     } = opts;
     let dialect_byte = match dialect {
         DialectId::Zsh => 0u8,
@@ -394,7 +413,7 @@ pub const fn pack_syntax_options(opts: SyntaxOptions) -> [u8; 4] {
         AliasMode::Disabled => 0u8,
         AliasMode::CommandPosition => 1u8,
         AliasMode::GlobalAndSuffix => 2u8,
-    };
+    } | ((posix_identifiers as u8) << 2);
     let flags: u16 = (extended_glob as u16)
         | ((ksh_glob as u16) << 1)
         | ((rc_quotes as u16) << 2)
@@ -428,12 +447,16 @@ pub const fn unpack_syntax_options(raw: [u8; 4]) -> Result<SyntaxOptions, CodecE
         3 => DialectId::Fish,
         _ => return Err(CodecError::InvalidTag),
     };
-    let alias_mode = match raw[1] {
+    if (raw[1] & !0x07) != 0 {
+        return Err(CodecError::InvalidTag);
+    }
+    let alias_mode = match raw[1] & 0x03 {
         0 => AliasMode::Disabled,
         1 => AliasMode::CommandPosition,
         2 => AliasMode::GlobalAndSuffix,
         _ => return Err(CodecError::InvalidTag),
     };
+    let posix_identifiers = (raw[1] & (1 << 2)) != 0;
     let flags = u16::from_le_bytes([raw[2], raw[3]]);
     Ok(SyntaxOptions {
         dialect,
@@ -454,5 +477,6 @@ pub const fn unpack_syntax_options(raw: [u8; 4]) -> Result<SyntaxOptions, CodecE
         csh_junkie_quotes: (flags & (1 << 13)) != 0,
         short_repeat: (flags & (1 << 14)) != 0,
         ksh_typeset: (flags & (1 << 15)) != 0,
+        posix_identifiers,
     })
 }

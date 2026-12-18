@@ -179,7 +179,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                 });
                 unwind_inner_entries_before_drop(&finished, cur_pc, state);
                 let was_fn = finished.is_function;
-                let effective_st = match always_override {
+                let mut effective_st = match always_override {
                     Some(Err(err)) => {
                         let _ = cleanup_finished_frame(finished, state, world, host)?;
                         state.last_status = ExitStatus::FAILURE;
@@ -197,6 +197,30 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     None => st,
                 };
                 state.last_status = effective_st;
+                if was_fn
+                    && !effective_st.is_success()
+                    && state.noerrexit == 0
+                    && !state.zerr_already_fired
+                    && has_zerr_trap(state)
+                    && let Some(tf) = try_run_zerr_trap(state, world, host, effective_st)?
+                {
+                    match tf {
+                        ControlFlow::Return(r) => {
+                            effective_st = r;
+                            state.last_status = effective_st;
+                        }
+                        ControlFlow::Exit(e) => {
+                            state.last_status = e;
+                            let _ = cleanup_finished_frame(finished, state, world, host)?;
+                            flow = ControlFlow::Exit(e);
+                            if frames.is_empty() {
+                                return Err(VmError::Exit(state.last_status));
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
                 if let Some(tf) = trap_flow {
                     flow = tf;

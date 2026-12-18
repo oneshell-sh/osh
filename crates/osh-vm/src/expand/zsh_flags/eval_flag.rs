@@ -11,17 +11,32 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Evaluates Zsh `(e)` parameter/command/arithmetic expansion across `val`.
+///
+/// When `in_double_quotes` is `false`, unquoted command substitutions (`$(...)` / `` `...` ``)
+/// undergo standard Zsh IFS splitting while literal text and `$var` expansions remain subject
+/// only to `SH_WORD_SPLIT` / `=`.
 pub(super) fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     val: ParamVal,
+    in_double_quotes: bool,
 ) -> Result<ParamVal, VmError> {
     match val {
         ParamVal::Unset => Ok(ParamVal::Unset),
-        ParamVal::Scalar(s) => Ok(ParamVal::Scalar(eval_e_string(ctx, s)?)),
+        ParamVal::Scalar(s) => {
+            if !in_double_quotes && contains_cmd_subst(s.as_bytes()) {
+                let fields = eval_e_unquoted_fields(ctx, s)?;
+                return Ok(ParamVal::Array(fields));
+            }
+            Ok(ParamVal::Scalar(eval_e_string(ctx, s)?))
+        }
         ParamVal::Array(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for elem in elems {
-                out.push(eval_e_string(ctx, elem)?);
+                if !in_double_quotes && contains_cmd_subst(elem.as_bytes()) {
+                    out.extend(eval_e_unquoted_fields(ctx, elem)?);
+                } else {
+                    out.push(eval_e_string(ctx, elem)?);
+                }
             }
             Ok(ParamVal::Array(out))
         }
@@ -33,6 +48,161 @@ pub(super) fn eval_zsh_e_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(ParamVal::Assoc(out))
         }
     }
+}
+
+fn contains_cmd_subst(raw: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'`' {
+            return true;
+        }
+        if raw[i] == b'$' && raw.get(i + 1) == Some(&b'(') && raw.get(i + 2) != Some(&b'(') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Evaluates an unquoted `(e)` string that contains `$(...)` or `` `...` `` so command
+/// substitutions undergo normal Zsh IFS splitting while literal segments remain quoted.
+fn eval_e_unquoted_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    input: SmallBytes,
+) -> Result<Vec<SmallBytes>, VmError> {
+    let tmp_name = b"__osh_e_flag_tmp__";
+    let tmp_sym = ctx.state.intern(tmp_name);
+    ctx.state
+        .scopes
+        .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
+    let _ = ctx.state.scopes.declare_local(
+        tmp_sym,
+        Some(Value::DenseArray(Vec::new())),
+        VarFlags::LOCAL,
+    );
+
+    let script = build_e_unquoted_array_script(tmp_name, input.as_bytes());
+    let dialect = ctx.state.policy.dialect;
+    let saved_glob = ctx.state.hot_opt(osh_state::HotOptions::GLOB);
+    let _ = ctx.state.set_zsh_option("glob", false);
+    let eval_res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &script);
+    let _ = ctx.state.set_zsh_option("glob", saved_glob);
+    let captured = ctx
+        .state
+        .scopes
+        .get(tmp_sym, ctx.state.policy.scope_mode)
+        .and_then(|slot| slot.value.as_ref())
+        .map(Value::as_slice_elements);
+    let _ = ctx.state.scopes.pop_frame();
+
+    match eval_res {
+        Ok(_) => Ok(captured.unwrap_or_else(|| vec![input])),
+        Err(VmError::Runtime(ref msg)) if msg.contains("NoopEvalHost") => {
+            Ok(vec![expand_simple_dollar_lossy(ctx, input.as_bytes())])
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn build_e_unquoted_array_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
+    let mut script = Vec::with_capacity(tmp_name.len() + raw.len() + 16);
+    script.extend_from_slice(tmp_name);
+    script.extend_from_slice(b"=(");
+    let mut in_dquote = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'$' && raw.get(i + 1) == Some(&b'(') && raw.get(i + 2) != Some(&b'(') {
+            if in_dquote {
+                script.push(b'"');
+                in_dquote = false;
+            }
+            let end = scan_cmd_subst_end(raw, i + 2);
+            script.extend_from_slice(&raw[i..end]);
+            i = end;
+            continue;
+        }
+        if raw[i] == b'`' {
+            if in_dquote {
+                script.push(b'"');
+                in_dquote = false;
+            }
+            let end = scan_backtick_end(raw, i + 1);
+            script.extend_from_slice(&raw[i..end]);
+            i = end;
+            continue;
+        }
+        if !in_dquote {
+            script.push(b'"');
+            in_dquote = true;
+        }
+        if raw[i] == b'"' {
+            script.push(b'\\');
+            script.push(b'"');
+        } else {
+            script.push(raw[i]);
+        }
+        i += 1;
+    }
+    if in_dquote {
+        script.push(b'"');
+    }
+    script.push(b')');
+    script
+}
+
+fn scan_cmd_subst_end(raw: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < raw.len() {
+        let b = raw[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < raw.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < raw.len() => i += 2,
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    raw.len()
+}
+
+fn scan_backtick_end(raw: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            i += 2;
+            continue;
+        }
+        if raw[i] == b'`' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    raw.len()
 }
 
 /// Evaluates `$var` / `${var}` / `$(...)` / backticks inside a single string for `(e)` or `(p)`.

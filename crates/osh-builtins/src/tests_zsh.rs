@@ -508,7 +508,7 @@ fn zparseopts_and_zformat_behavior() {
     );
     assert_eq!(
         get_var(&state, "msg"),
-        Some(Value::Scalar(SmallBytes::from("hi osh (   42) %")))
+        Some(Value::Scalar(SmallBytes::from("hi osh (42   ) %")))
     );
 
     assert_eq!(

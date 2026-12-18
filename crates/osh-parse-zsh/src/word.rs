@@ -3,7 +3,7 @@ pub(crate) mod case_paren;
 mod glob;
 
 pub(crate) use ansi_c::unquote_heredoc_delimiter;
-use ansi_c::{AnsiCResult, parse_ansi_c_quoted};
+use ansi_c::{ansi_c_result_to_part, parse_ansi_c_quoted};
 
 use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SyntaxView};
@@ -553,19 +553,7 @@ pub(crate) fn parse_dollar_part(
     match raw.get(pos + 1).copied() {
         Some(b'\'') => {
             let (res, next) = parse_ansi_c_quoted(raw, pos, ctx.view.options.posix_strings, span)?;
-            let part = match res {
-                AnsiCResult::Bytes(bytes) => WordPart::Literal {
-                    bytes,
-                    quoted: true,
-                },
-                AnsiCResult::RuntimeError(msg) => {
-                    WordPart::Param(Box::new(crate::param::bad_subst_param(
-                        SmallBytes::from_slice(msg.as_bytes()),
-                        ctx.interner,
-                    )))
-                }
-            };
-            Ok((part, next))
+            Ok((ansi_c_result_to_part(res, span, ctx), next))
         }
         Some(b'{') => {
             let end = find_matching_param_brace(raw, pos + 1, in_double)
@@ -613,11 +601,12 @@ pub(crate) fn parse_dollar_part(
                 end + 1,
             ))
         }
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-            let mut end = pos + 1;
-            while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
-                end += 1;
-            }
+        Some(_)
+            if crate::lexer::scan_ident_end(raw, pos + 1, ctx.view.options.posix_identifiers)
+                > pos + 1 =>
+        {
+            let end =
+                crate::lexer::scan_ident_end(raw, pos + 1, ctx.view.options.posix_identifiers);
             let sym = ctx.interner.intern(&raw[pos + 1..end]);
             let param = ParamExpand::named(sym);
             let (param, next) = attach_unbraced_subscripts(param, raw, end, in_double, span, ctx)?;
@@ -628,6 +617,7 @@ pub(crate) fn parse_dollar_part(
                 raw,
                 pos + 1,
                 ctx.view.options.dialect == osh_core::DialectId::Posix,
+                ctx.view.options.posix_identifiers,
             ) =>
         {
             parse_unbraced_zsh_prefixed_param(raw, pos + 1, in_double, span, ctx)

@@ -51,11 +51,7 @@ pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmErro
         }
         b"sqrt" => {
             expect_arity(1)?;
-            let x = args[0].to_float();
-            if x < 0.0 {
-                return Err(VmError::Runtime("math: sqrt domain error".to_owned()));
-            }
-            Ok(ArithVal::Float(x.sqrt()))
+            Ok(ArithVal::Float(args[0].to_float().sqrt()))
         }
         b"cbrt" => {
             expect_arity(1)?;

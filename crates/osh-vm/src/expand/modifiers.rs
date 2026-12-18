@@ -386,11 +386,7 @@ pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexin
         out.push(b'\'');
         return SmallBytes::from(out);
     }
-    let all_safe = input.first() != Some(&b'=')
-        && input
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"_-./:@,+%".contains(&b));
-    if all_safe {
+    if is_safe_unquoted_run(input, indexing) {
         return SmallBytes::from_slice(input);
     }
     if rc_quotes {
@@ -428,6 +424,31 @@ pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexin
         out.push(b'\'');
     }
     SmallBytes::from(out)
+}
+
+pub(crate) fn is_safe_unquoted_run(input: &[u8], indexing: StrIndexing) -> bool {
+    if input.first() == Some(&b'=') {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < input.len() {
+        let b = input[i];
+        if b < 0x80 {
+            if !(b.is_ascii_alphanumeric() || b"_-./:@,+%".contains(&b)) {
+                return false;
+            }
+            i += 1;
+        } else if indexing.is_utf8()
+            && let Some(ch) = decode_valid_utf8_at(input, i)
+            && !ch.is_control()
+            && !ch.is_whitespace()
+        {
+            i += ch.len_utf8();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn needs_dollar_quote(input: &[u8], indexing: StrIndexing) -> bool {

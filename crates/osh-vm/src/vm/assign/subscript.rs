@@ -211,6 +211,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let key = expand_assoc_key_word(ctx, unit, index)?;
     if rhs.is_array()
+        || is_unquoted_wildcard_assoc_subscript(unit, index)
         || matches!(
             key.as_bytes().get(..3),
             Some(b"(I)" | b"(i)" | b"(R)" | b"(r)")
@@ -274,6 +275,20 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         )
         .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     Ok(())
+}
+
+fn is_unquoted_wildcard_assoc_subscript(unit: &HirUnit, index: WordId) -> bool {
+    let Some((word, _)) = unit.word(index) else {
+        return false;
+    };
+    matches!(
+        word.parts.as_slice(),
+        [osh_hir::WordPart::Literal { bytes, quoted: false }]
+            if matches!(bytes.as_bytes(), b"*" | b"@")
+    ) || matches!(
+        word.parts.as_slice(),
+        [osh_hir::WordPart::Glob(osh_hir::GlobPart::Star)]
+    )
 }
 
 fn insert_assoc_entry(

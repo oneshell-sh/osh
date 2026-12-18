@@ -162,7 +162,10 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     let dialect = state.policy.dialect;
-    match host.eval_bytes(state, world, dialect, &joined) {
+    let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
+    let res = host.eval_bytes(state, world, dialect, &joined);
+    state.script_name = prev_script_name;
+    match res {
         Ok(status) => Ok(status),
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => Err(err),
         Err(VmError::Runtime(msg) | VmError::SyntaxError(msg)) => {

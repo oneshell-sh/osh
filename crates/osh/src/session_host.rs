@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{ExitStatus, SourceId, SyntaxOptions};
+use osh_core::{DialectId, ExitStatus, SourceId, SyntaxOptions};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
@@ -27,6 +27,7 @@ const MAX_POOLED_VMS: usize = 8;
 /// Host driver implementing [`EvalHost`] for recursive `eval`, `source`, `autoload`, and `zcompile`.
 #[derive(Default, Debug)]
 pub(crate) struct SessionHost {
+    pub(crate) frontend: AnyFrontend,
     pub(crate) aliases: AliasSnapshot,
     pub(crate) bc_cache: BytecodeDiskCache,
     pub(crate) next_source_id: u32,
@@ -38,8 +39,9 @@ pub(crate) struct SessionHost {
 }
 
 impl SessionHost {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn for_dialect(dialect: DialectId) -> Self {
         Self {
+            frontend: AnyFrontend::for_dialect(dialect),
             aliases: AliasSnapshot::default(),
             bc_cache: BytecodeDiskCache::new(false),
             next_source_id: 0,
@@ -250,7 +252,7 @@ impl SessionHost {
             if force_comments {
                 syntax_opts.interactive_comments = true;
             }
-            let frontend = AnyFrontend::for_dialect(syntax_opts.dialect);
+            let frontend = self.frontend;
             let (parsed, cur_alias_fp) =
                 if state.aliases.is_empty() && state.disabled_reswords.is_empty() {
                     let view = SyntaxView::with_options(&syntax_opts);
@@ -337,7 +339,7 @@ impl SessionHost {
         };
         let mut recorded = Vec::new();
         let interner = Arc::make_mut(&mut state.interner);
-        let frontend = AnyFrontend::for_dialect(syntax_opts.dialect);
+        let frontend = self.frontend;
         loop {
             let start_byte = cursor.pos() as u32;
             let Some(u) = frontend

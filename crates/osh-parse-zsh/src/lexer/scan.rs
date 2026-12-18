@@ -198,8 +198,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     }
                     continue;
                 }
-                let is_assign_eq =
-                    out.last() == Some(&b'=') && super::cond_scan::is_assign_prefix(&out);
+                let is_assign_eq = out.last() == Some(&b'=')
+                    && super::cond_scan::is_assign_prefix(
+                        &out,
+                        self.view.options.posix_identifiers,
+                    );
                 if b == b'('
                     && !is_assign_eq
                     && ((self.view.options.ksh_glob && is_extglob_prefix(&out))
@@ -336,15 +339,15 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => break,
             }
         }
+        let allow_mb = !self.view.options.posix_identifiers;
         match self.peek_raw_n(p) {
-            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+            Some(b) if b.is_ascii_alphabetic() || b == b'_' || (allow_mb && b >= 0x80) => {
                 for _ in 0..p {
                     out.push(self.bump_raw().expect("prefix"));
                 }
-                while self
-                    .peek_raw()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-                {
+                while self.peek_raw().is_some_and(|c| {
+                    c.is_ascii_alphanumeric() || c == b'_' || (allow_mb && c >= 0x80)
+                }) {
                     out.push(self.bump_raw().expect("ident"));
                 }
                 while self.peek_raw() == Some(b'[') && self.has_balanced_subscript_ahead(in_double)

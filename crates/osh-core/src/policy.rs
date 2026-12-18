@@ -78,6 +78,8 @@ pub struct SyntaxOptions {
     pub short_repeat: bool,
     /// Zsh `KSH_TYPESET` (disable glob/word-splitting quirks on `typeset` arguments).
     pub ksh_typeset: bool,
+    /// Zsh `POSIX_IDENTIFIERS` (restrict variable names to ASCII `[A-Za-z_][A-Za-z0-9_]*`).
+    pub posix_identifiers: bool,
 }
 
 impl SyntaxOptions {
@@ -104,6 +106,7 @@ impl SyntaxOptions {
                 csh_junkie_quotes: false,
                 short_repeat: false,
                 ksh_typeset: false,
+                posix_identifiers: false,
             },
             DialectId::Posix => Self {
                 dialect,
@@ -124,6 +127,7 @@ impl SyntaxOptions {
                 csh_junkie_quotes: false,
                 short_repeat: false,
                 ksh_typeset: false,
+                posix_identifiers: true,
             },
             DialectId::Bash => Self {
                 dialect,
@@ -148,6 +152,7 @@ impl SyntaxOptions {
                 csh_junkie_quotes: false,
                 short_repeat: false,
                 ksh_typeset: false,
+                posix_identifiers: true,
             },
             DialectId::Fish => Self {
                 dialect,
@@ -168,6 +173,7 @@ impl SyntaxOptions {
                 csh_junkie_quotes: false,
                 short_repeat: false,
                 ksh_typeset: false,
+                posix_identifiers: true,
             },
         }
     }

@@ -69,7 +69,8 @@ pub(crate) fn emit_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, bo
     line.extend_from_slice(ps4.as_bytes());
     line.extend_from_slice(body);
     line.push(b'\n');
-    let _ = write_all_fd(world, Fd::STDERR, &line);
+    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
+    let _ = write_all_fd(world, out_fd, &line);
 }
 
 /// Emits an `xtrace` line for a simple command's expanded `argv` (and optional prefix assigns).
@@ -87,7 +88,8 @@ pub(crate) fn emit_xtrace_argv<W: OsWorld>(state: &ShellState, world: &mut W, ar
         quote_xtrace_word(word.as_bytes(), &mut line);
     }
     line.push(b'\n');
-    let _ = write_all_fd(world, Fd::STDERR, &line);
+    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
+    let _ = write_all_fd(world, out_fd, &line);
 }
 
 /// Emits an `xtrace` line for a `[[ ... ]]` conditional command.

@@ -18,7 +18,7 @@ mod zsh_flags;
 
 pub use prompt::{expand_prompt, expand_prompt_with_host};
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
 use osh_pattern::has_inline_qualifiers;
 use osh_sys::OsWorld;
@@ -26,8 +26,9 @@ use osh_sys::OsWorld;
 use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::glob_ifs::{
-    concat_segments_literal, escape_pattern_bytes, expand_brace, expand_field_glob, expand_tilde,
-    field_has_assign_eq, has_glob_meta, read_ifs, render_glob_part, split_field_by_ifs,
+    CshNullGlobTracker, concat_segments_literal, escape_pattern_bytes, expand_brace,
+    expand_field_glob, expand_tilde, field_has_assign_eq, has_glob_meta, read_ifs,
+    render_glob_part, split_field_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -82,12 +83,92 @@ pub fn expand_word_fields<W: OsWorld, B: BuiltinDispatcher<W>>(
     expand_word_fields_with_glob(ctx, unit, word_id, GlobMode::Normal)
 }
 
+/// Expands a simple command's argument list left-to-right, honoring Zsh `noglob`/`nocorrect`
+/// precommand modifiers, declaration-builtin `GLOB_ASSIGN` suppression, and cross-word
+/// `CSH_NULL_GLOB` aggregation.
+pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    args: &[WordId],
+) -> Result<Vec<SmallBytes>, VmError> {
+    ctx.vm.cmd_subst_ran = false;
+    let dialect = ctx.state.policy.dialect;
+    let mut suppress_all_glob = false;
+    let mut decl_suppress_assign_glob = false;
+    let mut csh_tracker = CshNullGlobTracker {
+        active: dialect == DialectId::Zsh
+            && ctx.state.policy.glob_nomatch != NoMatchPolicy::NullGlob
+            && ctx.state.get_zsh_option("cshnullglob").unwrap_or(false),
+        any_glob: false,
+        any_match: false,
+    };
+    let mut argv: Vec<SmallBytes> = Vec::with_capacity(args.len());
+    for &word_id in args {
+        if argv.is_empty() && dialect == DialectId::Zsh {
+            if is_unquoted_literal(unit, word_id, b"noglob") {
+                suppress_all_glob = true;
+                continue;
+            }
+            if is_unquoted_literal(unit, word_id, b"nocorrect") {
+                continue;
+            }
+        }
+        let glob_mode = if suppress_all_glob {
+            GlobMode::Disabled
+        } else if decl_suppress_assign_glob {
+            GlobMode::SuppressOnAssign
+        } else {
+            GlobMode::Normal
+        };
+        let fields = expand_word_fields_with_glob_tracked(
+            ctx,
+            unit,
+            word_id,
+            glob_mode,
+            Some(&mut csh_tracker),
+        )?;
+        let was_empty = argv.is_empty();
+        argv.extend(fields);
+        if was_empty
+            && !argv.is_empty()
+            && (dialect == DialectId::Zsh || ctx.state.syntax.ksh_typeset)
+            && crate::vm::exec::is_zsh_decl_builtin(argv[0].as_bytes())
+            && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+        {
+            decl_suppress_assign_glob = true;
+        }
+    }
+    if csh_tracker.active && csh_tracker.any_glob && !csh_tracker.any_match {
+        return Err(VmError::Runtime("no match".to_owned()));
+    }
+    Ok(argv)
+}
+
+fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {
+    unit.word(word_id).is_some_and(|(w, _)| {
+        matches!(
+            w.parts.as_slice(),
+            [WordPart::Literal { bytes, quoted: false }] if bytes.as_bytes() == expected
+        )
+    })
+}
+
 /// Expands a [`WordExpr`] in argument position with an explicit [`GlobMode`].
 pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     word_id: WordId,
     glob_mode: GlobMode,
+) -> Result<Vec<SmallBytes>, VmError> {
+    expand_word_fields_with_glob_tracked(ctx, unit, word_id, glob_mode, None)
+}
+
+fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+    glob_mode: GlobMode,
+    mut csh_tracker: Option<&mut CshNullGlobTracker>,
 ) -> Result<Vec<SmallBytes>, VmError> {
     let word = &unit
         .word(word_id)
@@ -167,7 +248,13 @@ pub(crate) fn expand_word_fields_with_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         if suppress {
             out.push(concat_segments_literal(&field));
         } else {
-            expand_field_glob(ctx, &field, &qualifiers, &mut out)?;
+            expand_field_glob(
+                ctx,
+                &field,
+                &qualifiers,
+                csh_tracker.as_deref_mut(),
+                &mut out,
+            )?;
         }
     }
     Ok(out)
@@ -276,9 +363,11 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(None);
                 }
             }
+            let bare_qual = ctx.state.policy.dialect == DialectId::Zsh
+                && ctx.state.get_zsh_option("bareglobqual").unwrap_or(true);
             let has_bare_qual = ctx.state.policy.dialect == DialectId::Zsh
                 && bytes.as_bytes().ends_with(b")")
-                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob);
+                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob, bare_qual);
             let skip_glob = *quoted
                 || glob_mode == GlobMode::Disabled
                 || (glob_mode == GlobMode::SuppressOnAssign
@@ -417,8 +506,17 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::Glob(gp) => {
             if let GlobPart::ZshQualifiers(qs) = gp {
-                qualifiers.extend(qs.iter().cloned());
-                return Ok(WordFragment::Single(Vec::new()));
+                if ctx.state.get_zsh_option("bareglobqual").unwrap_or(true) {
+                    qualifiers.extend(qs.iter().cloned());
+                    return Ok(WordFragment::Single(Vec::new()));
+                }
+                let rendered = render_zsh_qualifiers_literal(qs);
+                return Ok(WordFragment::Single(vec![Segment {
+                    bytes: rendered,
+                    quoted: in_double_quotes,
+                    split_eligible: false,
+                    glob_eligible: !in_double_quotes,
+                }]));
             }
             let rendered = render_glob_part(ctx, unit, gp)?;
             Ok(WordFragment::Single(vec![Segment {
@@ -429,6 +527,36 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
             }]))
         }
     }
+}
+
+fn render_zsh_qualifiers_literal(qs: &[ZshGlobQualifier]) -> SmallBytes {
+    let mut out = vec![b'('];
+    for q in qs {
+        match q {
+            ZshGlobQualifier::PlainFile => out.push(b'.'),
+            ZshGlobQualifier::Directory => out.push(b'/'),
+            ZshGlobQualifier::Symlink => out.push(b'@'),
+            ZshGlobQualifier::Executable => out.push(b'*'),
+            ZshGlobQualifier::NullGlob => out.push(b'N'),
+            ZshGlobQualifier::DotGlob => out.push(b'D'),
+            ZshGlobQualifier::SortBy { key, reverse } => {
+                out.push(if *reverse { b'O' } else { b'o' });
+                out.push(*key);
+            }
+            ZshGlobQualifier::Slice { start, end } => {
+                out.push(b'[');
+                out.extend_from_slice(start.to_string().as_bytes());
+                if let Some(e) = end {
+                    out.push(b',');
+                    out.extend_from_slice(e.to_string().as_bytes());
+                }
+                out.push(b']');
+            }
+            ZshGlobQualifier::Raw(raw) => out.extend_from_slice(raw.as_bytes()),
+        }
+    }
+    out.push(b')');
+    SmallBytes::from(out)
 }
 
 /// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.

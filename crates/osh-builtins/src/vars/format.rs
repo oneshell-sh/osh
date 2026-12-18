@@ -192,6 +192,14 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             ksh_glob: state.syntax.ksh_glob,
             nocase: state.policy.glob_nocase,
         };
+        let has_eval_ctx_arr = state
+            .interner
+            .lookup(b"zsh_eval_context")
+            .is_some_and(|sym| visible.contains_key(&sym));
+        let has_eval_ctx_scalar = state
+            .interner
+            .lookup(b"ZSH_EVAL_CONTEXT")
+            .is_some_and(|sym| visible.contains_key(&sym));
         let mut all_slots: Vec<(&[u8], &VarSlot)> = Vec::new();
         for slot in visible.into_values().flatten() {
             if !slot.flags.contains(required) {
@@ -201,12 +209,14 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
                 all_slots.push((name, slot));
             }
         }
-        if synth_eval_ctx_arr.flags.contains(required)
+        if !has_eval_ctx_arr
+            && synth_eval_ctx_arr.flags.contains(required)
             && !all_slots.iter().any(|&(n, _)| n == b"zsh_eval_context")
         {
             all_slots.push((b"zsh_eval_context", &synth_eval_ctx_arr));
         }
-        if synth_eval_ctx_scalar.flags.contains(required)
+        if !has_eval_ctx_scalar
+            && synth_eval_ctx_scalar.flags.contains(required)
             && !all_slots.iter().any(|&(n, _)| n == b"ZSH_EVAL_CONTEXT")
         {
             all_slots.push((b"ZSH_EVAL_CONTEXT", &synth_eval_ctx_scalar));
@@ -450,8 +460,13 @@ fn format_var_type_words(
     if in_fn && slot.flags.contains(VarFlags::LOCAL) {
         words.push("local".to_owned());
     }
+    if slot.flags.contains(VarFlags::READONLY) {
+        words.push("readonly".to_owned());
+    }
+    if in_fn && slot.flags.contains(VarFlags::LOCAL) && slot.flags.contains(VarFlags::EXPORT) {
+        words.push("exported".to_owned());
+    }
     for (flag, label) in [
-        (VarFlags::READONLY, "readonly"),
         (VarFlags::UNIQUE, "unique"),
         (VarFlags::UPPERCASE, "uppercase"),
         (VarFlags::LOWERCASE, "lowercase"),
@@ -568,7 +583,8 @@ fn format_typeset_p_line(
     let use_export_kw = slot.flags.contains(VarFlags::EXPORT)
         && !is_local
         && (!prefer_local_kw || (!is_arr && !is_assoc));
-    let use_local_kw = prefer_local_kw && in_fn && is_local;
+    let use_local_kw =
+        in_fn && is_local && (prefer_local_kw || slot.flags.contains(VarFlags::EXPORT));
 
     if slot.flags.contains(VarFlags::EXPORT) && !use_export_kw {
         flag_str.push('x');

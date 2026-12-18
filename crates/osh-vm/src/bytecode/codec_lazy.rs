@@ -532,6 +532,7 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
                 check_pc(fail_target)?;
             }
             Op::ExecSimple(id)
+            | Op::ExecDecl(id)
             | Op::ExecPipeline(id)
             | Op::ExecSubshell(id)
             | Op::ExecAsync { stmt: id, .. }

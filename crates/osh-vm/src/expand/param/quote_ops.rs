@@ -44,13 +44,6 @@ pub(crate) fn zsh_quote_minus(input: &[u8], indexing: StrIndexing) -> SmallBytes
     if has_ctrl {
         return zsh_quote_plus(input, false, indexing);
     }
-    let is_safe = |b: u8| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b',' | b'+' | b'%'
-            )
-    };
     let mut out = Vec::with_capacity(input.len() + 8);
     let mut first_seg = true;
     for seg in input.split(|&b| b == b'\'') {
@@ -61,7 +54,7 @@ pub(crate) fn zsh_quote_minus(input: &[u8], indexing: StrIndexing) -> SmallBytes
         if seg.is_empty() {
             continue;
         }
-        let seg_safe = seg.first() != Some(&b'=') && seg.iter().all(|&b| is_safe(b));
+        let seg_safe = crate::expand::modifiers::is_safe_unquoted_run(seg, indexing);
         if seg_safe {
             out.extend_from_slice(seg);
         } else {
@@ -346,18 +339,18 @@ fn split_midpoint_byte(s: &SmallBytes, indexing: StrIndexing) -> usize {
 fn apply_zsh_pad(s: SmallBytes, raw: &[u8], indexing: StrIndexing) -> SmallBytes {
     let is_left = raw[0] == b'l';
     let mut pos = 1usize;
-    let Some(&delim) = raw.get(pos) else {
+    let Some((delim, _)) = peek_pad_delim(raw, pos) else {
         return s;
     };
     let width_bytes = read_pad_delim_arg(raw, &mut pos);
     let width = crate::arith::parse::parse_zsh_number(width_bytes)
         .map_or(0, |v| v.to_int().max(0) as usize);
-    let pad_bytes = if raw.get(pos) == Some(&delim) {
+    let pad_bytes = if raw[pos..].starts_with(delim) {
         read_pad_delim_arg(raw, &mut pos)
     } else {
         b" "
     };
-    let once_bytes = if raw.get(pos) == Some(&delim) {
+    let once_bytes = if raw[pos..].starts_with(delim) {
         read_pad_delim_arg(raw, &mut pos)
     } else {
         b""
@@ -470,20 +463,33 @@ fn apply_zsh_pad_bytes(
     SmallBytes::from(out)
 }
 
+fn peek_pad_delim(raw: &[u8], pos: usize) -> Option<(&[u8], &[u8])> {
+    let &b = raw.get(pos)?;
+    if b < 0x80 {
+        let open = &raw[pos..pos + 1];
+        let close: &[u8] = match b {
+            b'(' => b")",
+            b'[' => b"]",
+            b'{' => b"}",
+            b'<' => b">",
+            _ => open,
+        };
+        Some((open, close))
+    } else {
+        let len =
+            crate::expand::locale::decode_first_utf8_char(&raw[pos..]).map_or(1, char::len_utf8);
+        let slice = &raw[pos..pos + len];
+        Some((slice, slice))
+    }
+}
+
 fn read_pad_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> &'a [u8] {
-    let Some(&open) = raw.get(*pos) else {
+    let Some((open, close)) = peek_pad_delim(raw, *pos) else {
         return b"";
     };
-    *pos += 1;
-    let close = match open {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        b'<' => b'>',
-        c => c,
-    };
+    *pos += open.len();
     let start = *pos;
-    while *pos < raw.len() && raw[*pos] != close {
+    while *pos < raw.len() && !raw[*pos..].starts_with(close) {
         if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
             *pos += 2;
         } else {
@@ -491,8 +497,8 @@ fn read_pad_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> &'a [u8] {
         }
     }
     let arg = &raw[start..*pos];
-    if *pos < raw.len() && raw[*pos] == close {
-        *pos += 1;
+    if raw[*pos..].starts_with(close) {
+        *pos += close.len();
     }
     arg
 }

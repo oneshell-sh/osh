@@ -90,6 +90,8 @@ pub struct ShellState {
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
     pub xtrace_local: bool,
+    /// Preserved pre-redirection stderr FD used for `XTRACE` inside redirected builtins (`.`/`source`/`eval`).
+    pub xtrace_fd: Option<Fd>,
     pub no_exec: bool,
     pub noerrexit: u32,
     pub noerrreturn: u32,
@@ -170,6 +172,7 @@ impl ShellState {
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
             xtrace_local: false,
+            xtrace_fd: None,
             no_exec: false,
             noerrexit: 0,
             noerrreturn: 0,
@@ -335,6 +338,7 @@ impl ShellState {
         opts.set(HotOptions::PIPE_FAIL, self.policy.pipefail);
         opts.set(HotOptions::SHORT_LOOPS, self.syntax.short_loops);
         opts.set(HotOptions::CSH_JUNKIE_QUOTES, self.syntax.csh_junkie_quotes);
+        opts.set(HotOptions::POSIX_IDENTIFIERS, self.syntax.posix_identifiers);
         opts.set(
             HotOptions::NO_MATCH,
             self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
@@ -620,6 +624,25 @@ impl ShellState {
     /// `alias which-command=whence`) when running in [`DialectId::Zsh`], preserving any
     /// preexisting environment or alias bindings.
     pub fn init_zsh_defaults(&mut self) {
+        let shlvl_sym = self.intern_str("SHLVL");
+        let cur_shlvl = self
+            .scopes
+            .get(shlvl_sym, self.policy.scope_mode)
+            .and_then(|s| s.value.as_ref())
+            .and_then(|v| {
+                v.to_scalar_bytes(b' ')
+                    .as_str()
+                    .ok()?
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            })
+            .filter(|&n| n >= 0)
+            .unwrap_or(0);
+        self.scopes.seed_global_env(
+            shlvl_sym,
+            SmallBytes::from(cur_shlvl.saturating_add(1).to_string()),
+        );
         if self.policy.dialect != DialectId::Zsh {
             return;
         }

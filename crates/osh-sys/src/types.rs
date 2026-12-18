@@ -725,4 +725,16 @@ pub trait OsWorld {
         let _ = (fd, exclusive);
         Ok(())
     }
+
+    /// Allocates a Unix pseudo-terminal pair `(master_fd, slave_fd)` with `FD_CLOEXEC`.
+    fn open_pty(&mut self, echo: bool, nonblocking: bool) -> Result<(Fd, Fd), SysError> {
+        let _ = (echo, nonblocking);
+        Err(SysError::new(libc::ENOSYS, "openpty"))
+    }
+
+    /// Starts a new session in a forked child and attaches `slave_fd` as controlling TTY and stdio.
+    fn setup_pty_child(&mut self, slave_fd: Fd) -> Result<(), SysError> {
+        let _ = slave_fd;
+        Err(SysError::new(libc::ENOSYS, "setsid"))
+    }
 }

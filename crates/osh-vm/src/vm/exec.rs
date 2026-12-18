@@ -4,14 +4,14 @@ use std::io;
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
-use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, WordId, WordPart};
+use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
 use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 
 use crate::arith::builtin_may_mutate_export_flags;
 use crate::error::VmError;
-use crate::expand::{GlobMode, expand_word_fields_with_glob};
+use crate::expand::expand_command_argv;
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -198,43 +198,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::Done(ctx.state.last_status));
     }
 
-    // 1. Expand argv words left-to-right, honoring Zsh `noglob`/`nocorrect` precommand modifiers
-    //    and suppressing pathname globbing on `=` args of declaration builtins when `GLOB_ASSIGN`
-    //    is off (Zsh default).
-    ctx.vm.cmd_subst_ran = false;
+    // 1. Expand argv words left-to-right (precommand modifiers, `GLOB_ASSIGN`, `CSH_NULL_GLOB`).
     let dialect = ctx.state.policy.dialect;
-    let mut suppress_all_glob = false;
-    let mut decl_suppress_assign_glob = false;
-    let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
-    for &word_id in &cmd.args {
-        if argv.is_empty() && dialect == DialectId::Zsh {
-            if is_unquoted_literal(unit, word_id, b"noglob") {
-                suppress_all_glob = true;
-                continue;
-            }
-            if is_unquoted_literal(unit, word_id, b"nocorrect") {
-                continue;
-            }
-        }
-        let glob_mode = if suppress_all_glob {
-            GlobMode::Disabled
-        } else if decl_suppress_assign_glob {
-            GlobMode::SuppressOnAssign
-        } else {
-            GlobMode::Normal
-        };
-        let fields = expand_word_fields_with_glob(ctx, unit, word_id, glob_mode)?;
-        let was_empty = argv.is_empty();
-        argv.extend(fields);
-        if was_empty
-            && !argv.is_empty()
-            && (dialect == DialectId::Zsh || ctx.state.syntax.ksh_typeset)
-            && is_zsh_decl_builtin(argv[0].as_bytes())
-            && !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
-        {
-            decl_suppress_assign_glob = true;
-        }
-    }
+    let mut argv = expand_command_argv(ctx, unit, &cmd.args)?;
 
     // 2. Assignment-only or redirection-only command (no argv).
     if argv.is_empty() {
@@ -399,9 +365,16 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ) && matches!(r.kind, osh_hir::RedirKind::Close)
                     })
                 });
+                let prev_xtrace_fd = ctx.state.xtrace_fd;
+                if prev_xtrace_fd.is_none()
+                    && let Some(saved_err) = saved_redirs.saved_fd_for(Fd::STDERR)
+                {
+                    ctx.state.xtrace_fd = Some(saved_err);
+                }
                 let res =
                     ctx.builtins
                         .run_builtin(cmd_name, &argv[1..], ctx.state, ctx.world, ctx.host);
+                ctx.state.xtrace_fd = prev_xtrace_fd;
                 ctx.state.cmd_closed_stdout = prev_closed_stdout;
                 let decl_word =
                     cmd_name == b"autoload" && res.as_ref().is_ok_and(|st| st.is_success());
@@ -697,15 +670,6 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.state.last_status = saved_status;
     Ok(())
-}
-
-fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {
-    unit.word(word_id).is_some_and(|(w, _)| {
-        matches!(
-            w.parts.as_slice(),
-            [WordPart::Literal { bytes, quoted: false }] if bytes.as_bytes() == expected
-        )
-    })
 }
 
 pub(crate) fn is_zsh_decl_builtin(name: &[u8]) -> bool {

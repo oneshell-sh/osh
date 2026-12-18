@@ -26,7 +26,7 @@ pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
             b'l' | b'r' => {
                 let (delim, _) = scan_flag_delim_arg(body, &mut i)?;
                 for _ in 0..2 {
-                    if body.get(i) == Some(&delim) {
+                    if body[i..].starts_with(delim) {
                         scan_flag_delim_arg(body, &mut i)?;
                     } else {
                         break;
@@ -39,19 +39,30 @@ pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn matching_delim(open: u8) -> u8 {
-    match open {
-        b'(' => b')',
-        b'[' => b']',
-        b'{' => b'}',
-        b'<' => b'>',
-        c => c,
+fn read_delim_pair<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
+    let &b = raw.get(*pos)?;
+    if b < 0x80 {
+        let open = &raw[*pos..*pos + 1];
+        *pos += 1;
+        let close: &[u8] = match b {
+            b'(' => b")",
+            b'[' => b"]",
+            b'{' => b"}",
+            b'<' => b">",
+            _ => open,
+        };
+        Some((open, close))
+    } else {
+        let len = crate::lexer::decode_utf8_char_at(raw, *pos).map_or(1, |(_, l)| l);
+        let slice = &raw[*pos..*pos + len];
+        *pos += len;
+        Some((slice, slice))
     }
 }
 
-fn scan_escaped_until<'a>(raw: &'a [u8], pos: &mut usize, close: u8) -> &'a [u8] {
+fn scan_escaped_until<'a>(raw: &'a [u8], pos: &mut usize, close: &[u8]) -> &'a [u8] {
     let start = *pos;
-    while *pos < raw.len() && raw[*pos] != close {
+    while *pos < raw.len() && !raw[*pos..].starts_with(close) {
         *pos += if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
             2
         } else {
@@ -61,38 +72,32 @@ fn scan_escaped_until<'a>(raw: &'a [u8], pos: &mut usize, close: u8) -> &'a [u8]
     &raw[start..*pos]
 }
 
-fn scan_flag_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
-    let &open = raw.get(*pos)?;
-    *pos += 1;
-    let close = matching_delim(open);
+fn scan_flag_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
+    let (open, close) = read_delim_pair(raw, pos)?;
     let slice = scan_escaped_until(raw, pos, close);
-    (raw.get(*pos) == Some(&close)).then(|| {
-        *pos += 1;
+    raw[*pos..].starts_with(close).then(|| {
+        *pos += close.len();
         (open, slice)
     })
 }
 
 fn read_flag_arg_checked(raw: &[u8], pos: &mut usize) -> Option<SmallBytes> {
-    let &open = raw.get(*pos)?;
-    *pos += 1;
-    let close = matching_delim(open);
+    let (_, close) = read_delim_pair(raw, pos)?;
     let slice = scan_escaped_until(raw, pos, close);
-    if raw.get(*pos) != Some(&close) {
+    if !raw[*pos..].starts_with(close) {
         return None;
     }
-    *pos += 1;
+    *pos += close.len();
     Some(SmallBytes::from_slice(slice))
 }
 
 fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
-    let Some(&open) = raw.get(*pos) else {
+    let Some((_, close)) = read_delim_pair(raw, pos) else {
         return SmallBytes::empty();
     };
-    *pos += 1;
-    let close = matching_delim(open);
     let slice = scan_escaped_until(raw, pos, close);
-    if raw.get(*pos) == Some(&close) {
-        *pos += 1;
+    if raw[*pos..].starts_with(close) {
+        *pos += close.len();
     }
     SmallBytes::from_slice(slice)
 }
@@ -137,10 +142,9 @@ pub(crate) fn parse_zsh_flags(
                 )));
             }
             b'l' | b'r' => {
-                if let Some(&delim) = raw.get(i) {
-                    let _ = read_flag_arg(raw, &mut i);
+                if let Some((delim, _)) = scan_flag_delim_arg(raw, &mut i) {
                     for _ in 0..2 {
-                        if raw.get(i) == Some(&delim) {
+                        if raw[i..].starts_with(delim) {
                             let _ = read_flag_arg(raw, &mut i);
                         } else {
                             break;
@@ -269,25 +273,13 @@ pub(crate) fn parse_subscript_word(
     }
     while pos < raw.len() {
         match raw[pos] {
+            b'\\' if raw.get(pos + 1) == Some(&b'\\') => {
+                lit_buf.push(b'\\');
+                pos += 2;
+            }
             b'\\'
                 if raw.get(pos + 1).is_some_and(|&n| {
-                    (in_double && n == b'"')
-                        || matches!(
-                            n,
-                            b'\\'
-                                | b'$'
-                                | b'`'
-                                | b']'
-                                | b'['
-                                | b'*'
-                                | b'?'
-                                | b'('
-                                | b')'
-                                | b'|'
-                                | b'~'
-                                | b'^'
-                                | b'#'
-                        )
+                    (in_double && n == b'"') || matches!(n, b'$' | b'`' | b']' | b'[' | b'(' | b')')
                 }) =>
             {
                 flush_lit(&mut parts, &mut lit_buf, false);
@@ -296,6 +288,14 @@ pub(crate) fn parse_subscript_word(
                     quoted: true,
                 });
                 pos += 2;
+            }
+            b'\\'
+                if raw
+                    .get(pos + 1)
+                    .is_some_and(|&n| matches!(n, b'*' | b'?' | b'|' | b'~' | b'^' | b'#')) =>
+            {
+                lit_buf.push(b'\\');
+                pos += 1;
             }
             b'\\' => {
                 flush_lit(&mut parts, &mut lit_buf, false);
@@ -583,18 +583,17 @@ fn parse_subst_modifier(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ZshModifier, Diagnostic> {
-    let Some(&delim) = rest.get(*pos) else {
+    let Some((delim, _)) = read_delim_pair(rest, pos) else {
         return Err(Diagnostic::new(span, "bad substitution"));
     };
-    *pos += 1;
     let pat_slice = scan_escaped_until(rest, pos, delim);
-    if *pos >= rest.len() {
+    if !rest[*pos..].starts_with(delim) {
         return Err(Diagnostic::new(span, "bad substitution"));
     }
-    *pos += 1;
+    *pos += delim.len();
     let rep_slice = scan_escaped_until(rest, pos, delim);
-    if rest.get(*pos) == Some(&delim) {
-        *pos += 1;
+    if rest[*pos..].starts_with(delim) {
+        *pos += delim.len();
     }
     let pat_unesc = unescape_subst(pat_slice, delim, true);
     let rep_unesc = unescape_subst(rep_slice, delim, false);
@@ -605,20 +604,23 @@ fn parse_subst_modifier(
     })
 }
 
-fn unescape_subst(raw: &[u8], delim: u8, unescape_backslash: bool) -> Vec<u8> {
+fn unescape_subst(raw: &[u8], delim: &[u8], unescape_backslash: bool) -> Vec<u8> {
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0usize);
     while i < raw.len() {
-        if raw[i] == b'\\'
-            && i + 1 < raw.len()
-            && ((raw[i + 1] == delim && (unescape_backslash || delim != b'\\'))
-                || (unescape_backslash && raw[i + 1] == b'\\'))
-        {
-            out.push(raw[i + 1]);
-            i += 2;
-        } else {
-            out.push(raw[i]);
-            i += 1;
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            if raw[i + 1..].starts_with(delim) && (unescape_backslash || delim != b"\\") {
+                out.extend_from_slice(delim);
+                i += 1 + delim.len();
+                continue;
+            }
+            if unescape_backslash && raw[i + 1] == b'\\' {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
         }
+        out.push(raw[i]);
+        i += 1;
     }
     out
 }

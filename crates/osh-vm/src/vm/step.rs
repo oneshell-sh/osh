@@ -1,5 +1,6 @@
 //! Bytecode opcode dispatch step for [`crate::ShellVm`].
 
+mod decl;
 mod nullcmd;
 pub(crate) mod special;
 
@@ -57,6 +58,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::PushRedirs { idx, fail_target } => {
+                state.zerr_already_fired = false;
                 let redirs = &chunk.redir_lists[idx as usize];
                 self.push_proc_sub_scope();
                 let res = {
@@ -112,6 +114,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecSimple(stmt_id) => {
+                state.zerr_already_fired = false;
                 let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
                     return check_err_action(state, world, host);
@@ -202,7 +205,14 @@ impl ShellVm {
                     }
                 }
             }
+            Op::ExecDecl(stmt_id) => {
+                state.zerr_already_fired = false;
+                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
+                check_err_action(state, world, host)
+            }
             Op::ExecPipeline(stmt_id) => {
+                state.zerr_already_fired = false;
                 let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
                 check_err_action(state, world, host)
@@ -212,6 +222,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecSubshell(body) => {
+                state.zerr_already_fired = false;
                 let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 let _ = exec_subshell(&mut ctx, unit, body)?;
                 check_err_action(state, world, host)
@@ -229,6 +240,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecArithCmd(arith_id) => {
+                state.zerr_already_fired = false;
                 let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 run_arith_op(&mut ctx, unit, arith_id, true)?;
                 check_err_action(state, world, host)
@@ -239,6 +251,7 @@ impl ShellVm {
                 Ok(ControlFlow::Normal)
             }
             Op::ExecCondCmd(cond_id) => {
+                state.zerr_already_fired = false;
                 let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                 crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
                 state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;

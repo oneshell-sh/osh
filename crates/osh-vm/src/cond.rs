@@ -1,18 +1,20 @@
 //! Full `[[ ... ]]` conditional expression evaluator.
 
-use osh_core::{ArrayBase, ExitStatus, Fd, NulFreeBytes, SmallBytes};
+mod helpers;
+
+use helpers::{check_var_set, pcre_cond_enabled};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
     RedirKind, Stmt, StmtId, WordId,
 };
-use osh_pattern::{PatternEnv, PatternOpts, compile_pattern_bytes};
-use osh_state::{ShellState, Value};
+use osh_pattern::{PatternEnv, PatternOpts};
+use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 
 use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_bytes};
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
-use crate::expand::param::eval_lazy_exists;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
@@ -474,8 +476,11 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
+                posix_identifiers: ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS),
             };
-            let pat = osh_pattern::compile_pattern_bytes_full(pb, opts, penv, flags);
+            let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
+            let pat =
+                osh_pattern::compile_pattern_bytes_full(pb, opts, penv, flags).with_multibyte(mb);
             let matched = pat.is_match(lhs.as_bytes());
             Ok(if op == b"!=" { !matched } else { matched })
         }
@@ -557,6 +562,21 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => false,
             })
         }
+        b"-pcre-match" => {
+            if !pcre_cond_enabled(ctx)? {
+                let msg = "osh: unknown condition: -pcre-match\n";
+                let _ = crate::redir::write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+                return Err(VmError::Exit(osh_core::ExitStatus(2)));
+            }
+            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            let prev = ctx.state.hot_opts;
+            ctx.state
+                .hot_opts
+                .set(osh_state::HotOptions::REMATCH_PCRE, true);
+            let res = eval_regex_match(ctx, lhs.as_bytes(), rhs.as_bytes());
+            ctx.state.hot_opts = prev;
+            res
+        }
         other => {
             if let Some(cname) = other.strip_prefix(b"-")
                 && crate::vm::mod_autoload::try_autoload_module_feature(
@@ -575,165 +595,6 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(VmError::Exit(osh_core::ExitStatus(2)))
         }
     }
-}
-
-fn check_var_set<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    raw: &[u8],
-) -> bool {
-    if raw.is_empty() {
-        return false;
-    }
-    if let Some(open) = raw.iter().position(|&b| b == b'[') {
-        let mut depth = 0usize;
-        let mut close_pos = None;
-        for (i, &b) in raw[open..].iter().enumerate() {
-            if b == b'[' {
-                depth += 1;
-            } else if b == b']' {
-                depth -= 1;
-                if depth == 0 {
-                    close_pos = Some(open + i);
-                    break;
-                }
-            }
-        }
-        // Reject trailing characters or double subscripts (`arr[2][1]`, `arr[3]extra`).
-        let Some(close) = close_pos else {
-            return false;
-        };
-        if close + 1 != raw.len() {
-            return false;
-        }
-        let name = &raw[..open];
-        let key = &raw[open + 1..close];
-        let Some(sym) = ctx.state.interner.lookup(name) else {
-            return false;
-        };
-        let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
-            return false;
-        };
-        let Some(ref val) = slot.value else {
-            return false;
-        };
-        let popts = PatternOpts {
-            extended_glob: ctx.state.syntax.extended_glob,
-            ksh_glob: ctx.state.syntax.ksh_glob,
-            nocase: ctx.state.policy.glob_nocase,
-        };
-        return match val {
-            Value::AssocArray(map) => {
-                if let Some((flags, pat_body)) = split_sub_flags(key) {
-                    if flags.contains(&b'e') {
-                        return map.contains_key(pat_body);
-                    }
-                    if flags.iter().any(|f| matches!(f, b'i' | b'I')) {
-                        let pat = compile_pattern_bytes(pat_body, popts);
-                        return map.keys().any(|k| pat.is_match(k.as_bytes()));
-                    }
-                    if flags.iter().any(|f| matches!(f, b'r' | b'R')) {
-                        let pat = compile_pattern_bytes(pat_body, popts);
-                        return map.values().any(|v| pat.is_match(v.as_bytes()));
-                    }
-                }
-                val.get_assoc(key).is_some()
-            }
-            Value::DenseArray(elems) => {
-                check_array_subscript_set(elems, key, ctx.state.policy.array_base, popts)
-            }
-            // Zsh: `[[ -v scalar[idx] ]]` is always false for scalars/numbers.
-            Value::Scalar(_) | Value::Integer(_) | Value::Float(_) => false,
-        };
-    }
-
-    if raw == b"0" {
-        return true;
-    }
-    if raw.iter().all(u8::is_ascii_digit) {
-        return std::str::from_utf8(raw)
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_some_and(|n| n >= 1 && n <= ctx.state.scopes.positional_params().len());
-    }
-    eval_lazy_exists(ctx, raw, None)
-}
-
-fn split_sub_flags(key: &[u8]) -> Option<(&[u8], &[u8])> {
-    if !key.starts_with(b"(") {
-        return None;
-    }
-    let end = key[1..].iter().position(|&b| b == b')')? + 1;
-    Some((&key[1..end], &key[end + 1..]))
-}
-
-fn check_array_subscript_set(
-    elems: &[SmallBytes],
-    key: &[u8],
-    base: ArrayBase,
-    popts: PatternOpts,
-) -> bool {
-    if let Some((flags, pat_body)) = split_sub_flags(key)
-        && flags.iter().any(|f| matches!(f, b'i' | b'I' | b'r' | b'R'))
-    {
-        if flags.contains(&b'e') {
-            return elems.iter().any(|e| e.as_bytes() == pat_body);
-        }
-        let pat = compile_pattern_bytes(pat_body, popts);
-        return elems.iter().any(|e| pat.is_match(e.as_bytes()));
-    }
-    if let Some(comma) = key.iter().position(|&b| b == b',') {
-        let Ok(lo) = std::str::from_utf8(&key[..comma])
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or(())
-        else {
-            return false;
-        };
-        let Ok(hi) = std::str::from_utf8(&key[comma + 1..])
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .ok_or(())
-        else {
-            return false;
-        };
-        let len = elems.len() as i64;
-        if len == 0 {
-            return false;
-        }
-        let norm = |idx: i64| -> Option<i64> {
-            let z = if idx < 0 {
-                len + idx
-            } else if base == ArrayBase::OneBased {
-                idx - 1
-            } else {
-                idx
-            };
-            (0..len).contains(&z).then_some(z)
-        };
-        return match (norm(lo), norm(hi)) {
-            (Some(a), Some(b)) => a <= b,
-            _ => false,
-        };
-    }
-    let Ok(idx) = std::str::from_utf8(key)
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .ok_or(())
-    else {
-        return false;
-    };
-    let len = elems.len() as i64;
-    let z = if idx < 0 {
-        len + idx
-    } else if base == ArrayBase::OneBased {
-        if idx == 0 {
-            return false;
-        }
-        idx - 1
-    } else {
-        idx
-    };
-    z >= 0 && z < len
 }
 
 fn stat_path<W: OsWorld>(world: &W, raw: &[u8], follow: bool) -> Option<FileMeta> {
