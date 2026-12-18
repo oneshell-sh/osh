@@ -473,6 +473,12 @@ fn enable_module_param<W: OsWorld>(
                 SmallBytes::from(nsecs.to_string()),
             ])
         }
+        b"terminfo" => {
+            Value::AssocArray(Box::new(crate::modules::build_terminfo_assoc(state, world)))
+        }
+        b"termcap" => {
+            Value::AssocArray(Box::new(crate::modules::build_termcap_assoc(state, world)))
+        }
         b"exint" => Value::Integer(42),
         b"exstr" => Value::Scalar(SmallBytes::from("example")),
         b"exarr" => Value::DenseArray(vec![SmallBytes::from("example"), SmallBytes::from("array")]),

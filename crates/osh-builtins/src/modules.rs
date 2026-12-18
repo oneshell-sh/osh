@@ -10,6 +10,7 @@ mod limit;
 mod pcre;
 mod stat;
 mod sys;
+mod terminfo;
 mod zpty;
 mod zsh_misc;
 
@@ -25,6 +26,9 @@ pub(crate) use pcre::{builtin_pcre_compile, builtin_pcre_match, builtin_pcre_stu
 pub(crate) use stat::builtin_zstat;
 pub(crate) use sys::{
     builtin_sysopen, builtin_sysread, builtin_syswrite, builtin_zselect, builtin_zsystem,
+};
+pub(crate) use terminfo::{
+    build_termcap_assoc, build_terminfo_assoc, builtin_echotc, builtin_echoti,
 };
 pub(crate) use zpty::builtin_zpty;
 pub(crate) use zsh_misc::{

@@ -121,6 +121,8 @@ define_builtins![
     (b"disable", modules::builtin_disable),
     (b"disown", modules::builtin_disown),
     (b"echo", io::builtin_echo),
+    (b"echotc", modules::builtin_echotc),
+    (b"echoti", modules::builtin_echoti),
     (b"emulate", vars::builtin_emulate),
     (b"enable", modules::builtin_enable),
     (b"eval", control::builtin_eval),
