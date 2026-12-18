@@ -133,8 +133,12 @@ pub(crate) fn relocate_live_temp_dirfd<W: OsWorld>(
     else {
         return Ok(());
     };
-    let min_fd = Fd::new(10).expect("10 is non-negative");
-    let new_fd = world.dup_high_cloexec(target, min_fd)?;
+    let preferred = Fd::new(target_raw.saturating_add(1).max(10))
+        .unwrap_or_else(|_| Fd::new(10).expect("10 is non-negative"));
+    let fallback = Fd::new(10).expect("10 is non-negative");
+    let new_fd = world
+        .dup_high_cloexec(target, preferred)
+        .or_else(|_| world.dup_high_cloexec(target, fallback))?;
     handle.store(new_fd.as_raw(), Ordering::Relaxed);
     let _ = world.close_fd(target);
     Ok(())

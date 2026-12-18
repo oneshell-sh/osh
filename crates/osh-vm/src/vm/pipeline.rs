@@ -255,7 +255,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
             .and_then(|()| ctx.world.dup2(last_read, Fd::STDIN).map_err(VmError::Sys));
         let _ = ctx.world.close_fd(last_read);
         if let Err(err) = setup {
-            let _ = saved.restore(ctx.world);
+            let _ = saved.restore(ctx.state, ctx.world);
             for p in child_pids {
                 let _ = wait_for_exit_status(ctx.world, p);
             }
@@ -265,7 +265,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
         (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (true, false);
         let res = ctx.exec_substatement_in_current_shell(unit, stages[n - 1]);
         (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = prev;
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         Some(res)
     } else {
         close_all_pipes(ctx.world, pipes);
@@ -322,7 +322,7 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             ctx.exec_substatement_isolated(unit, stage_id)
         };
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         if i > 0 {
             let _ = ctx.world.close_fd(pipes[i - 1].0);
         }
@@ -409,12 +409,12 @@ fn capture_stdout_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         .and_then(|()| ctx.world.dup2(wfd, Fd::STDOUT).map_err(VmError::Sys));
     let _ = ctx.world.close_fd(wfd);
     if let Err(err) = setup {
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         let _ = ctx.world.close_fd(rfd);
         return Err(err);
     }
     let run_res = run(ctx);
-    let _ = saved.restore(ctx.world);
+    let _ = saved.restore(ctx.state, ctx.world);
     let raw = read_all_fd(ctx.world, rfd);
     let _ = ctx.world.close_fd(rfd);
     Ok((raw, run_res))

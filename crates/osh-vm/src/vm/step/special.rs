@@ -228,7 +228,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let msg = format!("{}: restricted", rest[0].as_str().unwrap_or(""));
         write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
@@ -257,7 +257,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let st = ctx
             .host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         ctx.state.last_status = st;
         return Err(VmError::Exit(st));
@@ -273,7 +273,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let pairs = ctx.state.scopes.export_env_pairs(&ctx.state.interner);
         let _ = ctx.state.scopes.pop_frame();
         if let Err(err) = assign_res {
-            let _ = saved.restore(ctx.world);
+            let _ = saved.restore(ctx.state, ctx.world);
             ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
             return Err(err);
         }
@@ -285,7 +285,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let argv0_env = crate::vm::unwind::adjust_owned_child_env(ctx.state, &mut envp, dec_shlvl);
 
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let msg = format!(
             "command not found: {}",
@@ -319,7 +319,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
         Err(_) => ExitStatus::NOT_FOUND,
     };
-    let _ = saved.restore(ctx.world);
+    let _ = saved.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     ctx.state.last_status = status;
     Err(VmError::Exit(status))

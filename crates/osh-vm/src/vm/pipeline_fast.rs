@@ -386,7 +386,7 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
             .save_fd(ctx.world, dst)
             .and_then(|()| ctx.world.dup2(pipe0_w, dst).map_err(VmError::Sys))
         {
-            let _ = saved.restore(ctx.world);
+            let _ = saved.restore(ctx.state, ctx.world);
             return Err(err);
         }
     }
@@ -399,7 +399,7 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.world,
         ctx.host,
     );
-    let _ = saved.restore(ctx.world);
+    let _ = saved.restore(ctx.state, ctx.world);
     crate::vm::pipeline::unwrap_isolated_status(run_res)
 }
 

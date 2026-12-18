@@ -91,7 +91,7 @@ impl ShellVm {
                 Op::PopRedirs => {
                     let frame = frames.last_mut().expect("active frame");
                     if let Some(saved) = frame.saved_redirs.pop() {
-                        saved.restore(world)?;
+                        saved.restore(state, world)?;
                     }
                     if let Some(temps) = frame.redir_temp_files.pop() {
                         self.cleanup_temp_files(state, world, temps);
@@ -134,7 +134,7 @@ impl ShellVm {
                                 if has_temp_env {
                                     let _ = state.scopes.pop_frame();
                                 }
-                                let _ = saved_redirs.restore(world);
+                                let _ = saved_redirs.restore(state, world);
                                 self.cleanup_temp_files(state, world, temp_files);
                                 let name_s = state
                                     .interner

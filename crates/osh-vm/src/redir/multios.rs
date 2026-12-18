@@ -300,8 +300,12 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         frame.push_multio_child(pid);
-        ctx.world.dup2(pipe_w, target_fd)?;
-        let _ = ctx.world.close_fd(pipe_w);
+        if pipe_w == target_fd {
+            let _ = ctx.world.set_cloexec(pipe_w, false);
+        } else {
+            ctx.world.dup2(pipe_w, target_fd)?;
+            let _ = ctx.world.close_fd(pipe_w);
+        }
     }
 
     for (target_fd, inputs) in in_groups {
@@ -320,8 +324,12 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         frame.push_multio_child(pid);
-        ctx.world.dup2(pipe_r, target_fd)?;
-        let _ = ctx.world.close_fd(pipe_r);
+        if pipe_r == target_fd {
+            let _ = ctx.world.set_cloexec(pipe_r, false);
+        } else {
+            ctx.world.dup2(pipe_r, target_fd)?;
+            let _ = ctx.world.close_fd(pipe_r);
+        }
     }
 
     Ok(())

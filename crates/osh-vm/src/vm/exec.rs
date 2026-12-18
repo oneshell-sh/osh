@@ -231,7 +231,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         if matches!(assign_res, Ok(AssignOutcome::Ok)) {
             crate::vm::xtrace::emit_xtrace_assigns(ctx.state, ctx.world, &cmd.assigns);
         }
-        let restore_res = saved.restore(ctx.world);
+        let restore_res = saved.restore(ctx.state, ctx.world);
         let outcome = assign_res?;
         restore_res?;
         if outcome == AssignOutcome::AbortCommand {
@@ -350,7 +350,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if try_autoload_module_feature(ctx, ModuleFeatureKind::Builtin, argv[0].as_bytes())?
         == ModAutoloadOutcome::Failed
     {
-        let _ = saved_redirs.restore(ctx.world);
+        let _ = saved_redirs.restore(ctx.state, ctx.world);
         ctx.state.last_status = ExitStatus::FAILURE;
         return Err(VmError::Exit(ExitStatus::FAILURE));
     }
@@ -446,7 +446,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         if temp_env {
             let _ = ctx.state.scopes.pop_frame();
         }
-        let restore_res = saved_redirs.restore(ctx.world);
+        let restore_res = saved_redirs.restore(ctx.state, ctx.world);
         let status = run_res?;
         restore_res?;
         ctx.state.last_status = status;
@@ -463,7 +463,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if temp_env {
         let _ = ctx.state.scopes.pop_frame();
     }
-    let restore_res = saved_redirs.restore(ctx.world);
+    let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     let status = spawn_res?;
     restore_res?;
     ctx.state.last_status = status;
@@ -487,7 +487,7 @@ fn push_temp_env_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(saved_redirs));
     }
     let _ = ctx.state.scopes.pop_frame();
-    let _ = saved_redirs.restore(ctx.world);
+    let _ = saved_redirs.restore(ctx.state, ctx.world);
     match res {
         Ok(_) => {
             ctx.state.last_status = ExitStatus::FAILURE;

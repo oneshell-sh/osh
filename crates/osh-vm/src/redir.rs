@@ -105,9 +105,24 @@ impl SavedFdFrame {
     /// # Errors
     ///
     /// Returns the first non-benign [`VmError`] encountered while restoring descriptors.
-    pub fn restore<W: OsWorld>(self, world: &mut W) -> Result<(), VmError> {
+    pub fn restore<W: OsWorld>(
+        self,
+        state: &mut osh_state::ShellState,
+        world: &mut W,
+    ) -> Result<(), VmError> {
         let mut first_err: Option<VmError> = None;
         for entry in self.entries.into_iter().rev() {
+            if let Err(err) =
+                crate::vm::tempfile::relocate_live_temp_dirfd(state, world, entry.target)
+            {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                if let Some(hi) = entry.saved {
+                    let _ = world.close_fd(hi);
+                }
+                continue;
+            }
             match entry.saved {
                 Some(hi) => {
                     if let Err(err) = world.dup2(hi, entry.target)
@@ -200,7 +215,7 @@ pub fn apply_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     if let Err(err) = res {
-        let _ = frame.restore(ctx.world);
+        let _ = frame.restore(ctx.state, ctx.world);
         return Err(err);
     }
     Ok(frame)
@@ -392,6 +407,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(ref val) = slot.value {
                 let raw = val.to_int();
                 if let Ok(fd) = Fd::new(raw as i32) {
+                    crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, fd)?;
                     if let Err(err) = ctx.world.close_fd(fd) {
                         if is_ebadf(err) {
                             return Err(VmError::Runtime(format!(
@@ -420,13 +436,14 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(ref val) = slot.value
     {
         let scalar = val.to_scalar_bytes(b' ');
-        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes())
-            && ctx.world.fstat_fd(existing_fd).is_ok()
-        {
-            return Err(VmError::Runtime(format!(
-                "can't clobber parameter {var_name} containing file descriptor {}",
-                existing_fd.as_raw()
-            )));
+        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes()) {
+            crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, existing_fd)?;
+            if ctx.world.fstat_fd(existing_fd).is_ok() {
+                return Err(VmError::Runtime(format!(
+                    "can't clobber parameter {var_name} containing file descriptor {}",
+                    existing_fd.as_raw()
+                )));
+            }
         }
     }
     let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
@@ -444,7 +461,14 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     String::from_utf8_lossy(raw)
                 ))
             })?;
-            let hi = ctx.world.dup_high_cloexec(src_fd, min_fd)?;
+            crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, src_fd)?;
+            let hi = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
+                if is_ebadf(err) {
+                    VmError::Runtime(format!("{}: bad file descriptor", src_fd.as_raw()))
+                } else {
+                    VmError::Sys(err)
+                }
+            })?;
             if (*move_fd || trailing_close) && src_fd != hi {
                 let _ = ctx.world.close_fd(src_fd);
             }

@@ -123,7 +123,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         None => Ok(ExitStatus::SUCCESS),
         Some(plan) => run_decl_phase2(ctx, unit, cmd, &plan.header_words, plan.operands),
     };
-    let restore_res = saved_redirs.restore(ctx.world);
+    let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     match run_res {
         Ok(agg_status) => {

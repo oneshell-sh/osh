@@ -392,7 +392,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     let _ = ctx.world.close_fd(wfd);
     if !matches!(setup, Ok(true)) {
-        let _ = saved.restore(ctx.world);
+        let _ = saved.restore(ctx.state, ctx.world);
         let _ = ctx.world.close_fd(rfd);
         return setup.map(|_| None);
     }
@@ -400,7 +400,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let res = ctx
         .builtins
         .run_builtin(cmd, args, ctx.state, ctx.world, ctx.host);
-    let _ = saved.restore(ctx.world);
+    let _ = saved.restore(ctx.state, ctx.world);
     let raw = read_all_fd(ctx.world, rfd);
     let _ = ctx.world.close_fd(rfd);
 

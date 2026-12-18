@@ -362,7 +362,7 @@ impl ShellVm {
         let mut first_err: Option<VmError> = None;
         let mut trap_flow: Option<ControlFlow> = None;
         while let Some(saved) = frame.saved_redirs.pop() {
-            if let Err(err) = saved.restore(world)
+            if let Err(err) = saved.restore(state, world)
                 && first_err.is_none()
             {
                 first_err = Some(err);
@@ -443,7 +443,7 @@ impl ShellVm {
             let _ = state.scopes.pop_frame();
         }
         if let Some(caller_redirs) = frame.caller_redirs_on_return
-            && let Err(err) = caller_redirs.restore(world)
+            && let Err(err) = caller_redirs.restore(state, world)
             && first_err.is_none()
         {
             first_err = Some(err);
@@ -482,7 +482,7 @@ impl ShellVm {
             match entry.kind {
                 UnwindKind::RestoreRedir => {
                     if let Some(saved) = frame.saved_redirs.pop() {
-                        saved.restore(world)?;
+                        saved.restore(state, world)?;
                     }
                     if let Some(temps) = frame.redir_temp_files.pop() {
                         self.cleanup_temp_files(state, world, temps);
@@ -518,7 +518,7 @@ impl ShellVm {
     ) -> Result<(), VmError> {
         while frame.saved_redirs.len() > redir_depth {
             if let Some(saved) = frame.saved_redirs.pop() {
-                saved.restore(world)?;
+                saved.restore(state, world)?;
             }
             if let Some(temps) = frame.redir_temp_files.pop() {
                 self.cleanup_temp_files(state, world, temps);

@@ -152,3 +152,161 @@ g =(print -n ARG_H) 10>{oh} <<'BIGEOF'
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn wave25_consecutive_close_var_alloc_and_multios_pipe_reuse() {
+    let dir = fresh_dir("w25-all");
+    let work = fresh_dir("w25-work");
+    let d = dir.to_str().expect("utf8");
+    let w = work.to_str().expect("utf8");
+    std::fs::write(work.join("in1"), "ALPHA\n").expect("write in1");
+    std::fs::write(work.join("in2"), "BETA\n").expect("write in2");
+
+    // 1. Consecutive `10>&- 11>&-` inside a function holding an outer `=(...)` anchor:
+    //    SavedFdFrame::restore must never close the relocated anchor before parent cleanup.
+    let consec_script = format!(
+        r#"
+TMPPREFIX={d}/cc
+outer() {{
+  : 10>&- 11>&-
+  : 11>&- 10>&-
+  print -r -- "PAYLOAD=$(<"$1")"
+}}
+outer =(print -n CONSEC_OK)
+"#
+    );
+    let r1 = Command::new(OSH_BIN)
+        .args(["-fc", &consec_script])
+        .output()
+        .expect("run consecutive close");
+    assert!(
+        r1.status.success() && String::from_utf8_lossy(&r1.stdout) == "PAYLOAD=CONSEC_OK\n",
+        "consec failed: out={:?} err={:?}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // 2. Variable-based redirections (`exec {fd}>&-` and `exec {copy}>&$afd`) in the SAME shell
+    //    (targeting the exact live anchor FD without `2>/dev/null` reusing FD 10 for saved stderr!)
+    //    must treat the anchor FD as closed (EBADF), never close/leak it, keep child forks at 0
+    //    anchor hits, and let parent unlink cleanly.
+    let var_script = format!(
+        r#"
+TMPPREFIX={d}/va
+find_anchor_fd() {{
+  local p
+  for p in /proc/self/fd/*(N); do
+    if [[ "$p" -ef {d} ]]; then
+      REPLY=${{p##*/}}
+      return 0
+    fi
+  done
+  REPLY=""
+  return 1
+}}
+check_va() {{
+  local fd="" copy=""
+  find_anchor_fd
+  fd=$REPLY
+  eval 'exec {{fd}}>&-'
+  local rc_close=$?
+  find_anchor_fd
+  local afd2=$REPLY
+  eval "exec {{copy}}>&$afd2"
+  local rc_dup=$?
+  local phits=0 p
+  for p in /proc/self/fd/*(N); do
+    [[ "$p" -ef {d} ]] && (( phits++ ))
+  done
+  local chits=$(n=0; for p in /proc/self/fd/*(N); do [[ "$p" -ef {d} ]] && (( n++ )); done; print -r -- "$n")
+  print -r -- "afd1=$fd|afd2=$afd2|close=$rc_close|dup=$rc_dup|phits=$phits|chits=$chits|copy=$copy|payload=$(<"$1")"
+}}
+check_va =(print -n VARALLOC_OK)
+"#
+    );
+    let r2 = Command::new(OSH_BIN)
+        .args(["-fc", &var_script])
+        .output()
+        .expect("run var_alloc");
+    assert!(
+        r2.status.success(),
+        "var_alloc script failed: err={:?}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let s2 = String::from_utf8_lossy(&r2.stdout);
+    assert!(
+        s2.contains("|close=1|dup=1|phits=1|chits=0|copy=|payload=VARALLOC_OK")
+            && !s2.contains("afd1=|")
+            && !s2.contains("afd2=|"),
+        "unexpected var_alloc output: {s2:?} (stderr={:?})",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // 3. MULTIOS input (`pipe_r == target_fd`) and output (`pipe_w == target_fd`) when FDs 3..=9
+    //    are occupied and relocating FD 10 frees FD 10 for `pipe_cloexec()`.
+    let multio_in_script = format!(
+        r#"
+TMPPREFIX={d}/mi
+exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null 8</dev/null 9</dev/null
+read_mi() {{
+  local data=$(cat <&10)
+  print -r -- "DATA=${{data//$'\n'/,}}|PAYLOAD=$(<"$1")"
+}}
+read_mi =(print -n MI_OK) 10<{w}/in1 10<{w}/in2
+"#
+    );
+    let r3 = Command::new(OSH_BIN)
+        .args(["-fc", &multio_in_script])
+        .output()
+        .expect("run multio in");
+    assert!(
+        r3.status.success()
+            && String::from_utf8_lossy(&r3.stdout) == "DATA=ALPHA,BETA|PAYLOAD=MI_OK\n",
+        "multio_in failed: out={:?} err={:?}",
+        String::from_utf8_lossy(&r3.stdout),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+
+    // For output multios with FDs 3..=8 occupied (FD 9 free), `pipe_cloexec()` allocates
+    // `pipe_r = 9, pipe_w = 10 == target_fd` right after FD 10 is relocated!
+    let multio_out_script = format!(
+        r#"
+TMPPREFIX={d}/mo
+exec 3</dev/null 4</dev/null 5</dev/null 6</dev/null 7</dev/null 8</dev/null
+write_mo() {{
+  print -r -- "MO_DATA" >&10
+  print -r -- "PAYLOAD=$(<"$1")"
+}}
+write_mo =(print -n MO_OK) 10>{w}/out1 10>{w}/out2
+"#
+    );
+    let r4 = Command::new(OSH_BIN)
+        .args(["-fc", &multio_out_script])
+        .output()
+        .expect("run multio out");
+    assert!(
+        r4.status.success() && String::from_utf8_lossy(&r4.stdout) == "PAYLOAD=MO_OK\n",
+        "multio_out failed: out={:?} err={:?}",
+        String::from_utf8_lossy(&r4.stdout),
+        String::from_utf8_lossy(&r4.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("out1")).expect("read out1"),
+        "MO_DATA\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("out2")).expect("read out2"),
+        "MO_DATA\n"
+    );
+
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "parent tempfiles leaked across wave25 FD collision cases: {remaining:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -110,7 +110,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         let status = copy_fd_to_fd(ctx.world, Fd::STDIN, Fd::STDOUT);
-        saved.restore(ctx.world)?;
+        saved.restore(ctx.state, ctx.world)?;
         ctx.state.last_status = status;
         return Ok(Some(status));
     }
@@ -209,7 +209,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         ExitStatus::NOT_FOUND
     };
-    saved.restore(ctx.world)?;
+    saved.restore(ctx.state, ctx.world)?;
     ctx.state.last_status = status;
     Ok(Some(status))
 }
