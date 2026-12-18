@@ -82,6 +82,6 @@ pub use tables::{
 pub use value::{Value, VarFlags, strip_nul_bytes};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{
-    AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeymapTable,
+    AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeyBinding, KeymapTable,
     MathFuncSpec, WidgetKind, WidgetTable, ZStyleRule, ZStyleTable,
 };

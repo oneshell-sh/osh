@@ -138,6 +138,22 @@ impl KeyDecoder {
         self.pos = 0;
     }
 
+    /// Prepends raw replacement bytes (such as `bindkey -s` macro expansion) ahead of any
+    /// already-buffered type-ahead bytes.
+    pub fn prepend_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let remaining = self.pending.len().saturating_sub(self.pos);
+        let mut merged = Vec::with_capacity(bytes.len() + remaining);
+        merged.extend_from_slice(bytes);
+        if remaining > 0 {
+            merged.extend_from_slice(&self.pending[self.pos..]);
+        }
+        self.pending = merged;
+        self.pos = 0;
+    }
+
     /// Reads and decodes the next [`KeyEvent`] from `fd`.
     ///
     /// When `esc_standalone` is `true` (for example in `viins`), a buffered `ESC` followed
@@ -149,6 +165,20 @@ impl KeyDecoder {
         fd: Fd,
         esc_standalone: bool,
         has_esc_binding: impl Fn(&[u8]) -> bool,
+    ) -> ReadKeyOutcome {
+        self.next_event_with_prefix(world, fd, esc_standalone, 0, has_esc_binding, |_| false)
+    }
+
+    /// Reads and decodes the next [`KeyEvent`] from `fd`, greedily resolving multi-byte
+    /// keymap prefix bindings (e.g. `^Xy`, `^X^Y`, UTF-8 `bindkey -s`) within `keytimeout_ms`.
+    pub fn next_event_with_prefix<W: OsWorld>(
+        &mut self,
+        world: &mut W,
+        fd: Fd,
+        esc_standalone: bool,
+        keytimeout_ms: i32,
+        has_exact_binding: impl Fn(&[u8]) -> bool,
+        has_longer_prefix: impl Fn(&[u8]) -> bool,
     ) -> ReadKeyOutcome {
         let pending = world.take_pending_signals_masked(ZLE_SIGNAL_MASK);
         if pending.contains(SIGINT) {
@@ -168,8 +198,47 @@ impl KeyDecoder {
             FillStatus::Eof => return ReadKeyOutcome::Eof,
         }
         let first = self.peek(0).expect("at least one byte buffered");
+        let check_prefix = has_longer_prefix(&[first])
+            && (first != 0x1b || !matches!(self.peek(1), Some(b'[' | b'O')));
+        if check_prefix {
+            let mut len = 1usize;
+            let mut best_exact = has_exact_binding(&[first]).then_some(1usize);
+            while has_longer_prefix(self.slice(0, len)) {
+                if self.available() <= len {
+                    let ready = world
+                        .poll_readable(&[fd], keytimeout_ms)
+                        .unwrap_or_default();
+                    if !ready.iter().any(|r| r.readable) {
+                        break;
+                    }
+                    if !matches!(self.read_more(world, fd), FillStatus::Ready) {
+                        break;
+                    }
+                }
+                if self.available() <= len {
+                    break;
+                }
+                len += 1;
+                if has_exact_binding(self.slice(0, len)) {
+                    best_exact = Some(len);
+                }
+            }
+            if let Some(matched_len) = best_exact
+                && matched_len > 1
+            {
+                let raw = self.slice(0, matched_len).to_vec();
+                self.consume(matched_len);
+                let kind = match std::str::from_utf8(&raw) {
+                    Ok(s) if s.chars().count() == 1 => {
+                        KeyKind::Char(s.chars().next().unwrap_or('\0'))
+                    }
+                    _ => KeyKind::Sequence,
+                };
+                return ReadKeyOutcome::Event(KeyEvent::new(&raw, kind));
+            }
+        }
         match first {
-            0x1b => self.decode_escape(world, fd, esc_standalone, has_esc_binding),
+            0x1b => self.decode_escape(world, fd, esc_standalone, has_exact_binding),
             0x7f => {
                 self.consume(1);
                 ReadKeyOutcome::Event(KeyEvent::new(b"\x7f", KeyKind::Backspace))

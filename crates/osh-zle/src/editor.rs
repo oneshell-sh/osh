@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::{ShellState, Value, VarFlags, WidgetKind};
+use osh_state::{KeyBinding, ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::{OsWorld, SavedTermios};
 
 use crate::ZleHost;
@@ -16,7 +16,9 @@ use crate::history_search::{HistoryNavigator, ISearchState};
 use crate::input::{
     KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome, SIGINT, SIGWINCH, ZLE_SIGNAL_MASK,
 };
-use crate::keymap::{keymap_uses_standalone_esc, resolve_widget_kind, resolve_widget_name};
+use crate::keymap::{
+    keymap_uses_standalone_esc, read_keytimeout_ms, resolve_widget_kind, resolve_widget_name,
+};
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
 use crate::sync::{WidgetContext, pull_from_state, push_to_state, read_scalar_bytes};
 
@@ -110,6 +112,7 @@ pub struct ZleEditor {
     pub(crate) fd_consec_errors: BTreeMap<i32, u8>,
     pub(crate) fd_burst_cycles: BTreeMap<i32, u8>,
     pub(crate) fd_injected_unread: bool,
+    pub(crate) macro_depth: u8,
 }
 
 impl ZleEditor {
@@ -158,6 +161,7 @@ impl ZleEditor {
         self.clear_next_frame = false;
         self.fd_consec_errors.clear();
         self.fd_burst_cycles.clear();
+        self.macro_depth = 0;
         if state.zle_unread_keys.is_empty() {
             self.fd_injected_unread = false;
         }
@@ -234,11 +238,22 @@ impl ZleEditor {
                 let outcome = if literal_mode {
                     self.decoder.next_literal(raw_guard.world_mut(), Fd::STDIN)
                 } else {
-                    self.decoder.next_event(
+                    if self.decoder.pending_len() == 0 {
+                        self.macro_depth = 0;
+                    }
+                    let keytimeout_ms = read_keytimeout_ms(state);
+                    self.decoder.next_event_with_prefix(
                         raw_guard.world_mut(),
                         Fd::STDIN,
                         esc_standalone,
-                        |seq| state.keymaps.lookup(active_km.as_bytes(), seq).is_some(),
+                        keytimeout_ms,
+                        |seq| {
+                            state
+                                .keymaps
+                                .lookup_binding(active_km.as_bytes(), seq)
+                                .is_some()
+                        },
+                        |pfx| state.keymaps.has_longer_prefix(active_km.as_bytes(), pfx),
                     )
                 };
 
@@ -326,6 +341,7 @@ impl ZleEditor {
                     }
                 }
                 LoopAction::Accept => {
+                    let was_invalidated = state.zle_invalidate_requested;
                     let requested_redraw =
                         self.apply_zle_display_requests(state, raw_guard.world_mut(), out_fd);
                     let full = self.buffer.full_line();
@@ -386,8 +402,12 @@ impl ZleEditor {
                     );
                     let raw_line = self.buffer.full_line();
                     raw_guard.restore_now();
-                    self.renderer
-                        .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
+                    if was_invalidated {
+                        self.renderer.reset();
+                    } else {
+                        self.renderer
+                            .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
+                    }
 
                     let final_line = if state.get_zsh_option("bang_hist").unwrap_or(true) {
                         let cwd = raw_guard.world().getcwd().map_or_else(
@@ -466,6 +486,17 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> LoopAction {
+        if let Some(KeyBinding::StringMacro(rep)) = state
+            .keymaps
+            .lookup_binding(self.active_keymap.as_bytes(), event.raw.as_bytes())
+            .cloned()
+        {
+            if self.macro_depth < 64 {
+                self.macro_depth = self.macro_depth.saturating_add(1);
+                self.decoder.prepend_bytes(rep.as_bytes());
+            }
+            return LoopAction::Continue;
+        }
         let Some(widget_name) = resolve_widget_name(state, self.active_keymap.as_bytes(), event)
         else {
             return LoopAction::Continue;

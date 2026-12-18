@@ -1,12 +1,12 @@
 //! `bindkey` builtin from `zsh/zle`.
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{KeyBinding, ShellState};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{write_all_fd, write_builtin_stderr};
+use crate::util::{is_utf8_locale, write_all_fd, write_builtin_stderr};
 
 /// `bindkey [-ev] [-a] [-M keymap] [-N new [old]] [-A old new] [-D keymap] [-lL] [-rs] [key [widget]]`
 pub(crate) fn builtin_bindkey<W: OsWorld>(
@@ -25,6 +25,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
     let mut new_km = false;
     let mut link_km = false;
     let mut delete_km = false;
+    let mut reset_defaults = false;
     let mut select_mode: Option<&'static str> = None;
     let mut prefix_filter: Option<Vec<u8>> = None;
     let mut fp = FlagParser::new(args);
@@ -43,6 +44,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
             b'N' => new_km = true,
             b'A' => link_km = true,
             b'D' => delete_km = true,
+            b'd' => reset_defaults = true,
             b'R' | b'm' => {}
             b'M' => match fp.take_arg_or_err(state, world, "bindkey", b'M') {
                 Ok(km) => {
@@ -60,6 +62,13 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
     }
 
     let rest = fp.rest();
+
+    if reset_defaults {
+        state.keymaps.reset_defaults();
+        if rest.is_empty() && !list_keymaps && !as_commands && select_mode.is_none() {
+            return Ok(ExitStatus::SUCCESS);
+        }
+    }
 
     if let Some(target) = select_mode {
         state.keymaps.select_main(target);
@@ -98,13 +107,14 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
 
     if delete_km {
         for km in rest {
-            let keys: Vec<SmallBytes> = state
-                .keymaps
-                .keymap_bindings(km.as_bytes())
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-            for k in keys {
-                let _ = state.keymaps.unbind(km.as_bytes(), k.as_bytes());
+            if !state.keymaps.delete_keymap(km.as_bytes()) {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "bindkey",
+                    &format!("no such keymap: {}", String::from_utf8_lossy(km.as_bytes())),
+                );
+                return Ok(ExitStatus::FAILURE);
             }
         }
         return Ok(ExitStatus::SUCCESS);
@@ -131,7 +141,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
             );
             return Ok(ExitStatus::FAILURE);
         };
-        let mut pairs: Vec<(&[u8], &[u8])> = bindings
+        let mut pairs: Vec<(&[u8], &KeyBinding)> = bindings
             .iter()
             .filter_map(|(k, v)| {
                 if let Some(ref pfx) = prefix_filter
@@ -139,7 +149,7 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
                 {
                     return None;
                 }
-                Some((k.as_bytes(), v.as_bytes()))
+                Some((k.as_bytes(), v))
             })
             .collect();
         pairs.sort_unstable_by_key(|(k, _)| *k);
@@ -147,11 +157,23 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
         for (k, v) in pairs {
             format_binding_line(
                 k,
-                v,
+                Some(v),
                 as_commands,
                 explicit_keymap.then_some(keymap.as_bytes()),
                 &mut out,
             );
+        }
+        let resolved_km = if keymap.as_bytes() == b"main" {
+            state.keymaps.main_target()
+        } else {
+            keymap.as_bytes()
+        };
+        if prefix_filter.is_none()
+            && !as_commands
+            && matches!(resolved_km, b"emacs" | b"viins")
+            && (is_utf8_locale(state) || state.hot_opt(osh_state::HotOptions::MULTIBYTE))
+        {
+            out.extend_from_slice(b"\"\\M-^@\"-\"\\M-^?\" self-insert\n");
         }
         write_all_fd(world, Fd::STDOUT, &out)?;
         return Ok(ExitStatus::SUCCESS);
@@ -159,14 +181,11 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
 
     if rest.len() == 1 {
         let seq = decode_bindkey_seq(rest[0].as_bytes());
-        let widget = state
-            .keymaps
-            .lookup(keymap.as_bytes(), &seq)
-            .map_or(b"undefined-key".as_slice(), SmallBytes::as_bytes);
+        let binding = state.keymaps.lookup_binding(keymap.as_bytes(), &seq);
         let mut out = Vec::new();
         format_binding_line(
             &seq,
-            widget,
+            binding,
             as_commands,
             explicit_keymap.then_some(keymap.as_bytes()),
             &mut out,
@@ -178,12 +197,15 @@ pub(crate) fn builtin_bindkey<W: OsWorld>(
     let mut i = 0usize;
     while i + 1 < rest.len() {
         let seq = decode_bindkey_seq(rest[i].as_bytes());
-        let target = if string_mode {
-            SmallBytes::from(decode_bindkey_seq(rest[i + 1].as_bytes()))
+        let ok = if string_mode {
+            let rep = SmallBytes::from(decode_bindkey_seq(rest[i + 1].as_bytes()));
+            state.keymaps.bind_string(keymap.as_bytes(), seq, rep)
         } else {
-            rest[i + 1].clone()
+            state
+                .keymaps
+                .bind(keymap.as_bytes(), seq, rest[i + 1].clone())
         };
-        if !state.keymaps.bind(keymap.as_bytes(), seq, target) {
+        if !ok {
             write_builtin_stderr(
                 state,
                 world,
@@ -239,7 +261,7 @@ fn create_new_keymap<W: OsWorld>(
         write_builtin_stderr(state, world, "bindkey", "not enough arguments for -N");
         return Ok(ExitStatus::FAILURE);
     };
-    let copied: Option<Vec<(SmallBytes, SmallBytes)>> = rest.get(1).and_then(|old| {
+    let copied: Option<Vec<(SmallBytes, KeyBinding)>> = rest.get(1).and_then(|old| {
         state
             .keymaps
             .keymap_bindings(old.as_bytes())
@@ -260,7 +282,7 @@ fn create_new_keymap<W: OsWorld>(
     let _ = state.keymaps.new_keymap(new_name.clone());
     if let Some(pairs) = copied {
         for (k, v) in pairs {
-            state.keymaps.bind(new_name.as_bytes(), k, v);
+            state.keymaps.bind_entry(new_name.as_bytes(), k, v);
         }
     }
     Ok(ExitStatus::SUCCESS)
@@ -268,7 +290,7 @@ fn create_new_keymap<W: OsWorld>(
 
 fn format_binding_line(
     seq: &[u8],
-    widget: &[u8],
+    binding: Option<&KeyBinding>,
     as_command: bool,
     keymap: Option<&[u8]>,
     out: &mut Vec<u8>,
@@ -280,11 +302,22 @@ fn format_binding_line(
             out.extend_from_slice(km);
             out.push(b' ');
         }
+        if matches!(binding, Some(KeyBinding::StringMacro(_))) {
+            out.extend_from_slice(b"-s ");
+        }
     }
     out.push(b'"');
     format_bindkey_seq(seq, out);
     out.extend_from_slice(b"\" ");
-    out.extend_from_slice(widget);
+    match binding {
+        Some(KeyBinding::Widget(w)) => out.extend_from_slice(w.as_bytes()),
+        Some(KeyBinding::StringMacro(s)) => {
+            out.push(b'"');
+            format_bindkey_seq(s.as_bytes(), out);
+            out.push(b'"');
+        }
+        None => out.extend_from_slice(b"undefined-key"),
+    }
     out.push(b'\n');
 }
 

@@ -42,6 +42,19 @@ pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> Wid
     WidgetKind::Builtin(SmallBytes::from_slice(stripped))
 }
 
+/// Returns `$KEYTIMEOUT` in milliseconds (Zsh units are hundredths of a second; default 400ms).
+#[must_use]
+pub(crate) fn read_keytimeout_ms(state: &ShellState) -> i32 {
+    let cs = state
+        .interner
+        .lookup(b"KEYTIMEOUT")
+        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_int())
+        .unwrap_or(40);
+    (cs.clamp(1, 500) * 10) as i32
+}
+
 /// Returns `true` when `active_keymap` treats bare `ESC` (`\x1b`) as a standalone
 /// widget trigger (such as `vi-cmd-mode` in `viins`).
 #[must_use]

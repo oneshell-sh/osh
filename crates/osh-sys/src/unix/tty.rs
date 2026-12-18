@@ -118,6 +118,9 @@ pub(super) fn raw_mode_enter(fd: Fd) -> Result<SavedTermios, SysError> {
     unsafe {
         libc::cfmakeraw(&raw mut raw);
     }
+    // Preserve output post-processing (`OPOST`/`ONLCR`) matching Zsh `zsetterm`, so `\n` written
+    // by user widgets (`print -lr`) translates cleanly to `\r\n` on PTYs.
+    raw.c_oflag = orig.c_oflag;
     raw.c_cc[libc::VMIN] = 1;
     raw.c_cc[libc::VTIME] = 0;
     tcsetattr_retry(fd, &raw)?;

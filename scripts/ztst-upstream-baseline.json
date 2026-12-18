@@ -52,6 +52,7 @@
     "W01history.ztst",
     "W02jobs.ztst",
     "W03jobparameters.ztst",
+    "X03zlebindkey.ztst",
     "Z01is-at-least.ztst",
     "Z02zmathfunc.ztst",
     "Z03run-help.ztst"
@@ -107,9 +108,8 @@
       "reason": "Upstream Zsh 5.9.2 TBD bug: wait %% returns 0 in Zsh 5.9.2 while osh returns POSIX-correct 127"
     },
     "X02zlevi.ztst": {
-      "max_failed_cases": 94,
+      "max_failed_cases": 90,
       "expected_failures": [
-        "output differs | change last character in buffer",
         "output differs | change forward to matching bracket",
         "output differs | delete backwards to matching bracket",
         "output differs | delete empty line",
@@ -122,8 +122,6 @@
         "output differs | don't indent blank lines",
         "output differs | additional indentation",
         "output differs | indent with one character on final line",
-        "output differs | yank left moves the cursor",
-        "output differs | yank right leaves the cursor",
         "output differs | yank up line moves cursor up but not to buffer start",
         "output differs | yank down line leaves the cursor",
         "output differs | yank up clears lastcol",
@@ -154,7 +152,6 @@
         "output differs | repeat initial edit with non-blank starting line",
         "output differs | repeat initial edit with overstrike set",
         "output differs | use of vi-repeat as the motion and repeat after a failed change",
-        "output differs | use of undo in vi insert mode",
         "output differs | vi mode undo of initial and subsequent change",
         "output differs | undo invoked twice",
         "output differs | undo in insert mode, redo in command",
@@ -205,21 +202,6 @@
         "output differs | in argument for different arguments"
       ],
       "reason": "ZLE vi-mode editing/motions/text-objects (comptestinit %prep passes 100%)"
-    },
-    "X03zlebindkey.ztst": {
-      "max_failed_cases": 9,
-      "expected_failures": [
-        "output differs | bindkey -s",
-        "output differs | bindkey with multiple definitions associated with prefix",
-        "output differs | bindkey output",
-        "output differs | creating keymaps from existing keymaps",
-        "output differs | deleting keymaps",
-        "bad status 1, expected 0 | in multibyte mode all bytes with bit 7 set start self-insert",
-        "output differs | bindkey -s multibyte characters",
-        "output differs | history expansion of failed command substitution using magic-space binding",
-        "output differs | delete all keymaps after expanding keymapnamtab"
-      ],
-      "reason": "ZLE bindkey -s / keymap prefix & quoting edge cases (comptestinit %prep passes 100%)"
     },
     "Y01completion.ztst": {
       "max_failed_cases": 30,
@@ -272,6 +254,7 @@
         "output differs | Match Error for \"m:{0-9}={\"",
         "output differs | Match Error for \"m:{0-9}={0-\"",
         "output differs | Match Error for \"m:{0-9}={-\"",
+        "output differs | Match Error \"r:\"",
         "output differs | Documentation example for options, input \"nolistbee\"",
         "output differs | Documentation example for options, input \"list_bee\"",
         "output differs | Documentation example for options, input \"ListBee\"",
@@ -300,6 +283,7 @@
         "output differs | Bug from workers 10886",
         "output differs | Erratic completion bug from workers 11081: bui > build.out[] > build[.]out > build.out[] > build.out1[] > build.out2[]",
         "output differs | Non-bug from workers 11388",
+        "output differs | Non-bug from workers 11388",
         "output differs | Disappearing characters bug from workers 11586: c00\\t -> c0[], c00\\t -> c0.abc[], c00.\\t -> c0.abc[]",
         "output differs | First test from workers 12995",
         "output differs | Second test from workers 12995",
@@ -308,9 +292,7 @@
         "output differs | First test from workers 13345",
         "output differs | Disappearing character bug from workers 13345: a-b_2\\t -> a-b__",
         "output differs | Test for insert positions",
-        "output differs | Test for wildcard left anchor with partial word right anchors",
-        "output differs | Match Error \"r:\"",
-        "output differs | Non-bug from workers 11388"
+        "output differs | Test for wildcard left anchor with partial word right anchors"
       ],
       "reason": "zsh/complete matcher-list engine (comptestinit %prep passes 100%)"
     },
@@ -327,6 +309,7 @@
         "output differs | -+",
         "output differs | option beginning with + and -.",
         "output differs | option beginning with + and -, specified the other way around",
+        "output differs | mix of + and - and exclusion of stacked options",
         "output differs | mix of + and - and exclusion of stacked options",
         "output differs | two option arguments",
         "output differs | option argument to ignored option",
@@ -359,11 +342,12 @@
         "output differs | rest arguments with three colons following optional argument",
         "output differs | rest arguments with three colons following optional argument to an option",
         "output differs | words array in rest arguments",
+        "output differs | opt_args",
         "output differs | options and words (zsh-workers:12257)",
         "output differs | matcher applies to options but not rest arguments",
         "output differs | matcher in combination with sets (implies separate cadef structure)",
         "output differs | option after --",
-        "output differs | disallowed option after --",
+        "error output differs | disallowed option after --",
         "output differs | allowed option before --",
         "output differs | only first of duplicate -- is ignored",
         "output differs | option after a word",
@@ -411,9 +395,7 @@
         "output differs | with message two tabs will start menu completion",
         "output differs | with message and _oldlist, two tabs will start menu completion",
         "output differs | partial completion of option with an argument",
-        "output differs | with -W options mixed with arguments",
-        "output differs | mix of + and - and exclusion of stacked options",
-        "output differs | opt_args"
+        "output differs | with -W options mixed with arguments"
       ],
       "reason": "zsh/complete _arguments engine (comptestinit %prep passes 100%)"
     }

@@ -202,12 +202,43 @@ impl WidgetTable {
     }
 }
 
-type KeymapBindings = FxHashMap<SmallBytes, SmallBytes>;
+/// Target bound to a key sequence in [`KeymapTable`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum KeyBinding {
+    /// Invoke a ZLE widget by name (`bindkey seq widget`).
+    Widget(SmallBytes),
+    /// Replay raw replacement bytes into the ZLE input queue (`bindkey -s seq str`).
+    StringMacro(SmallBytes),
+}
+
+impl KeyBinding {
+    /// Returns the widget name if this binding invokes a widget, or `None` for string macros.
+    #[inline]
+    #[must_use]
+    pub fn as_widget(&self) -> Option<&SmallBytes> {
+        match self {
+            Self::Widget(w) => Some(w),
+            Self::StringMacro(_) => None,
+        }
+    }
+
+    /// Returns the underlying byte payload (widget name or macro replacement string).
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Widget(w) | Self::StringMacro(w) => w.as_bytes(),
+        }
+    }
+}
+
+type KeymapBindings = FxHashMap<SmallBytes, KeyBinding>;
+type KeymapLinks = FxHashMap<SmallBytes, SmallBytes>;
 type KeymapStore = FxHashMap<SmallBytes, KeymapBindings>;
 
 struct DefaultKeymaps {
     maps: KeymapStore,
-    links: KeymapBindings,
+    links: KeymapLinks,
 }
 
 fn default_keymaps() -> &'static DefaultKeymaps {
@@ -230,7 +261,10 @@ fn default_keymaps() -> &'static DefaultKeymaps {
             (b"\x1b[C".as_slice(), "forward-char"),
             (b"\x1b[D".as_slice(), "backward-char"),
         ] {
-            emacs.insert(SmallBytes::from_slice(seq), SmallBytes::from(widget));
+            emacs.insert(
+                SmallBytes::from_slice(seq),
+                KeyBinding::Widget(SmallBytes::from(widget)),
+            );
         }
 
         let mut viins = FxHashMap::default();
@@ -241,7 +275,10 @@ fn default_keymaps() -> &'static DefaultKeymaps {
             (b"\x1b".as_slice(), "vi-cmd-mode"),
             (b"\t".as_slice(), "expand-or-complete"),
         ] {
-            viins.insert(SmallBytes::from_slice(seq), SmallBytes::from(widget));
+            viins.insert(
+                SmallBytes::from_slice(seq),
+                KeyBinding::Widget(SmallBytes::from(widget)),
+            );
         }
 
         let mut vicmd = FxHashMap::default();
@@ -253,15 +290,21 @@ fn default_keymaps() -> &'static DefaultKeymaps {
             (b"j".as_slice(), "down-line-or-history"),
             (b"k".as_slice(), "up-line-or-history"),
         ] {
-            vicmd.insert(SmallBytes::from_slice(seq), SmallBytes::from(widget));
+            vicmd.insert(
+                SmallBytes::from_slice(seq),
+                KeyBinding::Widget(SmallBytes::from(widget)),
+            );
         }
 
         let mut maps = FxHashMap::default();
+        maps.insert(SmallBytes::from(".safe"), FxHashMap::default());
+        maps.insert(SmallBytes::from("command"), FxHashMap::default());
         maps.insert(SmallBytes::from("emacs"), emacs);
-        maps.insert(SmallBytes::from("viins"), viins);
-        maps.insert(SmallBytes::from("vicmd"), vicmd);
         maps.insert(SmallBytes::from("isearch"), FxHashMap::default());
-        maps.insert(SmallBytes::from("menuselect"), FxHashMap::default());
+        maps.insert(SmallBytes::from("vicmd"), vicmd);
+        maps.insert(SmallBytes::from("viins"), viins);
+        maps.insert(SmallBytes::from("viopp"), FxHashMap::default());
+        maps.insert(SmallBytes::from("visual"), FxHashMap::default());
 
         let mut links = FxHashMap::default();
         links.insert(SmallBytes::from("main"), SmallBytes::from("emacs"));
@@ -270,12 +313,12 @@ fn default_keymaps() -> &'static DefaultKeymaps {
     })
 }
 
-/// ZLE keymap store (`main`/`emacs`/`viins`/`vicmd`/`isearch`/`menuselect`) with lazy
-/// initialization so non-interactive startup allocates nothing.
+/// ZLE keymap store (`.safe`/`command`/`emacs`/`isearch`/`main`/`vicmd`/`viins`/`viopp`/`visual`)
+/// with lazy initialization so non-interactive startup allocates nothing.
 #[derive(Clone, Default, Debug)]
 pub struct KeymapTable {
     maps: KeymapStore,
-    links: KeymapBindings,
+    links: KeymapLinks,
     initialized: bool,
 }
 
@@ -307,7 +350,7 @@ impl KeymapTable {
         }
     }
 
-    /// Binds `seq` to `widget` in `keymap` (following keymap links such as `main`).
+    /// Binds `seq` to widget `widget` in `keymap` (following keymap links such as `main`).
     ///
     /// Returns `true` if `keymap` resolved to an existing keymap.
     pub fn bind(
@@ -316,28 +359,89 @@ impl KeymapTable {
         seq: impl Into<SmallBytes>,
         widget: impl Into<SmallBytes>,
     ) -> bool {
+        self.bind_entry(keymap, seq, KeyBinding::Widget(widget.into()))
+    }
+
+    /// Binds `seq` to a string macro (`bindkey -s`) in `keymap`.
+    pub fn bind_string(
+        &mut self,
+        keymap: &[u8],
+        seq: impl Into<SmallBytes>,
+        replacement: impl Into<SmallBytes>,
+    ) -> bool {
+        self.bind_entry(keymap, seq, KeyBinding::StringMacro(replacement.into()))
+    }
+
+    /// Inserts a typed [`KeyBinding`] entry into `keymap`.
+    pub fn bind_entry(
+        &mut self,
+        keymap: &[u8],
+        seq: impl Into<SmallBytes>,
+        binding: KeyBinding,
+    ) -> bool {
         self.ensure_initialized();
         let resolved = self.resolve_keymap_owned(keymap);
         let Some(bindings) = self.maps.get_mut(resolved.as_bytes()) else {
             return false;
         };
-        bindings.insert(seq.into(), widget.into());
+        bindings.insert(seq.into(), binding);
         true
     }
 
-    /// Removes the binding for `seq` from `keymap`, returning the previous widget name.
-    pub fn unbind(&mut self, keymap: &[u8], seq: &[u8]) -> Option<SmallBytes> {
+    /// Removes the binding for `seq` from `keymap`, returning the previous binding.
+    pub fn unbind(&mut self, keymap: &[u8], seq: &[u8]) -> Option<KeyBinding> {
         self.ensure_initialized();
         let resolved = self.resolve_keymap_owned(keymap);
         self.maps.get_mut(resolved.as_bytes())?.remove(seq)
     }
 
-    /// Looks up the widget bound to `seq` in `keymap` (following links such as `main`).
+    /// Looks up the widget name bound to `seq` in `keymap` (following links such as `main`).
     #[must_use]
     pub fn lookup(&self, keymap: &[u8], seq: &[u8]) -> Option<&SmallBytes> {
+        self.lookup_binding(keymap, seq)?.as_widget()
+    }
+
+    /// Looks up the full [`KeyBinding`] bound to `seq` in `keymap` (following links).
+    #[must_use]
+    pub fn lookup_binding(&self, keymap: &[u8], seq: &[u8]) -> Option<&KeyBinding> {
         let (maps, links) = self.effective_tables();
         let target = resolve_link(links, keymap);
         maps.get(target)?.get(seq)
+    }
+
+    /// Returns `true` if `keymap` has any binding strictly longer than `prefix` starting with `prefix`.
+    #[must_use]
+    pub fn has_longer_prefix(&self, keymap: &[u8], prefix: &[u8]) -> bool {
+        let (maps, links) = self.effective_tables();
+        let target = resolve_link(links, keymap);
+        let Some(bindings) = maps.get(target) else {
+            return false;
+        };
+        bindings
+            .keys()
+            .any(|k| k.as_bytes().len() > prefix.len() && k.as_bytes().starts_with(prefix))
+    }
+
+    /// Deletes keymap or link `name` (`bindkey -D name`), protecting `.safe`.
+    pub fn delete_keymap(&mut self, name: &[u8]) -> bool {
+        if name == b".safe" {
+            return false;
+        }
+        self.ensure_initialized();
+        let removed_link = self.links.remove(name).is_some();
+        let removed_map = self.maps.remove(name).is_some();
+        if removed_map {
+            self.links.retain(|_, target| target.as_bytes() != name);
+        }
+        removed_link || removed_map
+    }
+
+    /// Deletes all existing keymaps and restores Zsh default keymaps (`bindkey -d`).
+    pub fn reset_defaults(&mut self) {
+        let defaults = default_keymaps();
+        self.maps = defaults.maps.clone();
+        self.links = defaults.links.clone();
+        self.initialized = true;
     }
 
     /// Links `main` to `target` (e.g. `emacs` for `bindkey -e`, `viins` for `bindkey -v`).
@@ -387,7 +491,7 @@ impl KeymapTable {
 
     /// Returns the full binding map for `keymap` (following links).
     #[must_use]
-    pub fn keymap_bindings(&self, keymap: &[u8]) -> Option<&FxHashMap<SmallBytes, SmallBytes>> {
+    pub fn keymap_bindings(&self, keymap: &[u8]) -> Option<&FxHashMap<SmallBytes, KeyBinding>> {
         let (maps, links) = self.effective_tables();
         let target = resolve_link(links, keymap);
         maps.get(target)
@@ -403,7 +507,7 @@ impl KeymapTable {
         names
     }
 
-    fn effective_tables(&self) -> (&KeymapStore, &KeymapBindings) {
+    fn effective_tables(&self) -> (&KeymapStore, &KeymapLinks) {
         if self.initialized {
             (&self.maps, &self.links)
         } else {

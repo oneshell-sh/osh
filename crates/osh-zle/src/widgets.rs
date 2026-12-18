@@ -21,14 +21,40 @@ impl ZleEditor {
     ) -> LoopAction {
         let wordchars = read_wordchars(state);
         match name {
-            b"self-insert" | b"magic-space" => {
+            b"self-insert" | b"self-insert-unmeta" => {
                 if let KeyKind::Char(ch) = event.kind {
                     self.buffer.insert_char(ch);
                     self.history_nav.reset();
-                } else if name == b"magic-space" {
-                    self.buffer.insert_char(' ');
-                    self.history_nav.reset();
                 }
+            }
+            b"magic-space" => {
+                if state.get_zsh_option("bang_hist").unwrap_or(true)
+                    && self.buffer.lbuffer().contains('!')
+                {
+                    let cwd = world.getcwd().map_or_else(
+                        |_| std::path::PathBuf::from("/"),
+                        |c| {
+                            std::path::PathBuf::from(
+                                String::from_utf8_lossy(c.as_bytes()).into_owned(),
+                            )
+                        },
+                    );
+                    if let Ok(outcome) = crate::history_expand::expand_history_line_mut(
+                        self.buffer.lbuffer().as_bytes(),
+                        &mut state.history,
+                        &cwd,
+                    ) && outcome.expanded
+                    {
+                        let rbuf = self.buffer.rbuffer().to_owned();
+                        let expanded =
+                            String::from_utf8_lossy(outcome.line.as_bytes()).into_owned();
+                        let cursor = expanded.chars().count();
+                        self.buffer
+                            .set_text_and_cursor_char(expanded + &rbuf, cursor);
+                    }
+                }
+                self.buffer.insert_char(' ');
+                self.history_nav.reset();
             }
             b"bracketed-paste" => {
                 if let KeyKind::Paste(ref text) = event.kind {

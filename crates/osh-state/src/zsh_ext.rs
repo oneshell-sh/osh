@@ -2,7 +2,7 @@ use osh_core::{SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
 pub use crate::module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
-pub use crate::zsh_zle::{KeymapTable, WidgetKind, WidgetTable};
+pub use crate::zsh_zle::{KeyBinding, KeymapTable, WidgetKind, WidgetTable};
 
 /// Options recorded by `autoload` for a lazy-loaded shell function (`autoload -Uz`, `-Xk`, etc.).
 #[derive(Clone, Eq, PartialEq, Hash, Default, Debug)]

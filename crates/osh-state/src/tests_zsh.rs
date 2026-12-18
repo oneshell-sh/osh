@@ -211,7 +211,10 @@ fn keymap_table_defaults_bind_unbind_links_and_main_selection() {
         Some(&SmallBytes::from("vi-insert"))
     );
     assert!(fresh.keymap_bindings(b"isearch").is_some());
-    assert!(fresh.keymap_bindings(b"menuselect").is_some());
+    assert!(fresh.keymap_bindings(b".safe").is_some());
+    assert!(fresh.keymap_bindings(b"command").is_some());
+    assert!(fresh.keymap_bindings(b"viopp").is_some());
+    assert!(fresh.keymap_bindings(b"visual").is_some());
 
     let mut km = KeymapTable::new();
     assert!(km.bind(b"main", b"\x12".as_slice(), "atuin-search"));
@@ -221,7 +224,7 @@ fn keymap_table_defaults_bind_unbind_links_and_main_selection() {
     );
     assert_eq!(
         km.unbind(b"main", b"\x12"),
-        Some(SmallBytes::from("atuin-search"))
+        Some(crate::KeyBinding::Widget(SmallBytes::from("atuin-search")))
     );
     assert_eq!(km.lookup(b"main", b"\x12"), None);
 
