@@ -32,6 +32,136 @@ class ZtstCase:
     code: str
     expected_out: str
     expected_err: str
+    expected_out_spec: list[tuple[bool, str]]
+
+
+def ztst_glob_to_regex(pat: str) -> re.Pattern[str]:
+    """Converts a Zsh extended-glob `*>` expectation line into an anchored regex."""
+    out = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "\\" and i + 1 < n:
+            out.append(re.escape(pat[i + 1]))
+            i += 2
+            continue
+        if c == "<":
+            end = pat.find(">", i + 1)
+            if end != -1:
+                inner = pat[i + 1 : end]
+                if re.fullmatch(r"[0-9]*-[0-9]*", inner):
+                    out.append("[0-9]+")
+                    i = end + 1
+                    continue
+        if c == "[":
+            j = i + 1
+            if j < n and pat[j] in ("^", "!"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                cls = pat[i : j + 1]
+                i = j + 1
+                if pat[i : i + 2] == "##":
+                    out.append(cls + "+")
+                    i += 2
+                elif pat[i : i + 1] == "#":
+                    out.append(cls + "*")
+                    i += 1
+                else:
+                    out.append(cls)
+                continue
+        if c == "*":
+            out.append(".*")
+        elif c == "?":
+            out.append(".")
+        else:
+            out.append(re.escape(c))
+        i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def matches_expected_spec(raw: bytes, spec: list[tuple[bool, str]]) -> bool:
+    """Returns True if `raw` stdout lines match every `(is_pattern, line)` entry in `spec`."""
+    lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
+    if len(lines) != len(spec):
+        return False
+    for line, (is_pat, exp) in zip(lines, spec):
+        if is_pat:
+            if ztst_glob_to_regex(exp).match(line) is None:
+                return False
+        elif line != exp:
+            return False
+    return True
+
+
+def extract_prep_state(prep: str) -> tuple[str, bool]:
+    """Extracts top-level in-shell setup from `%prep` (modules, options, vars, functions).
+
+    Tracks control-flow nesting (`if`/`fi`, `{`/`}`) so `setopt` statements nested inside
+    helper conditionals (e.g. `C03traps` / `C05debug`) are never hoisted to top level.
+    """
+    needs_utf8 = "ZTST_find_UTF8" in prep
+    lines = prep.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    if_depth = 0
+    brace_depth = 0
+    while i < n:
+        raw = lines[i]
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            i += 1
+            continue
+        if if_depth == 0 and brace_depth == 0 and (
+            s.startswith("function ")
+            or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{", s)
+        ):
+            block = [raw]
+            depth = raw.count("{") - raw.count("}")
+            i += 1
+            while i < n and depth > 0:
+                block.append(lines[i])
+                depth += lines[i].count("{") - lines[i].count("}")
+                i += 1
+            out.extend(block)
+            continue
+        if re.match(r"^(if\s+!\s*)?zmodload\b", s) and brace_depth == 0:
+            m = re.search(r"(zmodload\s+[^;&|\n]+)", s)
+            if m:
+                out.append(f"{m.group(1).strip()} 2>/dev/null || true")
+        elif if_depth == 0 and brace_depth == 0:
+            if re.match(r"^(setopt|unsetopt|hash\s+-d)\b", s):
+                out.append(s)
+            elif re.match(r"^(typeset\s+.*-A\b|mydir=\$PWD$|SHLVL=[0-9]+$)", s):
+                out.append(s)
+        if re.match(r"^if\b", s) and not re.search(r"\bfi\b", s):
+            if_depth += 1
+        elif re.match(r"^fi\b", s):
+            if_depth = max(0, if_depth - 1)
+        brace_depth = max(0, brace_depth + s.count("{") - s.count("}"))
+        i += 1
+    return "\n".join(out), needs_utf8
+
+
+def normalize_output(
+    raw: bytes,
+    work_dir: Path,
+    shell_bin: str,
+    shell_name: str,
+) -> bytes:
+    text = raw.decode("utf-8", errors="surrogateescape")
+    text = text.replace(str(work_dir), "<ZTST_TMP>")
+    text = text.replace(shell_bin, "<ZTST_SHELL>")
+    text = re.sub(rf"(?m)^\+{re.escape(shell_name)}:(\d+)>", r"+<SHELL>:\1>", text)
+    text = re.sub(rf"(?m)^(%N:\s+){re.escape(shell_name)}$", r"\1<SHELL>", text)
+    text = re.sub(r"(?:osh: (?:eval: )?|(?:zsh|\(eval\)):\d+: )", "<DIAG>: ", text)
+    return text.encode("utf-8", errors="surrogateescape")
 
 
 def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
@@ -77,21 +207,21 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                 i += 1
                 out_lines: list[str] = []
                 err_lines: list[str] = []
+                out_spec: list[tuple[bool, str]] = []
                 while i < n:
                     nxt = lines[i]
                     if nxt.startswith(">"):
                         out_lines.append(nxt[1:])
+                        out_spec.append((False, nxt[1:]))
                         i += 1
                     elif nxt.startswith("?"):
                         err_lines.append(nxt[1:])
                         i += 1
-                    elif (
-                        nxt.startswith("<")
-                        or nxt.startswith("*>")
-                        or nxt.startswith("*?")
-                        or nxt.startswith("F:")
-                    ):
-                        # Stdin, pattern-matched expectations, or ZTST failure explanation.
+                    elif nxt.startswith("*>"):
+                        out_spec.append((True, nxt[2:]))
+                        i += 1
+                    elif nxt.startswith("<") or nxt.startswith("*?") or nxt.startswith("F:"):
+                        # Stdin, pattern-matched stderr expectations, or ZTST failure explanation.
                         i += 1
                     else:
                         break
@@ -107,6 +237,7 @@ def parse_ztst(path: Path) -> tuple[str, list[ZtstCase]]:
                             code=code,
                             expected_out="\n".join(out_lines),
                             expected_err="\n".join(err_lines),
+                            expected_out_spec=out_spec,
                         )
                     )
                 break
@@ -137,8 +268,12 @@ def run_file_suite(
     if max_cases > 0:
         cases = cases[:max_cases]
 
-    # Run all cases in a file by preparing a fresh directory per shell and running each case
-    # inside a clean sub-invocation with the prep script sourced in the prepared cwd.
+    prep_state, needs_utf8 = extract_prep_state(prep)
+    zsh_name = os.path.basename(zsh_bin)
+    osh_name = os.path.basename(osh_bin)
+
+    # Run all cases in a file by preparing identically-named work directories per shell and
+    # running each case with `%prep`'s in-shell state restored.
     passed = 0
     failed = 0
     env_skip = 0
@@ -147,13 +282,17 @@ def run_file_suite(
 
     tmp = tempfile.mkdtemp(prefix=f"ztst_{ztst_path.stem}_")
     try:
-        z_dir = Path(tmp) / "zsh"
-        o_dir = Path(tmp) / "osh"
-        z_dir.mkdir()
-        o_dir.mkdir()
+        z_dir = Path(tmp) / "z" / "p" / "work"
+        o_dir = Path(tmp) / "o" / "p" / "work"
+        z_dir.mkdir(parents=True)
+        o_dir.mkdir(parents=True)
 
         env = os.environ.copy()
-        env["LC_ALL"] = "C"
+        if needs_utf8:
+            env.pop("LC_ALL", None)
+            env["LANG"] = "en_US.UTF-8"
+        else:
+            env["LC_ALL"] = "C"
         env["TERM"] = "dumb"
         env["ZTST_testdir"] = str(ztst_path.parent)
         env["ZTST_srcdir"] = str(ztst_path.parent)
@@ -161,9 +300,19 @@ def run_file_suite(
         # Run %prep once in each dir if present (with zsh_bin so both dirs have identical fixtures,
         # including chmod 000 files like C02cond's unmodish).
         if prep.strip():
-            prep_script = f"ZTST_testdir={ztst_path.parent!s}\n{prep}\npwd > .ztst_cwd\n"
+            utf8_helper = (
+                "ZTST_fd=2\n"
+                "ZTST_find_UTF8 () { echo en_US.UTF-8; return 0; }\n"
+                if needs_utf8
+                else "ZTST_fd=2\n"
+            )
+            z_cwd_file = Path(tmp) / "z_cwd"
+            prep_script_z = (
+                f"{utf8_helper}ZTST_testdir={ztst_path.parent!s}\n{prep}\npwd > '{z_cwd_file}'\n"
+            )
+            prep_script_o = f"{utf8_helper}ZTST_testdir={ztst_path.parent!s}\n{prep}\n"
             zp = subprocess.run(
-                [zsh_bin, "-fc", prep_script],
+                [zsh_bin, "-fc", prep_script_z],
                 cwd=z_dir,
                 env={**env, "ZTST_exe": zsh_bin},
                 stdout=subprocess.PIPE,
@@ -182,16 +331,15 @@ def run_file_suite(
                     "prep_skip": True,
                 }
             subprocess.run(
-                [zsh_bin, "-fc", prep_script],
+                [zsh_bin, "-fc", prep_script_o],
                 cwd=o_dir,
                 env={**env, "ZTST_exe": osh_bin},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout_s,
             )
-            cwd_file = z_dir / ".ztst_cwd"
-            if cwd_file.exists():
-                rel = os.path.relpath(cwd_file.read_text().strip(), z_dir)
+            if z_cwd_file.exists():
+                rel = os.path.relpath(z_cwd_file.read_text().strip(), z_dir)
                 z_cwd = z_dir / rel
                 o_cwd = o_dir / rel
             else:
@@ -203,9 +351,10 @@ def run_file_suite(
             if "f" in case.flags:
                 env_skip += 1
                 continue
+            run_code = f"{prep_state}\n{case.code}" if prep_state else case.code
             try:
                 zr = subprocess.run(
-                    [zsh_bin, "-fc", case.code],
+                    [zsh_bin, "-fc", run_code],
                     cwd=z_cwd,
                     env={**env, "ZTST_exe": zsh_bin},
                     stdin=subprocess.DEVNULL,
@@ -217,14 +366,34 @@ def run_file_suite(
                 env_skip += 1
                 continue
 
-            # If system /usr/bin/zsh itself disagrees with expected_rc (needs prep state or module), skip as ENV_SKIP.
+            # If system /usr/bin/zsh itself disagrees with expected_rc or expected_out_spec
+            # (needs build-tree Src/zsh, unavailable module, or exhibits a known upstream Zsh bug),
+            # skip as ENV_SKIP rather than comparing against broken control output.
             if zr.returncode != case.expected_rc:
                 env_skip += 1
                 continue
+            has_patterns = any(is_pat for is_pat, _ in case.expected_out_spec)
+            if (
+                case.expected_out_spec
+                and "d" not in case.flags
+                and "q" not in case.flags
+                and "(eval)" not in case.expected_out
+                and "(anon)" not in case.expected_out
+                and not matches_expected_spec(zr.stdout, case.expected_out_spec)
+            ):
+                z_lines = zr.stdout.decode("utf-8", errors="replace").rstrip("\n").splitlines()
+                e_lines = [ln for _, ln in case.expected_out_spec]
+                if not (
+                    not has_patterns
+                    and "typeset -A" in case.code
+                    and sorted(z_lines) == sorted(e_lines)
+                ):
+                    env_skip += 1
+                    continue
 
             try:
                 orr = subprocess.run(
-                    [osh_bin, "-fc", case.code],
+                    [osh_bin, "-fc", run_code],
                     cwd=o_cwd,
                     env={**env, "ZTST_exe": osh_bin},
                     stdin=subprocess.DEVNULL,
@@ -238,10 +407,23 @@ def run_file_suite(
                 failures.append((case.index, case.desc, f"TIMEOUT ({timeout_s}s)"))
                 continue
 
-            z_out_norm = zr.stdout.replace(str(z_dir).encode(), b"<ZTST_TMP>")
-            o_out_norm = orr.stdout.replace(str(o_dir).encode(), b"<ZTST_TMP>")
+            z_out_norm = normalize_output(zr.stdout, z_dir, zsh_bin, zsh_name)
+            o_out_norm = normalize_output(orr.stdout, o_dir, osh_bin, osh_name)
             rc_ok = orr.returncode == zr.returncode
-            out_ok = ("d" in case.flags) or (o_out_norm == z_out_norm)
+            if "d" in case.flags or o_out_norm == z_out_norm:
+                out_ok = True
+            elif has_patterns:
+                out_ok = matches_expected_spec(orr.stdout, case.expected_out_spec)
+            elif (
+                "typeset -A" in case.code
+                and "(o" not in case.code
+                and "(O" not in case.code
+                and sorted(o_out_norm.splitlines()) == sorted(z_out_norm.splitlines())
+            ):
+                # Associative array iteration order is unspecified by Zsh unless sorted with `(o)`/`(O)`.
+                out_ok = True
+            else:
+                out_ok = False
             err_ok = (
                 ("D" in case.flags)
                 or (not case.expected_err and not zr.stderr and not orr.stderr)

@@ -25,6 +25,8 @@ jobs:
               - 'Cargo.lock'
               - 'crates/**'
               - 'scripts/check-structure.sh'
+              - 'scripts/check-ztst.sh'
+              - 'scripts/run-ztst.py'
 
   rust:
     needs: changes
@@ -75,3 +77,32 @@ jobs:
           key: miri
       - name: Miri
         run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-mir --locked
+
+  ztst:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_TERM_COLOR: always
+      ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install control zsh and UTF-8 locale
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh locales
+          sudo locale-gen en_US.UTF-8
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zsh-5.9.2-ztst
+          key: zsh-5.9.2-ztst-ddee3e7a
+      - name: Build osh binary
+        run: cargo build --bin osh --locked
+      - name: Run upstream Zsh 5.9.2 .ztst differential suite (100% gate)
+        run: bash scripts/check-ztst.sh --osh target/debug/osh --zsh /usr/bin/zsh --ztst-dir "$ZTST_CACHE_DIR"
