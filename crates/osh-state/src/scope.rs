@@ -203,7 +203,7 @@ impl ScopeFrame {
         self.index.as_mut().expect("index just initialized")
     }
 
-    fn push_slot(&mut self, slot: VarSlot) -> usize {
+    pub(super) fn push_slot(&mut self, slot: VarSlot) -> usize {
         let name = slot.name;
         let idx = self.slots.len();
         self.slots.push(ScopeCell::Slot(slot));
@@ -568,7 +568,7 @@ impl ScopeStack {
         }
 
         self.frames[frame].ensure_index();
-        self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+        self.clear_unset_cell(frame, slot);
         if let Some((peer_sym, _)) = tied_peer
             && let Some(peer_slot) = self.frames[frame].find_slot(peer_sym)
         {
@@ -604,20 +604,6 @@ impl ScopeStack {
             }
         }
         self.global_positional = params;
-    }
-
-    /// Directly populates a global exported variable during startup (`ShellState::from_env_pairs`).
-    pub(crate) fn seed_global_env(&mut self, name: Symbol, val: SmallBytes) {
-        let frame = &mut self.frames[GLOBAL_FRAME_IDX];
-        let existing = frame.find_slot(name);
-        let slot = VarSlot::new(name, Some(Value::Scalar(val)), VarFlags::EXPORT);
-        match existing {
-            Some(idx) => frame.slots[idx] = ScopeCell::Slot(slot),
-            None => {
-                frame.push_slot(slot);
-            }
-        }
-        self.mark_export_change(GLOBAL_FRAME_IDX);
     }
 
     /// Returns the index of the innermost non-`TempEnv` scope frame (the active local frame).

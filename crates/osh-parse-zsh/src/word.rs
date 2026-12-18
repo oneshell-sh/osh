@@ -14,9 +14,9 @@ use osh_hir::{
 use smallvec::SmallVec;
 
 pub(crate) use glob::{
-    find_arith_end, find_matching_brace, find_matching_param_brace, find_matching_paren,
-    find_matching_paren_shell, skip_ansi_c_quoted, skip_backtick, skip_double_quoted,
-    skip_single_quoted, try_skip_shell_atom,
+    find_arith_end, find_bracket_arith_end, find_matching_brace, find_matching_param_brace,
+    find_matching_paren, find_matching_paren_shell, skip_ansi_c_quoted, skip_backtick,
+    skip_double_quoted, skip_single_quoted, try_skip_shell_atom,
 };
 use glob::{
     parse_extglob_alts, try_parse_brace, try_parse_char_class, try_parse_static_zsh_qualifiers,
@@ -560,6 +560,13 @@ pub(crate) fn parse_dollar_part(
                 .ok_or_else(|| Diagnostic::new(span, "unterminated '${...}'"))?;
             let param = parse_braced_param_with_quote(&raw[pos + 2..end], in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), end + 1))
+        }
+        Some(b'[') => {
+            let end = find_bracket_arith_end(raw, pos + 2).ok_or_else(|| {
+                Diagnostic::new(span, "unterminated '$[...]' arithmetic expansion")
+            })?;
+            let arith_id = parse_arith_expr_deferred(&raw[pos + 2..end], span, ctx)?;
+            Ok((WordPart::Arith(arith_id), end + 1))
         }
         Some(b'(') if raw.get(pos + 2) == Some(&b'(') => {
             if let Some(end) = find_arith_end(raw, pos + 3) {

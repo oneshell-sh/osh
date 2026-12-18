@@ -9,7 +9,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus};
 use osh_hir::{LoopStmt, Stmt};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{ScopeFrame, ScopeKind, ShellState, Value};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -194,15 +194,23 @@ impl ShellVm {
                                 func_dialect,
                                 entry.sticky_emulation.as_deref(),
                             );
-                            if func_dialect == DialectId::Zsh
-                                && let Some(optind_sym) = self.lookup_optind_sym(&state.interner)
-                            {
-                                let _ = state.scopes.declare_local(
-                                    optind_sym,
-                                    Some(Value::Integer(1)),
-                                    VarFlags::INTEGER,
-                                );
-                            }
+                            let saved_optind = (func_dialect == DialectId::Zsh).then(|| {
+                                self.lookup_optind_sym(&state.interner).and_then(|sym| {
+                                    let existing = state
+                                        .scopes
+                                        .get(sym, state.policy.scope_mode)
+                                        .and_then(|s| s.value.clone());
+                                    if existing.is_some() {
+                                        let _ = state.scopes.set_var(
+                                            sym,
+                                            Value::Integer(1),
+                                            osh_hir::AssignScope::Default,
+                                            &state.policy,
+                                        );
+                                    }
+                                    existing
+                                })
+                            });
                             let saved_source_file = entry
                                 .source_file
                                 .clone()
@@ -211,7 +219,8 @@ impl ShellVm {
                                 CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
                             (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
                                 (saved_xtrace, Some(state.current_lineno), saved_source_file);
-                            (cf.saved_underscore, cf.saved_sticky) = (fn_last_arg, saved_sticky);
+                            (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
+                                (fn_last_arg, saved_sticky, saved_optind);
                             (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
                             frames.push(cf);
                             Ok(ControlFlow::Normal)
@@ -650,7 +659,7 @@ pub(super) fn unwind_or_drain<W: OsWorld>(
             prefix.push(b'\n');
             let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
             state.last_status = ExitStatus::FAILURE;
-            return if in_eval {
+            return if in_eval || state.interactive {
                 Ok(())
             } else {
                 Err(VmError::Exit(ExitStatus::FAILURE))

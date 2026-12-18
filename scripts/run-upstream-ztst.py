@@ -41,6 +41,49 @@ STANDARD_MODDEPS: dict[str, tuple[str, ...]] = {
     "zsh/zutil": ("zsh/complete",),
 }
 
+# Standard Zsh 5.9.2 modules probed for static/builtin-module shells where
+# `$module_path` has no `.so` files on disk (such as `osh`).
+STANDARD_ZSH_MODULES: tuple[str, ...] = (
+    "zsh/attr",
+    "zsh/cap",
+    "zsh/clone",
+    "zsh/compctl",
+    "zsh/complete",
+    "zsh/complist",
+    "zsh/computil",
+    "zsh/curses",
+    "zsh/datetime",
+    "zsh/deltochar",
+    "zsh/example",
+    "zsh/files",
+    "zsh/langinfo",
+    "zsh/main",
+    "zsh/mapfile",
+    "zsh/mathfunc",
+    "zsh/nearcolor",
+    "zsh/net/socket",
+    "zsh/net/tcp",
+    "zsh/newuser",
+    "zsh/param/private",
+    "zsh/parameter",
+    "zsh/pcre",
+    "zsh/regex",
+    "zsh/rlimits",
+    "zsh/sched",
+    "zsh/stat",
+    "zsh/system",
+    "zsh/termcap",
+    "zsh/terminfo",
+    "zsh/watch",
+    "zsh/zftp",
+    "zsh/zle",
+    "zsh/zleparameter",
+    "zsh/zprof",
+    "zsh/zpty",
+    "zsh/zselect",
+    "zsh/zutil",
+)
+
 TEST_FAILED_RE = re.compile(r"^Test .+ failed: .*")
 TEST_XPASSED_RE = re.compile(r"^Test .+ was expected to fail, but passed\.$")
 WAS_TESTING_RE = re.compile(r"^Was testing: (.*)$")
@@ -158,6 +201,28 @@ def probe_shell(shell_path: Path) -> ShellProbe:
             mod_name = rel.with_suffix("").as_posix()
             if mod_name not in dynamic:
                 dynamic.append(mod_name)
+    else:
+        cand_str = " ".join(STANDARD_ZSH_MODULES)
+        static_probe = (
+            f"for __m in {cand_str}; do "
+            '(zmodload "$__m" >/dev/null 2>&1) && print -r -- "ST:$__m"; '
+            "done"
+        )
+        try:
+            proc2 = subprocess.run(
+                [str(resolved), "+Z", "-fc", static_probe],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            for line in proc2.stdout.splitlines():
+                if line.startswith("ST:"):
+                    mod = line[3:].strip()
+                    if mod and mod not in loaded and mod not in dynamic:
+                        dynamic.append(mod)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     available = set(loaded) | set(dynamic)
     merged_deps: dict[str, tuple[str, ...]] = {}
@@ -211,14 +276,15 @@ def write_config_modules(root: Path, probe: ShellProbe) -> None:
     lines = ["# Auto-generated config.modules for upstream ztst harness"]
 
     dynamic_set = set(probe.dynamic_modules)
-    all_mods: list[tuple[str, str]] = []
+    all_mods: list[tuple[str, str, bool]] = []
     for mod in probe.loaded_modules:
         if mod not in dynamic_set:
-            all_mods.append((mod, "static"))
+            all_mods.append((mod, "static", True))
+    loadable_link = "dynamic" if probe.module_dir is not None else "static"
     for mod in probe.dynamic_modules:
-        all_mods.append((mod, "dynamic"))
+        all_mods.append((mod, loadable_link, False))
 
-    for mod, link in all_mods:
+    for mod, link, preload in all_mods:
         safe = mod.replace("/", "_")
         rel_mdd = f"mdd/{safe}.mdd"
         mdd_lines = [f"name={mod}"]
@@ -226,12 +292,13 @@ def write_config_modules(root: Path, probe: ShellProbe) -> None:
         if deps:
             mdd_lines.append(f'moddeps="{" ".join(deps)}"')
         (root / rel_mdd).write_text("\n".join(mdd_lines) + "\n", encoding="utf-8")
-        auto = "yes" if link == "static" else "no"
-        load = "yes" if link == "static" else "no"
+        auto = "yes" if preload else "no"
+        load = "yes" if preload else "no"
         lines.append(
             f"name={mod} modfile={rel_mdd} link={link} auto={auto} load={load}"
         )
 
+    lines.append("# end of config.modules")
     (root / "config.modules").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -369,9 +436,11 @@ def parse_ztst_output(
             stderr_tail=stderr_tail,
         )
 
-    if exit_code == 2:
+    if failures:
+        status = "fail"
+    elif exit_code == 2:
         status = "skip"
-    elif exit_code == 0 and not failures:
+    elif exit_code == 0:
         status = "pass"
     else:
         status = "fail"

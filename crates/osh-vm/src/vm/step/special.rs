@@ -16,6 +16,10 @@ use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
+use crate::vm::assign::special::{
+    advance_exec_opt_scan, assign_for_var, format_select_menu, is_unshadowed_builtin_cmd,
+    word_has_attached_exec_a,
+};
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::{unwrap_isolated_status, wait_for_exit_status};
 use crate::vm::xtrace::write_diag_stderr;
@@ -93,6 +97,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         .first()
         .is_some_and(|&w| is_literal_word(unit, w, b"exec"));
     let is_builtin_exec = !is_exec
+        && is_unshadowed_builtin_cmd(ctx.state)
         && cmd
             .args
             .first()
@@ -105,9 +110,24 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
 
+    let exec_hint = usize::from(is_builtin_exec);
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
-    for &wid in &cmd.args {
-        argv.extend(expand_word_fields(ctx, unit, wid)?);
+    let (mut in_opts, mut next_no_glob) = (true, false);
+    for (i, &wid) in cmd.args.iter().enumerate() {
+        let is_opt_arg = next_no_glob;
+        let attached_a =
+            !is_opt_arg && in_opts && i > exec_hint && word_has_attached_exec_a(unit, wid);
+        let no_glob = is_opt_arg || attached_a;
+        next_no_glob = false;
+        let fields = if no_glob {
+            expand_word_fields_with_glob(ctx, unit, wid, GlobMode::Disabled)?
+        } else {
+            expand_word_fields(ctx, unit, wid)?
+        };
+        if !is_opt_arg && !attached_a && in_opts && i > exec_hint {
+            advance_exec_opt_scan(&fields, &mut in_opts, &mut next_no_glob);
+        }
+        argv.extend(fields);
     }
     let exec_pos = if is_builtin_exec
         && argv.first().map(SmallBytes::as_bytes) == Some(b"builtin")
@@ -368,12 +388,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
         if let Some(crate::vm::IterState::Select { printed_menu, .. }) = frame.iter_stack.last_mut()
             && !std::mem::replace(printed_menu, true)
         {
-            let mut menu = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                menu.extend_from_slice(
-                    format!("{}) {}\n", i + 1, String::from_utf8_lossy(item.as_bytes())).as_bytes(),
-                );
-            }
+            let menu = format_select_menu(state, &items);
             let _ = write_all_fd(world, Fd::STDERR, &menu);
         }
         let _ = write_all_fd(world, Fd::STDERR, ps3.as_bytes());
@@ -471,39 +486,6 @@ pub(crate) fn step_for_in_next(
         }
         None => frame.pc = exit_pc as usize,
     }
-    Ok(())
-}
-
-fn assign_for_var(
-    state: &mut ShellState,
-    var: osh_core::Symbol,
-    val: SmallBytes,
-    policy: &osh_core::SemanticsPolicy,
-) -> Result<(), VmError> {
-    if let Some(name) = state.interner.try_resolve(var)
-        && !name.is_empty()
-        && name.iter().all(u8::is_ascii_digit)
-        && let Ok(s) = std::str::from_utf8(name)
-        && let Ok(n) = s.parse::<usize>()
-    {
-        if n == 0 {
-            state.arg0 = val;
-        } else {
-            let mut params = state.scopes.positional_params().to_vec();
-            if params.len() < n {
-                params.resize(n, SmallBytes::empty());
-            }
-            params[n - 1] = val;
-            state.scopes.set_positional_params(params);
-        }
-        return Ok(());
-    }
-    state.scopes.set_var(
-        var,
-        osh_state::Value::Scalar(val),
-        osh_hir::AssignScope::Default,
-        policy,
-    )?;
     Ok(())
 }
 

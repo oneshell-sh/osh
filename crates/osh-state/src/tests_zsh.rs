@@ -662,3 +662,61 @@ fn module_registry_feature_gating_and_zsh_defaults() {
         Some(b"man".as_slice())
     );
 }
+
+#[test]
+fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
+    let mut sh =
+        ShellState::from_env_pairs(&[(SmallBytes::from("SHLVL"), SmallBytes::from("1+RANDOM"))]);
+    sh.init_zsh_defaults();
+    let sym_shlvl = sh.interner.lookup(b"SHLVL").unwrap();
+    let slot = sh.scopes.get(sym_shlvl, ScopeLookupMode::Dynamic).unwrap();
+    assert_eq!(slot.value, Some(Value::Integer(2)));
+    assert!(
+        slot.flags
+            .contains(VarFlags::EXPORT | VarFlags::INTEGER | VarFlags::SPECIAL)
+    );
+
+    assert!(
+        sh.scopes
+            .unset_var(sym_shlvl, ScopeLookupMode::Dynamic)
+            .unwrap()
+    );
+    assert!(
+        sh.scopes
+            .export_env_pairs(&sh.interner)
+            .iter()
+            .all(|p| !p.as_bytes().starts_with(b"SHLVL="))
+    );
+
+    let policy = sh.policy.clone();
+    sh.scopes
+        .set_var(
+            sym_shlvl,
+            Value::Scalar("1".into()),
+            AssignScope::Default,
+            &policy,
+        )
+        .unwrap();
+    assert!(
+        sh.scopes
+            .export_env_pairs(&sh.interner)
+            .iter()
+            .any(|p| p.as_bytes() == b"SHLVL=1")
+    );
+
+    let sym_arr = sh.intern_str("ARR_NO_EXPORT");
+    sh.scopes
+        .declare_local(
+            sym_arr,
+            Some(Value::DenseArray(vec!["whaat".into()])),
+            VarFlags::EXPORT | VarFlags::ARRAY,
+        )
+        .unwrap();
+    assert!(
+        sh.scopes
+            .export_env_pairs(&sh.interner)
+            .iter()
+            .all(|p| !p.as_bytes().starts_with(b"ARR_NO_EXPORT="))
+    );
+    assert!(sh.elapsed_seconds_f64() >= 0.0);
+}

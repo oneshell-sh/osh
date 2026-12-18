@@ -6,7 +6,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 pub(crate) use super::func_format::{format_autoload_entry, format_function_entry};
-use crate::util::{write_all_fd, write_builtin_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr, write_shell_stderr};
 
 pub(super) fn list_functions<W: OsWorld>(
     names: &[SmallBytes],
@@ -165,11 +165,13 @@ pub(crate) fn copy_function_entry<W: OsWorld>(
             host,
         )?
     {
-        write_builtin_stderr(
+        write_shell_stderr(
             state,
             world,
-            &String::from_utf8_lossy(rest[0].as_bytes()),
-            "function definition file not found",
+            &format!(
+                "{}: function definition file not found",
+                String::from_utf8_lossy(rest[0].as_bytes())
+            ),
         );
         return Ok(ExitStatus::FAILURE);
     }

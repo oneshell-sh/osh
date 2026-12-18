@@ -18,7 +18,7 @@ use crate::vm::assign::slice::{
 };
 use crate::vm::assign::special::{
     alias_table_kind, define_function_from_body, get_alias_entry, maybe_warn_nested_var_kind,
-    set_alias_entry,
+    set_alias_entry, set_option_entry,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -106,6 +106,15 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if !key.is_empty() {
                     define_function_from_body(ctx, key.as_bytes(), rhs_scalar.as_bytes());
                 }
+                return Ok(());
+            }
+            if !env_prefix
+                && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+                && ctx.state.interner.try_resolve(var) == Some(b"options")
+            {
+                let key = expand_assoc_key_word(ctx, unit, index)?;
+                let rhs_scalar = rhs.into_scalar();
+                set_option_entry(ctx.state, ctx.world, key.as_bytes(), rhs_scalar.as_bytes());
                 return Ok(());
             }
         }

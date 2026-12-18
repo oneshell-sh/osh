@@ -22,6 +22,18 @@ impl<W: OsWorld> ShellSession<W> {
     /// interactive non-ZLE (`+Z` or non-TTY `-is`) prompt rendering, history recording,
     /// top-level error recovery (`${...?...}`), and `PRINT_EXIT_VALUE`.
     pub fn run_stdin(&mut self) -> ExitStatus {
+        let pushed_toplevel = self.state.eval_context.is_empty();
+        if pushed_toplevel {
+            self.state.eval_context.push(SmallBytes::from("toplevel"));
+        }
+        let status = self.run_stdin_loop();
+        if pushed_toplevel {
+            self.state.eval_context.pop();
+        }
+        status
+    }
+
+    fn run_stdin_loop(&mut self) -> ExitStatus {
         let mut pending = Vec::new();
         let mut line = Vec::new();
 

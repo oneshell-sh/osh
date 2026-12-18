@@ -65,6 +65,15 @@ pub(crate) fn builtin_command<W: OsWorld>(
         || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
         && is_builtin_for_dialect(cmd, state.policy.dialect)
     {
+        if cmd == b"." || cmd == b"source" {
+            return crate::control::run_source_nonfatal(
+                cmd == b"source",
+                &rest[1..],
+                state,
+                world,
+                host,
+            );
+        }
         return dispatch_builtin(cmd, &rest[1..], state, world, host);
     }
     spawn_external_direct(rest, path_override, state, world)
@@ -86,6 +95,16 @@ fn describe_command_v<W: OsWorld>(
             format!("{ns} is an alias for {vs}\n")
         } else {
             format!("alias {ns}='{vs}'\n")
+        }
+    } else if let Some(sym) = state.interner.lookup(name)
+        && let Some(val) = state.aliases.get_global(sym)
+    {
+        let vs = String::from_utf8_lossy(val.as_bytes());
+        if verbose {
+            format!("{ns} is a global alias for {vs}\n")
+        } else {
+            let quoted = quote_zsh_minimal(val.as_bytes());
+            format!("alias -g {ns}={}\n", String::from_utf8_lossy(&quoted))
         }
     } else if RESERVED_WORDS.binary_search(&name).is_ok() {
         if verbose {
@@ -382,20 +401,33 @@ fn run_whence<W: OsWorld>(
                     }
                 };
 
-            if let Some(sym) = state.interner.lookup(raw)
-                && let Some(val) = state.aliases.get_normal(sym)
-            {
-                found = true;
-                let vs = String::from_utf8_lossy(val.as_bytes());
-                emit(
-                    &mut out,
-                    "alias",
-                    &format!("aliased to {vs}"),
-                    &format!("is an alias for {vs}"),
-                    val.as_bytes(),
-                );
-                if !all {
-                    continue;
+            if let Some(sym) = state.interner.lookup(raw) {
+                if let Some(val) = state.aliases.get_normal(sym) {
+                    found = true;
+                    let vs = String::from_utf8_lossy(val.as_bytes());
+                    emit(
+                        &mut out,
+                        "alias",
+                        &format!("aliased to {vs}"),
+                        &format!("is an alias for {vs}"),
+                        val.as_bytes(),
+                    );
+                    if !all {
+                        continue;
+                    }
+                } else if let Some(val) = state.aliases.get_global(sym) {
+                    found = true;
+                    let vs = String::from_utf8_lossy(val.as_bytes());
+                    emit(
+                        &mut out,
+                        "global alias",
+                        &format!("globally aliased to {vs}"),
+                        &format!("is a global alias for {vs}"),
+                        val.as_bytes(),
+                    );
+                    if !all {
+                        continue;
+                    }
                 }
             }
 
@@ -605,4 +637,44 @@ fn normalize_fs_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
+    use osh_state::ShellState;
+    use osh_sys::MockWorld;
+    use osh_vm::NoopEvalHost;
+
+    use super::builtin_type;
+
+    #[test]
+    fn type_reports_global_alias_and_normal_precedence() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let bar = state.intern(b"bar");
+        state
+            .aliases_mut()
+            .set_global(bar, SmallBytes::from("echo"));
+        let mut world = MockWorld::new();
+        let mut host = NoopEvalHost;
+
+        let st = builtin_type(
+            &[SmallBytes::from("bar")],
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("type should succeed");
+        assert_eq!(st, ExitStatus::SUCCESS);
+        let st_w = builtin_type(
+            &[SmallBytes::from("-w"), SmallBytes::from("bar")],
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("type -w should succeed");
+        assert_eq!(st_w, ExitStatus::SUCCESS);
+        let out = String::from_utf8_lossy(world.stdout_bytes());
+        assert_eq!(out, "bar is a global alias for echo\nbar: global alias\n");
+    }
 }

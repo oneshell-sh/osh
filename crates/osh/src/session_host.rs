@@ -103,9 +103,17 @@ impl SessionHost {
         vm: &mut ShellVm,
         builtins: &mut BuiltinRegistry,
         chunks: impl IntoIterator<Item = Arc<osh_vm::BytecodeChunk>>,
+        track_eval_lineno: bool,
     ) -> Result<ExitStatus, VmError> {
         let mut last_status = state.last_status;
         for chunk in chunks {
+            if track_eval_lineno
+                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                && let Some(&line) = chunk.pc_lines.first()
+                && line > 0
+            {
+                state.current_lineno = line;
+            }
             last_status = vm.exec_chunk(state, world, builtins, self, chunk)?;
             state.last_status = last_status;
         }
@@ -119,9 +127,16 @@ impl SessionHost {
         vm: &mut ShellVm,
         builtins: &mut BuiltinRegistry,
         entries: impl IntoIterator<Item = CachedEntry>,
+        eval_lineno_source: Option<&[u8]>,
     ) -> Result<ExitStatus, VmError> {
         let mut last_status = state.last_status;
         for entry in entries {
+            if let Some(src) = eval_lineno_source
+                && !state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+                && let Some(line) = cached_entry_start_line(src, &entry)
+            {
+                state.current_lineno = line;
+            }
             last_status = exec_cached_entry(vm, state, world, builtins, self, entry)?;
             state.last_status = last_status;
         }
@@ -432,6 +447,8 @@ impl SessionHost {
     ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
+        let track_eval_lineno =
+            origin == ParseOrigin::Eval && state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
         let mut syntax_opts = state.syntax;
         if force_comments {
             syntax_opts.interactive_comments = true;
@@ -467,7 +484,14 @@ impl SessionHost {
                 .iter()
                 .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
             {
-                return self.exec_cached_entries(state, world, vm, builtins, entries);
+                return self.exec_cached_entries(
+                    state,
+                    world,
+                    vm,
+                    builtins,
+                    entries,
+                    track_eval_lineno.then_some(source),
+                );
             }
             Some((eval_fp, key, stamp, init_alias_fp, init_dis_fp))
         } else {
@@ -502,6 +526,7 @@ impl SessionHost {
             vm,
             builtins,
             recorded.into_iter().map(|r| r.chunk),
+            track_eval_lineno,
         )
     }
 
@@ -571,7 +596,7 @@ impl SessionHost {
                     .iter()
                     .all(|e| e.matches_guard(syntax_opts, init_alias_fp, init_dis_fp))
             {
-                return self.exec_cached_entries(state, world, vm, builtins, entries);
+                return self.exec_cached_entries(state, world, vm, builtins, entries, None);
             }
         }
 
@@ -605,8 +630,27 @@ impl SessionHost {
             vm,
             builtins,
             recorded.into_iter().map(|r| r.chunk),
+            false,
         )
     }
+}
+
+fn cached_entry_start_line(source: &[u8], entry: &CachedEntry) -> Option<u32> {
+    if let CachedEntry::Chunk(c) = entry
+        && let Some(&ln) = c.chunk.pc_lines.first()
+        && ln > 0
+    {
+        return Some(ln);
+    }
+    let mut pos = (entry.start_byte() as usize).min(source.len());
+    while let Some(&b) = source.get(pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    Some(1 + source[..pos].iter().filter(|&&b| b == b'\n').count() as u32)
 }
 
 /// Formats a parse diagnostic for user-facing stderr output.

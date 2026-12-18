@@ -44,6 +44,8 @@ pub(super) struct TypesetOpts {
     pub(super) func_trace: Option<bool>,
     pub(super) func_trace_local: Option<bool>,
     pub(super) func_warn_nested: Option<bool>,
+    pub(super) func_autoload_zsh: Option<bool>,
+    pub(super) func_autoload_ksh: Option<bool>,
     pub(super) pattern_mode: bool,
     pub(super) pattern_plus: bool,
     pub(super) unexport: bool,
@@ -498,23 +500,6 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             continue;
         }
 
-        if val_opt.is_none()
-            && !opts.has_attr_flags
-            && opts.add_flags.is_empty()
-            && opts.remove_flags.is_empty()
-            && opts.global_flag.is_none()
-            && !make_local
-            && !typeset_silent
-            && state.policy.dialect != osh_core::DialectId::Bash
-            && matches!(cmd_name, "typeset" | "declare")
-            && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
-        {
-            let mut out = Vec::new();
-            format_var_assign_only(state, name_b, slot, &mut out);
-            write_all_fd(world, Fd::STDOUT, &out)?;
-            continue;
-        }
-
         let existing_in_target = if make_local {
             let tf = local_frame_idx(state);
             state.scopes.frames[tf].find_slot(sym).and_then(|si| {
@@ -526,6 +511,22 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         } else {
             state.scopes.get(sym, state.policy.scope_mode)
         };
+
+        if val_opt.is_none()
+            && !opts.has_attr_flags
+            && opts.add_flags.is_empty()
+            && opts.remove_flags.is_empty()
+            && opts.global_flag.is_none()
+            && !typeset_silent
+            && state.policy.dialect != osh_core::DialectId::Bash
+            && matches!(cmd_name, "typeset" | "declare" | "local")
+            && let Some(slot) = existing_in_target
+        {
+            let mut out = Vec::new();
+            format_var_assign_only(state, name_b, slot, &mut out);
+            write_all_fd(world, Fd::STDOUT, &out)?;
+            continue;
+        }
         let existing_is_assoc = existing_in_target.is_some_and(|s| {
             s.flags.contains(VarFlags::ASSOC) || matches!(s.value, Some(Value::AssocArray(_)))
         });

@@ -18,9 +18,9 @@ pub(crate) use unbraced::{
 };
 
 use crate::word::{
-    WordCtx, find_arith_end, find_matching_param_brace, find_matching_paren,
-    find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr, skip_ansi_c_quoted,
-    skip_backtick, skip_double_quoted, skip_single_quoted,
+    WordCtx, find_arith_end, find_bracket_arith_end, find_matching_param_brace,
+    find_matching_paren, find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr,
+    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
 use flags::{find_zsh_flag_end, is_history_modifier_start, parse_modifiers, parse_zsh_flags};
 
@@ -272,6 +272,16 @@ fn parse_param_target(
         let inner = parse_braced_param_with_quote(&body[*pos + 2..end], in_double, span, ctx)?;
         *pos = end + 1;
         return Ok((ParamTarget::Nested(Box::new(inner)), None));
+    }
+    if rest.starts_with(b"$[") {
+        let end = find_bracket_arith_end(body, *pos + 2)
+            .ok_or_else(|| Diagnostic::new(span, "unterminated '$[...]' inside '${...}'"))?;
+        let slice = &body[*pos..=end];
+        let word = parse_word_expr(slice, span, ctx)?;
+        let word_id = ctx.unit.alloc_word(word, span);
+        *pos = end + 1;
+        let empty = ctx.interner.intern(b"");
+        return Ok((ParamTarget::Named(empty), Some(word_id)));
     }
     if rest.starts_with(b"$(") {
         let end = if rest.starts_with(b"$((") {

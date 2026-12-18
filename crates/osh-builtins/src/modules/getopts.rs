@@ -294,21 +294,6 @@ fn set_optind(
     optind_sym: osh_core::Symbol,
     val: i64,
 ) -> Result<(), VmError> {
-    if state.policy.dialect == DialectId::Zsh
-        && let Some(frame) = state
-            .scopes
-            .frames
-            .iter()
-            .rev()
-            .find(|f| !matches!(f.kind, ScopeKind::TempEnv))
-        && matches!(frame.kind, ScopeKind::Function { .. })
-        && frame.find_slot(optind_sym).is_none()
-    {
-        state
-            .scopes
-            .declare_local(optind_sym, Some(Value::Integer(val)), VarFlags::INTEGER)?;
-        return Ok(());
-    }
     let policy = state.policy.clone();
     state.scopes.set_var(
         optind_sym,

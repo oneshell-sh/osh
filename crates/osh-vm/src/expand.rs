@@ -250,9 +250,12 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
+    let allow_equals = dyn_dir::allow_post_equals_subst(ctx, &word.parts, has_brace);
     let mut out = Vec::with_capacity(after_split.len());
     for mut field in after_split {
-        dyn_dir::try_apply_equals_subst(ctx, &mut field)?;
+        if allow_equals {
+            dyn_dir::try_apply_equals_subst(ctx, &mut field)?;
+        }
         dyn_dir::try_apply_magic_equal_subst(ctx, &mut field);
         let suppress = effective_glob == GlobMode::Disabled
             || (effective_glob == GlobMode::SuppressOnAssign && field_has_assign_eq(&field));
@@ -288,7 +291,9 @@ pub fn expand_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if word.parts.len() == 1 {
         match &word.parts[0] {
-            WordPart::Literal { bytes, .. } => return Ok(bytes.clone()),
+            WordPart::Literal { bytes, quoted } => {
+                return dyn_dir::expand_scalar_literal(ctx, bytes, *quoted);
+            }
             WordPart::Param(p) => return expand_param_scalar(ctx, unit, p),
             WordPart::Arith(a) => {
                 let v = eval_arith(ctx, unit, *a)?;

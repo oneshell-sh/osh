@@ -190,7 +190,22 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 1. Expand argv words left-to-right (precommand modifiers, `GLOB_ASSIGN`, `CSH_NULL_GLOB`).
     let dialect = ctx.state.policy.dialect;
-    let mut argv = expand_command_argv(ctx, unit, &cmd.args)?;
+    let dash_active = crate::vm::assign::special::is_unshadowed_dash_precommand(ctx.state);
+    let mut login_dash = dash_active
+        && cmd
+            .args
+            .first()
+            .is_some_and(|&w| crate::arith::static_literal_bytes(unit, w) == Some(b"-"));
+    let expand_slice = if login_dash {
+        &cmd.args[1..]
+    } else {
+        cmd.args.as_slice()
+    };
+    let mut argv = expand_command_argv(ctx, unit, expand_slice)?;
+    if !login_dash && dash_active && argv.first().map(SmallBytes::as_bytes) == Some(b"-") {
+        login_dash = true;
+        argv.remove(0);
+    }
 
     // 2. Assignment-only or redirection-only command (no argv).
     if argv.is_empty() {
@@ -445,7 +460,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
     };
 
-    let spawn_res = spawn_external_command(ctx, &argv);
+    let spawn_res = spawn_external_command(ctx, &argv, login_dash);
     if temp_env {
         let _ = ctx.state.scopes.pop_frame();
     }
@@ -562,6 +577,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     argv: &[SmallBytes],
+    login_dash: bool,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     let has_slash = cmd.contains(&b'/');
@@ -620,8 +636,9 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ExitStatus::NOT_FOUND);
     };
 
-    let c_argv = argv
-        .iter()
+    let first_arg = login_dash.then(|| SmallBytes::from([b"-", cmd].concat()));
+    let c_argv = std::iter::once(first_arg.as_ref().unwrap_or(&argv[0]))
+        .chain(argv[1..].iter())
         .map(|arg| {
             let b = arg.as_bytes();
             let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());

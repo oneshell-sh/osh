@@ -328,6 +328,11 @@ pub(crate) fn try_skip_shell_atom(
                 .map(|e| e + 1)
                 .ok_or(()),
         ),
+        b'$' if bytes.get(i + 1) == Some(&b'[') => Some(
+            find_bracket_arith_end(bytes, i + 2)
+                .map(|e| e + 1)
+                .ok_or(()),
+        ),
         b'$' if allow_dollar_paren && bytes.get(i + 1) == Some(&b'(') => {
             Some(if bytes.get(i + 2) == Some(&b'(') {
                 find_arith_end(bytes, i + 3).map(|e| e + 2).ok_or(())
@@ -520,6 +525,24 @@ pub(crate) fn find_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
             b')' if depth > 0 => depth -= 1,
             b')' if bytes.get(i + 1) == Some(&b')') => return Some(i),
             b')' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn find_bracket_arith_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (mut depth, mut i) = (0usize, start);
+    while i < bytes.len() {
+        if let Some(res) = try_skip_shell_atom(bytes, i, false, true) {
+            i = res.ok()?;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' if depth > 0 => depth -= 1,
+            b']' => return Some(i),
             _ => {}
         }
         i += 1;

@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamTarget, Subscript};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ModuleState, ScopeKind, Value, VarFlags};
@@ -279,6 +279,9 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
                 sym: Some(sym),
             });
         };
+        let is_float_seconds = slot.flags.contains(VarFlags::FLOAT)
+            && !slot.flags.contains(VarFlags::HIDE_SPECIAL)
+            && ctx.state.interner.try_resolve(sym) == Some(b"SECONDS");
         let is_sysparams = matches!(val, Value::AssocArray(_))
             && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
             && !is_locally_shadowed(ctx.state, sym);
@@ -286,7 +289,11 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             (slot.flags, slot.justify_width, slot.tied_peer.is_some());
         let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
         let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
-        let eff_val: Cow<'_, Value> = if is_sysparams {
+        let eff_val: Cow<'_, Value> = if is_float_seconds {
+            Cow::Owned(Value::Float(
+                val.to_float() + ctx.state.elapsed_seconds_f64(),
+            ))
+        } else if is_sysparams {
             let mut owned = val.clone();
             if let Value::AssocArray(ref mut map) = owned {
                 map.insert(
@@ -403,7 +410,9 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"ZSH_EVAL_CONTEXT" => ParamVal::Scalar(join_with_bytes(&ctx.state.eval_context, b":")),
         b"zsh_eval_context" => ParamVal::Array(ctx.state.eval_context.clone()),
         b"IFS" => ParamVal::Scalar(SmallBytes::from_slice(b" \t\n\0")),
-        b"SECONDS" => ParamVal::Scalar(SmallBytes::from(ctx.vm.elapsed_seconds().to_string())),
+        b"SECONDS" => ParamVal::Scalar(SmallBytes::from(
+            (ctx.state.elapsed_seconds_f64() as i64).to_string(),
+        )),
         b"RANDOM" => ParamVal::Scalar(SmallBytes::from(ctx.vm.next_random().to_string())),
         b"ZSH_SUBSHELL" => ParamVal::Scalar(SmallBytes::from(ctx.state.subshell_depth.to_string())),
         b"PWD" => ParamVal::Scalar(
@@ -573,9 +582,7 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     k: &[u8],
 ) -> Result<Option<ParamVal>, VmError> {
     let val = match table {
-        b"commands" => ctx.resolve_command_path(k).map_or(ParamVal::Unset, |p| {
-            ParamVal::Scalar(SmallBytes::from_slice(p.as_bytes()))
-        }),
+        b"commands" => lookup_commands_entry(ctx, k),
         b"builtins" => {
             if !ctx.state.disabled_builtins.contains(k)
                 && ctx.state.modules.is_builtin_enabled(k)
@@ -662,4 +669,52 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         _ => return Ok(None),
     };
     Ok(Some(val))
+}
+
+/// Resolves `$commands[k]` honoring `path_cache` and `HASH_CMDS` without re-statting cached entries.
+fn lookup_commands_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    cmd: &[u8],
+) -> ParamVal {
+    if cmd.is_empty() || cmd.contains(&0) || cmd.contains(&b'/') {
+        return ParamVal::Unset;
+    }
+    if let Some(sym) = ctx.state.interner.lookup(cmd)
+        && let Some(cached) = ctx.state.path_cache.get(&sym)
+    {
+        return ParamVal::Scalar(SmallBytes::from_slice(cached.as_bytes()));
+    }
+    let path_val = ctx
+        .state
+        .interner
+        .lookup(b"PATH")
+        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+        .and_then(|slot| slot.value.as_ref())
+        .map(|v| v.to_scalar_bytes(b':'))
+        .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
+    for dir in path_val.as_bytes().split(|&b| b == b':') {
+        let mut candidate = Vec::with_capacity(dir.len() + 1 + cmd.len());
+        if dir.is_empty() {
+            candidate.push(b'.');
+        } else {
+            candidate.extend_from_slice(dir);
+        }
+        if !candidate.ends_with(b"/") {
+            candidate.push(b'/');
+        }
+        candidate.extend_from_slice(cmd);
+        if let Ok(nfb) = NulFreeBytes::new(candidate)
+            && ctx
+                .world
+                .stat(&nfb)
+                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+        {
+            if ctx.state.get_zsh_option("hashcmds").unwrap_or(true) {
+                let sym = ctx.state.intern(cmd);
+                ctx.state.path_cache.insert(sym, nfb.clone());
+            }
+            return ParamVal::Scalar(SmallBytes::from_slice(nfb.as_bytes()));
+        }
+    }
+    ParamVal::Unset
 }

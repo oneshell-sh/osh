@@ -381,6 +381,17 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
             }
         }
     }
+    if let Some(prev_optind) = frame.saved_optind
+        && let Some(optind_sym) = state.interner.lookup(b"OPTIND")
+    {
+        if let Some(val) = prev_optind {
+            let _ = state
+                .scopes
+                .set_var(optind_sym, val, AssignScope::Default, &state.policy);
+        } else {
+            let _ = state.scopes.unset_var(optind_sym, state.policy.scope_mode);
+        }
+    }
     if let Some(saved_sticky) = frame.saved_sticky {
         crate::vm::sticky::leave_sticky_emulation(state, *saved_sticky);
     }

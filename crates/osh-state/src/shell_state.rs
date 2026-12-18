@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use osh_core::{
     DialectId, ExitStatus, Fd, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
@@ -117,6 +118,9 @@ pub struct ShellState {
     pub prompt_cmdstack: Vec<&'static str>,
     /// Suppresses tracing the next simple command (used for internal hook calls like `zsh_directory_name`).
     pub suppress_next_xtrace: bool,
+    pub has_tty: bool,
+    /// High-resolution creation timestamp backing `$SECONDS` (integer and `typeset -F` float).
+    pub seconds_start: Instant,
 }
 
 impl Default for ShellState {
@@ -196,6 +200,8 @@ impl ShellState {
             active_sticky: None,
             prompt_cmdstack: Vec::new(),
             suppress_next_xtrace: false,
+            has_tty: false,
+            seconds_start: Instant::now(),
         }
     }
 
@@ -663,18 +669,11 @@ impl ShellState {
             .scopes
             .get(shlvl_sym, self.policy.scope_mode)
             .and_then(|s| s.value.as_ref())
-            .and_then(|v| {
-                v.to_scalar_bytes(b' ')
-                    .as_str()
-                    .ok()?
-                    .trim()
-                    .parse::<i32>()
-                    .ok()
-            })
-            .filter(|&n| n >= 0)
-            .unwrap_or(0);
-        let next_shlvl = SmallBytes::from(cur_shlvl.saturating_add(1).to_string());
-        self.scopes.seed_global_env(shlvl_sym, next_shlvl);
+            .map_or(0, |v| {
+                crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
+            });
+        self.scopes
+            .seed_global_special_int(shlvl_sym, i64::from(cur_shlvl.saturating_add(1)));
         if self.policy.dialect != DialectId::Zsh {
             return;
         }

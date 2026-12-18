@@ -2,6 +2,7 @@
 
 mod brace;
 mod brace_stage;
+mod hist_subst;
 
 pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
@@ -209,14 +210,22 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     }
 
-    let mut pat_buf = Vec::new();
-    for seg in field {
-        if seg.glob_eligible {
-            pat_buf.extend_from_slice(seg.bytes.as_bytes());
-        } else {
-            escape_pattern_bytes(seg.bytes.as_bytes(), &mut pat_buf);
+    let (pat_buf, hist_subst_mods) = if ctx.state.hot_opt(osh_state::HotOptions::HIST_SUBST_PATTERN)
+        && let Some((stripped, mods)) =
+            hist_subst::split_hist_subst_glob_qualifiers(field, ext, bare_qual)
+    {
+        (stripped, Some(mods))
+    } else {
+        let mut buf = Vec::new();
+        for seg in field {
+            if seg.glob_eligible {
+                buf.extend_from_slice(seg.bytes.as_bytes());
+            } else {
+                escape_pattern_bytes(seg.bytes.as_bytes(), &mut buf);
+            }
         }
-    }
+        (buf, None)
+    };
 
     if bad_pat_opt {
         let core_pat = strip_inline_qualifiers_prefix(&pat_buf, ksh, bare_qual);
@@ -294,7 +303,10 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     });
 
     match res {
-        Ok(matches) => {
+        Ok(mut matches) => {
+            if let Some(ref mods) = hist_subst_mods {
+                matches = hist_subst::apply_hist_subst_glob_mods(ctx, matches, mods)?;
+            }
             if let Some(tr) = csh_tracker
                 && tr.active
                 && !matches.is_empty()

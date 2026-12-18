@@ -9,7 +9,9 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr};
+use crate::util::{
+    get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr, write_shell_stderr,
+};
 
 /// `autoload [-UzkqXdRr+] [name ...]`
 pub(crate) fn builtin_autoload<W: OsWorld>(
@@ -105,11 +107,13 @@ pub(crate) fn builtin_autoload<W: OsWorld>(
                 entry_spec.explicit_path = Some(absolutize_path(world, path.as_bytes()));
             } else if resolve_strict {
                 if !spec.silent {
-                    write_builtin_stderr(
+                    write_shell_stderr(
                         state,
                         world,
-                        &String::from_utf8_lossy(fn_name),
-                        "function definition file not found",
+                        &format!(
+                            "{}: function definition file not found",
+                            String::from_utf8_lossy(fn_name)
+                        ),
                     );
                 }
                 status = ExitStatus::FAILURE;

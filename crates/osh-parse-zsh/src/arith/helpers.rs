@@ -457,6 +457,8 @@ fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
     let rest = &input[start..];
     if rest.starts_with(b"${") {
         crate::word::find_matching_brace(input, start + 1).map_or(input.len(), |e| e + 1)
+    } else if rest.starts_with(b"$[") {
+        crate::word::find_bracket_arith_end(input, start + 2).map_or(input.len(), |e| e + 1)
     } else if rest.starts_with(b"$((") {
         crate::word::find_arith_end(input, start + 3).map_or(input.len(), |e| e + 2)
     } else if rest.starts_with(b"$(") {

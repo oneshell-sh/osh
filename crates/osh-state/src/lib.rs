@@ -48,6 +48,7 @@ pub mod module_features;
 pub mod scope;
 mod scope_ops;
 pub mod shell_state;
+mod special_vars;
 pub mod tables;
 pub mod value;
 pub mod zpty;

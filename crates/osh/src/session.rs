@@ -399,11 +399,63 @@ impl<W: OsWorld> ShellSession<W> {
                 code
             }
             Err(err) => {
-                write_session_stderr(&mut self.world, &err.to_string());
+                self.write_runtime_error(&err.to_string());
+                if !self.state.interactive
+                    && !self.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                {
+                    self.exit_requested = true;
+                }
                 self.state.last_status = ExitStatus::FAILURE;
                 ExitStatus::FAILURE
             }
         }
+    }
+
+    fn write_runtime_error(&mut self, msg: &str) {
+        if self.state.policy.dialect != DialectId::Zsh {
+            write_session_stderr(&mut self.world, msg);
+            return;
+        }
+        let mut buf = self.zsh_session_diag_prefix();
+        buf.extend_from_slice(msg.as_bytes());
+        buf.push(b'\n');
+        write_stderr_all(&mut self.world, &buf);
+    }
+
+    fn zsh_session_diag_prefix(&self) -> Vec<u8> {
+        let mut top_ctx: Option<&[u8]> = None;
+        for frame in self.state.eval_context.iter().rev() {
+            match frame.as_bytes() {
+                b"shfunc" | b"file" => return self.state.zsh_diag_prefix(None),
+                b"eval" if self.state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
+                    return self.state.zsh_diag_prefix(None);
+                }
+                b"toplevel" | b"cmdarg" => {
+                    top_ctx = Some(frame.as_bytes());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let prog = self.prog_basename();
+        let label: &[u8] = self
+            .state
+            .current_source_file
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(SmallBytes::as_bytes)
+            .unwrap_or_else(|| prog.as_bytes());
+        let include_line = self.state.current_lineno > 0
+            && (self.state.current_source_file.is_some()
+                || (top_ctx != Some(b"toplevel") && label != b"osh"));
+        let mut buf = Vec::with_capacity(label.len() + 16);
+        buf.extend_from_slice(label);
+        if include_line {
+            buf.push(b':');
+            buf.extend_from_slice(self.state.current_lineno.to_string().as_bytes());
+        }
+        buf.extend_from_slice(b": ");
+        buf
     }
 }
 
@@ -420,5 +472,43 @@ fn write_session_stderr<W: OsWorld>(world: &mut W, msg: &str) {
             Err(e) if e.is_interrupted() => continue,
             Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osh_sys::MockWorld;
+
+    fn zsh_session_with_stdin(stdin: &[u8]) -> ShellSession<MockWorld> {
+        let mut world = MockWorld::new();
+        world.set_stdin(stdin);
+        let mut session = ShellSession::new_fast(world, DialectId::Zsh, false);
+        session.set_raw_argv0(SmallBytes::from("../Src/zsh"));
+        session.set_invocation_args(SmallBytes::from("../Src/zsh"), Vec::new());
+        session
+    }
+
+    #[test]
+    fn stdin_sets_toplevel_eval_context_and_aborts_on_readonly_error() {
+        let mut s = zsh_session_with_stdin(b"echo $zsh_eval_context\n");
+        assert_eq!(s.run_stdin(), ExitStatus::SUCCESS);
+        assert_eq!(s.world.stdout_bytes(), b"toplevel\n");
+
+        let mut s2 = zsh_session_with_stdin(b"readonly foo\nfoo=bar set output\necho output\n");
+        assert_eq!(s2.run_stdin(), ExitStatus::FAILURE);
+        assert_eq!(s2.world.stdout_bytes(), b"");
+        assert_eq!(s2.world.stderr_bytes(), b"zsh: read-only variable: foo\n");
+    }
+
+    #[test]
+    fn eval_lineno_toggled_mid_eval_advances_outer_eval_lines() {
+        let mut s = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
+        let script = br#"eval 'setopt NO_eval_lineno
+eval '\''print $LINENO'\''
+setopt eval_lineno
+eval '\''print $LINENO'\'''"#;
+        assert_eq!(s.eval_command_string(script), ExitStatus::SUCCESS);
+        assert_eq!(s.world.stdout_bytes(), b"2\n1\n");
     }
 }

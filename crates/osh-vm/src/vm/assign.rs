@@ -22,7 +22,8 @@ use crate::vm::assign::append::{
 use crate::vm::assign::array_init::eval_array_init_fresh;
 use crate::vm::assign::special::{
     AssignOutcome, alias_table_kind, apply_alias_table_assign, apply_functions_table_assign,
-    check_uid_assign, ensure_special_tied_on_assign, is_restricted_param, maybe_warn_nested_var,
+    apply_options_table_assign, check_uid_assign, ensure_special_tied_on_assign,
+    is_restricted_param, maybe_warn_nested_var,
 };
 use crate::vm::assign::subscript::apply_subscript_assignment;
 
@@ -156,6 +157,30 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         )?;
         if let Value::AssocArray(pairs) = val {
             apply_functions_table_assign(ctx, *pairs, assign.append);
+        }
+        return Ok(AssignOutcome::Ok);
+    }
+    if !env_prefix
+        && matches!(assign.rhs, AssignRhs::Array(_))
+        && ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        && ctx
+            .state
+            .scopes
+            .try_get(sym, ctx.state.policy.scope_mode)?
+            .is_none()
+        && ctx.state.interner.try_resolve(sym) == Some(b"options")
+    {
+        let (val, _) = eval_fresh_rhs(
+            ctx,
+            unit,
+            &assign.rhs,
+            AssignScope::Assoc,
+            true,
+            false,
+            false,
+        )?;
+        if let Value::AssocArray(pairs) = val {
+            apply_options_table_assign(ctx, *pairs);
         }
         return Ok(AssignOutcome::Ok);
     }

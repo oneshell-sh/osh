@@ -195,6 +195,44 @@ pub(crate) fn extract_dyn_tilde_prefix(parts: &[WordPart]) -> Option<(Vec<u8>, V
     }
 }
 
+/// Expands a single-literal scalar word, applying Zsh `EQUALS` (`=cmd`) substitution when unquoted.
+pub(crate) fn expand_scalar_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    bytes: &SmallBytes,
+    quoted: bool,
+) -> Result<SmallBytes, VmError> {
+    if !quoted
+        && ctx.state.policy.dialect == DialectId::Zsh
+        && ctx.state.hot_opt(osh_state::HotOptions::EQUALS)
+        && let Some(cmd) = bytes.as_bytes().strip_prefix(b"=")
+        && !cmd.is_empty()
+        && !cmd.contains(&b'/')
+        && let Some(found) = ctx.resolve_command_path(cmd)
+    {
+        return Ok(SmallBytes::from_slice(found.as_bytes()));
+    }
+    Ok(bytes.clone())
+}
+
+/// Returns `true` if post-expansion `=cmd` substitution should run on expanded fields.
+///
+/// Under `SH_FILE_EXPANSION`, filename expansion runs before brace/parameter expansion, so only
+/// words that originally started as a plain unquoted `=cmd` literal without brace syntax qualify.
+pub(crate) fn allow_post_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    parts: &[WordPart],
+    has_brace: bool,
+) -> bool {
+    if !ctx.state.hot_opt(osh_state::HotOptions::SH_FILE_EXPANSION) {
+        return true;
+    }
+    !has_brace
+        && matches!(
+            parts,
+            [WordPart::Literal { bytes, quoted: false }] if bytes.as_bytes().starts_with(b"=")
+        )
+}
+
 /// Applies Zsh `EQUALS` (`=cmd` -> `$PATH` lookup) to a single expanded field.
 pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,

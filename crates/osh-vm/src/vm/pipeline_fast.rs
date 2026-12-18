@@ -453,7 +453,8 @@ fn try_match_inproc_producer<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv: &[SmallBytes],
 ) -> Option<InProcProducer> {
     let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
-        (argv.get(1..).filter(|s| !s.is_empty())?, true)
+        let ok = crate::vm::assign::special::is_unshadowed_builtin_cmd(ctx.state);
+        (argv.get(1..).filter(|s| ok && !s.is_empty())?, true)
     } else {
         (argv, false)
     };

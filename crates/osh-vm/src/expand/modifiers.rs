@@ -98,16 +98,35 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
             global,
         } => {
             let pat_bytes = expand_word_scalar(ctx, unit, *pattern)?;
-            let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
             if ctx.state.hot_opt(osh_state::HotOptions::HIST_SUBST_PATTERN) {
-                let pat = compile_pattern_bytes(pat_bytes.as_bytes(), PatternOpts::default());
-                let mode = if *global {
-                    ReplaceMode::All
-                } else {
-                    ReplaceMode::First
-                };
+                let (eff_pat, mode) = parse_hist_subst_anchors(pat_bytes.as_bytes(), *global);
+                let ext_glob = ctx.state.syntax.extended_glob;
+                if ext_glob {
+                    let (has_b, has_m) =
+                        crate::expand::param::backref::has_backref_or_match_flag(eff_pat);
+                    if has_b || has_m {
+                        return crate::expand::param::backref::replace_with_backrefs(
+                            ctx,
+                            unit,
+                            val,
+                            eff_pat,
+                            *replacement,
+                            mode,
+                            false,
+                        );
+                    }
+                }
+                let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
+                let pat = compile_pattern_bytes(
+                    eff_pat,
+                    PatternOpts {
+                        extended_glob: ext_glob,
+                        ..PatternOpts::default()
+                    },
+                );
                 Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), mode)))
             } else {
+                let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
                 Ok(val.map_strings(|s| {
                     subst_literal_bytes(
                         s.as_bytes(),
@@ -118,6 +137,21 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }))
             }
         }
+    }
+}
+
+/// Strips leading `#%`, `#`, or `%` anchors from a `HIST_SUBST_PATTERN` `:s` pattern.
+pub(crate) fn parse_hist_subst_anchors(pat: &[u8], global: bool) -> (&[u8], ReplaceMode) {
+    if let Some(rest) = pat.strip_prefix(b"#%") {
+        (rest, ReplaceMode::Whole)
+    } else if let Some(rest) = pat.strip_prefix(b"#") {
+        (rest, ReplaceMode::Prefix)
+    } else if let Some(rest) = pat.strip_prefix(b"%") {
+        (rest, ReplaceMode::Suffix)
+    } else if global {
+        (pat, ReplaceMode::All)
+    } else {
+        (pat, ReplaceMode::First)
     }
 }
 

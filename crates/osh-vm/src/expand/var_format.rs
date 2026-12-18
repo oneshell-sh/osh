@@ -72,9 +72,7 @@ pub(crate) fn format_borrowed_slot_value(
                     )
                 })
                 .collect();
-            if has_fmt {
-                pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            }
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             ParamVal::Assoc(pairs)
         }
     }

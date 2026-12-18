@@ -229,6 +229,8 @@ fn run_typeset<W: OsWorld>(
             }
             b't' if opts.functions => opts.func_trace = Some(adding),
             b'W' if opts.functions => opts.func_warn_nested = Some(adding),
+            b'z' if opts.functions => opts.func_autoload_zsh = Some(adding),
+            b'k' if opts.functions => opts.func_autoload_ksh = Some(adding),
             b't' => {
                 set_flag(&mut opts, VarFlags::TAGGED, adding);
                 opts.has_attr_flags = true;
@@ -271,6 +273,21 @@ fn run_typeset<W: OsWorld>(
                 opts.func_warn_nested,
                 state,
             );
+        }
+        let func_autoload = opts.add_flags.contains(VarFlags::UPPERCASE)
+            || opts.add_flags.contains(VarFlags::UNIQUE);
+        if func_autoload && !rest.is_empty() && !opts.functions_names_only && !opts.pattern_mode {
+            let spec = osh_state::AutoloadSpec {
+                unaliased: opts.add_flags.contains(VarFlags::UNIQUE),
+                zsh_style: opts.func_autoload_zsh.unwrap_or(false),
+                ksh_style: opts.func_autoload_ksh.unwrap_or(false),
+                ..osh_state::AutoloadSpec::default()
+            };
+            for name in rest {
+                let sym = state.intern(name.as_bytes());
+                state.autoloads.register(sym, spec.clone());
+            }
+            return Ok(ExitStatus::SUCCESS);
         }
         return list_functions(
             rest,
@@ -415,4 +432,32 @@ pub(super) fn is_in_function(state: &ShellState) -> bool {
         .iter()
         .skip(GLOBAL_FRAME_IDX + 1)
         .any(|f| matches!(f.kind, ScopeKind::Function { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
+    use osh_state::ShellState;
+    use osh_sys::MockWorld;
+    use osh_vm::NoopEvalHost;
+
+    use super::builtin_typeset;
+
+    #[test]
+    fn typeset_fu_registers_autoload_entry() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let mut world = MockWorld::new();
+        let mut host = NoopEvalHost;
+
+        let st = builtin_typeset(
+            &[SmallBytes::from("-fu"), SmallBytes::from("functst")],
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("typeset -fu should succeed");
+        assert_eq!(st, ExitStatus::SUCCESS);
+        let sym = state.interner.lookup(b"functst").expect("interned");
+        assert!(state.autoloads.get(sym).is_some());
+    }
 }

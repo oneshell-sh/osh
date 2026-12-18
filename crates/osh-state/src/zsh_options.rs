@@ -473,6 +473,15 @@ impl ShellState {
                 self.hot_opts.set(HotOptions::RESTRICTED, eff);
                 Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("restricted"), eff);
             }
+            ZshOption::Extended("monitor") => {
+                if eff && !self.interactive && !self.has_tty {
+                    return Err(StateError::UnknownOption {
+                        name: "can't change option: monitor".to_owned(),
+                    });
+                }
+                self.hot_opts.set(HotOptions::MONITOR, eff);
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("monitor"), eff);
+            }
             ZshOption::Extended(key) => {
                 if let Some(bit) = HotOptions::from_canonical(key) {
                     self.hot_opts.set(bit, eff);

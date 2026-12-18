@@ -701,19 +701,18 @@ fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
 
     let cli = run(&[
         "+Z",
-        "-m",
+        "-e",
         "-f",
         "-c",
-        "[[ ! -o zle && -o monitor ]] && echo ok",
+        "[[ ! -o zle && -o errexit ]] && echo ok",
     ]);
     assert!(cli.status.success() && cli.stdout == b"ok\n", "cli={cli:?}");
+    let mon = run(&["-fc", "setopt MONITOR"]);
+    assert!(!mon.status.success() && String::from_utf8_lossy(&mon.stderr).contains("monitor"));
 
     let ro = run(&["-fc", "readonly MY_RO_W10A=1; MY_RO_W10A=2"]);
     let ro_err = String::from_utf8_lossy(&ro.stderr);
-    assert!(
-        !ro.status.success() && ro_err.contains("MY_RO_W10A") && !ro_err.contains("symbol#"),
-        "{ro_err:?}"
-    );
+    assert!(!ro.status.success() && ro_err.contains("MY_RO_W10A") && !ro_err.contains("symbol#"));
 
     let zwc = run(&[
         "-fc",
@@ -732,15 +731,15 @@ fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
     );
 
     let bg = run(&[
-        "-fc",
+        "-fic",
         "setopt MONITOR; ( while :; do print line; done ) | () : & sleep 0.3; jobs -l",
     ]);
     let bg_out = String::from_utf8_lossy(&bg.stdout);
-    let lines: Vec<&str> = bg_out.lines().collect();
-    assert!(bg.status.success() && lines.len() == 1, "bg_out={bg_out:?}");
-    let f: Vec<&str> = lines[0].split_whitespace().collect();
+    let first = bg_out.lines().next().unwrap_or("");
+    let f: Vec<&str> = first.split_whitespace().collect();
     assert!(
-        f.len() == 3
+        bg.status.success()
+            && f.len() == 3
             && f[0].starts_with('[')
             && f[1].bytes().all(|b| b.is_ascii_digit())
             && f[2].bytes().all(|b| b.is_ascii_digit()),

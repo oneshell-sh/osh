@@ -17,6 +17,7 @@ use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::assign::special::is_unshadowed_builtin_cmd;
 use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc, pipe_above_stdio};
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
 use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
@@ -326,7 +327,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     redirs: &FastRedirs,
 ) -> Result<Option<SmallBytes>, VmError> {
     let (slice, forced_builtin) = if argv[0].as_bytes() == b"builtin" {
-        if argv.len() < 2 {
+        if argv.len() < 2 || !is_unshadowed_builtin_cmd(ctx.state) {
             return Ok(None);
         }
         (&argv[1..], true)

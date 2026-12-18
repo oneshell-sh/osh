@@ -231,38 +231,75 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
         .or_else(|| (!ctx.state.arg0.is_empty()).then(|| ctx.state.arg0.clone()))
         .unwrap_or_else(|| SmallBytes::from("osh"));
 
-    ParamVal::Array(
-        ctx.state
-            .scopes
-            .frames
-            .iter()
-            .rev()
-            .filter_map(|frame| match frame.kind {
-                ScopeKind::Function { name, .. } => {
-                    let fn_name = ctx.state.interner.try_resolve(name)?;
-                    let entry = ctx.state.functions.get(name);
-                    let line = match mode {
-                        TraceMode::Source => entry.map_or(0, |e| e.source_line),
-                        TraceMode::Call | TraceMode::File => {
-                            if ctx.state.current_lineno > 0 {
-                                ctx.state.current_lineno
-                            } else {
-                                entry.map_or(0, |e| e.source_line)
-                            }
-                        }
-                    };
-                    let prefix = match mode {
-                        TraceMode::Call => fn_name,
-                        TraceMode::File | TraceMode::Source => entry
-                            .and_then(|e| e.source_file.as_ref())
-                            .map_or(fallback_file.as_bytes(), SmallBytes::as_bytes),
-                    };
-                    Some(fmt_line(prefix, line))
+    if mode == TraceMode::File && !ctx.state.call_trace.is_empty() {
+        let mut out = Vec::with_capacity(ctx.state.call_trace.len());
+        let mut prev_resolved: Option<(SmallBytes, u32)> = None;
+        for (label, call_line) in &ctx.state.call_trace {
+            let (file, abs_line) = if label.as_bytes() == b"(eval)" {
+                if let Some((ref outer_file, outer_line)) = prev_resolved {
+                    (
+                        outer_file.clone(),
+                        outer_line.saturating_add(call_line.saturating_sub(1)),
+                    )
+                } else {
+                    (fallback_file.clone(), *call_line)
                 }
-                _ => None,
-            })
-            .collect(),
-    )
+            } else if let Some(sym) = ctx.state.interner.lookup(label.as_bytes())
+                && let Some(entry) = ctx.state.functions.get(sym)
+            {
+                let file = entry
+                    .source_file
+                    .clone()
+                    .unwrap_or_else(|| fallback_file.clone());
+                (file, entry.source_line.saturating_add(*call_line))
+            } else {
+                (label.clone(), *call_line)
+            };
+            prev_resolved = Some((file.clone(), abs_line));
+            out.push(fmt_line(file.as_bytes(), abs_line));
+        }
+        out.reverse();
+        return ParamVal::Array(out);
+    }
+
+    let mut entries: Vec<SmallBytes> = ctx
+        .state
+        .scopes
+        .frames
+        .iter()
+        .rev()
+        .filter_map(|frame| match frame.kind {
+            ScopeKind::Function { name, .. } => {
+                let fn_name = ctx.state.interner.try_resolve(name)?;
+                let entry = ctx.state.functions.get(name);
+                let line = match mode {
+                    TraceMode::Source => entry.map_or(0, |e| e.source_line),
+                    TraceMode::Call | TraceMode::File => {
+                        if ctx.state.current_lineno > 0 {
+                            ctx.state.current_lineno
+                        } else {
+                            entry.map_or(0, |e| e.source_line)
+                        }
+                    }
+                };
+                let prefix = match mode {
+                    TraceMode::Call => fn_name,
+                    TraceMode::File | TraceMode::Source => entry
+                        .and_then(|e| e.source_file.as_ref())
+                        .map_or(fallback_file.as_bytes(), SmallBytes::as_bytes),
+                };
+                Some(fmt_line(prefix, line))
+            }
+            _ => None,
+        })
+        .collect();
+    if mode == TraceMode::Source
+        && ctx.state.eval_context.last().map(SmallBytes::as_bytes) == Some(b"file")
+        && let Some(ref sf) = ctx.state.current_source_file
+    {
+        entries.insert(0, fmt_line(sf.as_bytes(), 0));
+    }
+    ParamVal::Array(entries)
 }
 
 pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(

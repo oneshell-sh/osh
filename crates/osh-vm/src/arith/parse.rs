@@ -32,7 +32,8 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if trimmed == b"?" {
         return Ok(ArithVal::Int(i64::from(ctx.state.last_status.0)));
     }
-    if let Some(num) = parse_zsh_number(trimmed) {
+    let allow_inf_nan = !is_posix_sh_arith(ctx.state);
+    if let Some(num) = parse_zsh_number_opts(trimmed, allow_inf_nan) {
         return Ok(if ctx.state.hot_opt(osh_state::HotOptions::FORCE_FLOAT) {
             ArithVal::Float(num.to_float())
         } else {
@@ -88,9 +89,23 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ArithVal::Int(0))
 }
 
+/// Returns `true` when running in POSIX `sh` emulation (where `inf`/`nan` are ordinary
+/// variable identifiers rather than floating-point literals).
+#[must_use]
+pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
+    (state.policy.dialect == osh_core::DialectId::Posix
+        || (state.policy.word_split_default
+            && state.get_zsh_option("shoptionletters") == Some(true)))
+        && !state.syntax.ksh_glob
+}
+
 /// Parses a Zsh/POSIX integer or floating-point literal.
 #[must_use]
 pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
+    parse_zsh_number_opts(raw, true)
+}
+
+fn parse_zsh_number_opts(raw: &[u8], allow_inf_nan: bool) -> Option<ArithVal> {
     let text = std::str::from_utf8(trim_ascii_whitespace(raw)).ok()?;
     if text.is_empty() {
         return None;
@@ -105,15 +120,17 @@ pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
     if rest.is_empty() {
         return None;
     }
-    if rest.eq_ignore_ascii_case("inf") {
-        return Some(ArithVal::Float(if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        }));
-    }
-    if rest.eq_ignore_ascii_case("nan") {
-        return Some(ArithVal::Float(f64::NAN));
+    if allow_inf_nan {
+        if rest.eq_ignore_ascii_case("inf") {
+            return Some(ArithVal::Float(if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }));
+        }
+        if rest.eq_ignore_ascii_case("nan") {
+            return Some(ArithVal::Float(f64::NAN));
+        }
     }
 
     if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
@@ -173,11 +190,13 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     depth: u8,
 ) -> Result<ArithVal, VmError> {
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
-        if name.eq_ignore_ascii_case(b"inf") {
-            return Ok(ArithVal::Float(f64::INFINITY));
-        }
-        if name.eq_ignore_ascii_case(b"nan") {
-            return Ok(ArithVal::Float(f64::NAN));
+        if !is_posix_sh_arith(ctx.state) {
+            if name.eq_ignore_ascii_case(b"inf") {
+                return Ok(ArithVal::Float(f64::INFINITY));
+            }
+            if name.eq_ignore_ascii_case(b"nan") {
+                return Ok(ArithVal::Float(f64::NAN));
+            }
         }
         if let Some(rest) = name.strip_prefix(b"$+") {
             let rest_owned = rest.to_vec();
@@ -194,7 +213,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let Some(name) = ctx.state.interner.try_resolve(sym) {
             match name {
                 b"OPTIND" => return Ok(ArithVal::Int(1)),
-                b"SECONDS" => return Ok(ArithVal::Int(ctx.vm.elapsed_seconds() as i64)),
+                b"SECONDS" => return Ok(ArithVal::Int(ctx.state.elapsed_seconds_f64() as i64)),
                 b"RANDOM" => return Ok(ArithVal::Int(i64::from(ctx.vm.next_random()))),
                 b"ZSH_SUBSHELL" => return Ok(ArithVal::Int(i64::from(ctx.state.subshell_depth))),
                 b"UID" => return Ok(ArithVal::Int(i64::from(ctx.world.uid()))),
@@ -235,7 +254,15 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     if slot.flags.contains(VarFlags::FLOAT) {
-        return Ok(ArithVal::Float(val.to_float()));
+        let base = val.to_float();
+        if !slot
+            .flags
+            .intersects(VarFlags::LOCAL | VarFlags::HIDE_SPECIAL)
+            && ctx.state.interner.try_resolve(sym) == Some(b"SECONDS")
+        {
+            return Ok(ArithVal::Float(base + ctx.state.elapsed_seconds_f64()));
+        }
+        return Ok(ArithVal::Float(base));
     }
     match val {
         Value::Integer(n) => Ok(ArithVal::Int(n)),

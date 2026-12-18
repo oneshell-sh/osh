@@ -299,6 +299,14 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     Some("unterminated '${...}' parameter expansion"),
                 )
             }
+            Some(b'[') => {
+                out.push(self.bump_raw().expect("$"));
+                for _ in 1..after_dollar {
+                    self.bump_raw();
+                }
+                out.push(self.bump_raw().expect("["));
+                self.scan_bracket_arith_subst(out, mark)
+            }
             Some(b'(') => {
                 out.push(self.bump_raw().expect("$"));
                 for _ in 1..after_dollar {
@@ -595,6 +603,47 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         Err(Diagnostic::new(
             self.finish_span(mark),
             "unterminated '$((...))' arithmetic expansion",
+        ))
+    }
+
+    fn scan_bracket_arith_subst(
+        &mut self,
+        out: &mut Vec<u8>,
+        mark: (usize, Option<Span>),
+    ) -> Result<(), Diagnostic> {
+        let (mut depth, mut dummy) = (0usize, false);
+        while let Some(b) = self.peek_raw() {
+            match b {
+                b'\'' => self.scan_single_quoted(out, mark)?,
+                b'"' => self.scan_double_quoted(out, mark)?,
+                b'`' => self.scan_escaped_delim(
+                    out,
+                    mark,
+                    b'`',
+                    "unterminated backtick command substitution",
+                )?,
+                b'$' => self.scan_dollar(out, &mut dummy, mark, false)?,
+                b'\\' => {
+                    self.scan_backslash(out, &mut dummy);
+                }
+                b'[' => {
+                    depth += 1;
+                    out.push(self.bump_raw().expect("["));
+                }
+                b']' if depth > 0 => {
+                    depth -= 1;
+                    out.push(self.bump_raw().expect("]"));
+                }
+                b']' => {
+                    out.push(self.bump_raw().expect("]"));
+                    return Ok(());
+                }
+                _ => out.push(self.bump_raw().expect("checked")),
+            }
+        }
+        Err(Diagnostic::new(
+            self.finish_span(mark),
+            "unterminated '$[...]' arithmetic expansion",
         ))
     }
 

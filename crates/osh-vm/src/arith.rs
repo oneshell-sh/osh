@@ -141,7 +141,17 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             ArithVal::Int(*n)
         }),
-        ArithExpr::Float(f) => Ok(ArithVal::Float(*f)),
+        ArithExpr::Float(f) => {
+            if parse::is_posix_sh_arith(ctx.state) && (f.is_infinite() || f.is_nan()) {
+                let name: &[u8] = if f.is_infinite() { b"inf" } else { b"nan" };
+                return if let Some(sym) = ctx.state.interner.lookup(name) {
+                    parse::read_var_arith(ctx, sym, 0)
+                } else {
+                    Ok(ArithVal::Int(0))
+                };
+            }
+            Ok(ArithVal::Float(*f))
+        }
         ArithExpr::Var(sym) => {
             let v = read_var_arith(ctx, *sym, 0)?;
             Ok(if force_float {

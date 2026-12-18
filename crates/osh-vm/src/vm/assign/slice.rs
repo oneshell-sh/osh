@@ -83,20 +83,21 @@ pub(super) fn resolve_dense_subscript_plan<W: OsWorld, B: BuiltinDispatcher<W>>(
         };
         return Ok(DenseSubscriptPlan::Slice { start, end });
     }
-    let idx = resolve_array_sub_idx(ctx, var_sym, fallback_elems, key_bytes, base)?;
-    if !append
-        && base == ArrayBase::OneBased
-        && idx == 0
-        && !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT)
-    {
-        let var_name = var_sym
-            .and_then(|s| ctx.state.interner.try_resolve(s))
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_else(|| "argv".to_owned());
-        return Err(VmError::Runtime(format!(
-            "{var_name}: assignment to invalid subscript range"
-        )));
+    let mut idx = resolve_array_sub_idx(ctx, var_sym, fallback_elems, key_bytes, base)?;
+    if base == ArrayBase::OneBased && idx == 0 {
+        if ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
+            idx = 1;
+        } else {
+            let var_name = var_sym
+                .and_then(|s| ctx.state.interner.try_resolve(s))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_else(|| "argv".to_owned());
+            return Err(VmError::Runtime(format!(
+                "{var_name}: assignment to invalid subscript range"
+            )));
+        }
     }
+    let _ = append;
     Ok(DenseSubscriptPlan::Single { idx })
 }
 
@@ -246,11 +247,11 @@ fn append_scalar_at(elems: &mut Vec<SmallBytes>, pos: usize, rhs: &SmallBytes) {
 
 fn resolve_single_pos(idx: i64, len: usize, base: ArrayBase) -> usize {
     if idx < 0 {
-        len - (idx.unsigned_abs() as usize)
+        len.saturating_sub(usize::try_from(idx.unsigned_abs()).unwrap_or(len))
     } else if base == ArrayBase::OneBased {
-        (idx.saturating_sub(1)) as usize
+        usize::try_from(idx.saturating_sub(1)).unwrap_or(0)
     } else {
-        idx as usize
+        usize::try_from(idx).unwrap_or(0)
     }
 }
 
@@ -298,15 +299,17 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
     }
 
     // Non-append single char replacement.
-    if base == ArrayBase::OneBased
-        && idx == 0
-        && !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT)
-    {
-        return Err(VmError::Runtime(format!(
-            "{var_name}: assignment to invalid subscript range"
-        )));
+    let mut idx = idx;
+    if base == ArrayBase::OneBased && idx == 0 {
+        if ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
+            idx = 1;
+        } else {
+            return Err(VmError::Runtime(format!(
+                "{var_name}: assignment to invalid subscript range"
+            )));
+        }
     }
-    if is_neg_oob(idx, len) || (base == ArrayBase::OneBased && idx == 0) {
+    if is_neg_oob(idx, len) {
         return Ok(concat_bytes(rhs.as_bytes(), raw));
     }
     let pos = resolve_single_pos(idx, len, base);

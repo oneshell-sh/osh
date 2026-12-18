@@ -4,7 +4,7 @@ mod alias;
 
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SigDisp};
 use osh_vm::{ControlFlow, EvalHost, VmError};
@@ -50,17 +50,24 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let code = match args.first() {
         None => state.last_status,
-        Some(arg) => match parse_int_arg(arg.as_bytes()) {
-            Some(n) => ExitStatus((n & 0xff) as i32),
-            None => {
-                write_builtin_stderr(state, world, "exit", "numeric argument required");
-                ExitStatus::MISUSE
+        Some(arg) => {
+            let parsed = if state.policy.dialect == DialectId::Zsh {
+                eval_arith_int_arg(arg.as_bytes(), state, world, host)?
+            } else {
+                parse_int_arg(arg.as_bytes())
+            };
+            match parsed {
+                Some(n) => ExitStatus((n & 0xff) as i32),
+                None => {
+                    write_builtin_stderr(state, world, "exit", "numeric argument required");
+                    ExitStatus::MISUSE
+                }
             }
-        },
+        }
     };
     state.last_status = code;
     Err(VmError::Exit(code))
@@ -206,7 +213,7 @@ pub(crate) fn builtin_dot<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_source(".", args, false, state, world, host)
+    run_source(".", args, false, true, state, world, host)
 }
 
 /// `source file [args...]` (searches current dir first, then `$PATH`).
@@ -216,19 +223,40 @@ pub(crate) fn builtin_source<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_source("source", args, true, state, world, host)
+    run_source("source", args, true, true, state, world, host)
+}
+
+/// Runs `.` or `source` under `command` prefix, suppressing POSIX special-builtin shell abort.
+pub(crate) fn run_source_nonfatal<W: OsWorld>(
+    is_source: bool,
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let cmd_name = if is_source { "source" } else { "." };
+    run_source(cmd_name, args, is_source, false, state, world, host)
 }
 
 fn run_source<W: OsWorld>(
     cmd_name: &str,
     args: &[SmallBytes],
     cwd_first: bool,
+    fatal_on_missing: bool,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let posix_fatal = fatal_on_missing
+        && !state.interactive
+        && (state.policy.dialect == DialectId::Posix
+            || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS));
     let Some(file) = args.first() else {
         write_builtin_stderr(state, world, cmd_name, "not enough arguments");
+        if posix_fatal {
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
         return Ok(ExitStatus::FAILURE);
     };
     let Some(resolved) = resolve_source_path(state, world, file.as_bytes(), cwd_first) else {
@@ -241,6 +269,10 @@ fn run_source<W: OsWorld>(
                 String::from_utf8_lossy(file.as_bytes())
             ),
         );
+        if posix_fatal {
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
         return Ok(ExitStatus::NOT_FOUND);
     };
     let is_empty_source = NulFreeBytes::new(resolved.as_bytes())
@@ -551,4 +583,42 @@ pub(crate) fn builtin_let<W: OsWorld>(
         }
     }
     Ok(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, ExitStatus, SmallBytes};
+    use osh_state::ShellState;
+    use osh_sys::MockWorld;
+    use osh_vm::{NoopEvalHost, VmError};
+
+    use super::{builtin_dot, run_source_nonfatal};
+
+    #[test]
+    fn dot_aborts_shell_under_posix_builtins_but_command_dot_does_not() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        state
+            .set_zsh_option("posixbuiltins", true)
+            .expect("posixbuiltins option should exist");
+        let mut world = MockWorld::new();
+        let mut host = NoopEvalHost;
+
+        let err = builtin_dot(
+            &[SmallBytes::from("./nonexistent/file")],
+            &mut state,
+            &mut world,
+            &mut host,
+        );
+        assert!(matches!(err, Err(VmError::Exit(ExitStatus::FAILURE))));
+
+        let res = run_source_nonfatal(
+            false,
+            &[SmallBytes::from("./nonexistent/file")],
+            &mut state,
+            &mut world,
+            &mut host,
+        )
+        .expect("command . should not abort shell");
+        assert_eq!(res, ExitStatus::NOT_FOUND);
+    }
 }

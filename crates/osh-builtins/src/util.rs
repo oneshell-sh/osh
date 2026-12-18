@@ -53,6 +53,20 @@ fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
                     return buf;
                 }
                 b"toplevel" => {
+                    if let Some(src) = state.current_source_file.as_ref().filter(|s| !s.is_empty())
+                    {
+                        let mut buf =
+                            Vec::with_capacity(src.len() + builtin.map_or(16, |b| b.len() + 20));
+                        buf.extend_from_slice(src.as_bytes());
+                        buf.push(b':');
+                        if let Some(b) = builtin {
+                            buf.extend_from_slice(b.as_bytes());
+                            buf.push(b':');
+                        }
+                        buf.extend_from_slice(state.current_lineno.max(1).to_string().as_bytes());
+                        buf.extend_from_slice(b": ");
+                        return buf;
+                    }
                     let mut buf = Vec::with_capacity(builtin.map_or(8, |b| b.len() + 4));
                     if let Some(b) = builtin {
                         buf.extend_from_slice(b.as_bytes());

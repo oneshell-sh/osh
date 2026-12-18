@@ -172,6 +172,7 @@ pub(crate) struct CallFrame {
     pub(super) saved_source_file: Option<Option<SmallBytes>>,
     pub(super) saved_underscore: Option<SmallBytes>,
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
+    pub(super) saved_optind: Option<Option<osh_state::Value>>,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
@@ -200,6 +201,7 @@ impl CallFrame {
             saved_source_file: None,
             saved_underscore: None,
             saved_sticky: None,
+            saved_optind: None,
             pushed_eval_context: false,
             pushed_call_trace: false,
             saved_redirs: Vec::new(),
@@ -210,11 +212,9 @@ impl CallFrame {
             always_stack: Vec::new(),
         }
     }
-
     fn new_root(chunk: Arc<BytecodeChunk>) -> Self {
         Self::new_base(chunk, false, None, false)
     }
-
     pub(super) fn new_function(
         chunk: Arc<BytecodeChunk>,
         caller_redirs: SavedFdFrame,

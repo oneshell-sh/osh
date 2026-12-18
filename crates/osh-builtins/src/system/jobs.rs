@@ -202,12 +202,79 @@ fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
         .and_then(|n| state.jobs.find_by_pid(Pid(n)).map(|e| e.id))
 }
 
+const SIG_CHLD: Signal = Signal(17);
+
+fn is_active_job(state: &ShellState, id: JobId) -> bool {
+    state
+        .jobs
+        .get(id)
+        .is_some_and(|e| !matches!(e.state, JobState::Done(_)))
+}
+
+fn resolve_wait_job_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
+    if state.interactive {
+        return resolve_jobs_spec(state, raw);
+    }
+    let s = String::from_utf8_lossy(raw);
+    let rest = s.strip_prefix('%')?;
+    let active: Vec<JobId> = state
+        .jobs
+        .iter()
+        .filter(|(_, entry)| !matches!(entry.state, JobState::Done(_)))
+        .map(|(&id, _)| id)
+        .collect();
+    match rest {
+        "" | "+" | "%" => state
+            .jobs
+            .current()
+            .filter(|&id| is_active_job(state, id))
+            .or_else(|| active.last().copied()),
+        "-" => state
+            .jobs
+            .previous()
+            .filter(|&id| is_active_job(state, id))
+            .or_else(|| active.len().checked_sub(2).map(|i| active[i])),
+        _ if rest.bytes().all(|b| b.is_ascii_digit()) => rest
+            .parse::<u32>()
+            .ok()
+            .map(JobId)
+            .filter(|&id| is_active_job(state, id)),
+        _ if let Some(needle) = rest.strip_prefix('?') => {
+            if needle.is_empty() {
+                return None;
+            }
+            let nb = needle.as_bytes();
+            state
+                .jobs
+                .iter()
+                .filter(|(_, entry)| {
+                    !matches!(entry.state, JobState::Done(_))
+                        && entry.command.as_bytes().windows(nb.len()).any(|w| w == nb)
+                })
+                .map(|(&id, _)| id)
+                .last()
+        }
+        _ => {
+            let pb = rest.as_bytes();
+            state
+                .jobs
+                .iter()
+                .filter(|(_, entry)| {
+                    !matches!(entry.state, JobState::Done(_))
+                        && entry.command.as_bytes().starts_with(pb)
+                })
+                .map(|(&id, _)| id)
+                .last()
+        }
+    }
+}
+
 /// `wait [pid | %job ...]`
 pub(crate) fn builtin_wait<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let args = if args.first().is_some_and(|a| a.as_bytes() == b"--") {
         &args[1..]
@@ -222,9 +289,14 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .map(|(&id, e)| (id, e.pids.clone()))
             .collect();
         for (id, jpids) in pids {
-            let last = jpids.into_iter().fold(ExitStatus::SUCCESS, |_, pid| {
-                wait_one(world, pid).unwrap_or(ExitStatus::NOT_FOUND)
-            });
+            let mut last = ExitStatus::SUCCESS;
+            for pid in jpids {
+                match wait_one(state, world, host, pid)? {
+                    WaitOutcome::Exited(st) => last = st,
+                    WaitOutcome::NotChild => last = ExitStatus::NOT_FOUND,
+                    WaitOutcome::Interrupted(st) => return Ok(st),
+                }
+            }
             state.jobs.update_state(id, JobState::Done(last));
         }
         let _ = state.jobs.reap_done();
@@ -236,7 +308,8 @@ pub(crate) fn builtin_wait<W: OsWorld>(
     for arg in args {
         let raw = arg.as_bytes();
         if raw.starts_with(b"%") {
-            let Some(id) = resolve_jobs_spec(state, raw) else {
+            poll_job_states(state, world);
+            let Some(id) = resolve_wait_job_spec(state, raw) else {
                 if !posix_builtins {
                     emit_missing_job_warning(state, world, raw);
                 }
@@ -252,9 +325,17 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             };
             last_status = match entry.state {
                 JobState::Done(st) => st,
-                _ => entry.pids.into_iter().fold(last_status, |_, pid| {
-                    wait_one(world, pid).unwrap_or(ExitStatus::NOT_FOUND)
-                }),
+                _ => {
+                    let mut st_out = last_status;
+                    for pid in entry.pids {
+                        match wait_one(state, world, host, pid)? {
+                            WaitOutcome::Exited(st) => st_out = st,
+                            WaitOutcome::NotChild => st_out = ExitStatus::NOT_FOUND,
+                            WaitOutcome::Interrupted(st) => return Ok(st),
+                        }
+                    }
+                    st_out
+                }
             };
             state.jobs.update_state(id, JobState::Done(last_status));
             state.jobs.remove(id);
@@ -269,9 +350,10 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 state.jobs.remove(id);
                 continue;
             }
-            match wait_one(world, pid) {
-                Some(st) => last_status = st,
-                None => {
+            match wait_one(state, world, host, pid)? {
+                WaitOutcome::Exited(st) => last_status = st,
+                WaitOutcome::Interrupted(st) => return Ok(st),
+                WaitOutcome::NotChild => {
                     if !posix_builtins {
                         write_builtin_stderr(
                             state,
@@ -310,15 +392,83 @@ fn emit_missing_job_warning<W: OsWorld>(state: &ShellState, world: &mut W, raw: 
     }
 }
 
-fn wait_one<W: OsWorld>(world: &mut W, pid: Pid) -> Option<ExitStatus> {
+enum WaitOutcome {
+    Exited(ExitStatus),
+    NotChild,
+    Interrupted(ExitStatus),
+}
+
+fn dispatch_signal_trap<W: OsWorld>(
+    sig: Signal,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<bool, VmError> {
+    if let Some(TrapAction::Run { source, dialect }) =
+        state.traps.get(TrapTrigger::Signal(sig)).cloned()
+    {
+        let _ = host.eval_bytes(state, world, dialect, source.as_bytes())?;
+        return Ok(true);
+    }
+    if let Some(name) = signal_name(sig) {
+        let fn_name = format!("TRAP{name}");
+        if state
+            .interner
+            .lookup(fn_name.as_bytes())
+            .is_some_and(|sym| state.functions.contains(sym))
+        {
+            let dialect = state.policy.dialect;
+            let _ = host.eval_bytes(state, world, dialect, fn_name.as_bytes())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn poll_wait_interrupt<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<Option<ExitStatus>, VmError> {
+    let pending = world.take_pending_signals();
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut interrupted_by: Option<Signal> = None;
+    for sig in pending {
+        let ran = dispatch_signal_trap(sig, state, world, host)?;
+        if ran && sig != SIG_CHLD && interrupted_by.is_none() {
+            interrupted_by = Some(sig);
+        }
+    }
+    Ok(interrupted_by.map(ExitStatus::from_signal))
+}
+
+fn wait_one<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    pid: Pid,
+) -> Result<WaitOutcome, VmError> {
     loop {
+        if let Some(st) = poll_wait_interrupt(state, world, host)? {
+            return Ok(WaitOutcome::Interrupted(st));
+        }
         match world.wait_pid(pid, WaitOpts::default()) {
-            Ok(WaitStatus::Exited(st)) => return Some(st),
-            Ok(WaitStatus::Signaled(sig)) => return Some(ExitStatus::from_signal(sig)),
-            Ok(WaitStatus::Stopped(sig)) => return Some(ExitStatus::from_signal(sig)),
+            Ok(WaitStatus::Exited(st)) => return Ok(WaitOutcome::Exited(st)),
+            Ok(WaitStatus::Signaled(sig)) => {
+                return Ok(WaitOutcome::Exited(ExitStatus::from_signal(sig)));
+            }
+            Ok(WaitStatus::Stopped(sig)) => {
+                return Ok(WaitOutcome::Exited(ExitStatus::from_signal(sig)));
+            }
             Ok(WaitStatus::Running) => continue,
-            Err(err) if err.is_interrupted() => continue,
-            Err(_) => return None,
+            Err(err) if err.is_interrupted() => {
+                if let Some(st) = poll_wait_interrupt(state, world, host)? {
+                    return Ok(WaitOutcome::Interrupted(st));
+                }
+            }
+            Err(_) => return Ok(WaitOutcome::NotChild),
         }
     }
 }
@@ -444,10 +594,10 @@ pub(crate) fn builtin_kill<W: OsWorld>(
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{DialectId, Pgid, Pid, SmallBytes};
-    use osh_state::ShellState;
+    use osh_core::{DialectId, ExitStatus, Pgid, Pid, SmallBytes};
+    use osh_state::{JobState, ShellState};
 
-    use super::resolve_jobs_spec;
+    use super::{resolve_jobs_spec, resolve_wait_job_spec};
 
     #[test]
     fn resolve_jobs_spec_handles_prefix_and_substring() {
@@ -474,5 +624,21 @@ mod tests {
         assert_eq!(resolve_jobs_spec(&state, b"%?missing"), None);
         assert_eq!(resolve_jobs_spec(&state, b"%?"), None);
         assert_eq!(resolve_jobs_spec(&state, b"%foo"), None);
+    }
+
+    #[test]
+    fn resolve_wait_job_spec_skips_done_jobs_in_noninteractive_shell() {
+        let mut state = ShellState::new(DialectId::Zsh, false);
+        let id1 = state
+            .jobs
+            .insert(Pgid(101), vec![Pid(101)], SmallBytes::from("sleep 1"), true);
+        state
+            .jobs
+            .update_state(id1, JobState::Done(ExitStatus::SUCCESS));
+
+        assert_eq!(resolve_wait_job_spec(&state, b"%%"), None);
+        assert_eq!(resolve_wait_job_spec(&state, b"%+"), None);
+        assert_eq!(resolve_wait_job_spec(&state, b"%1"), None);
+        assert!(state.jobs.find_by_pid(Pid(101)).is_some());
     }
 }

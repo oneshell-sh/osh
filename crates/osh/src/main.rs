@@ -76,6 +76,7 @@ fn main() {
         None => false,
     };
     let mut session = ShellSession::new_fast(world, config.dialect, interactive);
+    session.state.has_tty = session.world.isatty(Fd::STDIN) || session.world.isatty(Fd::STDERR);
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
     {

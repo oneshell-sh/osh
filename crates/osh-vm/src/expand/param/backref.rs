@@ -192,6 +192,74 @@ pub(crate) fn record_trim_captures<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(())
 }
 
+/// Evaluates a single string replacement with `(#b)`/`(#m)` captures using a custom
+/// per-match replacement evaluator (used by glob qualifier `:s/.../` under `HIST_SUBST_PATTERN`).
+pub(crate) fn replace_slice_with_backrefs<W, B, F>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    input: SmallBytes,
+    pat_bytes: &[u8],
+    mode: ReplaceMode,
+    nocase: bool,
+    mut expand_rep: F,
+) -> Result<SmallBytes, VmError>
+where
+    W: OsWorld,
+    B: BuiltinDispatcher<W>,
+    F: FnMut(&mut ExecCtx<'_, W, B>) -> Result<SmallBytes, VmError>,
+{
+    let (set_b, set_m) = has_backref_or_match_flag(pat_bytes);
+    let utf8 = active_str_indexing(ctx).is_utf8();
+    let re_str = glob_to_capture_regex_opts(pat_bytes, mode, utf8);
+    let Ok(re) = regex::bytes::RegexBuilder::new(&re_str)
+        .case_insensitive(nocase)
+        .dot_matches_new_line(true)
+        .unicode(false)
+        .build()
+    else {
+        return Ok(input);
+    };
+    let hay = input.as_bytes();
+    let mut out = Vec::with_capacity(hay.len());
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while pos <= hay.len() {
+        let Some(caps) = re.captures_at(hay, pos) else {
+            break;
+        };
+        let Some(m0) = caps.get(0) else {
+            break;
+        };
+        out.extend_from_slice(&hay[last..m0.start()]);
+        write_match_vars(ctx, hay, 0, &caps, set_b, set_m, utf8)?;
+        let rep = expand_rep(ctx)?;
+        out.extend_from_slice(rep.as_bytes());
+        last = m0.end();
+        if !matches!(mode, ReplaceMode::All) {
+            break;
+        }
+        if m0.end() > m0.start() {
+            if m0.end() >= hay.len() {
+                break;
+            }
+            pos = m0.end();
+        } else if m0.end() < hay.len() {
+            let step = if utf8 {
+                crate::expand::locale::decode_first_utf8_char(&hay[m0.end()..])
+                    .map_or(1, char::len_utf8)
+            } else {
+                1
+            };
+            out.extend_from_slice(&hay[m0.end()..m0.end() + step]);
+            last = m0.end() + step;
+            pos = last;
+        } else {
+            break;
+        }
+    }
+    out.extend_from_slice(&hay[last..]);
+    Ok(SmallBytes::from(out))
+}
+
 /// Evaluates `${var/(#b)pat/rep}` and `${var/(#m)pat/rep}` by translating the glob pattern to a
 /// byte regex with captures, populating `match`/`mbegin`/`mend` and `MATCH`/`MBEGIN`/`MEND`,
 /// and expanding `replacement` per match.

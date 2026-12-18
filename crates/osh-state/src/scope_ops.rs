@@ -567,6 +567,35 @@ impl ScopeStack {
             .is_some_and(|f| f.contains(VarFlags::READONLY))
     }
 
+    /// Seeds a special exported integer global (e.g. `SHLVL`) whose flags survive `unset`.
+    pub(crate) fn seed_global_special_int(&mut self, name: Symbol, val: i64) {
+        let frame = &mut self.frames[GLOBAL_FRAME_IDX];
+        let existing = frame.find_slot(name);
+        let flags = VarFlags::EXPORT | VarFlags::INTEGER | VarFlags::SPECIAL;
+        let slot = VarSlot::new(name, Some(Value::Integer(val)), flags);
+        match existing {
+            Some(idx) => frame.slots[idx] = ScopeCell::Slot(slot),
+            None => {
+                frame.push_slot(slot);
+            }
+        }
+        self.mark_export_change(GLOBAL_FRAME_IDX);
+    }
+
+    /// Clears a slot on `unset_var`, preserving special exported global flags (e.g. `SHLVL`).
+    pub(crate) fn clear_unset_cell(&mut self, frame: usize, slot: usize) {
+        if frame == GLOBAL_FRAME_IDX
+            && let ScopeCell::Slot(ref mut var_slot) = self.frames[frame].slots[slot]
+            && var_slot
+                .flags
+                .contains(VarFlags::SPECIAL | VarFlags::EXPORT)
+        {
+            var_slot.value = None;
+            return;
+        }
+        self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+    }
+
     pub(super) fn find_peer_flags(
         &self,
         sym: Symbol,
@@ -584,6 +613,11 @@ impl ScopeStack {
 
 fn format_exported_slot(slot: &VarSlot, interner: &Interner) -> Option<NulFreeBytes> {
     let val = slot.value.as_ref()?;
+    if matches!(val, Value::DenseArray(_) | Value::AssocArray(_))
+        && !slot.flags.contains(VarFlags::PATH_SPLIT)
+    {
+        return None;
+    }
     let key = interner.try_resolve(slot.name)?;
     if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
         return None;

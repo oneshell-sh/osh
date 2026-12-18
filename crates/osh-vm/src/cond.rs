@@ -19,15 +19,16 @@ use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar}
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// 3-state outcome of a `[[ ... ]]` conditional node (Zsh returns status 3 on `-o invalidopt`).
+/// 4-state outcome of a `[[ ... ]]` conditional node (Zsh returns 2 on bad pattern, 3 on `-o invalidopt`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum CondOutcome {
     True,
     False,
+    BadPattern,
     InvalidOption,
 }
 
-/// Evaluates a `[[ ... ]]` [`CondExpr`] node and returns the Zsh exit status (`0`, `1`, or `3`).
+/// Evaluates a `[[ ... ]]` [`CondExpr`] node and returns the Zsh exit status (`0`, `1`, `2`, or `3`).
 pub(crate) fn eval_cond_status<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -36,6 +37,7 @@ pub(crate) fn eval_cond_status<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(match eval_cond_outcome(ctx, unit, id)? {
         CondOutcome::True => ExitStatus::SUCCESS,
         CondOutcome::False => ExitStatus::FAILURE,
+        CondOutcome::BadPattern => ExitStatus(2),
         CondOutcome::InvalidOption => ExitStatus(3),
     })
 }
@@ -78,6 +80,7 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
         CondExpr::Not(inner) => Ok(match eval_cond_outcome(ctx, unit, *inner)? {
             CondOutcome::True => CondOutcome::False,
             CondOutcome::False => CondOutcome::True,
+            CondOutcome::BadPattern => CondOutcome::BadPattern,
             CondOutcome::InvalidOption => CondOutcome::InvalidOption,
         }),
         CondExpr::And(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
@@ -86,16 +89,11 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
         },
         CondExpr::Or(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
             CondOutcome::True => Ok(CondOutcome::True),
+            CondOutcome::BadPattern => Ok(CondOutcome::BadPattern),
             CondOutcome::False | CondOutcome::InvalidOption => eval_cond_outcome(ctx, unit, *rhs),
         },
         CondExpr::Unary { op, arg } => eval_unary_cond(ctx, unit, op.as_bytes(), *arg),
-        CondExpr::Binary { op, lhs, rhs } => {
-            Ok(if eval_binary_cond(ctx, unit, op.as_bytes(), *lhs, *rhs)? {
-                CondOutcome::True
-            } else {
-                CondOutcome::False
-            })
-        }
+        CondExpr::Binary { op, lhs, rhs } => eval_binary_cond(ctx, unit, op.as_bytes(), *lhs, *rhs),
     }
 }
 
@@ -410,7 +408,14 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     op: &[u8],
     lhs_id: WordId,
     rhs_id: WordId,
-) -> Result<bool, VmError> {
+) -> Result<CondOutcome, VmError> {
+    let to_outcome = |b: bool| {
+        if b {
+            CondOutcome::True
+        } else {
+            CondOutcome::False
+        }
+    };
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
@@ -426,13 +431,25 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 })
             {
                 let matched = lhs.as_bytes() == pb;
-                return Ok(if op == b"!=" { !matched } else { matched });
+                return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
+            }
+            if ctx.state.syntax.extended_glob
+                && !ctx
+                    .state
+                    .disabled_patterns
+                    .iter()
+                    .any(|p| matches!(p.as_bytes(), b"(" | b"(#" | b"#"))
+                && has_misplaced_count_flag(pb)
+            {
+                let msg = format!("bad pattern: {}", String::from_utf8_lossy(pb));
+                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                return Ok(CondOutcome::BadPattern);
             }
             if ctx.state.syntax.extended_glob
                 && pb.windows(4).any(|w| w == b"(#b)")
                 && let Some(matched) = try_match_glob_backrefs(ctx, lhs.as_bytes(), pb)?
             {
-                return Ok(if op == b"!=" { !matched } else { matched });
+                return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
             }
             let opts = PatternOpts {
                 extended_glob: ctx.state.syntax.extended_glob,
@@ -481,7 +498,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let pat =
                 osh_pattern::compile_pattern_bytes_full(pb, opts, penv, flags).with_multibyte(mb);
             let matched = pat.is_match(lhs.as_bytes());
-            Ok(if op == b"!=" { !matched } else { matched })
+            Ok(to_outcome(if op == b"!=" { !matched } else { matched }))
         }
         b"=~" => {
             let regex_word = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
@@ -489,15 +506,19 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 expand_word_scalar(ctx, unit, rhs_id)?
             };
-            eval_regex_match(ctx, lhs.as_bytes(), regex_word.as_bytes())
+            Ok(to_outcome(eval_regex_match(
+                ctx,
+                lhs.as_bytes(),
+                regex_word.as_bytes(),
+            )?))
         }
         b"<" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
-            Ok(lhs.as_bytes() < rhs.as_bytes())
+            Ok(to_outcome(lhs.as_bytes() < rhs.as_bytes()))
         }
         b">" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
-            Ok(lhs.as_bytes() > rhs.as_bytes())
+            Ok(to_outcome(lhs.as_bytes() > rhs.as_bytes()))
         }
         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
@@ -530,36 +551,36 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     _ => unreachable!(),
                 }
             };
-            Ok(cmp)
+            Ok(to_outcome(cmp))
         }
         b"-ef" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(match (m1, m2) {
+            Ok(to_outcome(match (m1, m2) {
                 (Some(a), Some(b)) => a.dev == b.dev && a.ino == b.ino,
                 _ => false,
-            })
+            }))
         }
         b"-nt" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(match (m1, m2) {
+            Ok(to_outcome(match (m1, m2) {
                 (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) > (b.mtime_sec, b.mtime_nsec),
                 (Some(_), None) => true,
                 _ => false,
-            })
+            }))
         }
         b"-ot" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
             let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(match (m1, m2) {
+            Ok(to_outcome(match (m1, m2) {
                 (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) < (b.mtime_sec, b.mtime_nsec),
                 (None, Some(_)) => true,
                 _ => false,
-            })
+            }))
         }
         b"-pcre-match" => {
             if !pcre_cond_enabled(ctx)? {
@@ -578,7 +599,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .set(osh_state::HotOptions::REMATCH_PCRE, true);
             let res = eval_regex_match(ctx, lhs.as_bytes(), rhs.as_bytes());
             ctx.state.hot_opts = prev;
-            res
+            Ok(to_outcome(res?))
         }
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {
@@ -593,6 +614,68 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(VmError::Exit(osh_core::ExitStatus(2)))
         }
     }
+}
+
+/// Returns `true` if `pat` contains an unescaped Zsh `(#c...)` repetition flag with no
+/// immediately preceding repeatable atom.
+fn has_misplaced_count_flag(pat: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut has_prev_atom = false;
+    while i < pat.len() {
+        match pat[i] {
+            b'\\' => {
+                i = (i + 2).min(pat.len());
+                has_prev_atom = true;
+            }
+            b'[' => {
+                i += 1;
+                if i < pat.len() && matches!(pat[i], b'^' | b'!') {
+                    i += 1;
+                }
+                if i < pat.len() && pat[i] == b']' {
+                    i += 1;
+                }
+                while i < pat.len() && pat[i] != b']' {
+                    if pat[i] == b'\\' {
+                        i = (i + 2).min(pat.len());
+                    } else if pat[i..].starts_with(b"[:")
+                        && let Some(rel) = pat[i + 2..].windows(2).position(|w| w == b":]")
+                    {
+                        i += rel + 4;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < pat.len() {
+                    i += 1;
+                }
+                has_prev_atom = true;
+            }
+            b'(' if i + 1 < pat.len() && pat[i + 1] == b'#' => {
+                if let Some(rel_close) = pat[i + 2..].iter().position(|&b| b == b')') {
+                    let body = &pat[i + 2..i + 2 + rel_close];
+                    let is_count = body.contains(&b'c');
+                    if is_count && !has_prev_atom {
+                        return true;
+                    }
+                    has_prev_atom = false;
+                    i += rel_close + 3;
+                } else {
+                    has_prev_atom = true;
+                    i += 1;
+                }
+            }
+            b'(' | b'|' | b'~' | b'^' => {
+                has_prev_atom = false;
+                i += 1;
+            }
+            _ => {
+                has_prev_atom = true;
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn stat_path<W: OsWorld>(world: &W, raw: &[u8], follow: bool) -> Option<FileMeta> {
