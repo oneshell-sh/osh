@@ -1,9 +1,10 @@
 //! Deterministic, 100% safe, in-memory [`OsWorld`] implementation for parallel tests.
 
+mod dirfd;
 mod fs;
 mod proc_tty;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +35,9 @@ enum MockDesc {
         readable: bool,
         writable: bool,
         append: bool,
+    },
+    Dir {
+        path: Vec<u8>,
     },
     PipeRead {
         pipe_id: usize,
@@ -83,6 +87,9 @@ pub struct MockWorld {
     queued_spawn_statuses: VecDeque<WaitStatus>,
     spawn_hook: Option<MockSpawnHook>,
     fail_fstat: bool,
+    fail_getcwd: bool,
+    fail_next_file_close: Option<i32>,
+    unlinked_paths: BTreeSet<Vec<u8>>,
 }
 
 impl fmt::Debug for MockWorld {
@@ -170,6 +177,9 @@ impl MockWorld {
             queued_spawn_statuses: VecDeque::new(),
             spawn_hook: None,
             fail_fstat: false,
+            fail_getcwd: false,
+            fail_next_file_close: None,
+            unlinked_paths: BTreeSet::new(),
         }
     }
 
@@ -237,7 +247,7 @@ impl MockWorld {
         match entry.desc {
             MockDesc::PipeRead { pipe_id } => self.pipes[pipe_id].readers += 1,
             MockDesc::PipeWrite { pipe_id } => self.pipes[pipe_id].writers += 1,
-            MockDesc::File { .. } | MockDesc::Buffer { .. } => {}
+            MockDesc::File { .. } | MockDesc::Dir { .. } | MockDesc::Buffer { .. } => {}
         }
     }
 
@@ -251,7 +261,7 @@ impl MockWorld {
             MockDesc::PipeWrite { pipe_id } => {
                 self.pipes[pipe_id].writers = self.pipes[pipe_id].writers.saturating_sub(1);
             }
-            MockDesc::File { .. } | MockDesc::Buffer { .. } => {}
+            MockDesc::File { .. } | MockDesc::Dir { .. } | MockDesc::Buffer { .. } => {}
         }
     }
 
@@ -313,14 +323,8 @@ impl OsWorld for MockWorld {
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Fd, SysError> {
-        let resolved = self.fs.prepare_open(
-            path,
-            flags,
-            mode,
-            self.umask,
-            (self.proc_tty.euid, self.proc_tty.egid),
-            self.proc_tty.now(),
-        )?;
+        let norm = dirfd::normalize_mock_path(self.fs.cwd(), path.as_bytes());
+        let resolved = self.prepare_open_checked(path, &norm, flags, mode, "open")?;
         let desc_id = self.push_desc(MockDesc::File {
             path: resolved,
             offset: 0,
@@ -337,6 +341,24 @@ impl OsWorld for MockWorld {
             },
         );
         Ok(fd)
+    }
+
+    fn open_dir_fd(&mut self, path: &NulFreeBytes) -> Result<Fd, SysError> {
+        self.open_dir_fd_impl(path)
+    }
+
+    fn open_fd_at(
+        &mut self,
+        dirfd_fd: Fd,
+        name: &NulFreeBytes,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Fd, SysError> {
+        self.open_fd_at_impl(dirfd_fd, name, flags, mode)
+    }
+
+    fn unlink_at(&mut self, dirfd_fd: Fd, name: &NulFreeBytes) -> Result<(), SysError> {
+        self.unlink_at_impl(dirfd_fd, name)
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
@@ -364,8 +386,12 @@ impl OsWorld for MockWorld {
         let Some(slot) = self.fds.remove(&fd) else {
             return Err(SysError::new(libc::EBADF, "close"));
         };
+        let is_file = matches!(self.descs[slot.desc_id].desc, MockDesc::File { .. });
         self.release_desc(slot.desc_id);
         self.proc_tty.on_close_fd(fd);
+        if is_file && let Some(errno) = self.fail_next_file_close.take() {
+            return Err(SysError::new(errno, "close"));
+        }
         Ok(())
     }
 
@@ -398,6 +424,7 @@ impl OsWorld for MockWorld {
                 Ok(n)
             }
             MockDesc::PipeWrite { .. } => Err(SysError::new(libc::EBADF, "read")),
+            MockDesc::Dir { .. } => Err(SysError::new(libc::EISDIR, "read")),
             MockDesc::File {
                 path,
                 offset,
@@ -453,7 +480,9 @@ impl OsWorld for MockWorld {
                 pipe.buf.extend(buf);
                 Ok(buf.len())
             }
-            MockDesc::PipeRead { .. } => Err(SysError::new(libc::EBADF, "write")),
+            MockDesc::PipeRead { .. } | MockDesc::Dir { .. } => {
+                Err(SysError::new(libc::EBADF, "write"))
+            }
             MockDesc::File {
                 path,
                 offset,
@@ -573,6 +602,9 @@ impl OsWorld for MockWorld {
     }
 
     fn getcwd(&self) -> Result<NulFreeBytes, SysError> {
+        if self.fail_getcwd {
+            return Err(SysError::new(libc::ENOENT, "getcwd"));
+        }
         NulFreeBytes::new(self.fs.cwd().to_vec()).map_err(|_| SysError::new(libc::EINVAL, "getcwd"))
     }
 
@@ -589,7 +621,7 @@ impl OsWorld for MockWorld {
             .get(&fd)
             .ok_or_else(|| SysError::new(libc::EBADF, "fstat"))?;
         match &self.descs[slot.desc_id].desc {
-            MockDesc::File { path, .. } => self.fs.stat_resolved(path),
+            MockDesc::File { path, .. } | MockDesc::Dir { path } => self.fs.stat_resolved(path),
             _ => Err(SysError::new(libc::EINVAL, "fstat")),
         }
     }
@@ -613,15 +645,15 @@ impl OsWorld for MockWorld {
         }
     }
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.fs.stat(path, true)
+        self.stat_checked(path, true)
     }
 
     fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        self.fs.stat(path, false)
+        self.stat_checked(path, false)
     }
 
     fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
-        self.fs.read_dir(path)
+        self.read_dir_checked(path)
     }
 
     fn pid(&self) -> Pid {

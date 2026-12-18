@@ -363,13 +363,13 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
             first_err = Some(err);
         }
         if let Some(temps) = frame.redir_temp_files.pop() {
-            cleanup_temp_files(temps);
+            crate::vm::tempfile::cleanup_temp_files(world, temps);
         }
     }
     while let Some(temps) = frame.redir_temp_files.pop() {
-        cleanup_temp_files(temps);
+        crate::vm::tempfile::cleanup_temp_files(world, temps);
     }
-    cleanup_temp_files(frame.caller_temp_files);
+    crate::vm::tempfile::cleanup_temp_files(world, frame.caller_temp_files);
     while frame.lexical_scopes > 0 {
         frame.lexical_scopes -= 1;
         let _ = state.scopes.pop_frame();
@@ -514,7 +514,7 @@ fn unwind_inner_entries_before<W: OsWorld>(
                     saved.restore(world)?;
                 }
                 if let Some(temps) = frame.redir_temp_files.pop() {
-                    cleanup_temp_files(temps);
+                    crate::vm::tempfile::cleanup_temp_files(world, temps);
                 }
             }
             UnwindKind::PopScope => {
@@ -549,7 +549,7 @@ fn unwind_frame_to_depths<W: OsWorld>(
             saved.restore(world)?;
         }
         if let Some(temps) = frame.redir_temp_files.pop() {
-            cleanup_temp_files(temps);
+            crate::vm::tempfile::cleanup_temp_files(world, temps);
         }
     }
     while frame.lexical_scopes > lexical_depth {
@@ -610,41 +610,6 @@ fn restore_zsh_getopts(
             }
         } else {
             let _ = state.scopes.unset_var(sym, mode);
-        }
-    }
-}
-
-pub(crate) fn anchor_temp_cleanup_path(
-    cwd: Option<&osh_core::NulFreeBytes>,
-    path: &osh_core::NulFreeBytes,
-) -> osh_core::NulFreeBytes {
-    let mut raw = path.as_bytes();
-    let Some(cwd) = cwd.filter(|_| !raw.starts_with(b"/")) else {
-        return path.clone();
-    };
-    while let Some(rest) = raw.strip_prefix(b"./") {
-        raw = rest;
-    }
-    let cwd_b = cwd.as_bytes();
-    let mut joined = Vec::with_capacity(cwd_b.len() + 1 + raw.len());
-    joined.extend_from_slice(cwd_b);
-    if !cwd_b.ends_with(b"/") {
-        joined.push(b'/');
-    }
-    joined.extend_from_slice(raw);
-    osh_core::NulFreeBytes::new(joined).unwrap_or_else(|_| path.clone())
-}
-
-pub(crate) fn cleanup_temp_files(temps: Vec<osh_core::NulFreeBytes>) {
-    for path in temps {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let _ = std::fs::remove_file(std::ffi::OsStr::from_bytes(path.as_bytes()));
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::remove_file(String::from_utf8_lossy(path.as_bytes()).as_ref());
         }
     }
 }

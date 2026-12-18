@@ -122,7 +122,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(plan) => run_decl_phase2(ctx, unit, cmd, &plan.header_words, plan.operands),
     };
     let restore_res = saved_redirs.restore(ctx.world);
-    crate::vm::unwind::cleanup_temp_files(temps);
+    crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
     match run_res {
         Ok(agg_status) => {
             restore_res?;

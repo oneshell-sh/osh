@@ -118,7 +118,7 @@ pub(crate) enum SimpleOutcome {
         entry: Arc<osh_state::FunctionEntry>,
         args: Vec<SmallBytes>,
         saved_redirs: SavedFdFrame,
-        temp_files: Vec<NulFreeBytes>,
+        temp_files: Vec<crate::vm::tempfile::OwnedTempFile>,
         has_temp_env: bool,
     },
 }

@@ -13,6 +13,7 @@ pub(crate) mod pipeline;
 pub(crate) mod pipeline_fast;
 mod step;
 pub(crate) mod sticky;
+pub(crate) mod tempfile;
 mod traps;
 
 #[inline]
@@ -176,8 +177,8 @@ pub(crate) struct CallFrame {
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
-    pub(super) redir_temp_files: Vec<Vec<osh_core::NulFreeBytes>>,
-    pub(super) caller_temp_files: Vec<osh_core::NulFreeBytes>,
+    pub(super) redir_temp_files: Vec<Vec<tempfile::OwnedTempFile>>,
+    pub(super) caller_temp_files: Vec<tempfile::OwnedTempFile>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
     pub(super) iter_stack: Vec<IterState>,
@@ -257,7 +258,7 @@ pub struct ShellVm {
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
-    pub(crate) temp_file_scopes: Vec<Vec<osh_core::NulFreeBytes>>,
+    pub(crate) temp_file_scopes: Vec<Vec<tempfile::OwnedTempFile>>,
     pub(crate) detached_proc_subs: Vec<Pid>,
     pub(crate) pipe_multio_in: bool,
     pub(crate) pipe_multio_out: bool,

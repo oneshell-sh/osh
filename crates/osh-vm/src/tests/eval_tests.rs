@@ -512,3 +512,216 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
         "middle_baz foo_middle ALPHA BETA /home/tester/1 /home/tester/2 sub file.tar foo-middle-baz\n"
     );
 }
+
+#[test]
+fn proc_subst_tempfile_close_error_unlinks_closes_dirfd_and_registers_nothing() {
+    use crate::error::VmError;
+    use osh_hir::ProcSubstDir;
+
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    let mut world = MockWorld::new();
+    world.add_dir("/tmp");
+    const EIO: i32 = 5;
+    let baseline_fds = world.open_fd_count();
+    world.fail_next_file_close(EIO);
+
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let body = simple_words(&mut unit, &["echo", "payload"]);
+    let w_echo = lit_word(&mut unit, "echo");
+    let w_temp = unit.alloc_word(
+        WordExpr {
+            parts: smallvec![WordPart::ProcSubst {
+                dir: ProcSubstDir::TempFile,
+                body,
+            }],
+            concat_override: None,
+        },
+        span(),
+    );
+    let root = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![],
+            args: smallvec![w_echo, w_temp],
+            redirs: smallvec![],
+        }),
+        span(),
+    );
+    unit.set_root(root);
+
+    let mut builtins = TestBuiltins;
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+    let res = vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit);
+
+    assert!(
+        matches!(res, Err(VmError::Sys(err)) if err.errno() == EIO && err.context() == "close"),
+        "expected EIO from close_fd, got {res:?}"
+    );
+    let tmp_entries = world
+        .read_dir(&NulFreeBytes::new("/tmp").unwrap())
+        .expect("read /tmp");
+    assert!(
+        tmp_entries.is_empty(),
+        "tempfile should be unlinked immediately on close_fd error, found {tmp_entries:?}"
+    );
+    assert_eq!(
+        world.open_fd_count(),
+        baseline_fds,
+        "both tempfile fd and dirfd must be closed on close_fd error"
+    );
+    assert!(
+        vm.temp_file_scopes.is_empty(),
+        "failed tempfile must not be registered in temp_file_scopes"
+    );
+    assert!(
+        world.stdout_bytes().is_empty(),
+        "consuming command must not run when =(..) fails"
+    );
+}
+
+#[test]
+fn proc_subst_tempfile_relative_cleanup_without_getcwd_and_across_chdir() {
+    use crate::error::VmError;
+    use crate::traits::{BuiltinDispatcher, EvalHost};
+    use osh_hir::ProcSubstDir;
+
+    struct InspectAndChdir {
+        observed_leaf: Option<Vec<u8>>,
+        inner: TestBuiltins,
+    }
+
+    impl BuiltinDispatcher<MockWorld> for InspectAndChdir {
+        fn is_builtin(&self, name: &[u8], dialect: DialectId) -> bool {
+            name == b"inspect_temp"
+                || <TestBuiltins as BuiltinDispatcher<MockWorld>>::is_builtin(
+                    &self.inner,
+                    name,
+                    dialect,
+                )
+        }
+        fn is_special_builtin(&self, name: &[u8], dialect: DialectId) -> bool {
+            <TestBuiltins as BuiltinDispatcher<MockWorld>>::is_special_builtin(
+                &self.inner,
+                name,
+                dialect,
+            )
+        }
+        fn run_builtin(
+            &mut self,
+            name: &[u8],
+            args: &[SmallBytes],
+            state: &mut ShellState,
+            world: &mut MockWorld,
+            host: &mut dyn EvalHost<MockWorld>,
+        ) -> Result<ExitStatus, VmError> {
+            if name != b"inspect_temp" {
+                return self.inner.run_builtin(name, args, state, world, host);
+            }
+            let arg = args.first().expect("tempfile arg").as_bytes();
+            assert!(
+                arg.starts_with(b"sub/p"),
+                "expected relative arg starting with sub/p, got {:?}",
+                String::from_utf8_lossy(arg)
+            );
+            let leaf = arg.rsplit(|&b| b == b'/').next().expect("leaf").to_vec();
+            let real_path = format!("/work/sub/{}", std::str::from_utf8(&leaf).unwrap());
+            let fd = world
+                .open_fd(
+                    &NulFreeBytes::new(real_path.as_str()).unwrap(),
+                    OpenFlags::READ_ONLY,
+                    0,
+                )
+                .expect("open real tempfile");
+            let mut buf = [0u8; 64];
+            let n = world.read_fd(fd, &mut buf).expect("read tempfile");
+            world.close_fd(fd).expect("close read fd");
+            assert_eq!(&buf[..n], b"hello_dirfd\n");
+
+            let decoy_path = format!("/elsewhere/sub/{}", std::str::from_utf8(&leaf).unwrap());
+            world.add_file(decoy_path.as_bytes(), b"DECOY_KEEP".to_vec());
+            world
+                .chdir(&NulFreeBytes::new("/elsewhere").unwrap())
+                .expect("chdir /elsewhere");
+            self.observed_leaf = Some(leaf);
+            Ok(ExitStatus::SUCCESS)
+        }
+    }
+
+    let mut state = ShellState::new(DialectId::Zsh, false);
+    let sym_tmpprefix = state.intern_str("TMPPREFIX");
+    let policy = state.policy.clone();
+    state
+        .scopes
+        .set_var(
+            sym_tmpprefix,
+            Value::Scalar(SmallBytes::from("sub/p")),
+            AssignScope::Default,
+            &policy,
+        )
+        .unwrap();
+
+    let mut world = MockWorld::new();
+    world.add_dir("/work/sub");
+    world.add_dir("/elsewhere/sub");
+    world
+        .chdir(&NulFreeBytes::new("/work").unwrap())
+        .expect("chdir /work");
+    world.set_fail_getcwd(true);
+    assert!(world.getcwd().is_err(), "getcwd fault injection active");
+    let baseline_fds = world.open_fd_count();
+
+    let mut unit = HirUnit::new(DialectId::Zsh);
+    let body = simple_words(&mut unit, &["echo", "hello_dirfd"]);
+    let w_cmd = lit_word(&mut unit, "inspect_temp");
+    let w_temp = unit.alloc_word(
+        WordExpr {
+            parts: smallvec![WordPart::ProcSubst {
+                dir: ProcSubstDir::TempFile,
+                body,
+            }],
+            concat_override: None,
+        },
+        span(),
+    );
+    let root = unit.alloc_stmt(
+        Stmt::Simple(SimpleCmd {
+            assigns: smallvec![],
+            args: smallvec![w_cmd, w_temp],
+            redirs: smallvec![],
+        }),
+        span(),
+    );
+    unit.set_root(root);
+
+    let mut builtins = InspectAndChdir {
+        observed_leaf: None,
+        inner: TestBuiltins,
+    };
+    let mut host = NoopEvalHost;
+    let mut vm = ShellVm::new(None);
+    let st = vm
+        .exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
+        .expect("exec_hir succeeds without getcwd");
+    assert_eq!(st, ExitStatus::SUCCESS);
+
+    let leaf = builtins.observed_leaf.expect("observed leaf");
+    let work_sub = world
+        .read_dir(&NulFreeBytes::new("/work/sub").unwrap())
+        .expect("read /work/sub");
+    assert!(
+        work_sub.is_empty(),
+        "real tempfile in /work/sub must be unlinked via dirfd even when getcwd fails: {work_sub:?}"
+    );
+    let decoy = format!("/elsewhere/sub/{}", std::str::from_utf8(&leaf).unwrap());
+    assert!(
+        world
+            .stat(&NulFreeBytes::new(decoy.as_str()).unwrap())
+            .is_ok(),
+        "decoy file in /elsewhere/sub must survive untouched"
+    );
+    assert_eq!(
+        world.open_fd_count(),
+        baseline_fds,
+        "dirfd must be closed after tempfile cleanup"
+    );
+}

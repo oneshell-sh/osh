@@ -218,7 +218,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         saved.commit_permanent(ctx.world);
         detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
-        crate::vm::unwind::cleanup_temp_files(temps);
+        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
@@ -228,7 +228,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
-        crate::vm::unwind::cleanup_temp_files(temps);
+        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
         let msg = format!(
             "{}: restricted",
             String::from_utf8_lossy(rest[0].as_bytes())
@@ -260,7 +260,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
         let _ = saved.restore(ctx.world);
-        crate::vm::unwind::cleanup_temp_files(temps);
+        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
         ctx.state.last_status = st;
         return Err(VmError::Exit(st));
     }
@@ -276,7 +276,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.state.scopes.pop_frame();
         if let Err(err) = assign_res {
             let _ = saved.restore(ctx.world);
-            crate::vm::unwind::cleanup_temp_files(temps);
+            crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
             return Err(err);
         }
         pairs
@@ -288,7 +288,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
         let _ = saved.restore(ctx.world);
-        crate::vm::unwind::cleanup_temp_files(temps);
+        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
         let msg = format!(
             "command not found: {}",
             String::from_utf8_lossy(rest[0].as_bytes())
@@ -322,7 +322,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(_) => ExitStatus::NOT_FOUND,
     };
     let _ = saved.restore(ctx.world);
-    crate::vm::unwind::cleanup_temp_files(temps);
+    crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
     ctx.state.last_status = status;
     Err(VmError::Exit(status))
 }

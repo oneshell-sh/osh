@@ -91,8 +91,11 @@ TEST_FAILED_REASON_RE = re.compile(r"^Test .+ failed: (.+)$")
 TEST_XPASSED_RE = re.compile(r"^Test .+ was expected to fail, but passed\.$")
 WAS_TESTING_RE = re.compile(r"^Was testing: (.*)$")
 CASE_SKIPPED_RE = re.compile(r"^Test case skipped: (.*)$")
+TEMP_ROOT_RE = re.compile(r"(?:/[^\s:/'\"]+)+/upstream-ztst-[^\s:/'\"]+")
+ZTST_TMP_PID_RE = re.compile(r"(/tmp/zsh\.ztst\.)\d+")
 
 POST_KILL_DRAIN_TIMEOUT_SEC = 2.0
+PREP_CAUSE_MAX_LINES = 6
 
 StatusKind = Literal["pass", "fail", "skip", "timeout"]
 
@@ -111,6 +114,7 @@ class FailureSnippet:
     header: str
     was_testing: str = ""
     excerpt: str = ""
+    diagnostic: str = ""
 
 
 @dataclass
@@ -128,17 +132,57 @@ class FileResult:
     harness_error: str = ""
 
 
-def failure_identity(snip: FailureSnippet) -> str:
-    """Returns a stable, path-independent identity string for a failure block."""
-    if snip.was_testing:
-        return snip.was_testing
-    m = TEST_FAILED_REASON_RE.match(snip.header)
+def _normalize_text(text: str) -> str:
+    """Strips volatile per-run temp paths/PIDs and normalizes whitespace."""
+    normalized = TEMP_ROOT_RE.sub("<TEMP_ROOT>", text)
+    normalized = ZTST_TMP_PID_RE.sub(r"\1<PID>", normalized)
+    return " ".join(normalized.strip().split())
+
+
+def _normalize_failure_category(header: str) -> tuple[str, bool]:
+    """Returns `(normalized_category, is_ztst_failure_block)` for a failure header."""
+    if TEST_XPASSED_RE.match(header):
+        return "xpassed", True
+    m = TEST_FAILED_REASON_RE.match(header)
     if m:
         reason = m.group(1).strip()
+        if reason == "output differs from expected as shown above for:":
+            return "output differs", True
+        if reason == "error output differs from expected as shown above for:":
+            return "error output differs", True
+        if reason.startswith("bad status ") and reason.endswith(" from:"):
+            return _normalize_text(reason[: -len(" from:")]), True
         if reason == "non-zero status from preparation code:":
-            return "%prep: non-zero status from preparation code"
-        return reason
-    return snip.header
+            return "%prep: non-zero status", True
+        return _normalize_text(reason.rstrip(":")), True
+    return _normalize_text(header), False
+
+
+def _extract_code_cause(excerpt: str, max_lines: int = PREP_CAUSE_MAX_LINES) -> str:
+    lines = [
+        _normalize_text(line)
+        for line in excerpt.splitlines()
+        if line.strip() and not WAS_TESTING_RE.match(line.strip())
+    ]
+    if not lines:
+        return ""
+    return "; ".join(lines[:max_lines])
+
+
+def failure_identity(snip: FailureSnippet) -> str:
+    """Returns a stable, path-independent category+cause identity string for a failure block."""
+    category, is_ztst_block = _normalize_failure_category(snip.header)
+    if snip.was_testing:
+        return f"{category} | {_normalize_text(snip.was_testing)}"
+    if is_ztst_block:
+        parts = [category]
+        code_cause = _extract_code_cause(snip.excerpt)
+        if code_cause:
+            parts.append(code_cause)
+        if snip.diagnostic:
+            parts.append(f"stderr: {_normalize_text(snip.diagnostic)}")
+        return " | ".join(parts)
+    return category
 
 
 @dataclass
@@ -468,6 +512,13 @@ def parse_ztst_output(
         i += 1
 
     stderr_tail = "\n".join(stderr.splitlines()[-10:]).strip()
+    stderr_non_empty = [line.strip() for line in stderr.splitlines() if line.strip()]
+    first_stderr_diag = _normalize_text(stderr_non_empty[0]) if stderr_non_empty else ""
+    if first_stderr_diag:
+        for snip in failures:
+            category, _ = _normalize_failure_category(snip.header)
+            if category == "%prep: non-zero status" and not snip.diagnostic:
+                snip.diagnostic = first_stderr_diag
     real_failed_cases = len(failures)
 
     if timed_out:
@@ -579,71 +630,120 @@ def parse_ztst_output(
     )
 
 
-def _find_scoped_descendants(root_pid: int, temp_root: Path) -> set[int]:
-    """Best-effort Linux /proc scan for descendants of `root_pid` or processes scoped to `temp_root`."""
+def _read_proc_stat(pid: int) -> tuple[int, int, int] | None:
+    """Reads `(ppid, pgrp, starttime)` from Linux `/proc/<pid>/stat`."""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) < 20:
+        return None
+    try:
+        ppid = int(fields[1])
+        pgrp = int(fields[2])
+        starttime = int(fields[19])
+    except ValueError:
+        return None
+    return ppid, pgrp, starttime
+
+
+def _find_scoped_descendants(root_pid: int) -> tuple[dict[int, int], set[int]]:
+    """Returns `(descendant_starttimes, protected_pids)` strictly by Linux `/proc` ancestry and pgrp.
+
+    Never scans `cwd` or `environ` so unrelated processes inspecting the temp root are never targeted.
+    """
+    self_pid = os.getpid()
     proc_dir = Path("/proc")
     if not proc_dir.is_dir():
-        return set()
+        return {}, {1, self_pid}
 
-    self_pid = os.getpid()
     ppid_map: dict[int, int] = {}
-    env_marker = f"TMPPREFIX={temp_root / 'tmp' / 'zsh'}".encode("utf-8", errors="surrogateescape")
-    root_prefix = str(temp_root)
-    scoped: set[int] = set()
+    pgrp_map: dict[int, int] = {}
+    starttime_map: dict[int, int] = {}
 
     for entry in proc_dir.iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
-        if pid <= 1 or pid == self_pid:
+        parsed = _read_proc_stat(pid)
+        if parsed is None:
             continue
-        try:
-            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-            rparen = stat_text.rfind(")")
-            if rparen != -1:
-                fields = stat_text[rparen + 2 :].split()
-                if len(fields) >= 2:
-                    ppid_map[pid] = int(fields[1])
-        except OSError:
-            continue
+        ppid, pgrp, starttime = parsed
+        ppid_map[pid] = ppid
+        pgrp_map[pid] = pgrp
+        starttime_map[pid] = starttime
 
-        try:
-            raw_env = (entry / "environ").read_bytes()
-            if env_marker in raw_env.split(b"\x00"):
-                scoped.add(pid)
-                continue
-        except OSError:
-            pass
-        try:
-            cwd = os.readlink(entry / "cwd")
-            if cwd == root_prefix or cwd.startswith(root_prefix + os.sep):
-                scoped.add(pid)
-        except OSError:
-            pass
-
-    ancestors: set[int] = {self_pid}
-    cur = ppid_map.get(self_pid)
-    while cur and cur > 1 and cur not in ancestors:
-        ancestors.add(cur)
+    protected: set[int] = {1, self_pid}
+    cur = ppid_map.get(self_pid, os.getppid())
+    while cur is not None and cur > 0 and cur not in protected:
+        protected.add(cur)
         cur = ppid_map.get(cur)
+
+    descendants: dict[int, int] = {}
+    if root_pid <= 1 or root_pid in protected:
+        return descendants, protected
 
     children: dict[int, list[int]] = {}
     for pid, ppid in ppid_map.items():
-        children.setdefault(ppid, []).append(pid)
+        if pid > 1:
+            children.setdefault(ppid, []).append(pid)
 
-    stack = [root_pid]
-    seen = {root_pid}
+    stack: list[int] = [root_pid]
+    seen: set[int] = {root_pid}
+
+    # Include non-protected members of root_pid's unique process group (start_new_session=True).
+    for pid, pgrp in pgrp_map.items():
+        if (
+            pgrp == root_pid
+            and pid > 1
+            and pid != root_pid
+            and pid not in protected
+            and pid not in seen
+        ):
+            seen.add(pid)
+            descendants[pid] = starttime_map[pid]
+            stack.append(pid)
+
     while stack:
         node = stack.pop()
+        node_start = starttime_map.get(node)
         for child in children.get(node, ()):
-            if child not in seen and child not in ancestors:
-                seen.add(child)
-                scoped.add(child)
-                stack.append(child)
+            if child <= 1 or child in seen or child in protected:
+                continue
+            child_start = starttime_map.get(child)
+            if child_start is None:
+                continue
+            if node_start is not None and child_start < node_start:
+                continue
+            seen.add(child)
+            descendants[child] = child_start
+            stack.append(child)
 
-    scoped.difference_update(ancestors)
-    scoped.discard(root_pid)
-    return scoped
+    descendants.pop(root_pid, None)
+    for pid in protected:
+        descendants.pop(pid, None)
+    return descendants, protected
+
+
+def _kill_verified_pid(pid: int, expected_starttime: int, protected: set[int]) -> bool:
+    """Revalidates `/proc/<pid>/stat` starttime and ancestor protection before sending SIGKILL."""
+    if pid <= 1 or pid in protected:
+        return False
+    current = _read_proc_stat(pid)
+    if current is None:
+        return False
+    _, _, current_starttime = current
+    if current_starttime != expected_starttime:
+        return False
+    try:
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
 
 
 def _coerce_bytes(chunk: bytes | str | None) -> bytes:
@@ -656,12 +756,11 @@ def _coerce_bytes(chunk: bytes | str | None) -> bytes:
 
 def _terminate_and_drain_timed_out_proc(
     proc: subprocess.Popen[bytes],
-    temp_root: Path,
     first_exc: subprocess.TimeoutExpired,
     drain_timeout: float = POST_KILL_DRAIN_TIMEOUT_SEC,
 ) -> tuple[bytes, bytes]:
-    """Kills a timed-out test process group + scoped descendants and drains output with a hard bound."""
-    descendants = _find_scoped_descendants(proc.pid, temp_root)
+    """Kills a timed-out test process group + verified ancestry descendants and drains output."""
+    descendants, protected = _find_scoped_descendants(proc.pid)
 
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -671,11 +770,8 @@ def _terminate_and_drain_timed_out_proc(
         proc.kill()
     except (ProcessLookupError, PermissionError, OSError):
         pass
-    for pid in descendants:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+    for pid, expected_starttime in descendants.items():
+        _kill_verified_pid(pid, expected_starttime, protected)
 
     try:
         return proc.communicate(timeout=drain_timeout)
@@ -696,6 +792,9 @@ def _terminate_and_drain_timed_out_proc(
             proc.kill()
         except (ProcessLookupError, PermissionError, OSError):
             pass
+        remaining, remaining_protected = _find_scoped_descendants(proc.pid)
+        for pid, expected_starttime in remaining.items():
+            _kill_verified_pid(pid, expected_starttime, remaining_protected)
         try:
             proc.wait(timeout=drain_timeout)
         except subprocess.TimeoutExpired:
@@ -750,7 +849,7 @@ def run_single_file(
             raw_out, raw_err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raw_out, raw_err = _terminate_and_drain_timed_out_proc(
-                proc, temp_root, exc, drain_timeout=POST_KILL_DRAIN_TIMEOUT_SEC
+                proc, exc, drain_timeout=POST_KILL_DRAIN_TIMEOUT_SEC
             )
             duration = time.monotonic() - start
             stdout = raw_out.decode("utf-8", errors="replace")
@@ -1216,7 +1315,7 @@ def _make_single_report(res: FileResult, shell_name: str, ztst_root: Path) -> Su
 
 
 def run_self_check() -> int:
-    """Runs 6 negative-control checks (plus positive controls) proving harness & baseline integrity."""
+    """Runs 9 negative/observer-control checks (plus positive controls) proving harness & baseline integrity."""
     with tempfile.TemporaryDirectory(prefix="upstream-ztst-selfcheck-") as tmpdir:
         tmp = Path(tmpdir)
         fake_root = tmp / "fake_ztst"
@@ -1230,6 +1329,8 @@ def run_self_check() -> int:
             "S04gap.ztst",
             "S05pass.ztst",
             "S06timeout.ztst",
+            "A05execution.ztst",
+            "Y01completion.ztst",
         ):
             (fake_test / name).write_text("%test\n  true\n0:stub\n", encoding="utf-8")
 
@@ -1348,7 +1449,7 @@ def run_self_check() -> int:
                 "known_gaps": {
                     "S03crash.ztst": {
                         "max_failed_cases": 1,
-                        "expected_failures": ["Known gap A"],
+                        "expected_failures": ["output differs | Known gap A"],
                         "reason": "stub",
                     }
                 },
@@ -1383,7 +1484,7 @@ def run_self_check() -> int:
             "known_gaps": {
                 "S04gap.ztst": {
                     "max_failed_cases": 1,
-                    "expected_failures": ["Known gap A"],
+                    "expected_failures": ["output differs | Known gap A"],
                     "reason": "stub",
                 }
             },
@@ -1565,10 +1666,384 @@ def run_self_check() -> int:
             )
             return 2
 
+        # (7) Counterexample A: A05execution.ztst reporting `bad status 139, expected 0`
+        # (child SIGSEGV crash) under a pinned `Was testing:` description must be rejected,
+        # while the pinned `output differs` failure category passes.
+        a05_was_testing = "'wait' exit status for unknown ID (POSIX mode)"
+        a05_baseline = {
+            "min_total_files": 1,
+            "known_gaps": {
+                "A05execution.ztst": {
+                    "max_failed_cases": 2,
+                    "expected_failures": [
+                        f"output differs | {a05_was_testing}",
+                    ],
+                    "reason": "stub",
+                }
+            },
+        }
+        stub_a05_bad_status = _write_executable(
+            tmp / "stub_a05_bad_status.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "A05execution.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-A05execution.fake1234/Test/A05execution.ztst failed: bad status 139, expected 0 from:\n"
+            "  (setopt POSIX_BUILTINS; wait 1)\n"
+            "Was testing: 'wait' exit status for unknown ID (POSIX mode)\n"
+            "A05execution.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_a05_bad = run_single_file(
+            fake_test / "A05execution.ztst",
+            fake_root,
+            _make_stub_probe(stub_a05_bad_status),
+            5.0,
+            True,
+        )
+        viol_a05_bad = eval_with(res_a05_bad, a05_baseline)
+        if (
+            not res_a05_bad.completed
+            or not viol_a05_bad
+            or not any("bad status 139, expected 0" in v for v in viol_a05_bad)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(7a): bad status 139 under pinned Was testing was not rejected: res={res_a05_bad} viol={viol_a05_bad}",
+                file=sys.stderr,
+            )
+            return 2
+
+        stub_a05_expected = _write_executable(
+            tmp / "stub_a05_expected.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "A05execution.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-A05execution.fake5678/Test/A05execution.ztst failed: output differs from expected as shown above for:\n"
+            "  (setopt POSIX_BUILTINS; wait 1)\n"
+            "Was testing: 'wait' exit status for unknown ID (POSIX mode)\n"
+            "A05execution.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_a05_ok = run_single_file(
+            fake_test / "A05execution.ztst",
+            fake_root,
+            _make_stub_probe(stub_a05_expected),
+            5.0,
+            True,
+        )
+        viol_a05_ok = eval_with(res_a05_ok, a05_baseline)
+        if not res_a05_ok.completed or viol_a05_ok:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(7b): pinned output differs A05 case rejected: res={res_a05_ok} viol={viol_a05_ok}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (8) Counterexample B: Y01completion.ztst `%prep` failing on `touch file2`
+        # (either as an unrelated %prep chunk or with a stderr error inside the same chunk)
+        # must be rejected against the pinned `comptestinit` %prep identity.
+        y01_pinned_ident = (
+            "%prep: non-zero status | "
+            "ZSH_TEST_LANG=$(ZTST_find_UTF8); "
+            "if ( zmodload zsh/zpty 2>/dev/null ); then; "
+            ". $ZTST_srcdir/comptest; "
+            "mkdir comp.tmp; "
+            "cd comp.tmp; "
+            "comptestinit -z $ZTST_testdir/../Src/zsh &&"
+        )
+        y01_baseline = {
+            "min_total_files": 1,
+            "known_gaps": {
+                "Y01completion.ztst": {
+                    "max_failed_cases": 1,
+                    "expected_failures": [y01_pinned_ident],
+                    "reason": "stub",
+                }
+            },
+        }
+        stub_y01_touch_chunk = _write_executable(
+            tmp / "stub_y01_touch_chunk.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake1111/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            "  touch file2\n"
+            "Y01completion.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_y01_touch = run_single_file(
+            fake_test / "Y01completion.ztst",
+            fake_root,
+            _make_stub_probe(stub_y01_touch_chunk),
+            5.0,
+            True,
+        )
+        viol_y01_touch = eval_with(res_y01_touch, y01_baseline)
+        if (
+            not res_y01_touch.completed
+            or not viol_y01_touch
+            or not any("touch file2" in v for v in viol_y01_touch)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(8a): Y01 %prep failure on touch file2 chunk was not rejected: res={res_y01_touch} viol={viol_y01_touch}",
+                file=sys.stderr,
+            )
+            return 2
+
+        stub_y01_touch_stderr = _write_executable(
+            tmp / "stub_y01_touch_stderr.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake2222/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
+            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
+            "    . $ZTST_srcdir/comptest\n"
+            "    mkdir comp.tmp\n"
+            "    cd comp.tmp\n"
+            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
+            "    {\n"
+            "      touch file2\n"
+            "    }\n"
+            "  fi\n"
+            "Y01completion.ztst: test failed.\n"
+            "EOF\n"
+            "echo \"touch: cannot touch 'file2': Permission denied\" >&2\n"
+            "exit 1\n",
+        )
+        res_y01_stderr = run_single_file(
+            fake_test / "Y01completion.ztst",
+            fake_root,
+            _make_stub_probe(stub_y01_touch_stderr),
+            5.0,
+            True,
+        )
+        viol_y01_stderr = eval_with(res_y01_stderr, y01_baseline)
+        if (
+            not res_y01_stderr.completed
+            or not viol_y01_stderr
+            or not any("touch: cannot touch" in v for v in viol_y01_stderr)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(8b): Y01 %prep failure with touch stderr was not rejected: res={res_y01_stderr} viol={viol_y01_stderr}",
+                file=sys.stderr,
+            )
+            return 2
+
+        stub_y01_pinned = _write_executable(
+            tmp / "stub_y01_pinned.sh",
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake3333/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
+            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
+            "    . $ZTST_srcdir/comptest\n"
+            "    mkdir comp.tmp\n"
+            "    cd comp.tmp\n"
+            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
+            "    {\n"
+            "      comptesteval 'compdef _tst tst'\n"
+            "    }\n"
+            "  fi\n"
+            "Y01completion.ztst: test failed.\n"
+            "EOF\n"
+            "exit 1\n",
+        )
+        res_y01_ok = run_single_file(
+            fake_test / "Y01completion.ztst",
+            fake_root,
+            _make_stub_probe(stub_y01_pinned),
+            5.0,
+            True,
+        )
+        viol_y01_ok = eval_with(res_y01_ok, y01_baseline)
+        if not res_y01_ok.completed or viol_y01_ok:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(8c): pinned Y01 %prep comptestinit rejected: res={res_y01_ok} viol={viol_y01_ok}",
+                file=sys.stderr,
+            )
+            return 2
+
+        # (9) Ancestry-only timeout termination + verified PID/starttime revalidation:
+        # - Unrelated sibling observer sharing temp_root cwd AND TMPPREFIX MUST survive.
+        # - Real child-tree descendant in its own session (setsid, still child of proc.pid) MUST be killed.
+        # - Ancestor exclusion MUST include both self_pid and parent PID.
+        # - Mismatched starttime MUST block SIGKILL in _kill_verified_pid.
+        obs_temp_root = tmp / "obs_temp_root"
+        (obs_temp_root / "tmp").mkdir(parents=True, exist_ok=True)
+        shared_env = dict(os.environ)
+        shared_env["TMPPREFIX"] = str(obs_temp_root / "tmp" / "zsh")
+
+        child_pidfile = tmp / "setsid_child.pid"
+        setsid_child_code = (
+            "import os, time\n"
+            f"with open({str(child_pidfile)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(str(os.getpid()))\n"
+            "    f.flush()\n"
+            "time.sleep(30)\n"
+        )
+        parent_spawner_code = (
+            "import subprocess, sys, time\n"
+            "subprocess.Popen(\n"
+            f"    [{sys.executable!r}, '-c', {setsid_child_code!r}],\n"
+            "    stdin=subprocess.DEVNULL,\n"
+            "    stdout=subprocess.DEVNULL,\n"
+            "    stderr=subprocess.DEVNULL,\n"
+            "    start_new_session=True,\n"
+            ")\n"
+            "time.sleep(30)\n"
+        )
+
+        observer: subprocess.Popen[bytes] | None = None
+        timed_proc: subprocess.Popen[bytes] | None = None
+        child_pid: int | None = None
+        try:
+            observer = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=str(obs_temp_root),
+                env=shared_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            timed_proc = subprocess.Popen(
+                [sys.executable, "-c", parent_spawner_code],
+                cwd=str(obs_temp_root),
+                env=shared_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+
+            wait_deadline = time.monotonic() + 2.0
+            while time.monotonic() < wait_deadline:
+                if child_pidfile.is_file():
+                    pid_txt = child_pidfile.read_text(encoding="utf-8").strip()
+                    if pid_txt.isdigit():
+                        child_pid = int(pid_txt)
+                        break
+                time.sleep(0.02)
+
+            if child_pid is None:
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(9a): setsid child-tree descendant did not record its PID",
+                    file=sys.stderr,
+                )
+                return 2
+
+            desc_map, protected_pids = _find_scoped_descendants(timed_proc.pid)
+            if os.getpid() not in protected_pids or os.getppid() not in protected_pids:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9b): ancestor protection missing self/ppid: protected={protected_pids}",
+                    file=sys.stderr,
+                )
+                return 2
+            if observer.pid in desc_map:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9c): unrelated observer pid={observer.pid} included in descendants={desc_map}",
+                    file=sys.stderr,
+                )
+                return 2
+            if child_pid not in desc_map:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9d): setsid child-tree pid={child_pid} missing from descendants={desc_map}",
+                    file=sys.stderr,
+                )
+                return 2
+
+            obs_stat = _read_proc_stat(observer.pid)
+            if obs_stat is None or _kill_verified_pid(observer.pid, obs_stat[2] + 1, set()):
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(9e): _kill_verified_pid did not reject mismatched starttime",
+                    file=sys.stderr,
+                )
+                return 2
+            if observer.poll() is not None:
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(9f): observer died after rejected starttime check",
+                    file=sys.stderr,
+                )
+                return 2
+
+            t_obs = time.monotonic()
+            try:
+                timed_proc.communicate(timeout=0.2)
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(9g): timed_proc unexpectedly exited before timeout",
+                    file=sys.stderr,
+                )
+                return 2
+            except subprocess.TimeoutExpired as obs_exc:
+                _terminate_and_drain_timed_out_proc(
+                    timed_proc, obs_exc, drain_timeout=POST_KILL_DRAIN_TIMEOUT_SEC
+                )
+            obs_elapsed = time.monotonic() - t_obs
+
+            if obs_elapsed >= 4.0:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9h): observer-survival timeout cleanup took {obs_elapsed:.2f}s (>= 4.0s)",
+                    file=sys.stderr,
+                )
+                return 2
+            if observer.poll() is not None:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9i): unrelated observer sharing temp_root & TMPPREFIX was killed (rc={observer.returncode})",
+                    file=sys.stderr,
+                )
+                return 2
+
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline and Path(f"/proc/{child_pid}").exists():
+                time.sleep(0.02)
+            if Path(f"/proc/{child_pid}").exists():
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(9j): setsid child-tree descendant pid={child_pid} survived timeout cleanup",
+                    file=sys.stderr,
+                )
+                return 2
+        finally:
+            if observer is not None:
+                if observer.poll() is None:
+                    try:
+                        observer.kill()
+                    except OSError:
+                        pass
+                try:
+                    observer.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if timed_proc is not None:
+                if timed_proc.poll() is None:
+                    try:
+                        os.killpg(timed_proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        timed_proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    timed_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if child_pid is not None and child_pid > 1 and child_pid != os.getpid():
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                cleanup_deadline = time.monotonic() + 2.0
+                while time.monotonic() < cleanup_deadline and Path(f"/proc/{child_pid}").exists():
+                    time.sleep(0.02)
+
     print(
-        "UPSTREAM_SELF_CHECK_OK: caught empty rc=0, bare rc=2, signal crash on known_gap, "
-        "swapped gap identity, required_pass skip spike, and detached-descendant bounded timeout "
-        f"({elapsed:.2f}s < 4.0s)"
+        "UPSTREAM_SELF_CHECK_OK: 9 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
+        "swapped gap identity, required_pass skip spike, detached-descendant bounded timeout "
+        f"({elapsed:.2f}s < 4.0s), A05 bad status 139 category pin, Y01 %prep cause/stderr pin, "
+        f"and ancestry-only observer survival + setsid child kill ({obs_elapsed:.2f}s < 4.0s))"
     )
     return 0
 

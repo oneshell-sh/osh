@@ -61,31 +61,31 @@
     "D03procsubst.ztst": {
       "max_xpass": 1,
       "expected_failures": [
-        "external command with =(...) on LHS of pipeline cleans up its tempfiles"
+        "xpassed | external command with =(...) on LHS of pipeline cleans up its tempfiles"
       ],
       "reason": "osh passes upstream 0f XFail: external command with =(...) on LHS of pipeline cleans up its tempfiles"
     },
     "D04parameter.ztst": {
       "max_xpass": 1,
       "expected_failures": [
-        "(users/28784) substituting a single-quoted backslash, part #1: slash"
+        "xpassed | (users/28784) substituting a single-quoted backslash, part #1: slash"
       ],
       "reason": "osh passes upstream Df XFail: users/28784 substituting single-quoted backslash"
     },
     "D06subscript.ztst": {
       "max_xpass": 1,
       "expected_failures": [
-        "Math evaluation of commas in array subscripts"
+        "xpassed | Math evaluation of commas in array subscripts"
       ],
       "reason": "osh passes upstream 0f XFail: math evaluation of commas in array subscripts"
     },
     "E03posix.ztst": {
       "max_xpass": 4,
       "expected_failures": [
-        "A single \"-\" for echo does not end the arguments",
-        "IFS is a separator, not a delimiter",
-        "IFS applies to math results (numbers treated as strings)",
-        "PPID is not a readonly variable"
+        "xpassed | A single \"-\" for echo does not end the arguments",
+        "xpassed | IFS is a separator, not a delimiter",
+        "xpassed | IFS applies to math results (numbers treated as strings)",
+        "xpassed | PPID is not a readonly variable"
       ],
       "reason": "osh passes upstream 0f/-f POSIX XFails (echo '-', IFS math, EUID, PPID)"
     }
@@ -99,82 +99,82 @@
     "A05execution.ztst": {
       "max_failed_cases": 2,
       "expected_failures": [
-        "Background job exit does not affect reaping foreground job",
-        "'wait' exit status for unknown ID (POSIX mode)"
+        "output differs | Background job exit does not affect reaping foreground job",
+        "output differs | 'wait' exit status for unknown ID (POSIX mode)"
       ],
       "reason": "Upstream TBD POSIX wait unknown-ID status 0 vs 127 and foreground TRAPCHLD timing"
     },
     "W01history.ztst": {
       "max_failed_cases": 7,
       "expected_failures": [
-        "History word references",
-        "History line numbering",
-        "History substitution",
-        "Regression test for history references in command substitution",
-        "Modifiers :h and :t with arguments",
-        "Modifier :P",
-        "Lines ending in backslash saved and restored to history"
+        "output differs | History word references",
+        "output differs | History line numbering",
+        "output differs | History substitution",
+        "output differs | Regression test for history references in command substitution",
+        "output differs | Modifiers :h and :t with arguments",
+        "output differs | Modifier :P",
+        "output differs | Lines ending in backslash saved and restored to history"
       ],
       "reason": "Interactive non-ZLE bang history expansion under zpty"
     },
     "W02jobs.ztst": {
       "max_failed_cases": 11,
       "expected_failures": [
-        "job notification with no_long_list_jobs",
-        "job notification with long_list_jobs",
-        "running job with no_hup + no_check_jobs",
-        "running job with no_check_jobs",
-        "running job with check_jobs + no_check_running_jobs",
-        "running job with check_jobs + check_running_jobs",
-        "`jobs` (misc.) with multiple running jobs",
-        "`jobs -l` and `jobs -p` with running job",
-        "`jobs -d` with running job",
-        "`jobs -r` and `jobs -s` with running job",
-        "various `kill` signals with multiple running jobs"
+        "output differs | job notification with no_long_list_jobs",
+        "output differs | job notification with long_list_jobs",
+        "output differs | running job with no_hup + no_check_jobs",
+        "output differs | running job with no_check_jobs",
+        "output differs | running job with check_jobs + no_check_running_jobs",
+        "output differs | running job with check_jobs + check_running_jobs",
+        "output differs | `jobs` (misc.) with multiple running jobs",
+        "output differs | `jobs -l` and `jobs -p` with running job",
+        "output differs | `jobs -d` with running job",
+        "output differs | `jobs -r` and `jobs -s` with running job",
+        "output differs | various `kill` signals with multiple running jobs"
       ],
       "reason": "Interactive zpty job control notifications"
     },
     "W03jobparameters.ztst": {
       "max_failed_cases": 3,
       "expected_failures": [
-        "$jobstate for running job in main shell and subshell",
-        "$jobstate shows one job started in main shell or one started in subshell",
-        "$jobstate shows no job started in main shell but one started in subshell"
+        "output differs | $jobstate for running job in main shell and subshell",
+        "output differs | $jobstate shows one job started in main shell or one started in subshell",
+        "output differs | $jobstate shows no job started in main shell but one started in subshell"
       ],
       "reason": "Interactive zpty $jobstates / $jobtexts notifications"
     },
     "X02zlevi.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status from preparation code"
+        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; comptestinit -v -z $ZTST_testdir/../Src/zsh; else; ZTST_unimplemented=\"the zsh/zpty module is not available\""
       ],
       "reason": "Requires ZLE comptestinit %prep harness"
     },
     "X03zlebindkey.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status from preparation code"
+        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; comptestinit -z $ZTST_testdir/../Src/zsh; else; ZTST_unimplemented=\"the zsh/zpty module is not available\""
       ],
       "reason": "Requires ZLE comptestinit %prep harness"
     },
     "Y01completion.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status from preparation code"
+        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir comp.tmp; cd comp.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     },
     "Y02compmatch.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status from preparation code"
+        "%prep: non-zero status | if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir match.tmp; cd match.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&; {"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     },
     "Y03arguments.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status from preparation code"
+        "%prep: non-zero status | if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir comp.tmp; cd comp.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&; {"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     }

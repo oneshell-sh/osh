@@ -1,5 +1,6 @@
 //! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
 
+mod dirfd;
 mod spawn;
 mod tty;
 
@@ -115,6 +116,24 @@ impl OsWorld for UnixWorld {
             return Err(SysError::last_os_error("open"));
         }
         Fd::new(raw).map_err(|_| SysError::new(libc::EBADF, "open"))
+    }
+
+    fn open_dir_fd(&mut self, path: &NulFreeBytes) -> Result<Fd, SysError> {
+        dirfd::open_dir_fd(path)
+    }
+
+    fn open_fd_at(
+        &mut self,
+        dirfd_fd: Fd,
+        name: &NulFreeBytes,
+        flags: OpenFlags,
+        mode: u32,
+    ) -> Result<Fd, SysError> {
+        dirfd::open_fd_at(dirfd_fd, name, flags, mode)
+    }
+
+    fn unlink_at(&mut self, dirfd_fd: Fd, name: &NulFreeBytes) -> Result<(), SysError> {
+        dirfd::unlink_at(dirfd_fd, name)
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
@@ -330,7 +349,7 @@ impl OsWorld for UnixWorld {
             return Err(SysError::last_os_error("fstat"));
         }
         // SAFETY: `fstat` returned 0, initializing `st`.
-        Ok(stat_to_meta(&unsafe { st.assume_init() }))
+        Ok(dirfd::stat_to_meta(&unsafe { st.assume_init() }))
     }
 
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
@@ -350,11 +369,11 @@ impl OsWorld for UnixWorld {
     }
 
     fn stat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        stat_impl(path, true)
+        dirfd::stat_impl(path, true)
     }
 
     fn lstat(&self, path: &NulFreeBytes) -> Result<FileMeta, SysError> {
-        stat_impl(path, false)
+        dirfd::stat_impl(path, false)
     }
 
     fn read_dir(&self, path: &NulFreeBytes) -> Result<Vec<DirEntry>, SysError> {
@@ -396,7 +415,7 @@ impl OsWorld for UnixWorld {
                     child_path.extend_from_slice(name_bytes);
                     NulFreeBytes::new(child_path)
                         .ok()
-                        .and_then(|p| stat_impl(&p, false).ok())
+                        .and_then(|p| dirfd::stat_impl(&p, false).ok())
                         .is_some_and(|m| m.is_dir)
                 }
                 _ => false,
@@ -577,89 +596,6 @@ impl Drop for DirGuard {
         // SAFETY: `self.0` was opened by `opendir` and has not been closed yet.
         let _ = unsafe { libc::closedir(self.0.as_ptr()) };
     }
-}
-
-fn stat_impl(path: &NulFreeBytes, follow_symlinks: bool) -> Result<FileMeta, SysError> {
-    let mut st = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string and `st` is writable.
-    let rc = unsafe {
-        if follow_symlinks {
-            libc::stat(path.as_c_str().as_ptr(), st.as_mut_ptr())
-        } else {
-            libc::lstat(path.as_c_str().as_ptr(), st.as_mut_ptr())
-        }
-    };
-    if rc != 0 {
-        let label = if follow_symlinks { "stat" } else { "lstat" };
-        return Err(SysError::last_os_error(label));
-    }
-    // SAFETY: `stat`/`lstat` returned 0, initializing `st`.
-    Ok(stat_to_meta(&unsafe { st.assume_init() }))
-}
-
-fn stat_to_meta(st: &libc::stat) -> FileMeta {
-    let ftype = st.st_mode & libc::S_IFMT;
-    FileMeta {
-        size: st.st_size.max(0) as u64,
-        mode: mode_to_u32(st.st_mode),
-        is_dir: ftype == libc::S_IFDIR,
-        is_file: ftype == libc::S_IFREG,
-        is_symlink: ftype == libc::S_IFLNK,
-        dev: dev_to_u64(st.st_dev),
-        ino: ino_to_u64(st.st_ino),
-        nlink: nlink_to_u64(st.st_nlink),
-        uid: st.st_uid,
-        gid: st.st_gid,
-        atime_sec: tty::time_to_i64(st.st_atime),
-        mtime_sec: tty::time_to_i64(st.st_mtime),
-        mtime_nsec: nsec_to_i64(st.st_mtime_nsec),
-        ctime_sec: tty::time_to_i64(st.st_ctime),
-    }
-}
-
-#[inline]
-#[allow(
-    clippy::useless_conversion,
-    reason = "libc::mode_t is u16 on macOS/BSD and u32 on Linux"
-)]
-fn mode_to_u32(mode: libc::mode_t) -> u32 {
-    u32::from(mode)
-}
-
-#[inline]
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "libc::dev_t is i32 on macOS and u64 on Linux"
-)]
-fn dev_to_u64(dev: libc::dev_t) -> u64 {
-    dev as u64
-}
-
-#[inline]
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "libc::ino_t width varies across Unix targets"
-)]
-fn ino_to_u64(ino: libc::ino_t) -> u64 {
-    ino as u64
-}
-
-#[inline]
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "libc::nlink_t is u16 on macOS, u32 on Linux aarch64, and u64 on Linux x86_64"
-)]
-fn nlink_to_u64(nlink: libc::nlink_t) -> u64 {
-    nlink as u64
-}
-
-#[inline]
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "libc::c_long width varies between 32-bit and 64-bit targets"
-)]
-fn nsec_to_i64(nsec: libc::c_long) -> i64 {
-    nsec as i64
 }
 
 #[inline]

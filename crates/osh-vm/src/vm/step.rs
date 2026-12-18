@@ -97,7 +97,7 @@ impl ShellVm {
                         saved.restore(world)?;
                     }
                     if let Some(temps) = frame.redir_temp_files.pop() {
-                        crate::vm::unwind::cleanup_temp_files(temps);
+                        crate::vm::tempfile::cleanup_temp_files(world, temps);
                     }
                     Ok(ControlFlow::Normal)
                 }
@@ -138,7 +138,7 @@ impl ShellVm {
                                     let _ = state.scopes.pop_frame();
                                 }
                                 let _ = saved_redirs.restore(world);
-                                crate::vm::unwind::cleanup_temp_files(temp_files);
+                                crate::vm::tempfile::cleanup_temp_files(world, temp_files);
                                 let name_s = state
                                     .interner
                                     .try_resolve(func_name)

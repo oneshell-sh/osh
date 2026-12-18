@@ -323,3 +323,112 @@ fn wave20_medium7_nested_getopts_cluster_and_eow_cursor_isolation() {
         String::from_utf8_lossy(&o_err),
     );
 }
+
+#[test]
+fn wave21_high2_proc_subst_dirfd_survives_parent_dir_rename_and_cd() {
+    // 1. Relative `TMPPREFIX=a/p`: callee renames `a` -> `a_renamed`, creates a new `a` with a
+    //    same-named decoy, and `cd`s away. Retained `dirfd` unlinks the real tempfile inside
+    //    `a_renamed` and leaves the decoy in the new `a` untouched.
+    let dir = fresh_temp_dir("dirfd-rename");
+    let d = dir.to_str().expect("utf8 temp dir");
+    std::fs::create_dir_all(dir.join("a")).expect("mkdir a");
+    std::fs::create_dir_all(dir.join("other")).expect("mkdir other");
+
+    let script = format!(
+        r#"
+cd "{d}"
+TMPPREFIX=a/p
+f() {{
+    print -r -- "arg=$1"
+    local base="${{1##*/}}"
+    print -r -- "read=$(cat "$1")"
+    mv "{d}/a" "{d}/a_renamed"
+    mkdir "{d}/a"
+    print -n "DECOY_NEW_A" > "{d}/a/$base"
+    cd "{d}/other"
+}}
+f =(echo hi)
+"#
+    );
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+    assert_eq!(
+        rc,
+        0,
+        "dirfd rename test failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let out = String::from_utf8_lossy(&stdout);
+    let arg = out
+        .lines()
+        .find_map(|l| l.strip_prefix("arg="))
+        .expect("arg line");
+    assert!(arg.starts_with("a/p"), "expected a/p prefix, got {arg:?}");
+    assert!(out.contains("read=hi\n"), "out={out}");
+
+    let renamed_entries: Vec<_> = std::fs::read_dir(dir.join("a_renamed"))
+        .expect("read a_renamed")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        renamed_entries.is_empty(),
+        "real tempfile in a_renamed was not unlinked via dirfd: {renamed_entries:?}"
+    );
+
+    let base = arg.rsplit('/').next().expect("basename");
+    let decoy = dir.join("a").join(base);
+    let decoy_contents = std::fs::read_to_string(&decoy).expect("decoy in new a must survive");
+    assert_eq!(decoy_contents, "DECOY_NEW_A");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Bare relative `TMPPREFIX=p` (no slash, anchored to `.`): callee renames cwd `work` ->
+    //    `work_renamed`, recreates `work` with a same-named decoy, and `cd`s away.
+    let dir2 = fresh_temp_dir("dirfd-dot-rename");
+    let d2 = dir2.to_str().expect("utf8 temp dir");
+    std::fs::create_dir_all(dir2.join("work")).expect("mkdir work");
+    std::fs::create_dir_all(dir2.join("other")).expect("mkdir other");
+
+    let script2 = format!(
+        r#"
+cd "{d2}/work"
+TMPPREFIX=p
+f() {{
+    print -r -- "arg=$1"
+    print -r -- "read=$(cat "$1")"
+    mv "{d2}/work" "{d2}/work_renamed"
+    mkdir "{d2}/work"
+    print -n "DECOY_DOT" > "{d2}/work/$1"
+    cd "{d2}/other"
+}}
+f =(echo dot_ok)
+"#
+    );
+    let (stdout2, stderr2, rc2) = run_shell(OSH_BIN, &["-fc", &script2]);
+    assert_eq!(
+        rc2,
+        0,
+        "dirfd dot rename test failed: stderr={}",
+        String::from_utf8_lossy(&stderr2)
+    );
+    let out2 = String::from_utf8_lossy(&stdout2);
+    let arg2 = out2
+        .lines()
+        .find_map(|l| l.strip_prefix("arg="))
+        .expect("arg line");
+    assert!(arg2.starts_with('p'), "expected p prefix, got {arg2:?}");
+    assert!(out2.contains("read=dot_ok\n"), "out={out2}");
+
+    let renamed2: Vec<_> = std::fs::read_dir(dir2.join("work_renamed"))
+        .expect("read work_renamed")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        renamed2.is_empty(),
+        "real tempfile in work_renamed was not unlinked via dirfd: {renamed2:?}"
+    );
+    let decoy2 = dir2.join("work").join(arg2);
+    assert_eq!(
+        std::fs::read_to_string(&decoy2).expect("decoy in new work must survive"),
+        "DECOY_DOT"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
