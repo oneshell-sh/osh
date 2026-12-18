@@ -2,19 +2,21 @@
 //! messages (`-x`), display strings (`-d`), ignored patterns (`-F`), array queries (`-O`/`-A`/`-D`),
 //! sorting (`-o[spec]`), and deduplication (`-J`/`-V`/`-1`/`-2`).
 
-use std::cmp::Ordering;
 use std::path::Path;
 
 use osh_core::{ExitStatus, SmallBytes};
 use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes};
-use osh_state::comp_state::{CompDedupMode, CompGroup, CompMatch, CompSortOrder};
+use osh_state::comp_state::{CompDedupMode, CompMatch};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use super::match_spec::{Cline, match_candidate, parse_match_spec_list, summarize_clines};
+use super::sort::parse_sort_specs;
 use super::{
     read_comp_array, read_comp_scalar, set_comp_array, set_compstate_entry, sync_compstate_metrics,
 };
+use crate::util::write_builtin_stderr;
 
 /// Parsed `compadd` flag set.
 #[derive(Default)]
@@ -33,7 +35,7 @@ struct CompAddOpts {
     disp_array: Option<SmallBytes>,
     ignored_array: Option<SmallBytes>,
     file_prefix: SmallBytes,
-    match_spec: Option<SmallBytes>,
+    match_specs: Vec<SmallBytes>,
     out_matches_var: Option<SmallBytes>,
     out_array_var: Option<SmallBytes>,
     delete_array_var: Option<SmallBytes>,
@@ -63,6 +65,15 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
     }
 
     let (opts, raw_words) = parse_compadd_args(args);
+
+    // Parse & validate `-M` match specifications up front (matching Zsh diagnostic reporting).
+    let parsed_specs = match parse_match_spec_list(&opts.match_specs) {
+        Ok(list) => list,
+        Err(err) => {
+            write_builtin_stderr(state, world, "compadd", &err.message);
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
 
     // Gather candidate strings (expanding `-a` array names or `-k` assoc keys if requested,
     // including virtual `zsh/parameter` arrays like `commands`, `parameters`, `functions`).
@@ -104,16 +115,30 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
 
     let mut matched_indices: Vec<usize> = Vec::new();
     let mut matched_strings: Vec<SmallBytes> = Vec::new();
+    let mut matched_clines: Vec<Cline> = Vec::new();
+    let has_match_specs = !parsed_specs.specs.is_empty();
 
     for (idx, cand) in candidates.iter().enumerate() {
         let mut full = Vec::with_capacity(opts.prefix.len() + cand.len() + opts.suffix.len());
         full.extend_from_slice(opts.prefix.as_bytes());
         full.extend_from_slice(cand.as_bytes());
-        if !opts.unmatched && !candidate_matches(&full, match_pre, match_suf) {
-            continue;
-        }
         if !ignored_pats.is_empty() && ignored_pats.iter().any(|p| p.is_match(cand.as_bytes())) {
             continue;
+        }
+        if !opts.unmatched {
+            if has_match_specs {
+                let Some(cm) = match_candidate(match_pre, match_suf, &full, &parsed_specs.specs)
+                else {
+                    continue;
+                };
+                matched_indices.push(idx);
+                matched_strings.push(SmallBytes::from(cm.matched_word));
+                matched_clines.push(cm.cline);
+                continue;
+            }
+            if !candidate_matches(&full, match_pre, match_suf) {
+                continue;
+            }
         }
         matched_indices.push(idx);
         matched_strings.push(cand.clone());
@@ -255,7 +280,25 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
                 insert_positions: Vec::new(),
             });
         }
-        grp.matches.len() > before || opts.message.is_some()
+        let added = grp.matches.len() > before || opts.message.is_some();
+        if has_match_specs && !matched_clines.is_empty() {
+            let mut base_pre =
+                Vec::with_capacity(cur_iprefix.len() + opts.hpre.len() + opts.prefix.len());
+            base_pre.extend_from_slice(cur_iprefix.as_bytes());
+            base_pre.extend_from_slice(opts.hpre.as_bytes());
+            base_pre.extend_from_slice(opts.prefix.as_bytes());
+            if let Some((u, cur, ip)) = summarize_clines(
+                &matched_clines,
+                &parsed_specs.specs,
+                sess.word_start,
+                &base_pre,
+            ) {
+                sess.cline_unambig = Some(u);
+                sess.cline_cursor_byte = cur;
+                sess.cline_insert_positions = ip;
+            }
+        }
+        added
     };
 
     sync_compstate_metrics(state);
@@ -266,206 +309,6 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
         set_compstate_entry(state, b"exact", SmallBytes::empty());
     }
     Ok(ExitStatus::SUCCESS)
-}
-
-/// Finalizes group ordering, sorting, and deduplication on all groups in `groups`.
-pub(crate) fn finalize_comp_groups(groups: &mut [CompGroup], group_order: &[SmallBytes]) {
-    for g in groups.iter_mut() {
-        finalize_single_group(g);
-    }
-    if !group_order.is_empty() {
-        groups.sort_by_key(|g| {
-            group_order
-                .iter()
-                .position(|name| name == &g.name)
-                .unwrap_or(usize::MAX)
-        });
-    }
-}
-
-fn finalize_single_group(g: &mut CompGroup) {
-    if g.matches.is_empty() {
-        return;
-    }
-
-    // 1. Sort if group is sorted (or `-o` explicitly requested a sort order).
-    match g.sort_order {
-        CompSortOrder::Unsorted => {}
-        CompSortOrder::Lex => {
-            g.matches
-                .sort_by(|a, b| cmp_zsh_lex(a.sort_key().as_bytes(), b.sort_key().as_bytes()));
-        }
-        CompSortOrder::LexRev => {
-            g.matches
-                .sort_by(|a, b| cmp_zsh_lex(b.sort_key().as_bytes(), a.sort_key().as_bytes()));
-        }
-        CompSortOrder::Numeric => {
-            g.matches
-                .sort_by(|a, b| cmp_zsh_numeric(a.sort_key().as_bytes(), b.sort_key().as_bytes()));
-        }
-        CompSortOrder::NumericRev => {
-            g.matches
-                .sort_by(|a, b| cmp_zsh_numeric(b.sort_key().as_bytes(), a.sort_key().as_bytes()));
-        }
-    }
-
-    // 2. Deduplicate:
-    //    - Sorted groups (`-J`): deduplicate equal `(text, pre, suf, disp)` matches.
-    //    - Unsorted groups (`-V`): matches with identical display string and NO `-d`
-    //      display array hide duplicate visible strings (Y01 tests 6, 7, 8!).
-    if g.sorted {
-        match g.dedup_mode {
-            CompDedupMode::None => {}
-            CompDedupMode::Consecutive => {
-                g.matches.dedup_by(|a, b| {
-                    a.text == b.text && a.pre == b.pre && a.suf == b.suf && a.disp == b.disp
-                });
-            }
-            CompDedupMode::All => {
-                let mut seen: Vec<(SmallBytes, SmallBytes, SmallBytes, Option<SmallBytes>)> =
-                    Vec::with_capacity(g.matches.len());
-                g.matches.retain(|m| {
-                    let key = (m.text.clone(), m.pre.clone(), m.suf.clone(), m.disp.clone());
-                    if seen.contains(&key) {
-                        false
-                    } else {
-                        seen.push(key);
-                        true
-                    }
-                });
-            }
-        }
-    } else if g.dedup_mode != CompDedupMode::None || g.matches.iter().any(|m| m.disp.is_none()) {
-        // Zsh `-V` nosort dedup rule (Y01 tests 6, 7, 8):
-        // - If matches have explicit `-d` display strings (`m.disp.is_some()`), keep same-string
-        //   non-duplicate matches visible (different `-S` suffix -> distinct match).
-        // - If matches do NOT have `-d` display strings (`m.disp.is_none()`), mark later matches
-        //   with the same display text (`pre + text`) as `hidden = true` so the list only displays
-        //   `foo` once while keeping all matches available for menu selection!
-        let mut seen_plain: Vec<SmallBytes> = Vec::new();
-        for m in &mut g.matches {
-            if m.disp.is_none() {
-                let disp_key = m.display_text();
-                if seen_plain.contains(&disp_key) {
-                    m.hidden = true;
-                } else {
-                    seen_plain.push(disp_key);
-                }
-            }
-        }
-    }
-}
-
-/// Zsh `compadd` lexicographical comparison ignoring unescaped backslashes (Y01 test 20:
-/// `sortnobslash` orders `\!foo`, `\#foo`, `Afoo`, `\\foo`, `bfoo`, `\|foo`, `\~foo`).
-fn cmp_zsh_lex(a: &[u8], b: &[u8]) -> Ordering {
-    let strip_bs = |s: &[u8]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(s.len());
-        let mut i = 0;
-        while i < s.len() {
-            if s[i] == b'\\' && i + 1 < s.len() {
-                out.push(s[i + 1]);
-                i += 2;
-            } else {
-                out.push(s[i]);
-                i += 1;
-            }
-        }
-        out
-    };
-    strip_bs(a).cmp(&strip_bs(b)).then_with(|| a.cmp(b))
-}
-
-/// Zsh natural numeric comparison (`r1.2 < r1.10`, `r1.10 < r2.3`).
-fn cmp_zsh_numeric(a: &[u8], b: &[u8]) -> Ordering {
-    let (mut ia, mut ib) = (0usize, 0usize);
-    while ia < a.len() && ib < b.len() {
-        if a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
-            let sa = ia;
-            while ia < a.len() && a[ia].is_ascii_digit() {
-                ia += 1;
-            }
-            let sb = ib;
-            while ib < b.len() && b[ib].is_ascii_digit() {
-                ib += 1;
-            }
-            let na = &a[sa..ia];
-            let nb = &b[sb..ib];
-            let ta = na
-                .iter()
-                .position(|&c| c != b'0')
-                .map_or(&na[na.len() - 1..], |p| &na[p..]);
-            let tb = nb
-                .iter()
-                .position(|&c| c != b'0')
-                .map_or(&nb[nb.len() - 1..], |p| &nb[p..]);
-            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        } else {
-            let ord = a[ia].cmp(&b[ib]);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            ia += 1;
-            ib += 1;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-fn parse_sort_specs(specs: &[SmallBytes]) -> (Option<CompSortOrder>, bool, bool) {
-    if specs.is_empty() {
-        return (None, false, false);
-    }
-    let mut numeric = false;
-    let mut reverse = false;
-    let mut nosort = false;
-    let mut by_match = false;
-    let mut saw_order = false;
-    for raw in specs {
-        let s = String::from_utf8_lossy(raw.as_bytes());
-        if s.is_empty() {
-            // Bare `-o` means sort by match string even when `-d` display array is provided.
-            by_match = true;
-            saw_order = true;
-            continue;
-        }
-        for tok in s.split(',') {
-            match tok.trim() {
-                "num" | "numeric" => {
-                    numeric = true;
-                    saw_order = true;
-                }
-                "rev" | "reverse" => {
-                    reverse = true;
-                    saw_order = true;
-                }
-                "nosort" | "false" | "no" | "off" => {
-                    nosort = true;
-                    saw_order = true;
-                }
-                "match" => by_match = true,
-                "all" | "order" | "size" => saw_order = true,
-                _ => {}
-            }
-        }
-    }
-    let order = if nosort {
-        Some(CompSortOrder::Unsorted)
-    } else if numeric && reverse {
-        Some(CompSortOrder::NumericRev)
-    } else if numeric {
-        Some(CompSortOrder::Numeric)
-    } else if reverse {
-        Some(CompSortOrder::LexRev)
-    } else if saw_order {
-        Some(CompSortOrder::Lex)
-    } else {
-        None
-    };
-    (order, by_match, true)
 }
 
 fn read_candidates_from_var<W: OsWorld>(
@@ -659,7 +502,7 @@ fn parse_compadd_args<'a>(args: &'a [SmallBytes]) -> (CompAddOpts, &'a [SmallByt
                 b'd' => opts.disp_array = Some(take_opt_val(args, &mut i, &mut j)),
                 b'F' => opts.ignored_array = Some(take_opt_val(args, &mut i, &mut j)),
                 b'W' => opts.file_prefix = take_opt_val(args, &mut i, &mut j),
-                b'M' => opts.match_spec = Some(take_opt_val(args, &mut i, &mut j)),
+                b'M' => opts.match_specs.push(take_opt_val(args, &mut i, &mut j)),
                 b'O' => opts.out_matches_var = Some(take_opt_val(args, &mut i, &mut j)),
                 b'A' => opts.out_array_var = Some(take_opt_val(args, &mut i, &mut j)),
                 b'D' => opts.delete_array_var = Some(take_opt_val(args, &mut i, &mut j)),

@@ -9,7 +9,9 @@ mod compargs;
 mod compset;
 mod computil;
 mod lexer;
+mod match_spec;
 mod render;
+mod sort;
 
 use std::sync::Arc;
 
@@ -28,11 +30,11 @@ pub(crate) use computil::{
     builtin_compdescribe, builtin_compfiles, builtin_compgroups, builtin_comptags, builtin_comptry,
 };
 
-use crate::comp::compadd::finalize_comp_groups;
 use crate::comp::lexer::analyze_completion_line;
 use crate::comp::render::{
     apply_menu_match, compute_unambiguous, emit_completion_list, format_match_insertion,
 };
+use crate::comp::sort::finalize_comp_groups;
 use crate::util::shell_quote_zsh;
 
 /// Runs a `zle -C <widget> <builtin> <func>` completion widget (such as `_main_complete`),
@@ -54,9 +56,12 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     full_buf.extend_from_slice(lbuf.as_bytes());
     full_buf.extend_from_slice(rbuf.as_bytes());
 
-    // Fast path: if menu completion is active from the previous completion call on this line
-    // and this is another `complete-word` / `expand-or-complete` (not `list-choices`),
-    // advance to the next menu match directly!
+    // Fast path: if menu completion is ALREADY cycling (`current_index.is_some()`) on the
+    // unchanged line, advance to the next menu match directly. When `current_index.is_none()`
+    // (transitioning from a shown list to match 0 on the 2nd Tab), run `_main_complete` with
+    // `entering_menu = true` so completion functions (and tests checking `<COMPADD>`/`<INSERT_POSITIONS>`)
+    // still run before inserting match 0 without re-listing.
+    let mut entering_menu = false;
     if !is_list_only {
         let next_menu_step = {
             let rt = state.comp_mut();
@@ -65,16 +70,18 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 && rt.menu.last_lbuffer == lbuf
                 && rt.menu.last_rbuffer == rbuf
             {
-                let next_idx = match rt.menu.current_index {
-                    None => 0,
-                    Some(i) => (i + 1) % rt.menu.matches.len(),
-                };
-                rt.menu.current_index = Some(next_idx);
-                if let Some((nl, nr)) = apply_menu_match(&rt.menu, next_idx, true) {
-                    rt.menu.last_lbuffer = nl.clone();
-                    rt.menu.last_rbuffer = nr.clone();
-                    Some((nl, nr))
+                if let Some(cur) = rt.menu.current_index {
+                    let next_idx = (cur + 1) % rt.menu.matches.len();
+                    rt.menu.current_index = Some(next_idx);
+                    if let Some((nl, nr)) = apply_menu_match(&rt.menu, next_idx, true) {
+                        rt.menu.last_lbuffer = nl.clone();
+                        rt.menu.last_rbuffer = nr.clone();
+                        Some((nl, nr))
+                    } else {
+                        None
+                    }
                 } else {
+                    entering_menu = true;
                     None
                 }
             } else {
@@ -136,7 +143,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
     let cs_to_end = read_compstate_entry(state, b"to_end");
     let to_end = !cs_to_end.is_empty();
 
-    let (mut groups, group_order, word_start, word_end, quote_char) = {
+    let (mut groups, group_order, word_start, word_end, quote_char, cline_unambig, cline_cur_byte) = {
         let sess = &mut state.comp_mut().session;
         sess.active = false;
         (
@@ -145,6 +152,8 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             sess.word_start,
             sess.word_end,
             sess.quote_char,
+            sess.cline_unambig.take(),
+            sess.cline_cursor_byte,
         )
     };
 
@@ -186,9 +195,19 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
             emit_completion_list(&groups, state, world, host)?;
         }
     } else if all_matches.len() > 1 {
-        let (unambig, _) = compute_unambiguous(&groups);
         let ws = word_start.min(full_buf.len());
         let we = word_end.min(full_buf.len()).max(ws);
+        let orig_word = &full_buf[ws..we];
+
+        let (unambig, cursor_byte, used_cline) = if let Some(cu) = cline_unambig {
+            let cur = cline_cur_byte.min(cu.len());
+            (cu, cur, true)
+        } else {
+            let (u, _) = compute_unambiguous(&groups);
+            let cur = u.len();
+            (u, cur, false)
+        };
+
         let mut orig_prefix = Vec::new();
         if let Some(q) = quote_char {
             orig_prefix.push(q);
@@ -196,23 +215,31 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         orig_prefix.extend_from_slice(analysis.iprefix.as_bytes());
         orig_prefix.extend_from_slice(analysis.prefix.as_bytes());
 
-        // Check if unambiguous common prefix extends the current word without entering menu immediately.
-        let unambig_extends = !want_menu
+        // Check if unambiguous string changes (never shrinks) the word text on the line without entering menu.
+        let unambig_changes_text = !entering_menu
+            && !want_menu
             && want_insert
-            && unambig.len() > orig_prefix.len()
-            && unambig.as_bytes().starts_with(&orig_prefix);
+            && !unambig.is_empty()
+            && if used_cline {
+                unambig.as_bytes() != orig_word && unambig.len() >= orig_word.len()
+            } else {
+                unambig.len() > orig_prefix.len() && unambig.as_bytes().starts_with(&orig_prefix)
+            };
 
-        if unambig_extends {
-            let mut new_lbuf = Vec::with_capacity(ws + unambig.len());
+        if unambig_changes_text {
+            let mut new_lbuf = Vec::with_capacity(ws + cursor_byte);
             new_lbuf.extend_from_slice(&full_buf[..ws]);
-            new_lbuf.extend_from_slice(unambig.as_bytes());
-            let new_rbuf = full_buf[we..].to_vec();
+            new_lbuf.extend_from_slice(&unambig.as_bytes()[..cursor_byte]);
+            let mut new_rbuf =
+                Vec::with_capacity((unambig.len() - cursor_byte) + (full_buf.len() - we));
+            new_rbuf.extend_from_slice(&unambig.as_bytes()[cursor_byte..]);
+            new_rbuf.extend_from_slice(&full_buf[we..]);
             write_zle_lr(state, &new_lbuf, &new_rbuf);
-            // Reset menu so the next `\t` re-completes from the extended prefix and lists choices!
+            // Reset menu so the next `\t` re-completes from the extended buffer and lists choices!
             state.comp_mut().reset_menu();
-        } else if want_menu {
-            // Immediate menu insertion (e.g., `_expand` on `*` sets `compstate[insert]=menu`):
-            // insert match 0 AND emit the list!
+        } else if entering_menu || want_menu {
+            // Menu insertion (either immediate `compstate[insert]=menu` or 2nd Tab after listing):
+            // insert match 0; suppress duplicate list when entering from an already-shown list.
             let mut menu = CompMenuState {
                 active: true,
                 orig_buffer: SmallBytes::from(full_buf.clone()),
@@ -233,15 +260,33 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 write_zle_lr(state, new_lbuf.as_bytes(), new_rbuf.as_bytes());
             }
             state.comp_mut().menu = menu;
-            if want_list {
+            if want_list && !entering_menu {
                 emit_completion_list(&groups, state, world, host)?;
             }
         } else {
-            // Ambiguous with no further unambiguous prefix: emit list and arm menu for next `\t`!
+            // Word text did not grow: if cline moved the cursor inside the unchanged word
+            // (e.g. `a.bC|.cB.dA` -> `a|.bC.cB.dA`), reposition cursor AND emit the list!
+            let (cur_lbuf, cur_rbuf) = if used_cline
+                && !unambig.is_empty()
+                && unambig.as_bytes() == orig_word
+                && ws + cursor_byte != lbuf.len()
+            {
+                let mut nl = Vec::with_capacity(ws + cursor_byte);
+                nl.extend_from_slice(&full_buf[..ws]);
+                nl.extend_from_slice(&unambig.as_bytes()[..cursor_byte]);
+                let mut nr =
+                    Vec::with_capacity((unambig.len() - cursor_byte) + (full_buf.len() - we));
+                nr.extend_from_slice(&unambig.as_bytes()[cursor_byte..]);
+                nr.extend_from_slice(&full_buf[we..]);
+                write_zle_lr(state, &nl, &nr);
+                (SmallBytes::from(nl), SmallBytes::from(nr))
+            } else {
+                (lbuf, rbuf)
+            };
             let menu = CompMenuState {
                 active: !is_list_only,
                 orig_buffer: SmallBytes::from(full_buf),
-                orig_cursor_byte: lbuf.len(),
+                orig_cursor_byte: cur_lbuf.len(),
                 word_start,
                 word_end,
                 quote_char,
@@ -249,8 +294,8 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
                 current_index: None,
                 last_groups: groups.clone(),
                 list_shown: want_list,
-                last_lbuffer: lbuf,
-                last_rbuffer: rbuf,
+                last_lbuffer: cur_lbuf,
+                last_rbuffer: cur_rbuf,
             };
             state.comp_mut().menu = menu;
             if want_list {
@@ -402,16 +447,37 @@ fn restore_completion_params(
 }
 
 /// Syncs dynamic `$compstate[nmatches]`, `$compstate[list_lines]`, `$compstate[unambiguous]`,
-/// and `$compstate[unambiguous_cursor]` after any `compadd` call.
+/// `$compstate[unambiguous_cursor]`, and `$compstate[insert_positions]` after any `compadd` call.
 pub(crate) fn sync_compstate_metrics(state: &mut ShellState) {
-    let (nmatches, list_lines, unambig, unambig_cur) = {
+    let (nmatches, list_lines, unambig, unambig_cur, insert_pos) = {
         let Some(rt) = state.comp.as_deref() else {
             return;
         };
         let n = rt.session.total_matches();
         let ll = rt.session.estimated_list_lines();
-        let (u, uc) = compute_unambiguous(&rt.session.groups);
-        (n, ll, u, uc)
+        if let Some(ref cu) = rt.session.cline_unambig {
+            let cur_chars = String::from_utf8_lossy(
+                &cu.as_bytes()[..rt.session.cline_cursor_byte.min(cu.len())],
+            )
+            .chars()
+            .count();
+            (
+                n,
+                ll,
+                cu.clone(),
+                cur_chars + 1,
+                rt.session.cline_insert_positions.clone(),
+            )
+        } else {
+            let (u, uc) = compute_unambiguous(&rt.session.groups);
+            let ip = if n > 0 {
+                let u_chars = String::from_utf8_lossy(u.as_bytes()).chars().count();
+                SmallBytes::from((rt.session.word_start + u_chars).to_string())
+            } else {
+                SmallBytes::empty()
+            };
+            (n, ll, u, uc, ip)
+        }
     };
     set_compstate_entry(state, b"nmatches", SmallBytes::from(nmatches.to_string()));
     set_compstate_entry(
@@ -425,6 +491,7 @@ pub(crate) fn sync_compstate_metrics(state: &mut ShellState) {
         b"unambiguous_cursor",
         SmallBytes::from(unambig_cur.to_string()),
     );
+    set_compstate_entry(state, b"insert_positions", insert_pos);
 }
 
 pub(crate) fn set_compstate_entry(state: &mut ShellState, key: &[u8], value: SmallBytes) {

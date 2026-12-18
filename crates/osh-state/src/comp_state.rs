@@ -238,6 +238,12 @@ pub struct CompletionSession {
     pub quote_char: Option<u8>,
     pub raw_word: SmallBytes,
     pub compadd_errors: Vec<SmallBytes>,
+    /// Unambiguous string produced by `-M` match-spec `Cline` joining, if any.
+    pub cline_unambig: Option<SmallBytes>,
+    /// 0-based byte offset within `cline_unambig` where the cursor should land.
+    pub cline_cursor_byte: usize,
+    /// Colon-separated `$compstate[insert_positions]` computed from the joined `Cline`.
+    pub cline_insert_positions: SmallBytes,
 }
 
 impl CompletionSession {
