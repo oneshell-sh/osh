@@ -26,7 +26,7 @@ use glob::{
 use crate::arith::parse_arith_expr_deferred;
 use crate::param::{
     attach_unbraced_subscripts, has_unbraced_zsh_prefixed_param, parse_braced_param_with_quote,
-    parse_unbraced_modifiers, parse_unbraced_zsh_prefixed_param,
+    parse_unbraced_zsh_prefixed_param,
 };
 use crate::parser::parse_nested_stmt;
 
@@ -631,11 +631,12 @@ pub(crate) fn parse_dollar_part(
         }
         Some(b'1'..=b'9') => {
             let n = u32::from(raw[pos + 1] - b'0');
-            let mut param = ParamExpand {
+            let param = ParamExpand {
                 target: ParamTarget::Positional(n),
                 ..empty_param()
             };
-            let next = parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param)?;
+            let (param, next) =
+                attach_unbraced_subscripts(param, raw, pos + 2, in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), next))
         }
         Some(b @ (b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0')) => {
@@ -649,14 +650,14 @@ pub(crate) fn parse_dollar_part(
                 b'!' => SpecialParam::LastBgPid,
                 _ => SpecialParam::Arg0,
             };
-            let mut param = ParamExpand {
+            let param = ParamExpand {
                 target: ParamTarget::Special(sp),
                 ..empty_param()
             };
-            let next = if matches!(b, b'@' | b'*' | b'0') {
-                parse_unbraced_modifiers(raw, pos + 2, in_double, span, ctx, &mut param)?
+            let (param, next) = if matches!(b, b'@' | b'*' | b'0') {
+                attach_unbraced_subscripts(param, raw, pos + 2, in_double, span, ctx)?
             } else {
-                pos + 2
+                (param, pos + 2)
             };
             Ok((WordPart::Param(Box::new(param)), next))
         }

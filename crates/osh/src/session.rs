@@ -141,12 +141,17 @@ impl<W: OsWorld> ShellSession<W> {
     /// Sets `$0` and positional parameters `$1..$N`.
     pub fn set_invocation_args(&mut self, arg0: SmallBytes, positional: Vec<SmallBytes>) {
         self.state.arg0 = arg0.clone();
+        self.state.arg0_explicit = true;
         self.state.zsh_argzero = arg0;
         self.state.scopes.set_positional_params(positional);
     }
 
     /// Evaluates a `-c` command string by parsing all top-level units up front (matching Zsh `-c`).
     pub fn eval_command_string(&mut self, source: &[u8]) -> ExitStatus {
+        let prev_tail = self.vm.tail_exit_eligible;
+        self.vm.tail_exit_eligible = !self.state.interactive
+            && self.state.eval_context.is_empty()
+            && !source.trim_ascii().contains(&b'\n');
         let res = self.host.eval_batch(
             &mut self.state,
             &mut self.world,
@@ -156,6 +161,7 @@ impl<W: OsWorld> ShellSession<W> {
             false,
             ParseOrigin::CommandString,
         );
+        self.vm.tail_exit_eligible = prev_tail;
         self.handle_eval_result(res)
     }
 
@@ -369,6 +375,15 @@ impl<W: OsWorld> ShellSession<W> {
             }
             Err(VmError::Exit(status) | VmError::Control(ControlFlow::Exit(status))) => {
                 self.exit_requested = true;
+                self.state.last_status = status;
+                status
+            }
+            Err(VmError::Aborted(status)) => {
+                if !self.state.interactive
+                    && !self.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+                {
+                    self.exit_requested = true;
+                }
                 self.state.last_status = status;
                 status
             }

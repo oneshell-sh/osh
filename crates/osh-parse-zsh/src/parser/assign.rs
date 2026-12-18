@@ -261,7 +261,8 @@ impl ZshParser<'_, '_, '_, '_> {
             for a in &mut assigns {
                 a.scope = AssignScope::EnvPrefix;
             }
-            if decl_is_readonly {
+            let decl_is_tied = self.decl_args_has_flag(&decl_args, b'T');
+            if decl_is_readonly && !decl_is_tied {
                 let mut pre_args: SmallVec<[WordId; 4]> = SmallVec::with_capacity(decl_args.len());
                 for (i, &wid) in decl_args.iter().enumerate() {
                     if i == 0
@@ -398,6 +399,32 @@ impl ZshParser<'_, '_, '_, '_> {
             },
             start_span,
         )
+    }
+
+    fn decl_args_has_flag(&self, decl_args: &[WordId], flag: u8) -> bool {
+        for &wid in decl_args.iter().skip(1) {
+            let Some(w) = self.unit.word(wid) else {
+                continue;
+            };
+            if w.0.parts.len() != 1 {
+                continue;
+            }
+            let osh_hir::WordPart::Literal {
+                bytes,
+                quoted: false,
+            } = &w.0.parts[0]
+            else {
+                continue;
+            };
+            let raw = bytes.as_bytes();
+            if raw == b"--" {
+                break;
+            }
+            if raw.starts_with(b"-") && raw[1..].contains(&flag) {
+                return true;
+            }
+        }
+        false
     }
 }
 

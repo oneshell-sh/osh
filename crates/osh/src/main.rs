@@ -75,8 +75,28 @@ fn main() {
         }
         None => false,
     };
-    let mut session = ShellSession::new_fast(world, config.dialect, interactive);
-    session.state.has_tty = session.world.isatty(Fd::STDIN) || session.world.isatty(Fd::STDERR);
+    let argv0_emul = (!config.dialect_explicit && config.emulate.is_none())
+        .then(|| {
+            let raw = config.raw_argv0.as_bytes();
+            let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
+            match base.strip_prefix(b"-").unwrap_or(base) {
+                b"sh" => Some("sh"),
+                b"ksh" => Some("ksh"),
+                _ => None,
+            }
+        })
+        .flatten();
+    let effective_emulate = config.emulate.or(argv0_emul);
+    let session_dialect = if argv0_emul.is_some() {
+        osh_core::DialectId::Zsh
+    } else {
+        config.dialect
+    };
+    let skip_zsh_rcs = config.no_rcs || matches!(effective_emulate, Some("sh" | "ksh"));
+    let mut session = ShellSession::new_fast(world, session_dialect, interactive);
+    session.state.has_tty = session.world.isatty(Fd::STDIN)
+        || session.world.isatty(Fd::STDERR)
+        || std::fs::File::open("/dev/tty").is_ok();
     session.set_jit_enabled(config.jit_enabled);
     session.set_disk_cache_enabled(true);
     {
@@ -122,7 +142,7 @@ fn main() {
         session.set_raw_argv0(config.raw_argv0);
         session.set_invocation_args(config.arg0, config.positional);
 
-        if let Some(emul_mode) = config.emulate {
+        if let Some(emul_mode) = effective_emulate {
             let cmd = format!("emulate {emul_mode}");
             let _ = session.eval_command_string(cmd.as_bytes());
         }
@@ -154,13 +174,7 @@ fn main() {
             if session.should_exit() {
                 break;
             }
-            source_rc_stage(
-                &mut session,
-                stage,
-                config.no_rcs,
-                config.login,
-                interactive,
-            );
+            source_rc_stage(&mut session, stage, skip_zsh_rcs, config.login, interactive);
         }
     }
 
@@ -184,7 +198,7 @@ fn main() {
     source_rc_stage(
         &mut session,
         RcStage::Zlogout,
-        config.no_rcs,
+        skip_zsh_rcs,
         config.login,
         interactive,
     );

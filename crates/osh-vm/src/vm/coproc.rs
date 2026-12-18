@@ -37,6 +37,8 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
+            ctx.vm.temp_file_scopes.clear();
+            (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             ctx.vm.pipe_multio_in = false;
             ctx.vm.pipe_multio_out = false;
             let _ = ctx.world.close_fd(to_child_w);
@@ -49,6 +51,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Ok(st) => st,
                 Err(
                     VmError::Exit(st)
+                    | VmError::Aborted(st)
                     | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
                 ) => st,
                 Err(VmError::Control(_)) => ExitStatus::SUCCESS,

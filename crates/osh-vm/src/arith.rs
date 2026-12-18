@@ -141,17 +141,7 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             ArithVal::Int(*n)
         }),
-        ArithExpr::Float(f) => {
-            if parse::is_posix_sh_arith(ctx.state) && (f.is_infinite() || f.is_nan()) {
-                let name: &[u8] = if f.is_infinite() { b"inf" } else { b"nan" };
-                return if let Some(sym) = ctx.state.interner.lookup(name) {
-                    parse::read_var_arith(ctx, sym, 0)
-                } else {
-                    Ok(ArithVal::Int(0))
-                };
-            }
-            Ok(ArithVal::Float(*f))
-        }
+        ArithExpr::Float(f) => Ok(ArithVal::Float(*f)),
         ArithExpr::Var(sym) => {
             let v = read_var_arith(ctx, *sym, 0)?;
             Ok(if force_float {
@@ -357,6 +347,32 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
                 vals.push(eval_arith(ctx, unit, aid)?);
             }
             return str_eval::eval_systell(ctx, &vals, raw_bytes);
+        }
+        if str_eval::is_module_math_func_enabled(ctx.state, b"zsh/example", &fn_name) {
+            if fn_name.as_slice() == b"sum" {
+                let mut is_float = false;
+                let (mut isum, mut fsum) = (0i64, 0.0f64);
+                for &aid in arg_ids {
+                    match eval_arith(ctx, unit, aid)? {
+                        ArithVal::Int(n) | ArithVal::FormattedInt { value: n, .. } => {
+                            isum = isum.wrapping_add(n);
+                            fsum += n as f64;
+                        }
+                        ArithVal::Float(f) | ArithVal::FormattedFloat { value: f, .. } => {
+                            is_float = true;
+                            fsum += f;
+                        }
+                    }
+                }
+                return Ok(if is_float {
+                    ArithVal::Float(fsum)
+                } else {
+                    ArithVal::Int(isum)
+                });
+            }
+            if fn_name.as_slice() == b"length" {
+                return Ok(ArithVal::Int(raw_bytes.map_or(0, <[u8]>::len) as i64));
+            }
         }
         if str_eval::is_module_math_func_enabled(ctx.state, b"zsh/mathfunc", &fn_name) {
             if fn_name.as_slice() == b"rand48" {
@@ -606,7 +622,14 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ArithVal, VmError> {
     let loc: Option<SubscriptLoc> = match index {
         Some(idx_id) => Some(eval_subscript_loc(ctx, unit, target, idx_id)?),
-        None => None,
+        None => {
+            if parse::is_zsh_inf_or_nan_ident(ctx.state, target) {
+                return Err(VmError::Runtime(
+                    "bad math expression: lvalue required".to_owned(),
+                ));
+            }
+            None
+        }
     };
     let rhs = eval_arith(ctx, unit, value_id)?;
     let result = match op {
@@ -648,7 +671,14 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ArithVal, VmError> {
     let loc: Option<SubscriptLoc> = match index {
         Some(idx_id) => Some(eval_subscript_loc(ctx, unit, var, idx_id)?),
-        None => None,
+        None => {
+            if parse::is_zsh_inf_or_nan_ident(ctx.state, var) {
+                return Err(VmError::Runtime(
+                    "bad math expression: lvalue required".to_owned(),
+                ));
+            }
+            None
+        }
     };
     let cur = match &loc {
         Some(l) => read_subscript_at_loc(ctx, var, l)?,

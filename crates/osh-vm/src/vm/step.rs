@@ -68,15 +68,17 @@ impl ShellVm {
                         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                         apply_redirs(&mut ctx, unit, redirs)
                     };
-                    let psubs = self.pop_proc_sub_scope();
+                    let (psubs, temps) = self.pop_proc_sub_scope();
                     let mut saved = match res {
                         Ok(s) => s,
-                        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
-                            Self::cleanup_proc_subs(world, psubs);
+                        Err(
+                            err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)),
+                        ) => {
+                            Self::cleanup_proc_subs(world, (psubs, temps));
                             return Err(err);
                         }
                         Err(err) => {
-                            Self::cleanup_proc_subs(world, psubs);
+                            Self::cleanup_proc_subs(world, (psubs, temps));
                             write_diag_stderr(state, world, None, err.to_string().as_bytes());
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
@@ -84,17 +86,18 @@ impl ShellVm {
                         }
                     };
                     saved.extend_proc_subs(psubs);
-                    frames
-                        .last_mut()
-                        .expect("active frame")
-                        .saved_redirs
-                        .push(saved);
+                    let frame = frames.last_mut().expect("active frame");
+                    frame.saved_redirs.push(saved);
+                    frame.redir_temp_files.push(temps);
                     Ok(ControlFlow::Normal)
                 }
                 Op::PopRedirs => {
-                    if let Some(saved) = frames.last_mut().expect("active frame").saved_redirs.pop()
-                    {
+                    let frame = frames.last_mut().expect("active frame");
+                    if let Some(saved) = frame.saved_redirs.pop() {
                         saved.restore(world)?;
+                    }
+                    if let Some(temps) = frame.redir_temp_files.pop() {
+                        crate::vm::unwind::cleanup_temp_files(temps);
                     }
                     Ok(ControlFlow::Normal)
                 }
@@ -125,6 +128,7 @@ impl ShellVm {
                             entry,
                             args,
                             saved_redirs,
+                            temp_files,
                             has_temp_env,
                         } => {
                             let (func_name, func_dialect) = (entry.name, entry.dialect);
@@ -134,6 +138,7 @@ impl ShellVm {
                                     let _ = state.scopes.pop_frame();
                                 }
                                 let _ = saved_redirs.restore(world);
+                                crate::vm::unwind::cleanup_temp_files(temp_files);
                                 let name_s = state
                                     .interner
                                     .try_resolve(func_name)
@@ -217,6 +222,7 @@ impl ShellVm {
                                 .map(|sf| state.current_source_file.replace(sf));
                             let mut cf =
                                 CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
+                            cf.caller_temp_files = temp_files;
                             (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
                                 (saved_xtrace, Some(state.current_lineno), saved_source_file);
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
@@ -644,12 +650,20 @@ pub(super) fn unwind_or_drain<W: OsWorld>(
 ) -> Result<(), VmError> {
     let fn_err_ctx = err
         .as_ref()
-        .filter(|e| !matches!(e, VmError::Exit(_) | VmError::Control(_)))
+        .filter(|e| {
+            !matches!(
+                e,
+                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+            )
+        })
         .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
     if let Err(e) = unwind_frames(frames, flow, err, state, world, host) {
         drain_all_frames(frames, state, world, host);
         if let Some((mut prefix, in_eval)) = fn_err_ctx
-            && !matches!(e, VmError::Exit(_) | VmError::Control(_))
+            && !matches!(
+                e,
+                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+            )
         {
             let text = match &e {
                 VmError::State(se) => se.format_with_interner(&state.interner),
@@ -662,7 +676,7 @@ pub(super) fn unwind_or_drain<W: OsWorld>(
             return if in_eval || state.interactive {
                 Ok(())
             } else {
-                Err(VmError::Exit(ExitStatus::FAILURE))
+                Err(VmError::Aborted(ExitStatus::FAILURE))
             };
         }
         return Err(e);

@@ -27,7 +27,9 @@ jobs:
               - 'scripts/check-structure.sh'
               - 'scripts/check-ztst.sh'
               - 'scripts/run-ztst.py'
+              - 'scripts/run-upstream-ztst.py'
               - 'scripts/ztst-baseline.json'
+              - 'scripts/ztst-upstream-baseline.json'
 
   rust:
     needs: changes
@@ -102,7 +104,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/zsh-5.9.2-ztst
-          key: zsh-5.9.2-ztst-ddee3e7a
+          key: zsh-5.9.2-ztst-full-ddee3e7a
       - name: Build osh binary
         run: cargo build --bin osh --locked
       - name: Run upstream Zsh 5.9.2 .ztst differential suite (100% gate)

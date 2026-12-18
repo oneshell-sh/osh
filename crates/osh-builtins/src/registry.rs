@@ -124,6 +124,7 @@ define_builtins![
     (b"emulate", vars::builtin_emulate),
     (b"enable", modules::builtin_enable),
     (b"eval", control::builtin_eval),
+    (b"example", zmodload::builtin_example),
     (b"exec", system::builtin_exec),
     (b"exit", control::builtin_exit),
     (b"export", vars::builtin_export),

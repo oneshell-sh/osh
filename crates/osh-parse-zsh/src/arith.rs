@@ -462,21 +462,11 @@ impl<'a> ArithParser<'a> {
             }
             let ident = &self.input[start..self.pos];
             self.skip_ws();
-            if self.peek() != Some(b'(') {
-                if ident.eq_ignore_ascii_case(b"inf") {
-                    if self.peek() == Some(b'[') {
-                        return Err(Diagnostic::new(self.span, "bad base syntax"));
-                    }
-                    return Ok(ctx
-                        .unit
-                        .alloc_arith(ArithExpr::Float(f64::INFINITY), self.span));
-                }
-                if ident.eq_ignore_ascii_case(b"nan") {
-                    if self.peek() == Some(b'[') {
-                        return Err(Diagnostic::new(self.span, "bad base syntax"));
-                    }
-                    return Ok(ctx.unit.alloc_arith(ArithExpr::Float(f64::NAN), self.span));
-                }
+            if ctx.view.options.dialect == osh_core::DialectId::Zsh
+                && self.peek() == Some(b'[')
+                && (ident.eq_ignore_ascii_case(b"inf") || ident.eq_ignore_ascii_case(b"nan"))
+            {
+                return Err(Diagnostic::new(self.span, "bad base syntax"));
             }
             let sym = ctx.interner.intern(ident);
             if self.peek() == Some(b'(') {

@@ -719,7 +719,99 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="Optional path to write structured JSON report.",
     )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional pinned upstream baseline JSON enforcing required_pass / xpass_only / allowed_skip / known_gaps.",
+    )
     return parser.parse_args(argv)
+
+
+def evaluate_baseline(report: SuiteReport, baseline_path: Path) -> list[str]:
+    """Validates `report` against a pinned upstream Test/ztst.zsh baseline."""
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+
+    min_total = int(data.get("min_total_files", 0))
+    if report.total < min_total:
+        errors.append(f"total files {report.total} < min_total_files {min_total}")
+
+    by_file = {r.file: r for r in report.results}
+    required_pass: list[str] = list(data.get("required_pass", []))
+    xpass_only: dict[str, dict[str, object]] = dict(data.get("xpass_only", {}))
+    allowed_skip: dict[str, str] = dict(data.get("allowed_skip", {}))
+    known_gaps: dict[str, dict[str, object]] = dict(data.get("known_gaps", {}))
+
+    for r in report.results:
+        if r.status == "timeout":
+            errors.append(f"{r.file}: timed out")
+
+    for fname in required_pass:
+        res = by_file.get(fname)
+        if res is None:
+            errors.append(f"required_pass {fname}: missing from run")
+        elif res.status != "pass":
+            errors.append(
+                f"required_pass {fname}: expected pass, got {res.status} "
+                f"(failed_cases={res.failed_cases}, rc={res.exit_code})"
+            )
+
+    for fname, spec in xpass_only.items():
+        res = by_file.get(fname)
+        if res is None:
+            errors.append(f"xpass_only {fname}: missing from run")
+            continue
+        if res.status == "pass":
+            continue
+        if res.status != "fail":
+            errors.append(f"xpass_only {fname}: unexpected status {res.status}")
+            continue
+        max_xpass = int(spec.get("max_xpass", 0))
+        non_xpass = [f for f in res.failures if not TEST_XPASSED_RE.match(f.header)]
+        if non_xpass:
+            errors.append(
+                f"xpass_only {fname}: {len(non_xpass)} real failure(s): "
+                f"{non_xpass[0].was_testing or non_xpass[0].header}"
+            )
+        if res.failed_cases > max_xpass or len(res.failures) != res.failed_cases:
+            errors.append(
+                f"xpass_only {fname}: failed_cases={res.failed_cases} "
+                f"(blocks={len(res.failures)}) exceeds max_xpass={max_xpass}"
+            )
+
+    for fname in allowed_skip:
+        res = by_file.get(fname)
+        if res is None:
+            errors.append(f"allowed_skip {fname}: missing from run")
+        elif res.status not in ("skip", "pass"):
+            errors.append(
+                f"allowed_skip {fname}: expected skip/pass, got {res.status} "
+                f"(failed_cases={res.failed_cases})"
+            )
+
+    for fname, spec in known_gaps.items():
+        res = by_file.get(fname)
+        if res is None:
+            errors.append(f"known_gaps {fname}: missing from run")
+            continue
+        if res.status == "pass":
+            continue
+        if res.status != "fail":
+            errors.append(f"known_gaps {fname}: unexpected status {res.status}")
+            continue
+        max_fails = int(spec.get("max_failed_cases", 0))
+        if res.failed_cases > max_fails:
+            errors.append(
+                f"known_gaps {fname}: regressed failed_cases={res.failed_cases} > max={max_fails}"
+            )
+
+    accounted = set(required_pass) | set(xpass_only) | set(allowed_skip) | set(known_gaps)
+    for fname, res in sorted(by_file.items()):
+        if fname not in accounted and res.status != "pass":
+            errors.append(f"untracked {fname}: status={res.status} failed_cases={res.failed_cases}")
+
+    return errors
 
 
 def main(argv: list[str]) -> int:
@@ -740,6 +832,10 @@ def main(argv: list[str]) -> int:
             f"error: control zsh not found or not executable: {args.zsh}",
             file=sys.stderr,
         )
+        return 2
+
+    if args.baseline is not None and not args.baseline.is_file():
+        print(f"error: baseline file not found: {args.baseline}", file=sys.stderr)
         return 2
 
     try:
@@ -764,12 +860,13 @@ def main(argv: list[str]) -> int:
         )
 
     jobs = max(1, args.jobs)
+    continue_flag = args.continue_on_fail or (args.baseline is not None)
     target_report = run_suite(
         shell_path=osh_path,
         ztst_root=args.ztst_root,
         files=files,
         timeout=args.timeout,
-        continue_on_fail=args.continue_on_fail,
+        continue_on_fail=continue_flag,
         jobs=jobs,
     )
     target_report.glob = args.glob
@@ -782,7 +879,7 @@ def main(argv: list[str]) -> int:
             ztst_root=args.ztst_root,
             files=files,
             timeout=args.timeout,
-            continue_on_fail=args.continue_on_fail,
+            continue_on_fail=continue_flag,
             jobs=jobs,
         )
         control_report.glob = args.glob
@@ -796,6 +893,20 @@ def main(argv: list[str]) -> int:
             payload["control_zsh"] = asdict(control_report)
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    if args.baseline is not None:
+        violations = evaluate_baseline(target_report, args.baseline)
+        if violations:
+            print("UPSTREAM_BASELINE_FAIL:", file=sys.stderr)
+            for v in violations:
+                print(f"  - {v}", file=sys.stderr)
+            return 1
+        print(
+            f"UPSTREAM_BASELINE_OK: {target_report.passed} pass, "
+            f"{target_report.skipped} skip, {target_report.failed} tracked xpass/gap, "
+            f"0 timeouts across {target_report.total} files"
+        )
+        return 0
 
     return 0 if (target_report.failed == 0 and target_report.timed_out == 0) else 1
 

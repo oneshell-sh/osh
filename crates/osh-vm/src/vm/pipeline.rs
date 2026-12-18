@@ -153,7 +153,9 @@ pub(crate) fn unwrap_isolated_status(
     match res {
         Ok(st)
         | Err(
-            VmError::Exit(st) | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
+            VmError::Exit(st)
+            | VmError::Aborted(st)
+            | VmError::Control(ControlFlow::Exit(st) | ControlFlow::Return(st)),
         ) => Ok(st),
         Err(VmError::Control(_)) => Ok(ExitStatus::SUCCESS),
         Err(err) => Err(err),
@@ -208,6 +210,8 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
                 ctx.state.reset_subshell_exit_traps();
+                ctx.vm.temp_file_scopes.clear();
+                (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
                 if i > 0 {
                     let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
                 }
@@ -341,9 +345,18 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &Arc<HirUnit>,
     body: StmtId,
 ) -> Result<ExitStatus, VmError> {
-    if let Some(st) = try_exec_subshell_inproc(ctx, unit, body)? {
+    let inherited_tail = ctx.vm.in_tail_exec;
+    let prev_eligible = std::mem::replace(&mut ctx.vm.tail_exit_eligible, inherited_tail);
+    ctx.vm.in_tail_exec = false;
+    let inproc = try_exec_subshell_inproc(ctx, unit, body);
+    if let Ok(Some(st)) = inproc {
+        ctx.vm.tail_exit_eligible = prev_eligible;
         ctx.state.last_status = st;
         return Ok(st);
+    }
+    if let Err(err) = inproc {
+        ctx.vm.tail_exit_eligible = prev_eligible;
+        return Err(err);
     }
     let mut fg = FgJobControl::enter(ctx.state, ctx.world);
     let st = match ctx.world.fork_subshell() {
@@ -353,6 +366,9 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
+            ctx.vm.temp_file_scopes.clear();
+            ctx.vm.tail_exit_eligible = inherited_tail;
+            ctx.vm.in_tail_exec = false;
             let res = ctx.exec_substatement_in_current_shell(unit, body);
             finish_child_and_exit(ctx, res, true, true);
         }
@@ -366,10 +382,16 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             None => wait_for_exit_status(ctx.world, child),
         },
         Err(err) if is_enosys(err) => {
-            unwrap_isolated_status(ctx.exec_substatement_isolated(unit, body))?
+            let res = unwrap_isolated_status(ctx.exec_substatement_isolated(unit, body));
+            ctx.vm.tail_exit_eligible = prev_eligible;
+            res?
         }
-        Err(err) => return Err(VmError::Sys(err)),
+        Err(err) => {
+            ctx.vm.tail_exit_eligible = prev_eligible;
+            return Err(VmError::Sys(err));
+        }
     };
+    ctx.vm.tail_exit_eligible = prev_eligible;
     ctx.state.last_status = st;
     crate::vm::traps::poll_signal_traps(ctx)?;
     Ok(ctx.state.last_status)
@@ -420,6 +442,8 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(SmallBytes::empty());
     }
     ctx.state.eval_context.push(SmallBytes::from("cmdsubst"));
+    let saved_tail = (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec);
+    (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
     let res = (|| -> Result<SmallBytes, VmError> {
         if mode == CmdSubstMode::NoFork {
             let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
@@ -440,6 +464,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         let raw = exec_cmd_subst_raw(ctx, unit, body, reparse_src.as_deref())?;
         Ok(strip_trailing_newlines(raw))
     })();
+    (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = saved_tail;
     ctx.state.eval_context.pop();
     res
 }
@@ -456,6 +481,8 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
+            ctx.vm.temp_file_scopes.clear();
+            (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             bind_child_pipe_end(ctx.world, wfd, rfd, Fd::STDOUT);
             let run_res = match reparse_src {
@@ -504,17 +531,31 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<SmallBytes, VmError> {
     if dir == ProcSubstDir::TempFile {
         let data = exec_cmd_subst_raw(ctx, unit, body, None)?;
-        let path = format!(
-            "/tmp/osh-psub-{}-{}",
-            ctx.world.pid().0,
-            ctx.vm.next_random()
-        );
-        let nfb = NulFreeBytes::new(path.as_bytes())
+        let prefix = ctx
+            .state
+            .interner
+            .lookup(b"TMPPREFIX")
+            .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))
+            .filter(|s| !s.is_empty());
+        let suffix = format!("{}-{}", ctx.world.pid().0, ctx.vm.next_random());
+        let pfx = prefix
+            .as_ref()
+            .map_or(b"/tmp/zsh".as_slice(), SmallBytes::as_bytes);
+        let mut path = Vec::with_capacity(pfx.len() + suffix.len());
+        path.extend_from_slice(pfx);
+        path.extend_from_slice(suffix.as_bytes());
+        let nfb = NulFreeBytes::new(path.as_slice())
             .map_err(|_| VmError::Runtime("invalid temp path".to_owned()))?;
         let fd = ctx.world.open_fd(&nfb, OpenFlags::WRITE_TRUNC, 0o600)?;
         let write_res = write_all_fd(ctx.world, fd, &data);
         let _ = ctx.world.close_fd(fd);
-        write_res?;
+        if let Err(err) = write_res {
+            crate::vm::unwind::cleanup_temp_files(vec![nfb]);
+            return Err(VmError::Sys(err));
+        }
+        ctx.vm.record_temp_file(nfb);
         return Ok(SmallBytes::from(path));
     }
     let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
@@ -522,6 +563,8 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.vm.temp_file_scopes.clear();
+            (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             for (fd, _) in ctx.vm.proc_sub_scopes.drain(..).flatten() {
                 let _ = ctx.world.close_fd(fd);
@@ -617,5 +660,46 @@ pub(crate) const fn negate_status(status: ExitStatus) -> ExitStatus {
         ExitStatus::FAILURE
     } else {
         ExitStatus::SUCCESS
+    }
+}
+
+impl crate::vm::ShellVm {
+    pub(crate) fn push_proc_sub_scope(&mut self) {
+        self.proc_sub_scopes.push(Vec::new());
+        self.temp_file_scopes.push(Vec::new());
+    }
+
+    pub(crate) fn record_proc_sub(&mut self, fd: Fd, pid: Pid) {
+        match self.proc_sub_scopes.last_mut() {
+            Some(top) => top.push((fd, pid)),
+            None => self.proc_sub_scopes.push(vec![(fd, pid)]),
+        }
+    }
+
+    pub(crate) fn record_temp_file(&mut self, path: NulFreeBytes) {
+        match self.temp_file_scopes.last_mut() {
+            Some(top) => top.push(path),
+            None => self.temp_file_scopes.push(vec![path]),
+        }
+    }
+
+    pub(crate) fn pop_proc_sub_scope(&mut self) -> (Vec<(Fd, Pid)>, Vec<NulFreeBytes>) {
+        (
+            self.proc_sub_scopes.pop().unwrap_or_default(),
+            self.temp_file_scopes.pop().unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn cleanup_proc_subs<W: OsWorld>(
+        world: &mut W,
+        (items, temps): (Vec<(Fd, Pid)>, Vec<NulFreeBytes>),
+    ) {
+        for &(fd, _) in &items {
+            let _ = world.close_fd(fd);
+        }
+        for (_, pid) in items {
+            let _ = wait_for_exit_status(world, pid);
+        }
+        crate::vm::unwind::cleanup_temp_files(temps);
     }
 }

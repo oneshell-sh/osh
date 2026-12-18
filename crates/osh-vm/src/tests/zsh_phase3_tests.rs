@@ -134,15 +134,30 @@ fn cond_exact_nt_ot_ef_owner_and_tty() {
     world.set_file_dev_ino("/c", 42, 777);
     world.set_file_owner("/b", 2000, 2000);
 
-    // Sub-second mtime comparison for -nt / -ot and missing-file semantics.
+    // Sub-second mtime comparison for -nt / -ot and Zsh missing-file semantics (false if either missing).
     assert!(eval_cond_bin(&mut state, &mut world, "-nt", "/b", "/a"));
     assert!(!eval_cond_bin(&mut state, &mut world, "-nt", "/a", "/b"));
     assert!(eval_cond_bin(&mut state, &mut world, "-ot", "/a", "/b"));
     assert!(!eval_cond_bin(&mut state, &mut world, "-ot", "/b", "/a"));
-    assert!(eval_cond_bin(&mut state, &mut world, "-nt", "/a", "/none"));
+    assert!(!eval_cond_bin(&mut state, &mut world, "-nt", "/a", "/none"));
     assert!(!eval_cond_bin(&mut state, &mut world, "-nt", "/none", "/a"));
-    assert!(eval_cond_bin(&mut state, &mut world, "-ot", "/none", "/a"));
+    assert!(!eval_cond_bin(&mut state, &mut world, "-ot", "/none", "/a"));
     assert!(!eval_cond_bin(&mut state, &mut world, "-ot", "/a", "/none"));
+    let mut bash_state = ShellState::new(DialectId::Bash, false);
+    assert!(eval_cond_bin(
+        &mut bash_state,
+        &mut world,
+        "-nt",
+        "/a",
+        "/none"
+    ));
+    assert!(eval_cond_bin(
+        &mut bash_state,
+        &mut world,
+        "-ot",
+        "/none",
+        "/a"
+    ));
 
     // Exact dev+ino comparison for -ef.
     assert!(eval_cond_bin(&mut state, &mut world, "-ef", "/a", "/c"));

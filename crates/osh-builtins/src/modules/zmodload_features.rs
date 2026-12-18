@@ -165,7 +165,16 @@ fn list_feature_autoloads<W: OsWorld>(
     };
 
     for m in mods {
-        let mut feats = effective_autoloads_for_module(state, m.as_bytes());
+        let mut feats =
+            if !rest.is_empty() && !opts.list_commands && is_module_loaded(state, m.as_bytes()) {
+                current_enabled_features(state, m.as_bytes())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|f| (f, true))
+                    .collect()
+            } else {
+                effective_autoloads_for_module(state, m.as_bytes())
+            };
         if feats.is_empty() {
             continue;
         }
@@ -461,6 +470,9 @@ fn enable_module_param<W: OsWorld>(
                 SmallBytes::from(nsecs.to_string()),
             ])
         }
+        b"exint" => Value::Integer(42),
+        b"exstr" => Value::Scalar(SmallBytes::from("example")),
+        b"exarr" => Value::DenseArray(vec![SmallBytes::from("example"), SmallBytes::from("array")]),
         _ => return Ok(Ok(())),
     };
 
@@ -493,6 +505,154 @@ fn has_global_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
         .frames
         .first()
         .is_some_and(|f| frame_has_slot(f, sym))
+}
+
+/// Outcome of checking/triggering module autoloading for a builtin name.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum BuiltinAutoloadOutcome {
+    NotRegistered,
+    Loaded,
+    Failed,
+}
+
+/// Returns `true` when `name` is not gated on an unloaded non-default catalog module
+/// (such as `zsh/example`'s `example` builtin).
+#[must_use]
+pub(crate) fn is_catalog_builtin_enabled(state: &ShellState, name: &[u8]) -> bool {
+    if name != b"example" {
+        return true;
+    }
+    if !state.modules.is_loaded(b"zsh/example") {
+        return false;
+    }
+    state
+        .modules
+        .features
+        .enabled_features(b"zsh/example")
+        .is_none_or(|list| {
+            list.iter()
+                .any(|f| f.kind == ModuleFeatureKind::Builtin && f.name.as_bytes() == name)
+        })
+}
+
+/// Triggers module autoloading when `builtin <name>` invokes an autoloaded module builtin
+/// (`zmodload -ab` / `zmodload -aF`), preserving persistent autoload rules across unloads.
+pub(crate) fn try_autoload_builtin<W: OsWorld>(
+    name: &[u8],
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<BuiltinAutoloadOutcome, VmError> {
+    if !state.modules.features.has_any_autoloads() {
+        return Ok(BuiltinAutoloadOutcome::NotRegistered);
+    }
+    let target = ModuleFeature::new(ModuleFeatureKind::Builtin, SmallBytes::from_slice(name));
+    let mut found: Option<(SmallBytes, SmallBytes)> = None;
+    for (raw_mod, feats) in state.modules.features.all_autoload_features() {
+        if feats.iter().any(|(f, en)| *en && f == &target) {
+            let canon = resolve_module_name(state, raw_mod.as_bytes());
+            if !is_module_loaded(state, canon.as_bytes()) {
+                found = Some((raw_mod.clone(), canon));
+                break;
+            }
+        }
+    }
+    if found.is_none() {
+        for (feat, raw_mod) in state.modules.features.legacy_autoloads() {
+            if feat == &target {
+                let canon = resolve_module_name(state, raw_mod.as_bytes());
+                if !is_module_loaded(state, canon.as_bytes()) {
+                    found = Some((raw_mod.clone(), canon));
+                    break;
+                }
+            }
+        }
+    }
+    let Some((raw_mod, canon)) = found else {
+        return Ok(BuiltinAutoloadOutcome::NotRegistered);
+    };
+
+    let mut pending_feats: Vec<ModuleFeature> = state
+        .modules
+        .features
+        .autoload_features(raw_mod.as_bytes())
+        .map(|list| {
+            list.iter()
+                .filter_map(|(f, en)| (*en).then_some(f.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (f, m) in state.modules.features.legacy_autoloads() {
+        if (m.as_bytes() == raw_mod.as_bytes() || m.as_bytes() == canon.as_bytes())
+            && !pending_feats.contains(f)
+        {
+            pending_feats.push(f.clone());
+        }
+    }
+
+    let Some(entry) = lookup_module(canon.as_bytes()) else {
+        state
+            .modules
+            .features
+            .remove_autoload_feature(raw_mod.as_bytes(), &target);
+        state.modules.features.remove_legacy_autoload(&target);
+        write_builtin_stderr(
+            state,
+            world,
+            "zmodload",
+            &format!(
+                "no such module: {}",
+                String::from_utf8_lossy(canon.as_bytes())
+            ),
+        );
+        return Ok(BuiltinAutoloadOutcome::Failed);
+    };
+    let load_status = crate::zmodload::load_single_module(canon.clone(), entry, state, world)?;
+    if !load_status.is_success() || !is_module_loaded(state, canon.as_bytes()) {
+        state
+            .modules
+            .features
+            .remove_autoload_feature(raw_mod.as_bytes(), &target);
+        state.modules.features.remove_legacy_autoload(&target);
+        return Ok(BuiltinAutoloadOutcome::Failed);
+    }
+
+    let valid_feats = current_enabled_features(state, canon.as_bytes()).unwrap_or_default();
+    let mut target_valid = valid_feats.contains(&target);
+    for feat in &pending_feats {
+        if !valid_feats.contains(feat) {
+            write_shell_stderr(
+                state,
+                world,
+                &format!(
+                    "module `{}' has no such feature: `{}': autoload cancelled",
+                    String::from_utf8_lossy(canon.as_bytes()),
+                    String::from_utf8_lossy(feat.format_spec().as_bytes()),
+                ),
+            );
+            state
+                .modules
+                .features
+                .remove_autoload_feature(raw_mod.as_bytes(), feat);
+            state.modules.features.remove_legacy_autoload(feat);
+            if *feat == target {
+                target_valid = false;
+            }
+        }
+    }
+    if target_valid {
+        Ok(BuiltinAutoloadOutcome::Loaded)
+    } else {
+        write_shell_stderr(
+            state,
+            world,
+            &format!(
+                "autoloading module {} failed to define builtin: {}",
+                String::from_utf8_lossy(canon.as_bytes()),
+                String::from_utf8_lossy(name),
+            ),
+        );
+        Ok(BuiltinAutoloadOutcome::Failed)
+    }
 }
 
 fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol, only_special: bool) {

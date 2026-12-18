@@ -1,6 +1,8 @@
 use osh_core::{Interner, SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{ArithExpr, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript, WordPart};
+use osh_hir::{
+    ArithExpr, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript, WordPart, ZshParamFlag,
+};
 use smallvec::SmallVec;
 
 use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
@@ -162,6 +164,9 @@ pub(crate) fn attach_unbraced_subscripts(
             param.target = ParamTarget::Nested(Box::new(prev));
         }
         param.subscript = Some(next_sub);
+        param
+            .zsh_flags
+            .push(ZshParamFlag::Raw(SmallBytes::from_slice(b":unbraced")));
         pos = end + 1;
     }
     pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param)?;

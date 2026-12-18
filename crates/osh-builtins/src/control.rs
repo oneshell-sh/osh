@@ -172,12 +172,17 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     let dialect = state.policy.dialect;
     let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
     let prev_lineno = state.current_lineno;
-    if state.hot_opt(osh_state::HotOptions::EVAL_LINENO) {
+    let eval_lineno = state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+    if eval_lineno {
+        let caller = eval_caller_label(state);
+        state.call_trace.push((caller, prev_lineno));
         state.current_lineno = 1;
     }
+    state.eval_context.push(SmallBytes::from("eval"));
     let res = host.eval_bytes(state, world, dialect, &joined);
     let outcome = match res {
         Ok(status) => Ok(status),
+        Err(VmError::Aborted(status)) => Ok(status),
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => Err(err),
         Err(VmError::Runtime(msg)) => {
             write_shell_stderr(state, world, &msg);
@@ -201,9 +206,39 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         }
         Err(err) => Err(err),
     };
+    state.eval_context.pop();
+    if eval_lineno {
+        state.call_trace.pop();
+    }
     state.current_lineno = prev_lineno;
     state.script_name = prev_script_name;
     outcome
+}
+
+fn eval_caller_label(state: &ShellState) -> SmallBytes {
+    if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
+        if last_ctx == b"eval" && state.hot_opt(osh_state::HotOptions::EVAL_LINENO) {
+            return SmallBytes::from("(eval)");
+        }
+        if last_ctx == b"file"
+            && let Some(ref sf) = state.current_source_file
+        {
+            return sf.clone();
+        }
+    }
+    if let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+        osh_state::ScopeKind::Function { name, .. } => {
+            ((name.0 as usize) < state.interner.len()).then_some(name)
+        }
+        _ => None,
+    }) {
+        return state.interner.resolve_small(fn_sym).clone();
+    }
+    state
+        .current_source_file
+        .clone()
+        .or_else(|| (!state.arg0.is_empty()).then(|| state.arg0.clone()))
+        .unwrap_or_else(|| SmallBytes::from("osh"))
 }
 
 /// `. file [args...]` (searches `$PATH` first unless path contains `/`, then current dir).

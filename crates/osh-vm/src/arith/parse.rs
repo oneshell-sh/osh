@@ -89,14 +89,26 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ArithVal::Int(0))
 }
 
-/// Returns `true` when running in POSIX `sh` emulation (where `inf`/`nan` are ordinary
-/// variable identifiers rather than floating-point literals).
+/// Returns `true` when running in POSIX `sh` or Bash arithmetic mode (where `inf`/`nan` are
+/// ordinary variable identifiers rather than floating-point literals).
 #[must_use]
 pub(super) fn is_posix_sh_arith(state: &osh_state::ShellState) -> bool {
-    (state.policy.dialect == osh_core::DialectId::Posix
-        || (state.policy.word_split_default
-            && state.get_zsh_option("shoptionletters") == Some(true)))
+    (matches!(
+        state.policy.dialect,
+        osh_core::DialectId::Posix | osh_core::DialectId::Bash
+    ) || (state.policy.word_split_default
+        && state.get_zsh_option("shoptionletters") == Some(true)))
         && !state.syntax.ksh_glob
+}
+
+/// Returns `true` when `sym` is a reserved Zsh `inf`/`nan` floating-point keyword in the active
+/// arithmetic dialect.
+#[must_use]
+pub(super) fn is_zsh_inf_or_nan_ident(state: &osh_state::ShellState, sym: Symbol) -> bool {
+    !is_posix_sh_arith(state)
+        && state.interner.try_resolve(sym).is_some_and(|name| {
+            name.eq_ignore_ascii_case(b"inf") || name.eq_ignore_ascii_case(b"nan")
+        })
 }
 
 /// Parses a Zsh/POSIX integer or floating-point literal.
@@ -287,6 +299,9 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     target: Symbol,
     index: ArithId,
 ) -> Result<SubscriptLoc, VmError> {
+    if is_zsh_inf_or_nan_ident(ctx.state, target) {
+        return Err(VmError::Runtime("bad base syntax".to_owned()));
+    }
     let is_assoc = ctx
         .state
         .scopes
@@ -431,6 +446,9 @@ pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     var: Symbol,
     index: ArithId,
 ) -> Result<ArithVal, VmError> {
+    if is_zsh_inf_or_nan_ident(ctx.state, var) {
+        return Err(VmError::Runtime("bad base syntax".to_owned()));
+    }
     if let Some(name) = ctx.state.interner.try_resolve(var)
         && let Some(table) = name.strip_prefix(b"$+")
     {

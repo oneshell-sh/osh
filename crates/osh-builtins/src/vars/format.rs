@@ -433,6 +433,17 @@ pub(super) fn format_var_assign_only(
     out.push(b'\n');
 }
 
+fn visible_tied_peer(state: &ShellState, name: &[u8], slot: &VarSlot) -> Option<(Symbol, u8)> {
+    let (peer_sym, sep) = slot.tied_peer?;
+    if super::tied::is_posix_sh_startup_emulation(state)
+        && let Some((expected_peer, true)) = super::tied::special_tied_peer(name)
+        && state.interner.try_resolve(peer_sym) == Some(expected_peer)
+    {
+        return None;
+    }
+    Some((peer_sym, sep))
+}
+
 fn format_var_type_words(
     state: &ShellState,
     name: &[u8],
@@ -491,7 +502,7 @@ fn format_var_type_words(
     if slot.flags.contains(VarFlags::TAGGED) {
         words.push("tagged".to_owned());
     }
-    if let Some((peer_sym, _)) = slot.tied_peer
+    if let Some((peer_sym, _)) = visible_tied_peer(state, name, slot)
         && let Some(peer_name) = state.interner.try_resolve(peer_sym)
     {
         words.push("tied".to_owned());
@@ -589,7 +600,8 @@ fn format_typeset_p_line(
     if slot.flags.contains(VarFlags::EXPORT) && !use_export_kw {
         flag_str.push('x');
     }
-    if slot.tied_peer.is_some() {
+    let tied_peer = visible_tied_peer(state, name, slot);
+    if tied_peer.is_some() {
         flag_str.push('T');
     }
 
@@ -608,7 +620,7 @@ fn format_typeset_p_line(
         out.extend_from_slice(flag_str.as_bytes());
         out.push(b' ');
     }
-    if let Some((peer_sym, sep)) = slot.tied_peer
+    if let Some((peer_sym, sep)) = tied_peer
         && let Some(peer_name) = state.interner.try_resolve(peer_sym)
     {
         let (scalar_n, array_n, array_val) = if is_arr {

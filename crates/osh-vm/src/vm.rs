@@ -176,6 +176,8 @@ pub(crate) struct CallFrame {
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<SavedFdFrame>,
+    pub(super) redir_temp_files: Vec<Vec<osh_core::NulFreeBytes>>,
+    pub(super) caller_temp_files: Vec<osh_core::NulFreeBytes>,
     pub(super) lexical_scopes: usize,
     pub(crate) loop_stack: Vec<ActiveLoop>,
     pub(super) iter_stack: Vec<IterState>,
@@ -205,6 +207,8 @@ impl CallFrame {
             pushed_eval_context: false,
             pushed_call_trace: false,
             saved_redirs: Vec::new(),
+            redir_temp_files: Vec::new(),
+            caller_temp_files: Vec::new(),
             lexical_scopes: 0,
             loop_stack: Vec::new(),
             iter_stack: Vec::new(),
@@ -253,9 +257,12 @@ pub struct ShellVm {
     pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
     pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) proc_sub_scopes: Vec<Vec<(Fd, Pid)>>,
+    pub(crate) temp_file_scopes: Vec<Vec<osh_core::NulFreeBytes>>,
     pub(crate) detached_proc_subs: Vec<Pid>,
     pub(crate) pipe_multio_in: bool,
     pub(crate) pipe_multio_out: bool,
+    pub tail_exit_eligible: bool,
+    pub(crate) in_tail_exec: bool,
     pub(crate) sym_underscore: Option<Symbol>,
     sym_cache: [SymCacheSlot; 3],
     pub(crate) last_line_scan: Option<(usize, usize, u32)>,
@@ -301,9 +308,12 @@ impl ShellVm {
             osr_cache: FxHashMap::default(),
             loop_hotness: FxHashMap::default(),
             proc_sub_scopes: Vec::new(),
+            temp_file_scopes: Vec::new(),
             detached_proc_subs: Vec::new(),
             pipe_multio_in: false,
             pipe_multio_out: false,
+            tail_exit_eligible: false,
+            in_tail_exec: false,
             sym_underscore: None,
             sym_cache: [None; 3],
             last_line_scan: None,
@@ -473,30 +483,6 @@ impl ShellVm {
         self.start_instant.elapsed().as_secs()
     }
 
-    pub(crate) fn push_proc_sub_scope(&mut self) {
-        self.proc_sub_scopes.push(Vec::new());
-    }
-
-    pub(crate) fn record_proc_sub(&mut self, fd: Fd, pid: Pid) {
-        match self.proc_sub_scopes.last_mut() {
-            Some(top) => top.push((fd, pid)),
-            None => self.proc_sub_scopes.push(vec![(fd, pid)]),
-        }
-    }
-
-    pub(crate) fn pop_proc_sub_scope(&mut self) -> Vec<(Fd, Pid)> {
-        self.proc_sub_scopes.pop().unwrap_or_default()
-    }
-
-    pub(crate) fn cleanup_proc_subs<W: OsWorld>(world: &mut W, items: Vec<(Fd, Pid)>) {
-        for &(fd, _) in &items {
-            let _ = world.close_fd(fd);
-        }
-        for (_, pid) in items {
-            let _ = crate::vm::pipeline::wait_for_exit_status(world, pid);
-        }
-    }
-
     /// Produces the next pseudo-random integer in `0..32768` (`$RANDOM`).
     #[inline]
     pub fn next_random(&mut self) -> u16 {
@@ -593,6 +579,7 @@ impl ShellVm {
         }
         let mut frames = std::mem::take(&mut self.reusable_frames);
         frames.clear();
+        self.push_proc_sub_scope();
         let res = (|| -> Result<ExitStatus, VmError> {
             let pushed_base_eval_ctx = state.eval_context.is_empty();
             if pushed_base_eval_ctx {
@@ -694,8 +681,13 @@ impl ShellVm {
                 }
                 let pre_depth = frames.len();
                 frames.last_mut().expect("active frame").pc = cur_pc + 1;
+                self.in_tail_exec =
+                    self.tail_exit_eligible && unwind::is_tail_exit_op(op, &frames, state);
+                let op_res =
+                    self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
+                self.in_tail_exec = false;
 
-                match self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host) {
+                match op_res {
                     Ok(ControlFlow::Normal) => {
                         if frames.len() == pre_depth
                             && traps::has_debug_trap(state)
@@ -739,6 +731,8 @@ impl ShellVm {
                 }
             }
         })();
+        let chunk_psubs = self.pop_proc_sub_scope();
+        Self::cleanup_proc_subs(world, chunk_psubs);
         frames.clear();
         if self.reusable_frames.capacity() < frames.capacity() {
             self.reusable_frames = frames;

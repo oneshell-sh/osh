@@ -118,6 +118,7 @@ pub(crate) enum SimpleOutcome {
         entry: Arc<osh_state::FunctionEntry>,
         args: Vec<SmallBytes>,
         saved_redirs: SavedFdFrame,
+        temp_files: Vec<NulFreeBytes>,
         has_temp_env: bool,
     },
 }
@@ -131,24 +132,27 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<SimpleOutcome, VmError> {
     ctx.vm.push_proc_sub_scope();
     let res = exec_simple_cmd_inner(ctx, unit, stmt_id);
-    let psubs = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
     match res {
         Ok(SimpleOutcome::PushFunctionCall {
             entry,
             args,
             mut saved_redirs,
+            mut temp_files,
             has_temp_env,
         }) => {
             saved_redirs.extend_proc_subs(psubs);
+            temp_files.extend(temps);
             Ok(SimpleOutcome::PushFunctionCall {
                 entry,
                 args,
                 saved_redirs,
+                temp_files,
                 has_temp_env,
             })
         }
         other => {
-            crate::vm::ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            crate::vm::ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
             other
         }
     }
@@ -213,7 +217,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.pipe_multio_out = stage_pipe_out;
         let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
             Ok(s) => s,
-            Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+            Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+                return Err(err);
+            }
             Err(err) => {
                 let _ = write_redir_error(ctx.state, ctx.world, &err);
                 ctx.state.last_status = ExitStatus::FAILURE;
@@ -300,7 +306,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.vm.pipe_multio_out = stage_pipe_out;
     let saved_redirs = match apply_redirs(ctx, unit, &cmd.redirs) {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => return Err(err),
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            return Err(err);
+        }
         Err(err) => {
             let _ = write_redir_error(ctx.state, ctx.world, &err);
             ctx.state.last_status = ExitStatus::FAILURE;
@@ -332,6 +340,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             entry,
             args: argv,
             saved_redirs,
+            temp_files: Vec::new(),
             has_temp_env,
         });
     }
@@ -360,11 +369,6 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         let run_res = match assign_res {
             Ok(AssignOutcome::Ok) => {
                 let cmd_name = argv[0].as_bytes();
-                let eval_tag = (cmd_name == b"eval").then_some("eval");
-                if let Some(tag) = eval_tag {
-                    ctx.state.eval_context.push(SmallBytes::from(tag));
-                }
-                let saved_lineno = (cmd_name == b"eval").then_some(ctx.state.current_lineno);
                 let saved_emulate_sticky = (cmd_name == b"emulate")
                     .then(|| parse_emulate_c_sticky(&argv[1..], ctx.state))
                     .flatten()
@@ -429,12 +433,6 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 if let Some(prev_sticky) = saved_emulate_sticky {
                     ctx.state.active_sticky = prev_sticky;
-                }
-                if let Some(ln) = saved_lineno {
-                    ctx.state.current_lineno = ln;
-                }
-                if eval_tag.is_some() {
-                    ctx.state.eval_context.pop();
                 }
                 res
             }
@@ -636,7 +634,16 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ExitStatus::NOT_FOUND);
     };
 
-    let first_arg = login_dash.then(|| SmallBytes::from([b"-", cmd].concat()));
+    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let base_envp = ctx
+        .state
+        .scopes
+        .export_env_pairs_cached(&ctx.state.interner);
+    let (argv0_env, custom_envp) =
+        crate::vm::unwind::prepare_child_env_and_argv0(ctx.state, &base_envp, ctx.vm.in_tail_exec);
+    let envp: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
+    let first_arg =
+        argv0_env.or_else(|| login_dash.then(|| SmallBytes::from([b"-", cmd].concat())));
     let c_argv = std::iter::once(first_arg.as_ref().unwrap_or(&argv[0]))
         .chain(argv[1..].iter())
         .map(|arg| {
@@ -646,12 +653,6 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .map_err(|_| VmError::Runtime("argument contains NUL".to_owned()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-
-    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
-    let envp = ctx
-        .state
-        .scopes
-        .export_env_pairs_cached(&ctx.state.interner);
     let spec = build_external_spawn_spec(
         ctx.state,
         program,
@@ -661,7 +662,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         fg.as_ref().map(FgJobControl::next_spawn_pgid),
     );
 
-    match ctx.world.spawn_external_with_envp(&spec, &envp) {
+    match ctx.world.spawn_external_with_envp(&spec, envp) {
         Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),
         Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
             if is_exec_file(ctx.world, &spec.program)
@@ -670,7 +671,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                     &spec,
                     fg.as_ref().map(FgJobControl::next_spawn_pgid),
                 )
-                && let Ok(pid) = ctx.world.spawn_external_with_envp(&new_spec, &envp)
+                && let Ok(pid) = ctx.world.spawn_external_with_envp(&new_spec, envp)
             {
                 return finish_spawned_child(ctx, &mut fg, pid, argv);
             }

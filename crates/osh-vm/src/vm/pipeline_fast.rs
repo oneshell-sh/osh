@@ -108,6 +108,9 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
+    if envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0=")) {
+        return None;
+    }
     let mut children = Vec::with_capacity(stages.len());
     for (stage_idx, stage) in stages {
         let pgid = fg.as_deref().map(FgJobControl::next_spawn_pgid);
@@ -397,16 +400,7 @@ fn run_inproc_stage0<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.host,
     );
     let _ = saved.restore(ctx.world);
-    match run_res {
-        Ok(st) => Ok(st),
-        Err(
-            VmError::Exit(st)
-            | VmError::Control(
-                crate::error::ControlFlow::Exit(st) | crate::error::ControlFlow::Return(st),
-            ),
-        ) => Ok(st),
-        Err(err) => Err(err),
-    }
+    crate::vm::pipeline::unwrap_isolated_status(run_res)
 }
 
 fn expand_pure_simple_stage<'a, W: OsWorld, B: BuiltinDispatcher<W>>(

@@ -10,9 +10,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{write_all_fd, write_builtin_stderr};
-use crate::zmodload_catalog::{
-    canonicalize_module_name, catalog_features, feature_kind_error_label, lookup_module,
-};
+use crate::zmodload_catalog::{catalog_features, feature_kind_error_label, lookup_module};
 use crate::zmodload_features::{
     apply_feature_disable, apply_feature_enable, current_enabled_features,
     handle_feature_autoloads, handle_feature_ops,
@@ -127,8 +125,7 @@ fn selected_legacy_kind(opts: &ZmodloadOpts) -> Option<ModuleFeatureKind> {
 }
 
 pub(crate) fn resolve_module_name(state: &ShellState, raw: &[u8]) -> SmallBytes {
-    let resolved = state.modules.features.resolve_alias(raw);
-    canonicalize_module_name(resolved)
+    SmallBytes::from_slice(state.modules.features.resolve_alias(raw))
 }
 
 pub(crate) fn is_module_loaded(state: &ShellState, canon: &[u8]) -> bool {
@@ -466,6 +463,59 @@ fn handle_list_loaded<W: OsWorld>(
     Ok(ExitStatus::SUCCESS)
 }
 
+pub(crate) fn load_single_module<W: OsWorld>(
+    canon: SmallBytes,
+    entry: &crate::zmodload_catalog::ModuleCatalogEntry,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut status = ExitStatus::SUCCESS;
+    let was_loaded = state.modules.is_loaded(canon.as_bytes());
+    let mut enabled = if was_loaded {
+        current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    state.modules.load(canon.clone());
+
+    if let Some(all_feats) = catalog_features(entry) {
+        let disabled_autoloads: Vec<ModuleFeature> = state
+            .modules
+            .features
+            .autoload_features(canon.as_bytes())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|(f, en)| (!*en).then_some(f.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for feat in all_feats {
+            if disabled_autoloads.contains(&feat) {
+                apply_feature_disable(&feat, state);
+                continue;
+            }
+            if !enabled.contains(&feat) {
+                match apply_feature_enable(canon.as_bytes(), &feat, state, world)? {
+                    Ok(()) => enabled.push(feat),
+                    Err(code) => status = code,
+                }
+            }
+        }
+        state.modules.features.set_enabled_features(canon, enabled);
+    }
+    Ok(status)
+}
+
+/// `example` builtin provided by the `zsh/example` module.
+pub(crate) fn builtin_example<W: OsWorld>(
+    _args: &[SmallBytes],
+    _state: &mut ShellState,
+    _world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    Ok(ExitStatus::SUCCESS)
+}
+
 fn handle_load<W: OsWorld>(
     opts: &ZmodloadOpts,
     rest: &[SmallBytes],
@@ -495,25 +545,9 @@ fn handle_load<W: OsWorld>(
             state.modules.autoload(canon);
             continue;
         }
-
-        let was_loaded = state.modules.is_loaded(canon.as_bytes());
-        let mut enabled = if was_loaded {
-            current_enabled_features(state, canon.as_bytes()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        state.modules.load(canon.clone());
-
-        if let Some(all_feats) = catalog_features(entry) {
-            for feat in all_feats {
-                if !enabled.contains(&feat) {
-                    match apply_feature_enable(canon.as_bytes(), &feat, state, world)? {
-                        Ok(()) => enabled.push(feat),
-                        Err(code) => status = code,
-                    }
-                }
-            }
-            state.modules.features.set_enabled_features(canon, enabled);
+        let code = load_single_module(canon, entry, state, world)?;
+        if !code.is_success() {
+            status = code;
         }
     }
     Ok(status)

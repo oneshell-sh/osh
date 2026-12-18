@@ -124,6 +124,7 @@ fn describe_command_v<W: OsWorld>(
         }
     } else if is_builtin_for_dialect(name, state.policy.dialect)
         && state.modules.is_builtin_enabled(name)
+        && crate::zmodload_features::is_catalog_builtin_enabled(state, name)
         && !state.disabled_builtins.contains(name)
     {
         if verbose {
@@ -158,8 +159,14 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     let Some(name) = args.first() else {
         return Ok(ExitStatus::SUCCESS);
     };
+    if crate::zmodload_features::try_autoload_builtin(name.as_bytes(), state, world)?
+        == crate::zmodload_features::BuiltinAutoloadOutcome::Failed
+    {
+        return Ok(ExitStatus::FAILURE);
+    }
     if !is_builtin_for_dialect(name.as_bytes(), state.policy.dialect)
         || !state.modules.is_builtin_enabled(name.as_bytes())
+        || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
         write_builtin_stderr(
@@ -489,6 +496,7 @@ fn run_whence<W: OsWorld>(
 
             if is_builtin_for_dialect(raw, state.policy.dialect)
                 && state.modules.is_builtin_enabled(raw)
+                && crate::zmodload_features::is_catalog_builtin_enabled(state, raw)
                 && !state.disabled_builtins.contains(raw)
             {
                 found = true;

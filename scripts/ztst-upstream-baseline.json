@@ -1,0 +1,117 @@
+{
+  "zsh_tag": "zsh-5.9.2",
+  "zsh_commit": "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb",
+  "min_total_files": 65,
+  "required_pass": [
+    "A01grammar.ztst",
+    "A02alias.ztst",
+    "A03quoting.ztst",
+    "A04redirect.ztst",
+    "A06assign.ztst",
+    "A07control.ztst",
+    "A09zwc.ztst",
+    "B01cd.ztst",
+    "B02typeset.ztst",
+    "B03print.ztst",
+    "B04read.ztst",
+    "B05eval.ztst",
+    "B06fc.ztst",
+    "B07emulate.ztst",
+    "B08shift.ztst",
+    "B09hash.ztst",
+    "B10getopts.ztst",
+    "B11kill.ztst",
+    "B12limit.ztst",
+    "B13whence.ztst",
+    "C01arith.ztst",
+    "C02cond.ztst",
+    "C03traps.ztst",
+    "C04funcdef.ztst",
+    "C05debug.ztst",
+    "D01prompt.ztst",
+    "D02glob.ztst",
+    "D05array.ztst",
+    "D07multibyte.ztst",
+    "D08cmdsubst.ztst",
+    "D09brace.ztst",
+    "E01options.ztst",
+    "E02xtrace.ztst",
+    "V01zmodload.ztst",
+    "V02zregexparse.ztst",
+    "V03mathfunc.ztst",
+    "V04features.ztst",
+    "V05styles.ztst",
+    "V06parameter.ztst",
+    "V07pcre.ztst",
+    "V08zpty.ztst",
+    "V09datetime.ztst",
+    "V10private.ztst",
+    "V12zparseopts.ztst",
+    "V13zformat.ztst",
+    "V14system.ztst",
+    "Z01is-at-least.ztst",
+    "Z02zmathfunc.ztst",
+    "Z03run-help.ztst"
+  ],
+  "xpass_only": {
+    "D03procsubst.ztst": {
+      "max_xpass": 1,
+      "reason": "osh passes upstream 0f XFail: external command with =(...) on LHS of pipeline cleans up its tempfiles"
+    },
+    "D04parameter.ztst": {
+      "max_xpass": 1,
+      "reason": "osh passes upstream Df XFail: users/28784 substituting single-quoted backslash"
+    },
+    "D06subscript.ztst": {
+      "max_xpass": 1,
+      "reason": "osh passes upstream 0f XFail: math evaluation of commas in array subscripts"
+    },
+    "E03posix.ztst": {
+      "max_xpass": 4,
+      "reason": "osh passes upstream 0f/-f POSIX XFails (echo '-', IFS math, EUID, PPID)"
+    }
+  },
+  "allowed_skip": {
+    "P01privileged.ztst": "Requires root privileges (skipped identically under /usr/bin/zsh)",
+    "V11db_gdbm.ztst": "Requires optional zsh/db/gdbm module (skipped identically under /usr/bin/zsh)",
+    "X04zlehighlight.ztst": "Requires 256-color termcap/zle highlight module"
+  },
+  "known_gaps": {
+    "A05execution.ztst": {
+      "max_failed_cases": 2,
+      "reason": "Upstream TBD POSIX wait unknown-ID status 0 vs 127 and foreground TRAPCHLD timing"
+    },
+    "W01history.ztst": {
+      "max_failed_cases": 7,
+      "reason": "Interactive non-ZLE bang history expansion under zpty"
+    },
+    "W02jobs.ztst": {
+      "max_failed_cases": 11,
+      "reason": "Interactive zpty job control notifications"
+    },
+    "W03jobparameters.ztst": {
+      "max_failed_cases": 3,
+      "reason": "Interactive zpty $jobstates / $jobtexts notifications"
+    },
+    "X02zlevi.ztst": {
+      "max_failed_cases": 1,
+      "reason": "Requires ZLE comptestinit %prep harness"
+    },
+    "X03zlebindkey.ztst": {
+      "max_failed_cases": 1,
+      "reason": "Requires ZLE comptestinit %prep harness"
+    },
+    "Y01completion.ztst": {
+      "max_failed_cases": 1,
+      "reason": "Requires zsh/complete comptestinit %prep harness"
+    },
+    "Y02compmatch.ztst": {
+      "max_failed_cases": 1,
+      "reason": "Requires zsh/complete comptestinit %prep harness"
+    },
+    "Y03arguments.ztst": {
+      "max_failed_cases": 1,
+      "reason": "Requires zsh/complete comptestinit %prep harness"
+    }
+  }
+}

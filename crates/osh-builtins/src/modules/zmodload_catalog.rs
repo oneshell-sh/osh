@@ -1,6 +1,5 @@
 //! Static `.rodata` catalog of standard Zsh 5.9 modules and their exposed features.
 
-use osh_core::SmallBytes;
 use osh_state::zsh_ext::{ModuleFeature, ModuleFeatureKind};
 
 /// Static module descriptor matching Zsh 5.9's feature declarations.
@@ -71,7 +70,7 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/curses", Some(&[]), false),
     ("zsh/datetime", Some(&["b:strftime", "p:EPOCHSECONDS", "p:EPOCHREALTIME", "p:epochtime"]), false),
     ("zsh/deltochar", Some(&[]), false),
-    ("zsh/example", Some(&["b:example", "c:ex", "C:ex", "p:exint", "p:exstr", "p:exarr", "f:sum"]), false),
+    ("zsh/example", Some(&["b:example", "c:len", "C:ex", "p:exint", "p:exstr", "p:exarr", "f:sum", "f:length"]), false),
     ("zsh/files", Some(FILES_FEATURES), false),
     ("zsh/langinfo", Some(&["p:langinfo"]), false),
     ("zsh/main", None, false),
@@ -149,15 +148,5 @@ pub(crate) const fn feature_kind_error_label(kind: ModuleFeatureKind) -> &'stati
         ModuleFeatureKind::Condition | ModuleFeatureKind::InfixCond => "condition",
         ModuleFeatureKind::Param => "parameter",
         ModuleFeatureKind::MathFunc => "math function",
-    }
-}
-
-/// Canonicalizes a bare module name (without `/`) by prefixing `zsh/`.
-#[must_use]
-pub(crate) fn canonicalize_module_name(raw: &[u8]) -> SmallBytes {
-    if raw.contains(&b'/') {
-        SmallBytes::from_slice(raw)
-    } else {
-        SmallBytes::from([b"zsh/", raw].concat())
     }
 }

@@ -26,6 +26,8 @@ pub enum VmError {
     SyntaxError(String),
     /// Explicit shell termination (`exit [status]`).
     Exit(ExitStatus),
+    /// Already-reported fatal runtime abort (unwinds scripts/functions, caught by `eval`).
+    Aborted(ExitStatus),
     /// Structured non-local control flow (`break`, `continue`, `return`, `exit`) raised by builtins.
     Control(ControlFlow),
 }
@@ -61,6 +63,7 @@ impl fmt::Display for VmError {
             Self::MaxCallDepth => f.write_str("maximum nested function level reached"),
             Self::SyntaxError(msg) => write!(f, "syntax error: {msg}"),
             Self::Exit(status) => write!(f, "shell exited with status {}", status.code()),
+            Self::Aborted(status) => write!(f, "command aborted with status {}", status.code()),
             Self::Control(flow) => write!(f, "control flow transfer: {flow:?}"),
         }
     }
@@ -76,6 +79,7 @@ impl Error for VmError {
             | Self::MaxCallDepth
             | Self::SyntaxError(_)
             | Self::Exit(_)
+            | Self::Aborted(_)
             | Self::Control(_) => None,
         }
     }

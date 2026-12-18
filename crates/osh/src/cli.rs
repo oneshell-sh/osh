@@ -25,6 +25,7 @@ pub enum RunMode {
 pub struct CliConfig {
     pub mode: RunMode,
     pub dialect: DialectId,
+    pub dialect_explicit: bool,
     pub emulate: Option<&'static str>,
     pub no_rcs: bool,
     pub interactive: bool,
@@ -100,8 +101,15 @@ where
         .unwrap_or_else(|| SmallBytes::from("osh"));
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
     let mut dialect = dialect_from_argv0(raw_arg0.as_bytes());
+    let mut dialect_explicit = false;
     let mut emulate: Option<&'static str> = None;
-    let mut sh_letters = dialect == DialectId::Posix;
+    let base_name = raw_arg0
+        .as_bytes()
+        .rsplit(|&b| b == b'/')
+        .next()
+        .unwrap_or(raw_arg0.as_bytes());
+    let mut sh_letters =
+        dialect == DialectId::Posix || base_name.strip_prefix(b"-").unwrap_or(base_name) == b"ksh";
     let err_code = if dialect == DialectId::Zsh { 1 } else { 2 };
     let mut no_rcs = false;
     let mut interactive = false;
@@ -123,6 +131,7 @@ where
             return Ok(CliConfig {
                 mode: RunMode::Version,
                 dialect,
+                dialect_explicit,
                 emulate,
                 no_rcs: true,
                 interactive: false,
@@ -140,6 +149,7 @@ where
             return Ok(CliConfig {
                 mode: RunMode::Help,
                 dialect,
+                dialect_explicit,
                 emulate,
                 no_rcs: true,
                 interactive: false,
@@ -197,12 +207,14 @@ where
                 });
             };
             dialect = parse_dialect(val.as_bytes(), err_code)?;
+            dialect_explicit = true;
             sh_letters = dialect == DialectId::Posix;
             idx += 1;
             continue;
         }
         if let Some(rest) = bytes.strip_prefix(b"--dialect=") {
             dialect = parse_dialect(rest, err_code)?;
+            dialect_explicit = true;
             sh_letters = dialect == DialectId::Posix;
             idx += 1;
             continue;
@@ -296,6 +308,7 @@ where
         return Ok(CliConfig {
             mode: RunMode::Command(cmd),
             dialect,
+            dialect_explicit,
             emulate,
             no_rcs,
             interactive,
@@ -314,6 +327,7 @@ where
         return Ok(CliConfig {
             mode: RunMode::Script(script.clone()),
             dialect,
+            dialect_explicit,
             emulate,
             no_rcs,
             interactive,
@@ -331,6 +345,7 @@ where
     Ok(CliConfig {
         mode: RunMode::Stdin,
         dialect,
+        dialect_explicit,
         emulate,
         no_rcs,
         interactive,

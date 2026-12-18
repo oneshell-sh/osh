@@ -2,7 +2,7 @@
 
 mod helpers;
 
-use helpers::{check_var_set, pcre_cond_enabled};
+use helpers::{check_var_set, example_infix_ex_enabled, pcre_cond_enabled};
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
@@ -142,6 +142,7 @@ fn cond_is_pure_rec(unit: &HirUnit, id: CondId, depth: u8) -> bool {
                     | b"-S"
                     | b"-O"
                     | b"-G"
+                    | b"-N"
                     | b"-t"
             ) && pure_w(*arg)
         }
@@ -369,6 +370,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"-S" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o140_000),
         b"-O" => stat_path(ctx.world, raw, true).is_some_and(|m| m.uid == ctx.world.euid()),
         b"-G" => stat_path(ctx.world, raw, true).is_some_and(|m| m.gid == ctx.world.egid()),
+        b"-N" => stat_path(ctx.world, raw, true).is_some_and(|m| m.mtime_sec >= m.atime_sec),
         b"-t" => {
             let Ok(fd_num) = std::str::from_utf8(raw)
                 .ok()
@@ -392,7 +394,9 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
             crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            return Err(VmError::Exit(osh_core::ExitStatus(2)));
+            return Err(VmError::Control(crate::error::ControlFlow::Return(
+                osh_core::ExitStatus(2),
+            )));
         }
     };
     Ok(if matched {
@@ -568,7 +572,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(to_outcome(match (m1, m2) {
                 (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) > (b.mtime_sec, b.mtime_nsec),
-                (Some(_), None) => true,
+                (Some(_), None) => ctx.state.policy.dialect != osh_core::DialectId::Zsh,
                 _ => false,
             }))
         }
@@ -578,9 +582,27 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
             Ok(to_outcome(match (m1, m2) {
                 (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) < (b.mtime_sec, b.mtime_nsec),
-                (None, Some(_)) => true,
+                (None, Some(_)) => ctx.state.policy.dialect != osh_core::DialectId::Zsh,
                 _ => false,
             }))
+        }
+        b"-ex" => {
+            if !example_infix_ex_enabled(ctx)? {
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    None,
+                    b"unknown condition: -ex",
+                );
+                return Err(VmError::Control(crate::error::ControlFlow::Return(
+                    osh_core::ExitStatus(2),
+                )));
+            }
+            let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            let mut combined = Vec::with_capacity(lhs.len() + rhs.len());
+            combined.extend_from_slice(lhs.as_bytes());
+            combined.extend_from_slice(rhs.as_bytes());
+            Ok(to_outcome(combined == b"example"))
         }
         b"-pcre-match" => {
             if !pcre_cond_enabled(ctx)? {
@@ -590,7 +612,9 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     None,
                     b"unknown condition: -pcre-match",
                 );
-                return Err(VmError::Exit(osh_core::ExitStatus(2)));
+                return Err(VmError::Control(crate::error::ControlFlow::Return(
+                    osh_core::ExitStatus(2),
+                )));
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
             let prev = ctx.state.hot_opts;
@@ -611,7 +635,9 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
             crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            Err(VmError::Exit(osh_core::ExitStatus(2)))
+            Err(VmError::Control(crate::error::ControlFlow::Return(
+                osh_core::ExitStatus(2),
+            )))
         }
     }
 }

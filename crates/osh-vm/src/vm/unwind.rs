@@ -30,6 +30,9 @@ fn peek_last_err_aborted() -> bool {
 }
 
 pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> Vec<u8> {
+    if matches!(err, VmError::Aborted(_)) {
+        return Vec::new();
+    }
     let mut out = crate::vm::xtrace::vm_zsh_diag_prefix(state, None);
     let text = match err {
         VmError::State(se) => se.format_with_interner(&state.interner),
@@ -50,9 +53,12 @@ pub(super) fn unwind_frames<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
-    let mut is_runtime_err = pending_err
-        .as_ref()
-        .is_some_and(|e| !matches!(e, VmError::Exit(_) | VmError::Control(_)));
+    let mut is_runtime_err = pending_err.as_ref().is_some_and(|e| {
+        !matches!(
+            e,
+            VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+        )
+    });
     let mut ran_err_zerr = false;
     if matches!(flow, ControlFlow::Break(_) | ControlFlow::Continue(_))
         && !frames.iter().any(|f| !f.loop_stack.is_empty())
@@ -83,11 +89,14 @@ pub(super) fn unwind_frames<W: OsWorld>(
         if let Some((always_idx, always_pc, after_pc)) = find_enclosing_always(&frame.chunk, cur_pc)
         {
             if let Some(ref err) = pending_err
-                && !matches!(err, VmError::Exit(_) | VmError::Control(_))
+                && !matches!(
+                    err,
+                    VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+                )
             {
                 let msg = format_vm_err(state, err);
                 let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
-                pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
+                pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
                 set_last_err_aborted(true);
             }
             unwind_inner_entries_before(frame, cur_pc, Some(always_idx), state, world)?;
@@ -211,7 +220,7 @@ pub(super) fn unwind_frames<W: OsWorld>(
                         if frames.is_empty() {
                             return Err(pending_err
                                 .take()
-                                .unwrap_or(VmError::Exit(ExitStatus::FAILURE)));
+                                .unwrap_or(VmError::Aborted(ExitStatus::FAILURE)));
                         }
                         continue;
                     }
@@ -285,11 +294,14 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     && has_zerr_trap(state);
                 if (has_active_redir || will_run_zerr)
                     && let Some(ref err) = pending_err
-                    && !matches!(err, VmError::Exit(_) | VmError::Control(_))
+                    && !matches!(
+                        err,
+                        VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+                    )
                 {
                     let msg = format_vm_err(state, err);
                     let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
-                    pending_err = Some(VmError::Exit(ExitStatus::FAILURE));
+                    pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
                     set_last_err_aborted(true);
                 }
                 let finished = frames.pop().expect("active frame");
@@ -350,7 +362,14 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
         {
             first_err = Some(err);
         }
+        if let Some(temps) = frame.redir_temp_files.pop() {
+            cleanup_temp_files(temps);
+        }
     }
+    while let Some(temps) = frame.redir_temp_files.pop() {
+        cleanup_temp_files(temps);
+    }
+    cleanup_temp_files(frame.caller_temp_files);
     while frame.lexical_scopes > 0 {
         frame.lexical_scopes -= 1;
         let _ = state.scopes.pop_frame();
@@ -502,6 +521,9 @@ fn unwind_inner_entries_before<W: OsWorld>(
                 if let Some(saved) = frame.saved_redirs.pop() {
                     saved.restore(world)?;
                 }
+                if let Some(temps) = frame.redir_temp_files.pop() {
+                    cleanup_temp_files(temps);
+                }
             }
             UnwindKind::PopScope => {
                 if frame.lexical_scopes > 0 {
@@ -534,6 +556,9 @@ fn unwind_frame_to_depths<W: OsWorld>(
         if let Some(saved) = frame.saved_redirs.pop() {
             saved.restore(world)?;
         }
+        if let Some(temps) = frame.redir_temp_files.pop() {
+            cleanup_temp_files(temps);
+        }
     }
     while frame.lexical_scopes > lexical_depth {
         frame.lexical_scopes -= 1;
@@ -541,4 +566,104 @@ fn unwind_frame_to_depths<W: OsWorld>(
     }
     frame.case_stack.truncate(case_depth);
     Ok(())
+}
+
+pub(crate) fn cleanup_temp_files(temps: Vec<osh_core::NulFreeBytes>) {
+    for path in temps {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let _ = std::fs::remove_file(std::ffi::OsStr::from_bytes(path.as_bytes()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(String::from_utf8_lossy(path.as_bytes()).as_ref());
+        }
+    }
+}
+
+pub(super) fn is_tail_exit_op(
+    op: crate::bytecode::Op,
+    frames: &[CallFrame],
+    state: &ShellState,
+) -> bool {
+    use crate::bytecode::Op;
+    if !matches!(op, Op::ExecSimple(_) | Op::ExecSubshell(_))
+        || frames.len() != 1
+        || state.interactive
+        || !state.traps.is_empty()
+        || !state.active_trap_fns.is_empty()
+        || state.func_exit_trap.is_some()
+        || !state.hooks.zshexit.is_empty()
+        || state.eval_context.len() > 1
+        || state
+            .eval_context
+            .first()
+            .is_some_and(|t| !matches!(t.as_bytes(), b"cmdarg" | b"toplevel"))
+        || state
+            .interner
+            .lookup(b"zshexit")
+            .is_some_and(|s| state.functions.contains(s))
+    {
+        return false;
+    }
+    let f = &frames[0];
+    !f.is_function
+        && f.always_stack.is_empty()
+        && f.loop_stack.is_empty()
+        && f.lexical_scopes == 0
+        && f.chunk.ops[f.pc..].iter().all(|o| {
+            matches!(
+                o,
+                Op::Nop | Op::RecordSinglePipeStatus | Op::ReturnFrame | Op::SuppressErrLeave
+            )
+        })
+}
+
+/// Extracts and strips `ARGV0=` and optionally decrements `SHLVL=` for spawned external children.
+/// Returns `(argv0_override, optional_modified_envp)` without allocating on the common path.
+pub(crate) fn prepare_child_env_and_argv0(
+    state: &ShellState,
+    envp: &[osh_core::NulFreeBytes],
+    decrement_shlvl: bool,
+) -> (
+    Option<osh_core::SmallBytes>,
+    Option<Vec<osh_core::NulFreeBytes>>,
+) {
+    let has_argv0 = state.interner.lookup(b"ARGV0").is_some()
+        && envp.iter().any(|e| e.as_bytes().starts_with(b"ARGV0="));
+    if !has_argv0 && !decrement_shlvl {
+        return (None, None);
+    }
+    let mut owned = envp.to_vec();
+    let argv0 = adjust_owned_child_env(&mut owned, decrement_shlvl);
+    (argv0, Some(owned))
+}
+
+/// Strips `ARGV0=` (returning its value) and optionally decrements `SHLVL=` in-place on `envp`.
+pub(crate) fn adjust_owned_child_env(
+    envp: &mut Vec<osh_core::NulFreeBytes>,
+    decrement_shlvl: bool,
+) -> Option<osh_core::SmallBytes> {
+    let mut argv0 = None;
+    let mut i = 0usize;
+    while i < envp.len() {
+        let b = envp[i].as_bytes();
+        if let Some(val) = b.strip_prefix(b"ARGV0=") {
+            argv0 = Some(osh_core::SmallBytes::from_slice(val));
+            envp.remove(i);
+            continue;
+        }
+        if decrement_shlvl
+            && let Some(val) = b.strip_prefix(b"SHLVL=")
+            && let Ok(s) = std::str::from_utf8(val)
+            && let Ok(n) = s.trim().parse::<i64>()
+            && let Ok(updated) =
+                osh_core::NulFreeBytes::new(format!("SHLVL={}", n.saturating_sub(1)))
+        {
+            envp[i] = updated;
+        }
+        i += 1;
+    }
+    argv0
 }

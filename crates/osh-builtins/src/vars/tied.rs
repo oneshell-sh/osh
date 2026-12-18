@@ -47,8 +47,22 @@ pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
         .is_some_and(|slot| slot.flags.contains(VarFlags::HIDE_SPECIAL))
 }
 
+/// Returns `true` when the shell is running in top-level POSIX/`sh` startup emulation
+/// (`--dialect posix` or `--emulate sh` before entering a function with `emulate -L sh`),
+/// where Zsh does not tie special scalar parameters like `PATH` to lowercase array peers.
+pub(super) fn is_posix_sh_startup_emulation(state: &ShellState) -> bool {
+    state.policy.dialect == osh_core::DialectId::Posix
+        || (state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            && state.policy.word_split_default
+            && !state.policy.local_options
+            && !is_in_function(state))
+}
+
 /// Lazily initializes a special tied parameter pair in global scope if not hidden.
 pub(super) fn ensure_special_tied_initialized(state: &mut ShellState, name: &[u8]) -> bool {
+    if is_posix_sh_startup_emulation(state) {
+        return false;
+    }
     let Some((peer_name, is_scalar)) = special_tied_peer(name) else {
         return false;
     };

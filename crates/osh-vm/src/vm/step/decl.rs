@@ -94,15 +94,15 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
-    let psubs = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
     let mut saved_redirs = match redir_res {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
-            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
             return Err(err);
         }
         Err(err) => {
-            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
             crate::vm::xtrace::write_diag_stderr(
                 ctx.state,
                 ctx.world,
@@ -120,6 +120,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(plan) => run_decl_phase2(ctx, unit, cmd, &plan.header_words, plan.operands),
     };
     let restore_res = saved_redirs.restore(ctx.world);
+    crate::vm::unwind::cleanup_temp_files(temps);
     match run_res {
         Ok(agg_status) => {
             restore_res?;

@@ -159,6 +159,65 @@ fn run_unset<W: OsWorld>(
             continue;
         }
 
+        if state.modules.is_loaded(b"zsh/parameter") && state.modules.is_param_feature_enabled(raw)
+        {
+            if matches!(
+                raw,
+                b"builtins"
+                    | b"reswords"
+                    | b"dis_reswords"
+                    | b"patchars"
+                    | b"dis_patchars"
+                    | b"funcstack"
+                    | b"functrace"
+                    | b"funcfiletrace"
+                    | b"funcsourcetrace"
+                    | b"parameters"
+                    | b"modules"
+                    | b"history"
+                    | b"historywords"
+                    | b"jobtexts"
+                    | b"jobdirs"
+                    | b"jobstates"
+                    | b"userdirs"
+            ) {
+                write_shell_stderr(
+                    state,
+                    world,
+                    &format!("read-only variable: {}", String::from_utf8_lossy(raw)),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+            if matches!(
+                raw,
+                b"options"
+                    | b"aliases"
+                    | b"galiases"
+                    | b"saliases"
+                    | b"dis_aliases"
+                    | b"dis_galiases"
+                    | b"dis_saliases"
+                    | b"functions"
+                    | b"dis_functions"
+                    | b"functions_source"
+                    | b"commands"
+                    | b"nameddirs"
+                    | b"usergroups"
+            ) {
+                let mut cur =
+                    crate::zmodload_features::current_enabled_features(state, b"zsh/parameter")
+                        .unwrap_or_default();
+                cur.retain(|f| {
+                    !(f.kind == osh_state::ModuleFeatureKind::Param && f.name.as_bytes() == raw)
+                });
+                state
+                    .modules
+                    .features
+                    .set_enabled_features(SmallBytes::from("zsh/parameter"), cur);
+            }
+        }
+
         if let Some(sym) = state.interner.lookup(raw) {
             if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
                 report_unset_err(state, world, cmd_name, &err);

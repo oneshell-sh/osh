@@ -58,13 +58,11 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(k) = key else {
         return if name == b"PATH" {
             lookup_scope_scalar(ctx, b"path").is_some()
-        } else if spec.module_gated {
-            ctx.state.modules.is_param_feature_enabled(name)
         } else {
-            true
+            ctx.state.modules.is_param_feature_enabled(name)
         };
     };
-    if spec.module_gated && !ctx.state.modules.is_param_feature_enabled(name) {
+    if !ctx.state.modules.is_param_feature_enabled(name) {
         return false;
     }
 

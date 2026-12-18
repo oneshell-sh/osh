@@ -707,8 +707,10 @@ fn diff_runtime_w10a_cli_zwc_bg_and_readonly_diags() {
         "[[ ! -o zle && -o errexit ]] && echo ok",
     ]);
     assert!(cli.status.success() && cli.stdout == b"ok\n", "cli={cli:?}");
-    let mon = run(&["-fc", "setopt MONITOR"]);
-    assert!(!mon.status.success() && String::from_utf8_lossy(&mon.stderr).contains("monitor"));
+    if std::fs::File::open("/dev/tty").is_err() {
+        let mon = run(&["-fc", "setopt MONITOR"]);
+        assert!(!mon.status.success() && String::from_utf8_lossy(&mon.stderr).contains("monitor"));
+    }
 
     let ro = run(&["-fc", "readonly MY_RO_W10A=1; MY_RO_W10A=2"]);
     let ro_err = String::from_utf8_lossy(&ro.stderr);

@@ -576,7 +576,7 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
 pub(super) fn resolve_arg0<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> SmallBytes {
-    if !ctx.state.arg0.is_empty() {
+    if !ctx.state.arg0.is_empty() || ctx.state.arg0_explicit {
         ctx.state.arg0.clone()
     } else {
         SmallBytes::from("osh")

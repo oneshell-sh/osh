@@ -6,6 +6,7 @@ OSH_BIN="${OSH_BIN:-}"
 ZSH_BIN="${ZSH_BIN:-/usr/bin/zsh}"
 ZTST_CACHE_DIR="${ZTST_CACHE_DIR:-/tmp/zsh-5.9.2-ztst}"
 BASELINE_FILE="${BASELINE_FILE:-$ROOT_DIR/scripts/ztst-baseline.json}"
+UPSTREAM_BASELINE_FILE="${UPSTREAM_BASELINE_FILE:-$ROOT_DIR/scripts/ztst-upstream-baseline.json}"
 ZTST_TAG="zsh-5.9.2"
 ZTST_COMMIT="ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb"
 
@@ -35,7 +36,16 @@ while [[ $# -gt 0 ]]; do
       ;;
     --baseline)
       if [[ $# -lt 2 ]]; then usage; exit 2; fi
-      BASELINE_FILE="$2"
+      if [[ "$UPSTREAM_MODE" -eq 1 ]]; then
+        UPSTREAM_ARGS+=("$1" "$2")
+      else
+        BASELINE_FILE="$2"
+      fi
+      shift 2
+      ;;
+    --upstream-baseline)
+      if [[ $# -lt 2 ]]; then usage; exit 2; fi
+      UPSTREAM_BASELINE_FILE="$2"
       shift 2
       ;;
     --upstream)
@@ -90,6 +100,10 @@ fi
 
 if [[ "$UPSTREAM_MODE" -eq 0 && ! -f "$BASELINE_FILE" ]]; then
   echo "error: coverage baseline file not found at $BASELINE_FILE" >&2
+  exit 2
+fi
+if [[ "$UPSTREAM_MODE" -eq 0 && ! -f "$UPSTREAM_BASELINE_FILE" ]]; then
+  echo "error: upstream ztst baseline file not found at $UPSTREAM_BASELINE_FILE" >&2
   exit 2
 fi
 
@@ -189,3 +203,12 @@ python3 "$ROOT_DIR/scripts/run-ztst.py" \
   --zsh "$ZSH_BIN" \
   --ztst-dir "$ZTST_CACHE_DIR/Test" \
   --baseline "$BASELINE_FILE"
+
+echo "==> Running official upstream Zsh $ZTST_TAG Test/ztst.zsh harness (65 files + pinned baseline)"
+python3 "$ROOT_DIR/scripts/run-upstream-ztst.py" \
+  --ztst-root "$ZTST_CACHE_DIR" \
+  --osh "$OSH_BIN" \
+  --zsh "$ZSH_BIN" \
+  --continue \
+  --show-failures 0 \
+  --baseline "$UPSTREAM_BASELINE_FILE"

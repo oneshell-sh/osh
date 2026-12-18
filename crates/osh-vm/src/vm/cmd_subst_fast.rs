@@ -167,6 +167,12 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
     let envp_slice: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
+    if envp_slice
+        .iter()
+        .any(|e| e.as_bytes().starts_with(b"ARGV0="))
+    {
+        return Ok(None);
+    }
 
     let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
     let mut fd_actions = Vec::with_capacity(parsed_redirs.stderr_actions.len() + 4);
@@ -405,6 +411,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(st) => st,
         Err(
             VmError::Exit(st)
+            | VmError::Aborted(st)
             | VmError::Control(
                 crate::error::ControlFlow::Exit(st) | crate::error::ControlFlow::Return(st),
             ),

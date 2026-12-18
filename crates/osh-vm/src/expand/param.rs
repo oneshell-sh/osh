@@ -8,7 +8,7 @@ pub(crate) mod slice_ops;
 mod trim_ops;
 
 use osh_core::{ArrayBase, ConcatMode, DialectId, SmallBytes, Symbol};
-use osh_hir::{HirUnit, ParamExpand, ParamOp, Subscript, ZshParamFlag};
+use osh_hir::{ArithExpr, HirUnit, ParamExpand, ParamOp, ParamTarget, Subscript, ZshParamFlag};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -39,28 +39,32 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
 ) -> Result<WordFragment, VmError> {
     if let ParamOp::BadSubst(ref msg) = param.op {
-        let text = if msg.is_empty() {
-            "bad substitution".to_owned()
-        } else {
-            String::from_utf8_lossy(msg.as_bytes()).into_owned()
+        return Err(bad_subst_error(msg));
+    }
+    if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+        let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
+        let suf = Segment {
+            bytes: suffix,
+            quoted: in_double_quotes,
+            split_eligible: false,
+            glob_eligible: !in_double_quotes,
         };
-        return Err(VmError::Runtime(text));
+        return Ok(append_ksh_suffix(
+            expand_param(ctx, unit, &base, in_double_quotes)?,
+            suf,
+        ));
     }
     let assign_array_consumed_split = matches!(param.op, ParamOp::AssignDefault { .. })
         && ops::has_raw_flag(&param.zsh_flags, b"A")
         && param.split_override == Some(true);
-    let split_eligible = if assign_array_consumed_split {
-        false
-    } else {
-        match param.split_override {
-            Some(v) => v,
-            None => !in_double_quotes && ctx.state.policy.word_split_default,
-        }
-    };
-    let glob_eligible = match param.glob_override {
-        Some(v) => v && !in_double_quotes,
-        None => !in_double_quotes && ctx.state.policy.glob_on_expansion,
-    };
+    let split_eligible = !assign_array_consumed_split
+        && param
+            .split_override
+            .unwrap_or(!in_double_quotes && ctx.state.policy.word_split_default);
+    let glob_eligible = !in_double_quotes
+        && param
+            .glob_override
+            .unwrap_or(ctx.state.policy.glob_on_expansion);
 
     // Preserve per-part quoting, tilde, glob, and split attributes when a `${var:-word}` or
     // `${var:+word}` fallback word is selected with no post-op flags or modifiers.
@@ -77,12 +81,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(fallback_frag);
     }
 
-    let ParamEvalFull {
-        val: raw_value,
-        mixed_glob_segments,
-        preserve_dquote_arr,
-        force_glob,
-    } = eval_param_value_full(
+    let eval = eval_param_value_full(
         ctx,
         unit,
         param,
@@ -90,10 +89,10 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         glob_eligible,
         split_eligible,
     )?;
-    if let Some(segs) = mixed_glob_segments {
+    if let Some(segs) = eval.mixed_glob_segments {
         return Ok(WordFragment::Single(segs));
     }
-    let eff_glob = glob_eligible || (force_glob && !in_double_quotes);
+    let eff_glob = glob_eligible || (eval.force_glob && !in_double_quotes);
     let make_seg = |bytes: SmallBytes| {
         vec![Segment {
             bytes,
@@ -116,7 +115,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         },
     };
 
-    match raw_value {
+    match eval.val {
         ParamVal::Unset => {
             if in_double_quotes {
                 Ok(WordFragment::Single(make_seg(SmallBytes::empty())))
@@ -136,10 +135,14 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamVal::Array(elems) => {
-            if in_double_quotes && !preserve_dquote_arr && !preserves_array_in_dquotes(unit, param)
+            if in_double_quotes
+                && !eval.preserve_dquote_arr
+                && !preserves_array_in_dquotes(unit, param)
             {
-                let joined = join_with_ifs(ctx, &ParamVal::Array(elems));
-                return Ok(WordFragment::Single(make_seg(joined)));
+                return Ok(WordFragment::Single(make_seg(join_with_ifs(
+                    ctx,
+                    &ParamVal::Array(elems),
+                ))));
             }
             let items: Vec<Vec<Segment>> = if in_double_quotes {
                 elems.into_iter().map(make_seg).collect()
@@ -150,35 +153,35 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .map(make_seg)
                     .collect()
             };
-            match concat_mode {
-                ConcatMode::Splice => Ok(WordFragment::Splice(items)),
-                ConcatMode::Cartesian { empty_annihilates } => Ok(WordFragment::Cartesian {
-                    items,
-                    empty_annihilates,
-                }),
-            }
+            Ok(wrap_concat_items(items, concat_mode))
         }
         ParamVal::Assoc(pairs) => {
             if in_double_quotes && !preserves_array_in_dquotes(unit, param) {
-                let joined = join_with_ifs(ctx, &ParamVal::Assoc(pairs));
-                return Ok(WordFragment::Single(make_seg(joined)));
+                return Ok(WordFragment::Single(make_seg(join_with_ifs(
+                    ctx,
+                    &ParamVal::Assoc(pairs),
+                ))));
             }
-            let items: Vec<Vec<Segment>> = pairs.into_iter().map(|(_, v)| make_seg(v)).collect();
-            match concat_mode {
-                ConcatMode::Splice => Ok(WordFragment::Splice(items)),
-                ConcatMode::Cartesian { empty_annihilates } => Ok(WordFragment::Cartesian {
-                    items,
-                    empty_annihilates,
-                }),
-            }
+            let items = pairs.into_iter().map(|(_, v)| make_seg(v)).collect();
+            Ok(wrap_concat_items(items, concat_mode))
         }
+    }
+}
+
+fn wrap_concat_items(items: Vec<Vec<Segment>>, mode: ConcatMode) -> WordFragment {
+    match mode {
+        ConcatMode::Splice => WordFragment::Splice(items),
+        ConcatMode::Cartesian { empty_annihilates } => WordFragment::Cartesian {
+            items,
+            empty_annihilates,
+        },
     }
 }
 
 pub(super) fn preserves_array_in_dquotes(unit: &HirUnit, param: &ParamExpand) -> bool {
     if matches!(
         param.target,
-        osh_hir::ParamTarget::Special(osh_hir::SpecialParam::AllAt)
+        ParamTarget::Special(osh_hir::SpecialParam::AllAt)
     ) || matches!(param.subscript, Some(Subscript::At))
         || param.split_override == Some(true)
         || param.zsh_flags.iter().any(|f| {
@@ -202,7 +205,7 @@ pub(super) fn preserves_array_in_dquotes(unit: &HirUnit, param: &ParamExpand) ->
         return true;
     }
     if ops::has_raw_flag(&param.zsh_flags, b":slice")
-        && let osh_hir::ParamTarget::Nested(ref inner) = param.target
+        && let ParamTarget::Nested(ref inner) = param.target
     {
         return preserves_array_in_dquotes(unit, inner);
     }
@@ -225,8 +228,7 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<ParamVal, VmError> {
-    let eval = eval_param_value_full(ctx, unit, param, in_double_quotes, false, false)?;
-    Ok(eval.val)
+    eval_param_value_full(ctx, unit, param, in_double_quotes, false, false).map(|e| e.val)
 }
 
 struct ParamEvalFull {
@@ -234,6 +236,17 @@ struct ParamEvalFull {
     mixed_glob_segments: Option<Vec<Segment>>,
     preserve_dquote_arr: bool,
     force_glob: bool,
+}
+
+impl ParamEvalFull {
+    const fn plain(val: ParamVal) -> Self {
+        Self {
+            val,
+            mixed_glob_segments: None,
+            preserve_dquote_arr: false,
+            force_glob: false,
+        }
+    }
 }
 
 fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -244,20 +257,29 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     base_glob_eligible: bool,
     base_split_eligible: bool,
 ) -> Result<ParamEvalFull, VmError> {
+    if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+        let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
+        let ev = eval_param_value_full(
+            ctx,
+            unit,
+            &base,
+            in_double_quotes,
+            base_glob_eligible,
+            base_split_eligible,
+        )?;
+        let mut out = ev.val.to_scalar(b" ").as_bytes().to_vec();
+        out.extend_from_slice(suffix.as_bytes());
+        return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
+            out,
+        ))));
+    }
     if let Some(prefix_val) =
         bash_ops::try_eval_bash_prefix_names(ctx, &param.target, &param.zsh_flags)
     {
-        return Ok(ParamEvalFull {
-            val: prefix_val,
-            mixed_glob_segments: None,
-            preserve_dquote_arr: false,
-            force_glob: false,
-        });
+        return Ok(ParamEvalFull::plain(prefix_val));
     }
-    let has_indirect_p = param.zsh_flags.iter().any(|f| {
-        matches!(f, ZshParamFlag::EvalParam)
-            || matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
-    });
+    let has_indirect_p = param.zsh_flags.contains(&ZshParamFlag::EvalParam)
+        || ops::has_raw_flag(&param.zsh_flags, b"P");
 
     if param.exists_test {
         let exists = if has_indirect_p {
@@ -269,7 +291,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
                 eval_target_exists(
                     ctx,
                     unit,
-                    &osh_hir::ParamTarget::Named(sym),
+                    &ParamTarget::Named(sym),
                     param.subscript.as_ref(),
                 )?
             } else {
@@ -278,67 +300,38 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else if let Some(Subscript::Key(kw)) = param.subscript.as_ref()
             && matches!(
                 param.target,
-                osh_hir::ParamTarget::Named(sym)
+                ParamTarget::Named(sym)
                     if matches!(
-                        ctx.state
-                            .scopes
-                            .get(sym, ctx.state.policy.scope_mode)
-                            .and_then(|s| s.value.as_ref()),
+                        ctx.state.scopes.get(sym, ctx.state.policy.scope_mode).and_then(|s| s.value.as_ref()),
                         Some(osh_state::Value::DenseArray(_))
                     )
             )
         {
             let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
-            if let Some(pat_exists) = ops::pattern_subscript_exists(ctx, unit, &resolved.val, *kw)?
-            {
-                pat_exists
-            } else {
-                eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?
+            match ops::pattern_subscript_exists(ctx, unit, &resolved.val, *kw)? {
+                Some(pat_exists) => pat_exists,
+                None => eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?,
             }
         } else {
             eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?
         };
-        return Ok(ParamEvalFull {
-            val: ParamVal::Scalar(SmallBytes::from(if exists { "1" } else { "0" })),
-            mixed_glob_segments: None,
-            preserve_dquote_arr: false,
-            force_glob: false,
-        });
+        return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
+            if exists { "1" } else { "0" },
+        ))));
     }
 
     if !(ctx.state.policy.dialect == DialectId::Bash && matches!(param.op, ParamOp::Length))
         && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
     {
-        return Ok(ParamEvalFull {
-            val: fast_val,
-            mixed_glob_segments: None,
-            preserve_dquote_arr: false,
-            force_glob: false,
-        });
+        return Ok(ParamEvalFull::plain(fast_val));
     }
 
-    let wants_keys_flag = param
-        .zsh_flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Keys));
-    let wants_values_flag = param
-        .zsh_flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Values));
+    let wants_keys_flag = param.zsh_flags.contains(&ZshParamFlag::Keys);
+    let wants_values_flag = param.zsh_flags.contains(&ZshParamFlag::Values);
     let skip_sub_for_op_keys = matches!(param.op, ParamOp::Keys { .. });
-
     let is_colon_slice = ops::has_raw_flag(&param.zsh_flags, b":slice");
-    let resolve_dquotes = if is_colon_slice {
-        false
-    } else {
-        in_double_quotes
-    };
-
-    let need_meta = has_indirect_p
-        || param
-            .zsh_flags
-            .iter()
-            .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"t"));
+    let resolve_dquotes = !is_colon_slice && in_double_quotes;
+    let need_meta = has_indirect_p || ops::has_raw_flag(&param.zsh_flags, b"t");
 
     // O(1) fast path for direct subscript reads on ScopeStack AssocArray/DenseArray values
     // (`$_comps[$k]`, `$ZSH_HIGHLIGHT_STYLES[$k]`, `$arr[$i]`) and lazy Zsh special tables
@@ -349,7 +342,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         && !skip_sub_for_op_keys
         && !wants_keys_flag
         && !wants_values_flag
-        && let (osh_hir::ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
+        && let (ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
         && let Some(direct) =
             match slice_ops::try_resolve_direct_scope_subscript(ctx, unit, *sym, sub)? {
                 Some(v) => Some(v),
@@ -401,7 +394,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             && (!matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
                 || (ctx.state.policy.dialect == DialectId::Bash
                     && matches!(param.op, ParamOp::Length)))
-            && matches!(param.target, osh_hir::ParamTarget::Named(_))
+            && matches!(param.target, ParamTarget::Named(_))
             && ctx.state.policy.array_base == ArrayBase::ZeroBased
             && let ParamVal::Array(elems) = val
         {
@@ -433,12 +426,8 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx,
         unit,
         val,
-        &param.op,
-        &param.zsh_flags,
-        param.split_override,
+        param,
         target_sym,
-        &param.target,
-        param.subscript.as_ref(),
         in_double_quotes,
         &mut consumed,
         &mut preserve_dquote_arr,
@@ -447,7 +436,11 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut mixed_glob_segments = None;
     let mut force_glob = false;
-    if !param.zsh_flags.is_empty() {
+    let has_effective_flags = param
+        .zsh_flags
+        .iter()
+        .any(|f| !matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b":unbraced"));
+    if has_effective_flags {
         let has_arr_sub = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
         if let Some(tval) = bash_ops::try_apply_bash_at_transform(
             ctx,
@@ -518,18 +511,15 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     val: ParamVal,
-    op: &ParamOp,
-    zsh_flags: &[ZshParamFlag],
-    split_override: Option<bool>,
+    param: &ParamExpand,
     target_sym: Option<Symbol>,
-    target: &osh_hir::ParamTarget,
-    subscript: Option<&Subscript>,
     in_double_quotes: bool,
     consumed: &mut ConsumedZshFlags,
     preserve_dquote_arr: &mut bool,
     default_glob_token: &mut bool,
 ) -> Result<ParamVal, VmError> {
-    match op {
+    let zsh_flags = param.zsh_flags.as_slice();
+    match &param.op {
         ParamOp::None => Ok(val),
         ParamOp::Length => {
             let has_w = ops::has_raw_flag(zsh_flags, b"w");
@@ -544,10 +534,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())));
             }
             let indexing = active_str_indexing(ctx);
-            if zsh_flags
-                .iter()
-                .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"c"))
-            {
+            if ops::has_raw_flag(zsh_flags, b"c") {
                 consumed.char_count = true;
                 let s = val.to_scalar(b" ");
                 let count = if indexing.is_utf8() {
@@ -588,29 +575,22 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamOp::Default { colon_null, word } => {
-            if ops::is_missing(&val, *colon_null) {
-                if !in_double_quotes && ops::word_has_unquoted_glob_token(unit, *word) {
-                    *default_glob_token = true;
-                }
-                let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
-                if !in_double_quotes
-                    && ops::default_word_needs_field_expand(unit, *word, equals_opt)
-                {
-                    let fields =
-                        expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
-                    if fields.len() == 1 {
-                        Ok(ParamVal::Scalar(
-                            fields.into_iter().next().unwrap_or_default(),
-                        ))
-                    } else {
-                        Ok(ParamVal::Array(fields))
-                    }
-                } else {
-                    Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
-                }
-            } else {
-                Ok(val)
+            if !ops::is_missing(&val, *colon_null) {
+                return Ok(val);
             }
+            if !in_double_quotes && ops::word_has_unquoted_glob_token(unit, *word) {
+                *default_glob_token = true;
+            }
+            let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
+            if !in_double_quotes && ops::default_word_needs_field_expand(unit, *word, equals_opt) {
+                let fields = expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
+                return Ok(if fields.len() == 1 {
+                    ParamVal::Scalar(fields.into_iter().next().unwrap_or_default())
+                } else {
+                    ParamVal::Array(fields)
+                });
+            }
+            Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
         }
         ParamOp::AssignDefault { colon_null, word } => ops::apply_assign_default_op(
             ctx,
@@ -619,28 +599,27 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             *colon_null,
             *word,
             zsh_flags,
-            split_override,
+            param.split_override,
             target_sym,
-            subscript,
+            param.subscript.as_ref(),
         ),
         ParamOp::ErrorIfUnset { colon_null, msg } => {
-            if ops::is_missing(&val, *colon_null) {
-                let message = match msg {
-                    Some(w) => expand_word_scalar(ctx, unit, *w)?,
-                    None => SmallBytes::from("parameter null or not set"),
-                };
-                let text = String::from_utf8_lossy(message.as_bytes());
-                let full = match ops::resolve_param_label(ctx.state, target_sym, target) {
-                    Some(name) => format!("{name}: {text}"),
-                    None => text.into_owned(),
-                };
-                Err(VmError::Runtime(full))
-            } else {
-                Ok(val)
+            if !ops::is_missing(&val, *colon_null) {
+                return Ok(val);
             }
+            let message = match msg {
+                Some(w) => expand_word_scalar(ctx, unit, *w)?,
+                None => SmallBytes::from("parameter null or not set"),
+            };
+            let text = String::from_utf8_lossy(message.as_bytes());
+            let full = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
+                Some(name) => format!("{name}: {text}"),
+                None => text.into_owned(),
+            };
+            Err(VmError::Runtime(full))
         }
         ParamOp::Alternate { colon_null, word } => {
-            let lhs_label = ops::resolve_param_label(ctx.state, target_sym, target);
+            let lhs_label = ops::resolve_param_label(ctx.state, target_sym, &param.target);
             if let Some(set_res) = ops::try_apply_array_set_op(
                 ctx,
                 unit,
@@ -676,13 +655,95 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::CaseMod { mode, pattern } => {
             bash_ops::apply_bash_case_mod(ctx, unit, val, *mode, *pattern)
         }
-        ParamOp::BadSubst(msg) => {
-            let text = if msg.is_empty() {
-                "bad substitution".to_owned()
-            } else {
-                String::from_utf8_lossy(msg.as_bytes()).into_owned()
-            };
-            Err(VmError::Runtime(text))
+        ParamOp::BadSubst(msg) => Err(bad_subst_error(msg)),
+    }
+}
+
+fn bad_subst_error(msg: &SmallBytes) -> VmError {
+    VmError::Runtime(if msg.is_empty() {
+        "bad substitution".to_owned()
+    } else {
+        String::from_utf8_lossy(msg.as_bytes()).into_owned()
+    })
+}
+
+fn has_unbraced_subscript(param: &ParamExpand) -> bool {
+    param.subscript.is_some() && ops::has_raw_flag(&param.zsh_flags, b":unbraced")
+}
+
+fn split_unbraced_ksh_subscripts<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    param: &ParamExpand,
+) -> Result<(ParamExpand, SmallBytes), VmError> {
+    let mut subs = Vec::new();
+    let mut cur = param;
+    while let Some(ref sub) = cur.subscript
+        && ops::has_raw_flag(&cur.zsh_flags, b":unbraced")
+    {
+        subs.push(sub);
+        match &cur.target {
+            ParamTarget::Nested(inner) if has_unbraced_subscript(inner) => cur = inner,
+            _ => break,
+        }
+    }
+    subs.reverse();
+    let mut base = cur.clone();
+    base.subscript = None;
+    base.zsh_flags
+        .retain(|f| !matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b":unbraced"));
+    let mut out = Vec::new();
+    for sub in subs {
+        out.push(b'[');
+        match sub {
+            Subscript::At => out.push(b'@'),
+            Subscript::Star => out.push(b'*'),
+            Subscript::Index(aid) => match unit.arith(*aid).map(|(e, _)| e) {
+                Some(ArithExpr::Int(n)) => out.extend_from_slice(n.to_string().as_bytes()),
+                Some(ArithExpr::Var(sym)) => {
+                    out.extend_from_slice(ctx.state.interner.try_resolve(*sym).unwrap_or(b""));
+                }
+                Some(ArithExpr::LeadingZeroInt(r)) => out.extend_from_slice(r.as_bytes()),
+                _ => {}
+            },
+            Subscript::IndexOrKey { key, .. }
+            | Subscript::Key(key)
+            | Subscript::Slice {
+                raw_key: Some(key), ..
+            } => out.extend_from_slice(expand_word_scalar(ctx, unit, *key)?.as_bytes()),
+            Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => {}
+        }
+        out.push(b']');
+    }
+    Ok((base, SmallBytes::from(out)))
+}
+
+fn append_ksh_suffix(base: WordFragment, suf: Segment) -> WordFragment {
+    match base {
+        WordFragment::Single(mut segs) => {
+            segs.push(suf);
+            WordFragment::Single(segs)
+        }
+        WordFragment::Splice(mut items) => match items.last_mut() {
+            Some(last) => {
+                last.push(suf);
+                WordFragment::Splice(items)
+            }
+            None => WordFragment::Single(vec![suf]),
+        },
+        WordFragment::Cartesian {
+            items,
+            empty_annihilates,
+        } if items.is_empty() && !empty_annihilates => WordFragment::Single(vec![suf]),
+        WordFragment::Cartesian {
+            mut items,
+            empty_annihilates,
+        } => {
+            items.iter_mut().for_each(|item| item.push(suf.clone()));
+            WordFragment::Cartesian {
+                items,
+                empty_annihilates,
+            }
         }
     }
 }

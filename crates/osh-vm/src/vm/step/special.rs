@@ -180,15 +180,15 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     ctx.vm.push_proc_sub_scope();
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
-    let psubs = ctx.vm.pop_proc_sub_scope();
+    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
     let saved = match redir_res {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
-            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
+            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
             return Err(err);
         }
         Err(err) => {
-            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
             write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
             if (ctx.state.policy.dialect == DialectId::Posix
@@ -218,6 +218,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         saved.commit_permanent(ctx.world);
         detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
+        crate::vm::unwind::cleanup_temp_files(temps);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
@@ -227,6 +228,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
+        crate::vm::unwind::cleanup_temp_files(temps);
         let msg = format!(
             "{}: restricted",
             String::from_utf8_lossy(rest[0].as_bytes())
@@ -258,11 +260,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
         let _ = saved.restore(ctx.world);
+        crate::vm::unwind::cleanup_temp_files(temps);
         ctx.state.last_status = st;
         return Err(VmError::Exit(st));
     }
 
-    let envp = if clear_env {
+    let mut envp = if clear_env {
         Vec::new()
     } else if !cmd.assigns.is_empty() {
         ctx.state
@@ -273,15 +276,19 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.state.scopes.pop_frame();
         if let Err(err) = assign_res {
             let _ = saved.restore(ctx.world);
+            crate::vm::unwind::cleanup_temp_files(temps);
             return Err(err);
         }
         pairs
     } else {
         ctx.state.scopes.export_env_pairs(&ctx.state.interner)
     };
+    let dec_shlvl = !clear_env && (ctx.state.subshell_depth == 0 || ctx.vm.in_tail_exec);
+    let argv0_env = crate::vm::unwind::adjust_owned_child_env(&mut envp, dec_shlvl);
 
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
         let _ = saved.restore(ctx.world);
+        crate::vm::unwind::cleanup_temp_files(temps);
         let msg = format!(
             "command not found: {}",
             String::from_utf8_lossy(rest[0].as_bytes())
@@ -291,7 +298,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(VmError::Exit(ExitStatus::NOT_FOUND));
     };
 
-    let first_arg = argv0_override.unwrap_or_else(|| {
+    let first_arg = argv0_override.or(argv0_env).unwrap_or_else(|| {
         if login_dash {
             SmallBytes::from([b"-", rest[0].as_bytes()].concat())
         } else {
@@ -315,6 +322,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(_) => ExitStatus::NOT_FOUND,
     };
     let _ = saved.restore(ctx.world);
+    crate::vm::unwind::cleanup_temp_files(temps);
     ctx.state.last_status = status;
     Err(VmError::Exit(status))
 }
@@ -694,38 +702,48 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth >= state.max_call_depth as usize {
         return Err(VmError::MaxCallDepth);
     }
+    vm.push_proc_sub_scope();
     let mut expanded_args = Vec::with_capacity(args.len());
-    {
+    let expand_res: Result<(), VmError> = (|| {
         let mut ctx = ExecCtx::new(state, world, builtins, host, vm);
         for &w in args {
             expanded_args.extend(expand_word_fields(&mut ctx, unit, w)?);
         }
-    }
+        Ok(())
+    })();
+    let (psubs, temps) = vm.pop_proc_sub_scope();
+    let anon_chunk =
+        match expand_res.and_then(|()| compile_hir_subroot(Arc::clone(unit), *body, None, None)) {
+            Ok(c) => c,
+            Err(err) => {
+                ShellVm::cleanup_proc_subs(world, (psubs, temps));
+                return Err(err);
+            }
+        };
     crate::vm::xtrace::emit_xtrace_line(state, world, b"'(anon)'");
-    let saved_xtrace = if anon_traced {
+    let saved_xtrace = anon_traced.then(|| {
         let prev = (
             state.hot_opt(osh_state::HotOptions::XTRACE),
             state.xtrace_local,
         );
         let _ = state.set_zsh_option("xtrace", true);
         state.xtrace_local = true;
-        Some(prev)
-    } else {
-        None
-    };
-    let anon_chunk = compile_hir_subroot(Arc::clone(unit), *body, None, None)?;
-    let caller_label = crate::vm::sticky::current_caller_label(state);
-    let call_line = state.current_lineno;
+        prev
+    });
     let anon_last_arg = expanded_args.last().cloned().unwrap_or_default();
-    state.call_trace.push((caller_label, call_line));
+    state.call_trace.push((
+        crate::vm::sticky::current_caller_label(state),
+        state.current_lineno,
+    ));
     state.eval_context.push(SmallBytes::from("shfunc"));
     let anon_sym = state.intern_str("(anon)");
     state.push_function_frame(anon_sym, unit.dialect, expanded_args);
-    let mut call_frame = CallFrame::new_function(anon_chunk, SavedFdFrame::new(), false);
-    call_frame.saved_xtrace = saved_xtrace;
-    call_frame.saved_underscore = Some(anon_last_arg);
-    call_frame.pushed_eval_context = true;
-    call_frame.pushed_call_trace = true;
-    frames.push(call_frame);
+    let mut saved_redirs = SavedFdFrame::new();
+    saved_redirs.extend_proc_subs(psubs);
+    let mut cf = CallFrame::new_function(anon_chunk, saved_redirs, false);
+    (cf.caller_temp_files, cf.saved_xtrace, cf.saved_underscore) =
+        (temps, saved_xtrace, Some(anon_last_arg));
+    (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
+    frames.push(cf);
     Ok(())
 }
