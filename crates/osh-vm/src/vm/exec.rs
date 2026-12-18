@@ -72,18 +72,7 @@ pub(crate) fn build_external_spawn_spec(
     }
 }
 
-/// Appends a single-quoted shell word to `out` (escaping embedded `'`).
-pub(crate) fn append_shell_quoted(out: &mut Vec<u8>, raw: &[u8]) {
-    out.push(b'\'');
-    for &b in raw {
-        if b == b'\'' {
-            out.extend_from_slice(b"'\\''");
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(b'\'');
-}
+pub(crate) use crate::vm::sticky::{append_shell_quoted, is_zsh_decl_builtin};
 
 /// Opens a `FD_CLOEXEC` pipe whose descriptors are guaranteed strictly `> 2`.
 pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), VmError> {
@@ -192,6 +181,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
+        crate::vm::xtrace::emit_xtrace_assigns(ctx.state, ctx.world, &cmd.assigns);
         if !ctx.vm.cmd_subst_ran {
             ctx.state.last_status = ExitStatus::SUCCESS;
         }
@@ -216,6 +206,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
         let assign_res = apply_assignments(ctx, unit, &cmd.assigns, false);
+        if matches!(assign_res, Ok(AssignOutcome::Ok)) {
+            crate::vm::xtrace::emit_xtrace_assigns(ctx.state, ctx.world, &cmd.assigns);
+        }
         let restore_res = saved.restore(ctx.world);
         let outcome = assign_res?;
         restore_res?;
@@ -296,6 +289,12 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             let _ = write_redir_error(ctx.state, ctx.world, &err);
             ctx.state.last_status = ExitStatus::FAILURE;
+            if is_posix_special
+                && !ctx.state.interactive
+                && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+            {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
     };
@@ -370,9 +369,28 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 {
                     ctx.state.xtrace_fd = Some(saved_err);
                 }
+                let pushed_source_trace = matches!(cmd_name, b"." | b"source");
+                if pushed_source_trace {
+                    let caller_label = crate::vm::sticky::current_caller_label(ctx.state);
+                    ctx.state
+                        .call_trace
+                        .push((caller_label, ctx.state.current_lineno));
+                }
                 let res =
                     ctx.builtins
                         .run_builtin(cmd_name, &argv[1..], ctx.state, ctx.world, ctx.host);
+                let res = match res {
+                    Err(VmError::Exit(st))
+                        if matches!(cmd_name, b"continue" | b"break")
+                            && ctx.state.in_function() =>
+                    {
+                        Err(VmError::Control(crate::error::ControlFlow::Return(st)))
+                    }
+                    other => other,
+                };
+                if pushed_source_trace {
+                    ctx.state.call_trace.pop();
+                }
                 ctx.state.xtrace_fd = prev_xtrace_fd;
                 ctx.state.cmd_closed_stdout = prev_closed_stdout;
                 let decl_word =
@@ -494,7 +512,14 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let sym = (!has_slash).then(|| ctx.state.intern(cmd));
+    let path_in_temp_env = ctx.state.interner.lookup(b"PATH").is_some_and(|ps| {
+        ctx.state
+            .scopes
+            .frames
+            .last()
+            .is_some_and(|f| matches!(f.kind, ScopeKind::TempEnv) && f.find_slot(ps).is_some())
+    });
+    let sym = (!has_slash && !path_in_temp_env).then(|| ctx.state.intern(cmd));
     if let Some(s) = sym
         && let Some(cached) = ctx.state.path_cache.get(&s)
         && is_exec_file(ctx.world, cached)
@@ -620,14 +645,18 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     );
 
     match ctx.world.spawn_external_with_envp(&spec, &envp) {
-        Ok(pid) => match fg.as_mut() {
-            Some(job) => {
-                job.attach_child(ctx.world, pid, true);
-                Ok(job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(argv)))
-            }
-            None => Ok(wait_for_exit_status(ctx.world, pid)),
-        },
+        Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),
         Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
+            if is_exec_file(ctx.world, &spec.program)
+                && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
+                    ctx,
+                    &spec,
+                    fg.as_ref().map(FgJobControl::next_spawn_pgid),
+                )
+                && let Ok(pid) = ctx.world.spawn_external_with_envp(&new_spec, &envp)
+            {
+                return finish_spawned_child(ctx, &mut fg, pid, argv);
+            }
             let msg = if has_slash {
                 "no such file or directory"
             } else {
@@ -650,40 +679,25 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Polls async-signal-safe pending signals and runs any registered signal traps.
-pub(crate) fn poll_signal_traps<W: OsWorld, B: BuiltinDispatcher<W>>(
+fn finish_spawned_child<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
-) -> Result<(), VmError> {
-    let pending = ctx.world.take_pending_signals();
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let saved_status = ctx.state.last_status;
-    for sig in pending {
-        let action = ctx.state.traps.get(TrapTrigger::Signal(sig)).cloned();
-        if let Some(TrapAction::Run { source, dialect }) = action {
-            let _ = ctx
-                .host
-                .eval_bytes(ctx.state, ctx.world, dialect, source.as_bytes())?;
+    fg: &mut Option<FgJobControl>,
+    pid: osh_core::Pid,
+    argv: &[SmallBytes],
+) -> Result<ExitStatus, VmError> {
+    let st = match fg.as_mut() {
+        Some(job) => {
+            job.attach_child(ctx.world, pid, true);
+            job.wait_single(ctx.state, ctx.world, pid, |_| format_argv_cmd(argv))
         }
-    }
-    ctx.state.last_status = saved_status;
-    Ok(())
+        None => wait_for_exit_status(ctx.world, pid),
+    };
+    ctx.state.last_status = st;
+    poll_signal_traps(ctx)?;
+    Ok(ctx.state.last_status)
 }
 
-pub(crate) fn is_zsh_decl_builtin(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"export"
-            | b"typeset"
-            | b"local"
-            | b"declare"
-            | b"readonly"
-            | b"integer"
-            | b"float"
-            | b"private"
-    )
-}
+pub(crate) use crate::vm::traps::poll_signal_traps;
 
 fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
     SmallBytes::from(

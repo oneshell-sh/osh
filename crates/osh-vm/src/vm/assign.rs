@@ -164,6 +164,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (
         private_non_array,
         hidden_enclosing_private,
+        existing_is_readonly,
         existing_is_assoc,
         existing_is_int,
         existing_is_float,
@@ -174,6 +175,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 slot.flags.contains(VarFlags::PRIVATE)
                     && !slot.value.as_ref().is_some_and(Value::is_array),
                 false,
+                slot.flags.contains(VarFlags::READONLY),
                 matches!(slot.value, Some(Value::AssocArray(_)))
                     || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC)),
                 slot.flags.contains(VarFlags::INTEGER),
@@ -193,7 +195,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                             })
                         })
                     };
-                (false, hidden_priv, false, false, false)
+                (false, hidden_priv, false, false, false, false)
             }
         }
     };
@@ -281,6 +283,15 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         crate::vm::assign::special::normalize_ifs_assign(ctx.state, ctx.world, name, &mut val);
+    }
+    if existing_is_readonly {
+        let var_name = resolve_var_name_lossy(ctx, sym);
+        let msg = format!("read-only variable: {var_name}");
+        if ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR) {
+            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            return Ok(AssignOutcome::AbortCommand);
+        }
+        return Err(VmError::Runtime(msg));
     }
     ctx.state
         .scopes

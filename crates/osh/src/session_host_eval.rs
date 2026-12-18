@@ -11,7 +11,7 @@ use crate::bc_cache::{
     FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle, read_file_with_meta_via_world,
     write_file_via_world,
 };
-use crate::session_host::SessionHost;
+use crate::session_host::{ParseOrigin, SessionHost};
 
 impl<W: OsWorld> EvalHost<W> for SessionHost {
     fn eval_bytes(
@@ -27,7 +27,15 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         }
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
-        let res = self.eval_batch(state, world, &mut nested_vm, &mut builtins, source, false);
+        let res = self.eval_batch(
+            state,
+            world,
+            &mut nested_vm,
+            &mut builtins,
+            source,
+            false,
+            ParseOrigin::Eval,
+        );
         self.return_vm(nested_vm);
         if state.policy.dialect != prev_dialect {
             state.policy_mut().dialect = prev_dialect;
@@ -190,6 +198,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             dis_fp,
             !unaliased,
             Some((src_path.as_bytes(), false)),
+            ParseOrigin::Eval,
         )?;
         let stamp = FileStamp::from_meta_and_bytes(meta, &bytes);
         let encoded = encode_recorded_bundle(stamp, &recorded, &state.interner);

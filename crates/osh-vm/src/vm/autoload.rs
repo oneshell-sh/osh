@@ -56,6 +56,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved_alias_mode = ctx.state.syntax.alias_mode;
     let saved_comments = ctx.state.syntax.interactive_comments;
     let saved_source_file = ctx.state.current_source_file.clone();
+    let saved_lineno = ctx.state.current_lineno;
     if spec.unaliased {
         ctx.state.syntax.alias_mode = AliasMode::Disabled;
     }
@@ -119,6 +120,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state.syntax.alias_mode = saved_alias_mode;
     ctx.state.syntax.interactive_comments = saved_comments;
     ctx.state.current_source_file = saved_source_file;
+    ctx.state.current_lineno = saved_lineno;
     if let Some(saved) = saved_sticky {
         crate::vm::sticky::leave_sticky_emulation(ctx.state, *saved);
     }
@@ -139,7 +141,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
     let _ = ctx
         .state
         .functions_mut()
-        .set_source(sym, Some(found_path), 1);
+        .set_source(sym, Some(found_path), 0);
     if let Some(sticky) = sticky_for_load {
         let _ = ctx
             .state
@@ -152,6 +154,67 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(entry) => AutoloadOutcome::Loaded(entry),
         None => AutoloadOutcome::NotFound,
     })
+}
+
+/// Attempts to resolve and build a [`osh_sys::SpawnSpec`] for a script with a slashless `#!` shebang.
+pub(super) fn build_slashless_shebang_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    spec: &osh_sys::SpawnSpec,
+    pgid: Option<osh_core::Pgid>,
+) -> Option<osh_sys::SpawnSpec> {
+    let (interp, opt_arg) = read_slashless_shebang(ctx.world, &spec.program)?;
+    let resolved = crate::vm::exec::resolve_command_path(ctx, &interp)?;
+    let mut new_argv = Vec::with_capacity(spec.argv.len() + 2);
+    new_argv.push(resolved.clone());
+    if let Some(arg) = opt_arg {
+        new_argv.push(NulFreeBytes::new(arg).ok()?);
+    }
+    new_argv.push(spec.program.clone());
+    new_argv.extend(spec.argv.iter().skip(1).cloned());
+    Some(crate::vm::exec::build_external_spawn_spec(
+        ctx.state,
+        resolved,
+        new_argv,
+        Vec::new(),
+        Vec::new(),
+        pgid,
+    ))
+}
+
+/// Parses a slashless `#!<interp>[ <arg>]` shebang line from an executable script (max 128 bytes).
+pub(super) fn read_slashless_shebang<W: OsWorld>(
+    world: &mut W,
+    program: &NulFreeBytes,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let fd = world.open_fd(program, OpenFlags::READ_ONLY, 0).ok()?;
+    let mut buf = [0u8; 128];
+    let n = world.read_fd(fd, &mut buf).unwrap_or(0);
+    let _ = world.close_fd(fd);
+    let rest = buf[..n].strip_prefix(b"#!")?;
+    let nl_pos = rest.iter().position(|&b| b == b'\n');
+    if nl_pos.is_none() && n == buf.len() {
+        return None;
+    }
+    let line = rest[..nl_pos.unwrap_or(rest.len())]
+        .strip_suffix(b"\r")
+        .unwrap_or(&rest[..nl_pos.unwrap_or(rest.len())]);
+    let trimmed = line
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(&[][..], |s| &line[s..]);
+    let split = trimmed
+        .iter()
+        .position(|b| matches!(b, b' ' | b'\t'))
+        .unwrap_or(trimmed.len());
+    let interp = &trimmed[..split];
+    if interp.is_empty() || interp.contains(&b'/') {
+        return None;
+    }
+    let opt_arg = trimmed[split..].trim_ascii();
+    Some((
+        interp.to_vec(),
+        (!opt_arg.is_empty()).then(|| opt_arg.to_vec()),
+    ))
 }
 
 fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(

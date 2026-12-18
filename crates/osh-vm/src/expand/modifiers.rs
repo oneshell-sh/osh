@@ -213,6 +213,25 @@ pub(crate) fn zsh_quote_backslash(
     equals_opt: bool,
     indexing: StrIndexing,
 ) -> SmallBytes {
+    zsh_quote_backslash_inner(input, equals_opt, indexing, false)
+}
+
+/// Zsh `(q)` quoting for unquoted fallback words where glob metacharacters (`*`, `?`, `[`, `]`)
+/// remain tokenized across `(q)` (`workers/54909`).
+pub(crate) fn zsh_quote_backslash_keep_glob(
+    input: &[u8],
+    equals_opt: bool,
+    indexing: StrIndexing,
+) -> SmallBytes {
+    zsh_quote_backslash_inner(input, equals_opt, indexing, true)
+}
+
+fn zsh_quote_backslash_inner(
+    input: &[u8],
+    equals_opt: bool,
+    indexing: StrIndexing,
+    keep_glob: bool,
+) -> SmallBytes {
     if input.is_empty() {
         return SmallBytes::from_slice(b"''");
     }
@@ -220,7 +239,7 @@ pub(crate) fn zsh_quote_backslash(
     let mut i = 0usize;
     while i < input.len() {
         let b = input[i];
-        if i == 0 && b == b'=' && equals_opt {
+        if i == 0 && b == b'=' && equals_opt && input.len() > 1 {
             out.extend_from_slice(b"\\=");
             i += 1;
         } else if b < 0x20 || b == 0x7f {
@@ -244,7 +263,12 @@ pub(crate) fn zsh_quote_backslash(
                 i += 1;
             }
         } else {
-            if b" \\'\"$`*?[](){}|&;<>#~!".contains(&b) {
+            let needs_escape = if keep_glob {
+                b" \\'\"$`(){}|&;<>#~!".contains(&b)
+            } else {
+                b" \\'\"$`*?[](){}|&;<>#~!".contains(&b)
+            };
+            if needs_escape {
                 out.push(b'\\');
             }
             out.push(b);

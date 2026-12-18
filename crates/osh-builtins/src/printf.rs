@@ -354,6 +354,13 @@ fn format_arg<W: OsWorld>(
                     AssignScope::Default,
                     &policy,
                 )?;
+            } else {
+                write_shell_stderr(
+                    state,
+                    world,
+                    &format!("not an identifier: {}", String::from_utf8_lossy(raw)),
+                );
+                *status = ExitStatus::FAILURE;
             }
         }
         b'd' | b'i' => {

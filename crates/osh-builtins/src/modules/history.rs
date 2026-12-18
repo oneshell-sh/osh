@@ -77,8 +77,30 @@ fn run_fc<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     if push_local {
+        let histsize = if let Some(raw) = rest.get(1) {
+            let Some(n) = parse_int_arg(raw.as_bytes()) else {
+                write_builtin_stderr(state, world, "fc", "HISTSIZE must be an integer");
+                return Ok(ExitStatus::FAILURE);
+            };
+            Some(n)
+        } else {
+            None
+        };
+        if let Some(raw) = rest.get(2)
+            && parse_int_arg(raw.as_bytes()).is_none()
+        {
+            write_builtin_stderr(state, world, "fc", "SAVEHIST must be an integer");
+            return Ok(ExitStatus::FAILURE);
+        }
         state.history.clear();
-        if let Some(file) = rest.first() {
+        if let Some(n) = histsize
+            && n > 0
+        {
+            state.history.set_max_entries(n as usize);
+        }
+        if let Some(file) = rest.first()
+            && histsize.is_none_or(|n| n > 0)
+        {
             let _ = load_history_file(file.as_bytes(), state, world, host);
         }
         return Ok(ExitStatus::SUCCESS);
@@ -98,10 +120,31 @@ fn run_fc<W: OsWorld>(
 
     let entries = state.history.entries();
     if entries.is_empty() {
+        if let Some(first) = rest.first() {
+            let msg = if parse_int_arg(first.as_bytes()).is_some() {
+                format!(
+                    "no such event: {}",
+                    String::from_utf8_lossy(first.as_bytes())
+                )
+            } else {
+                format!(
+                    "event not found: {}",
+                    String::from_utf8_lossy(first.as_bytes())
+                )
+            };
+            write_builtin_stderr(state, world, "fc", &msg);
+            return Ok(ExitStatus::FAILURE);
+        }
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let (start_idx, end_idx) = resolve_history_range(entries, rest.first(), rest.get(1));
+    let (start_idx, end_idx) = match resolve_history_range(entries, rest.first(), rest.get(1)) {
+        Ok(range) => range,
+        Err(msg) => {
+            write_builtin_stderr(state, world, "fc", &msg);
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
     let compiled_pat = match_pat.as_ref().map(|p| {
         compile_pattern_bytes(
             p.as_bytes(),
@@ -256,40 +299,45 @@ fn resolve_history_range(
     entries: &[HistoryEntry],
     first: Option<&SmallBytes>,
     last: Option<&SmallBytes>,
-) -> (usize, usize) {
+) -> Result<(usize, usize), String> {
     let len = entries.len();
-    let resolve_one = |arg: &SmallBytes| -> usize {
+    let resolve_one = |arg: &SmallBytes| -> Result<usize, String> {
         if let Some(n) = parse_int_arg(arg.as_bytes()) {
             if n < 0 {
                 let back = n.unsigned_abs() as usize;
-                return len.saturating_sub(back);
+                return Ok(len.saturating_sub(back));
             }
             if n == 0 {
-                return 0;
+                return Ok(0);
             }
             let target_id = n as u64;
-            match entries.binary_search_by_key(&target_id, |e| e.id) {
+            Ok(match entries.binary_search_by_key(&target_id, |e| e.id) {
                 Ok(i) | Err(i) => i.min(len - 1),
-            }
+            })
         } else {
             entries
                 .iter()
                 .rposition(|e| e.command.as_bytes().starts_with(arg.as_bytes()))
-                .unwrap_or(0)
+                .ok_or_else(|| {
+                    format!(
+                        "event not found: {}",
+                        String::from_utf8_lossy(arg.as_bytes())
+                    )
+                })
         }
     };
 
     let start = match first {
-        Some(f) => resolve_one(f),
+        Some(f) => resolve_one(f)?,
         None => len.saturating_sub(16),
     };
     let end = match last {
-        Some(l) => resolve_one(l),
+        Some(l) => resolve_one(l)?,
         None => len - 1,
     };
-    if start <= end {
+    Ok(if start <= end {
         (start, end)
     } else {
         (end, start)
-    }
+    })
 }

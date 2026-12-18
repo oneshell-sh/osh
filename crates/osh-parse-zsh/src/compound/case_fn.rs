@@ -14,6 +14,67 @@ pub(super) struct AnonFuncTail {
 }
 
 impl ZshParser<'_, '_, '_, '_> {
+    pub(crate) fn parse_subshell_or_anon_func(&mut self) -> Result<StmtId, Diagnostic> {
+        let lp = self.next_tok(true)?;
+        if self.peek(true)?.kind == TokenKind::RParen {
+            let rp = self.next_tok(true)?;
+            let follow = self.peek(true)?;
+            let is_empty_subshell = follow.is_keyword(b"}")
+                || matches!(
+                    follow.kind,
+                    TokenKind::RParen
+                        | TokenKind::Semi
+                        | TokenKind::DoubleSemi
+                        | TokenKind::SemiAmp
+                        | TokenKind::SemiPipe
+                        | TokenKind::DoubleSemiAmp
+                        | TokenKind::Amp
+                        | TokenKind::AmpBang
+                        | TokenKind::AmpPipe
+                        | TokenKind::AndIf
+                        | TokenKind::Pipe
+                        | TokenKind::OrIf
+                        | TokenKind::PipeAmp
+                        | TokenKind::IoNumber(_)
+                        | TokenKind::IoVar(_)
+                )
+                || crate::redir::is_redir_op(&follow.kind)
+                || (follow.kind == TokenKind::Eof && lp.span.end < rp.span.start);
+            if is_empty_subshell {
+                let empty = self.unit.alloc_stmt(Stmt::Empty, lp.span);
+                let redirs = self.parse_trailing_redirs()?;
+                return Ok(self.unit.alloc_stmt(
+                    Stmt::Subshell {
+                        body: empty,
+                        redirs,
+                    },
+                    lp.span,
+                ));
+            }
+            self.skip_newlines()?;
+            let body = self.parse_command()?;
+            let tail = self.parse_anon_func_tail()?;
+            return Ok(self.unit.alloc_stmt(
+                Stmt::AnonFunc {
+                    body,
+                    args: tail.args,
+                    redirs: tail.redirs,
+                    traced: false,
+                },
+                lp.span,
+            ));
+        }
+        let body = self.parse_compound_list(|t| t.kind == TokenKind::RParen)?;
+        let close = self.next_tok(true)?;
+        if close.kind != TokenKind::RParen {
+            return Err(Diagnostic::new(close.span, "expected ')' closing subshell"));
+        }
+        let redirs = self.parse_trailing_redirs()?;
+        Ok(self
+            .unit
+            .alloc_stmt(Stmt::Subshell { body, redirs }, lp.span))
+    }
+
     pub(crate) fn parse_case(&mut self) -> Result<StmtId, Diagnostic> {
         let kw = self.next_tok(true)?;
         let scrutinee = if self.peek(false)?.kind == TokenKind::LParen {

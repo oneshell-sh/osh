@@ -14,6 +14,7 @@ pub mod interactive;
 pub mod session;
 mod session_host;
 mod session_host_eval;
+mod stdin_loop;
 mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};

@@ -1,7 +1,9 @@
 mod cond_scan;
 mod scan;
 
-pub(crate) use cond_scan::{decode_utf8_char_at, is_valid_ident_with, scan_ident_end};
+pub(crate) use cond_scan::{
+    decode_utf8_char_at, is_valid_ident_with, operator_token_bytes, scan_ident_end,
+};
 use osh_core::{AliasMode, Fd, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SourceCursor, SyntaxView};
 
@@ -308,9 +310,15 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 && !self.starts_io_var_brace()
             {
                 self.bump_raw();
+                let span = self.finish_span(mark);
+                if allow_aliases && let Some(expanded) = self.lookup_alias(b"{", cmd_pos) {
+                    let sep = self.peek_raw().is_some_and(|c| !is_meta(c));
+                    self.push_alias_frame(SmallBytes::from_slice(b"{"), expanded, span, sep);
+                    continue;
+                }
                 return Ok(Token {
                     kind: TokenKind::Word(SmallBytes::from_slice(b"{")),
-                    span: self.finish_span(mark),
+                    span,
                     quoted: false,
                     alias_allows_next: false,
                     from_alias,
@@ -355,16 +363,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     && !self.frames.iter().any(|f| f.name.as_bytes() == op_bytes)
                     && let Some(expanded) = self.view.aliases.lookup_global(op_bytes)
                 {
-                    let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
-                    let alias_sb = SmallBytes::from_slice(op_bytes);
-                    self.last_alias_name = Some(alias_sb.clone());
-                    self.frames.push(AliasFrame {
-                        name: alias_sb,
-                        buf: expanded.to_vec(),
-                        pos: 0,
-                        origin: span,
-                        ends_with_space,
-                    });
+                    self.push_alias_frame(SmallBytes::from_slice(op_bytes), expanded, span, false);
                     continue;
                 }
                 return Ok(Token {
@@ -396,39 +395,31 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                         from_alias,
                     });
                 }
-                if allow_aliases && let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos)
-                {
-                    let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
-                    self.last_alias_name = Some(word.clone());
-                    self.frames.push(AliasFrame {
-                        name: word,
-                        buf: expanded.to_vec(),
-                        pos: 0,
-                        origin: span,
-                        ends_with_space,
-                    });
-                    continue;
-                }
-                if allow_aliases
-                    && cmd_pos
-                    && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
-                    && self.view.aliases.fingerprint() != 0
-                    && let Some(expanded) = self.lookup_suffix_alias(word.as_bytes())
-                {
-                    let mut buf = Vec::with_capacity(expanded.len() + 1 + word.len());
-                    buf.extend_from_slice(expanded);
-                    buf.push(b' ');
-                    buf.extend_from_slice(word.as_bytes());
-                    self.last_alias_name = Some(word.clone());
-                    self.frames.push(AliasFrame {
-                        name: word,
-                        buf,
-                        pos: 0,
-                        origin: span,
-                        ends_with_space: false,
-                    });
-                    continue;
-                }
+            }
+            if allow_aliases && let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos) {
+                self.push_alias_frame(word, expanded, span, false);
+                continue;
+            }
+            if !quoted
+                && allow_aliases
+                && cmd_pos
+                && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
+                && self.view.aliases.fingerprint() != 0
+                && let Some(expanded) = self.lookup_suffix_alias(word.as_bytes())
+            {
+                let mut buf = Vec::with_capacity(expanded.len() + 1 + word.len());
+                buf.extend_from_slice(expanded);
+                buf.push(b' ');
+                buf.extend_from_slice(word.as_bytes());
+                self.last_alias_name = Some(word.clone());
+                self.frames.push(AliasFrame {
+                    name: word,
+                    buf,
+                    pos: 0,
+                    origin: span,
+                    ends_with_space: false,
+                });
+                continue;
             }
             let alias_allows_next = self.frames.iter().any(|f| {
                 f.ends_with_space
@@ -586,6 +577,28 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         false
     }
 
+    fn push_alias_frame(
+        &mut self,
+        name: SmallBytes,
+        expanded: &[u8],
+        origin: Span,
+        separate_word: bool,
+    ) {
+        let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
+        let mut buf = expanded.to_vec();
+        if separate_word && !ends_with_space {
+            buf.push(b' ');
+        }
+        self.last_alias_name = Some(name.clone());
+        self.frames.push(AliasFrame {
+            name,
+            buf,
+            pos: 0,
+            origin,
+            ends_with_space,
+        });
+    }
+
     fn lookup_suffix_alias(&self, word: &[u8]) -> Option<&'view [u8]> {
         if word.contains(&b'/') || self.frames.iter().any(|f| f.name.as_bytes() == word) {
             return None;
@@ -722,22 +735,4 @@ pub(super) fn is_meta(b: u8) -> bool {
 #[inline]
 pub(super) fn is_extglob_prefix(out: &[u8]) -> bool {
     matches!(out.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'))
-}
-
-fn operator_token_bytes(op: &TokenKind) -> Option<&'static [u8]> {
-    match op {
-        TokenKind::Semi => Some(b";"),
-        TokenKind::DoubleSemi => Some(b";;"),
-        TokenKind::SemiAmp => Some(b";&"),
-        TokenKind::SemiPipe => Some(b";|"),
-        TokenKind::DoubleSemiAmp => Some(b";;&"),
-        TokenKind::Amp => Some(b"&"),
-        TokenKind::AmpBang => Some(b"&!"),
-        TokenKind::AmpPipe => Some(b"&|"),
-        TokenKind::AndIf => Some(b"&&"),
-        TokenKind::Pipe => Some(b"|"),
-        TokenKind::OrIf => Some(b"||"),
-        TokenKind::PipeAmp => Some(b"|&"),
-        _ => None,
-    }
 }

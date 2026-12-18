@@ -171,6 +171,13 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             ShellVm::cleanup_proc_subs(ctx.world, psubs);
             write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
+            if (ctx.state.policy.dialect == DialectId::Posix
+                || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
+                && !ctx.state.interactive
+                && !ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR)
+            {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
@@ -546,29 +553,15 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
     for name in expanded_names {
         let sym = state.intern(name.as_bytes());
-        if name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps {
-            let entry_id = state.functions_mut().alloc_id();
-            let mut entry = osh_state::FunctionEntry::new_loaded(
-                entry_id,
-                sym,
-                dialect,
-                Arc::clone(unit),
-                body_root,
-                func_line_base,
-                *span,
-                source_text.clone(),
-            );
-            entry.source_file = state.current_source_file.clone();
-            entry.source_line = state.current_lineno;
-            entry.traced = attrs.traced;
-            entry.trace_local = attrs.traced;
-            entry.sticky_emulation = state.active_sticky.clone();
-            state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(Arc::new(entry)));
-            continue;
-        }
-        if let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes()) {
+        let is_local_trapexit = name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps;
+        if !is_local_trapexit
+            && let Some(trigger) = crate::vm::traps::parse_trap_fn_trigger(name.as_bytes())
+        {
             state.traps.remove(trigger);
             state.record_trap_fn(sym);
+            if let osh_state::TrapTrigger::Signal(sig) = trigger {
+                let _ = world.set_signal_disposition(sig, osh_sys::SigDisp::Catch);
+            }
         }
         let prev_trace = state
             .functions
@@ -608,6 +601,9 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             trace_local,
             sticky,
         );
+        if is_local_trapexit && let Some(entry) = state.functions.get(sym).cloned() {
+            state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(entry));
+        }
     }
     state.last_status = ExitStatus::SUCCESS;
     Ok(())
@@ -646,7 +642,10 @@ pub(crate) fn try_exec_subshell_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &Arc<HirUnit>,
     body: StmtId,
 ) -> Result<Option<ExitStatus>, VmError> {
-    if !ctx.state.traps.is_empty() || !ctx.state.active_trap_fns.is_empty() {
+    if !ctx.state.traps.is_empty()
+        || !ctx.state.active_trap_fns.is_empty()
+        || ctx.state.func_exit_trap.is_some()
+    {
         return Ok(None);
     }
     if !ctx.state.hot_opt(osh_state::HotOptions::XTRACE)

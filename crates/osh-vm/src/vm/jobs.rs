@@ -265,14 +265,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 fn should_emit_bg_launch_notice(state: &osh_state::ShellState, monitor: bool) -> bool {
-    monitor
-        && state.subshell_depth == 0
-        && state.current_source_file.is_none()
-        && !state
-            .scopes
-            .frames
-            .iter()
-            .any(|f| matches!(f.kind, osh_state::ScopeKind::Function { .. }))
+    monitor && state.subshell_depth == 0
 }
 
 fn emit_bg_launch_notice<W: OsWorld>(world: &mut W, job_id: u32, pids: &[Pid]) {

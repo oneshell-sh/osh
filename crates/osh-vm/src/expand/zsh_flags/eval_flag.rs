@@ -206,7 +206,7 @@ fn scan_backtick_end(raw: &[u8], start: usize) -> usize {
 }
 
 /// Evaluates `$var` / `${var}` / `$(...)` / backticks inside a single string for `(e)` or `(p)`.
-pub(super) fn eval_e_string<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_e_string<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     input: SmallBytes,
 ) -> Result<SmallBytes, VmError> {

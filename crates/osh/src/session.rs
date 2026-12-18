@@ -9,8 +9,8 @@ use osh_sys::OsWorld;
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 pub use crate::alias_snapshot::AliasAdapter;
-use crate::bc_cache::FileCacheCtx;
-use crate::session_host::{SessionHost, read_file_with_meta_via_world};
+use crate::bc_cache::{FileCacheCtx, write_stderr_all};
+use crate::session_host::{ParseOrigin, SessionHost, read_file_with_meta_via_world};
 
 /// Complete `osh` shell session wiring [`ShellState`], [`ShellVm`], [`BuiltinRegistry`],
 /// and [`OsWorld`] through an internal `SessionHost`.
@@ -24,6 +24,7 @@ pub struct ShellSession<W: OsWorld> {
     pub(crate) vm: ShellVm,
     pub(crate) builtins: BuiltinRegistry,
     pub(crate) host: SessionHost,
+    raw_argv0: SmallBytes,
     exit_requested: bool,
 }
 
@@ -39,6 +40,7 @@ impl<W: OsWorld> ShellSession<W> {
             vm,
             builtins: BuiltinRegistry::new(),
             host: SessionHost::for_dialect(dialect),
+            raw_argv0: SmallBytes::from("osh"),
             exit_requested: false,
         }
     }
@@ -61,7 +63,30 @@ impl<W: OsWorld> ShellSession<W> {
             vm,
             builtins: BuiltinRegistry::new(),
             host: SessionHost::for_dialect(dialect),
+            raw_argv0: SmallBytes::from("osh"),
             exit_requested: false,
+        }
+    }
+
+    /// Records the original process `argv[0]` before script-name substitution.
+    pub fn set_raw_argv0(&mut self, argv0: SmallBytes) {
+        self.raw_argv0 = argv0;
+    }
+
+    /// Returns the shell's display program basename (matching Zsh diagnostic prefixing).
+    #[must_use]
+    pub fn prog_basename(&self) -> String {
+        let raw = if !self.raw_argv0.is_empty() {
+            self.raw_argv0.as_bytes()
+        } else {
+            self.state.arg0.as_bytes()
+        };
+        let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
+        let clean = base.strip_prefix(b"-").unwrap_or(base);
+        if clean.is_empty() {
+            "osh".to_owned()
+        } else {
+            String::from_utf8_lossy(clean).into_owned()
         }
     }
 
@@ -129,6 +154,7 @@ impl<W: OsWorld> ShellSession<W> {
             &mut self.builtins,
             source,
             false,
+            ParseOrigin::CommandString,
         );
         self.handle_eval_result(res)
     }
@@ -156,53 +182,86 @@ impl<W: OsWorld> ShellSession<W> {
         self.handle_eval_result(res)
     }
 
-    /// Reads and executes a script file via [`OsWorld`].
+    /// Reads and executes a script file via [`OsWorld`], honoring Zsh `PATH_SCRIPT`.
     pub fn run_file(&mut self, path: &[u8]) -> ExitStatus {
-        match read_file_with_meta_via_world(&mut self.world, path) {
-            Ok((bytes, meta)) => {
-                let path_sb = SmallBytes::from_slice(path);
+        let loaded = match read_file_with_meta_via_world(&mut self.world, path) {
+            Ok(ok) => Ok((path.to_vec(), ok.0, ok.1)),
+            Err(err) => {
+                if self.state.get_zsh_option("pathscript") == Some(true)
+                    && !path.is_empty()
+                    && !path.contains(&b'/')
+                {
+                    self.try_read_path_script(path).ok_or(err)
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        match loaded {
+            Ok((resolved_path, bytes, meta)) => {
+                let path_sb = SmallBytes::from_slice(&resolved_path);
                 let prev_comments = self.state.syntax.interactive_comments;
-                let prev_source = self.state.current_source_file.replace(path_sb);
+                let prev_source = self.state.current_source_file.replace(path_sb.clone());
+                let prev_script_name = self.state.script_name.replace(path_sb);
                 self.state.syntax.interactive_comments = true;
                 let diag_prefix = self.state.zsh_diag_prefix(None);
                 let fctx = meta.map(|m| FileCacheCtx {
-                    path,
+                    path: &resolved_path,
                     meta: m,
                     diag_prefix: &diag_prefix,
                 });
                 let status = self.eval_source_with_comments(&bytes, true, fctx);
                 self.state.syntax.interactive_comments = prev_comments;
                 self.state.current_source_file = prev_source;
+                self.state.script_name = prev_script_name;
                 status
             }
-            Err(err) => {
-                write_session_stderr(
-                    &mut self.world,
-                    &format!("{}: {err}", String::from_utf8_lossy(path)),
+            Err(_) => {
+                let prog = if self.raw_argv0.is_empty() {
+                    "osh".to_owned()
+                } else {
+                    String::from_utf8_lossy(self.raw_argv0.as_bytes()).into_owned()
+                };
+                let msg = format!(
+                    "{prog}: can't open input file: {}\n",
+                    String::from_utf8_lossy(path)
                 );
+                write_stderr_all(&mut self.world, msg.as_bytes());
                 self.state.last_status = ExitStatus::NOT_FOUND;
                 ExitStatus::NOT_FOUND
             }
         }
     }
 
-    /// Reads all commands from standard input (FD 0) and executes them incrementally.
-    pub fn run_stdin(&mut self) -> ExitStatus {
-        let mut input = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match self.world.read_fd(Fd::STDIN, &mut buf) {
-                Ok(0) => break,
-                Ok(n) => input.extend_from_slice(&buf[..n]),
-                Err(e) if e.is_interrupted() => continue,
-                Err(e) => {
-                    write_session_stderr(&mut self.world, &format!("stdin read error: {e}"));
-                    self.state.last_status = ExitStatus::FAILURE;
-                    return ExitStatus::FAILURE;
+    fn try_read_path_script(
+        &mut self,
+        name: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>, Option<osh_sys::FileMeta>)> {
+        let path_val = self
+            .state
+            .interner
+            .lookup(b"PATH")
+            .and_then(|sym| self.state.scopes.get(sym, self.state.policy.scope_mode))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b':'))?;
+        for dir in path_val.as_bytes().split(|&b| b == b':') {
+            let mut candidate = Vec::with_capacity(dir.len() + 1 + name.len());
+            if dir.is_empty() {
+                candidate.extend_from_slice(name);
+            } else {
+                candidate.extend_from_slice(dir);
+                if !candidate.ends_with(b"/") {
+                    candidate.push(b'/');
                 }
+                candidate.extend_from_slice(name);
+            }
+            if let Ok((bytes, meta)) = read_file_with_meta_via_world(&mut self.world, &candidate)
+                && meta.is_none_or(|m| !m.is_dir)
+            {
+                return Some((candidate, bytes, meta));
             }
         }
-        self.eval_source(&input)
+        None
     }
 
     /// Sources `path` silently if it exists and is readable (used for `~/.zshenv`, `~/.zshrc`).
@@ -302,7 +361,7 @@ impl<W: OsWorld> ShellSession<W> {
         exit_status
     }
 
-    fn handle_eval_result(&mut self, res: Result<ExitStatus, VmError>) -> ExitStatus {
+    pub(crate) fn handle_eval_result(&mut self, res: Result<ExitStatus, VmError>) -> ExitStatus {
         match res {
             Ok(status) => {
                 self.state.last_status = status;
@@ -324,7 +383,13 @@ impl<W: OsWorld> ShellSession<W> {
                 ExitStatus::SUCCESS
             }
             Err(VmError::SyntaxError(msg)) => {
-                write_session_stderr(&mut self.world, &msg);
+                if self.state.policy.dialect == DialectId::Zsh {
+                    let mut line = msg.into_bytes();
+                    line.push(b'\n');
+                    write_stderr_all(&mut self.world, &line);
+                } else {
+                    write_session_stderr(&mut self.world, &msg);
+                }
                 let code = if self.state.policy.dialect == DialectId::Zsh {
                     ExitStatus::FAILURE
                 } else {

@@ -1,6 +1,8 @@
 //! Pattern matching, zero-copy prefix/suffix trimming, and substitution APIs.
 
+mod approx;
 mod engine;
+mod repeat;
 
 use osh_core::SmallBytes;
 use osh_hir::ReplaceMode;
@@ -198,7 +200,27 @@ impl GlobProgram {
         if let Some(atoms) = &self.linear {
             return engine::match_linear(atoms, text, self.nocase, self.multibyte);
         }
-        engine::match_node(&self.root, text, self.nocase, self.multibyte)
+        engine::match_node_span(&self.root, text, 0, text.len(), self.nocase, self.multibyte)
+    }
+
+    #[inline]
+    fn is_match_span_unchecked(&self, full_text: &[u8], start: usize, end: usize) -> bool {
+        if let Some(atoms) = &self.linear {
+            return engine::match_linear(
+                atoms,
+                &full_text[start..end],
+                self.nocase,
+                self.multibyte,
+            );
+        }
+        engine::match_node_span(
+            &self.root,
+            full_text,
+            start,
+            end,
+            self.nocase,
+            self.multibyte,
+        )
     }
 
     #[inline]
@@ -263,7 +285,7 @@ impl GlobProgram {
             (lo..=hi).find(|&end| {
                 self.valid_boundary(text, end)
                     && self.matches_end_anchor(&text[..end])
-                    && self.is_match_unchecked(&text[..end])
+                    && self.is_match_span_unchecked(text, 0, end)
             })
         }
     }
@@ -284,13 +306,13 @@ impl GlobProgram {
             (min_start..=max_start).find(|&start| {
                 self.valid_boundary(text, start)
                     && self.matches_start_anchor(&text[start..])
-                    && self.is_match_unchecked(&text[start..])
+                    && self.is_match_span_unchecked(text, start, text.len())
             })
         } else {
             (min_start..=max_start).rev().find(|&start| {
                 self.valid_boundary(text, start)
                     && self.matches_start_anchor(&text[start..])
-                    && self.is_match_unchecked(&text[start..])
+                    && self.is_match_span_unchecked(text, start, text.len())
             })
         }
     }
@@ -325,7 +347,8 @@ impl GlobProgram {
             while search_end >= lo {
                 let rel = rfind_subslice(&text[min_search_start..search_end], tlit)?;
                 let end = min_search_start + rel + tlit.len();
-                if self.valid_boundary(text, end) && self.is_match_unchecked(&text[start..end]) {
+                if self.valid_boundary(text, end) && self.is_match_span_unchecked(text, start, end)
+                {
                     return Some(end);
                 }
                 if end <= lo {
@@ -338,7 +361,7 @@ impl GlobProgram {
         (lo..=hi).rev().find(|&end| {
             self.valid_boundary(text, end)
                 && self.matches_end_anchor(&text[start..end])
-                && self.is_match_unchecked(&text[start..end])
+                && self.is_match_span_unchecked(text, start, end)
         })
     }
 

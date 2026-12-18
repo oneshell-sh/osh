@@ -27,8 +27,8 @@ use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::glob_ifs::{
     CshNullGlobTracker, concat_segments_literal, escape_pattern_bytes, expand_brace,
-    expand_field_glob, expand_tilde, field_has_assign_eq, has_glob_meta, read_ifs,
-    render_glob_part, split_field_by_ifs,
+    expand_field_glob, expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
+    parts_have_brace_syntax, read_ifs, render_glob_part, split_field_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -221,11 +221,22 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
             }]));
         }
     }
-    for part in &word.parts[part_start..] {
-        fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
-    }
-
-    let combined = combine_fragments(fragments);
+    let has_brace =
+        !ctx.state.syntax.ignore_braces && parts_have_brace_syntax(&word.parts[part_start..]);
+    let combined = if has_brace {
+        expand_parts_with_braces(
+            ctx,
+            unit,
+            fragments,
+            &word.parts[part_start..],
+            &mut qualifiers,
+        )?
+    } else {
+        for part in &word.parts[part_start..] {
+            fragments.push(expand_part(ctx, unit, part, false, &mut qualifiers)?);
+        }
+        combine_fragments(fragments)
+    };
     let ifs = read_ifs(ctx);
     let ksh_typeset_no_split = ctx.state.syntax.ksh_typeset
         && (glob_mode == GlobMode::SuppressOnAssign
@@ -559,78 +570,128 @@ fn render_zsh_qualifiers_literal(qs: &[ZshGlobQualifier]) -> SmallBytes {
     SmallBytes::from(out)
 }
 
+/// Generic fragment representation shared by Stage-A segment and deferred-brace combination.
+pub(crate) enum AtomFragment<T> {
+    Single(Vec<T>),
+    Splice(Vec<Vec<T>>),
+    Cartesian {
+        items: Vec<Vec<T>>,
+        empty_annihilates: bool,
+    },
+}
+
 /// Combines Stage 1 fragments preserving `Splice` vs `Cartesian` semantics.
 #[must_use]
 pub(crate) fn combine_fragments(fragments: Vec<WordFragment>) -> Vec<Vec<Segment>> {
-    let mut branches: Vec<Vec<Vec<Segment>>> = vec![vec![Vec::new()]];
+    let atom_frags = fragments
+        .into_iter()
+        .map(|f| match f {
+            WordFragment::Single(s) => AtomFragment::Single(s),
+            WordFragment::Splice(items) => AtomFragment::Splice(items),
+            WordFragment::Cartesian {
+                items,
+                empty_annihilates,
+            } => AtomFragment::Cartesian {
+                items,
+                empty_annihilates,
+            },
+        })
+        .collect();
+    combine_atoms(atom_frags)
+}
+
+/// Combines Stage-A fragments with Zsh splice + `RC_EXPAND_PARAM` semantics:
+/// leading splice elements finalize before later Cartesian products, while active Cartesian
+/// elements attach to the first element of a following splice before trailing elements emit.
+#[must_use]
+pub(crate) fn combine_atoms<T: Clone>(fragments: Vec<AtomFragment<T>>) -> Vec<Vec<T>> {
+    let mut done: Vec<Vec<T>> = Vec::new();
+    let mut active: Vec<Vec<T>> = vec![Vec::new()];
     let mut had_any_content = false;
+    let mut annihilated = false;
 
     for frag in fragments {
         match frag {
-            WordFragment::Single(segs) => {
+            AtomFragment::Single(segs) => {
                 if !segs.is_empty() {
                     had_any_content = true;
                 }
-                for branch in &mut branches {
-                    if branch.is_empty() {
-                        branch.push(segs.clone());
-                    } else if let Some(last) = branch.last_mut() {
-                        last.extend(segs.iter().cloned());
+                if !annihilated {
+                    if active.is_empty() {
+                        if !segs.is_empty() {
+                            active.push(segs);
+                        }
+                    } else {
+                        for word in &mut active {
+                            word.extend(segs.iter().cloned());
+                        }
                     }
                 }
             }
-            WordFragment::Splice(items) => {
+            AtomFragment::Splice(items) => {
                 if items.is_empty() {
-                    for branch in &mut branches {
-                        if !had_any_content && branch.len() == 1 && branch[0].is_empty() {
-                            branch.clear();
-                        }
+                    if !had_any_content
+                        && done.is_empty()
+                        && active.len() == 1
+                        && active[0].is_empty()
+                    {
+                        active.clear();
                     }
                 } else {
                     had_any_content = true;
-                    for branch in &mut branches {
-                        if branch.is_empty() {
-                            branch.extend(items.iter().cloned());
+                    if !annihilated {
+                        if active.is_empty() {
+                            active.push(items[0].clone());
                         } else {
-                            if let Some(last) = branch.last_mut() {
-                                last.extend(items[0].iter().cloned());
-                            }
-                            for extra in &items[1..] {
-                                branch.push(extra.clone());
+                            for word in &mut active {
+                                word.extend(items[0].iter().cloned());
                             }
                         }
                     }
+                    if items.len() > 1 {
+                        done.append(&mut active);
+                        for extra in &items[1..items.len() - 1] {
+                            done.push(extra.clone());
+                        }
+                        active.push(items[items.len() - 1].clone());
+                        annihilated = false;
+                    }
                 }
             }
-            WordFragment::Cartesian {
+            AtomFragment::Cartesian {
                 items,
                 empty_annihilates,
             } => {
                 if items.is_empty() {
                     if empty_annihilates {
-                        branches.clear();
+                        active.clear();
+                        annihilated = true;
                     }
                 } else {
                     had_any_content = true;
-                    let mut next_branches = Vec::with_capacity(branches.len() * items.len());
-                    for branch in &branches {
-                        for item in &items {
-                            let mut cloned = branch.clone();
-                            if cloned.is_empty() {
-                                cloned.push(item.clone());
-                            } else if let Some(last) = cloned.last_mut() {
-                                last.extend(item.iter().cloned());
+                    if !annihilated {
+                        if active.is_empty() {
+                            active = items;
+                        } else {
+                            let mut next = Vec::with_capacity(active.len() * items.len());
+                            for base in &active {
+                                for item in &items {
+                                    let mut merged = Vec::with_capacity(base.len() + item.len());
+                                    merged.extend(base.iter().cloned());
+                                    merged.extend(item.iter().cloned());
+                                    next.push(merged);
+                                }
                             }
-                            next_branches.push(cloned);
+                            active = next;
                         }
                     }
-                    branches = next_branches;
                 }
             }
         }
     }
 
-    branches.into_iter().flatten().collect()
+    done.extend(active);
+    done
 }
 
 pub(super) fn append_fragment_scalar(frag: &WordFragment, sep: Option<u8>, buf: &mut Vec<u8>) {

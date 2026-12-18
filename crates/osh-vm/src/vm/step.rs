@@ -7,7 +7,7 @@ pub(crate) mod special;
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus};
-use osh_hir::{FlowControl, LoopStmt, Stmt};
+use osh_hir::{LoopStmt, Stmt};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeFrame, ScopeKind, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -138,9 +138,18 @@ impl ShellVm {
                                     .interner
                                     .try_resolve(func_name)
                                     .map_or("osh".into(), |b| String::from_utf8_lossy(b));
-                                let msg = format!(
-                                    "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
-                                );
+                                let msg = if state.policy.dialect == osh_core::DialectId::Zsh
+                                    && state.current_lineno > 0
+                                {
+                                    format!(
+                                        "{name_s}:{}: maximum nested function level reached; increase FUNCNEST?\n",
+                                        state.current_lineno
+                                    )
+                                } else {
+                                    format!(
+                                        "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
+                                    )
+                                };
                                 let _ = crate::redir::write_all_fd(
                                     world,
                                     osh_core::Fd::STDERR,
@@ -509,7 +518,10 @@ impl ShellVm {
                         other => Ok(other),
                     }
                 }
-                Op::Flow(stmt_id) => self.op_flow(unit, stmt_id, state, world, builtins, host),
+                Op::Flow(stmt_id) => {
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    nullcmd::exec_flow_stmt(&mut ctx, frames, unit, stmt_id)
+                }
                 Op::Safepoint => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
                     poll_signal_traps(&mut ctx)?;
@@ -589,54 +601,6 @@ impl ShellVm {
             frame.pc = next_test_pc as usize;
         }
         Ok(())
-    }
-
-    fn op_flow<W: OsWorld, B: BuiltinDispatcher<W>>(
-        &mut self,
-        unit: &Arc<osh_hir::HirUnit>,
-        stmt_id: osh_hir::StmtId,
-        state: &mut ShellState,
-        world: &mut W,
-        builtins: &mut B,
-        host: &mut dyn EvalHost<W>,
-    ) -> Result<ControlFlow, VmError> {
-        let Some((Stmt::Flow(fc), _)) = unit.stmt(stmt_id) else {
-            return Ok(ControlFlow::Normal);
-        };
-        let mut eval_opt_num = |w: Option<osh_hir::WordId>| -> Result<Option<i64>, VmError> {
-            match w {
-                Some(wid) => {
-                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    let raw = expand_word_scalar(&mut ctx, unit, wid)?;
-                    Ok(Some(
-                        coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int(),
-                    ))
-                }
-                None => Ok(None),
-            }
-        };
-        match fc {
-            FlowControl::Return(w) => {
-                let code = eval_opt_num(*w)?.map_or(state.last_status, |n| ExitStatus(n as i32));
-                state.zerr_already_fired = false;
-                state.last_status = code;
-                Ok(ControlFlow::Return(code))
-            }
-            FlowControl::Exit(w) => {
-                let code =
-                    eval_opt_num(*w)?.map_or(state.last_status, |n| ExitStatus((n & 0xff) as i32));
-                state.last_status = code;
-                Ok(ControlFlow::Exit(code))
-            }
-            FlowControl::Break(w) => {
-                let levels = eval_opt_num(*w)?.unwrap_or(1).max(1) as u32;
-                Ok(ControlFlow::Break(levels))
-            }
-            FlowControl::Continue(w) => {
-                let levels = eval_opt_num(*w)?.unwrap_or(1).max(1) as u32;
-                Ok(ControlFlow::Continue(levels))
-            }
-        }
     }
 }
 

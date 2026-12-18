@@ -187,7 +187,7 @@ impl ZStyleTable {
     where
         F: FnMut(&[u8], &[u8]) -> bool,
     {
-        let mut best: Option<(PatternScore, &[SmallBytes])> = None;
+        let mut best: Option<((usize, usize), &[SmallBytes])> = None;
         for rule in &self.rules {
             if rule.style.as_bytes() != style {
                 continue;
@@ -196,12 +196,65 @@ impl ZStyleTable {
             if !matcher(pat, context) {
                 continue;
             }
-            let score = pattern_specificity(pat);
+            let score = Self::pattern_weight(pat);
             if best.is_none_or(|(best_score, _)| score > best_score) {
                 best = Some((score, rule.values.as_slice()));
             }
         }
         best.map(|(_, vals)| vals)
+    }
+
+    /// Computes Zsh's `zstyle` pattern specificity weight `(colon_count, component_score)`.
+    ///
+    /// Matches Zsh `Src/Modules/zutil.c`: patterns with more unescaped `:` separators have
+    /// higher weight; within the same colon count, each component contributes `2` if it has
+    /// no pattern metacharacters, `1` for a non-trivial pattern, and `0` for standalone `*`.
+    #[must_use]
+    pub fn pattern_weight(pattern: &[u8]) -> (usize, usize) {
+        let mut colons = 0usize;
+        let mut score = 0usize;
+        let mut comp_score = 2usize;
+        let mut comp_len = 0usize;
+        let mut comp_is_only_star = false;
+        let mut i = 0usize;
+        while i < pattern.len() {
+            let b = pattern[i];
+            if b == b'\\' && i + 1 < pattern.len() {
+                comp_len += 1;
+                comp_is_only_star = false;
+                i += 2;
+                continue;
+            }
+            if b == b':' {
+                if !comp_is_only_star {
+                    score += comp_score;
+                }
+                colons += 1;
+                comp_score = 2;
+                comp_len = 0;
+                comp_is_only_star = false;
+                i += 1;
+                continue;
+            }
+            if comp_len == 0 && b == b'*' {
+                comp_is_only_star = true;
+                comp_score = 1;
+            } else {
+                comp_is_only_star = false;
+                if matches!(
+                    b,
+                    b'(' | b'|' | b'*' | b'[' | b'<' | b'~' | b'#' | b'^' | b'?'
+                ) {
+                    comp_score = 1;
+                }
+            }
+            comp_len += 1;
+            i += 1;
+        }
+        if !comp_is_only_star {
+            score += comp_score;
+        }
+        (colons, score)
     }
 
     /// Returns the number of registered `zstyle` rules.
@@ -221,30 +274,6 @@ impl ZStyleTable {
     /// Removes all `zstyle` rules.
     pub fn clear(&mut self) {
         self.rules.clear();
-    }
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct PatternScore {
-    exact: bool,
-    literal_bytes: usize,
-    pattern_len: usize,
-}
-
-fn pattern_specificity(pattern: &[u8]) -> PatternScore {
-    let mut literal_bytes = 0usize;
-    let mut has_wildcard = false;
-    for &b in pattern {
-        if matches!(b, b'*' | b'?' | b'[' | b']') {
-            has_wildcard = true;
-        } else {
-            literal_bytes += 1;
-        }
-    }
-    PatternScore {
-        exact: !has_wildcard,
-        literal_bytes,
-        pattern_len: pattern.len(),
     }
 }
 

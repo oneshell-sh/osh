@@ -283,6 +283,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(res) = last_res {
         statuses.push(res?);
     }
+    crate::vm::traps::poll_signal_traps(ctx)?;
     Ok(Some(statuses))
 }
 
@@ -370,7 +371,8 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => return Err(VmError::Sys(err)),
     };
     ctx.state.last_status = st;
-    Ok(st)
+    crate::vm::traps::poll_signal_traps(ctx)?;
+    Ok(ctx.state.last_status)
 }
 
 fn capture_stdout_inproc<W: OsWorld, B: BuiltinDispatcher<W>>(

@@ -11,7 +11,10 @@ use super::format::{
     FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, collect_visible_slots, encode_float_fmt,
     encode_int_base, format_var_assign_only,
 };
-use super::tied::{ensure_special_tied_initialized, special_tied_peer};
+use super::tied::{
+    check_local_special_decl, ensure_special_tied_initialized, materialize_unhidden_lazy_special,
+    special_tied_peer,
+};
 use crate::util::{
     eval_arith_int_arg, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
     write_shell_stderr,
@@ -266,7 +269,8 @@ pub(super) fn update_slot_flags(
     };
     let mut resync_tied: Option<Value> = None;
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        if slot.flags.contains(VarFlags::READONLY) && !remove.is_empty() {
+        let non_hide_rem = remove.difference(VarFlags::HIDE_SPECIAL);
+        if slot.flags.contains(VarFlags::READONLY) && !non_hide_rem.is_empty() {
             return Err(VmError::State(osh_state::StateError::ReadonlyVariable {
                 name: sym,
             }));
@@ -375,7 +379,14 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
     for (sym, existing_val, existing_flags) in matched {
         if make_local {
             let target_frame = local_frame_idx(state);
-            let exists_in_local = state.scopes.frames[target_frame].find_slot(sym).is_some();
+            let exists_in_local = state.scopes.frames[target_frame]
+                .find_slot(sym)
+                .is_some_and(|si| {
+                    matches!(
+                        state.scopes.frames[target_frame].slots[si],
+                        ScopeCell::Slot(_)
+                    )
+                });
             if exists_in_local {
                 if let Err(err) = update_slot_flags(
                     state,
@@ -523,6 +534,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         });
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
+        let exists_in_target_slot = existing_in_target.is_some();
 
         if make_local
             && existing_is_private
@@ -604,8 +616,12 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         };
 
         if make_local {
-            let target_frame = local_frame_idx(state);
-            let exists_in_local = state.scopes.frames[target_frame].find_slot(sym).is_some();
+            let exists_in_local = exists_in_target_slot;
+            if !exists_in_local
+                && check_local_special_decl(name_b, sym, val_opt.is_some(), opts, state, world)?
+            {
+                continue;
+            }
             let val_to_set = match initial_val {
                 Some(v) => Some(v),
                 None if exists_in_local => None,
@@ -665,6 +681,11 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     continue;
                 }
             } else if !already_exists {
+                if opts.remove_flags.contains(VarFlags::HIDE_SPECIAL)
+                    && materialize_unhidden_lazy_special(name_b, false, state, world)
+                {
+                    continue;
+                }
                 let default_val = if typeset_to_unset {
                     None
                 } else if opts.add_flags.contains(VarFlags::INTEGER) {

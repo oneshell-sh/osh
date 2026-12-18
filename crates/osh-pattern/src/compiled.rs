@@ -2,10 +2,12 @@
 
 mod anchors;
 pub(crate) mod char_class;
+mod normalize;
 mod parser;
 
 pub(crate) use anchors::{PatternAnchors, ends_with_bytes, starts_with_bytes};
 pub(crate) use char_class::UnicodeCharClass;
+use normalize::{classify_node, extract_linear, normalize_node};
 
 use osh_core::SmallBytes;
 use osh_hir::{CharClassItem, ExtGlobKind, GlobPart, HirUnit, WordExpr, WordId, WordPart};
@@ -172,6 +174,14 @@ impl ByteSet {
         }
     }
 
+    pub(crate) fn fold_ascii_lower_to_upper(&mut self) {
+        for byte in b'a'..=b'z' {
+            if self.contains(byte) {
+                self.insert(byte.to_ascii_uppercase());
+            }
+        }
+    }
+
     pub(crate) fn insert_posix_class(&mut self, name: &[u8]) -> bool {
         self.insert_posix_class_with_env(name, PatternEnv::default())
     }
@@ -245,11 +255,23 @@ pub(crate) enum LinearAtom {
     Star,
 }
 
+/// Case-matching mode controlled by Zsh `(#i)`, `(#I)`, and `(#l)` globbing flags.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum CaseMode {
+    Sensitive,
+    Insensitive,
+    LowerMatchesUpper,
+}
+
 /// AST node inside a compiled [`GlobProgram`].
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) enum GlobNode {
     Seq(Vec<GlobNode>),
     Literal(SmallBytes),
+    LiteralCase {
+        bytes: SmallBytes,
+        mode: CaseMode,
+    },
     AnyByte,
     CharClass(ByteSet),
     UnicodeClass(Box<UnicodeCharClass>),
@@ -265,12 +287,17 @@ pub(crate) enum GlobNode {
         include: Box<GlobNode>,
         excludes: Vec<GlobNode>,
     },
+    Approx {
+        max_errors: u8,
+        inner: Box<GlobNode>,
+    },
     NumericRange {
         start: Option<u64>,
         end: Option<u64>,
     },
     StartAnchor,
     EndAnchor,
+    NeverMatch,
 }
 
 /// Compiled general glob program supporting POSIX, Bash/Ksh extglob, and Zsh `EXTENDED_GLOB`.
@@ -560,156 +587,5 @@ pub(super) fn wrap_extglob(kind: ExtGlobKind, inner: GlobNode) -> GlobNode {
         },
         ExtGlobKind::ExactlyOne => inner,
         ExtGlobKind::Not => GlobNode::Negate(Box::new(inner)),
-    }
-}
-
-fn can_fast_path(bytes: &[u8], nocase: bool) -> bool {
-    !nocase || !bytes.iter().any(u8::is_ascii_alphabetic)
-}
-
-fn classify_node(root: GlobNode, nocase: bool) -> Pattern {
-    match &root {
-        GlobNode::Literal(lit) if can_fast_path(lit.as_bytes(), nocase) => {
-            return Pattern::Literal(lit.clone());
-        }
-        GlobNode::Star => {
-            return Pattern::PrefixWildcard {
-                suffix: SmallBytes::empty(),
-            };
-        }
-        GlobNode::Seq(nodes) => match nodes.as_slice() {
-            [] => return Pattern::Literal(SmallBytes::empty()),
-            [GlobNode::Star, GlobNode::Literal(suffix)]
-                if can_fast_path(suffix.as_bytes(), nocase) =>
-            {
-                return Pattern::PrefixWildcard {
-                    suffix: suffix.clone(),
-                };
-            }
-            [GlobNode::Literal(prefix), GlobNode::Star]
-                if can_fast_path(prefix.as_bytes(), nocase) =>
-            {
-                return Pattern::SuffixWildcard {
-                    prefix: prefix.clone(),
-                };
-            }
-            [GlobNode::Star, GlobNode::Literal(mid), GlobNode::Star]
-                if can_fast_path(mid.as_bytes(), nocase) =>
-            {
-                return Pattern::Contains(mid.clone());
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-    Pattern::Glob(GlobProgram::from_node(root, nocase))
-}
-
-fn push_normalized_seq_item(node: GlobNode, lit_buf: &mut Vec<u8>, flat: &mut Vec<GlobNode>) {
-    match node {
-        GlobNode::Literal(b) => lit_buf.extend_from_slice(b.as_bytes()),
-        GlobNode::Seq(inner) => {
-            for sub in inner {
-                push_normalized_seq_item(sub, lit_buf, flat);
-            }
-        }
-        GlobNode::Star => {
-            if !lit_buf.is_empty() {
-                flat.push(GlobNode::Literal(SmallBytes::from_slice(lit_buf)));
-                lit_buf.clear();
-            }
-            if !matches!(flat.last(), Some(GlobNode::Star)) {
-                flat.push(GlobNode::Star);
-            }
-        }
-        other => {
-            if !lit_buf.is_empty() {
-                flat.push(GlobNode::Literal(SmallBytes::from_slice(lit_buf)));
-                lit_buf.clear();
-            }
-            flat.push(other);
-        }
-    }
-}
-
-fn normalize_node(node: GlobNode) -> GlobNode {
-    match node {
-        GlobNode::Seq(nodes) => {
-            let mut flat = Vec::with_capacity(nodes.len());
-            let mut lit_buf = Vec::new();
-            for raw in nodes {
-                push_normalized_seq_item(normalize_node(raw), &mut lit_buf, &mut flat);
-            }
-            if !lit_buf.is_empty() {
-                flat.push(GlobNode::Literal(SmallBytes::from_slice(&lit_buf)));
-            }
-            match flat.len() {
-                0 => GlobNode::Literal(SmallBytes::empty()),
-                1 => flat.pop().expect("len == 1"),
-                _ => GlobNode::Seq(flat),
-            }
-        }
-        GlobNode::Alt(branches) => {
-            let mut normalized: Vec<GlobNode> = branches.into_iter().map(normalize_node).collect();
-            if normalized.len() == 1 {
-                normalized.pop().expect("len == 1")
-            } else {
-                GlobNode::Alt(normalized)
-            }
-        }
-        GlobNode::Repeat { inner, min, max } => GlobNode::Repeat {
-            inner: Box::new(normalize_node(*inner)),
-            min,
-            max,
-        },
-        GlobNode::Negate(inner) => GlobNode::Negate(Box::new(normalize_node(*inner))),
-        GlobNode::Exclude { include, excludes } => GlobNode::Exclude {
-            include: Box::new(normalize_node(*include)),
-            excludes: excludes.into_iter().map(normalize_node).collect(),
-        },
-        other => other,
-    }
-}
-
-fn extract_linear(root: &GlobNode) -> Option<Vec<LinearAtom>> {
-    let mut out = Vec::new();
-    collect_linear(root, &mut out)?;
-    Some(out)
-}
-
-fn collect_linear(node: &GlobNode, out: &mut Vec<LinearAtom>) -> Option<()> {
-    match node {
-        GlobNode::Literal(b) => {
-            out.extend(b.as_bytes().iter().copied().map(LinearAtom::Byte));
-            Some(())
-        }
-        GlobNode::AnyByte => {
-            out.push(LinearAtom::AnyByte);
-            Some(())
-        }
-        GlobNode::CharClass(set) => {
-            out.push(LinearAtom::Class(*set));
-            Some(())
-        }
-        GlobNode::Star => {
-            if !matches!(out.last(), Some(LinearAtom::Star)) {
-                out.push(LinearAtom::Star);
-            }
-            Some(())
-        }
-        GlobNode::Seq(nodes) => {
-            for n in nodes {
-                collect_linear(n, out)?;
-            }
-            Some(())
-        }
-        GlobNode::Alt(_)
-        | GlobNode::UnicodeClass(_)
-        | GlobNode::Repeat { .. }
-        | GlobNode::Negate(_)
-        | GlobNode::Exclude { .. }
-        | GlobNode::NumericRange { .. }
-        | GlobNode::StartAnchor
-        | GlobNode::EndAnchor => None,
     }
 }

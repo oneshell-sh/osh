@@ -105,10 +105,12 @@ pub(crate) fn ends_with_bytes(text: &[u8], suffix: &[u8], nocase: bool) -> bool 
 
 fn node_bounds(node: &GlobNode, multibyte: bool) -> (usize, Option<usize>) {
     match node {
-        GlobNode::Literal(b) => (b.len(), Some(b.len())),
+        GlobNode::Literal(b) | GlobNode::LiteralCase { bytes: b, .. } => (b.len(), Some(b.len())),
         GlobNode::AnyByte | GlobNode::UnicodeClass(_) => (1, Some(if multibyte { 4 } else { 1 })),
         GlobNode::CharClass(_) => (1, Some(1)),
-        GlobNode::Star | GlobNode::Negate(_) => (0, None),
+        GlobNode::Star | GlobNode::Negate(_) | GlobNode::Approx { .. } | GlobNode::NeverMatch => {
+            (0, None)
+        }
         GlobNode::StartAnchor | GlobNode::EndAnchor => (0, Some(0)),
         GlobNode::NumericRange { .. } => (1, None),
         GlobNode::Seq(nodes) => {
@@ -191,14 +193,17 @@ fn leading_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Repeat { inner, min, .. } if *min >= 1 => leading_literal(inner),
         GlobNode::Exclude { include, .. } => leading_literal(include),
         GlobNode::AnyByte
+        | GlobNode::LiteralCase { .. }
         | GlobNode::CharClass(_)
         | GlobNode::UnicodeClass(_)
         | GlobNode::Star
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
+        | GlobNode::Approx { .. }
         | GlobNode::NumericRange { .. }
         | GlobNode::StartAnchor
-        | GlobNode::EndAnchor => Vec::new(),
+        | GlobNode::EndAnchor
+        | GlobNode::NeverMatch => Vec::new(),
     }
 }
 
@@ -252,14 +257,17 @@ fn trailing_literal(node: &GlobNode) -> Vec<u8> {
         GlobNode::Repeat { inner, min, .. } if *min >= 1 => trailing_literal(inner),
         GlobNode::Exclude { include, .. } => trailing_literal(include),
         GlobNode::AnyByte
+        | GlobNode::LiteralCase { .. }
         | GlobNode::CharClass(_)
         | GlobNode::UnicodeClass(_)
         | GlobNode::Star
         | GlobNode::Repeat { .. }
         | GlobNode::Negate(_)
+        | GlobNode::Approx { .. }
         | GlobNode::NumericRange { .. }
         | GlobNode::StartAnchor
-        | GlobNode::EndAnchor => Vec::new(),
+        | GlobNode::EndAnchor
+        | GlobNode::NeverMatch => Vec::new(),
     }
 }
 
@@ -269,9 +277,13 @@ fn possible_first_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             Some(&byte) => Some(ByteSet::singleton(byte, nocase)),
             None => Some(ByteSet::empty()),
         },
-        GlobNode::AnyByte | GlobNode::UnicodeClass(_) | GlobNode::Star | GlobNode::Negate(_) => {
-            None
-        }
+        GlobNode::AnyByte
+        | GlobNode::LiteralCase { .. }
+        | GlobNode::UnicodeClass(_)
+        | GlobNode::Star
+        | GlobNode::Negate(_)
+        | GlobNode::Approx { .. }
+        | GlobNode::NeverMatch => None,
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),
@@ -309,9 +321,13 @@ fn possible_last_bytes(node: &GlobNode, nocase: bool) -> Option<ByteSet> {
             Some(&byte) => Some(ByteSet::singleton(byte, nocase)),
             None => Some(ByteSet::empty()),
         },
-        GlobNode::AnyByte | GlobNode::UnicodeClass(_) | GlobNode::Star | GlobNode::Negate(_) => {
-            None
-        }
+        GlobNode::AnyByte
+        | GlobNode::LiteralCase { .. }
+        | GlobNode::UnicodeClass(_)
+        | GlobNode::Star
+        | GlobNode::Negate(_)
+        | GlobNode::Approx { .. }
+        | GlobNode::NeverMatch => None,
         GlobNode::CharClass(set) => Some(*set),
         GlobNode::NumericRange { .. } => Some(ByteSet::ascii_digits()),
         GlobNode::StartAnchor | GlobNode::EndAnchor => Some(ByteSet::empty()),

@@ -25,12 +25,14 @@ pub enum RunMode {
 pub struct CliConfig {
     pub mode: RunMode,
     pub dialect: DialectId,
+    pub emulate: Option<&'static str>,
     pub no_rcs: bool,
     pub interactive: bool,
     /// Explicit `-i` (`Some(true)`) or `+i` (`Some(false)`) passed on the command line.
     pub interactive_explicit: Option<bool>,
     pub login: bool,
     pub jit_enabled: bool,
+    pub raw_argv0: SmallBytes,
     pub arg0: SmallBytes,
     pub positional: Vec<SmallBytes>,
     pub short_opts: Vec<(u8, bool)>,
@@ -54,6 +56,7 @@ impl CliConfig {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct CliError {
     pub message: String,
+    pub exit_code: i32,
 }
 
 impl std::fmt::Display for CliError {
@@ -97,6 +100,9 @@ where
         .unwrap_or_else(|| SmallBytes::from("osh"));
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
     let mut dialect = dialect_from_argv0(raw_arg0.as_bytes());
+    let mut emulate: Option<&'static str> = None;
+    let mut sh_letters = dialect == DialectId::Posix;
+    let err_code = if dialect == DialectId::Zsh { 1 } else { 2 };
     let mut no_rcs = false;
     let mut interactive = false;
     let mut interactive_explicit: Option<bool> = None;
@@ -117,11 +123,13 @@ where
             return Ok(CliConfig {
                 mode: RunMode::Version,
                 dialect,
+                emulate,
                 no_rcs: true,
                 interactive: false,
                 interactive_explicit: Some(false),
                 login: false,
                 jit_enabled,
+                raw_argv0: raw_arg0.clone(),
                 arg0: raw_arg0,
                 positional: Vec::new(),
                 short_opts,
@@ -132,16 +140,38 @@ where
             return Ok(CliConfig {
                 mode: RunMode::Help,
                 dialect,
+                emulate,
                 no_rcs: true,
                 interactive: false,
                 interactive_explicit: Some(false),
                 login: false,
                 jit_enabled,
+                raw_argv0: raw_arg0.clone(),
                 arg0: raw_arg0,
                 positional: Vec::new(),
                 short_opts,
                 named_opts,
             });
+        }
+        if bytes == b"--emulate" {
+            if idx != 1 {
+                return Err(CliError {
+                    message: "--emulate: must precede other options".to_owned(),
+                    exit_code: 1,
+                });
+            }
+            idx += 1;
+            let Some(val) = raw_args.get(idx) else {
+                return Err(CliError {
+                    message: "--emulate: argument required".to_owned(),
+                    exit_code: 1,
+                });
+            };
+            let mode = parse_emulate_arg(val.as_bytes());
+            emulate = Some(mode);
+            sh_letters = matches!(mode, "sh" | "ksh");
+            idx += 1;
+            continue;
         }
         if bytes == b"--no-rcs" {
             no_rcs = true;
@@ -163,26 +193,29 @@ where
             let Some(val) = raw_args.get(idx) else {
                 return Err(CliError {
                     message: "option requires an argument: --dialect".to_owned(),
+                    exit_code: err_code,
                 });
             };
-            dialect = parse_dialect(val.as_bytes())?;
+            dialect = parse_dialect(val.as_bytes(), err_code)?;
+            sh_letters = dialect == DialectId::Posix;
             idx += 1;
             continue;
         }
         if let Some(rest) = bytes.strip_prefix(b"--dialect=") {
-            dialect = parse_dialect(rest)?;
+            dialect = parse_dialect(rest, err_code)?;
+            sh_letters = dialect == DialectId::Posix;
             idx += 1;
             continue;
         }
         if bytes.starts_with(b"--") {
             return Err(CliError {
                 message: format!("unknown option: {}", String::from_utf8_lossy(bytes)),
+                exit_code: err_code,
             });
         }
 
         if bytes.len() >= 2 && (bytes[0] == b'-' || bytes[0] == b'+') {
             let enable = bytes[0] == b'-';
-            let sh_letters = dialect == DialectId::Posix;
             let mut ci = 1usize;
             let mut consumed_next = false;
             let mut end_options = false;
@@ -212,6 +245,7 @@ where
                         } else {
                             return Err(CliError {
                                 message: "option requires an argument: -o".to_owned(),
+                                exit_code: err_code,
                             });
                         };
                         named_opts.push((opt, enable));
@@ -230,6 +264,7 @@ where
                                 if enable { '-' } else { '+' },
                                 other as char
                             ),
+                            exit_code: err_code,
                         });
                     }
                 }
@@ -249,22 +284,25 @@ where
         let Some(cmd) = raw_args.get(idx).cloned() else {
             return Err(CliError {
                 message: "string expected after -c".to_owned(),
+                exit_code: err_code,
             });
         };
         let rest = &raw_args[idx + 1..];
         let (arg0, positional) = if let Some((first, tail)) = rest.split_first() {
             (first.clone(), tail.to_vec())
         } else {
-            (raw_arg0, Vec::new())
+            (raw_arg0.clone(), Vec::new())
         };
         return Ok(CliConfig {
             mode: RunMode::Command(cmd),
             dialect,
+            emulate,
             no_rcs,
             interactive,
             interactive_explicit,
             login,
             jit_enabled,
+            raw_argv0: raw_arg0,
             arg0,
             positional,
             short_opts,
@@ -276,11 +314,13 @@ where
         return Ok(CliConfig {
             mode: RunMode::Script(script.clone()),
             dialect,
+            emulate,
             no_rcs,
             interactive,
             interactive_explicit,
             login,
             jit_enabled,
+            raw_argv0: raw_arg0,
             arg0: script.clone(),
             positional: tail.to_vec(),
             short_opts,
@@ -291,11 +331,13 @@ where
     Ok(CliConfig {
         mode: RunMode::Stdin,
         dialect,
+        emulate,
         no_rcs,
         interactive,
         interactive_explicit,
         login,
         jit_enabled,
+        raw_argv0: raw_arg0.clone(),
         arg0: raw_arg0,
         positional: raw_args[idx..].to_vec(),
         short_opts,
@@ -303,7 +345,17 @@ where
     })
 }
 
-fn parse_dialect(raw: &[u8]) -> Result<DialectId, CliError> {
+fn parse_emulate_arg(raw: &[u8]) -> &'static str {
+    let trimmed = raw.strip_prefix(b"-").unwrap_or(raw);
+    match trimmed.first().copied() {
+        Some(b'k') => "ksh",
+        Some(b's' | b'b') => "sh",
+        Some(b'c') => "csh",
+        _ => "zsh",
+    }
+}
+
+fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
     match raw {
         b"zsh" => Ok(DialectId::Zsh),
         b"posix" | b"sh" => Ok(DialectId::Posix),
@@ -311,6 +363,7 @@ fn parse_dialect(raw: &[u8]) -> Result<DialectId, CliError> {
         b"fish" => Ok(DialectId::Fish),
         _ => Err(CliError {
             message: format!("unknown dialect: {}", String::from_utf8_lossy(raw)),
+            exit_code,
         }),
     }
 }

@@ -23,7 +23,9 @@ pub(crate) use history::{builtin_fc, builtin_history};
 pub(crate) use limit::{builtin_limit, builtin_ulimit, builtin_unlimit};
 pub(crate) use pcre::{builtin_pcre_compile, builtin_pcre_match, builtin_pcre_study};
 pub(crate) use stat::builtin_zstat;
-pub(crate) use sys::{builtin_sysopen, builtin_sysread, builtin_syswrite, builtin_zsystem};
+pub(crate) use sys::{
+    builtin_sysopen, builtin_sysread, builtin_syswrite, builtin_zselect, builtin_zsystem,
+};
 pub(crate) use zpty::builtin_zpty;
 pub(crate) use zsh_misc::{
     builtin_bg, builtin_disable, builtin_disown, builtin_enable, builtin_fg, builtin_functions,

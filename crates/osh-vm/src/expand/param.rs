@@ -5,10 +5,10 @@ mod fast;
 pub(crate) mod ops;
 pub(crate) mod quote_ops;
 pub(crate) mod slice_ops;
+mod trim_ops;
 
 use osh_core::{ArrayBase, ConcatMode, DialectId, SmallBytes, Symbol};
-use osh_hir::{HirUnit, ParamExpand, ParamOp, Subscript, TrimSide, ZshParamFlag};
-use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_hir::{HirUnit, ParamExpand, ParamOp, Subscript, ZshParamFlag};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -19,16 +19,14 @@ use crate::expand::lazy_params::{
 };
 use crate::expand::modifiers::apply_zsh_modifiers;
 use crate::expand::param::slice_ops::{
-    active_str_indexing, apply_colon_slice, apply_subscript, join_with_ifs,
-    normalize_replace_anchors, resolve_indirect_p,
+    active_str_indexing, apply_colon_slice, apply_subscript, join_with_ifs, resolve_indirect_p,
 };
-use crate::expand::subscript::{apply_array_filter, param_val_len};
+use crate::expand::subscript::param_val_len;
 use crate::expand::zsh_flags::{
     ConsumedZshFlags, ParamVal, ZshFlagContext, apply_dquote_join_before_op, apply_zsh_flags,
 };
 use crate::expand::{
-    GlobMode, Segment, WordFragment, expand_word_fields_with_glob, expand_word_pattern,
-    expand_word_scalar,
+    GlobMode, Segment, WordFragment, expand_word_fields_with_glob, expand_word_scalar,
 };
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -79,7 +77,12 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(fallback_frag);
     }
 
-    let (raw_value, mixed_glob_segments, preserve_dquote_arr) = eval_param_value_full(
+    let ParamEvalFull {
+        val: raw_value,
+        mixed_glob_segments,
+        preserve_dquote_arr,
+        force_glob,
+    } = eval_param_value_full(
         ctx,
         unit,
         param,
@@ -90,12 +93,13 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(segs) = mixed_glob_segments {
         return Ok(WordFragment::Single(segs));
     }
+    let eff_glob = glob_eligible || (force_glob && !in_double_quotes);
     let make_seg = |bytes: SmallBytes| {
         vec![Segment {
             bytes,
             quoted: in_double_quotes,
             split_eligible,
-            glob_eligible,
+            glob_eligible: eff_glob,
         }]
     };
 
@@ -197,7 +201,9 @@ pub(super) fn preserves_array_in_dquotes(unit: &HirUnit, param: &ParamExpand) ->
     {
         return true;
     }
-    if let osh_hir::ParamTarget::Nested(ref inner) = param.target {
+    if ops::has_raw_flag(&param.zsh_flags, b":slice")
+        && let osh_hir::ParamTarget::Nested(ref inner) = param.target
+    {
         return preserves_array_in_dquotes(unit, inner);
     }
     false
@@ -219,8 +225,15 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<ParamVal, VmError> {
-    let (val, _, _) = eval_param_value_full(ctx, unit, param, in_double_quotes, false, false)?;
-    Ok(val)
+    let eval = eval_param_value_full(ctx, unit, param, in_double_quotes, false, false)?;
+    Ok(eval.val)
+}
+
+struct ParamEvalFull {
+    val: ParamVal,
+    mixed_glob_segments: Option<Vec<Segment>>,
+    preserve_dquote_arr: bool,
+    force_glob: bool,
 }
 
 fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -230,11 +243,16 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
     base_glob_eligible: bool,
     base_split_eligible: bool,
-) -> Result<(ParamVal, Option<Vec<Segment>>, bool), VmError> {
+) -> Result<ParamEvalFull, VmError> {
     if let Some(prefix_val) =
         bash_ops::try_eval_bash_prefix_names(ctx, &param.target, &param.zsh_flags)
     {
-        return Ok((prefix_val, None, false));
+        return Ok(ParamEvalFull {
+            val: prefix_val,
+            mixed_glob_segments: None,
+            preserve_dquote_arr: false,
+            force_glob: false,
+        });
     }
     let has_indirect_p = param.zsh_flags.iter().any(|f| {
         matches!(f, ZshParamFlag::EvalParam)
@@ -280,17 +298,23 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?
         };
-        return Ok((
-            ParamVal::Scalar(SmallBytes::from(if exists { "1" } else { "0" })),
-            None,
-            false,
-        ));
+        return Ok(ParamEvalFull {
+            val: ParamVal::Scalar(SmallBytes::from(if exists { "1" } else { "0" })),
+            mixed_glob_segments: None,
+            preserve_dquote_arr: false,
+            force_glob: false,
+        });
     }
 
     if !(ctx.state.policy.dialect == DialectId::Bash && matches!(param.op, ParamOp::Length))
         && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
     {
-        return Ok((fast_val, None, false));
+        return Ok(ParamEvalFull {
+            val: fast_val,
+            mixed_glob_segments: None,
+            preserve_dquote_arr: false,
+            force_glob: false,
+        });
     }
 
     let wants_keys_flag = param
@@ -344,7 +368,24 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             val = sp;
         }
 
-        // Zsh `(P)` flag: indirect variable lookup uses raw stored value (pre `-u`/`-l`).
+        // Zsh Rule 3: regular `[sub]` applies to the parameter BEFORE `(P)` indirect name lookup
+        // (`${(P)A[k]}`, `${${(P)foo[1,6]}[1,3]}`); `:offset:len` slices apply AFTER `(P)`.
+        if !is_colon_slice
+            && !skip_sub_for_op_keys
+            && let Some(ref sub) = param.subscript
+        {
+            val = apply_subscript(
+                ctx,
+                unit,
+                val,
+                sub,
+                in_double_quotes,
+                wants_keys_flag,
+                wants_values_flag,
+            )?;
+            type_meta = None;
+        }
+
         if has_indirect_p {
             let (ind_val, ind_meta, ind_sym) =
                 resolve_indirect_p(ctx, &val, type_meta.as_ref(), need_meta)?;
@@ -355,17 +396,8 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
 
         if is_colon_slice && let Some(ref sub) = param.subscript {
             val = apply_colon_slice(ctx, unit, param, val, sub)?;
-        } else if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
-            val = apply_subscript(
-                ctx,
-                unit,
-                val,
-                sub,
-                in_double_quotes,
-                wants_keys_flag,
-                wants_values_flag,
-            )?;
         } else if !skip_sub_for_op_keys
+            && param.subscript.is_none()
             && (!matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
                 || (ctx.state.policy.dialect == DialectId::Bash
                     && matches!(param.op, ParamOp::Length)))
@@ -396,6 +428,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let mut preserve_dquote_arr = false;
+    let mut default_glob_token = false;
     val = apply_param_op(
         ctx,
         unit,
@@ -409,9 +442,11 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         in_double_quotes,
         &mut consumed,
         &mut preserve_dquote_arr,
+        &mut default_glob_token,
     )?;
 
     let mut mixed_glob_segments = None;
+    let mut force_glob = false;
     if !param.zsh_flags.is_empty() {
         let has_arr_sub = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
         if let Some(tval) = bash_ops::try_apply_bash_at_transform(
@@ -424,6 +459,12 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             val = tval;
         } else {
             let meta_ref = type_meta.as_ref().map(|(v, f, t)| (v, *f, *t));
+            let keep_glob_for_q = default_glob_token
+                && !in_double_quotes
+                && param
+                    .zsh_flags
+                    .iter()
+                    .any(|f| matches!(f, ZshParamFlag::Quote));
             let outcome = apply_zsh_flags(
                 ctx,
                 val,
@@ -432,12 +473,13 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
                 consumed,
                 ZshFlagContext {
                     in_double_quotes,
-                    base_glob_eligible,
+                    base_glob_eligible: base_glob_eligible || keep_glob_for_q,
                     base_split_eligible,
                 },
             )?;
             val = outcome.val;
             mixed_glob_segments = outcome.mixed_glob_segments;
+            force_glob = keep_glob_for_q;
         }
     }
 
@@ -460,7 +502,12 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(VmError::Runtime(msg));
     }
 
-    Ok((val, mixed_glob_segments, preserve_dquote_arr))
+    Ok(ParamEvalFull {
+        val,
+        mixed_glob_segments,
+        preserve_dquote_arr,
+        force_glob,
+    })
 }
 
 #[expect(
@@ -480,6 +527,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
     consumed: &mut ConsumedZshFlags,
     preserve_dquote_arr: &mut bool,
+    default_glob_token: &mut bool,
 ) -> Result<ParamVal, VmError> {
     match op {
         ParamOp::None => Ok(val),
@@ -541,14 +589,22 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamOp::Default { colon_null, word } => {
             if ops::is_missing(&val, *colon_null) {
-                let is_unquoted_cmdsubst = !in_double_quotes
-                    && unit.word(*word).is_some_and(|(w, _)| {
-                        matches!(w.parts.as_slice(), [osh_hir::WordPart::CmdSubst { .. }])
-                    });
-                if is_unquoted_cmdsubst {
+                if !in_double_quotes && ops::word_has_unquoted_glob_token(unit, *word) {
+                    *default_glob_token = true;
+                }
+                let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
+                if !in_double_quotes
+                    && ops::default_word_needs_field_expand(unit, *word, equals_opt)
+                {
                     let fields =
                         expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
-                    Ok(ParamVal::Array(fields))
+                    if fields.len() == 1 {
+                        Ok(ParamVal::Scalar(
+                            fields.into_iter().next().unwrap_or_default(),
+                        ))
+                    } else {
+                        Ok(ParamVal::Array(fields))
+                    }
                 } else {
                     Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
                 }
@@ -609,122 +665,14 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             side,
             longest,
             pattern,
-        } => {
-            let is_array_filter = matches!(side, TrimSide::Prefix)
-                && zsh_flags
-                    .iter()
-                    .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b":#"));
-            if is_array_filter {
-                return apply_array_filter(ctx, unit, val, *pattern, zsh_flags, consumed);
-            }
-            let keep_matching = ops::has_raw_flag(zsh_flags, b"M");
-            let special_trim = ops::has_raw_flag(zsh_flags, b"S")
-                || ops::has_raw_flag(zsh_flags, b"B")
-                || ops::has_raw_flag(zsh_flags, b"E")
-                || ops::has_raw_flag(zsh_flags, b"N");
-            if !special_trim
-                && !ctx.state.policy.glob_nocase
-                && let Some(lit) = ops::try_literal_trim_pattern(
-                    unit,
-                    *pattern,
-                    ctx.state.syntax.extended_glob,
-                    ctx.state.syntax.ksh_glob,
-                )
-            {
-                return Ok(val.map_strings(|s| {
-                    let trimmed = match side {
-                        TrimSide::Prefix => s.strip_prefix_bytes(lit),
-                        TrimSide::Suffix => s.strip_suffix_bytes(lit),
-                    };
-                    if keep_matching {
-                        if trimmed.is_some() {
-                            SmallBytes::from_slice(lit)
-                        } else {
-                            SmallBytes::empty()
-                        }
-                    } else {
-                        trimmed.unwrap_or(s)
-                    }
-                }));
-            }
-            let pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
-            let indexing = active_str_indexing(ctx);
-            let pat = compile_pattern_bytes(
-                pat_bytes.as_bytes(),
-                PatternOpts {
-                    extended_glob: ctx.state.syntax.extended_glob,
-                    ksh_glob: ctx.state.syntax.ksh_glob,
-                    nocase: ctx.state.policy.glob_nocase,
-                },
-            )
-            .with_multibyte(indexing.is_utf8());
-            if special_trim {
-                return Ok(ops::apply_substring_trim_op(
-                    val, &pat, *side, *longest, zsh_flags, indexing,
-                ));
-            }
-            Ok(val.map_strings(|s| {
-                let trimmed = match side {
-                    TrimSide::Prefix => pat.trim_prefix(&s, *longest),
-                    TrimSide::Suffix => pat.trim_suffix(&s, *longest),
-                };
-                if keep_matching {
-                    match side {
-                        TrimSide::Prefix => s.slice(0..s.len() - trimmed.len()),
-                        TrimSide::Suffix => s.slice(trimmed.len()..s.len()),
-                    }
-                } else {
-                    trimmed
-                }
-            }))
-        }
+        } => trim_ops::apply_trim_op(
+            ctx, unit, val, *side, *longest, *pattern, zsh_flags, consumed,
+        ),
         ParamOp::Replace {
             mode,
             pattern,
             replacement,
-        } => {
-            let ext_glob = ctx.state.syntax.extended_glob || ops::has_raw_flag(zsh_flags, b"*");
-            let raw_pat_bytes = expand_word_pattern(ctx, unit, *pattern)?;
-            let (eff_mode, pat_slice) = normalize_replace_anchors(*mode, raw_pat_bytes.as_bytes());
-            if ext_glob && pat_slice.windows(4).any(|w| w == b"(#b)") {
-                return ops::replace_with_backrefs(
-                    ctx,
-                    unit,
-                    val,
-                    pat_slice,
-                    *replacement,
-                    eff_mode,
-                    ctx.state.policy.glob_nocase,
-                );
-            }
-            let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
-            let pat = compile_pattern_bytes(
-                pat_slice,
-                PatternOpts {
-                    extended_glob: ext_glob,
-                    ksh_glob: ctx.state.syntax.ksh_glob,
-                    nocase: ctx.state.policy.glob_nocase,
-                },
-            )
-            .with_multibyte(active_str_indexing(ctx).is_utf8());
-            if matches!(eff_mode, osh_hir::ReplaceMode::Whole)
-                && rep_bytes.is_empty()
-                && let ParamVal::Array(elems) = val
-            {
-                return Ok(ParamVal::Array(
-                    elems
-                        .into_iter()
-                        .filter(|s| !pat.is_match(s.as_bytes()))
-                        .collect(),
-                ));
-            }
-            if ops::has_raw_flag(zsh_flags, b"S") {
-                return Ok(val.map_strings(|s| {
-                    ops::replace_shortest(s.as_bytes(), &pat, rep_bytes.as_bytes(), eff_mode)
-                }));
-            }
-            Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), eff_mode)))
-        }
+        } => trim_ops::apply_replace_op(ctx, unit, val, *mode, *pattern, *replacement, zsh_flags),
         ParamOp::CaseMod { mode, pattern } => {
             bash_ops::apply_bash_case_mod(ctx, unit, val, *mode, *pattern)
         }

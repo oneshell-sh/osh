@@ -26,6 +26,51 @@ pub(crate) fn is_xtrace_active(state: &ShellState) -> bool {
     state.hot_opt(osh_state::HotOptions::XTRACE)
 }
 
+/// Computes the active source-file absolute line number for `%I` in `$PS4`.
+fn active_source_lineno(state: &ShellState) -> u32 {
+    if state
+        .eval_context
+        .last()
+        .is_some_and(|tok| tok.as_bytes() == b"shfunc")
+        && let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
+            ScopeKind::Function { name, .. } => Some(name),
+            _ => None,
+        })
+        && let Some(entry) = state.functions.get(fn_sym)
+        && entry.source_line > 0
+    {
+        return entry.source_line.saturating_add(state.current_lineno);
+    }
+    state.current_lineno
+}
+
+/// Rewrites unescaped `%I` escapes in `ps4` to the source-file absolute line number.
+fn rewrite_ps4_source_line(ps4: &[u8], abs_line: u32) -> SmallBytes {
+    if !ps4.windows(2).any(|w| w == b"%I") {
+        return SmallBytes::from_slice(ps4);
+    }
+    let line_str = abs_line.to_string();
+    let mut out = Vec::with_capacity(ps4.len() + 8);
+    let mut i = 0;
+    while i < ps4.len() {
+        if ps4[i] == b'%' && i + 1 < ps4.len() {
+            if ps4[i + 1] == b'%' {
+                out.extend_from_slice(b"%%");
+                i += 2;
+                continue;
+            }
+            if ps4[i + 1] == b'I' {
+                out.extend_from_slice(line_str.as_bytes());
+                i += 2;
+                continue;
+            }
+        }
+        out.push(ps4[i]);
+        i += 1;
+    }
+    SmallBytes::from(out)
+}
+
 /// Expands `$PS4` (default `+%N:%i> `) via Zsh prompt expansion.
 fn expand_ps4<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
     let raw = state
@@ -35,7 +80,60 @@ fn expand_ps4<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '));
     let ps4 = raw.as_ref().map_or(DEFAULT_PS4, SmallBytes::as_bytes);
-    expand_prompt(ps4, state, world)
+    let rewritten = rewrite_ps4_source_line(ps4, active_source_lineno(state));
+    expand_prompt(rewritten.as_bytes(), state, world)
+}
+
+/// Emits an `xtrace` line for assignment-only simple commands (`var=val ... `).
+pub(crate) fn emit_xtrace_assigns<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    assigns: &[osh_hir::Assignment],
+) {
+    if !is_xtrace_active(state) || assigns.is_empty() {
+        return;
+    }
+    let ps4 = expand_ps4(state, world);
+    let mut line = Vec::with_capacity(ps4.len() + assigns.len() * 16 + 2);
+    line.extend_from_slice(ps4.as_bytes());
+    let mut wrote = false;
+    for assign in assigns {
+        let osh_hir::AssignTarget::Var(sym) = assign.target else {
+            continue;
+        };
+        let Some(name) = state.interner.try_resolve(sym) else {
+            continue;
+        };
+        let Some(slot) = state.scopes.get(sym, state.policy.scope_mode) else {
+            continue;
+        };
+        let Some(ref val) = slot.value else {
+            continue;
+        };
+        line.extend_from_slice(name);
+        line.push(b'=');
+        if val.is_array() {
+            line.push(b'(');
+            for (idx, elem) in val.as_slice_elements().iter().enumerate() {
+                if idx > 0 {
+                    line.push(b' ');
+                }
+                quote_xtrace_word(elem.as_bytes(), &mut line);
+            }
+            line.push(b')');
+        } else {
+            let scalar = val.to_scalar_bytes(b' ');
+            quote_xtrace_word(scalar.as_bytes(), &mut line);
+        }
+        line.push(b' ');
+        wrote = true;
+    }
+    if !wrote {
+        return;
+    }
+    line.push(b'\n');
+    let out_fd = state.xtrace_fd.unwrap_or(Fd::STDERR);
+    let _ = write_all_fd(world, out_fd, &line);
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -313,6 +411,53 @@ pub(crate) enum CmdStackTarget {
     Arith(ArithId),
 }
 
+/// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
+pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
+    if state.policy.dialect == DialectId::Zsh
+        && (state.current_source_file.is_some() || !state.arg0.is_empty())
+    {
+        let mut top_ctx: Option<&[u8]> = None;
+        for frame in state.eval_context.iter().rev() {
+            match frame.as_bytes() {
+                b"shfunc" | b"file" => return state.zsh_diag_prefix(builtin),
+                b"eval" if state.hot_opt(HotOptions::EVAL_LINENO) => {
+                    return state.zsh_diag_prefix(builtin);
+                }
+                b"toplevel" | b"cmdarg" => {
+                    top_ctx = Some(frame.as_bytes());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let label: &[u8] = state
+            .current_source_file
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(SmallBytes::as_bytes)
+            .unwrap_or_else(|| {
+                let b = state.arg0.as_bytes();
+                b.rsplit(|&c| c == b'/').next().unwrap_or(b)
+            });
+        let include_line = state.current_lineno > 0
+            && (state.current_source_file.is_some()
+                || (top_ctx != Some(b"toplevel") && label != b"osh"));
+        let mut buf = Vec::with_capacity(label.len() + builtin.map_or(0, |b| b.len() + 1) + 16);
+        buf.extend_from_slice(label);
+        if let Some(b) = builtin {
+            buf.push(b':');
+            buf.extend_from_slice(b.as_bytes());
+        }
+        if include_line {
+            buf.push(b':');
+            buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
+        }
+        buf.extend_from_slice(b": ");
+        return buf;
+    }
+    state.zsh_diag_prefix(builtin)
+}
+
 /// Writes `<zsh_diag_prefix><msg>\n` to stderr (best-effort).
 pub(crate) fn write_diag_stderr<W: OsWorld>(
     state: &ShellState,
@@ -320,7 +465,7 @@ pub(crate) fn write_diag_stderr<W: OsWorld>(
     builtin: Option<&str>,
     msg: &[u8],
 ) {
-    let mut buf = state.zsh_diag_prefix(builtin);
+    let mut buf = vm_zsh_diag_prefix(state, builtin);
     buf.reserve(msg.len() + 1);
     buf.extend_from_slice(msg);
     buf.push(b'\n');
@@ -332,7 +477,7 @@ pub(crate) fn format_exec_stderr_msg(state: &ShellState, cmd: &[u8], msg: &str) 
     if state.policy.dialect != DialectId::Zsh {
         return [b"osh: ", cmd, b": ", msg.as_bytes(), b"\n"].concat();
     }
-    let mut buf = state.zsh_diag_prefix(None);
+    let mut buf = vm_zsh_diag_prefix(state, None);
     buf.reserve(cmd.len() + msg.len() + 4);
     let vis = format_zsh_visible_bytes(state, cmd);
     let msg_first = matches!(

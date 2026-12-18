@@ -393,10 +393,9 @@ pub(crate) fn apply_feature_disable(feat: &ModuleFeature, state: &mut ShellState
             state.disabled_builtins.insert(feat.name.clone());
         }
         ModuleFeatureKind::Param => {
-            if !is_vm_lazy_param(feat.name.as_bytes())
-                && let Some(sym) = state.interner.lookup(feat.name.as_bytes())
-            {
-                remove_global_slot(state, sym);
+            if let Some(sym) = state.interner.lookup(feat.name.as_bytes()) {
+                let only_special = is_vm_lazy_param(feat.name.as_bytes());
+                remove_global_slot(state, sym, only_special);
             }
         }
         ModuleFeatureKind::Condition
@@ -496,16 +495,15 @@ fn has_global_slot(state: &ShellState, sym: osh_core::Symbol) -> bool {
         .is_some_and(|f| frame_has_slot(f, sym))
 }
 
-fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol) {
+fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol, only_special: bool) {
     if let Some(frame) = state.scopes.frames.first_mut() {
-        for cell in &mut frame.slots {
-            if let ScopeCell::Slot(slot) = cell
-                && slot.name == sym
-            {
-                slot.value = None;
-                slot.flags.remove(VarFlags::READONLY);
-            }
-        }
+        frame.slots.retain(|cell| {
+            !matches!(
+                cell,
+                ScopeCell::Slot(slot)
+                    if slot.name == sym && (!only_special || slot.flags.contains(VarFlags::SPECIAL))
+            )
+        });
         frame.index = None;
     }
 }

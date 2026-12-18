@@ -6,15 +6,44 @@ use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, SyntaxOptions}
 use osh_state::{EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
 use rustc_hash::FxHashMap;
 
+/// Appends a single-quoted shell word to `out` (escaping embedded `'`).
+pub(crate) fn append_shell_quoted(out: &mut Vec<u8>, raw: &[u8]) {
+    out.push(b'\'');
+    for &b in raw {
+        if b == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(b'\'');
+}
+
+pub(crate) fn is_zsh_decl_builtin(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"export"
+            | b"typeset"
+            | b"local"
+            | b"declare"
+            | b"readonly"
+            | b"integer"
+            | b"float"
+            | b"private"
+    )
+}
+
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
 pub(crate) fn current_caller_label(state: &ShellState) -> SmallBytes {
-    if state
-        .eval_context
-        .last()
-        .is_some_and(|tok| tok.as_bytes() == b"file")
-        && let Some(ref sf) = state.current_source_file
-    {
-        return sf.clone();
+    if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {
+        if last_ctx == b"eval" && state.hot_opt(HotOptions::EVAL_LINENO) {
+            return SmallBytes::from("(eval)");
+        }
+        if last_ctx == b"file"
+            && let Some(ref sf) = state.current_source_file
+        {
+            return sf.clone();
+        }
     }
     if let Some(fn_sym) = state.scopes.frames.iter().rev().find_map(|f| match f.kind {
         ScopeKind::Function { name, .. } => {

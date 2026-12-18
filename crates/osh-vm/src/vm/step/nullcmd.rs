@@ -124,22 +124,20 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
-    let var_name = if has_out {
-        b"NULLCMD".as_slice()
-    } else {
-        b"READNULLCMD".as_slice()
+    let lookup_scalar = |ctx: &ExecCtx<'_, W, B>, name: &[u8]| -> (bool, Option<SmallBytes>) {
+        let Some(sym) = ctx.state.interner.lookup(name) else {
+            return (false, None);
+        };
+        let val = ctx
+            .state
+            .scopes
+            .get(sym, ctx.state.policy.scope_mode)
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '));
+        (val.is_none(), val)
     };
-    let looked_up = ctx
-        .state
-        .interner
-        .lookup(var_name)
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map(|v| v.to_scalar_bytes(b' '));
-    let explicitly_unset = ctx.state.interner.lookup(var_name).is_some() && looked_up.is_none();
-    let null_cmd =
-        looked_up.unwrap_or_else(|| SmallBytes::from_slice(if has_out { b"cat" } else { b"more" }));
-    if explicitly_unset || null_cmd.is_empty() {
+    let (nullcmd_unset, nullcmd_val) = lookup_scalar(ctx, b"NULLCMD");
+    if nullcmd_unset || nullcmd_val.as_ref().is_some_and(SmallBytes::is_empty) {
         crate::vm::xtrace::write_diag_stderr(
             ctx.state,
             ctx.world,
@@ -149,6 +147,15 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
+    let null_cmd = if has_out {
+        nullcmd_val.unwrap_or_else(|| SmallBytes::from_slice(b"cat"))
+    } else {
+        let (_, read_val) = lookup_scalar(ctx, b"READNULLCMD");
+        read_val
+            .filter(|v| !v.is_empty())
+            .or(nullcmd_val)
+            .unwrap_or_else(|| SmallBytes::from_slice(b"more"))
+    };
     if null_cmd.as_bytes() == b":" {
         return Ok(None);
     }
@@ -283,4 +290,84 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(Some(special::finish_inproc_status(
         ctx.state, ctx.world, res,
     )))
+}
+
+/// Executes `Stmt::Flow` (`return`, `exit`, `break`, `continue`), validating active loop context
+/// and positive loop counts for `break` / `continue`.
+pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    frames: &[crate::vm::CallFrame],
+    unit: &HirUnit,
+    stmt_id: osh_hir::StmtId,
+) -> Result<crate::error::ControlFlow, VmError> {
+    let Some((Stmt::Flow(fc), _)) = unit.stmt(stmt_id) else {
+        return Ok(crate::error::ControlFlow::Normal);
+    };
+    let eval_opt_num =
+        |ctx: &mut ExecCtx<'_, W, B>, w: Option<osh_hir::WordId>| -> Result<Option<i64>, VmError> {
+            match w {
+                Some(wid) => {
+                    let raw = crate::expand::expand_word_scalar(ctx, unit, wid)?;
+                    Ok(Some(
+                        crate::arith::coerce_scalar_to_arith(ctx, raw.as_bytes(), 0)?.to_int(),
+                    ))
+                }
+                None => Ok(None),
+            }
+        };
+    match fc {
+        osh_hir::FlowControl::Return(w) => {
+            let code =
+                eval_opt_num(ctx, *w)?.map_or(ctx.state.last_status, |n| ExitStatus(n as i32));
+            ctx.state.zerr_already_fired = false;
+            ctx.state.last_status = code;
+            Ok(crate::error::ControlFlow::Return(code))
+        }
+        osh_hir::FlowControl::Exit(w) => {
+            let code = eval_opt_num(ctx, *w)?
+                .map_or(ctx.state.last_status, |n| ExitStatus((n & 0xff) as i32));
+            ctx.state.last_status = code;
+            Ok(crate::error::ControlFlow::Exit(code))
+        }
+        osh_hir::FlowControl::Break(w) | osh_hir::FlowControl::Continue(w) => {
+            let is_break = matches!(fc, osh_hir::FlowControl::Break(_));
+            let kw = if is_break { "break" } else { "continue" };
+            let raw_levels = eval_opt_num(ctx, *w)?;
+            if let Some(n) = raw_levels
+                && n <= 0
+            {
+                let msg = format!("argument is not positive: {n}");
+                crate::vm::xtrace::write_diag_stderr(
+                    ctx.state,
+                    ctx.world,
+                    Some(kw),
+                    msg.as_bytes(),
+                );
+                ctx.state.last_status = ExitStatus::FAILURE;
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
+            if !frames.iter().any(|f| !f.loop_stack.is_empty())
+                && frames.first().is_some_and(|f| f.pushed_eval_context)
+            {
+                if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+                    crate::vm::xtrace::write_diag_stderr(
+                        ctx.state,
+                        ctx.world,
+                        Some(kw),
+                        b"not in while, until, select, or repeat loop",
+                    );
+                    ctx.state.last_status = ExitStatus::FAILURE;
+                    return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                ctx.state.last_status = ExitStatus::SUCCESS;
+                return Ok(crate::error::ControlFlow::Normal);
+            }
+            let levels = raw_levels.unwrap_or(1).max(1) as u32;
+            Ok(if is_break {
+                crate::error::ControlFlow::Break(levels)
+            } else {
+                crate::error::ControlFlow::Continue(levels)
+            })
+        }
+    }
 }

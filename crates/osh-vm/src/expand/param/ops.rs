@@ -1,11 +1,7 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(S)(B)(E)(N)`, `(w)/(W)`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{
-    AssignScope, HirUnit, ParamExpand, ParamOp, ReplaceMode, Subscript, TrimSide, WordId,
-    ZshParamFlag,
-};
-use osh_pattern::CompiledPattern;
+use osh_hir::{AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId, ZshParamFlag};
 use osh_state::Value;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
@@ -20,7 +16,7 @@ use crate::expand::param::slice_ops::{
     apply_subscript, expand_assign_array_elems, expand_fallback_word_fragment, join_with_ifs,
 };
 use crate::expand::subscript::expand_assoc_key_word;
-use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
+use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
@@ -255,239 +251,6 @@ fn is_valid_zsh_ident(name: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Applies Zsh `(S)` substring trim with `(M)` / `(B)` / `(E)` / `(N)` flags.
-pub(super) fn apply_substring_trim_op(
-    val: ParamVal,
-    pat: &CompiledPattern,
-    side: TrimSide,
-    longest: bool,
-    zsh_flags: &[ZshParamFlag],
-    indexing: crate::expand::locale::StrIndexing,
-) -> ParamVal {
-    let (flag_b, flag_e, flag_n) = (
-        has_raw_flag(zsh_flags, b"B"),
-        has_raw_flag(zsh_flags, b"E"),
-        has_raw_flag(zsh_flags, b"N"),
-    );
-    let (flag_m, flag_s) = (has_raw_flag(zsh_flags, b"M"), has_raw_flag(zsh_flags, b"S"));
-    let is_meta_report = flag_b || flag_e || flag_n;
-    let utf8 = indexing.is_utf8();
-
-    let effective = if is_meta_report && matches!(val, ParamVal::Unset) {
-        ParamVal::Scalar(SmallBytes::empty())
-    } else {
-        val
-    };
-
-    effective.map_strings(|s| {
-        let bytes = s.as_bytes();
-        let found = find_trim_span(bytes, pat, side, longest, flag_s, utf8);
-        if is_meta_report {
-            let Some((start_b, end_b)) = found else {
-                let mut parts = Vec::new();
-                let miss_len = if utf8 {
-                    crate::expand::locale::utf8_char_count(bytes)
-                } else {
-                    bytes.len()
-                };
-                let miss_pos = if matches!(side, TrimSide::Prefix) {
-                    (miss_len + 1).to_string()
-                } else {
-                    "0".to_owned()
-                };
-                if flag_b {
-                    parts.push(SmallBytes::from(miss_pos.clone()));
-                }
-                if flag_e {
-                    parts.push(SmallBytes::from(miss_pos));
-                }
-                if flag_n {
-                    parts.push(SmallBytes::from("0"));
-                }
-                return join_with_bytes(&parts, b" ");
-            };
-            let (sc, ec) = if utf8 {
-                let s_c = crate::expand::locale::utf8_char_count(&bytes[..start_b]);
-                let m_c = crate::expand::locale::utf8_char_count(&bytes[start_b..end_b]);
-                (s_c, s_c + m_c)
-            } else {
-                (start_b, end_b)
-            };
-            let mut parts = Vec::new();
-            if flag_b {
-                parts.push(SmallBytes::from((sc + 1).to_string()));
-            }
-            if flag_e {
-                parts.push(SmallBytes::from((ec + 1).to_string()));
-            }
-            if flag_n {
-                parts.push(SmallBytes::from((ec - sc).to_string()));
-            }
-            return join_with_bytes(&parts, b" ");
-        }
-        match found {
-            Some((a, b)) if flag_m => SmallBytes::from_slice(&bytes[a..b]),
-            Some((a, b)) => {
-                let mut out = Vec::with_capacity(bytes.len() - (b - a));
-                out.extend_from_slice(&bytes[..a]);
-                out.extend_from_slice(&bytes[b..]);
-                SmallBytes::from(out)
-            }
-            None if flag_m => SmallBytes::empty(),
-            None => s,
-        }
-    })
-}
-
-fn find_trim_span(
-    bytes: &[u8],
-    pat: &CompiledPattern,
-    side: TrimSide,
-    longest: bool,
-    substring: bool,
-    utf8: bool,
-) -> Option<(usize, usize)> {
-    let pos_vec: Vec<usize> = if utf8 {
-        crate::expand::locale::utf8_char_boundaries(bytes)
-    } else {
-        (0..=bytes.len()).collect()
-    };
-    let n = bytes.len();
-    if !substring {
-        return match side {
-            TrimSide::Prefix => {
-                if longest {
-                    pos_vec
-                        .iter()
-                        .copied()
-                        .rev()
-                        .find(|&e| pat.is_match(&bytes[..e]))
-                        .map(|e| (0, e))
-                } else {
-                    pos_vec
-                        .iter()
-                        .copied()
-                        .find(|&e| pat.is_match(&bytes[..e]))
-                        .map(|e| (0, e))
-                }
-            }
-            TrimSide::Suffix => {
-                if longest {
-                    pos_vec
-                        .iter()
-                        .copied()
-                        .find(|&s| pat.is_match(&bytes[s..]))
-                        .map(|s| (s, n))
-                } else {
-                    pos_vec
-                        .iter()
-                        .copied()
-                        .rev()
-                        .find(|&s| pat.is_match(&bytes[s..]))
-                        .map(|s| (s, n))
-                }
-            }
-        };
-    }
-    let starts: Vec<usize> = match side {
-        TrimSide::Prefix => pos_vec.clone(),
-        TrimSide::Suffix => pos_vec.iter().copied().rev().collect(),
-    };
-    for start in starts {
-        if longest {
-            if let Some(end) = pos_vec
-                .iter()
-                .copied()
-                .rev()
-                .take_while(|&e| e >= start)
-                .find(|&e| pat.is_match(&bytes[start..e]))
-            {
-                return Some((start, end));
-            }
-        } else if let Some(end) = pos_vec
-            .iter()
-            .copied()
-            .skip_while(|&e| e < start)
-            .find(|&e| pat.is_match(&bytes[start..e]))
-        {
-            return Some((start, end));
-        }
-    }
-    None
-}
-
-/// Shortest-match replacement for `${(S)var/pat/rep}` and `${(S)var//pat/rep}`.
-pub(super) fn replace_shortest(
-    bytes: &[u8],
-    pat: &CompiledPattern,
-    rep: &[u8],
-    mode: ReplaceMode,
-) -> SmallBytes {
-    let n = bytes.len();
-    match mode {
-        ReplaceMode::Prefix => {
-            if let Some(end) = (0..=n).find(|&e| pat.is_match(&bytes[..e])) {
-                let mut out = Vec::with_capacity(rep.len() + n - end);
-                out.extend_from_slice(rep);
-                out.extend_from_slice(&bytes[end..]);
-                return SmallBytes::from(out);
-            }
-            SmallBytes::from_slice(bytes)
-        }
-        ReplaceMode::Suffix => {
-            if let Some(start) = (0..=n).rev().find(|&s| pat.is_match(&bytes[s..])) {
-                let mut out = Vec::with_capacity(start + rep.len());
-                out.extend_from_slice(&bytes[..start]);
-                out.extend_from_slice(rep);
-                return SmallBytes::from(out);
-            }
-            SmallBytes::from_slice(bytes)
-        }
-        ReplaceMode::Whole => {
-            if pat.is_match(bytes) {
-                SmallBytes::from_slice(rep)
-            } else {
-                SmallBytes::from_slice(bytes)
-            }
-        }
-        ReplaceMode::First => {
-            for start in 0..=n {
-                if let Some(end) = (start..=n).find(|&e| pat.is_match(&bytes[start..e])) {
-                    let mut out = Vec::with_capacity(start + rep.len() + (n - end));
-                    out.extend_from_slice(&bytes[..start]);
-                    out.extend_from_slice(rep);
-                    out.extend_from_slice(&bytes[end..]);
-                    return SmallBytes::from(out);
-                }
-            }
-            SmallBytes::from_slice(bytes)
-        }
-        ReplaceMode::All => {
-            let mut out = Vec::with_capacity(n);
-            let mut pos = 0usize;
-            while pos <= n {
-                if let Some(end) = (pos..=n).find(|&e| pat.is_match(&bytes[pos..e])) {
-                    out.extend_from_slice(rep);
-                    if end == pos {
-                        if pos < n {
-                            out.push(bytes[pos]);
-                        }
-                        pos += 1;
-                    } else {
-                        pos = end;
-                    }
-                } else if pos < n {
-                    out.push(bytes[pos]);
-                    pos += 1;
-                } else {
-                    break;
-                }
-            }
-            SmallBytes::from(out)
-        }
-    }
-}
-
 /// Counts words in `bytes` for `${(w)#...}` (collapsing delims) and `${(W)#...}` (keeping empties).
 pub(super) fn count_words_zsh(val: &ParamVal, sep: Option<&[u8]>, keep_empty: bool) -> usize {
     if let ParamVal::Array(elems) = val {
@@ -614,7 +377,62 @@ fn has_trim_pattern_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -> b
     })
 }
 
-pub(crate) use super::backref::{glob_to_capture_regex, replace_with_backrefs};
+pub(crate) use super::backref::glob_to_capture_regex;
+
+/// Returns `true` when `word_id` has an unquoted `WordPart::Brace`, unquoted leading `=`,
+/// or unquoted `CmdSubst` requiring field expansion in `${var:-word}`.
+pub(super) fn default_word_needs_field_expand(
+    unit: &HirUnit,
+    word_id: WordId,
+    equals_opt: bool,
+) -> bool {
+    let Some((word, _)) = unit.word(word_id) else {
+        return false;
+    };
+    if crate::expand::glob_ifs::parts_have_brace_syntax(&word.parts) {
+        return true;
+    }
+    if matches!(word.parts.as_slice(), [osh_hir::WordPart::CmdSubst { .. }]) {
+        return true;
+    }
+    if equals_opt
+        && let Some(osh_hir::WordPart::Literal {
+            bytes,
+            quoted: false,
+        }) = word.parts.first()
+        && bytes.as_bytes().starts_with(b"=")
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `word_id` contains an unquoted glob metacharacter (`*`, `?`, `[`)
+/// or unquoted leading `=` that remains tokenized across Zsh `(q)` quoting (`workers/54909`).
+pub(super) fn word_has_unquoted_glob_token(unit: &HirUnit, word_id: WordId) -> bool {
+    let Some((word, _)) = unit.word(word_id) else {
+        return false;
+    };
+    if let Some(osh_hir::WordPart::Literal {
+        bytes,
+        quoted: false,
+    }) = word.parts.first()
+        && bytes.as_bytes().starts_with(b"=")
+    {
+        return true;
+    }
+    word.parts.iter().any(|p| match p {
+        osh_hir::WordPart::Glob(_) => true,
+        osh_hir::WordPart::Literal {
+            bytes,
+            quoted: false,
+        } => bytes
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'*' | b'?' | b'[')),
+        _ => false,
+    })
+}
 
 pub(super) fn try_expand_fallback_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,

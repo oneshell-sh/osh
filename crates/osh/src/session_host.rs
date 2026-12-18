@@ -20,6 +20,15 @@ use crate::bc_cache::{
 };
 use crate::dialect_dispatch::AnyFrontend;
 use crate::histfile::HistFileTracker;
+use crate::stdin_loop::confirm_rm_star_if_needed;
+
+/// Parse origin controlling Zsh diagnostic prefixing (`-c`, stdin, or `eval`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum ParseOrigin {
+    CommandString,
+    Stdin,
+    Eval,
+}
 
 /// Maximum number of warm nested [`ShellVm`] instances cached in [`SessionHost`].
 const MAX_POOLED_VMS: usize = 8;
@@ -166,6 +175,33 @@ impl SessionHost {
         force_comments: bool,
         file_ctx: Option<FileCacheCtx<'_>>,
     ) -> Result<ExitStatus, VmError> {
+        self.eval_incremental_with_origin(
+            state,
+            world,
+            vm,
+            builtins,
+            source,
+            force_comments,
+            file_ctx,
+            ParseOrigin::Eval,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "incremental evaluator accepts optional file cache identity and parse origin"
+    )]
+    pub(crate) fn eval_incremental_with_origin<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        vm: &mut ShellVm,
+        builtins: &mut BuiltinRegistry,
+        source: &[u8],
+        force_comments: bool,
+        file_ctx: Option<FileCacheCtx<'_>>,
+        origin: ParseOrigin,
+    ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let mut cursor = SourceCursor::new(source_id, source);
@@ -277,15 +313,18 @@ impl SessionHost {
                 Ok(None) => break,
                 Err(diag) => {
                     let msg = match file_ctx {
-                        Some(fctx) => {
-                            format_file_syntax_error(fctx.path, source, diag.span.start, false)
-                        }
-                        None => format_parse_diag(state, source, &diag),
+                        Some(fctx) => format_file_syntax_error(fctx.path, source, &diag, false),
+                        None => format_parse_diag(state, source, &diag, origin),
                     };
                     return Err(VmError::SyntaxError(msg));
                 }
             };
 
+            if !confirm_rm_star_if_needed(state, world, &unit) {
+                last_status = ExitStatus::FAILURE;
+                state.last_status = last_status;
+                continue;
+            }
             let chunk = compile_hir(Arc::new(unit))?;
             if cache_miss.is_some() {
                 let end_byte = cursor.pos().max(start_byte as usize) as u32;
@@ -324,6 +363,7 @@ impl SessionHost {
         dis_fp: u64,
         allow_aliases: bool,
         file_diag: Option<(&[u8], bool)>,
+        origin: ParseOrigin,
     ) -> Result<Vec<RecordedChunk>, VmError> {
         let mut cursor = SourceCursor::new(source_id, source);
         let use_aliases =
@@ -348,10 +388,8 @@ impl SessionHost {
             };
             let Some(u) = parsed.map_err(|d| {
                 let msg = match file_diag {
-                    Some((p, wrapped)) => {
-                        format_file_syntax_error(p, source, d.span.start, wrapped)
-                    }
-                    None => format_parse_diag(state, source, &d),
+                    Some((p, wrapped)) => format_file_syntax_error(p, source, &d, wrapped),
+                    None => format_parse_diag(state, source, &d, origin),
                 };
                 VmError::SyntaxError(msg)
             })?
@@ -378,6 +416,10 @@ impl SessionHost {
     /// Large batches (`>= 2048` bytes) use 2-hit admission via `eval_seen.bin` so static init
     /// payloads promote to `bc-v1` on the second observation while dynamic hooks never write
     /// `.oshbc` files.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "batch evaluator accepts parse origin for Zsh diagnostic formatting"
+    )]
     pub(crate) fn eval_batch<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -386,6 +428,7 @@ impl SessionHost {
         builtins: &mut BuiltinRegistry,
         source: &[u8],
         force_comments: bool,
+        origin: ParseOrigin,
     ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
@@ -443,6 +486,7 @@ impl SessionHost {
             dis_fp,
             true,
             None,
+            origin,
         )?;
 
         if let Some((eval_fp, key, stamp, _, _)) = cache_miss
@@ -540,6 +584,7 @@ impl SessionHost {
             init_dis_fp,
             true,
             Some((path, wrapped)),
+            ParseOrigin::Eval,
         ) {
             Ok(rec) => rec,
             Err(VmError::SyntaxError(msg)) => {
@@ -565,33 +610,72 @@ impl SessionHost {
 }
 
 /// Formats a parse diagnostic for user-facing stderr output.
-///
-/// Inside Zsh `eval` (with `EVAL_LINENO`), computes the 1-based line number from `diag.span.start`
-/// and prefixes each line with `(eval):<line>: `, stripping any embedded `osh: ` on continuation
-/// lines (e.g. alias function-definition parse errors).
-fn format_parse_diag(state: &ShellState, source: &[u8], diag: &osh_frontend::Diagnostic) -> String {
+fn format_parse_diag(
+    state: &ShellState,
+    source: &[u8],
+    diag: &osh_frontend::Diagnostic,
+    origin: ParseOrigin,
+) -> String {
     let raw = format_diag_for_dialect(state.policy.dialect, diag);
-    let in_eval = state.policy.dialect == DialectId::Zsh
+    if state.policy.dialect != DialectId::Zsh || source.starts_with(b"__osh_e_") {
+        return raw;
+    }
+    let use_end = origin != ParseOrigin::Eval
+        && (diag.span.end as usize) == source.len()
+        && matches!(
+            raw.as_str(),
+            "unmatched '" | "unmatched \"" | "parse error near `$('"
+        );
+    let offset = if use_end {
+        diag.span.end
+    } else {
+        diag.span.start
+    } as usize;
+    let line = 1 + source[..offset.min(source.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+
+    let in_eval = origin == ParseOrigin::Eval
         && state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
         && (state
             .eval_context
             .last()
             .is_some_and(|t| t.as_bytes() == b"eval")
             || state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"));
-    if !in_eval {
-        return raw;
+    if in_eval {
+        return prefix_diag_lines(&raw, &format!("(eval):{line}: "));
     }
-    let clamped = (diag.span.start as usize).min(source.len());
-    let line = 1 + source[..clamped].iter().filter(|&&b| b == b'\n').count();
-    let mut out = String::with_capacity(raw.len() + 16);
+    let prog = diag_prog_name(state);
+    match origin {
+        ParseOrigin::CommandString => prefix_diag_lines(&raw, &format!("{prog}:{line}: ")),
+        ParseOrigin::Stdin => prefix_diag_lines(&raw, &format!("{prog}: ")),
+        ParseOrigin::Eval => raw,
+    }
+}
+
+fn diag_prog_name(state: &ShellState) -> String {
+    let raw = state.arg0.as_bytes();
+    if raw.is_empty() {
+        return "osh".to_owned();
+    }
+    let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
+    let clean = base.strip_prefix(b"-").unwrap_or(base);
+    if clean.is_empty() {
+        "osh".to_owned()
+    } else {
+        String::from_utf8_lossy(clean).into_owned()
+    }
+}
+
+fn prefix_diag_lines(raw: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + prefix.len());
     for (idx, part) in raw.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         let clean = part.strip_prefix("osh: ").unwrap_or(part);
-        out.push_str("(eval):");
-        out.push_str(&line.to_string());
-        out.push_str(": ");
+        out.push_str(prefix);
         out.push_str(clean);
     }
     out

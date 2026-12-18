@@ -13,8 +13,8 @@ use rustc_hash::FxHashSet;
 use crate::error::VmError;
 use crate::expand::Segment;
 use crate::expand::modifiers::{
-    zsh_quote_backslash, zsh_quote_double, zsh_quote_pattern, zsh_quote_plus, zsh_quote_single,
-    zsh_unquote,
+    zsh_quote_backslash, zsh_quote_backslash_keep_glob, zsh_quote_double, zsh_quote_pattern,
+    zsh_quote_plus, zsh_quote_single, zsh_unquote,
 };
 use crate::expand::param::ops::has_raw_flag;
 use crate::expand::param::quote_ops::{
@@ -25,7 +25,8 @@ use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing, join_wit
 use crate::expand::prompt::expand_prompt_with_host;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-use eval_flag::{eval_e_string, eval_zsh_e_flag};
+pub(crate) use eval_flag::eval_e_string;
+use eval_flag::eval_zsh_e_flag;
 use sort_case::{capitalize_bytes, sort_zsh_elements};
 pub(crate) use sort_case::{describe_param_type, to_lower_bytes, to_upper_bytes};
 use zsh_split::{ZCommentMode, ZSplitOpts, zsh_split_words};
@@ -326,7 +327,13 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
             ZshParamFlag::Capitalize => val.map_strings(|s| capitalize_bytes(s, indexing)),
             ZshParamFlag::Quote => {
                 let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
-                val.map_strings(|s| zsh_quote_backslash(s.as_bytes(), equals_opt, indexing))
+                if flag_ctx.base_glob_eligible && !flag_ctx.in_double_quotes {
+                    val.map_strings(|s| {
+                        zsh_quote_backslash_keep_glob(s.as_bytes(), equals_opt, indexing)
+                    })
+                } else {
+                    val.map_strings(|s| zsh_quote_backslash(s.as_bytes(), equals_opt, indexing))
+                }
             }
             ZshParamFlag::EvalParam => val,
             ZshParamFlag::Raw(raw) => {
@@ -338,7 +345,7 @@ pub(crate) fn apply_zsh_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
                         val
                     } else {
                         pad_applied = true;
-                        apply_pad_flags(val, flags, indexing)
+                        apply_pad_flags(ctx, val, flags, indexing)?
                     }
                 } else {
                     apply_raw_zsh_flag(
@@ -484,7 +491,7 @@ fn apply_raw_zsh_flag<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"qq" => Ok(val.map_strings(|s| zsh_quote_single(s.as_bytes()))),
         b"qqq" => Ok(val.map_strings(|s| zsh_quote_double(s.as_bytes()))),
         b"qqqq" => Ok(val.map_strings(|s| zsh_quote_ansi_c(s.as_bytes()))),
-        b"V" => Ok(val.map_strings(|s| zsh_visible_bytes(s.as_bytes()))),
+        b"V" => Ok(val.map_strings(|s| zsh_visible_bytes(s.as_bytes(), indexing))),
         b"Q" => {
             if has_x_flag {
                 match val {

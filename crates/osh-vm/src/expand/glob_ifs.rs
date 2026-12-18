@@ -1,8 +1,10 @@
 //! Tilde expansion, brace expansion, IFS field splitting, and pathname globbing helpers.
 
 mod brace;
+mod brace_stage;
 
 pub(crate) use brace::expand_brace;
+pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{

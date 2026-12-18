@@ -3,12 +3,16 @@
 
 use osh_core::SmallBytes;
 use osh_hir::ZshParamFlag;
+use osh_sys::OsWorld;
 
+use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::modifiers::zsh_quote_plus;
 use crate::expand::param::ops::has_raw_flag;
 use crate::expand::param::slice_ops::StrIndexing;
 use crate::expand::zsh_flags::ParamVal;
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
 
 /// Zsh `(qqqq)` `$'...'` quoting (including empty string -> `$''`).
 pub(crate) fn zsh_quote_ansi_c(input: &[u8]) -> SmallBytes {
@@ -66,10 +70,31 @@ pub(crate) fn zsh_quote_minus(input: &[u8], indexing: StrIndexing) -> SmallBytes
     SmallBytes::from(out)
 }
 
-/// Zsh `(V)` visible representation of control characters (`0x00` -> `^@`, `0x7f` -> `^?`).
-pub(crate) fn zsh_visible_bytes(input: &[u8]) -> SmallBytes {
+/// Zsh `(V)` visible representation of control/non-printable bytes (`0x00` -> `^@`, `0x7f` -> `^?`).
+///
+/// When `indexing.is_utf8()` is true, valid printable UTF-8 scalar values (`>= U+00A0`) are
+/// emitted verbatim, while C1 controls (`U+0080..=U+009F`) and invalid UTF-8 bytes are formatted
+/// using `\M-` meta notation.
+pub(crate) fn zsh_visible_bytes(input: &[u8], indexing: StrIndexing) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len() + 8);
-    for &b in input {
+    let mut i = 0;
+    while i < input.len() {
+        let b = input[i];
+        if indexing.is_utf8()
+            && b >= 0x80
+            && let Some(ch) = crate::expand::locale::decode_first_utf8_char(&input[i..])
+        {
+            let cp = ch as u32;
+            let clen = ch.len_utf8();
+            if (0x80..=0x9f).contains(&cp) {
+                out.extend_from_slice(b"\\M-^");
+                out.push(((cp as u8) - 0x80) + 0x40);
+            } else {
+                out.extend_from_slice(&input[i..i + clen]);
+            }
+            i += clen;
+            continue;
+        }
         match b {
             0x00 => out.extend_from_slice(b"^@"),
             0x01..=0x1f => {
@@ -81,9 +106,14 @@ pub(crate) fn zsh_visible_bytes(input: &[u8]) -> SmallBytes {
                 out.extend_from_slice(b"\\M-^");
                 out.push((b - 0x80) + 0x40);
             }
+            0xa0..=0xfe if indexing.is_utf8() => {
+                out.extend_from_slice(b"\\M-");
+                out.push(b - 0x80);
+            }
             0xff => out.extend_from_slice(b"\\M-^?"),
             _ => out.push(b),
         }
+        i += 1;
     }
     SmallBytes::from(out)
 }
@@ -265,12 +295,14 @@ pub(crate) fn zsh_decode_g_flag(input: &[u8], raw_flag: &[u8]) -> SmallBytes {
     SmallBytes::from(out)
 }
 
-/// Applies Zsh `(l:w::s1::s2:)` / `(r:w::s1::s2:)` including `(p)` escape expansion and simultaneous `l`+`r`.
-pub(crate) fn apply_pad_flags(
+/// Applies Zsh `(l:w::s1::s2:)` / `(r:w::s1::s2:)` including `(p)` escape expansion, dynamic
+/// width expressions (`(mr:${...}:: :)`), and simultaneous `l`+`r`.
+pub(crate) fn apply_pad_flags<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
     val: ParamVal,
     flags: &[ZshParamFlag],
     indexing: StrIndexing,
-) -> ParamVal {
+) -> Result<ParamVal, VmError> {
     let has_p = has_raw_flag(flags, b"p");
     let left_raw = flags.iter().find_map(|f| match f {
         ZshParamFlag::Raw(r) if r.as_bytes().starts_with(b"l") && r.len() >= 3 => {
@@ -288,40 +320,97 @@ pub(crate) fn apply_pad_flags(
         ParamVal::Unset => ParamVal::Scalar(SmallBytes::empty()),
         other => other,
     };
-    let decode_pad = |raw: &[u8]| -> Vec<u8> {
-        if !has_p {
-            return raw.to_vec();
-        }
-        let mut out = Vec::with_capacity(raw.len());
-        out.push(raw[0]);
-        let decoded = zsh_decode_g_flag(&raw[1..], b"g::");
-        out.extend_from_slice(decoded.as_bytes());
-        out
+    let left_spec = match left_raw {
+        Some(lr) => Some(parse_pad_spec(ctx, lr, has_p)?),
+        None => None,
     };
-    match (left_raw, right_raw) {
-        (Some(lr), Some(rr)) => {
-            let l_dec = decode_pad(lr);
-            let r_dec = decode_pad(rr);
-            effective.map_strings(|s| {
-                let mid_byte = split_midpoint_byte(&s, indexing);
-                let left_part = apply_zsh_pad(s.slice(..mid_byte), &l_dec, indexing);
-                let right_part = apply_zsh_pad(s.slice(mid_byte..), &r_dec, indexing);
-                let mut combined = Vec::with_capacity(left_part.len() + right_part.len());
-                combined.extend_from_slice(left_part.as_bytes());
-                combined.extend_from_slice(right_part.as_bytes());
-                SmallBytes::from(combined)
-            })
-        }
-        (Some(lr), None) => {
-            let l_dec = decode_pad(lr);
-            effective.map_strings(|s| apply_zsh_pad(s, &l_dec, indexing))
-        }
-        (None, Some(rr)) => {
-            let r_dec = decode_pad(rr);
-            effective.map_strings(|s| apply_zsh_pad(s, &r_dec, indexing))
-        }
+    let right_spec = match right_raw {
+        Some(rr) => Some(parse_pad_spec(ctx, rr, has_p)?),
+        None => None,
+    };
+    Ok(match (left_spec, right_spec) {
+        (Some(ls), Some(rs)) => effective.map_strings(|s| {
+            let mid_byte = split_midpoint_byte(&s, indexing);
+            let left_part = apply_zsh_pad_spec(s.slice(..mid_byte), &ls, indexing);
+            let right_part = apply_zsh_pad_spec(s.slice(mid_byte..), &rs, indexing);
+            let mut combined = Vec::with_capacity(left_part.len() + right_part.len());
+            combined.extend_from_slice(left_part.as_bytes());
+            combined.extend_from_slice(right_part.as_bytes());
+            SmallBytes::from(combined)
+        }),
+        (Some(ls), None) => effective.map_strings(|s| apply_zsh_pad_spec(s, &ls, indexing)),
+        (None, Some(rs)) => effective.map_strings(|s| apply_zsh_pad_spec(s, &rs, indexing)),
         (None, None) => effective,
-    }
+    })
+}
+
+struct PadSpec {
+    is_left: bool,
+    width: usize,
+    pad: Vec<u8>,
+    once: Vec<u8>,
+}
+
+fn parse_pad_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+    has_p: bool,
+) -> Result<PadSpec, VmError> {
+    let is_left = raw[0] == b'l';
+    let mut pos = 1usize;
+    let Some((delim, _)) = peek_pad_delim(raw, pos) else {
+        return Ok(PadSpec {
+            is_left,
+            width: 0,
+            pad: b" ".to_vec(),
+            once: Vec::new(),
+        });
+    };
+    let width_raw = read_pad_delim_arg(raw, &mut pos);
+    let width_expanded = if width_raw.contains(&b'$') || width_raw.contains(&b'`') {
+        crate::expand::zsh_flags::eval_e_string(ctx, SmallBytes::from_slice(width_raw))?
+    } else {
+        SmallBytes::from_slice(width_raw)
+    };
+    let width = if let Some(v) = crate::arith::parse::parse_zsh_number(width_expanded.as_bytes()) {
+        v.to_int().max(0) as usize
+    } else if !width_expanded.is_empty() {
+        coerce_scalar_to_arith(ctx, width_expanded.as_bytes(), 0)?
+            .to_int()
+            .max(0) as usize
+    } else {
+        0
+    };
+    let pad_bytes = if raw[pos..].starts_with(delim) {
+        read_pad_delim_arg(raw, &mut pos)
+    } else {
+        b" "
+    };
+    let once_bytes = if raw[pos..].starts_with(delim) {
+        read_pad_delim_arg(raw, &mut pos)
+    } else {
+        b""
+    };
+    let decode = |b: &[u8]| -> Vec<u8> {
+        if has_p {
+            zsh_decode_g_flag(b, b"g::").as_bytes().to_vec()
+        } else {
+            b.to_vec()
+        }
+    };
+    let pad_dec = decode(pad_bytes);
+    let pad = if pad_dec.is_empty() {
+        b" ".to_vec()
+    } else {
+        pad_dec
+    };
+    let once = decode(once_bytes);
+    Ok(PadSpec {
+        is_left,
+        width,
+        pad,
+        once,
+    })
 }
 
 fn split_midpoint_byte(s: &SmallBytes, indexing: StrIndexing) -> usize {
@@ -336,30 +425,11 @@ fn split_midpoint_byte(s: &SmallBytes, indexing: StrIndexing) -> usize {
 }
 
 /// Zsh `(l:w::s1::s2:)` / `(r:w::s1::s2:)` left/right padding and truncation.
-fn apply_zsh_pad(s: SmallBytes, raw: &[u8], indexing: StrIndexing) -> SmallBytes {
-    let is_left = raw[0] == b'l';
-    let mut pos = 1usize;
-    let Some((delim, _)) = peek_pad_delim(raw, pos) else {
-        return s;
-    };
-    let width_bytes = read_pad_delim_arg(raw, &mut pos);
-    let width = crate::arith::parse::parse_zsh_number(width_bytes)
-        .map_or(0, |v| v.to_int().max(0) as usize);
-    let pad_bytes = if raw[pos..].starts_with(delim) {
-        read_pad_delim_arg(raw, &mut pos)
-    } else {
-        b" "
-    };
-    let once_bytes = if raw[pos..].starts_with(delim) {
-        read_pad_delim_arg(raw, &mut pos)
-    } else {
-        b""
-    };
-    let pad_raw = if pad_bytes.is_empty() {
-        b" "
-    } else {
-        pad_bytes
-    };
+fn apply_zsh_pad_spec(s: SmallBytes, spec: &PadSpec, indexing: StrIndexing) -> SmallBytes {
+    let is_left = spec.is_left;
+    let width = spec.width;
+    let pad_raw = spec.pad.as_slice();
+    let once_bytes = spec.once.as_slice();
 
     if !indexing.is_utf8() {
         return apply_zsh_pad_bytes(s.as_bytes(), width, is_left, pad_raw, once_bytes);

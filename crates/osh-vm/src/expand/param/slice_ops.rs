@@ -11,8 +11,8 @@ use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
 pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
 use crate::expand::subscript::{
-    ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val, resolve_pos,
-    slice_param_val, try_apply_pattern_subscript,
+    ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
+    normalize_ksh_zero_idx, resolve_pos, slice_param_val, try_apply_pattern_subscript,
 };
 use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expand_word_scalar};
@@ -521,6 +521,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     wants_values: bool,
 ) -> Result<ParamVal, VmError> {
     let base = ctx.state.policy.array_base;
+    let ksh_zero = ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT);
     match sub {
         Subscript::At => Ok(val),
         Subscript::Star => {
@@ -540,7 +541,11 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             match val {
                 ParamVal::Assoc(pairs) => Ok(lookup_assoc_pairs(pairs, &key)),
                 other => {
-                    let idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
+                    let idx = normalize_ksh_zero_idx(
+                        coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int(),
+                        base,
+                        ksh_zero,
+                    );
                     Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
                 }
             }
@@ -551,7 +556,8 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Ok(lookup_assoc_pairs(pairs, &key))
             }
             other => {
-                let idx = eval_arith(ctx, unit, *a)?.to_int();
+                let idx =
+                    normalize_ksh_zero_idx(eval_arith(ctx, unit, *a)?.to_int(), base, ksh_zero);
                 Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
             }
         },
@@ -561,7 +567,8 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Ok(lookup_assoc_pairs(pairs, &k))
             }
             other => {
-                let idx = eval_arith(ctx, unit, *arith)?.to_int();
+                let idx =
+                    normalize_ksh_zero_idx(eval_arith(ctx, unit, *arith)?.to_int(), base, ksh_zero);
                 Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
             }
         },

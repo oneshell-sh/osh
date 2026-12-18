@@ -77,12 +77,12 @@ pub(crate) fn write_stderr_all<W: OsWorld>(world: &mut W, mut slice: &[u8]) {
     }
 }
 
-/// Formats a file-backed parse error in Zsh `<name>:<line>: parse error near \`<tok>'` style.
+/// Formats a file-backed parse error in Zsh `<name>:<line>: <msg>` style.
 #[must_use]
 pub(crate) fn format_file_syntax_error(
     path: &[u8],
     source: &[u8],
-    span_start: u32,
+    diag: &osh_frontend::Diagnostic,
     wrapped: bool,
 ) -> String {
     let display_name = if wrapped {
@@ -90,16 +90,30 @@ pub(crate) fn format_file_syntax_error(
     } else {
         path
     };
+    let eof_msg = match diag.message.as_str() {
+        "unterminated single-quoted string" => Some("unmatched '"),
+        "unterminated double-quoted string" => Some("unmatched \""),
+        "parse error near `$('" => Some("parse error near `$('"),
+        _ => None,
+    };
+    let raw_pos = if eof_msg.is_some() {
+        diag.span.end
+    } else {
+        diag.span.start
+    };
     let (body, raw_off) = if wrapped {
         let header_end = source.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
         let after_hdr = &source[header_end..];
         let body = after_hdr.strip_suffix(b"}\n").unwrap_or(after_hdr);
-        (body, (span_start as usize).saturating_sub(header_end))
+        (body, (raw_pos as usize).saturating_sub(header_end))
     } else {
-        (source, span_start as usize)
+        (source, raw_pos as usize)
     };
     let clamped = raw_off.min(body.len());
     let line_no = 1 + body[..clamped].iter().filter(|&&b| b == b'\n').count();
+    if let Some(msg) = eof_msg {
+        return format!("{}:{line_no}: {msg}", String::from_utf8_lossy(display_name));
+    }
     let near = if clamped >= body.len() || body[clamped] == b'\n' {
         "\\n".to_owned()
     } else {

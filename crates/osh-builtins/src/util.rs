@@ -1,6 +1,6 @@
 //! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
 
-use osh_core::{Fd, NulFreeBytes, Signal, SmallBytes};
+use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::{OsWorld, SysError};
 
@@ -26,9 +26,52 @@ pub(crate) fn write_all_fd<W: OsWorld>(
     Ok(())
 }
 
+fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
+    if state.policy.dialect == DialectId::Zsh {
+        for frame in state.eval_context.iter().rev() {
+            match frame.as_bytes() {
+                b"shfunc" | b"file" => return state.zsh_diag_prefix(builtin),
+                b"eval" if state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
+                    return state.zsh_diag_prefix(builtin);
+                }
+                b"cmdarg" => {
+                    let label: &[u8] = state
+                        .current_source_file
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .map_or(b"zsh".as_slice(), SmallBytes::as_bytes);
+                    let mut buf =
+                        Vec::with_capacity(label.len() + builtin.map_or(16, |b| b.len() + 20));
+                    buf.extend_from_slice(label);
+                    buf.push(b':');
+                    if let Some(b) = builtin {
+                        buf.extend_from_slice(b.as_bytes());
+                        buf.push(b':');
+                    }
+                    buf.extend_from_slice(state.current_lineno.max(1).to_string().as_bytes());
+                    buf.extend_from_slice(b": ");
+                    return buf;
+                }
+                b"toplevel" => {
+                    let mut buf = Vec::with_capacity(builtin.map_or(8, |b| b.len() + 4));
+                    if let Some(b) = builtin {
+                        buf.extend_from_slice(b.as_bytes());
+                    } else {
+                        buf.extend_from_slice(b"zsh");
+                    }
+                    buf.extend_from_slice(b": ");
+                    return buf;
+                }
+                _ => {}
+            }
+        }
+    }
+    state.zsh_diag_prefix(builtin)
+}
+
 /// Writes a shell-level diagnostic line without a builtin prefix, matching Zsh `zerr`.
 pub(crate) fn write_shell_stderr<W: OsWorld>(state: &ShellState, world: &mut W, msg: &str) {
-    let mut buf = state.zsh_diag_prefix(None);
+    let mut buf = builtin_diag_prefix(state, None);
     buf.reserve(msg.len() + 1);
     buf.extend_from_slice(msg.as_bytes());
     buf.push(b'\n');
@@ -42,7 +85,7 @@ pub(crate) fn write_builtin_stderr<W: OsWorld>(
     cmd: &str,
     msg: &str,
 ) {
-    let mut buf = state.zsh_diag_prefix(Some(cmd));
+    let mut buf = builtin_diag_prefix(state, Some(cmd));
     buf.reserve(msg.len() + 1);
     buf.extend_from_slice(msg.as_bytes());
     buf.push(b'\n');

@@ -1,4 +1,12 @@
-//! `zsh/system` builtins: `sysopen`, `sysread`, `syswrite`, and `zsystem`.
+//! `zsh/system` and `zsh/zselect` builtins: `sysopen`, `sysread`, `syswrite`, `zsystem`, `zselect`.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
@@ -8,6 +16,18 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
+
+const MAX_FLOCK_SECS: f64 = 1_073_741_824.0;
+
+struct LockedFileEntry {
+    fd: i32,
+    dev: u64,
+    ino: u64,
+    pid: u32,
+    _file: File,
+}
+
+static LOCKED_FILES: Mutex<Vec<LockedFileEntry>> = Mutex::new(Vec::new());
 
 /// `sysopen [-rwacxt] [-o opts] [-m mode] -u var file`
 pub(crate) fn builtin_sysopen<W: OsWorld>(
@@ -125,6 +145,7 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     let mut out_fd: Option<Fd> = None;
     let mut bufsize: usize = 8192;
     let mut count_param: Option<SmallBytes> = None;
+    let mut timeout_secs: Option<f64> = None;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
@@ -147,10 +168,32 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
                 Ok(v) => count_param = Some(SmallBytes::from_slice(v)),
                 Err(st) => return Ok(st),
             },
-            b't' => {
-                let _ = fp.take_arg();
-            }
+            b't' => match fp.take_arg_or_err(state, world, "sysread", b't') {
+                Ok(v) => {
+                    let s = String::from_utf8_lossy(v);
+                    let Ok(secs) = s.trim().parse::<f64>() else {
+                        write_builtin_stderr(state, world, "sysread", "invalid timeout");
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    if !secs.is_finite() || secs < 0.0 {
+                        write_builtin_stderr(state, world, "sysread", "invalid timeout");
+                        return Ok(ExitStatus::FAILURE);
+                    }
+                    timeout_secs = Some(secs);
+                }
+                Err(st) => return Ok(st),
+            },
             _ => return Ok(fp.bad_option(state, world, "sysread", c)),
+        }
+    }
+
+    let policy = state.policy.clone();
+    if let Some(secs) = timeout_secs {
+        let timeout_ms = (secs * 1000.0).clamp(0.0, f64::from(i32::MAX)) as i32;
+        if let Ok(ready) = world.poll_readable(&[in_fd], timeout_ms)
+            && ready.is_empty()
+        {
+            return Ok(ExitStatus(4));
         }
     }
 
@@ -159,15 +202,21 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
         match world.read_fd(in_fd, &mut buf) {
             Ok(n) => break n,
             Err(err) if err.is_interrupted() => continue,
-            Err(err) => {
-                write_builtin_stderr(state, world, "sysread", &err.to_string());
-                return Ok(ExitStatus::FAILURE);
+            Err(_) => {
+                if let Some(ref cparam) = count_param
+                    && is_valid_ident(cparam.as_bytes())
+                {
+                    let sym = state.intern(cparam.as_bytes());
+                    state
+                        .scopes
+                        .set_var(sym, Value::Integer(-1), AssignScope::Default, &policy)?;
+                }
+                return Ok(ExitStatus(2));
             }
         }
     };
     buf.truncate(n);
 
-    let policy = state.policy.clone();
     if let Some(ref cparam) = count_param
         && is_valid_ident(cparam.as_bytes())
     {
@@ -182,7 +231,20 @@ pub(crate) fn builtin_sysread<W: OsWorld>(
     }
 
     if let Some(ofd) = out_fd {
-        write_all_fd(world, ofd, &buf)?;
+        if write_all_fd(world, ofd, &buf).is_err() {
+            if let Some(param) = fp.rest().first()
+                && is_valid_ident(param.as_bytes())
+            {
+                let sym = state.intern(param.as_bytes());
+                state.scopes.set_var(
+                    sym,
+                    Value::Scalar(SmallBytes::from(buf)),
+                    AssignScope::Default,
+                    &policy,
+                )?;
+            }
+            return Ok(ExitStatus(3));
+        }
     } else {
         let param = fp
             .rest()
@@ -292,6 +354,72 @@ pub(crate) fn builtin_zsystem<W: OsWorld>(
     }
 }
 
+fn parse_flock_time(raw: &[u8], allow_zero: bool) -> Option<f64> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    let v = s.parse::<f64>().ok()?;
+    let low_ok = if allow_zero { v >= 0.0 } else { v > 0.0 };
+    (v.is_finite() && low_ok && v < MAX_FLOCK_SECS).then_some(v)
+}
+
+fn resolve_host_path<W: OsWorld>(path: &[u8], world: &W) -> PathBuf {
+    let raw = std::ffi::OsStr::from_bytes(path);
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if let Ok(cwd) = world.getcwd() {
+        PathBuf::from(std::ffi::OsStr::from_bytes(cwd.as_bytes())).join(p)
+    } else {
+        p
+    }
+}
+
+#[expect(
+    clippy::incompatible_msrv,
+    reason = "std::fs::File::lock (1.89+) provides safe OS file locking; CI targets stable/nightly"
+)]
+fn acquire_file_lock(
+    file: &File,
+    read_only: bool,
+    timeout_secs: Option<f64>,
+    interval_secs: Option<f64>,
+) -> Result<bool, std::io::Error> {
+    match timeout_secs {
+        None => {
+            if read_only {
+                file.lock_shared()?;
+            } else {
+                file.lock()?;
+            }
+            Ok(true)
+        }
+        Some(timeout) => {
+            let interval = interval_secs.unwrap_or(1.0);
+            let deadline = Duration::from_secs_f64(timeout);
+            let step_dur = Duration::from_secs_f64(interval);
+            let start = Instant::now();
+            loop {
+                let res = if read_only {
+                    file.try_lock_shared()
+                } else {
+                    file.try_lock()
+                };
+                match res {
+                    Ok(()) => return Ok(true),
+                    Err(TryLockError::WouldBlock) => {
+                        let elapsed = start.elapsed();
+                        if elapsed >= deadline {
+                            return Ok(false);
+                        }
+                        let rem = deadline.saturating_sub(elapsed);
+                        std::thread::sleep(step_dur.min(rem));
+                    }
+                    Err(TryLockError::Error(err)) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
 fn zsystem_flock<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -300,13 +428,48 @@ fn zsystem_flock<W: OsWorld>(
     let mut fd_var: Option<SmallBytes> = None;
     let mut unlock_fd: Option<Fd> = None;
     let mut read_only = false;
+    let mut timeout_secs: Option<f64> = None;
+    let mut interval_secs: Option<f64> = None;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'r' | b'e' => read_only = c == b'r',
-            b't' | b'i' => {
-                let _ = fp.take_arg();
-            }
+            b't' => match fp.take_arg_or_err(state, world, "zsystem", b't') {
+                Ok(v) => {
+                    let Some(secs) = parse_flock_time(v, true) else {
+                        write_builtin_stderr(
+                            state,
+                            world,
+                            "zsystem",
+                            &format!(
+                                "flock: invalid timeout value: '{}'",
+                                String::from_utf8_lossy(v)
+                            ),
+                        );
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    timeout_secs = Some(secs);
+                }
+                Err(st) => return Ok(st),
+            },
+            b'i' => match fp.take_arg_or_err(state, world, "zsystem", b'i') {
+                Ok(v) => {
+                    let Some(secs) = parse_flock_time(v, false) else {
+                        write_builtin_stderr(
+                            state,
+                            world,
+                            "zsystem",
+                            &format!(
+                                "flock: invalid interval value: '{}'",
+                                String::from_utf8_lossy(v)
+                            ),
+                        );
+                        return Ok(ExitStatus::FAILURE);
+                    };
+                    interval_secs = Some(secs);
+                }
+                Err(st) => return Ok(st),
+            },
             b'f' => fd_var = fp.take_arg().map(SmallBytes::from_slice),
             b'u' => {
                 unlock_fd = fp
@@ -315,12 +478,20 @@ fn zsystem_flock<W: OsWorld>(
                     .and_then(|n| i32::try_from(n).ok())
                     .and_then(|n| Fd::new(n).ok());
             }
-            _ => {}
+            _ => return Ok(fp.bad_option(state, world, "zsystem", c)),
         }
     }
 
     if let Some(fd) = unlock_fd {
-        let _ = world.close_fd(fd);
+        let mut removed = false;
+        if let Ok(mut guard) = LOCKED_FILES.lock() {
+            let before = guard.len();
+            guard.retain(|entry| entry.fd != fd.as_raw());
+            removed = guard.len() < before;
+        }
+        if !removed {
+            let _ = world.close_fd(fd);
+        }
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -328,28 +499,70 @@ fn zsystem_flock<W: OsWorld>(
         write_builtin_stderr(state, world, "zsystem", "flock: missing file path");
         return Ok(ExitStatus::FAILURE);
     };
-    let Ok(nfb) = NulFreeBytes::new(path.as_bytes()) else {
+    if NulFreeBytes::new(path.as_bytes()).is_err() {
         write_builtin_stderr(state, world, "zsystem", "flock: invalid file path");
         return Ok(ExitStatus::FAILURE);
-    };
-    let open_flags = if read_only {
-        OpenFlags::READ_ONLY
+    }
+    let fs_path = resolve_host_path(path.as_bytes(), world);
+    let file = if read_only {
+        OpenOptions::new().read(true).open(&fs_path)
     } else {
-        OpenFlags {
-            read: true,
-            write: true,
-            create: true,
-            cloexec: true,
-            ..OpenFlags::default()
-        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&fs_path)
+            .or_else(|_| {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&fs_path)
+            })
+            .or_else(|_| OpenOptions::new().read(true).open(&fs_path))
     };
-    let fd = match world.open_fd(&nfb, open_flags, 0o666) {
-        Ok(fd) => fd,
+    let file = match file {
+        Ok(f) => f,
         Err(err) => {
             write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
             return Ok(ExitStatus::FAILURE);
         }
     };
+    let (dev, ino) = match file.metadata() {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(err) => {
+            write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
+    let pid = std::process::id();
+    let already_held_by_self = LOCKED_FILES.lock().is_ok_and(|g| {
+        g.iter()
+            .any(|e| e.pid == pid && e.dev == dev && e.ino == ino)
+    });
+
+    if !already_held_by_self {
+        match acquire_file_lock(&file, read_only, timeout_secs, interval_secs) {
+            Ok(true) => {}
+            Ok(false) => return Ok(ExitStatus(2)),
+            Err(err) => {
+                write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
+                return Ok(ExitStatus::FAILURE);
+            }
+        }
+    }
+
+    let raw_fd = file.as_raw_fd();
+    if let Ok(mut guard) = LOCKED_FILES.lock() {
+        guard.push(LockedFileEntry {
+            fd: raw_fd,
+            dev,
+            ino,
+            pid,
+            _file: file,
+        });
+    }
     if let Some(ref var_name) = fd_var
         && is_valid_ident(var_name.as_bytes())
     {
@@ -357,12 +570,140 @@ fn zsystem_flock<W: OsWorld>(
         let policy = state.policy.clone();
         state.scopes.set_var(
             sym,
-            Value::Scalar(SmallBytes::from(fd.as_raw().to_string())),
+            Value::Scalar(SmallBytes::from(raw_fd.to_string())),
             AssignScope::Default,
             &policy,
         )?;
-    } else {
-        let _ = world.close_fd(fd);
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// `zselect [-rwe] [-t timeout] [-a array] [-A assoc] [fd ...]` (`zsh/zselect`).
+pub(crate) fn builtin_zselect<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut timeout_cs: Option<u64> = None;
+    let mut array_name = SmallBytes::from("reply");
+    let mut read_fds: Vec<Fd> = Vec::new();
+    let mut mode = b'r';
+    let mut stop_flags = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_bytes();
+        if !stop_flags && arg == b"--" {
+            stop_flags = true;
+            idx += 1;
+            continue;
+        }
+        if !stop_flags && arg.len() >= 2 && arg[0] == b'-' {
+            let mut j = 1usize;
+            while j < arg.len() {
+                match arg[j] {
+                    b'r' | b'w' | b'e' => mode = arg[j],
+                    b't' => {
+                        let raw = if j + 1 < arg.len() {
+                            &arg[j + 1..]
+                        } else if idx + 1 < args.len() {
+                            idx += 1;
+                            args[idx].as_bytes()
+                        } else {
+                            write_builtin_stderr(
+                                state,
+                                world,
+                                "zselect",
+                                "argument expected after -t",
+                            );
+                            return Ok(ExitStatus::FAILURE);
+                        };
+                        let Some(cs) = parse_int_arg(raw).filter(|&n| n >= 0) else {
+                            write_builtin_stderr(state, world, "zselect", "invalid timeout");
+                            return Ok(ExitStatus::FAILURE);
+                        };
+                        timeout_cs = Some(cs as u64);
+                        break;
+                    }
+                    b'a' => {
+                        let raw = if j + 1 < arg.len() {
+                            &arg[j + 1..]
+                        } else if idx + 1 < args.len() {
+                            idx += 1;
+                            args[idx].as_bytes()
+                        } else {
+                            write_builtin_stderr(
+                                state,
+                                world,
+                                "zselect",
+                                "argument expected after -a",
+                            );
+                            return Ok(ExitStatus::FAILURE);
+                        };
+                        array_name = SmallBytes::from_slice(raw);
+                        break;
+                    }
+                    b'A' => {
+                        if j + 1 >= arg.len() {
+                            idx += 1;
+                        }
+                        break;
+                    }
+                    other => {
+                        write_builtin_stderr(
+                            state,
+                            world,
+                            "zselect",
+                            &format!("bad option: -{}", other as char),
+                        );
+                        return Ok(ExitStatus::FAILURE);
+                    }
+                }
+                j += 1;
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(n) = parse_int_arg(arg)
+            && let Ok(fd_i32) = i32::try_from(n)
+            && let Ok(fd) = Fd::new(fd_i32)
+            && mode == b'r'
+        {
+            read_fds.push(fd);
+        }
+        idx += 1;
+    }
+
+    if read_fds.is_empty() {
+        if let Some(cs) = timeout_cs
+            && cs > 0
+        {
+            std::thread::sleep(Duration::from_millis(cs.saturating_mul(10)));
+        }
+        return Ok(ExitStatus::FAILURE);
+    }
+
+    let timeout_ms = match timeout_cs {
+        Some(cs) => cs.saturating_mul(10).min(i32::MAX as u64) as i32,
+        None => -1,
+    };
+    let ready = world
+        .poll_readable(&read_fds, timeout_ms)
+        .unwrap_or_default();
+    if ready.is_empty() {
+        return Ok(ExitStatus::FAILURE);
+    }
+    if is_valid_ident(array_name.as_bytes()) {
+        let mut elems = Vec::with_capacity(ready.len() + 1);
+        elems.push(SmallBytes::from("-r"));
+        for r in &ready {
+            elems.push(SmallBytes::from(r.fd.as_raw().to_string()));
+        }
+        let sym = state.intern(array_name.as_bytes());
+        let policy = state.policy.clone();
+        state
+            .scopes
+            .set_var(sym, Value::DenseArray(elems), AssignScope::Default, &policy)?;
     }
     Ok(ExitStatus::SUCCESS)
 }

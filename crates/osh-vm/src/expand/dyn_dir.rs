@@ -204,6 +204,7 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(());
     };
     if first.quoted
+        || !first.glob_eligible
         || !first.bytes.as_bytes().starts_with(b"=")
         || !field.iter().all(|s| !s.quoted)
         || ctx.state.policy.dialect != DialectId::Zsh
@@ -216,7 +217,7 @@ pub(crate) fn try_apply_equals_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         full.extend_from_slice(seg.bytes.as_bytes());
     }
     let cmd = &full[1..];
-    if cmd.is_empty() || cmd.iter().any(|&b| b == b'/' || b.is_ascii_whitespace()) {
+    if cmd.is_empty() || cmd.contains(&b'/') {
         return Ok(());
     }
     if let Some(found) = ctx.resolve_command_path(cmd) {

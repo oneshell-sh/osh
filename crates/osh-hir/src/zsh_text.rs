@@ -7,8 +7,8 @@ use osh_core::{Interner, Span, Symbol};
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
 use crate::stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,
-    CaseTerminator, FlowControl, HereDocBody, HirUnit, ListOp, LoopStmt, RedirFd, RedirKind,
-    SimpleCmd, Stmt,
+    CaseTerminator, FlowControl, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode, RedirFd,
+    RedirKind, SimpleCmd, Stmt,
 };
 use crate::word::{ArithExpr, CmdSubstMode, CondExpr, ParamTarget, WordPart};
 use crate::zsh_text_helpers::{
@@ -24,11 +24,7 @@ pub fn format_zsh_stmt(unit: &HirUnit, stmt_id: StmtId, interner: &Interner) -> 
 /// Formats a HIR statement structurally from HIR nodes without slicing `unit.source`.
 #[must_use]
 pub fn format_zsh_stmt_structural(unit: &HirUnit, stmt_id: StmtId, interner: &Interner) -> Vec<u8> {
-    let mut fmt = ZshFormatter::new(unit, interner, b"\t");
-    fmt.use_source = false;
-    fmt.fmt_stmt(stmt_id, 0);
-    fmt.flush_heredocs();
-    fmt.out
+    ZshFormatter::new(unit, interner, b"\t").render(stmt_id, 0, false)
 }
 
 /// Formats a HIR statement into canonical Zsh text with configurable indentation unit and depth.
@@ -40,10 +36,7 @@ pub fn format_zsh_stmt_with_indent(
     indent_unit: &[u8],
     initial_depth: usize,
 ) -> Vec<u8> {
-    let mut fmt = ZshFormatter::new(unit, interner, indent_unit);
-    fmt.fmt_stmt(stmt_id, initial_depth);
-    fmt.flush_heredocs();
-    fmt.out
+    ZshFormatter::new(unit, interner, indent_unit).render(stmt_id, initial_depth, true)
 }
 
 /// Formats a shell function body into canonical Zsh text with configurable indentation unit.
@@ -63,8 +56,15 @@ pub fn format_zsh_func_body(
     if fmt.is_empty(inner) {
         return Vec::new();
     }
-    fmt.put(indent_unit);
-    fmt.fmt_stmt(inner, 1);
+    let redir_blk = inner == body_id
+        && matches!(
+            fmt.unit.stmt(body_id),
+            Some((Stmt::Block { scope: BlockScopeKind::Shared, redirs, .. }, _)) if !redirs.is_empty()
+        );
+    if !redir_blk {
+        fmt.put(indent_unit);
+    }
+    fmt.fmt_stmt(inner, usize::from(!redir_blk));
     fmt.flush_heredocs();
     fmt.out
 }
@@ -88,6 +88,13 @@ impl<'a> ZshFormatter<'a> {
             heredocs: Vec::new(),
             out: Vec::with_capacity(64),
         }
+    }
+
+    fn render(mut self, stmt_id: StmtId, depth: usize, use_source: bool) -> Vec<u8> {
+        self.use_source = use_source;
+        self.fmt_stmt(stmt_id, depth);
+        self.flush_heredocs();
+        self.out
     }
 
     fn put(&mut self, bytes: &[u8]) {
@@ -151,7 +158,7 @@ impl<'a> ZshFormatter<'a> {
         if let Some(sl) = self.word_slice(id) {
             self.put(sl);
         } else if let Some((expr, _)) = self.unit.word(id) {
-            self.fmt_word_parts(&expr.parts);
+            self.fmt_word_parts(&expr.parts, false);
         }
     }
 
@@ -164,40 +171,46 @@ impl<'a> ZshFormatter<'a> {
         }
     }
 
-    fn fmt_word_parts(&mut self, parts: &[WordPart]) {
+    fn fmt_wrapped(&mut self, open: &[u8], close: &[u8], f: impl FnOnce(&mut Self)) {
+        self.put(open);
+        f(self);
+        self.put(close);
+    }
+
+    fn fmt_word_parts(&mut self, parts: &[WordPart], heredoc_esc: bool) {
         for part in parts {
             match part {
+                WordPart::Literal { bytes, .. } if heredoc_esc => {
+                    let raw = bytes.as_bytes();
+                    for (i, &b) in raw.iter().enumerate() {
+                        let next_esc = raw
+                            .get(i + 1)
+                            .is_none_or(|&n| matches!(n, b'$' | b'`' | b'\\' | b'\n'));
+                        if matches!(b, b'$' | b'`') || (b == b'\\' && next_esc) {
+                            self.out.push(b'\\');
+                        }
+                        self.out.push(b);
+                    }
+                }
                 WordPart::Literal { bytes, .. } => self.put(bytes.as_bytes()),
                 WordPart::DoubleQuoted(inner) => {
-                    self.out.push(b'"');
-                    self.fmt_word_parts(inner);
-                    self.out.push(b'"');
+                    self.fmt_wrapped(b"\"", b"\"", |s| s.fmt_word_parts(inner, false));
                 }
-                WordPart::Param(p) => {
-                    self.put(b"${");
-                    match &p.target {
-                        ParamTarget::Named(s) => self.sym(*s),
-                        ParamTarget::Positional(n) => self.put(n.to_string().as_bytes()),
-                        ParamTarget::Special(sp) => self.out.push(special_param_byte(*sp)),
-                        ParamTarget::Nested(_) => {}
-                    }
-                    self.out.push(b'}');
-                }
+                WordPart::Param(p) => self.fmt_wrapped(b"${", b"}", |s| match &p.target {
+                    ParamTarget::Named(sym) => s.sym(*sym),
+                    ParamTarget::Positional(n) => s.put(n.to_string().as_bytes()),
+                    ParamTarget::Special(sp) => s.out.push(special_param_byte(*sp)),
+                    ParamTarget::Nested(_) => {}
+                }),
                 WordPart::CmdSubst { body, mode } => {
                     let (o, c): (&[u8], &[u8]) = match mode {
                         CmdSubstMode::DollarParen => (b"$(", b")"),
                         CmdSubstMode::Backtick => (b"`", b"`"),
                         CmdSubstMode::NoFork => (b"${ ", b"; }"),
                     };
-                    self.put(o);
-                    self.fmt_stmt(*body, 0);
-                    self.put(c);
+                    self.fmt_wrapped(o, c, |s| s.fmt_stmt(*body, 0));
                 }
-                WordPart::Arith(aid) => {
-                    self.put(b"$((");
-                    self.fmt_arith(*aid);
-                    self.put(b"))");
-                }
+                WordPart::Arith(aid) => self.fmt_wrapped(b"$((", b"))", |s| s.fmt_arith(*aid)),
                 _ => {}
             }
         }
@@ -208,32 +221,36 @@ impl<'a> ZshFormatter<'a> {
             AssignTarget::Var(s) => self.sym(*s),
             AssignTarget::Subscript { var, index } => {
                 self.sym(*var);
-                self.out.push(b'[');
-                self.fmt_word(*index);
-                self.out.push(b']');
+                self.fmt_wrapped(b"[", b"]", |s| s.fmt_word(*index));
             }
         }
         self.put(if assign.append { b"+=" } else { b"=" });
         match &assign.rhs {
             AssignRhs::Scalar(w) => self.fmt_word(*w),
-            AssignRhs::Array(items) => {
-                self.out.push(b'(');
+            AssignRhs::Array(items) => self.fmt_wrapped(b"(", b")", |s| {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        self.out.push(b' ');
+                        s.out.push(b' ');
                     }
                     match item {
-                        ArrayInitItem::Value(w) => self.fmt_word(*w),
+                        ArrayInitItem::Value(w) => s.fmt_word(*w),
                         ArrayInitItem::Keyed { key, value, append } => {
-                            self.out.push(b'[');
-                            self.fmt_word(*key);
-                            self.put(if *append { b"]+=" } else { b"]=" });
-                            self.fmt_word(*value);
+                            s.fmt_wrapped(b"[", if *append { b"]+=" } else { b"]=" }, |me| {
+                                me.fmt_word(*key);
+                            });
+                            s.fmt_word(*value);
                         }
                     }
                 }
-                self.out.push(b')');
-            }
+            }),
+        }
+    }
+
+    fn fmt_redir_fd(&mut self, fd: RedirFd) {
+        match fd {
+            RedirFd::Default => {}
+            RedirFd::Explicit(f) => self.put(f.as_raw().to_string().as_bytes()),
+            RedirFd::VarAlloc(s) => self.fmt_wrapped(b"{", b"}", |me| me.sym(s)),
         }
     }
 
@@ -245,40 +262,55 @@ impl<'a> ZshFormatter<'a> {
             if !self.out.is_empty() && !self.out.ends_with(b" ") {
                 self.out.push(b' ');
             }
-            if let RedirKind::HereDoc {
-                body, delimiter, ..
-            } = &redir.kind
-            {
-                match redir.fd {
-                    RedirFd::Default => {}
-                    RedirFd::Explicit(f) => self.put(f.as_raw().to_string().as_bytes()),
-                    RedirFd::VarAlloc(s) => {
-                        self.out.push(b'{');
-                        self.sym(s);
-                        self.out.push(b'}');
+            match &redir.kind {
+                RedirKind::HereDoc {
+                    body, delimiter, ..
+                } => {
+                    self.fmt_redir_fd(redir.fd);
+                    let unquoted = if delimiter.is_empty() {
+                        b"EOF".to_vec()
+                    } else {
+                        strip_simple_quotes(delimiter.as_bytes())
+                    };
+                    self.put(b"<<");
+                    let body_bytes = match body {
+                        HereDocBody::Literal(b) => {
+                            self.out.push(b'\'');
+                            for &c in &unquoted {
+                                let single = [c];
+                                self.put(if c == b'\'' { b"'\\''" } else { &single });
+                            }
+                            self.out.push(b'\'');
+                            b.as_bytes().to_vec()
+                        }
+                        HereDocBody::Expanded(wid) => {
+                            self.put(&unquoted);
+                            let mut sub = Self::new(self.unit, self.interner, self.indent_unit);
+                            if let Some((expr, _)) = self.unit.word(*wid) {
+                                sub.fmt_word_parts(&expr.parts, true);
+                            }
+                            sub.out
+                        }
+                    };
+                    self.heredocs.push((body_bytes, unquoted));
+                }
+                RedirKind::File { mode, target } => {
+                    self.fmt_redir_fd(redir.fd);
+                    self.put(match mode {
+                        OpenMode::Read => b"< ",
+                        OpenMode::Write => b"> ",
+                        OpenMode::WriteClobber => b">| ",
+                        OpenMode::Append => b">> ",
+                        OpenMode::AppendClobber => b">>| ",
+                        OpenMode::ReadWrite => b"<> ",
+                    });
+                    self.fmt_word(*target);
+                }
+                _ => {
+                    if let Some(sl) = self.unit.source_slice(*rspan) {
+                        self.put(sl);
                     }
                 }
-                let raw_delim = if !delimiter.is_empty() {
-                    delimiter.as_bytes().to_vec()
-                } else {
-                    b"EOF".to_vec()
-                };
-                let unquoted = strip_simple_quotes(&raw_delim);
-                self.put(b"<<");
-                self.put(&raw_delim);
-                let body_bytes = match body {
-                    HereDocBody::Literal(b) => b.as_bytes().to_vec(),
-                    HereDocBody::Expanded(wid) => {
-                        let mut sub = ZshFormatter::new(self.unit, self.interner, self.indent_unit);
-                        if let Some((expr, _)) = self.unit.word(*wid) {
-                            sub.fmt_word_parts(&expr.parts);
-                        }
-                        sub.out
-                    }
-                };
-                self.heredocs.push((body_bytes, unquoted));
-            } else if let Some(sl) = self.unit.source_slice(*rspan) {
-                self.put(sl);
             }
         }
     }
@@ -325,15 +357,14 @@ impl<'a> ZshFormatter<'a> {
         else {
             return false;
         };
-        let Some(kw) =
-            (s1 == s2 && sc1.args.is_empty() && !sc1.assigns.is_empty() && sc2.assigns.is_empty())
-                .then(|| {
-                    sc2.args
-                        .first()
-                        .and_then(|&w| self.word_slice(w))
-                        .filter(|s| is_decl_kw(s))
-                })
-                .flatten()
+        if s1 != s2 || !sc1.args.is_empty() || sc1.assigns.is_empty() || !sc2.assigns.is_empty() {
+            return false;
+        }
+        let Some(kw) = sc2
+            .args
+            .first()
+            .and_then(|&w| self.word_slice(w))
+            .filter(|s| is_decl_kw(s))
         else {
             return false;
         };
@@ -457,12 +488,13 @@ impl<'a> ZshFormatter<'a> {
                 self.fmt_words(args, b" ", true);
                 self.fmt_redirs(redirs);
             }
-            Stmt::Block { body, redirs, .. } => {
-                self.fmt_block(b"{", b"}", *body, depth);
-                self.fmt_redirs(redirs);
-            }
-            Stmt::Subshell { body, redirs } => {
-                self.fmt_block(b"(", b")", *body, depth);
+            Stmt::Block { body, redirs, .. } | Stmt::Subshell { body, redirs } => {
+                let (o, c) = if matches!(stmt, Stmt::Block { .. }) {
+                    (b"{", b"}")
+                } else {
+                    (b"(", b")")
+                };
+                self.fmt_block(o, c, *body, depth);
                 self.fmt_redirs(redirs);
             }
             Stmt::TryAlways {
@@ -508,9 +540,7 @@ impl<'a> ZshFormatter<'a> {
             } => self.fmt_case(*scrutinee, arms, redirs, depth),
             Stmt::Loop(lp) => self.fmt_loop(stmt_id, lp, depth),
             Stmt::CondCmd { expr, redirs } => {
-                self.put(b"[[ ");
-                self.fmt_cond(*expr);
-                self.put(b" ]]");
+                self.fmt_wrapped(b"[[ ", b" ]]", |s| s.fmt_cond(*expr));
                 self.fmt_redirs(redirs);
             }
             Stmt::ArithCmd { expr, redirs } => {
@@ -519,9 +549,7 @@ impl<'a> ZshFormatter<'a> {
                 {
                     self.put(t);
                 } else {
-                    self.put(b"(( ");
-                    self.fmt_arith(*expr);
-                    self.put(b" ))");
+                    self.fmt_wrapped(b"(( ", b" ))", |s| s.fmt_arith(*expr));
                 }
                 self.fmt_redirs(redirs);
             }
@@ -648,35 +676,36 @@ impl<'a> ZshFormatter<'a> {
     }
 
     fn fmt_cond(&mut self, id: CondId) {
-        match self.unit.cond(id).map(|(e, _)| e) {
-            Some(CondExpr::Not(inner)) => {
+        let Some((expr, _)) = self.unit.cond(id) else {
+            return;
+        };
+        match expr {
+            CondExpr::Not(inner) => {
                 self.put(b"! ");
                 self.fmt_cond(*inner);
             }
-            Some(CondExpr::And(l, r)) => {
+            CondExpr::And(l, r) | CondExpr::Or(l, r) => {
                 self.fmt_cond(*l);
-                self.put(b" && ");
+                self.put(if matches!(expr, CondExpr::And(..)) {
+                    b" && "
+                } else {
+                    b" || "
+                });
                 self.fmt_cond(*r);
             }
-            Some(CondExpr::Or(l, r)) => {
-                self.fmt_cond(*l);
-                self.put(b" || ");
-                self.fmt_cond(*r);
-            }
-            Some(CondExpr::Unary { op, arg }) => {
+            CondExpr::Unary { op, arg } => {
                 self.put(op.as_bytes());
                 self.out.push(b' ');
                 self.fmt_word(*arg);
             }
-            Some(CondExpr::Binary { op, lhs, rhs }) => {
+            CondExpr::Binary { op, lhs, rhs } => {
                 self.fmt_word(*lhs);
                 self.out.push(b' ');
                 self.put(op.as_bytes());
                 self.out.push(b' ');
                 self.fmt_word(*rhs);
             }
-            Some(CondExpr::WordNonEmpty(w)) => self.fmt_word(*w),
-            None => {}
+            CondExpr::WordNonEmpty(w) => self.fmt_word(*w),
         }
     }
 

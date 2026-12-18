@@ -70,7 +70,6 @@ pub(crate) const MODULE_CATALOG: &[ModuleCatalogEntry] = catalog![
     ("zsh/computil", Some(COMPUTIL_FEATURES), false),
     ("zsh/curses", Some(&[]), false),
     ("zsh/datetime", Some(&["b:strftime", "p:EPOCHSECONDS", "p:EPOCHREALTIME", "p:epochtime"]), false),
-    ("zsh/db/gdbm", Some(&[]), false),
     ("zsh/deltochar", Some(&[]), false),
     ("zsh/example", Some(&["b:example", "c:ex", "C:ex", "p:exint", "p:exstr", "p:exarr", "f:sum"]), false),
     ("zsh/files", Some(FILES_FEATURES), false),

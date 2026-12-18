@@ -409,7 +409,9 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(ref val) = slot.value
     {
         let scalar = val.to_scalar_bytes(b' ');
-        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes()) {
+        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes())
+            && ctx.world.fstat_fd(existing_fd).is_ok()
+        {
             return Err(VmError::Runtime(format!(
                 "can't clobber parameter {var_name} containing file descriptor {}",
                 existing_fd.as_raw()

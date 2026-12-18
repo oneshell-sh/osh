@@ -44,8 +44,13 @@ fn main() {
     let config = match parse_args(std::env::args_os()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            let _ = writeln!(std::io::stderr(), "osh: {err}");
-            process::exit(ExitStatus::MISUSE.code());
+            let prog = std::env::args_os()
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "osh".to_owned());
+            let _ = writeln!(std::io::stderr(), "{prog}: {err}");
+            process::exit(err.exit_code);
         }
     };
 
@@ -113,12 +118,20 @@ fn main() {
         if interactive || session.world.isatty(Fd::STDOUT) || session.world.isatty(Fd::STDIN) {
             session.init_terminal_size();
         }
+        session.set_raw_argv0(config.raw_argv0);
         session.set_invocation_args(config.arg0, config.positional);
 
+        if let Some(emul_mode) = config.emulate {
+            let cmd = format!("emulate {emul_mode}");
+            let _ = session.eval_command_string(cmd.as_bytes());
+        }
         if config.no_rcs {
             let _ = session.state.set_zsh_option("rcs", false);
         }
-        let sh_letters = config.dialect == osh_core::DialectId::Posix;
+        let sh_letters = session
+            .state
+            .get_zsh_option("shoptionletters")
+            .unwrap_or(config.dialect == osh_core::DialectId::Posix);
         for (flag, enable) in config.short_opts {
             if let Some(opt_name) = osh_state::zsh_options::resolve_short_option(flag, sh_letters) {
                 let _ = session.state.set_zsh_option(opt_name, enable);
@@ -126,7 +139,7 @@ fn main() {
         }
         for (opt_name, enable) in config.named_opts {
             if let Err(err) = session.state.set_zsh_option(&opt_name, enable) {
-                let _ = writeln!(std::io::stderr(), "osh: {err}");
+                let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
                 process::exit(ExitStatus::FAILURE.code());
             }
         }
@@ -154,7 +167,11 @@ fn main() {
         let _ = match config.mode {
             RunMode::Command(cmd) => session.eval_command_string(cmd.as_bytes()),
             RunMode::Script(path) => session.run_file(path.as_bytes()),
-            RunMode::Stdin if interactive && session.world.isatty(Fd::STDIN) => {
+            RunMode::Stdin
+                if interactive
+                    && session.world.isatty(Fd::STDIN)
+                    && session.state.get_zsh_option("zle").unwrap_or(true) =>
+            {
                 session.run_interactive_zle()
             }
             RunMode::Stdin => session.run_stdin(),

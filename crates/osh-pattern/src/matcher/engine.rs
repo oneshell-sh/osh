@@ -1,8 +1,8 @@
 //! Linear two-pointer and memoized general glob execution engine.
 
-use std::collections::VecDeque;
-
-use crate::compiled::{ByteSet, GlobNode, LinearAtom};
+use crate::compiled::{ByteSet, CaseMode, GlobNode, LinearAtom};
+use crate::matcher::approx::match_approx_span;
+use crate::matcher::repeat::{FailMemo, match_repeat_exact, repeat_reachable_ends};
 
 /// Byte length of the UTF-8 character starting at `bytes[0]`, or `1` for an invalid byte.
 #[inline]
@@ -59,7 +59,7 @@ pub(super) fn is_utf8_boundary(text: &[u8], pos: usize) -> bool {
 }
 
 #[derive(Copy, Clone)]
-enum SingleBytePred {
+pub(super) enum SingleBytePred {
     Any,
     Byte(u8),
     Class(ByteSet),
@@ -67,7 +67,7 @@ enum SingleBytePred {
 
 impl SingleBytePred {
     #[inline]
-    fn from_node(node: &GlobNode, multibyte: bool) -> Option<Self> {
+    pub(super) fn from_node(node: &GlobNode, multibyte: bool) -> Option<Self> {
         match node {
             GlobNode::AnyByte if !multibyte => Some(Self::Any),
             GlobNode::CharClass(set) if !multibyte || set.is_ascii_only() => {
@@ -83,7 +83,7 @@ impl SingleBytePred {
     }
 
     #[inline]
-    fn matches(self, byte: u8, nocase: bool) -> bool {
+    pub(super) fn matches(self, byte: u8, nocase: bool) -> bool {
         match self {
             Self::Any => true,
             Self::Byte(b) => eq_byte(byte, b, nocase),
@@ -172,9 +172,55 @@ pub(super) fn match_linear(
     pi == atoms.len()
 }
 
-pub(super) fn match_node(node: &GlobNode, text: &[u8], nocase: bool, multibyte: bool) -> bool {
+#[inline]
+fn eq_bytes_case(text: &[u8], pat: &[u8], mode: CaseMode) -> bool {
+    if text.len() != pat.len() {
+        return false;
+    }
+    match mode {
+        CaseMode::Sensitive => text == pat,
+        CaseMode::Insensitive => text.eq_ignore_ascii_case(pat),
+        CaseMode::LowerMatchesUpper => text
+            .iter()
+            .zip(pat.iter())
+            .all(|(&t, &p)| t == p || (p.is_ascii_lowercase() && t == p.to_ascii_uppercase())),
+    }
+}
+
+fn contains_anchors(node: &GlobNode) -> bool {
     match node {
+        GlobNode::StartAnchor | GlobNode::EndAnchor => true,
+        GlobNode::Seq(ns) | GlobNode::Alt(ns) => ns.iter().any(contains_anchors),
+        GlobNode::Repeat { inner, .. }
+        | GlobNode::Negate(inner)
+        | GlobNode::Approx { inner, .. } => contains_anchors(inner),
+        GlobNode::Exclude { include, excludes } => {
+            contains_anchors(include) || excludes.iter().any(contains_anchors)
+        }
+        GlobNode::Literal(_)
+        | GlobNode::LiteralCase { .. }
+        | GlobNode::AnyByte
+        | GlobNode::CharClass(_)
+        | GlobNode::UnicodeClass(_)
+        | GlobNode::Star
+        | GlobNode::NumericRange { .. }
+        | GlobNode::NeverMatch => false,
+    }
+}
+
+pub(super) fn match_node_span(
+    node: &GlobNode,
+    full_text: &[u8],
+    start: usize,
+    end: usize,
+    nocase: bool,
+    multibyte: bool,
+) -> bool {
+    let text = &full_text[start..end];
+    match node {
+        GlobNode::NeverMatch => false,
         GlobNode::Literal(lit) => eq_bytes(text, lit.as_bytes(), nocase),
+        GlobNode::LiteralCase { bytes, mode } => eq_bytes_case(text, bytes.as_bytes(), *mode),
         GlobNode::AnyByte => {
             if multibyte {
                 !text.is_empty() && utf8_char_len(text) == text.len()
@@ -187,29 +233,41 @@ pub(super) fn match_node(node: &GlobNode, text: &[u8], nocase: bool, multibyte: 
         GlobNode::Star => true,
         GlobNode::Alt(branches) => branches
             .iter()
-            .any(|b| match_node(b, text, nocase, multibyte)),
-        GlobNode::Negate(inner) => !match_node(inner, text, nocase, multibyte),
+            .any(|b| match_node_span(b, full_text, start, end, nocase, multibyte)),
+        GlobNode::Negate(inner) => {
+            !match_node_span(inner, full_text, start, end, nocase, multibyte)
+        }
         GlobNode::Exclude { include, excludes } => {
-            match_node(include, text, nocase, multibyte)
+            match_node_span(include, full_text, start, end, nocase, multibyte)
                 && !excludes
                     .iter()
-                    .any(|e| match_node(e, text, nocase, multibyte))
+                    .any(|e| match_node_span(e, full_text, start, end, nocase, multibyte))
         }
-        GlobNode::NumericRange { start, end } => matches_numeric_range(text, *start, *end),
-        GlobNode::StartAnchor | GlobNode::EndAnchor => text.is_empty(),
+        GlobNode::Approx { max_errors, inner } => {
+            match_approx_span(inner, full_text, start, end, *max_errors, nocase, multibyte)
+        }
+        GlobNode::NumericRange { start: lo, end: hi } => matches_numeric_range(text, *lo, *hi),
+        GlobNode::StartAnchor => start == 0 && end == 0,
+        GlobNode::EndAnchor => start == full_text.len() && end == full_text.len(),
         GlobNode::Repeat { inner, min, max } => {
-            match_repeat_exact(inner, *min, *max, text, nocase, multibyte)
+            match_repeat_exact(inner, *min, *max, full_text, start, end, nocase, multibyte)
         }
-        GlobNode::Seq(nodes) => match_seq_root(nodes, text, nocase, multibyte),
+        GlobNode::Seq(nodes) => match_seq_root(nodes, full_text, start, end, nocase, multibyte),
     }
 }
 
-fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multibyte: bool) -> bool {
-    let has_anchors = nodes
-        .iter()
-        .any(|n| matches!(n, GlobNode::StartAnchor | GlobNode::EndAnchor));
+fn match_seq_root(
+    mut nodes: &[GlobNode],
+    full_text: &[u8],
+    mut start: usize,
+    mut end: usize,
+    nocase: bool,
+    multibyte: bool,
+) -> bool {
+    let has_anchors = nodes.iter().any(contains_anchors);
     if !has_anchors {
         while let Some((first, rest)) = nodes.split_first() {
+            let text = &full_text[start..end];
             match first {
                 GlobNode::Literal(lit) => {
                     let b = lit.as_bytes();
@@ -219,7 +277,18 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     {
                         return false;
                     }
-                    text = &text[b.len()..];
+                    start += b.len();
+                    nodes = rest;
+                }
+                GlobNode::LiteralCase { bytes, mode } => {
+                    let b = bytes.as_bytes();
+                    if text.len() < b.len()
+                        || !eq_bytes_case(&text[..b.len()], b, *mode)
+                        || (multibyte && !is_utf8_boundary(text, b.len()))
+                    {
+                        return false;
+                    }
+                    start += b.len();
                     nodes = rest;
                 }
                 GlobNode::AnyByte => {
@@ -227,7 +296,7 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                         return false;
                     }
                     let step = if multibyte { utf8_char_len(text) } else { 1 };
-                    text = &text[step..];
+                    start += step;
                     nodes = rest;
                 }
                 GlobNode::CharClass(set) => {
@@ -237,20 +306,21 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     {
                         return false;
                     }
-                    text = &text[1..];
+                    start += 1;
                     nodes = rest;
                 }
                 GlobNode::UnicodeClass(uc) => {
                     let Some(step) = uc.match_at(text, 0, multibyte) else {
                         return false;
                     };
-                    text = &text[step..];
+                    start += step;
                     nodes = rest;
                 }
                 _ => break,
             }
         }
         while let Some((last, rest)) = nodes.split_last() {
+            let text = &full_text[start..end];
             match last {
                 GlobNode::Literal(lit) => {
                     let b = lit.as_bytes();
@@ -260,7 +330,18 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     {
                         return false;
                     }
-                    text = &text[..text.len() - b.len()];
+                    end -= b.len();
+                    nodes = rest;
+                }
+                GlobNode::LiteralCase { bytes, mode } => {
+                    let b = bytes.as_bytes();
+                    if text.len() < b.len()
+                        || !eq_bytes_case(&text[text.len() - b.len()..], b, *mode)
+                        || (multibyte && !is_utf8_boundary(text, text.len() - b.len()))
+                    {
+                        return false;
+                    }
+                    end -= b.len();
                     nodes = rest;
                 }
                 GlobNode::AnyByte => {
@@ -272,7 +353,7 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     } else {
                         1
                     };
-                    text = &text[..text.len() - step];
+                    end -= step;
                     nodes = rest;
                 }
                 GlobNode::CharClass(set) => {
@@ -282,7 +363,7 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
                     {
                         return false;
                     }
-                    text = &text[..text.len() - 1];
+                    end -= 1;
                     nodes = rest;
                 }
                 _ => break,
@@ -290,262 +371,262 @@ fn match_seq_root(mut nodes: &[GlobNode], mut text: &[u8], nocase: bool, multiby
         }
     }
     match nodes {
-        [] => text.is_empty(),
-        [single] => match_node(single, text, nocase, multibyte),
+        [] => start == end,
+        [single] => match_node_span(single, full_text, start, end, nocase, multibyte),
         _ => {
-            let mut memo = FailMemo::new(nodes.len() + 1, text.len() + 1);
-            match_seq(nodes, 0, text, 0, nocase, multibyte, &mut memo)
+            let mut memo = FailMemo::new(nodes.len() + 1, (end - start) + 1);
+            match_seq(
+                nodes, 0, full_text, start, start, end, nocase, multibyte, &mut memo,
+            )
         }
     }
 }
 
-fn match_repeat_exact(
-    inner: &GlobNode,
-    min: u8,
-    max: Option<u8>,
-    text: &[u8],
-    nocase: bool,
-    multibyte: bool,
-) -> bool {
-    if let Some(pred) = SingleBytePred::from_node(inner, multibyte) {
-        if text.len() < usize::from(min) {
-            return false;
-        }
-        if let Some(m) = max
-            && text.len() > usize::from(m)
-        {
-            return false;
-        }
-        return text.iter().all(|&b| pred.matches(b, nocase));
-    }
-    if max == Some(1) {
-        return (min == 0 && text.is_empty()) || match_node(inner, text, nocase, multibyte);
-    }
-    if text.is_empty() {
-        return min == 0 || match_node(inner, b"", nocase, multibyte);
-    }
-    let mut visited = vec![false; text.len() + 1];
-    let mut queue = VecDeque::new();
-    visited[0] = true;
-    queue.push_back(0usize);
-
-    while let Some(p) = queue.pop_front() {
-        for next in (p + 1)..=text.len() {
-            if (!multibyte || is_utf8_boundary(text, next))
-                && !visited[next]
-                && match_node(inner, &text[p..next], nocase, multibyte)
-            {
-                if next == text.len() {
-                    return true;
-                }
-                visited[next] = true;
-                queue.push_back(next);
-            }
-        }
-    }
-    false
-}
-
-fn repeat_reachable_ends(
-    inner: &GlobNode,
-    min: u8,
-    max: Option<u8>,
-    text: &[u8],
-    start: usize,
-    nocase: bool,
-    multibyte: bool,
-) -> Vec<bool> {
-    let rem = text.len() - start;
-    let mut valid = vec![false; rem + 1];
-    if min == 0 || match_node(inner, b"", nocase, multibyte) {
-        valid[0] = true;
-    }
-    if max == Some(1) {
-        for offset in 1..=rem {
-            if (!multibyte || is_utf8_boundary(text, start + offset))
-                && match_node(inner, &text[start..start + offset], nocase, multibyte)
-            {
-                valid[offset] = true;
-            }
-        }
-        return valid;
-    }
-
-    let mut visited = vec![false; rem + 1];
-    let mut queue = VecDeque::new();
-    visited[0] = true;
-    queue.push_back(0usize);
-
-    while let Some(p) = queue.pop_front() {
-        for next in (p + 1)..=rem {
-            if (!multibyte || is_utf8_boundary(text, start + next))
-                && !visited[next]
-                && match_node(inner, &text[start + p..start + next], nocase, multibyte)
-            {
-                visited[next] = true;
-                valid[next] = true;
-                queue.push_back(next);
-            }
-        }
-    }
-    valid
-}
-
-const INLINE_MEMO_WORDS: usize = 16;
-
-enum MemoBits {
-    Inline([u64; INLINE_MEMO_WORDS]),
-    Heap(Vec<u64>),
-}
-
-struct FailMemo {
-    stride: usize,
-    bits: MemoBits,
-}
-
-impl FailMemo {
-    fn new(rows: usize, cols: usize) -> Self {
-        let words = (rows * cols).div_ceil(64);
-        let bits = if words <= INLINE_MEMO_WORDS {
-            MemoBits::Inline([0u64; INLINE_MEMO_WORDS])
-        } else {
-            MemoBits::Heap(vec![0u64; words])
-        };
-        Self { stride: cols, bits }
-    }
-
-    #[inline]
-    fn words(&self) -> &[u64] {
-        match &self.bits {
-            MemoBits::Inline(arr) => arr,
-            MemoBits::Heap(vec) => vec,
-        }
-    }
-
-    #[inline]
-    fn words_mut(&mut self) -> &mut [u64] {
-        match &mut self.bits {
-            MemoBits::Inline(arr) => arr,
-            MemoBits::Heap(vec) => vec,
-        }
-    }
-
-    #[inline]
-    fn is_failed(&self, row: usize, col: usize) -> bool {
-        let idx = row * self.stride + col;
-        (self.words()[idx >> 6] & (1u64 << (idx & 63))) != 0
-    }
-
-    #[inline]
-    fn mark_failed(&mut self, row: usize, col: usize) {
-        let idx = row * self.stride + col;
-        self.words_mut()[idx >> 6] |= 1u64 << (idx & 63);
-    }
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "memoized sequence matcher threads node slice, index, full text bounds, nocase, multibyte, and fail memo"
+)]
 fn match_seq(
     nodes: &[GlobNode],
     idx: usize,
-    text: &[u8],
+    full_text: &[u8],
+    base_start: usize,
     pos: usize,
+    end: usize,
     nocase: bool,
     multibyte: bool,
     memo: &mut FailMemo,
 ) -> bool {
     if idx == nodes.len() {
-        return pos == text.len();
+        return pos == end;
     }
     if idx + 1 == nodes.len() {
-        return match_node(&nodes[idx], &text[pos..], nocase, multibyte);
+        return match_node_span(&nodes[idx], full_text, pos, end, nocase, multibyte);
     }
-    if memo.is_failed(idx, pos) {
+    let rel_pos = pos - base_start;
+    if memo.is_failed(idx, rel_pos) {
         return false;
     }
 
     let matched = match &nodes[idx] {
+        GlobNode::NeverMatch => false,
         GlobNode::Literal(lit) => {
             let b = lit.as_bytes();
-            text.len() - pos >= b.len()
-                && eq_bytes(&text[pos..pos + b.len()], b, nocase)
+            end - pos >= b.len()
+                && eq_bytes(&full_text[pos..pos + b.len()], b, nocase)
                 && (!multibyte
-                    || (is_utf8_boundary(text, pos) && is_utf8_boundary(text, pos + b.len())))
-                && match_seq(nodes, idx + 1, text, pos + b.len(), nocase, multibyte, memo)
+                    || (is_utf8_boundary(full_text, pos)
+                        && is_utf8_boundary(full_text, pos + b.len())))
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos + b.len(),
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
+        }
+        GlobNode::LiteralCase { bytes, mode } => {
+            let b = bytes.as_bytes();
+            end - pos >= b.len()
+                && eq_bytes_case(&full_text[pos..pos + b.len()], b, *mode)
+                && (!multibyte
+                    || (is_utf8_boundary(full_text, pos)
+                        && is_utf8_boundary(full_text, pos + b.len())))
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos + b.len(),
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }
         GlobNode::AnyByte => {
-            if pos < text.len() {
+            if pos < end {
                 let step = if multibyte {
-                    utf8_char_len(&text[pos..])
+                    utf8_char_len(&full_text[pos..end])
                 } else {
                     1
                 };
-                match_seq(nodes, idx + 1, text, pos + step, nocase, multibyte, memo)
+                match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos + step,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
             } else {
                 false
             }
         }
         GlobNode::CharClass(set) => {
-            pos < text.len()
-                && (!multibyte || utf8_char_len(&text[pos..]) == 1)
-                && set.contains(text[pos])
-                && match_seq(nodes, idx + 1, text, pos + 1, nocase, multibyte, memo)
+            pos < end
+                && (!multibyte || utf8_char_len(&full_text[pos..end]) == 1)
+                && set.contains(full_text[pos])
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos + 1,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }
         GlobNode::UnicodeClass(uc) => {
-            if let Some(step) = uc.match_at(text, pos, multibyte) {
-                match_seq(nodes, idx + 1, text, pos + step, nocase, multibyte, memo)
+            if let Some(step) = uc.match_at(&full_text[..end], pos, multibyte) {
+                match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos + step,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
             } else {
                 false
             }
         }
-        GlobNode::Star => (pos..=text.len()).rev().any(|end| {
-            (!multibyte || is_utf8_boundary(text, end))
-                && match_seq(nodes, idx + 1, text, end, nocase, multibyte, memo)
+        GlobNode::Star => (pos..=end).rev().any(|next_pos| {
+            (!multibyte || is_utf8_boundary(full_text, next_pos))
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    next_pos,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }),
-        GlobNode::NumericRange { start, end } => {
+        GlobNode::NumericRange { start: lo, end: hi } => {
             let mut k = pos;
-            while k < text.len() && text[k].is_ascii_digit() {
+            while k < end && full_text[k].is_ascii_digit() {
                 k += 1;
             }
             ((pos + 1)..=k).rev().any(|e| {
-                matches_numeric_range(&text[pos..e], *start, *end)
-                    && match_seq(nodes, idx + 1, text, e, nocase, multibyte, memo)
+                matches_numeric_range(&full_text[pos..e], *lo, *hi)
+                    && match_seq(
+                        nodes,
+                        idx + 1,
+                        full_text,
+                        base_start,
+                        e,
+                        end,
+                        nocase,
+                        multibyte,
+                        memo,
+                    )
             })
         }
         GlobNode::StartAnchor => {
-            pos == 0 && match_seq(nodes, idx + 1, text, pos, nocase, multibyte, memo)
+            pos == 0
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }
         GlobNode::EndAnchor => {
-            pos == text.len() && match_seq(nodes, idx + 1, text, pos, nocase, multibyte, memo)
+            pos == full_text.len()
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    pos,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }
         GlobNode::Repeat { inner, min, max } => {
             if let Some(pred) = SingleBytePred::from_node(inner, multibyte) {
-                let rem = text.len() - pos;
+                let rem = end - pos;
                 let cap = max.map_or(rem, |m| rem.min(usize::from(m)));
                 let mut run = 0usize;
-                while run < cap && pred.matches(text[pos + run], nocase) {
+                while run < cap && pred.matches(full_text[pos + run], nocase) {
                     run += 1;
                 }
                 let lo = usize::from(*min);
                 run >= lo
                     && (lo..=run).rev().any(|off| {
-                        match_seq(nodes, idx + 1, text, pos + off, nocase, multibyte, memo)
+                        match_seq(
+                            nodes,
+                            idx + 1,
+                            full_text,
+                            base_start,
+                            pos + off,
+                            end,
+                            nocase,
+                            multibyte,
+                            memo,
+                        )
                     })
             } else {
-                let valid = repeat_reachable_ends(inner, *min, *max, text, pos, nocase, multibyte);
+                let valid = repeat_reachable_ends(
+                    inner, *min, *max, full_text, pos, end, nocase, multibyte,
+                );
                 (0..valid.len()).rev().any(|off| {
                     valid[off]
-                        && match_seq(nodes, idx + 1, text, pos + off, nocase, multibyte, memo)
+                        && match_seq(
+                            nodes,
+                            idx + 1,
+                            full_text,
+                            base_start,
+                            pos + off,
+                            end,
+                            nocase,
+                            multibyte,
+                            memo,
+                        )
                 })
             }
         }
-        other => (pos..=text.len()).rev().any(|end| {
-            (!multibyte || is_utf8_boundary(text, end))
-                && match_node(other, &text[pos..end], nocase, multibyte)
-                && match_seq(nodes, idx + 1, text, end, nocase, multibyte, memo)
+        other => (pos..=end).rev().any(|next_pos| {
+            (!multibyte || is_utf8_boundary(full_text, next_pos))
+                && match_node_span(other, full_text, pos, next_pos, nocase, multibyte)
+                && match_seq(
+                    nodes,
+                    idx + 1,
+                    full_text,
+                    base_start,
+                    next_pos,
+                    end,
+                    nocase,
+                    multibyte,
+                    memo,
+                )
         }),
     };
 
     if !matched {
-        memo.mark_failed(idx, pos);
+        memo.mark_failed(idx, rel_pos);
     }
     matched
 }

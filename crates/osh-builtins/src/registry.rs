@@ -197,6 +197,7 @@ define_builtins![
     (b"zparseopts", zutil::builtin_zparseopts),
     (b"zpty", modules::builtin_zpty),
     (b"zregexparse", zutil::builtin_zregexparse),
+    (b"zselect", modules::builtin_zselect),
     (b"zstat", modules::builtin_zstat),
     (b"zstyle", zutil::builtin_zstyle),
     (b"zsystem", modules::builtin_zsystem),

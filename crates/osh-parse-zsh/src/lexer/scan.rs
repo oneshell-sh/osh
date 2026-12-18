@@ -273,13 +273,19 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         mark: (usize, Option<Span>),
         in_double: bool,
     ) -> Result<(), Diagnostic> {
-        match self.peek_raw_n(1) {
-            Some(b'\'') => {
+        let mut after_dollar = 1usize;
+        while self.peek_raw_n(after_dollar) == Some(b'\\')
+            && self.peek_raw_n(after_dollar + 1) == Some(b'\n')
+        {
+            after_dollar += 2;
+        }
+        match self.peek_raw_n(after_dollar) {
+            Some(b'\'') if after_dollar == 1 => {
                 *quoted = true;
                 out.push(self.bump_raw().expect("$"));
                 self.scan_escaped_delim(out, mark, b'\'', "unterminated ANSI-C quoted string")
             }
-            Some(b'{') => {
+            Some(b'{') if after_dollar == 1 => {
                 out.push(self.bump_raw().expect("$"));
                 out.push(self.bump_raw().expect("{"));
                 self.scan_balanced_delim(
@@ -294,22 +300,26 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 )
             }
             Some(b'(') => {
-                let mut k = 2usize;
+                out.push(self.bump_raw().expect("$"));
+                for _ in 1..after_dollar {
+                    self.bump_raw();
+                }
+                let mut k = 1usize;
                 while self.peek_raw_n(k) == Some(b'\\') && self.peek_raw_n(k + 1) == Some(b'\n') {
                     k += 2;
                 }
                 let is_arith =
                     self.peek_raw_n(k) == Some(b'(') && self.is_double_paren_arith_ahead(k + 1);
-                out.push(self.bump_raw().expect("$"));
                 out.push(self.bump_raw().expect("("));
                 if is_arith {
-                    for _ in 0..(k - 2) {
+                    for _ in 0..(k - 1) {
                         self.bump_raw();
                     }
                     out.push(self.bump_raw().expect("("));
                     self.scan_arith_subst(out, mark)
                 } else {
                     self.scan_balanced_parens_shell(out, mark)
+                        .map_err(|d| Diagnostic::new(d.span, "parse error near `$('"))
                 }
             }
             _ => {

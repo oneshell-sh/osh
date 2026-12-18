@@ -5,7 +5,8 @@ use osh_hir::ExtGlobKind;
 
 use super::char_class::{ClassMask, Utf8Lead, build_unicode_class, decode_leading_utf8};
 use super::{
-    ByteSet, GlobNode, PatternCompileFlags, PatternEnv, PatternOpts, pattern_disable, wrap_extglob,
+    ByteSet, CaseMode, GlobNode, PatternCompileFlags, PatternEnv, PatternOpts, pattern_disable,
+    wrap_extglob,
 };
 
 /// Maximum nesting depth for grouped subpatterns and `^` negations.
@@ -18,10 +19,17 @@ pub(super) fn parse_pattern_bytes(
     flags: PatternCompileFlags,
 ) -> GlobNode {
     let last_rparen = pat.iter().rposition(|&b| b == b')');
+    let base_case = if opts.nocase {
+        CaseMode::Insensitive
+    } else {
+        CaseMode::Sensitive
+    };
     let mut parser = PatternParser {
         src: pat,
         pos: 0,
-        base_nocase: opts.nocase,
+        base_case,
+        case_mode: base_case,
+        approx_errors: 0,
         opts,
         env,
         flags,
@@ -35,13 +43,20 @@ pub(super) fn parse_pattern_bytes(
 struct PatternParser<'a> {
     src: &'a [u8],
     pos: usize,
-    base_nocase: bool,
+    base_case: CaseMode,
+    case_mode: CaseMode,
+    approx_errors: u8,
     opts: PatternOpts,
     env: PatternEnv<'a>,
     flags: PatternCompileFlags,
     last_rparen: Option<usize>,
     depth: usize,
     failed_open: Vec<bool>,
+}
+
+enum ParsedGlobFlag {
+    Node(GlobNode),
+    SetApprox(u8),
 }
 
 impl PatternParser<'_> {
@@ -60,23 +75,32 @@ impl PatternParser<'_> {
     }
 
     fn literal_byte(&self, byte: u8) -> GlobNode {
-        if self.opts.nocase != self.base_nocase && byte.is_ascii_alphabetic() {
-            GlobNode::CharClass(ByteSet::singleton(byte, self.opts.nocase))
+        if self.case_mode != self.base_case && byte.is_ascii_alphabetic() {
+            GlobNode::LiteralCase {
+                bytes: SmallBytes::from_slice(&[byte]),
+                mode: self.case_mode,
+            }
         } else {
             GlobNode::Literal(SmallBytes::from_slice(&[byte]))
         }
     }
 
     fn parse_alt(&mut self, in_group: bool) -> GlobNode {
+        let saved_case = self.case_mode;
+        let saved_approx = self.approx_errors;
         let first = self.parse_exclude(in_group);
         let mut branches = vec![first];
         while self.allow_pipe(in_group) && self.peek() == Some(b'|') {
             self.pos += 1;
+            self.case_mode = saved_case;
+            self.approx_errors = saved_approx;
             branches.push(self.parse_exclude(in_group));
         }
         if branches.len() == 1 {
             branches.pop().expect("len == 1")
         } else {
+            self.case_mode = saved_case;
+            self.approx_errors = saved_approx;
             GlobNode::Alt(branches)
         }
     }
@@ -101,10 +125,14 @@ impl PatternParser<'_> {
             return first;
         }
         let mut excludes = Vec::new();
+        let saved_approx = self.approx_errors;
         while self.is_exclude_tilde(in_group) {
             self.pos += 1;
+            // `(#aN)` does not cross `~`; `(#i)`/`(#l)` do cross `~` in Zsh.
+            self.approx_errors = 0;
             excludes.push(self.parse_seq(in_group));
         }
+        self.approx_errors = saved_approx;
         if excludes.is_empty() {
             first
         } else {
@@ -116,7 +144,29 @@ impl PatternParser<'_> {
     }
 
     fn parse_seq(&mut self, in_group: bool) -> GlobNode {
-        let mut nodes = Vec::new();
+        let mut out_nodes = Vec::new();
+        let mut cur_nodes = Vec::new();
+        let mut active_approx: Option<u8> = None;
+
+        let flush_segment =
+            |out: &mut Vec<GlobNode>, cur: &mut Vec<GlobNode>, approx: Option<u8>| {
+                if cur.is_empty() {
+                    return;
+                }
+                let seg = if cur.len() == 1 {
+                    cur.pop().expect("len == 1")
+                } else {
+                    GlobNode::Seq(std::mem::take(cur))
+                };
+                match approx {
+                    Some(n) if n > 0 => out.push(GlobNode::Approx {
+                        max_errors: n,
+                        inner: Box::new(seg),
+                    }),
+                    _ => out.push(seg),
+                }
+            };
+
         while let Some(b) = self.peek() {
             if (b == b'|' && self.allow_pipe(in_group)) || (in_group && b == b')') {
                 break;
@@ -130,17 +180,26 @@ impl PatternParser<'_> {
                     self.depth += 1;
                     let rest = self.parse_seq(in_group);
                     self.depth -= 1;
-                    nodes.push(GlobNode::Negate(Box::new(rest)));
+                    cur_nodes.push(GlobNode::Negate(Box::new(rest)));
                     break;
                 }
-                nodes.push(self.literal_byte(b'^'));
+                cur_nodes.push(self.literal_byte(b'^'));
                 continue;
             }
-            let atom = self.parse_atom();
-            let node = self.apply_postfix_repeat(atom);
-            nodes.push(node);
+            match self.parse_atom_or_flag() {
+                ParsedGlobFlag::SetApprox(n) => {
+                    flush_segment(&mut out_nodes, &mut cur_nodes, active_approx);
+                    active_approx = Some(n);
+                    self.approx_errors = n;
+                }
+                ParsedGlobFlag::Node(atom) => {
+                    let node = self.apply_postfix_repeat(atom);
+                    cur_nodes.push(node);
+                }
+            }
         }
-        GlobNode::Seq(nodes)
+        flush_segment(&mut out_nodes, &mut cur_nodes, active_approx);
+        GlobNode::Seq(out_nodes)
     }
 
     fn apply_postfix_repeat(&mut self, atom: GlobNode) -> GlobNode {
@@ -176,8 +235,23 @@ impl PatternParser<'_> {
         atom
     }
 
-    fn parse_atom(&mut self) -> GlobNode {
+    fn parse_atom_or_flag(&mut self) -> ParsedGlobFlag {
         let b = self.src[self.pos];
+        if self.opts.ksh_glob
+            && self.opts.extended_glob
+            && b == b'@'
+            && !self.is_disabled(pattern_disable::KSH_AT)
+            && self.src.get(self.pos + 1) == Some(&b'(')
+            && self.src.get(self.pos + 2) == Some(&b'#')
+        {
+            let saved = self.pos;
+            self.pos += 1;
+            if let Some((flag, next_pos)) = self.try_parse_glob_flags() {
+                self.pos = next_pos;
+                return flag;
+            }
+            self.pos = saved;
+        }
         if self.opts.ksh_glob
             && matches!(b, b'?' | b'*' | b'+' | b'@' | b'!')
             && self.src.get(self.pos + 1) == Some(&b'(')
@@ -201,7 +275,7 @@ impl PatternParser<'_> {
                         b'@' => ExtGlobKind::ExactlyOne,
                         _ => ExtGlobKind::Not,
                     };
-                    return wrap_extglob(kind, inner);
+                    return ParsedGlobFlag::Node(wrap_extglob(kind, inner));
                 }
                 self.pos = saved;
             }
@@ -216,56 +290,56 @@ impl PatternParser<'_> {
                 } else {
                     b'\\'
                 };
-                self.literal_byte(lit)
+                ParsedGlobFlag::Node(self.literal_byte(lit))
             }
             b'*' if !self.is_disabled(pattern_disable::STAR) => {
                 self.pos += 1;
-                GlobNode::Star
+                ParsedGlobFlag::Node(GlobNode::Star)
             }
             b'?' if !self.is_disabled(pattern_disable::QMARK) => {
                 self.pos += 1;
-                GlobNode::AnyByte
+                ParsedGlobFlag::Node(GlobNode::AnyByte)
             }
             b'[' if !self.is_disabled(pattern_disable::BRACKET) => {
                 if let Some((node, next_pos)) =
-                    parse_bracket(self.src, self.pos + 1, self.opts, self.env)
+                    parse_bracket(self.src, self.pos + 1, self.case_mode, self.env)
                 {
                     self.pos = next_pos;
-                    node
+                    ParsedGlobFlag::Node(node)
                 } else {
                     self.pos += 1;
-                    self.literal_byte(b'[')
+                    ParsedGlobFlag::Node(self.literal_byte(b'['))
                 }
             }
             b'(' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::PAREN) => {
                 if self.opts.extended_glob
                     && self.src.get(self.pos + 1) == Some(&b'#')
-                    && let Some((node, next_pos)) = self.try_parse_glob_flags()
+                    && let Some((flag, next_pos)) = self.try_parse_glob_flags()
                 {
                     self.pos = next_pos;
-                    return node;
+                    return flag;
                 }
                 let saved = self.pos;
                 self.pos += 1;
                 if let Some(inner) = self.parse_group_until_close(saved) {
-                    inner
+                    ParsedGlobFlag::Node(inner)
                 } else {
                     self.pos = saved + 1;
-                    self.literal_byte(b'(')
+                    ParsedGlobFlag::Node(self.literal_byte(b'('))
                 }
             }
             b'<' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::LT) => {
                 if let Some((start, end, next_pos)) = parse_numeric_range(self.src, self.pos + 1) {
                     self.pos = next_pos;
-                    GlobNode::NumericRange { start, end }
+                    ParsedGlobFlag::Node(GlobNode::NumericRange { start, end })
                 } else {
                     self.pos += 1;
-                    self.literal_byte(b'<')
+                    ParsedGlobFlag::Node(self.literal_byte(b'<'))
                 }
             }
             _ => {
                 self.pos += 1;
-                self.literal_byte(b)
+                ParsedGlobFlag::Node(self.literal_byte(b))
             }
         }
     }
@@ -280,16 +354,19 @@ impl PatternParser<'_> {
         if self.depth >= MAX_PATTERN_DEPTH {
             return None;
         }
-        let saved_nocase = self.opts.nocase;
+        let saved_case = self.case_mode;
+        let saved_approx = self.approx_errors;
         self.depth += 1;
         let node = self.parse_alt(true);
         self.depth -= 1;
         if self.peek() == Some(b')') {
             self.pos += 1;
-            self.opts.nocase = saved_nocase;
+            self.case_mode = saved_case;
+            self.approx_errors = saved_approx;
             Some(node)
         } else {
-            self.opts.nocase = saved_nocase;
+            self.case_mode = saved_case;
+            self.approx_errors = saved_approx;
             if self.failed_open.is_empty() {
                 self.failed_open.resize(self.src.len(), false);
             }
@@ -300,7 +377,7 @@ impl PatternParser<'_> {
         }
     }
 
-    fn try_parse_glob_flags(&mut self) -> Option<(GlobNode, usize)> {
+    fn try_parse_glob_flags(&mut self) -> Option<(ParsedGlobFlag, usize)> {
         let mut i = self.pos + 2;
         let mut depth = 1usize;
         while i < self.src.len() && depth > 0 {
@@ -325,19 +402,24 @@ impl PatternParser<'_> {
             return None;
         }
         if body[0] == b'q' {
-            return Some((GlobNode::Seq(Vec::new()), i));
+            return Some((ParsedGlobFlag::Node(GlobNode::Seq(Vec::new())), i));
         }
         let mut anchor: Option<GlobNode> = None;
-        let mut next_nocase = self.opts.nocase;
+        let mut next_case = self.case_mode;
+        let mut next_approx: Option<u8> = None;
         let mut j = 0usize;
         while j < body.len() {
             match body[j] {
                 b'i' => {
-                    next_nocase = true;
+                    next_case = CaseMode::Insensitive;
                     j += 1;
                 }
                 b'I' => {
-                    next_nocase = false;
+                    next_case = CaseMode::Sensitive;
+                    j += 1;
+                }
+                b'l' => {
+                    next_case = CaseMode::LowerMatchesUpper;
                     j += 1;
                 }
                 b's' => {
@@ -348,18 +430,39 @@ impl PatternParser<'_> {
                     anchor = Some(GlobNode::EndAnchor);
                     j += 1;
                 }
-                b'b' | b'B' | b'm' | b'M' | b'l' | b'L' | b'u' | b'U' | b'X' => j += 1,
-                b'a' | b'c' => {
+                b'b' | b'B' | b'm' | b'M' | b'L' | b'u' | b'U' | b'X' => j += 1,
+                b'a' => {
                     j += 1;
+                    let num_start = j;
                     while j < body.len() && body[j].is_ascii_digit() {
                         j += 1;
                     }
+                    let n = if j > num_start {
+                        std::str::from_utf8(&body[num_start..j])
+                            .ok()
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(u8::MAX)
+                    } else {
+                        0
+                    };
+                    next_approx = Some(n);
+                }
+                b'c' => {
+                    // Misplaced `(#c...)` without a preceding atom is a bad pattern in Zsh.
+                    return Some((ParsedGlobFlag::Node(GlobNode::NeverMatch), i));
                 }
                 _ => return None,
             }
         }
-        self.opts.nocase = next_nocase;
-        Some((anchor.unwrap_or_else(|| GlobNode::Seq(Vec::new())), i))
+        self.case_mode = next_case;
+        if let Some(n) = next_approx {
+            Some((ParsedGlobFlag::SetApprox(n), i))
+        } else {
+            Some((
+                ParsedGlobFlag::Node(anchor.unwrap_or_else(|| GlobNode::Seq(Vec::new()))),
+                i,
+            ))
+        }
     }
 }
 
@@ -371,7 +474,7 @@ enum BracketItem {
 fn parse_bracket(
     src: &[u8],
     start: usize,
-    opts: PatternOpts,
+    case_mode: CaseMode,
     env: PatternEnv<'_>,
 ) -> Option<(GlobNode, usize)> {
     let mut i = start;
@@ -392,9 +495,16 @@ fn parse_bracket(
 
     while i < src.len() {
         if src[i] == b']' && i > body_start {
-            if opts.nocase {
-                byte_set.fold_ascii_case();
-                positive_raw_bytes.fold_ascii_case();
+            match case_mode {
+                CaseMode::Insensitive => {
+                    byte_set.fold_ascii_case();
+                    positive_raw_bytes.fold_ascii_case();
+                }
+                CaseMode::LowerMatchesUpper => {
+                    byte_set.fold_ascii_lower_to_upper();
+                    positive_raw_bytes.fold_ascii_lower_to_upper();
+                }
+                CaseMode::Sensitive => {}
             }
             if negated {
                 byte_set.invert();
@@ -407,7 +517,7 @@ fn parse_bracket(
                     unicode_ranges,
                     named,
                     env,
-                    opts.nocase,
+                    case_mode == CaseMode::Insensitive,
                     negated,
                 )))
             } else {

@@ -3,7 +3,25 @@ use osh_frontend::Diagnostic;
 
 use crate::word::case_paren::CaseParenTracker;
 
-use super::Lexer;
+use super::{Lexer, TokenKind};
+
+pub(crate) fn operator_token_bytes(op: &TokenKind) -> Option<&'static [u8]> {
+    match op {
+        TokenKind::Semi => Some(b";"),
+        TokenKind::DoubleSemi => Some(b";;"),
+        TokenKind::SemiAmp => Some(b";&"),
+        TokenKind::SemiPipe => Some(b";|"),
+        TokenKind::DoubleSemiAmp => Some(b";;&"),
+        TokenKind::Amp => Some(b"&"),
+        TokenKind::AmpBang => Some(b"&!"),
+        TokenKind::AmpPipe => Some(b"&|"),
+        TokenKind::AndIf => Some(b"&&"),
+        TokenKind::Pipe => Some(b"|"),
+        TokenKind::OrIf => Some(b"||"),
+        TokenKind::PipeAmp => Some(b"|&"),
+        _ => None,
+    }
+}
 
 pub(super) fn is_zsh_reserved_word(word: &[u8]) -> bool {
     matches!(

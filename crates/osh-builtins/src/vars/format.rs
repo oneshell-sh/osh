@@ -584,8 +584,7 @@ fn format_typeset_p_line(
     let use_export_kw = slot.flags.contains(VarFlags::EXPORT)
         && !is_local
         && (!prefer_local_kw || (!is_arr && !is_assoc));
-    let use_local_kw =
-        in_fn && is_local && (prefer_local_kw || slot.flags.contains(VarFlags::EXPORT));
+    let use_local_kw = in_fn && is_local && slot.flags.contains(VarFlags::EXPORT);
 
     if slot.flags.contains(VarFlags::EXPORT) && !use_export_kw {
         flag_str.push('x');

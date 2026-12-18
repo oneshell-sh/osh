@@ -244,6 +244,11 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
     status: ExitStatus,
 ) -> ExitStatus {
     state.last_status = status;
+    if let Some(func_trap) = state.func_exit_trap.take()
+        && let Ok(Some(ControlFlow::Exit(e))) = run_func_exit_trap(func_trap, state, world, host)
+    {
+        return e;
+    }
     if let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit) {
         let res = host.eval_bytes(state, world, dialect, source.as_bytes());
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
@@ -458,4 +463,96 @@ pub(super) fn parse_trap_fn_trigger(name: &[u8]) -> Option<TrapTrigger> {
         b"PIPE" => Some(TrapTrigger::Signal(Signal(13))),
         _ => None,
     }
+}
+
+/// Maps a signal number back to its canonical Zsh `TRAP<NAME>` function name.
+pub(super) const fn trap_fn_name_for_signal(sig: Signal) -> Option<&'static [u8]> {
+    match sig.0 {
+        1 => Some(b"TRAPHUP"),
+        2 => Some(b"TRAPINT"),
+        3 => Some(b"TRAPQUIT"),
+        6 => Some(b"TRAPABRT"),
+        10 => Some(b"TRAPUSR1"),
+        12 => Some(b"TRAPUSR2"),
+        13 => Some(b"TRAPPIPE"),
+        14 => Some(b"TRAPALRM"),
+        15 => Some(b"TRAPTERM"),
+        17 => Some(b"TRAPCHLD"),
+        28 => Some(b"TRAPWINCH"),
+        _ => None,
+    }
+}
+
+const SIG_CHLD: Signal = Signal(17);
+
+/// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
+fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
+    let running: Vec<(osh_core::JobId, Vec<osh_core::Pid>)> = state
+        .jobs
+        .iter()
+        .filter(|(_, entry)| matches!(entry.state, osh_state::JobState::Running))
+        .map(|(&id, entry)| (id, entry.pids.clone()))
+        .collect();
+    let opts = osh_sys::WaitOpts {
+        nohang: true,
+        untraced: false,
+    };
+    let mut completed = 0usize;
+    for (id, pids) in running {
+        let mut all_done = true;
+        let mut last_st = ExitStatus::SUCCESS;
+        for pid in pids {
+            match world.wait_pid(pid, opts) {
+                Ok(osh_sys::WaitStatus::Exited(st)) => last_st = st,
+                Ok(osh_sys::WaitStatus::Signaled(sig)) => last_st = ExitStatus::from_signal(sig),
+                Ok(osh_sys::WaitStatus::Running | osh_sys::WaitStatus::Stopped(_)) => {
+                    all_done = false;
+                }
+                Err(_) => {}
+            }
+        }
+        if all_done {
+            state
+                .jobs
+                .update_state(id, osh_state::JobState::Done(last_st));
+            completed += 1;
+        }
+    }
+    completed
+}
+
+/// Polls async-signal-safe pending signals and runs any registered signal traps or `TRAP<SIG>` functions.
+pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(
+    ctx: &mut crate::vm::ExecCtx<'_, W, B>,
+) -> Result<(), VmError> {
+    let pending = ctx.world.take_pending_signals();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let saved_status = ctx.state.last_status;
+    for sig in pending {
+        let runs = if sig == SIG_CHLD {
+            reap_completed_bg_jobs(ctx.state, ctx.world)
+        } else {
+            1
+        };
+        for _ in 0..runs {
+            let action = ctx.state.traps.get(TrapTrigger::Signal(sig)).cloned();
+            if let Some(TrapAction::Run { source, dialect }) = action {
+                let _ = ctx
+                    .host
+                    .eval_bytes(ctx.state, ctx.world, dialect, source.as_bytes())?;
+            } else if let Some(fn_name) = trap_fn_name_for_signal(sig)
+                && let Some(sym) = ctx.state.interner.lookup(fn_name)
+                && ctx.state.functions.contains(sym)
+            {
+                let dialect = ctx.state.policy.dialect;
+                let _ = ctx
+                    .host
+                    .eval_bytes(ctx.state, ctx.world, dialect, fn_name)?;
+            }
+        }
+    }
+    ctx.state.last_status = saved_status;
+    Ok(())
 }

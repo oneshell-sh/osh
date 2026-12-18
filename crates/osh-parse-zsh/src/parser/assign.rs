@@ -585,20 +585,35 @@ impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn drain_heredocs(&mut self) -> Result<(), Diagnostic> {
         while let Some(pending) = self.heredocs.pop_front() {
             let mut body_buf = Vec::new();
+            let mut continued = false;
             while let Some((line, had_nl)) = self.lexer.read_heredoc_line_with_nl() {
-                let effective = if pending.strip_tabs {
-                    let i = line.iter().take_while(|&&b| b == b'\t').count();
-                    &line[i..]
+                let effective = if !continued {
+                    let stripped = if pending.strip_tabs {
+                        let i = line.iter().take_while(|&&b| b == b'\t').count();
+                        &line[i..]
+                    } else {
+                        line
+                    };
+                    if stripped == pending.delimiter.as_bytes() {
+                        break;
+                    }
+                    stripped
                 } else {
                     line
                 };
-                if effective == pending.delimiter.as_bytes() {
-                    break;
+                if !pending.quoted && had_nl {
+                    let trailing_bs = effective.iter().rev().take_while(|&&b| b == b'\\').count();
+                    if trailing_bs % 2 == 1 {
+                        body_buf.extend_from_slice(&effective[..effective.len() - 1]);
+                        continued = true;
+                        continue;
+                    }
                 }
                 body_buf.extend_from_slice(effective);
                 if had_nl {
                     body_buf.push(b'\n');
                 }
+                continued = false;
             }
             let span = self
                 .unit

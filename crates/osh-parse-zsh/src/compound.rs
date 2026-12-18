@@ -13,34 +13,6 @@ use crate::parser::ZshParser;
 use crate::word::WordCtx;
 
 impl ZshParser<'_, '_, '_, '_> {
-    pub(crate) fn parse_subshell_or_anon_func(&mut self) -> Result<StmtId, Diagnostic> {
-        let lp = self.next_tok(true)?;
-        if self.peek(true)?.kind == TokenKind::RParen {
-            let _rp = self.next_tok(true)?;
-            self.skip_newlines()?;
-            let body = self.parse_command()?;
-            let tail = self.parse_anon_func_tail()?;
-            return Ok(self.unit.alloc_stmt(
-                Stmt::AnonFunc {
-                    body,
-                    args: tail.args,
-                    redirs: tail.redirs,
-                    traced: false,
-                },
-                lp.span,
-            ));
-        }
-        let body = self.parse_compound_list(|t| t.kind == TokenKind::RParen)?;
-        let close = self.next_tok(true)?;
-        if close.kind != TokenKind::RParen {
-            return Err(Diagnostic::new(close.span, "expected ')' closing subshell"));
-        }
-        let redirs = self.parse_trailing_redirs()?;
-        Ok(self
-            .unit
-            .alloc_stmt(Stmt::Subshell { body, redirs }, lp.span))
-    }
-
     pub(crate) fn parse_brace_or_try_always(&mut self) -> Result<StmtId, Diagnostic> {
         let open = self.next_tok(true)?;
         let body = if open.is_keyword(b"{}") {

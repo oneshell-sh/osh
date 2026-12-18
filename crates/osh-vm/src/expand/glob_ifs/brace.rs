@@ -175,7 +175,7 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-fn expand_int_seq(
+pub(super) fn expand_int_seq(
     start: i64,
     end: i64,
     step: Option<i64>,
@@ -224,7 +224,7 @@ fn expand_int_seq(
     Ok(())
 }
 
-fn expand_char_seq(
+pub(super) fn expand_char_seq(
     start: char,
     end: char,
     step: Option<i64>,
@@ -273,7 +273,7 @@ fn expand_char_seq(
     Ok(())
 }
 
-fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
+pub(super) fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
     let text = std::str::from_utf8(raw).ok()?;
     let parts: Vec<&str> = text.split("..").collect();
     if parts.len() != 2 && parts.len() != 3 {

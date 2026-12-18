@@ -82,6 +82,9 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             String::from_utf8_lossy(trimmed)
         )));
     }
+    if depth < MAX_ARITH_DEREF_DEPTH && ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+        return crate::arith::str_eval::eval_arith_str_strict(ctx, trimmed, depth + 1);
+    }
     Ok(ArithVal::Int(0))
 }
 

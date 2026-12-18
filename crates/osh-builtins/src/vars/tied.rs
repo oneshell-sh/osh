@@ -285,3 +285,94 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
     }
     Ok(ExitStatus::SUCCESS)
 }
+
+/// Materializes an enabled VM-lazy readonly special parameter (e.g. `EPOCHSECONDS`) into the
+/// target scope when unhidden via `typeset +h <name>`, preserving `READONLY | SPECIAL`.
+pub(super) fn materialize_unhidden_lazy_special<W: OsWorld>(
+    name: &[u8],
+    make_local: bool,
+    state: &mut ShellState,
+    world: &W,
+) -> bool {
+    if !crate::zmodload_catalog::is_vm_lazy_param(name)
+        || !state.modules.is_param_feature_enabled(name)
+    {
+        return false;
+    }
+    let (val, extra_flags) = match name {
+        b"EPOCHSECONDS" => (
+            Value::Integer(world.realtime_now().0),
+            VarFlags::INTEGER | VarFlags::HIDE,
+        ),
+        b"EPOCHREALTIME" => {
+            let (sec, nsec) = world.realtime_now();
+            (
+                Value::Scalar(SmallBytes::from(format!("{sec}.{:06}", nsec / 1000))),
+                VarFlags::HIDE,
+            )
+        }
+        b"epochtime" => {
+            let (sec, nsec) = world.realtime_now();
+            (
+                Value::DenseArray(vec![
+                    SmallBytes::from(sec.to_string()),
+                    SmallBytes::from(nsec.to_string()),
+                ]),
+                VarFlags::ARRAY | VarFlags::HIDE,
+            )
+        }
+        _ => return false,
+    };
+    let sym = state.intern(name);
+    let mut flags = VarFlags::READONLY | VarFlags::SPECIAL | extra_flags;
+    let frame_idx = if make_local {
+        flags |= VarFlags::LOCAL;
+        local_frame_idx(state)
+    } else {
+        GLOBAL_FRAME_IDX
+    };
+    let frame = &mut state.scopes.frames[frame_idx];
+    let cell = ScopeCell::Slot(osh_state::VarSlot::new(sym, Some(val), flags));
+    if let Some(si) = frame.find_slot(sym) {
+        frame.slots[si] = cell;
+    } else {
+        frame.slots.push(cell);
+        frame.index = None;
+        frame.ensure_index();
+    }
+    true
+}
+
+/// Handles unhidden readonly special parameter checks when declaring a new local slot.
+/// Returns `Ok(true)` if the special was materialized and the caller should skip normal local
+/// creation, `Err(ReadonlyVariable)` if assigning to an unhidden readonly special, or `Ok(false)`.
+pub(super) fn check_local_special_decl<W: OsWorld>(
+    name: &[u8],
+    sym: osh_core::Symbol,
+    val_present: bool,
+    opts: &TypesetOpts,
+    state: &mut ShellState,
+    world: &W,
+) -> Result<bool, VmError> {
+    if opts.remove_flags.contains(VarFlags::HIDE_SPECIAL)
+        && !val_present
+        && materialize_unhidden_lazy_special(name, true, state, world)
+    {
+        return Ok(true);
+    }
+    if !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
+        && val_present
+        && state
+            .scopes
+            .get(sym, state.policy.scope_mode)
+            .is_some_and(|slot| {
+                slot.flags.contains(VarFlags::SPECIAL | VarFlags::READONLY)
+                    && !slot.flags.contains(VarFlags::HIDE_SPECIAL)
+            })
+    {
+        return Err(VmError::State(osh_state::StateError::ReadonlyVariable {
+            name: sym,
+        }));
+    }
+    Ok(false)
+}

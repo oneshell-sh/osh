@@ -30,7 +30,7 @@ fn peek_last_err_aborted() -> bool {
 }
 
 pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> Vec<u8> {
-    let mut out = state.zsh_diag_prefix(None);
+    let mut out = crate::vm::xtrace::vm_zsh_diag_prefix(state, None);
     let text = match err {
         VmError::State(se) => se.format_with_interner(&state.interner),
         other => other.to_string(),
@@ -54,6 +54,28 @@ pub(super) fn unwind_frames<W: OsWorld>(
         .as_ref()
         .is_some_and(|e| !matches!(e, VmError::Exit(_) | VmError::Control(_)));
     let mut ran_err_zerr = false;
+    if matches!(flow, ControlFlow::Break(_) | ControlFlow::Continue(_))
+        && !frames.iter().any(|f| !f.loop_stack.is_empty())
+        && frames.first().is_some_and(|f| f.pushed_eval_context)
+    {
+        if state.policy.dialect == osh_core::DialectId::Zsh {
+            let kw = if matches!(flow, ControlFlow::Break(_)) {
+                "break"
+            } else {
+                "continue"
+            };
+            crate::vm::xtrace::write_diag_stderr(
+                state,
+                world,
+                Some(kw),
+                b"not in while, until, select, or repeat loop",
+            );
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
+        state.last_status = ExitStatus::SUCCESS;
+        return Ok(());
+    }
     while let Some(frame) = frames.last_mut() {
         let cur_pc = frame.pc.saturating_sub(1) as u32;
 
@@ -138,6 +160,9 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     return Ok(());
                 }
                 flow = ControlFlow::Break(levels);
+                if frames.is_empty() {
+                    return Err(VmError::Control(flow));
+                }
                 continue;
             }
             ControlFlow::Continue(levels) => {
@@ -156,6 +181,9 @@ pub(super) fn unwind_frames<W: OsWorld>(
                     return Ok(());
                 }
                 flow = ControlFlow::Continue(levels);
+                if frames.is_empty() {
+                    return Err(VmError::Control(flow));
+                }
                 continue;
             }
             ControlFlow::Return(st) => {
@@ -331,10 +359,25 @@ pub(super) fn cleanup_finished_frame<W: OsWorld>(
         let exit_trap = state.func_exit_trap.take();
         let _ = state.pop_function_frame();
         if let Some(trap) = exit_trap {
-            match run_func_exit_trap(trap, state, world, host) {
-                Ok(tf) => trap_flow = tf,
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
+            let mut should_run = true;
+            if matches!(trap, osh_state::FuncExitTrap::Fn(_))
+                && let Some(sym) = state.interner.lookup(b"TRAPEXIT")
+            {
+                should_run = state.functions_mut().remove(sym).is_some();
+            }
+            if should_run {
+                match run_func_exit_trap(trap, state, world, host) {
+                    Ok(tf) => trap_flow = tf,
+                    Err(err) if first_err.is_none() => first_err = Some(err),
+                    Err(_) => {}
+                }
+            }
+            if let Some(outer) = match state.func_exit_trap {
+                Some(osh_state::FuncExitTrap::Fn(ref outer)) => Some(std::sync::Arc::clone(outer)),
+                _ => None,
+            } && let Some(sym) = state.interner.lookup(b"TRAPEXIT")
+            {
+                state.functions_mut().insert_entry(sym, outer);
             }
         }
     }

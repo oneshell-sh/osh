@@ -113,21 +113,28 @@ fn list_zstyles_pretty<W: OsWorld>(
             seen_styles.push(s);
         }
     }
+    seen_styles.sort_unstable();
     let mut out = Vec::new();
     for style in seen_styles {
         out.extend_from_slice(style);
         out.push(b'\n');
-        for rule in state.zstyles.rules_for_style(style) {
-            out.extend_from_slice(b"        ");
-            let is_eval = is_eval_values(&rule.values);
-            if is_eval {
-                out.extend_from_slice(b"(eval) ");
+        let mut rules: Vec<&osh_state::ZStyleRule> = state.zstyles.rules_for_style(style).collect();
+        rules.sort_by(|a, b| {
+            osh_state::ZStyleTable::pattern_weight(b.context_pattern.as_bytes()).cmp(
+                &osh_state::ZStyleTable::pattern_weight(a.context_pattern.as_bytes()),
+            )
+        });
+        for rule in rules {
+            if is_eval_values(&rule.values) {
+                out.extend_from_slice(b"(eval)  ");
+            } else {
+                out.extend_from_slice(b"        ");
             }
             out.extend_from_slice(rule.context_pattern.as_bytes());
             let vals = strip_eval_marker(&rule.values);
             for v in vals {
                 out.push(b' ');
-                out.extend_from_slice(v.as_bytes());
+                out.extend_from_slice(&quote_zsh_minimal(v.as_bytes()));
             }
             out.push(b'\n');
         }
@@ -164,7 +171,13 @@ fn list_zstyles_commands<W: OsWorld>(
             true
         })
         .collect();
-    matched_rules.sort_by(|a, b| a.style.cmp(&b.style));
+    matched_rules.sort_by(|a, b| {
+        a.style.cmp(&b.style).then_with(|| {
+            osh_state::ZStyleTable::pattern_weight(b.context_pattern.as_bytes()).cmp(
+                &osh_state::ZStyleTable::pattern_weight(a.context_pattern.as_bytes()),
+            )
+        })
+    });
 
     let mut out = Vec::new();
     for rule in matched_rules {
@@ -427,6 +440,7 @@ fn get_zstyle<W: OsWorld>(
                     styles.push(rule.style.clone());
                 }
             }
+            styles.sort();
             styles
         }
         _ => {
