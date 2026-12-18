@@ -152,7 +152,8 @@ pub(crate) fn exec_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             })
         }
         other => {
-            crate::vm::ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             other
         }
     }

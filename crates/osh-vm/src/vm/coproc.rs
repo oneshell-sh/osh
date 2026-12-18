@@ -37,7 +37,7 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
-            ctx.vm.discard_inherited_temp_files(ctx.world);
+            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             ctx.vm.pipe_multio_in = false;
             ctx.vm.pipe_multio_out = false;

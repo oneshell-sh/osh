@@ -115,13 +115,11 @@ pub struct ShellState {
     pub call_trace: Vec<(SmallBytes, u32)>,
     /// Currently active sticky emulation profile (`emulate <mode> -c` or sticky function call).
     pub active_sticky: Option<Box<StickyEmulation>>,
-    /// Active control-structure stack (`if`, `then`, `while`, `for`, `case`, ...) for `%_` prompt escape.
     pub prompt_cmdstack: Vec<&'static str>,
-    /// Suppresses tracing the next simple command (used for internal hook calls like `zsh_directory_name`).
     pub suppress_next_xtrace: bool,
     pub has_tty: bool,
-    /// High-resolution creation timestamp backing `$SECONDS` (integer and `typeset -F` float).
     pub seconds_start: Instant,
+    pub live_temp_dirfds: Vec<Fd>,
 }
 
 impl Default for ShellState {
@@ -204,6 +202,7 @@ impl ShellState {
             suppress_next_xtrace: false,
             has_tty: false,
             seconds_start: Instant::now(),
+            live_temp_dirfds: Vec::new(),
         }
     }
 
@@ -281,6 +280,7 @@ impl ShellState {
     pub fn fork_logical(&self) -> Self {
         let mut child = self.clone();
         child.subshell_depth = child.subshell_depth.saturating_add(1);
+        child.live_temp_dirfds.clear();
         child
     }
 

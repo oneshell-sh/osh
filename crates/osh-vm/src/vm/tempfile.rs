@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{Fd, NulFreeBytes, SmallBytes};
+use osh_state::ShellState;
 use osh_sys::{OpenFlags, OsWorld};
 
 use crate::error::VmError;
@@ -84,7 +85,8 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let _ = ctx.world.close_fd(dirfd);
                     return Err(VmError::Sys(err));
                 }
-                ctx.vm.record_temp_file(OwnedTempFile { dirfd, leaf });
+                ctx.vm
+                    .record_temp_file(ctx.state, OwnedTempFile { dirfd, leaf });
                 let mut full_path = Vec::with_capacity(pfx.len() + suffix.len());
                 full_path.extend_from_slice(pfx);
                 full_path.extend_from_slice(suffix.as_bytes());
@@ -108,20 +110,38 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
     ))
 }
 
-/// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd` and closes `dirfd`.
-pub(crate) fn cleanup_temp_files<W: OsWorld>(world: &mut W, temps: Vec<OwnedTempFile>) {
-    for entry in temps {
-        let _ = world.unlink_at(entry.dirfd, &entry.leaf);
-        let _ = world.close_fd(entry.dirfd);
-    }
-}
-
 impl crate::vm::ShellVm {
-    /// Closes every inherited `=(...)` directory descriptor in a forked child without unlinking
-    /// the parent's tempfiles.
-    pub(crate) fn discard_inherited_temp_files<W: OsWorld>(&mut self, world: &mut W) {
-        for entry in self.temp_file_scopes.drain(..).flatten() {
+    /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, removes its
+    /// descriptor from `live_temp_dirfds`, and closes `dirfd`.
+    pub(crate) fn cleanup_temp_files<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        temps: Vec<OwnedTempFile>,
+    ) {
+        for entry in temps {
+            if let Some(pos) = state
+                .live_temp_dirfds
+                .iter()
+                .rposition(|&fd| fd == entry.dirfd)
+            {
+                state.live_temp_dirfds.swap_remove(pos);
+            }
+            let _ = world.unlink_at(entry.dirfd, &entry.leaf);
             let _ = world.close_fd(entry.dirfd);
+        }
+    }
+
+    /// Closes every inherited `=(...)` directory descriptor in a forked child without unlinking
+    /// the parent's tempfiles (covering scope-owned, `CallFrame`-owned, and enclosing `eval`/`source` descriptors).
+    pub(crate) fn discard_inherited_temp_files<W: OsWorld>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+    ) {
+        self.temp_file_scopes.clear();
+        for fd in state.live_temp_dirfds.drain(..) {
+            let _ = world.close_fd(fd);
         }
     }
 }

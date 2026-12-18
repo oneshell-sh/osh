@@ -146,35 +146,35 @@
     "X02zlevi.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; comptestinit -v -z $ZTST_testdir/../Src/zsh; else; ZTST_unimplemented=\"the zsh/zpty module is not available\""
+        "%prep: non-zero status | sha256:a60415c7ea6c396a | ZSH_TEST_LANG=$(ZTST_find_UTF8)"
       ],
       "reason": "Requires ZLE comptestinit %prep harness"
     },
     "X03zlebindkey.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; comptestinit -z $ZTST_testdir/../Src/zsh; else; ZTST_unimplemented=\"the zsh/zpty module is not available\""
+        "%prep: non-zero status | sha256:da64d92eaa4a5438 | ZSH_TEST_LANG=$(ZTST_find_UTF8)"
       ],
       "reason": "Requires ZLE comptestinit %prep harness"
     },
     "Y01completion.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status | ZSH_TEST_LANG=$(ZTST_find_UTF8); if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir comp.tmp; cd comp.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&"
+        "%prep: non-zero status | sha256:fdac15f928121185 | ZSH_TEST_LANG=$(ZTST_find_UTF8)"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     },
     "Y02compmatch.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status | if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir match.tmp; cd match.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&; {"
+        "%prep: non-zero status | sha256:8ff532da61703ca4 | if ( zmodload zsh/zpty 2>/dev/null ); then"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     },
     "Y03arguments.ztst": {
       "max_failed_cases": 1,
       "expected_failures": [
-        "%prep: non-zero status | if ( zmodload zsh/zpty 2>/dev/null ); then; . $ZTST_srcdir/comptest; mkdir comp.tmp; cd comp.tmp; comptestinit -z $ZTST_testdir/../Src/zsh &&; {"
+        "%prep: non-zero status | sha256:489bcdaed5a50ec6 | if ( zmodload zsh/zpty 2>/dev/null ); then"
       ],
       "reason": "Requires zsh/complete comptestinit %prep harness"
     }

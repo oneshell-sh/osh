@@ -11,10 +11,35 @@ use crate::unix::tty;
 const MIN_INTERNAL_DIRFD: libc::c_int = 10;
 const MIN_ABOVE_STDIO_FD: libc::c_int = 3;
 
-/// Opens directory `path` with `O_RDONLY | O_DIRECTORY | O_CLOEXEC`, lifting the descriptor
-/// above stdio (and shell user FDs `3..=9` when permitted) via `F_DUPFD_CLOEXEC`.
+#[cfg(target_os = "linux")]
+const DIRFD_OPEN_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "aix",
+))]
+const DIRFD_OPEN_FLAGS: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "solaris",
+    target_os = "illumos",
+    target_os = "aix",
+)))]
+const DIRFD_OPEN_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+/// Opens directory `path` as a `CLOEXEC` directory anchor (`O_PATH` on Linux, `O_SEARCH` where
+/// supported, else `O_RDONLY`), lifting the descriptor above stdio (and shell user FDs `3..=9`
+/// when permitted) via `F_DUPFD_CLOEXEC`.
 pub(super) fn open_dir_fd(path: &NulFreeBytes) -> Result<Fd, SysError> {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = DIRFD_OPEN_FLAGS;
     let raw = loop {
         // SAFETY: `path.as_c_str()` is a valid NUL-terminated C string; `open` without
         // `O_CREAT` takes 2 arguments.

@@ -13,6 +13,7 @@ from collections import Counter
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -95,7 +96,6 @@ TEMP_ROOT_RE = re.compile(r"(?:/[^\s:/'\"]+)+/upstream-ztst-[^\s:/'\"]+")
 ZTST_TMP_PID_RE = re.compile(r"(/tmp/zsh\.ztst\.)\d+")
 
 POST_KILL_DRAIN_TIMEOUT_SEC = 2.0
-PREP_CAUSE_MAX_LINES = 6
 
 StatusKind = Literal["pass", "fail", "skip", "timeout"]
 
@@ -114,6 +114,7 @@ class FailureSnippet:
     header: str
     was_testing: str = ""
     excerpt: str = ""
+    full_code: str = ""
     diagnostic: str = ""
 
 
@@ -158,15 +159,21 @@ def _normalize_failure_category(header: str) -> tuple[str, bool]:
     return _normalize_text(header), False
 
 
-def _extract_code_cause(excerpt: str, max_lines: int = PREP_CAUSE_MAX_LINES) -> str:
-    lines = [
+def _normalize_code_lines(code: str) -> list[str]:
+    return [
         _normalize_text(line)
-        for line in excerpt.splitlines()
+        for line in code.splitlines()
         if line.strip() and not WAS_TESTING_RE.match(line.strip())
     ]
-    if not lines:
-        return ""
-    return "; ".join(lines[:max_lines])
+
+
+def _fingerprint_code_block(code: str) -> tuple[str, str]:
+    """Returns `(sha256_prefix16, first_normalized_line)` over ALL normalized lines of `code`."""
+    norm_lines = _normalize_code_lines(code)
+    if not norm_lines:
+        return "", ""
+    digest = hashlib.sha256("\n".join(norm_lines).encode("utf-8")).hexdigest()[:16]
+    return digest, norm_lines[0]
 
 
 def failure_identity(snip: FailureSnippet) -> str:
@@ -176,9 +183,10 @@ def failure_identity(snip: FailureSnippet) -> str:
         return f"{category} | {_normalize_text(snip.was_testing)}"
     if is_ztst_block:
         parts = [category]
-        code_cause = _extract_code_cause(snip.excerpt)
-        if code_cause:
-            parts.append(code_cause)
+        digest, first_line = _fingerprint_code_block(snip.full_code or snip.excerpt)
+        if digest:
+            parts.append(f"sha256:{digest}")
+            parts.append(first_line)
         if snip.diagnostic:
             parts.append(f"stderr: {_normalize_text(snip.diagnostic)}")
         return " | ".join(parts)
@@ -482,6 +490,7 @@ def parse_ztst_output(
             header = line
             was_testing = ""
             body_lines: list[str] = []
+            full_body_lines: list[str] = []
             block_closed = False
             i += 1
             while i < n:
@@ -495,6 +504,7 @@ def parse_ztst_output(
                     block_closed = True
                     i += 1
                     break
+                full_body_lines.append(cur)
                 if len(body_lines) < 12:
                     body_lines.append(cur)
                 i += 1
@@ -505,6 +515,7 @@ def parse_ztst_output(
                     header=header,
                     was_testing=was_testing,
                     excerpt="\n".join(body_lines).strip(),
+                    full_code="\n".join(full_body_lines).strip(),
                 )
             )
             continue
@@ -651,6 +662,42 @@ def _read_proc_stat(pid: int) -> tuple[int, int, int] | None:
     return ppid, pgrp, starttime
 
 
+def _protected_ancestor_pids(ppid_map: dict[int, int] | None = None) -> set[int]:
+    """Returns PID 1, self PID, and every ancestor PID up to PID 1."""
+    self_pid = os.getpid()
+    protected: set[int] = {1, self_pid}
+    if ppid_map is not None:
+        cur: int | None = ppid_map.get(self_pid, os.getppid())
+        while cur is not None and cur > 0 and cur not in protected:
+            protected.add(cur)
+            cur = ppid_map.get(cur)
+        return protected
+    cur_pid = os.getppid()
+    while cur_pid > 0 and cur_pid not in protected:
+        protected.add(cur_pid)
+        stat_info = _read_proc_stat(cur_pid)
+        if stat_info is None:
+            break
+        cur_pid = stat_info[0]
+    return protected
+
+
+def _read_pid_starttime_file(path: Path) -> tuple[int, int] | None:
+    """Reads `<pid> <starttime>` written by a self-check helper process."""
+    if not path.is_file():
+        return None
+    parts = path.read_text(encoding="utf-8").strip().split()
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    return int(parts[0]), int(parts[1])
+
+
+def _is_same_live_process(pid: int, expected_starttime: int) -> bool:
+    """Returns True iff `/proc/<pid>/stat` still exists with the exact expected `starttime`."""
+    current = _read_proc_stat(pid)
+    return current is not None and current[2] == expected_starttime
+
+
 def _find_scoped_descendants(root_pid: int) -> tuple[dict[int, int], set[int]]:
     """Returns `(descendant_starttimes, protected_pids)` strictly by Linux `/proc` ancestry and pgrp.
 
@@ -677,11 +724,7 @@ def _find_scoped_descendants(root_pid: int) -> tuple[dict[int, int], set[int]]:
         pgrp_map[pid] = pgrp
         starttime_map[pid] = starttime
 
-    protected: set[int] = {1, self_pid}
-    cur = ppid_map.get(self_pid, os.getppid())
-    while cur is not None and cur > 0 and cur not in protected:
-        protected.add(cur)
-        cur = ppid_map.get(cur)
+    protected = _protected_ancestor_pids(ppid_map)
 
     descendants: dict[int, int] = {}
     if root_pid <= 1 or root_pid in protected:
@@ -1575,9 +1618,13 @@ def run_self_check() -> int:
         pidfile = tmp / "detached_sleeper.pid"
         sleeper_code = (
             "import os, time\n"
-            f"with open({str(pidfile)!r}, 'w', encoding='utf-8') as f:\n"
-            "    f.write(str(os.getpid()))\n"
+            "stat_txt = open('/proc/self/stat', encoding='utf-8').read()\n"
+            "start = int(stat_txt[stat_txt.rfind(')') + 2:].split()[19])\n"
+            f"tmp_pidfile = {str(pidfile) + '.tmp'!r}\n"
+            "with open(tmp_pidfile, 'w', encoding='utf-8') as f:\n"
+            "    f.write(f'{os.getpid()} {start}\\n')\n"
             "    f.flush()\n"
+            f"os.replace(tmp_pidfile, {str(pidfile)!r})\n"
             "time.sleep(30)\n"
         )
         stub_timeout = _write_executable(
@@ -1600,6 +1647,8 @@ def run_self_check() -> int:
             "time.sleep(30)\n",
         )
         sleeper_pid: int | None = None
+        sleeper_starttime: int | None = None
+        sleeper_confirmed_exited = False
         try:
             t0 = time.monotonic()
             res_timeout = run_single_file(
@@ -1610,27 +1659,44 @@ def run_self_check() -> int:
                 True,
             )
             elapsed = time.monotonic() - t0
-            if pidfile.is_file():
-                pid_text = pidfile.read_text(encoding="utf-8").strip()
-                if pid_text.isdigit():
-                    sleeper_pid = int(pid_text)
+            sleeper_info = _read_pid_starttime_file(pidfile)
+            if sleeper_info is not None:
+                sleeper_pid, sleeper_starttime = sleeper_info
+                if not _is_same_live_process(sleeper_pid, sleeper_starttime):
+                    sleeper_confirmed_exited = True
         finally:
-            if sleeper_pid is None and pidfile.is_file():
-                pid_text = pidfile.read_text(encoding="utf-8").strip()
-                if pid_text.isdigit():
-                    sleeper_pid = int(pid_text)
-            if sleeper_pid is not None and sleeper_pid > 1 and sleeper_pid != os.getpid():
-                try:
-                    os.kill(sleeper_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and Path(f"/proc/{sleeper_pid}").exists():
-                    time.sleep(0.02)
+            if sleeper_pid is None or sleeper_starttime is None:
+                sleeper_info = _read_pid_starttime_file(pidfile)
+                if sleeper_info is not None:
+                    sleeper_pid, sleeper_starttime = sleeper_info
+            if (
+                sleeper_pid is not None
+                and sleeper_starttime is not None
+                and not sleeper_confirmed_exited
+            ):
+                if not _is_same_live_process(sleeper_pid, sleeper_starttime):
+                    sleeper_confirmed_exited = True
+                else:
+                    _kill_verified_pid(
+                        sleeper_pid, sleeper_starttime, _protected_ancestor_pids()
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and _is_same_live_process(
+                        sleeper_pid, sleeper_starttime
+                    ):
+                        time.sleep(0.02)
+                    if not _is_same_live_process(sleeper_pid, sleeper_starttime):
+                        sleeper_confirmed_exited = True
 
-        if sleeper_pid is None:
+        if sleeper_pid is None or sleeper_starttime is None:
             print(
-                "UPSTREAM_SELF_CHECK_FAIL(6a): detached sleeper did not record its PID",
+                "UPSTREAM_SELF_CHECK_FAIL(6a): detached sleeper did not record its PID and starttime",
+                file=sys.stderr,
+            )
+            return 2
+        if not sleeper_confirmed_exited:
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(6e): detached sleeper pid={sleeper_pid} survived verified cleanup",
                 file=sys.stderr,
             )
             return 2
@@ -1742,15 +1808,28 @@ def run_self_check() -> int:
 
         # (8) Counterexample B: Y01completion.ztst `%prep` failing on `touch file2`
         # (either as an unrelated %prep chunk or with a stderr error inside the same chunk)
-        # must be rejected against the pinned `comptestinit` %prep identity.
+        # must be rejected against the pinned full-block `comptestinit` %prep identity.
+        y01_real_prep_body = (
+            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
+            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
+            "    . $ZTST_srcdir/comptest\n"
+            "    mkdir comp.tmp\n"
+            "    cd comp.tmp\n"
+            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
+            "    {\n"
+            "      comptesteval 'compdef _tst tst'\n"
+            "      mkdir dir1 &&\n"
+            "      mkdir dir2 &&\n"
+            "      touch file1 &&\n"
+            "      touch file2\n"
+            "    }\n"
+            "  else\n"
+            "    ZTST_unimplemented=\"the zsh/zpty module is not available\"\n"
+            "  fi\n"
+        )
         y01_pinned_ident = (
-            "%prep: non-zero status | "
-            "ZSH_TEST_LANG=$(ZTST_find_UTF8); "
-            "if ( zmodload zsh/zpty 2>/dev/null ); then; "
-            ". $ZTST_srcdir/comptest; "
-            "mkdir comp.tmp; "
-            "cd comp.tmp; "
-            "comptestinit -z $ZTST_testdir/../Src/zsh &&"
+            "%prep: non-zero status | sha256:fdac15f928121185 | "
+            "ZSH_TEST_LANG=$(ZTST_find_UTF8)"
         )
         y01_baseline = {
             "min_total_files": 1,
@@ -1798,16 +1877,7 @@ def run_self_check() -> int:
             "cat <<'EOF'\n"
             "Y01completion.ztst: starting.\n"
             "Test /tmp/upstream-ztst-Y01completion.fake2222/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
-            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
-            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
-            "    . $ZTST_srcdir/comptest\n"
-            "    mkdir comp.tmp\n"
-            "    cd comp.tmp\n"
-            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
-            "    {\n"
-            "      touch file2\n"
-            "    }\n"
-            "  fi\n"
+            f"{y01_real_prep_body}"
             "Y01completion.ztst: test failed.\n"
             "EOF\n"
             "echo \"touch: cannot touch 'file2': Permission denied\" >&2\n"
@@ -1838,16 +1908,7 @@ def run_self_check() -> int:
             "cat <<'EOF'\n"
             "Y01completion.ztst: starting.\n"
             "Test /tmp/upstream-ztst-Y01completion.fake3333/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
-            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
-            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
-            "    . $ZTST_srcdir/comptest\n"
-            "    mkdir comp.tmp\n"
-            "    cd comp.tmp\n"
-            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
-            "    {\n"
-            "      comptesteval 'compdef _tst tst'\n"
-            "    }\n"
-            "  fi\n"
+            f"{y01_real_prep_body}"
             "Y01completion.ztst: test failed.\n"
             "EOF\n"
             "exit 1\n",
@@ -1880,9 +1941,13 @@ def run_self_check() -> int:
         child_pidfile = tmp / "setsid_child.pid"
         setsid_child_code = (
             "import os, time\n"
-            f"with open({str(child_pidfile)!r}, 'w', encoding='utf-8') as f:\n"
-            "    f.write(str(os.getpid()))\n"
+            "stat_txt = open('/proc/self/stat', encoding='utf-8').read()\n"
+            "start = int(stat_txt[stat_txt.rfind(')') + 2:].split()[19])\n"
+            f"tmp_pidfile = {str(child_pidfile) + '.tmp'!r}\n"
+            "with open(tmp_pidfile, 'w', encoding='utf-8') as f:\n"
+            "    f.write(f'{os.getpid()} {start}\\n')\n"
             "    f.flush()\n"
+            f"os.replace(tmp_pidfile, {str(child_pidfile)!r})\n"
             "time.sleep(30)\n"
         )
         parent_spawner_code = (
@@ -1900,6 +1965,8 @@ def run_self_check() -> int:
         observer: subprocess.Popen[bytes] | None = None
         timed_proc: subprocess.Popen[bytes] | None = None
         child_pid: int | None = None
+        child_starttime: int | None = None
+        child_confirmed_exited = False
         try:
             observer = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -1921,16 +1988,15 @@ def run_self_check() -> int:
 
             wait_deadline = time.monotonic() + 2.0
             while time.monotonic() < wait_deadline:
-                if child_pidfile.is_file():
-                    pid_txt = child_pidfile.read_text(encoding="utf-8").strip()
-                    if pid_txt.isdigit():
-                        child_pid = int(pid_txt)
-                        break
+                child_info = _read_pid_starttime_file(child_pidfile)
+                if child_info is not None:
+                    child_pid, child_starttime = child_info
+                    break
                 time.sleep(0.02)
 
-            if child_pid is None:
+            if child_pid is None or child_starttime is None:
                 print(
-                    "UPSTREAM_SELF_CHECK_FAIL(9a): setsid child-tree descendant did not record its PID",
+                    "UPSTREAM_SELF_CHECK_FAIL(9a): setsid child-tree descendant did not record its PID and starttime",
                     file=sys.stderr,
                 )
                 return 2
@@ -1948,9 +2014,10 @@ def run_self_check() -> int:
                     file=sys.stderr,
                 )
                 return 2
-            if child_pid not in desc_map:
+            if child_pid not in desc_map or desc_map[child_pid] != child_starttime:
                 print(
-                    f"UPSTREAM_SELF_CHECK_FAIL(9d): setsid child-tree pid={child_pid} missing from descendants={desc_map}",
+                    f"UPSTREAM_SELF_CHECK_FAIL(9d): setsid child-tree pid={child_pid} "
+                    f"starttime={child_starttime} missing/mismatched in descendants={desc_map}",
                     file=sys.stderr,
                 )
                 return 2
@@ -1997,14 +2064,17 @@ def run_self_check() -> int:
                 return 2
 
             kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline and Path(f"/proc/{child_pid}").exists():
+            while time.monotonic() < kill_deadline and _is_same_live_process(
+                child_pid, child_starttime
+            ):
                 time.sleep(0.02)
-            if Path(f"/proc/{child_pid}").exists():
+            if _is_same_live_process(child_pid, child_starttime):
                 print(
                     f"UPSTREAM_SELF_CHECK_FAIL(9j): setsid child-tree descendant pid={child_pid} survived timeout cleanup",
                     file=sys.stderr,
                 )
                 return 2
+            child_confirmed_exited = True
         finally:
             if observer is not None:
                 if observer.poll() is None:
@@ -2030,20 +2100,118 @@ def run_self_check() -> int:
                     timed_proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     pass
-            if child_pid is not None and child_pid > 1 and child_pid != os.getpid():
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                cleanup_deadline = time.monotonic() + 2.0
-                while time.monotonic() < cleanup_deadline and Path(f"/proc/{child_pid}").exists():
-                    time.sleep(0.02)
+            if child_pid is None or child_starttime is None:
+                child_info = _read_pid_starttime_file(child_pidfile)
+                if child_info is not None:
+                    child_pid, child_starttime = child_info
+            if (
+                child_pid is not None
+                and child_starttime is not None
+                and not child_confirmed_exited
+            ):
+                if not _is_same_live_process(child_pid, child_starttime):
+                    child_confirmed_exited = True
+                else:
+                    _kill_verified_pid(
+                        child_pid, child_starttime, _protected_ancestor_pids()
+                    )
+                    cleanup_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < cleanup_deadline and _is_same_live_process(
+                        child_pid, child_starttime
+                    ):
+                        time.sleep(0.02)
+                    if not _is_same_live_process(child_pid, child_starttime):
+                        child_confirmed_exited = True
+
+        # (10) Silent full-%prep fingerprint counterexample:
+        # Same 6-line Y01 %prep prefix followed by `touch file2` on line 7 with EMPTY stderr
+        # (and a >12-line tail mutation beyond display excerpt with EMPTY stderr) MUST be rejected,
+        # while the real unmodified 16-line Y01 %prep block with EMPTY stderr MUST be accepted.
+        y01_silent_line7_stdout = (
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake4444/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            "  ZSH_TEST_LANG=$(ZTST_find_UTF8)\n"
+            "  if ( zmodload zsh/zpty 2>/dev/null ); then\n"
+            "    . $ZTST_srcdir/comptest\n"
+            "    mkdir comp.tmp\n"
+            "    cd comp.tmp\n"
+            "    comptestinit -z $ZTST_testdir/../Src/zsh &&\n"
+            "    touch file2\n"
+            "  fi\n"
+            "Y01completion.ztst: test failed.\n"
+        )
+        res_y01_silent_line7 = parse_ztst_output(
+            "Y01completion.ztst", 1, y01_silent_line7_stdout, "", 0.05
+        )
+        viol_y01_silent_line7 = eval_with(res_y01_silent_line7, y01_baseline)
+        if (
+            not res_y01_silent_line7.completed
+            or res_y01_silent_line7.failed_cases != 1
+            or res_y01_silent_line7.failures[0].diagnostic != ""
+            or not viol_y01_silent_line7
+            or not any("unexpected failure identity" in v for v in viol_y01_silent_line7)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(10a): silent line-7 touch file2 with empty stderr was not rejected: "
+                f"res={res_y01_silent_line7} viol={viol_y01_silent_line7}",
+                file=sys.stderr,
+            )
+            return 2
+
+        y01_silent_tail_stdout = (
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake5555/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            f"{y01_real_prep_body}"
+            "  touch file3\n"
+            "Y01completion.ztst: test failed.\n"
+        )
+        res_y01_silent_tail = parse_ztst_output(
+            "Y01completion.ztst", 1, y01_silent_tail_stdout, "", 0.05
+        )
+        viol_y01_silent_tail = eval_with(res_y01_silent_tail, y01_baseline)
+        if (
+            not res_y01_silent_tail.completed
+            or len(res_y01_silent_tail.failures[0].excerpt.splitlines()) != 12
+            or len(res_y01_silent_tail.failures[0].full_code.splitlines()) != 17
+            or not viol_y01_silent_tail
+            or not any("unexpected failure identity" in v for v in viol_y01_silent_tail)
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(10b): silent >12-line %prep tail mutation with empty stderr was not rejected: "
+                f"res={res_y01_silent_tail} viol={viol_y01_silent_tail}",
+                file=sys.stderr,
+            )
+            return 2
+
+        y01_real_stdout = (
+            "Y01completion.ztst: starting.\n"
+            "Test /tmp/upstream-ztst-Y01completion.fake6666/Test/Y01completion.ztst failed: non-zero status from preparation code:\n"
+            f"{y01_real_prep_body}"
+            "Y01completion.ztst: test failed.\n"
+        )
+        res_y01_real_parse = parse_ztst_output(
+            "Y01completion.ztst", 1, y01_real_stdout, "", 0.05
+        )
+        viol_y01_real_parse = eval_with(res_y01_real_parse, y01_baseline)
+        if (
+            not res_y01_real_parse.completed
+            or len(res_y01_real_parse.failures[0].excerpt.splitlines()) != 12
+            or len(res_y01_real_parse.failures[0].full_code.splitlines()) != 16
+            or viol_y01_real_parse
+        ):
+            print(
+                f"UPSTREAM_SELF_CHECK_FAIL(10c): real unmodified Y01 %prep block rejected: "
+                f"res={res_y01_real_parse} viol={viol_y01_real_parse}",
+                file=sys.stderr,
+            )
+            return 2
 
     print(
-        "UPSTREAM_SELF_CHECK_OK: 9 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
+        "UPSTREAM_SELF_CHECK_OK: 10 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
         "swapped gap identity, required_pass skip spike, detached-descendant bounded timeout "
         f"({elapsed:.2f}s < 4.0s), A05 bad status 139 category pin, Y01 %prep cause/stderr pin, "
-        f"and ancestry-only observer survival + setsid child kill ({obs_elapsed:.2f}s < 4.0s))"
+        f"ancestry-only observer survival + setsid child kill ({obs_elapsed:.2f}s < 4.0s), "
+        "and silent line-7 touch file2 empty-stderr full-%prep sha256 counterexample)"
     )
     return 0
 

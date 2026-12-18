@@ -156,6 +156,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
                 FgJobControl::init_forked_child(ctx.state, ctx.world, Pgid(0));
             }
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.state.reset_subshell_exit_traps();
             let res = ctx.exec_substatement_in_current_shell(unit, stmt);
             finish_child_and_exit(ctx, res, true, true);
@@ -210,6 +211,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                     FgJobControl::init_forked_child(ctx.state, ctx.world, child_pgid);
                 }
                 ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
+                ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
                 ctx.state.reset_subshell_exit_traps();
                 if i > 0 {
                     let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);

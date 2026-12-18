@@ -432,3 +432,178 @@ f =(echo dot_ok)
     );
     let _ = std::fs::remove_dir_all(&dir2);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave22_medium3_fork_discard_closes_frame_owned_temp_dirfds() {
+    let dir = fresh_temp_dir("fork-discard-dirfd");
+    let d = dir.to_str().expect("utf8 temp dir");
+
+    // Verify both (a) function argument `=(...)` (`CallFrame.caller_temp_files`) and
+    // (b) compound redirection `< =(...)` (`CallFrame.redir_temp_files`) close their inherited
+    // directory descriptors in forked children BEFORE any external `exec` (using pure shell
+    // builtins only to inspect `/proc/self/fd/*`), while the parent still holds the dirfd open
+    // and cleanly unlinks both tempfiles upon scope/frame exit.
+    let script = format!(
+        r#"
+TMPPREFIX={d}/fn_
+f() {{
+    local p parent_hits=0
+    for p in /proc/self/fd/*(N); do
+        [[ "$p" -ef "{d}" ]] && ((parent_hits++))
+    done
+    print -r -- "fn_parent_pid=$$"
+    print -r -- "fn_parent_hits=$parent_hits"
+    (
+        local cpid rest child_hits=0 p
+        read -r cpid rest < /proc/self/stat
+        for p in /proc/self/fd/*(N); do
+            [[ "$p" -ef "{d}" ]] && ((child_hits++))
+        done
+        print -r -- "fn_child_pid=$cpid"
+        print -r -- "fn_child_hits=$child_hits"
+    )
+    print -r -- "fn_payload=$(cat "$1")"
+}}
+f =(print -n ARG_OK)
+
+TMPPREFIX={d}/rd_
+{{
+    local p parent_hits=0
+    for p in /proc/self/fd/*(N); do
+        [[ "$p" -ef "{d}" ]] && ((parent_hits++))
+    done
+    print -r -- "redir_parent_pid=$$"
+    print -r -- "redir_parent_hits=$parent_hits"
+    (
+        local cpid rest child_hits=0 p
+        read -r cpid rest < /proc/self/stat
+        for p in /proc/self/fd/*(N); do
+            [[ "$p" -ef "{d}" ]] && ((child_hits++))
+        done
+        print -r -- "redir_child_pid=$cpid"
+        print -r -- "redir_child_hits=$child_hits"
+    )
+    local payload
+    read -r payload
+    print -r -- "redir_payload=$payload"
+}} < =(print -n REDIR_OK)
+"#
+    );
+
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+    assert_eq!(
+        rc,
+        0,
+        "fork discard dirfd test failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let out = String::from_utf8_lossy(&stdout);
+    let field = |key: &str| -> String {
+        let prefix = format!("{key}=");
+        out.lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {key}= in output:\n{out}"))
+            .to_owned()
+    };
+
+    // Case (a): function CallFrame.caller_temp_files
+    assert_eq!(
+        field("fn_parent_hits"),
+        "1",
+        "parent probe must detect active O_PATH dirfd:\n{out}"
+    );
+    assert_ne!(
+        field("fn_child_pid"),
+        field("fn_parent_pid"),
+        "subshell must execute in a real forked child:\n{out}"
+    );
+    assert_eq!(
+        field("fn_child_hits"),
+        "0",
+        "forked child leaked caller_temp_files dirfd before exec:\n{out}"
+    );
+    assert_eq!(field("fn_payload"), "ARG_OK");
+
+    // Case (b): compound redirection CallFrame.redir_temp_files
+    assert_eq!(
+        field("redir_parent_hits"),
+        "1",
+        "parent probe must detect active redir O_PATH dirfd:\n{out}"
+    );
+    assert_ne!(
+        field("redir_child_pid"),
+        field("redir_parent_pid"),
+        "redir subshell must execute in a real forked child:\n{out}"
+    );
+    assert_eq!(
+        field("redir_child_hits"),
+        "0",
+        "forked child leaked redir_temp_files dirfd before exec:\n{out}"
+    );
+    assert_eq!(field("redir_payload"), "REDIR_OK");
+
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "parent did not clean up tempfiles: {remaining:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave22_medium4_open_dir_fd_o_path_on_write_search_only_0300_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let id_out = Command::new("id").arg("-u").output().expect("run id -u");
+    if String::from_utf8_lossy(&id_out.stdout).trim() == "0" {
+        return;
+    }
+
+    let dir = fresh_temp_dir("dirfd-0300");
+    let d = dir.to_str().expect("utf8 temp dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+    assert!(
+        std::fs::read_dir(&dir).is_err(),
+        "0300 directory must deny read_dir for non-root user"
+    );
+
+    let script = format!(
+        r#"
+TMPPREFIX={d}/p
+f() {{ cat "$1"; }}
+f =(echo write-only-ok)
+"#
+    );
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &script]);
+
+    // Always restore 0700 before asserting so temp cleanup succeeds even on test failure.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    assert_eq!(
+        rc,
+        0,
+        "=(...) in 0300 write+search-only dir failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout), "write-only-ok\n");
+    assert!(
+        stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir after 0700 restore")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "tempfile in 0300 dir was not unlinked cleanly: {remaining:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -210,7 +210,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
                 ctx.state.reset_subshell_exit_traps();
-                ctx.vm.discard_inherited_temp_files(ctx.world);
+                ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
                 (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
                 if i > 0 {
                     let _ = ctx.world.dup2(pipes[i - 1].0, Fd::STDIN);
@@ -366,7 +366,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
-            ctx.vm.discard_inherited_temp_files(ctx.world);
+            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             ctx.vm.tail_exit_eligible = inherited_tail;
             ctx.vm.in_tail_exec = false;
             let res = ctx.exec_substatement_in_current_shell(unit, body);
@@ -481,7 +481,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
-            ctx.vm.discard_inherited_temp_files(ctx.world);
+            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             bind_child_pipe_end(ctx.world, wfd, rfd, Fd::STDOUT);
@@ -538,7 +538,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
-            ctx.vm.discard_inherited_temp_files(ctx.world);
+            ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             for (fd, _) in ctx.vm.proc_sub_scopes.drain(..).flatten() {
@@ -651,7 +651,12 @@ impl crate::vm::ShellVm {
         }
     }
 
-    pub(crate) fn record_temp_file(&mut self, entry: crate::vm::tempfile::OwnedTempFile) {
+    pub(crate) fn record_temp_file(
+        &mut self,
+        state: &mut osh_state::ShellState,
+        entry: crate::vm::tempfile::OwnedTempFile,
+    ) {
+        state.live_temp_dirfds.push(entry.dirfd);
         match self.temp_file_scopes.last_mut() {
             Some(top) => top.push(entry),
             None => self.temp_file_scopes.push(vec![entry]),
@@ -668,6 +673,8 @@ impl crate::vm::ShellVm {
     }
 
     pub(crate) fn cleanup_proc_subs<W: OsWorld>(
+        &mut self,
+        state: &mut osh_state::ShellState,
         world: &mut W,
         (items, temps): (Vec<(Fd, Pid)>, Vec<crate::vm::tempfile::OwnedTempFile>),
     ) {
@@ -677,6 +684,6 @@ impl crate::vm::ShellVm {
         for (_, pid) in items {
             let _ = wait_for_exit_status(world, pid);
         }
-        crate::vm::tempfile::cleanup_temp_files(world, temps);
+        self.cleanup_temp_files(state, world, temps);
     }
 }

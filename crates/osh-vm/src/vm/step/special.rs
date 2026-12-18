@@ -180,15 +180,17 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     ctx.vm.push_proc_sub_scope();
     let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
-    let (psubs, temps) = ctx.vm.pop_proc_sub_scope();
+    let ps = ctx.vm.pop_proc_sub_scope();
     let saved = match redir_res {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
-            return Err(err);
-        }
         Err(err) => {
-            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
+            ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
+            if matches!(
+                err,
+                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+            ) {
+                return Err(err);
+            }
             write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
             ctx.state.last_status = ExitStatus::FAILURE;
             if (ctx.state.policy.dialect == DialectId::Posix
@@ -201,16 +203,15 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(Some(ExitStatus::FAILURE));
         }
     };
-
+    let (psubs, temps) = ps;
     let rest = &argv[idx..];
     if rest.is_empty() {
         if !cmd.assigns.is_empty() {
             if ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS) {
                 let _ = apply_assignments(ctx, unit, &cmd.assigns, false)?;
             } else {
-                ctx.state
-                    .scopes
-                    .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+                let sf = ScopeFrame::new(ScopeKind::TempEnv);
+                ctx.state.scopes.push_frame(sf);
                 let assign_res = apply_assignments(ctx, unit, &cmd.assigns, true);
                 let _ = ctx.state.scopes.pop_frame();
                 let _ = assign_res?;
@@ -218,7 +219,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         saved.commit_permanent(ctx.world);
         detach_permanent_proc_subs(ctx.vm, ctx.world, psubs);
-        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         ctx.state.last_status = ExitStatus::SUCCESS;
         return Ok(Some(ExitStatus::SUCCESS));
     }
@@ -228,17 +229,14 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
-        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
-        let msg = format!(
-            "{}: restricted",
-            String::from_utf8_lossy(rest[0].as_bytes())
-        );
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
+        let msg = format!("{}: restricted", rest[0].as_str().unwrap_or(""));
         write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
 
-    if !clear_env
+    let is_zsh_fn = !clear_env
         && !login_dash
         && argv0_override.is_none()
         && ctx.state.policy.dialect == DialectId::Zsh
@@ -247,8 +245,8 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .interner
             .lookup(rest[0].as_bytes())
-            .is_some_and(|sym| ctx.state.functions.contains(sym))
-    {
+            .is_some_and(|s| ctx.state.functions.contains(s));
+    if is_zsh_fn {
         let mut line = Vec::new();
         for (i, a) in rest.iter().enumerate() {
             if i > 0 {
@@ -260,7 +258,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .host
             .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line)?;
         let _ = saved.restore(ctx.world);
-        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         ctx.state.last_status = st;
         return Err(VmError::Exit(st));
     }
@@ -276,7 +274,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let _ = ctx.state.scopes.pop_frame();
         if let Err(err) = assign_res {
             let _ = saved.restore(ctx.world);
-            crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+            ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
             return Err(err);
         }
         pairs
@@ -288,7 +286,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
         let _ = saved.restore(ctx.world);
-        crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+        ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let msg = format!(
             "command not found: {}",
             String::from_utf8_lossy(rest[0].as_bytes())
@@ -322,7 +320,7 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(_) => ExitStatus::NOT_FOUND,
     };
     let _ = saved.restore(ctx.world);
-    crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+    ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     ctx.state.last_status = status;
     Err(VmError::Exit(status))
 }
@@ -716,7 +714,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
         match expand_res.and_then(|()| compile_hir_subroot(Arc::clone(unit), *body, None, None)) {
             Ok(c) => c,
             Err(err) => {
-                ShellVm::cleanup_proc_subs(world, (psubs, temps));
+                vm.cleanup_proc_subs(state, world, (psubs, temps));
                 return Err(err);
             }
         };

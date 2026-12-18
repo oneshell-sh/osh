@@ -16,9 +16,9 @@ use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
 use crate::redir::apply_redirs;
 use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::AssignOutcome;
-use crate::vm::{ExecCtx, ShellVm};
 
 const MAX_DENSE_ARRAY_LEN: usize = 1_048_576;
 
@@ -90,7 +90,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(exp) => exp,
         Err(err) => {
             let psubs = ctx.vm.pop_proc_sub_scope();
-            ShellVm::cleanup_proc_subs(ctx.world, psubs);
+            ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, psubs);
             return Err(err);
         }
     };
@@ -100,11 +100,13 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut saved_redirs = match redir_res {
         Ok(s) => s,
         Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             return Err(err);
         }
         Err(err) => {
-            ShellVm::cleanup_proc_subs(ctx.world, (psubs, temps));
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             crate::vm::xtrace::write_diag_stderr(
                 ctx.state,
                 ctx.world,
@@ -122,7 +124,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(plan) => run_decl_phase2(ctx, unit, cmd, &plan.header_words, plan.operands),
     };
     let restore_res = saved_redirs.restore(ctx.world);
-    crate::vm::tempfile::cleanup_temp_files(ctx.world, temps);
+    ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     match run_res {
         Ok(agg_status) => {
             restore_res?;

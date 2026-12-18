@@ -42,7 +42,6 @@ use crate::redir::SavedFdFrame;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::resolve_command_path;
 use crate::vm::pipeline::{exec_cmd_subst, exec_proc_subst, sub_unit_for_stmt};
-use crate::vm::unwind::{cleanup_finished_frame, drain_all_frames};
 
 /// Execution context bundling mutable shell state, OS world, builtins, eval host, and VM.
 pub struct ExecCtx<'a, W: OsWorld, B: BuiltinDispatcher<W>> {
@@ -618,7 +617,7 @@ impl ShellVm {
             loop {
                 if state.no_exec {
                     step::report_no_exec_bad_subst(&cur_chunk.unit, state, world);
-                    drain_all_frames(&mut frames, state, world, host);
+                    self.drain_all_frames(&mut frames, state, world, host);
                     return Ok(state.last_status);
                 }
                 let Some(frame) = frames.last_mut() else {
@@ -627,20 +626,20 @@ impl ShellVm {
                 if frame.pc >= frame.chunk.ops.len() {
                     let finished = frames.pop().expect("checked non-empty");
                     let was_fn = finished.is_function;
-                    let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                    let trap_flow = self.cleanup_finished_frame(finished, state, world, host)?;
                     if let Some(flow) = trap_flow {
-                        step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                        self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                     } else if was_fn && !frames.is_empty() {
                         let err_flow = traps::check_err_action(state, world, host)?;
                         if !matches!(err_flow, ControlFlow::Normal) {
-                            step::unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;
+                            self.unwind_or_drain(&mut frames, err_flow, None, state, world, host)?;
                         }
                         if traps::has_debug_trap(state)
                             && !state.hot_opt(osh_state::HotOptions::DEBUG_BEFORE_CMD)
                         {
                             let caller = frames.last().expect("caller frame");
                             let (pc, chunk) = (caller.pc as u32, Arc::clone(&caller.chunk));
-                            step::handle_debug_after(&mut frames, &chunk, pc, state, world, host)?;
+                            self.handle_debug_after(&mut frames, &chunk, pc, state, world, host)?;
                         }
                     }
                     continue;
@@ -676,11 +675,11 @@ impl ShellVm {
                             continue;
                         }
                         Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-                            step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                            self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                             continue;
                         }
                         Err(err) => {
-                            drain_all_frames(&mut frames, state, world, host);
+                            self.drain_all_frames(&mut frames, state, world, host);
                             return Err(err);
                         }
                     }
@@ -701,7 +700,7 @@ impl ShellVm {
                             && let Some(active) = frames.last()
                         {
                             let pc = active.pc as u32;
-                            step::handle_debug_after(
+                            self.handle_debug_after(
                                 &mut frames,
                                 &cur_chunk,
                                 pc,
@@ -712,10 +711,10 @@ impl ShellVm {
                         }
                     }
                     Ok(flow) | Err(VmError::Control(flow)) => {
-                        step::unwind_or_drain(&mut frames, flow, None, state, world, host)?;
+                        self.unwind_or_drain(&mut frames, flow, None, state, world, host)?;
                     }
                     Err(VmError::Exit(st)) => {
-                        step::unwind_or_drain(
+                        self.unwind_or_drain(
                             &mut frames,
                             ControlFlow::Exit(st),
                             None,
@@ -725,7 +724,7 @@ impl ShellVm {
                         )?;
                     }
                     Err(err) => {
-                        step::unwind_or_drain(
+                        self.unwind_or_drain(
                             &mut frames,
                             ControlFlow::Normal,
                             Some(err),
@@ -738,7 +737,7 @@ impl ShellVm {
             }
         })();
         let chunk_psubs = self.pop_proc_sub_scope();
-        Self::cleanup_proc_subs(world, chunk_psubs);
+        self.cleanup_proc_subs(state, world, chunk_psubs);
         frames.clear();
         if self.reusable_frames.capacity() < frames.capacity() {
             self.reusable_frames = frames;

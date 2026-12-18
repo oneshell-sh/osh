@@ -26,10 +26,7 @@ use crate::vm::step::special::{
     try_exec_special_simple_cmd,
 };
 use crate::vm::traps::{self, check_err_action};
-use crate::vm::unwind::{
-    cleanup_finished_frame, drain_all_frames, read_try_block_error, set_try_block_error,
-    unwind_frames,
-};
+use crate::vm::unwind::{read_try_block_error, set_try_block_error};
 use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{
     ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
@@ -74,11 +71,11 @@ impl ShellVm {
                         Err(
                             err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)),
                         ) => {
-                            Self::cleanup_proc_subs(world, (psubs, temps));
+                            self.cleanup_proc_subs(state, world, (psubs, temps));
                             return Err(err);
                         }
                         Err(err) => {
-                            Self::cleanup_proc_subs(world, (psubs, temps));
+                            self.cleanup_proc_subs(state, world, (psubs, temps));
                             write_diag_stderr(state, world, None, err.to_string().as_bytes());
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
@@ -97,7 +94,7 @@ impl ShellVm {
                         saved.restore(world)?;
                     }
                     if let Some(temps) = frame.redir_temp_files.pop() {
-                        crate::vm::tempfile::cleanup_temp_files(world, temps);
+                        self.cleanup_temp_files(state, world, temps);
                     }
                     Ok(ControlFlow::Normal)
                 }
@@ -138,7 +135,7 @@ impl ShellVm {
                                     let _ = state.scopes.pop_frame();
                                 }
                                 let _ = saved_redirs.restore(world);
-                                crate::vm::tempfile::cleanup_temp_files(world, temp_files);
+                                self.cleanup_temp_files(state, world, temp_files);
                                 let name_s = state
                                     .interner
                                     .try_resolve(func_name)
@@ -533,7 +530,7 @@ impl ShellVm {
                 Op::ReturnFrame => {
                     let finished = frames.pop().expect("active frame");
                     let was_fn = finished.is_function;
-                    let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                    let trap_flow = self.cleanup_finished_frame(finished, state, world, host)?;
                     if let Some(tf) = trap_flow {
                         return Ok(tf);
                     }
@@ -628,77 +625,81 @@ fn is_empty_stmt(unit: &osh_hir::HirUnit, id: osh_hir::StmtId) -> bool {
     }
 }
 
-pub(super) fn unwind_or_drain<W: OsWorld>(
-    frames: &mut Vec<CallFrame>,
-    flow: ControlFlow,
-    err: Option<VmError>,
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<(), VmError> {
-    let fn_err_ctx = err
-        .as_ref()
-        .filter(|e| {
-            !matches!(
-                e,
-                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
-            )
-        })
-        .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
-    if let Err(e) = unwind_frames(frames, flow, err, state, world, host) {
-        drain_all_frames(frames, state, world, host);
-        if let Some((mut prefix, in_eval)) = fn_err_ctx
-            && !matches!(
-                e,
-                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
-            )
-        {
-            let text = match &e {
-                VmError::State(se) => se.format_with_interner(&state.interner),
-                other => other.to_string(),
-            };
-            prefix.extend_from_slice(text.as_bytes());
-            prefix.push(b'\n');
-            let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
-            state.last_status = ExitStatus::FAILURE;
-            return if in_eval || state.interactive {
-                Ok(())
-            } else {
-                Err(VmError::Aborted(ExitStatus::FAILURE))
-            };
+impl ShellVm {
+    pub(super) fn unwind_or_drain<W: OsWorld>(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        flow: ControlFlow,
+        err: Option<VmError>,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut dyn EvalHost<W>,
+    ) -> Result<(), VmError> {
+        let fn_err_ctx = err
+            .as_ref()
+            .filter(|e| {
+                !matches!(
+                    e,
+                    VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+                )
+            })
+            .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
+        if let Err(e) = self.unwind_frames(frames, flow, err, state, world, host) {
+            self.drain_all_frames(frames, state, world, host);
+            if let Some((mut prefix, in_eval)) = fn_err_ctx
+                && !matches!(
+                    e,
+                    VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+                )
+            {
+                let text = match &e {
+                    VmError::State(se) => se.format_with_interner(&state.interner),
+                    other => other.to_string(),
+                };
+                prefix.extend_from_slice(text.as_bytes());
+                prefix.push(b'\n');
+                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
+                state.last_status = ExitStatus::FAILURE;
+                return if in_eval || state.interactive {
+                    Ok(())
+                } else {
+                    Err(VmError::Aborted(ExitStatus::FAILURE))
+                };
+            }
+            return Err(e);
         }
-        return Err(e);
+        Ok(())
     }
-    Ok(())
-}
 
-pub(super) fn handle_debug_after<W: OsWorld>(
-    frames: &mut Vec<CallFrame>,
-    chunk: &BytecodeChunk,
-    pc: u32,
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<(), VmError> {
-    let Some(hook) = chunk.debug_after_at(pc) else {
-        return Ok(());
-    };
-    match traps::run_debug_trap(
-        state,
-        world,
-        host,
-        &chunk.unit,
-        hook.stmt,
-        hook.lineno,
-        false,
-    ) {
-        Ok(traps::DebugTrapOutcome::Flow(flow)) => {
-            unwind_or_drain(frames, flow, None, state, world, host)
-        }
-        Ok(_) => Ok(()),
-        Err(err) => {
-            drain_all_frames(frames, state, world, host);
-            Err(err)
+    pub(super) fn handle_debug_after<W: OsWorld>(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        chunk: &BytecodeChunk,
+        pc: u32,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut dyn EvalHost<W>,
+    ) -> Result<(), VmError> {
+        let Some(hook) = chunk.debug_after_at(pc) else {
+            return Ok(());
+        };
+        match traps::run_debug_trap(
+            state,
+            world,
+            host,
+            &chunk.unit,
+            hook.stmt,
+            hook.lineno,
+            false,
+        ) {
+            Ok(traps::DebugTrapOutcome::Flow(flow)) => {
+                self.unwind_or_drain(frames, flow, None, state, world, host)
+            }
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.drain_all_frames(frames, state, world, host);
+                Err(err)
+            }
         }
     }
 }
