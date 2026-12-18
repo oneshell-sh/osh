@@ -656,7 +656,9 @@ impl crate::vm::ShellVm {
         state: &mut osh_state::ShellState,
         entry: crate::vm::tempfile::OwnedTempFile,
     ) {
-        state.live_temp_dirfds.push(entry.dirfd);
+        state
+            .live_temp_dirfds
+            .push(std::sync::Arc::clone(&entry.dirfd));
         match self.temp_file_scopes.last_mut() {
             Some(top) => top.push(entry),
             None => self.temp_file_scopes.push(vec![entry]),

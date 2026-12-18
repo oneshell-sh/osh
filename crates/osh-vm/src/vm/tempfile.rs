@@ -1,6 +1,7 @@
 //! Directory-descriptor-anchored `=(...)` tempfile creation and cleanup (`openat`/`unlinkat`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use osh_core::{Fd, NulFreeBytes, SmallBytes};
 use osh_state::ShellState;
@@ -13,11 +14,12 @@ use crate::vm::ExecCtx;
 
 /// Owned `=(...)` temporary file anchored to its creation directory descriptor (`O_CLOEXEC`).
 ///
-/// Retaining `dirfd` ensures `unlink_at(dirfd, leaf)` removes the exact created inode even if
-/// `getcwd()` is unavailable, a callee runs `cd`, or the parent directory is renamed.
-#[derive(Debug, Eq, PartialEq)]
+/// Retaining a shared atomic `dirfd` lets user redirections relocate the anchor FD safely if a
+/// command explicitly redirects the same descriptor number (e.g. `10>out`), while ensuring
+/// `unlink_at(dirfd, leaf)` removes the exact created inode even across `cd` or dir rename.
+#[derive(Debug)]
 pub(crate) struct OwnedTempFile {
-    pub(crate) dirfd: Fd,
+    pub(crate) dirfd: Arc<AtomicI32>,
     pub(crate) leaf: NulFreeBytes,
 }
 
@@ -85,8 +87,13 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let _ = ctx.world.close_fd(dirfd);
                     return Err(VmError::Sys(err));
                 }
-                ctx.vm
-                    .record_temp_file(ctx.state, OwnedTempFile { dirfd, leaf });
+                ctx.vm.record_temp_file(
+                    ctx.state,
+                    OwnedTempFile {
+                        dirfd: Arc::new(AtomicI32::new(dirfd.as_raw())),
+                        leaf,
+                    },
+                );
                 let mut full_path = Vec::with_capacity(pfx.len() + suffix.len());
                 full_path.extend_from_slice(pfx);
                 full_path.extend_from_slice(suffix.as_bytes());
@@ -110,17 +117,42 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
     ))
 }
 
+/// Relocates any live internal `=(...)` directory anchor occupying `target` to a fresh high
+/// `O_CLOEXEC` descriptor before a user redirection overwrites, duplicates, or closes `target`.
+pub(crate) fn relocate_live_temp_dirfd<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    target: Fd,
+) -> Result<(), VmError> {
+    let target_raw = target.as_raw();
+    let Some(handle) = state
+        .live_temp_dirfds
+        .iter()
+        .find(|h| h.load(Ordering::Relaxed) == target_raw)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let min_fd = Fd::new(10).expect("10 is non-negative");
+    let new_fd = world.dup_high_cloexec(target, min_fd)?;
+    handle.store(new_fd.as_raw(), Ordering::Relaxed);
+    let _ = world.close_fd(target);
+    Ok(())
+}
+
 /// Closes every inherited `=(...)` directory descriptor tracked on `state` in a forked child
 /// without unlinking parent-owned tempfiles.
 pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut W) {
-    for fd in state.live_temp_dirfds.drain(..) {
-        let _ = world.close_fd(fd);
+    for handle in state.live_temp_dirfds.drain(..) {
+        if let Ok(fd) = Fd::new(handle.swap(-1, Ordering::Relaxed)) {
+            let _ = world.close_fd(fd);
+        }
     }
 }
 
 impl crate::vm::ShellVm {
     /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, removes its
-    /// descriptor from `live_temp_dirfds`, and closes `dirfd`.
+    /// descriptor handle from `state.live_temp_dirfds`, and closes `dirfd`.
     pub(crate) fn cleanup_temp_files<W: OsWorld>(
         &mut self,
         state: &mut ShellState,
@@ -131,12 +163,14 @@ impl crate::vm::ShellVm {
             if let Some(pos) = state
                 .live_temp_dirfds
                 .iter()
-                .rposition(|&fd| fd == entry.dirfd)
+                .rposition(|h| Arc::ptr_eq(h, &entry.dirfd))
             {
                 state.live_temp_dirfds.swap_remove(pos);
             }
-            let _ = world.unlink_at(entry.dirfd, &entry.leaf);
-            let _ = world.close_fd(entry.dirfd);
+            if let Ok(fd) = Fd::new(entry.dirfd.swap(-1, Ordering::Relaxed)) {
+                let _ = world.unlink_at(fd, &entry.leaf);
+                let _ = world.close_fd(fd);
+            }
         }
     }
 

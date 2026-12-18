@@ -732,8 +732,7 @@ def _wait_and_cleanup_verified_helper(
         if state == "exited":
             return True
         if state == "alive" and allow_kill and not killed:
-            _kill_verified_pid(pid, expected_starttime, _protected_ancestor_pids())
-            killed = True
+            killed = _kill_verified_pid(pid, expected_starttime, _protected_ancestor_pids())
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.02)
@@ -2301,13 +2300,83 @@ def run_self_check() -> int:
                 except subprocess.TimeoutExpired:
                     pass
 
+        # (12) One-shot EMFILE during _kill_verified_pid revalidation MUST NOT permanently
+        # suppress retries: once the transient error clears, the helper MUST be killed & confirmed exited.
+        oneshot_helper: subprocess.Popen[str] | None = None
+        try:
+            oneshot_helper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            os_stat = _read_proc_stat_checked(oneshot_helper.pid)
+            if os_stat[0] != "ok" or os_stat[1] is None:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(12a): could not read oneshot helper stat: {os_stat}",
+                    file=sys.stderr,
+                )
+                return 2
+            os_start = os_stat[1][2]
+            os_stat_path = f"/proc/{oneshot_helper.pid}/stat"
+            read_calls = 0
+
+            def _oneshot_second_emfile(self: Path, *args: object, **kwargs: object) -> str:
+                nonlocal read_calls
+                if str(self) == os_stat_path:
+                    read_calls += 1
+                    if read_calls == 2:
+                        raise OSError(errno.EMFILE, "Too many open files")
+                return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            Path.read_text = _oneshot_second_emfile  # type: ignore[method-assign]
+            # Poll helper exit in background reap loop or reap right after kill so /proc disappears.
+            reap_err: list[BaseException] = []
+
+            def _reap_when_signaled() -> None:
+                try:
+                    assert oneshot_helper is not None
+                    oneshot_helper.wait(timeout=2.0)
+                except BaseException as exc:
+                    reap_err.append(exc)
+
+            import threading
+
+            reaper = threading.Thread(target=_reap_when_signaled, daemon=True)
+            reaper.start()
+            ok_recovered = _wait_and_cleanup_verified_helper(
+                oneshot_helper.pid, os_start, deadline_sec=2.0, allow_kill=True
+            )
+            reaper.join(timeout=2.0)
+            Path.read_text = orig_read_text  # type: ignore[method-assign]
+            if not ok_recovered or read_calls < 3 or reap_err:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(12b): one-shot revalidation EMFILE suppressed retry: "
+                    f"ok={ok_recovered} read_calls={read_calls} reap_err={reap_err}",
+                    file=sys.stderr,
+                )
+                return 2
+        finally:
+            Path.read_text = orig_read_text  # type: ignore[method-assign]
+            if oneshot_helper is not None:
+                if oneshot_helper.poll() is None:
+                    try:
+                        oneshot_helper.kill()
+                    except OSError:
+                        pass
+                try:
+                    oneshot_helper.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
     print(
-        "UPSTREAM_SELF_CHECK_OK: 11 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
+        "UPSTREAM_SELF_CHECK_OK: 12 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
         "swapped gap identity, required_pass skip spike, detached-descendant bounded timeout "
         f"({elapsed:.2f}s < 4.0s), A05 bad status 139 category pin, Y01 %prep cause/stderr pin, "
         f"ancestry-only observer survival + setsid child kill ({obs_elapsed:.2f}s < 4.0s), "
         "silent line-7 touch file2 empty-stderr full-%prep sha256 counterexample, "
-        "and fail-closed transient /proc EMFILE exit verification)"
+        "fail-closed persistent /proc EMFILE, and one-shot revalidation EMFILE retry recovery)"
     )
     return 0
 

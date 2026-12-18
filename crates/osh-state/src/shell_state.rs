@@ -119,7 +119,7 @@ pub struct ShellState {
     pub suppress_next_xtrace: bool,
     pub has_tty: bool,
     pub seconds_start: Instant,
-    pub live_temp_dirfds: Vec<Fd>,
+    pub live_temp_dirfds: Vec<Arc<std::sync::atomic::AtomicI32>>,
 }
 
 impl Default for ShellState {

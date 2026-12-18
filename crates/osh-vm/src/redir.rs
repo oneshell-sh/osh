@@ -90,6 +90,16 @@ impl SavedFdFrame {
         Ok(())
     }
 
+    pub(crate) fn save_user_fd<W: OsWorld>(
+        &mut self,
+        state: &mut osh_state::ShellState,
+        world: &mut W,
+        target: Fd,
+    ) -> Result<(), VmError> {
+        crate::vm::tempfile::relocate_live_temp_dirfd(state, world, target)?;
+        self.save_fd(world, target)
+    }
+
     /// Restores every saved descriptor in reverse order and waits for any multio helper children.
     ///
     /// # Errors
@@ -238,7 +248,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     match &redir.kind {
         RedirKind::File { .. } | RedirKind::HereDoc { .. } | RedirKind::HereString(_) => {
             let opened = open_redir_source_fd(ctx, unit, &redir.kind)?;
-            frame.save_fd(ctx.world, target_fd)?;
+            frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
             if opened != target_fd {
                 let dup_res = ctx.world.dup2(opened, target_fd);
                 let _ = ctx.world.close_fd(opened);
@@ -247,7 +257,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(())
         }
         RedirKind::Close => {
-            frame.save_fd(ctx.world, target_fd)?;
+            frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
             match ctx.world.close_fd(target_fd) {
                 Ok(()) => Ok(()),
                 Err(err) if is_ebadf(err) => Ok(()),
@@ -258,7 +268,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             let expanded = expand_word_scalar(ctx, unit, *target)?;
             let raw = expanded.as_bytes();
             if raw == b"-" {
-                frame.save_fd(ctx.world, target_fd)?;
+                frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 match ctx.world.close_fd(target_fd) {
                     Ok(()) => Ok(()),
                     Err(err) if is_ebadf(err) => Ok(()),
@@ -284,7 +294,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                         VmError::Sys(err)
                     }
                 })?;
-                frame.save_fd(ctx.world, target_fd)?;
+                frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                 let dup_res = ctx.world.dup2(dup_copy, target_fd);
                 let _ = ctx.world.close_fd(dup_copy);
                 dup_res?;
@@ -298,8 +308,9 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     None => (raw, false),
                 };
                 if let Some(src_fd) = parse_fd_bytes(num_bytes) {
-                    // Validate/copy `src_fd` BEFORE `frame.save_fd`, so saving `target_fd` onto
-                    // a free FD >= 10 cannot accidentally re-open a closed `src_fd`.
+                    crate::vm::tempfile::relocate_live_temp_dirfd(ctx.state, ctx.world, src_fd)?;
+                    // Validate/copy `src_fd` BEFORE `frame.save_user_fd`, so saving `target_fd`
+                    // onto a free FD >= 10 cannot accidentally re-open a closed `src_fd`.
                     let min_fd =
                         Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
                     let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
@@ -309,7 +320,7 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                             VmError::Sys(err)
                         }
                     })?;
-                    frame.save_fd(ctx.world, target_fd)?;
+                    frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
                     let dup_res = ctx.world.dup2(dup_copy, target_fd);
                     let _ = ctx.world.close_fd(dup_copy);
                     dup_res?;
@@ -319,8 +330,8 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Ok(())
                 } else {
                     let opened = open_file_for_mode(ctx, raw, OpenMode::Write)?;
-                    frame.save_fd(ctx.world, Fd::STDOUT)?;
-                    frame.save_fd(ctx.world, Fd::STDERR)?;
+                    frame.save_user_fd(ctx.state, ctx.world, Fd::STDOUT)?;
+                    frame.save_user_fd(ctx.state, ctx.world, Fd::STDERR)?;
                     let r1 = ctx.world.dup2(opened, Fd::STDOUT);
                     let r2 = ctx.world.dup2(opened, Fd::STDERR);
                     if opened != Fd::STDOUT && opened != Fd::STDERR {

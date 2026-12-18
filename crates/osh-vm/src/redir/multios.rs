@@ -181,7 +181,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                 } => {
                     let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
                     let opened = open_file_for_mode(ctx, path, *mode)?;
-                    frame.save_fd(ctx.world, *fd)?;
+                    frame.save_user_fd(ctx.state, ctx.world, *fd)?;
                     if opened != *fd {
                         let dup_res = ctx.world.dup2(opened, *fd);
                         let _ = ctx.world.close_fd(opened);
@@ -234,7 +234,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                     } else {
                         let path = paths.first().map_or(b"".as_slice(), SmallBytes::as_bytes);
                         let opened = open_file_for_mode(ctx, path, *mode)?;
-                        frame.save_fd(ctx.world, *fd)?;
+                        frame.save_user_fd(ctx.state, ctx.world, *fd)?;
                         if opened != *fd {
                             let dup_res = ctx.world.dup2(opened, *fd);
                             let _ = ctx.world.close_fd(opened);
@@ -244,6 +244,9 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 ExpandedRedir::DupOutMulti { fd, src_fd, redir } => {
                     if out_counts.get(fd).copied().unwrap_or(0) > 1 {
+                        crate::vm::tempfile::relocate_live_temp_dirfd(
+                            ctx.state, ctx.world, *src_fd,
+                        )?;
                         let dup_copy = ctx.world.dup_high_cloexec(*src_fd, min_fd)?;
                         out_groups.entry(*fd).or_default().push(dup_copy);
                     } else {
@@ -282,7 +285,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     for (target_fd, outputs) in out_groups {
-        frame.save_fd(ctx.world, target_fd)?;
+        frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
         let (pipe_r, pipe_w) = ctx.world.pipe_cloexec()?;
         let tee_pid = ctx.world.spawn_multio_tee(pipe_r, &outputs);
         let _ = ctx.world.close_fd(pipe_r);
@@ -302,7 +305,7 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     for (target_fd, inputs) in in_groups {
-        frame.save_fd(ctx.world, target_fd)?;
+        frame.save_user_fd(ctx.state, ctx.world, target_fd)?;
         let (pipe_r, pipe_w) = ctx.world.pipe_cloexec()?;
         let cat_pid = ctx.world.spawn_multio_cat(&inputs, pipe_w);
         for in_fd in inputs {
