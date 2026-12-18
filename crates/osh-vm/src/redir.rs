@@ -485,14 +485,14 @@ pub(super) fn open_redir_source_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 raw.as_bytes().to_vec()
             };
-            open_pipe_with_payload(ctx.world, &payload)
+            open_pipe_with_payload(ctx.state, ctx.world, &payload)
         }
         RedirKind::HereString(word_id) => {
             let expanded = expand_word_scalar(ctx, unit, *word_id)?;
             let mut payload = Vec::with_capacity(expanded.len() + 1);
             payload.extend_from_slice(expanded.as_bytes());
             payload.push(b'\n');
-            open_pipe_with_payload(ctx.world, &payload)
+            open_pipe_with_payload(ctx.state, ctx.world, &payload)
         }
         _ => Err(VmError::Runtime(
             "redirection kind cannot open a standalone descriptor".to_owned(),
@@ -566,7 +566,11 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-fn open_pipe_with_payload<W: OsWorld>(world: &mut W, payload: &[u8]) -> Result<Fd, VmError> {
+fn open_pipe_with_payload<W: OsWorld>(
+    state: &mut osh_state::ShellState,
+    world: &mut W,
+    payload: &[u8],
+) -> Result<Fd, VmError> {
     let (rfd, wfd) = world.pipe_cloexec()?;
     if payload.len() <= INLINE_HEREDOC_MAX {
         if let Err(err) = write_all_fd(world, wfd, payload) {
@@ -580,6 +584,7 @@ fn open_pipe_with_payload<W: OsWorld>(world: &mut W, payload: &[u8]) -> Result<F
 
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            crate::vm::tempfile::discard_live_temp_dirfds(state, world);
             let _ = world.close_fd(rfd);
             let _ = write_all_fd(world, wfd, payload);
             let _ = world.close_fd(wfd);

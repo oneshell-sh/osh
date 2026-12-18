@@ -224,6 +224,7 @@ fn zpty_spawn<W: OsWorld>(
     let cmdline = format_quoted_command(cmd_args);
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
+            osh_vm::discard_live_temp_dirfds(state, world);
             let _ = world.close_fd(sync_r);
             let _ = world.close_fd(master_fd);
             for (_, existing) in std::mem::take(&mut state.zpty_table) {

@@ -607,3 +607,119 @@ f =(echo write-only-ok)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave23_zpty_and_large_heredoc_forks_discard_inherited_temp_dirfds() {
+    let dir = fresh_temp_dir("zpty-heredoc-dirfd");
+    let d = dir.to_str().expect("utf8 temp dir");
+    let big_line = "X".repeat(256);
+    let mut big_heredoc = String::with_capacity(140 * 1024);
+    for _ in 0..520 {
+        big_heredoc.push_str(&big_line);
+        big_heredoc.push('\n');
+    }
+
+    // 1. zpty child launched from a function with =(...) arg must not inherit parent dirfd.
+    let zpty_script = format!(
+        r#"
+zmodload zsh/zpty
+TMPPREFIX={d}/zp
+run_zpty() {{
+  local phits=0 p
+  for p in /proc/self/fd/*(N); do
+    [[ "$p" -ef {d} ]] && (( phits++ ))
+  done
+  zpty pcheck eval 'n=0; for p in /proc/self/fd/*(N); do [[ "$p" -ef {d} ]] && (( n++ )); done; print -r -- "ZPTY_HITS=$n"'
+  local out="" line=""
+  while zpty -r pcheck line; do
+    out+="$line"
+  done
+  zpty -d pcheck
+  local payload=$(<"$1")
+  print -r -- "parent=$phits|${{out//$'\r'/}}|payload=$payload"
+}}
+run_zpty =(print -n ZPTY_ARG_OK)
+"#
+    );
+    let (stdout, stderr, rc) = run_shell(OSH_BIN, &["-fc", &zpty_script]);
+    assert_eq!(
+        rc,
+        0,
+        "zpty script failed: stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let out_s = String::from_utf8_lossy(&stdout);
+    assert!(
+        out_s.contains("parent=1|")
+            && out_s.contains("ZPTY_HITS=0")
+            && out_s.contains("payload=ZPTY_ARG_OK"),
+        "unexpected zpty dirfd probe output: {out_s:?} (stderr={})",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    // 2. Large (>64 KiB) heredoc writer child blocked on pipe write must not retain parent dirfd.
+    let heredoc_script = format!(
+        r#"
+TMPPREFIX={d}/hd
+run_hd() {{
+  local phits=0 p
+  for p in /proc/self/fd/*(N); do
+    [[ "$p" -ef {d} ]] && (( phits++ ))
+  done
+  local mypid=$$
+  local writer_hits=-1
+  local found=0
+  local cpid statline cppid
+  for p in /proc/[0-9]*(N); do
+    cpid=${{p#/proc/}}
+    [[ $cpid == $mypid ]] && continue
+    [[ -r $p/stat ]] || continue
+    read -r statline < $p/stat 2>/dev/null || continue
+    statline=${{statline##*\) }}
+    cppid=${{${{=statline}}[2]}}
+    if [[ $cppid == $mypid ]]; then
+      found=1
+      writer_hits=0
+      for fdpath in $p/fd/*(N); do
+        [[ "$fdpath" -ef {d} ]] && (( writer_hits++ ))
+      done
+      break
+    fi
+  done
+  local bytes=$(wc -c)
+  local payload=$(<"$1")
+  print -r -- "parent=$phits|found=$found|writer_hits=$writer_hits|bytes=${{bytes//[[:space:]]/}}|payload=$payload"
+}}
+run_hd =(print -n HEREDOC_ARG_OK) <<'BIGEOF'
+{big_heredoc}BIGEOF
+"#
+    );
+    let script_dir = fresh_temp_dir("zpty-heredoc-script");
+    let script_file = script_dir.join("hd.zsh");
+    std::fs::write(&script_file, &heredoc_script).expect("write heredoc script");
+    let (h_out, h_err, h_rc) = run_shell(OSH_BIN, &["-f", script_file.to_str().expect("utf8")]);
+    let _ = std::fs::remove_dir_all(&script_dir);
+    assert_eq!(
+        h_rc,
+        0,
+        "heredoc script failed: stderr={}",
+        String::from_utf8_lossy(&h_err)
+    );
+    let hs = String::from_utf8_lossy(&h_out);
+    assert!(
+        hs.contains("parent=1|found=1|writer_hits=0|") && hs.contains("|payload=HEREDOC_ARG_OK"),
+        "unexpected large-heredoc dirfd probe output: {hs:?} (stderr={})",
+        String::from_utf8_lossy(&h_err)
+    );
+
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "parent tempfiles leaked after zpty/heredoc tests: {remaining:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

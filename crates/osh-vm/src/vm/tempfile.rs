@@ -110,6 +110,14 @@ pub(crate) fn create_proc_subst_tempfile<W: OsWorld, B: BuiltinDispatcher<W>>(
     ))
 }
 
+/// Closes every inherited `=(...)` directory descriptor tracked on `state` in a forked child
+/// without unlinking parent-owned tempfiles.
+pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    for fd in state.live_temp_dirfds.drain(..) {
+        let _ = world.close_fd(fd);
+    }
+}
+
 impl crate::vm::ShellVm {
     /// Unlinks each tracked `=(...)` tempfile through its anchored `dirfd`, removes its
     /// descriptor from `live_temp_dirfds`, and closes `dirfd`.
@@ -140,8 +148,6 @@ impl crate::vm::ShellVm {
         world: &mut W,
     ) {
         self.temp_file_scopes.clear();
-        for fd in state.live_temp_dirfds.drain(..) {
-            let _ = world.close_fd(fd);
-        }
+        discard_live_temp_dirfds(state, world);
     }
 }

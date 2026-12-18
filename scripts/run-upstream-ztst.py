@@ -12,6 +12,7 @@ import argparse
 from collections import Counter
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
+import errno
 import fnmatch
 import hashlib
 import json
@@ -641,25 +642,39 @@ def parse_ztst_output(
     )
 
 
-def _read_proc_stat(pid: int) -> tuple[int, int, int] | None:
-    """Reads `(ppid, pgrp, starttime)` from Linux `/proc/<pid>/stat`."""
+ProcReadStatus = Literal["ok", "gone", "unknown"]
+ProcState = Literal["alive", "exited", "unknown"]
+
+
+def _read_proc_stat_checked(pid: int) -> tuple[ProcReadStatus, tuple[int, int, int] | None]:
+    """Reads `(ppid, pgrp, starttime)` from Linux `/proc/<pid>/stat`, distinguishing
+    confirmed disappearance (`ENOENT`/`ESRCH`) from indeterminate read errors (`EMFILE`, etc.).
+    """
     try:
         stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return "gone", None
+        return "unknown", None
     rparen = stat_text.rfind(")")
     if rparen == -1:
-        return None
+        return "unknown", None
     fields = stat_text[rparen + 2 :].split()
     if len(fields) < 20:
-        return None
+        return "unknown", None
     try:
         ppid = int(fields[1])
         pgrp = int(fields[2])
         starttime = int(fields[19])
     except ValueError:
-        return None
-    return ppid, pgrp, starttime
+        return "unknown", None
+    return "ok", (ppid, pgrp, starttime)
+
+
+def _read_proc_stat(pid: int) -> tuple[int, int, int] | None:
+    """Reads `(ppid, pgrp, starttime)` from Linux `/proc/<pid>/stat`."""
+    status, info = _read_proc_stat_checked(pid)
+    return info if status == "ok" else None
 
 
 def _protected_ancestor_pids(ppid_map: dict[int, int] | None = None) -> set[int]:
@@ -692,10 +707,36 @@ def _read_pid_starttime_file(path: Path) -> tuple[int, int] | None:
     return int(parts[0]), int(parts[1])
 
 
-def _is_same_live_process(pid: int, expected_starttime: int) -> bool:
-    """Returns True iff `/proc/<pid>/stat` still exists with the exact expected `starttime`."""
-    current = _read_proc_stat(pid)
-    return current is not None and current[2] == expected_starttime
+def _inspect_process_state(pid: int, expected_starttime: int) -> ProcState:
+    """Classifies `(pid, expected_starttime)` as confirmed `alive`, confirmed `exited`, or `unknown`."""
+    status, info = _read_proc_stat_checked(pid)
+    if status == "gone":
+        return "exited"
+    if status == "unknown" or info is None:
+        return "unknown"
+    return "alive" if info[2] == expected_starttime else "exited"
+
+
+def _wait_and_cleanup_verified_helper(
+    pid: int,
+    expected_starttime: int,
+    *,
+    deadline_sec: float = 2.0,
+    allow_kill: bool = True,
+) -> bool:
+    """Fails closed on indeterminate `/proc` reads; returns True ONLY when exit is confirmed."""
+    deadline = time.monotonic() + deadline_sec
+    killed = False
+    while True:
+        state = _inspect_process_state(pid, expected_starttime)
+        if state == "exited":
+            return True
+        if state == "alive" and allow_kill and not killed:
+            _kill_verified_pid(pid, expected_starttime, _protected_ancestor_pids())
+            killed = True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
 
 
 def _find_scoped_descendants(root_pid: int) -> tuple[dict[int, int], set[int]]:
@@ -1662,7 +1703,7 @@ def run_self_check() -> int:
             sleeper_info = _read_pid_starttime_file(pidfile)
             if sleeper_info is not None:
                 sleeper_pid, sleeper_starttime = sleeper_info
-                if not _is_same_live_process(sleeper_pid, sleeper_starttime):
+                if _inspect_process_state(sleeper_pid, sleeper_starttime) == "exited":
                     sleeper_confirmed_exited = True
         finally:
             if sleeper_pid is None or sleeper_starttime is None:
@@ -1674,19 +1715,9 @@ def run_self_check() -> int:
                 and sleeper_starttime is not None
                 and not sleeper_confirmed_exited
             ):
-                if not _is_same_live_process(sleeper_pid, sleeper_starttime):
-                    sleeper_confirmed_exited = True
-                else:
-                    _kill_verified_pid(
-                        sleeper_pid, sleeper_starttime, _protected_ancestor_pids()
-                    )
-                    deadline = time.monotonic() + 2.0
-                    while time.monotonic() < deadline and _is_same_live_process(
-                        sleeper_pid, sleeper_starttime
-                    ):
-                        time.sleep(0.02)
-                    if not _is_same_live_process(sleeper_pid, sleeper_starttime):
-                        sleeper_confirmed_exited = True
+                sleeper_confirmed_exited = _wait_and_cleanup_verified_helper(
+                    sleeper_pid, sleeper_starttime, deadline_sec=2.0, allow_kill=True
+                )
 
         if sleeper_pid is None or sleeper_starttime is None:
             print(
@@ -2063,14 +2094,12 @@ def run_self_check() -> int:
                 )
                 return 2
 
-            kill_deadline = time.monotonic() + 2.0
-            while time.monotonic() < kill_deadline and _is_same_live_process(
-                child_pid, child_starttime
+            if not _wait_and_cleanup_verified_helper(
+                child_pid, child_starttime, deadline_sec=2.0, allow_kill=False
             ):
-                time.sleep(0.02)
-            if _is_same_live_process(child_pid, child_starttime):
                 print(
-                    f"UPSTREAM_SELF_CHECK_FAIL(9j): setsid child-tree descendant pid={child_pid} survived timeout cleanup",
+                    f"UPSTREAM_SELF_CHECK_FAIL(9j): setsid child-tree descendant pid={child_pid} "
+                    f"did not reach confirmed exited state (state={_inspect_process_state(child_pid, child_starttime)})",
                     file=sys.stderr,
                 )
                 return 2
@@ -2109,19 +2138,9 @@ def run_self_check() -> int:
                 and child_starttime is not None
                 and not child_confirmed_exited
             ):
-                if not _is_same_live_process(child_pid, child_starttime):
-                    child_confirmed_exited = True
-                else:
-                    _kill_verified_pid(
-                        child_pid, child_starttime, _protected_ancestor_pids()
-                    )
-                    cleanup_deadline = time.monotonic() + 2.0
-                    while time.monotonic() < cleanup_deadline and _is_same_live_process(
-                        child_pid, child_starttime
-                    ):
-                        time.sleep(0.02)
-                    if not _is_same_live_process(child_pid, child_starttime):
-                        child_confirmed_exited = True
+                child_confirmed_exited = _wait_and_cleanup_verified_helper(
+                    child_pid, child_starttime, deadline_sec=2.0, allow_kill=True
+                )
 
         # (10) Silent full-%prep fingerprint counterexample:
         # Same 6-line Y01 %prep prefix followed by `touch file2` on line 7 with EMPTY stderr
@@ -2206,12 +2225,89 @@ def run_self_check() -> int:
             )
             return 2
 
+        # (11) Indeterminate /proc read failure (e.g. transient EMFILE) MUST fail closed:
+        # never misclassified as confirmed exit and never signals an unverified PID.
+        indet_helper: subprocess.Popen[str] | None = None
+        orig_read_text = Path.read_text
+        try:
+            indet_helper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            indet_stat = _read_proc_stat_checked(indet_helper.pid)
+            if indet_stat[0] != "ok" or indet_stat[1] is None:
+                print(
+                    f"UPSTREAM_SELF_CHECK_FAIL(11a): could not read helper stat: {indet_stat}",
+                    file=sys.stderr,
+                )
+                return 2
+            indet_start = indet_stat[1][2]
+            target_stat_path = f"/proc/{indet_helper.pid}/stat"
+
+            def _emfile_read_text(self: Path, *args: object, **kwargs: object) -> str:
+                if str(self) == target_stat_path:
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            Path.read_text = _emfile_read_text  # type: ignore[method-assign]
+            if _read_proc_stat_checked(indet_helper.pid) != ("unknown", None):
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(11b): EMFILE from /proc/<pid>/stat was not classified unknown",
+                    file=sys.stderr,
+                )
+                return 2
+            if _inspect_process_state(indet_helper.pid, indet_start) != "unknown":
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(11c): transient /proc EMFILE was not classified unknown",
+                    file=sys.stderr,
+                )
+                return 2
+            if _wait_and_cleanup_verified_helper(
+                indet_helper.pid, indet_start, deadline_sec=0.06, allow_kill=True
+            ):
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(11d): transient /proc EMFILE falsely reported confirmed exit",
+                    file=sys.stderr,
+                )
+                return 2
+            Path.read_text = orig_read_text  # type: ignore[method-assign]
+            if indet_helper.poll() is not None:
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(11e): helper was signaled despite unknown stat state",
+                    file=sys.stderr,
+                )
+                return 2
+            indet_helper.kill()
+            indet_helper.wait(timeout=2.0)
+            if _inspect_process_state(indet_helper.pid, indet_start) != "exited":
+                print(
+                    "UPSTREAM_SELF_CHECK_FAIL(11f): reaped helper did not report confirmed exited",
+                    file=sys.stderr,
+                )
+                return 2
+        finally:
+            Path.read_text = orig_read_text  # type: ignore[method-assign]
+            if indet_helper is not None:
+                if indet_helper.poll() is None:
+                    try:
+                        indet_helper.kill()
+                    except OSError:
+                        pass
+                try:
+                    indet_helper.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
     print(
-        "UPSTREAM_SELF_CHECK_OK: 10 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
+        "UPSTREAM_SELF_CHECK_OK: 11 controls passed (empty rc=0, bare rc=2, signal crash on known_gap, "
         "swapped gap identity, required_pass skip spike, detached-descendant bounded timeout "
         f"({elapsed:.2f}s < 4.0s), A05 bad status 139 category pin, Y01 %prep cause/stderr pin, "
         f"ancestry-only observer survival + setsid child kill ({obs_elapsed:.2f}s < 4.0s), "
-        "and silent line-7 touch file2 empty-stderr full-%prep sha256 counterexample)"
+        "silent line-7 touch file2 empty-stderr full-%prep sha256 counterexample, "
+        "and fail-closed transient /proc EMFILE exit verification)"
     )
     return 0
 
