@@ -637,3 +637,45 @@ impl ZshParser<'_, '_, '_, '_> {
         )
     }
 }
+
+/// Formats a token for Zsh's `parse error near \`<tok>'` diagnostic.
+pub(crate) fn token_display_near(tok: &crate::lexer::Token) -> std::borrow::Cow<'_, str> {
+    use crate::lexer::TokenKind;
+    use std::borrow::Cow;
+    match &tok.kind {
+        TokenKind::Word(b) => String::from_utf8_lossy(b.as_bytes()),
+        TokenKind::IoNumber(fd) => Cow::Owned(fd.as_raw().to_string()),
+        TokenKind::IoVar(v) => Cow::Owned(format!("{{{}}}", String::from_utf8_lossy(v.as_bytes()))),
+        TokenKind::Newline | TokenKind::Eof => Cow::Borrowed("\\n"),
+        TokenKind::Semi => Cow::Borrowed(";"),
+        TokenKind::DoubleSemi => Cow::Borrowed(";;"),
+        TokenKind::SemiAmp => Cow::Borrowed(";&"),
+        TokenKind::SemiPipe => Cow::Borrowed(";|"),
+        TokenKind::DoubleSemiAmp => Cow::Borrowed(";;&"),
+        TokenKind::Amp => Cow::Borrowed("&"),
+        TokenKind::AmpBang => Cow::Borrowed("&!"),
+        TokenKind::AmpPipe => Cow::Borrowed("&|"),
+        TokenKind::AndIf => Cow::Borrowed("&&"),
+        TokenKind::Pipe => Cow::Borrowed("|"),
+        TokenKind::OrIf => Cow::Borrowed("||"),
+        TokenKind::PipeAmp => Cow::Borrowed("|&"),
+        TokenKind::LParen => Cow::Borrowed("("),
+        TokenKind::RParen => Cow::Borrowed(")"),
+        TokenKind::ArithCmd(_) => Cow::Borrowed("(("),
+        TokenKind::Less => Cow::Borrowed("<"),
+        TokenKind::Greater => Cow::Borrowed(">"),
+        TokenKind::DGreater => Cow::Borrowed(">>"),
+        TokenKind::Clobber => Cow::Borrowed(">|"),
+        TokenKind::AppendClobber => Cow::Borrowed(">>|"),
+        TokenKind::LessGreat => Cow::Borrowed("<>"),
+        TokenKind::LessAmp => Cow::Borrowed("<&"),
+        TokenKind::GreatAmp => Cow::Borrowed(">&"),
+        TokenKind::AmpGreat => Cow::Borrowed("&>"),
+        TokenKind::AmpGreatClobber => Cow::Borrowed("&>|"),
+        TokenKind::AmpDGreat => Cow::Borrowed("&>>"),
+        TokenKind::AmpDGreatClobber => Cow::Borrowed("&>>|"),
+        TokenKind::DLess => Cow::Borrowed("<<"),
+        TokenKind::DLessDash => Cow::Borrowed("<<-"),
+        TokenKind::TLess => Cow::Borrowed("<<<"),
+    }
+}

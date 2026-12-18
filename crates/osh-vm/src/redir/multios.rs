@@ -104,6 +104,15 @@ pub(super) fn apply_redirs_multios<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && let RedirKind::File { mode, target } = redir.kind
             {
                 let paths = expand_word_fields(ctx, unit, target)?;
+                if paths.is_empty() {
+                    let raw_target = expand_word_scalar(ctx, unit, target)?;
+                    if !raw_target.is_empty() {
+                        return Err(VmError::Runtime(format!(
+                            "redirection failed (no match): {}",
+                            String::from_utf8_lossy(raw_target.as_bytes())
+                        )));
+                    }
+                }
                 let count = paths.len().max(1);
                 if fd != Fd::STDIN
                     && let RedirKind::Dup {

@@ -125,13 +125,13 @@ fn parse_word_expr_mode(
         && matches!(raw.first(), Some(b'<' | b'>' | b'='))
         && raw.get(1) == Some(&b'(')
     {
-        let dir = match raw[0] {
-            b'<' => ProcSubstDir::ReadFrom,
-            b'>' => ProcSubstDir::WriteTo,
-            _ => ProcSubstDir::TempFile,
+        let (dir, unterminated_msg) = match raw[0] {
+            b'<' => (ProcSubstDir::ReadFrom, "unterminated `<(...)'"),
+            b'>' => (ProcSubstDir::WriteTo, "unterminated `>(...)'"),
+            _ => (ProcSubstDir::TempFile, "unterminated `=(...)'"),
         };
         let end = find_matching_paren_shell(raw, 1)
-            .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+            .ok_or_else(|| Diagnostic::new(span, unterminated_msg))?;
         let body = parse_nested_stmt(
             &raw[2..end],
             ctx.source_id,
@@ -162,13 +162,13 @@ fn parse_word_expr_mode(
                     && raw.get(pos + 1) == Some(&b'(') =>
             {
                 flush_lit(&mut lit_buf, default_quoted, &mut parts);
-                let dir = if b == b'<' {
-                    ProcSubstDir::ReadFrom
+                let (dir, unterminated_msg) = if b == b'<' {
+                    (ProcSubstDir::ReadFrom, "unterminated `<(...)'")
                 } else {
-                    ProcSubstDir::WriteTo
+                    (ProcSubstDir::WriteTo, "unterminated `>(...)'")
                 };
                 let end = find_matching_paren_shell(raw, pos + 1)
-                    .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+                    .ok_or_else(|| Diagnostic::new(span, unterminated_msg))?;
                 let body = parse_nested_stmt(
                     &raw[pos + 2..end],
                     ctx.source_id,

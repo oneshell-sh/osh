@@ -199,7 +199,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     if ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         let _ = saved.restore(ctx.world);
-        let _ = write_all_fd(ctx.world, Fd::STDERR, b"osh: exec: restricted\n");
+        let msg = format!(
+            "osh: exec: {}: restricted\n",
+            String::from_utf8_lossy(rest[0].as_bytes())
+        );
+        let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
         ctx.state.last_status = ExitStatus::FAILURE;
         return Ok(Some(ExitStatus::FAILURE));
     }
@@ -312,8 +316,12 @@ pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         Err(VmError::Runtime(msg))
             if msg == "division by zero"
+                || msg == "bad base syntax"
+                || msg == "file descriptor out of range"
                 || msg.starts_with("unknown function:")
                 || msg.starts_with("bad math expression:")
+                || msg.starts_with("invalid base (")
+                || msg.starts_with("wrong number of arguments:")
                 || msg.ends_with(": assignment to invalid subscript range")
                 || msg.ends_with(": parameter not set") =>
         {

@@ -247,6 +247,13 @@ pub(super) fn eval_e_string<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(VmError::Runtime(ref msg)) if msg.contains("NoopEvalHost") => {
             Ok(expand_simple_dollar_lossy(ctx, raw))
         }
+        Err(VmError::SyntaxError(ref msg))
+            if msg == "unmatched \""
+                || msg == "unterminated double-quoted string"
+                || msg.contains("unterminated '${...}'") =>
+        {
+            Err(VmError::Runtime("bad substitution".to_owned()))
+        }
         Err(err) => Err(err),
     }
 }

@@ -1,6 +1,97 @@
 //! Helper parsers for Zsh arithmetic output-base prefixes, `##` character escapes, and dynamic word triggers.
 
-use osh_core::SmallBytes;
+use osh_core::{SmallBytes, Span};
+use osh_frontend::Diagnostic;
+
+/// Returns `true` for ASCII bytes that can start a valid Zsh math token.
+#[inline]
+fn is_valid_math_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'.'
+                | b','
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'?'
+                | b':'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'!'
+                | b'<'
+                | b'>'
+                | b'='
+                | b'#'
+                | b'$'
+                | b'\''
+                | b'"'
+                | b'`'
+                | b'\\'
+        )
+}
+
+/// Formats Zsh's diagnostic for unexpected trailing bytes after a parsed arithmetic expression.
+pub(super) fn trailing_arith_diagnostic(span: Span, rest: &[u8]) -> Diagnostic {
+    if rest.first() == Some(&b':') {
+        return Diagnostic::new(span, "':' without '?'");
+    }
+    if let Some(&b) = rest.first()
+        && !is_valid_math_byte(b)
+    {
+        return Diagnostic::new(span, format!("illegal character: {}", b as char));
+    }
+    Diagnostic::new(
+        span,
+        format!("operator expected at `{}'", String::from_utf8_lossy(rest)),
+    )
+}
+
+/// Formats Zsh's diagnostic when `parse_primary` encounters a non-operand byte.
+pub(super) fn unexpected_primary_diagnostic(span: Span, rest: &[u8]) -> Diagnostic {
+    let b = rest[0];
+    if is_valid_math_byte(b) {
+        Diagnostic::new(
+            span,
+            format!("operand expected at `{}'", String::from_utf8_lossy(rest)),
+        )
+    } else {
+        Diagnostic::new(span, format!("illegal character: {}", b as char))
+    }
+}
+
+/// Encodes a leading-zero integer literal for deferred `OCTAL_ZEROES` evaluation.
+///
+/// When the literal contains non-octal digits (`8` or `9`), appends `\0` followed by the
+/// remaining arithmetic input starting at the first invalid octal digit so runtime evaluation
+/// under `OCTAL_ZEROES` reports Zsh's exact `operator expected at \`<rest>'` diagnostic.
+pub(super) fn encode_leading_zero_int(input: &[u8], start: usize, end: usize) -> SmallBytes {
+    let slice = &input[start..end];
+    let mut out = Vec::with_capacity(slice.len());
+    let mut bad_octal_off: Option<usize> = None;
+    for (idx, &b) in slice.iter().enumerate() {
+        if b == b'_' {
+            continue;
+        }
+        if bad_octal_off.is_none() && matches!(b, b'8' | b'9') {
+            bad_octal_off = Some(start + idx);
+        }
+        out.push(b);
+    }
+    if let Some(off) = bad_octal_off {
+        out.push(0);
+        out.extend_from_slice(&input[off..]);
+    }
+    SmallBytes::from(out)
+}
 
 /// Parsed Zsh `[#base]`, `[##base]`, `[#_]`, `[#base_group]` output formatting prefix.
 #[derive(Copy, Clone, Debug)]
@@ -207,17 +298,6 @@ pub(super) fn needs_dynamic_word_expansion(raw: &[u8]) -> bool {
         }
     }
     false
-}
-
-/// Strips ASCII underscores from a byte slice into [`SmallBytes`].
-pub(super) fn strip_underscores_bytes(bytes: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if b != b'_' {
-            out.push(b);
-        }
-    }
-    SmallBytes::from(out)
 }
 
 pub(super) fn strip_underscores(bytes: &[u8]) -> String {

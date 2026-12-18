@@ -12,12 +12,15 @@ use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
 pub use crate::arith::mathfunc::eval_math_func;
-use crate::arith::mathfunc::{format_zsh_arith_float, format_zsh_arith_int};
+use crate::arith::mathfunc::{
+    eval_math_func_with_raw, format_wrong_arity, format_zsh_arith_float, format_zsh_arith_int,
+};
 use crate::arith::parse::{
     SubscriptLoc, eval_char_literal, eval_subscript_loc, read_char_code_var, read_subscript_arith,
     read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
 };
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
+pub(crate) use crate::arith::str_eval::eval_rand48;
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::traits::BuiltinDispatcher;
@@ -164,14 +167,10 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             str_eval::eval_arith_str_strict(ctx, expanded.as_bytes(), 0)
         }
         ArithExpr::LeadingZeroInt(raw) => {
-            let s = std::str::from_utf8(raw.as_bytes()).unwrap_or("0");
-            let val = if ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES) {
-                i64::from_str_radix(&s[1..], 8)
-                    .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
-            } else {
-                s.parse::<i64>()
-                    .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))?
-            };
+            let val = str_eval::eval_leading_zero_int(
+                raw.as_bytes(),
+                ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES),
+            )?;
             Ok(if force_float {
                 ArithVal::Float(val as f64)
             } else {
@@ -208,9 +207,8 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 })
             }
         }
-        ArithExpr::Error(msg) => Err(VmError::Runtime(format!(
-            "bad math expression: {}",
-            String::from_utf8_lossy(msg.as_bytes())
+        ArithExpr::Error(msg) => Err(VmError::Runtime(str_eval::format_arith_error(
+            &String::from_utf8_lossy(msg.as_bytes()),
         ))),
         ArithExpr::Call {
             name,
@@ -339,85 +337,55 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(spec) = ctx.state.math_funcs.get(fn_name.as_slice()).cloned() {
         return eval_user_math_func(ctx, unit, &fn_name, &spec, arg_ids, raw_args);
     }
-    if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
-        return Err(VmError::Runtime(format!(
-            "unknown function: {}",
-            String::from_utf8_lossy(&fn_name)
-        )));
-    }
-    if fn_name.as_slice() == b"rand48" {
-        let raw_arg = match raw_args {
-            Some(raw) => raw.as_bytes().to_vec(),
-            None if arg_ids.is_empty() => Vec::new(),
-            None if arg_ids.len() == 1 => match unit.arith(arg_ids[0]) {
-                Some((ArithExpr::Var(sym), _)) => {
-                    ctx.state.interner.try_resolve(*sym).unwrap_or(b"").to_vec()
-                }
-                _ => {
-                    return Err(VmError::Runtime("not an identifier: rand48".to_owned()));
-                }
-            },
-            None => {
-                return Err(VmError::Runtime(
-                    "wrong number of arguments: rand48".to_owned(),
-                ));
+    let raw_bytes = raw_args.map(SmallBytes::as_bytes);
+    for attempt in 0..2 {
+        if fn_name.as_slice() == b"systell"
+            && str_eval::is_module_math_func_enabled(ctx.state, b"zsh/system", b"systell")
+        {
+            let mut vals = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                vals.push(eval_arith(ctx, unit, aid)?);
             }
-        };
-        return eval_rand48(ctx, &raw_arg);
-    }
-    let mut vals = Vec::with_capacity(arg_ids.len());
-    for &aid in arg_ids {
-        vals.push(eval_arith(ctx, unit, aid)?);
-    }
-    eval_math_func(&fn_name, &vals)
-}
-
-/// Evaluates `zsh/mathfunc`'s `rand48([seed_var])` using the standard POSIX 48-bit LCG.
-pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    raw_arg: &[u8],
-) -> Result<ArithVal, VmError> {
-    let trimmed = parse::trim_ascii_whitespace(raw_arg);
-    if trimmed.is_empty() {
-        let (next, val) = mathfunc::step_rand48(ctx.state.rand48_seed);
-        ctx.state.rand48_seed = next;
-        return Ok(ArithVal::Float(val));
-    }
-    if !parse::is_valid_ident(trimmed) {
-        return Err(VmError::Runtime(format!(
-            "not an identifier: {}",
-            String::from_utf8_lossy(trimmed),
-        )));
-    }
-    let sym = ctx.state.intern(trimmed);
-    let mode = ctx.state.policy.scope_mode;
-    let initial_seed = ctx
-        .state
-        .scopes
-        .try_get(sym, mode)?
-        .and_then(|slot| slot.value.as_ref())
-        .and_then(|val| {
-            let scalar = val.to_scalar_bytes(b' ');
-            mathfunc::decode_rand48_seed(scalar.as_bytes())
-        });
-    let seed = match initial_seed {
-        Some(s) => s,
-        None => {
-            let (fresh, _) = mathfunc::step_rand48(ctx.state.rand48_seed);
-            ctx.state.rand48_seed = fresh;
-            fresh
+            return str_eval::eval_systell(ctx, &vals, raw_bytes);
         }
-    };
-    let (next, val) = mathfunc::step_rand48(seed);
-    let encoded = mathfunc::encode_rand48_seed(next);
-    let policy = ctx.state.policy.clone();
-    ctx.state.scopes.set_var(
-        sym,
-        Value::Scalar(encoded),
-        osh_hir::AssignScope::Default,
-        &policy,
-    )?;
-    Ok(ArithVal::Float(val))
+        if str_eval::is_module_math_func_enabled(ctx.state, b"zsh/mathfunc", &fn_name) {
+            if fn_name.as_slice() == b"rand48" {
+                let raw_arg = match raw_args {
+                    Some(raw) => raw.as_bytes().to_vec(),
+                    None if arg_ids.is_empty() => Vec::new(),
+                    None if arg_ids.len() == 1 => match unit.arith(arg_ids[0]) {
+                        Some((ArithExpr::Var(sym), _)) => {
+                            ctx.state.interner.try_resolve(*sym).unwrap_or(b"").to_vec()
+                        }
+                        _ => {
+                            return Err(VmError::Runtime("not an identifier: rand48".to_owned()));
+                        }
+                    },
+                    None => {
+                        return Err(VmError::Runtime(format_wrong_arity(
+                            b"rand48",
+                            &[],
+                            raw_bytes,
+                        )));
+                    }
+                };
+                return eval_rand48(ctx, &raw_arg);
+            }
+            let mut vals = Vec::with_capacity(arg_ids.len());
+            for &aid in arg_ids {
+                vals.push(eval_arith(ctx, unit, aid)?);
+            }
+            return eval_math_func_with_raw(&fn_name, &vals, raw_bytes);
+        }
+        if attempt == 0 && str_eval::try_autoload_math_func(ctx, &fn_name)? {
+            continue;
+        }
+        break;
+    }
+    Err(VmError::Runtime(format!(
+        "unknown function: {}",
+        String::from_utf8_lossy(&fn_name)
+    )))
 }
 
 fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(

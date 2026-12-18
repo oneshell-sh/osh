@@ -118,6 +118,22 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ParamVal::Scalar(fallback))
 }
 
+/// Resolves a display name for a parameter target (`name` or positional index) for diagnostics.
+pub(super) fn resolve_param_label(
+    state: &osh_state::ShellState,
+    target_sym: Option<Symbol>,
+    target: &osh_hir::ParamTarget,
+) -> Option<String> {
+    match (target_sym, target) {
+        (Some(sym), _) => state
+            .interner
+            .try_resolve(sym)
+            .map(|b| String::from_utf8_lossy(b).into_owned()),
+        (None, osh_hir::ParamTarget::Positional(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 /// Handles Zsh `${arr:|excl}`, `${arr:*inter}`, `${arr:^other}`, `${arr:^^other}`.
 pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -126,6 +142,7 @@ pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     word: WordId,
     zsh_flags: &[ZshParamFlag],
     in_double_quotes: bool,
+    lhs_label: Option<&str>,
 ) -> Result<Option<ParamVal>, VmError> {
     let op_kind = zsh_flags.iter().find_map(|f| match f {
         ZshParamFlag::Raw(r) if matches!(r.as_bytes(), b":|" | b":*" | b":^" | b":^^") => {
@@ -147,7 +164,11 @@ pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         && ctx.state.policy.nounset
         && matches!(val, ParamVal::Unset)
     {
-        return Err(VmError::Runtime("parameter not set".to_owned()));
+        let msg = match lhs_label {
+            Some(name) => format!("{name}: parameter not set"),
+            None => "parameter not set".to_owned(),
+        };
+        return Err(VmError::Runtime(msg));
     }
     let other_val = if let Some(sym) = ctx.state.interner.lookup(other_name.as_bytes()) {
         resolve_named(ctx, sym)?.val

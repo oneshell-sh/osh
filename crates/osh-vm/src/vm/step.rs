@@ -50,472 +50,492 @@ impl ShellVm {
         builtins: &mut B,
         host: &mut dyn EvalHost<W>,
     ) -> Result<ControlFlow, VmError> {
+        let saved_cmdstack = crate::vm::xtrace::maybe_enter_cmdstack(state, &chunk.unit, op);
         let unit = &chunk.unit;
-        match op {
-            Op::Nop => Ok(ControlFlow::Normal),
-            Op::SetStatus(st) => {
-                state.last_status = st;
-                Ok(ControlFlow::Normal)
-            }
-            Op::PushRedirs { idx, fail_target } => {
-                state.zerr_already_fired = false;
-                let redirs = &chunk.redir_lists[idx as usize];
-                self.push_proc_sub_scope();
-                let res = {
-                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    apply_redirs(&mut ctx, unit, redirs)
-                };
-                let psubs = self.pop_proc_sub_scope();
-                let mut saved = match res {
-                    Ok(s) => s,
-                    Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
-                        Self::cleanup_proc_subs(world, psubs);
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        Self::cleanup_proc_subs(world, psubs);
-                        let _ = crate::redir::write_all_fd(
-                            world,
-                            osh_core::Fd::STDERR,
-                            format!("osh: {err}\n").as_bytes(),
-                        );
-                        state.last_status = ExitStatus::FAILURE;
-                        frames.last_mut().expect("active frame").pc = fail_target as usize;
-                        return check_err_action(state, world, host);
-                    }
-                };
-                saved.extend_proc_subs(psubs);
-                frames
-                    .last_mut()
-                    .expect("active frame")
-                    .saved_redirs
-                    .push(saved);
-                Ok(ControlFlow::Normal)
-            }
-            Op::PopRedirs => {
-                if let Some(saved) = frames.last_mut().expect("active frame").saved_redirs.pop() {
-                    saved.restore(world)?;
+        let res = (|| -> Result<ControlFlow, VmError> {
+            match op {
+                Op::Nop => Ok(ControlFlow::Normal),
+                Op::SetStatus(st) => {
+                    state.last_status = st;
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::PushLexicalScope => {
-                state
-                    .scopes
-                    .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
-                frames.last_mut().expect("active frame").lexical_scopes += 1;
-                Ok(ControlFlow::Normal)
-            }
-            Op::PopLexicalScope => {
-                let frame = frames.last_mut().expect("active frame");
-                if frame.lexical_scopes > 0 {
-                    frame.lexical_scopes -= 1;
-                    let _ = state.scopes.pop_frame();
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Op::ExecSimple(stmt_id) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
-                    return check_err_action(state, world, host);
-                }
-                match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
-                    SimpleOutcome::Done(_st) => check_err_action(state, world, host),
-                    SimpleOutcome::PushFunctionCall {
-                        entry,
-                        args,
-                        saved_redirs,
-                        has_temp_env,
-                    } => {
-                        let (func_name, func_dialect) = (entry.name, entry.dialect);
-                        let depth = frames.iter().filter(|f| f.is_function).count();
-                        if depth >= effective_funcnest(self, state) {
-                            if has_temp_env {
-                                let _ = state.scopes.pop_frame();
-                            }
-                            let _ = saved_redirs.restore(world);
-                            let name_s = state
-                                .interner
-                                .try_resolve(func_name)
-                                .map_or("osh".into(), |b| String::from_utf8_lossy(b));
-                            let msg = format!(
-                                "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
-                            );
+                Op::PushRedirs { idx, fail_target } => {
+                    state.zerr_already_fired = false;
+                    let redirs = &chunk.redir_lists[idx as usize];
+                    self.push_proc_sub_scope();
+                    let res = {
+                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                        apply_redirs(&mut ctx, unit, redirs)
+                    };
+                    let psubs = self.pop_proc_sub_scope();
+                    let mut saved = match res {
+                        Ok(s) => s,
+                        Err(err @ (VmError::Exit(_) | VmError::Control(_))) => {
+                            Self::cleanup_proc_subs(world, psubs);
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            Self::cleanup_proc_subs(world, psubs);
                             let _ = crate::redir::write_all_fd(
                                 world,
                                 osh_core::Fd::STDERR,
-                                msg.as_bytes(),
+                                format!("osh: {err}\n").as_bytes(),
                             );
                             state.last_status = ExitStatus::FAILURE;
-                            return Ok(ControlFlow::Normal);
+                            frames.last_mut().expect("active frame").pc = fail_target as usize;
+                            return check_err_action(state, world, host);
                         }
-                        let fn_chunk = self.get_or_compile_function(&entry)?;
-                        if is_empty_stmt(&fn_chunk.unit, entry.root) {
-                            state.last_status = ExitStatus::SUCCESS;
-                        }
-                        let prev_xt = (
-                            state.hot_opt(osh_state::HotOptions::XTRACE),
-                            state.xtrace_local,
-                        );
-                        let saved_xtrace = if entry.traced || prev_xt.1 {
-                            let _ = state.set_zsh_option("xtrace", entry.traced);
-                            state.xtrace_local = entry.traced && entry.trace_local;
-                            Some(prev_xt)
-                        } else {
-                            None
-                        };
-                        (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
-                        let fn_last_arg = args.last().cloned().or_else(|| {
-                            ((func_name.0 as usize) < state.interner.len())
-                                .then(|| state.interner.resolve_small(func_name).clone())
-                        });
-                        state.call_trace.push((
-                            crate::vm::sticky::current_caller_label(state),
-                            state.current_lineno,
-                        ));
-                        state
-                            .eval_context
-                            .push(osh_core::SmallBytes::from("shfunc"));
-                        state.push_function_frame(func_name, func_dialect, args);
-                        let saved_sticky = crate::vm::sticky::apply_func_emulation(
-                            state,
-                            func_dialect,
-                            entry.sticky_emulation.as_deref(),
-                        );
-                        if func_dialect == DialectId::Zsh
-                            && let Some(optind_sym) = self.lookup_optind_sym(&state.interner)
-                        {
-                            let _ = state.scopes.declare_local(
-                                optind_sym,
-                                Some(Value::Integer(1)),
-                                VarFlags::INTEGER,
+                    };
+                    saved.extend_proc_subs(psubs);
+                    frames
+                        .last_mut()
+                        .expect("active frame")
+                        .saved_redirs
+                        .push(saved);
+                    Ok(ControlFlow::Normal)
+                }
+                Op::PopRedirs => {
+                    if let Some(saved) = frames.last_mut().expect("active frame").saved_redirs.pop()
+                    {
+                        saved.restore(world)?;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::PushLexicalScope => {
+                    state
+                        .scopes
+                        .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
+                    frames.last_mut().expect("active frame").lexical_scopes += 1;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::PopLexicalScope => {
+                    let frame = frames.last_mut().expect("active frame");
+                    if frame.lexical_scopes > 0 {
+                        frame.lexical_scopes -= 1;
+                        let _ = state.scopes.pop_frame();
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ExecSimple(stmt_id) => {
+                    state.zerr_already_fired = false;
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    if let Some(_st) = try_exec_special_simple_cmd(&mut ctx, unit, stmt_id)? {
+                        return check_err_action(state, world, host);
+                    }
+                    match exec_simple_cmd(&mut ctx, unit, stmt_id)? {
+                        SimpleOutcome::Done(_st) => check_err_action(state, world, host),
+                        SimpleOutcome::PushFunctionCall {
+                            entry,
+                            args,
+                            saved_redirs,
+                            has_temp_env,
+                        } => {
+                            let (func_name, func_dialect) = (entry.name, entry.dialect);
+                            let depth = frames.iter().filter(|f| f.is_function).count();
+                            if depth >= effective_funcnest(self, state) {
+                                if has_temp_env {
+                                    let _ = state.scopes.pop_frame();
+                                }
+                                let _ = saved_redirs.restore(world);
+                                let name_s = state
+                                    .interner
+                                    .try_resolve(func_name)
+                                    .map_or("osh".into(), |b| String::from_utf8_lossy(b));
+                                let msg = format!(
+                                    "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
+                                );
+                                let _ = crate::redir::write_all_fd(
+                                    world,
+                                    osh_core::Fd::STDERR,
+                                    msg.as_bytes(),
+                                );
+                                state.last_status = ExitStatus::FAILURE;
+                                return Ok(ControlFlow::Normal);
+                            }
+                            let fn_chunk = crate::vm::xtrace::adjust_braceless_fn_chunk(
+                                self.get_or_compile_function(&entry)?,
+                                entry.root,
                             );
+                            if is_empty_stmt(&fn_chunk.unit, entry.root) {
+                                state.last_status = ExitStatus::SUCCESS;
+                            }
+                            let prev_xt = (
+                                state.hot_opt(osh_state::HotOptions::XTRACE),
+                                state.xtrace_local,
+                            );
+                            let saved_xtrace = if entry.traced || prev_xt.1 {
+                                let _ = state.set_zsh_option("xtrace", entry.traced);
+                                state.xtrace_local = entry.traced && entry.trace_local;
+                                Some(prev_xt)
+                            } else {
+                                None
+                            };
+                            (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
+                            let fn_last_arg = args.last().cloned().or_else(|| {
+                                ((func_name.0 as usize) < state.interner.len())
+                                    .then(|| state.interner.resolve_small(func_name).clone())
+                            });
+                            state.call_trace.push((
+                                crate::vm::sticky::current_caller_label(state),
+                                state.current_lineno,
+                            ));
+                            state
+                                .eval_context
+                                .push(osh_core::SmallBytes::from("shfunc"));
+                            state.push_function_frame(func_name, func_dialect, args);
+                            let saved_sticky = crate::vm::sticky::apply_func_emulation(
+                                state,
+                                func_dialect,
+                                entry.sticky_emulation.as_deref(),
+                            );
+                            if func_dialect == DialectId::Zsh
+                                && let Some(optind_sym) = self.lookup_optind_sym(&state.interner)
+                            {
+                                let _ = state.scopes.declare_local(
+                                    optind_sym,
+                                    Some(Value::Integer(1)),
+                                    VarFlags::INTEGER,
+                                );
+                            }
+                            let saved_source_file = entry
+                                .source_file
+                                .clone()
+                                .map(|sf| state.current_source_file.replace(sf));
+                            let mut cf =
+                                CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
+                            (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
+                                (saved_xtrace, Some(state.current_lineno), saved_source_file);
+                            (cf.saved_underscore, cf.saved_sticky) = (fn_last_arg, saved_sticky);
+                            (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
+                            frames.push(cf);
+                            Ok(ControlFlow::Normal)
                         }
-                        let saved_source_file = entry
-                            .source_file
-                            .clone()
-                            .map(|sf| state.current_source_file.replace(sf));
-                        let mut cf = CallFrame::new_function(fn_chunk, saved_redirs, has_temp_env);
-                        (cf.saved_xtrace, cf.saved_lineno, cf.saved_source_file) =
-                            (saved_xtrace, Some(state.current_lineno), saved_source_file);
-                        (cf.saved_underscore, cf.saved_sticky) = (fn_last_arg, saved_sticky);
-                        (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
-                        frames.push(cf);
-                        Ok(ControlFlow::Normal)
                     }
                 }
-            }
-            Op::ExecDecl(stmt_id) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
-                check_err_action(state, world, host)
-            }
-            Op::ExecPipeline(stmt_id) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
-                check_err_action(state, world, host)
-            }
-            Op::RecordSinglePipeStatus => {
-                state.pipestatus = vec![state.last_status];
-                Ok(ControlFlow::Normal)
-            }
-            Op::ExecSubshell(body) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                let _ = exec_subshell(&mut ctx, unit, body)?;
-                check_err_action(state, world, host)
-            }
-            Op::ExecAsync { stmt, disown } => {
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                let _ = exec_async(&mut ctx, unit, stmt, disown)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::ExecCoproc(stmt_id) => {
-                if let Some((Stmt::Coproc { body, .. }, _)) = unit.stmt(stmt_id) {
+                Op::ExecDecl(stmt_id) => {
+                    state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *body)?;
+                    decl::exec_decl_cmd(&mut ctx, unit, stmt_id)?;
+                    check_err_action(state, world, host)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::ExecArithCmd(arith_id) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                run_arith_op(&mut ctx, unit, arith_id, true)?;
-                check_err_action(state, world, host)
-            }
-            Op::ExecArithEval(arith_id) => {
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                run_arith_op(&mut ctx, unit, arith_id, false)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::ExecCondCmd(cond_id) => {
-                state.zerr_already_fired = false;
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
-                state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
-                check_err_action(state, world, host)
-            }
-            Op::DefFunc(stmt_id) => {
-                exec_def_func(self, unit, stmt_id, state, world, builtins, host)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::CallAnonFunc(stmt_id) => {
-                self.pipe_multio_in = false;
-                self.pipe_multio_out = false;
-                exec_call_anon(self, frames, unit, stmt_id, state, world, builtins, host)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::Jump(target) => {
-                frames.last_mut().expect("active frame").pc = target as usize;
-                Ok(ControlFlow::Normal)
-            }
-            Op::JumpIfZero(target) => {
-                if state.last_status.is_success() {
+                Op::ExecPipeline(stmt_id) => {
+                    state.zerr_already_fired = false;
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    let _ = exec_pipeline(&mut ctx, unit, stmt_id)?;
+                    check_err_action(state, world, host)
+                }
+                Op::RecordSinglePipeStatus => {
+                    state.pipestatus = vec![state.last_status];
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ExecSubshell(body) => {
+                    state.zerr_already_fired = false;
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    let _ = exec_subshell(&mut ctx, unit, body)?;
+                    check_err_action(state, world, host)
+                }
+                Op::ExecAsync { stmt, disown } => {
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    let _ = exec_async(&mut ctx, unit, stmt, disown)?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ExecCoproc(stmt_id) => {
+                    if let Some((Stmt::Coproc { body, .. }, _)) = unit.stmt(stmt_id) {
+                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                        let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *body)?;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ExecArithCmd(arith_id) => {
+                    state.zerr_already_fired = false;
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    run_arith_op(&mut ctx, unit, arith_id, true)?;
+                    check_err_action(state, world, host)
+                }
+                Op::ExecArithEval(arith_id) => {
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    run_arith_op(&mut ctx, unit, arith_id, false)?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ExecCondCmd(cond_id) => {
+                    state.zerr_already_fired = false;
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
+                    state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
+                    check_err_action(state, world, host)
+                }
+                Op::DefFunc(stmt_id) => {
+                    exec_def_func(self, unit, stmt_id, state, world, builtins, host)?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::CallAnonFunc(stmt_id) => {
+                    (self.pipe_multio_in, self.pipe_multio_out) = (false, false);
+                    let (caller_lineno, pre_len) = (state.current_lineno, frames.len());
+                    exec_call_anon(self, frames, unit, stmt_id, state, world, builtins, host)?;
+                    crate::vm::xtrace::patch_anon_frame_lines(
+                        self,
+                        frames,
+                        pre_len,
+                        unit,
+                        stmt_id,
+                        caller_lineno,
+                    )?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::Jump(target) => {
                     frames.last_mut().expect("active frame").pc = target as usize;
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::JumpIfNonZero(target) => {
-                if !state.last_status.is_success() {
-                    frames.last_mut().expect("active frame").pc = target as usize;
+                Op::JumpIfZero(target) => {
+                    if state.last_status.is_success() {
+                        frames.last_mut().expect("active frame").pc = target as usize;
+                    }
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::NegateStatus => {
-                state.last_status = negate_status(state.last_status);
-                Ok(ControlFlow::Normal)
-            }
-            Op::SuppressErrEnter => {
-                state.noerrexit = state.noerrexit.saturating_add(1);
-                state.noerrreturn = state.noerrreturn.saturating_add(1);
-                Ok(ControlFlow::Normal)
-            }
-            Op::SuppressErrLeave => {
-                state.noerrexit = state.noerrexit.saturating_sub(1);
-                state.noerrreturn = state.noerrreturn.saturating_sub(1);
-                Ok(ControlFlow::Normal)
-            }
-            Op::LoopEnter {
-                break_pc,
-                continue_pc,
-                ..
-            } => {
-                let frame = frames.last_mut().expect("active frame");
-                let iter_depth = frame.iter_stack.len();
-                let active = ActiveLoop {
+                Op::JumpIfNonZero(target) => {
+                    if !state.last_status.is_success() {
+                        frames.last_mut().expect("active frame").pc = target as usize;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::NegateStatus => {
+                    state.last_status = negate_status(state.last_status);
+                    Ok(ControlFlow::Normal)
+                }
+                Op::SuppressErrEnter => {
+                    state.noerrexit = state.noerrexit.saturating_add(1);
+                    state.noerrreturn = state.noerrreturn.saturating_add(1);
+                    Ok(ControlFlow::Normal)
+                }
+                Op::SuppressErrLeave => {
+                    state.noerrexit = state.noerrexit.saturating_sub(1);
+                    state.noerrreturn = state.noerrreturn.saturating_sub(1);
+                    Ok(ControlFlow::Normal)
+                }
+                Op::LoopEnter {
                     break_pc,
                     continue_pc,
-                    iter_depth,
-                    continue_iter_depth: iter_depth,
-                    redir_depth: frame.saved_redirs.len(),
-                    lexical_depth: frame.lexical_scopes,
-                    case_depth: frame.case_stack.len(),
-                    ran_body: false,
-                    last_body_status: nullcmd::initial_loop_body_status(chunk, break_pc, state),
-                };
-                frame.loop_stack.push(active);
-                Ok(ControlFlow::Normal)
-            }
-            Op::LoopMarkBody => {
-                nullcmd::mark_loop_body(chunk, frames.last_mut().expect("active frame"), state);
-                Ok(ControlFlow::Normal)
-            }
-            Op::LoopBackedge { loop_id, target_pc } => {
-                self.exec_loop_backedge(
-                    frames, chunk, loop_id, target_pc, state, world, builtins, host,
-                )?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::LoopExit => {
-                let frame = frames.last_mut().expect("active frame");
-                if let Some(lp) = frame.loop_stack.pop() {
-                    frame.iter_stack.truncate(lp.iter_depth);
-                    state.last_status = if lp.ran_body {
-                        lp.last_body_status
-                    } else {
-                        ExitStatus::SUCCESS
+                    ..
+                } => {
+                    let frame = frames.last_mut().expect("active frame");
+                    let iter_depth = frame.iter_stack.len();
+                    let active = ActiveLoop {
+                        break_pc,
+                        continue_pc,
+                        iter_depth,
+                        continue_iter_depth: iter_depth,
+                        redir_depth: frame.saved_redirs.len(),
+                        lexical_depth: frame.lexical_scopes,
+                        case_depth: frame.case_stack.len(),
+                        ran_body: false,
+                        last_body_status: nullcmd::initial_loop_body_status(chunk, break_pc, state),
                     };
+                    frame.loop_stack.push(active);
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::ForInInit { stmt, .. } => {
-                let (items_opt, empty_body, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
-                    Some(Stmt::Loop(LoopStmt::ForIn { items, body, .. })) => (
-                        items.clone(),
-                        matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
-                        false,
-                    ),
-                    Some(Stmt::Loop(LoopStmt::Select { items, body, .. })) => (
-                        items.clone(),
-                        matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
-                        true,
-                    ),
-                    _ => (None, false, false),
-                };
-                let expanded = match items_opt {
-                    None => state.scopes.positional_params().to_vec(),
-                    Some(words) => {
-                        let mut out = Vec::with_capacity(words.len());
-                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                        for w in words {
-                            out.extend(expand_word_fields(&mut ctx, unit, w)?);
+                Op::LoopMarkBody => {
+                    nullcmd::mark_loop_body(chunk, frames.last_mut().expect("active frame"), state);
+                    Ok(ControlFlow::Normal)
+                }
+                Op::LoopBackedge { loop_id, target_pc } => {
+                    self.exec_loop_backedge(
+                        frames, chunk, loop_id, target_pc, state, world, builtins, host,
+                    )?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::LoopExit => {
+                    let frame = frames.last_mut().expect("active frame");
+                    if let Some(lp) = frame.loop_stack.pop() {
+                        frame.iter_stack.truncate(lp.iter_depth);
+                        state.last_status = if lp.ran_body {
+                            lp.last_body_status
+                        } else {
+                            ExitStatus::SUCCESS
+                        };
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ForInInit { stmt, .. } => {
+                    let (items_opt, empty_body, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
+                        Some(Stmt::Loop(LoopStmt::ForIn { items, body, .. })) => (
+                            items.clone(),
+                            matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
+                            false,
+                        ),
+                        Some(Stmt::Loop(LoopStmt::Select { items, body, .. })) => (
+                            items.clone(),
+                            matches!(unit.stmt(*body).map(|(s, _)| s), Some(Stmt::Empty)),
+                            true,
+                        ),
+                        _ => (None, false, false),
+                    };
+                    let expanded = match items_opt {
+                        None => state.scopes.positional_params().to_vec(),
+                        Some(words) => {
+                            let mut out = Vec::with_capacity(words.len());
+                            let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                            for w in words {
+                                out.extend(expand_word_fields(&mut ctx, unit, w)?);
+                            }
+                            out
                         }
-                        out
+                    };
+                    if empty_body {
+                        state.last_status = ExitStatus::SUCCESS;
                     }
-                };
-                if empty_body {
-                    state.last_status = ExitStatus::SUCCESS;
+                    let frame = frames.last_mut().expect("active frame");
+                    let iter = if is_select {
+                        IterState::Select {
+                            items: expanded,
+                            printed_menu: false,
+                        }
+                    } else {
+                        IterState::ForIn {
+                            items: expanded,
+                            idx: 0,
+                        }
+                    };
+                    frame.iter_stack.push(iter);
+                    let new_depth = frame.iter_stack.len();
+                    if let Some(lp) = frame.loop_stack.last_mut() {
+                        lp.continue_iter_depth = new_depth;
+                    }
+                    Ok(ControlFlow::Normal)
                 }
-                let frame = frames.last_mut().expect("active frame");
-                let iter = if is_select {
-                    IterState::Select {
-                        items: expanded,
-                        printed_menu: false,
-                    }
-                } else {
-                    IterState::ForIn {
-                        items: expanded,
-                        idx: 0,
-                    }
-                };
-                frame.iter_stack.push(iter);
-                let new_depth = frame.iter_stack.len();
-                if let Some(lp) = frame.loop_stack.last_mut() {
-                    lp.continue_iter_depth = new_depth;
+                Op::ForInNext { var, exit_pc } => {
+                    let frame = frames.last_mut().expect("active frame");
+                    step_for_in_next(frame, chunk, unit, state, var, exit_pc)?;
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::ForInNext { var, exit_pc } => {
-                let frame = frames.last_mut().expect("active frame");
-                step_for_in_next(frame, chunk, unit, state, var, exit_pc)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::SelectNext { var, exit_pc } => {
-                let frame = frames.last_mut().expect("active frame");
-                step_select_next(frame, state, world, var, exit_pc)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::RepeatInit { count_word } => {
-                let count_val = {
+                Op::SelectNext { var, exit_pc } => {
+                    let frame = frames.last_mut().expect("active frame");
+                    step_select_next(frame, state, world, var, exit_pc)?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::RepeatInit { count_word } => {
+                    let count_val = {
+                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                        let raw = expand_word_scalar(&mut ctx, unit, count_word)?;
+                        coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int()
+                    };
+                    let remaining = if count_val > 0 { count_val as u64 } else { 0 };
+                    let frame = frames.last_mut().expect("active frame");
+                    frame.iter_stack.push(IterState::Repeat { remaining });
+                    let new_depth = frame.iter_stack.len();
+                    if let Some(lp) = frame.loop_stack.last_mut() {
+                        lp.continue_iter_depth = new_depth;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::RepeatNext { exit_pc } => {
+                    let frame = frames.last_mut().expect("active frame");
+                    if let Some(IterState::Repeat { remaining }) = frame.iter_stack.last_mut()
+                        && *remaining > 0
+                    {
+                        *remaining -= 1;
+                    } else {
+                        frame.pc = exit_pc as usize;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::CaseInit(scrutinee_word) => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    let raw = expand_word_scalar(&mut ctx, unit, count_word)?;
-                    coerce_scalar_to_arith(&mut ctx, raw.as_bytes(), 0)?.to_int()
-                };
-                let remaining = if count_val > 0 { count_val as u64 } else { 0 };
-                let frame = frames.last_mut().expect("active frame");
-                frame.iter_stack.push(IterState::Repeat { remaining });
-                let new_depth = frame.iter_stack.len();
-                if let Some(lp) = frame.loop_stack.last_mut() {
-                    lp.continue_iter_depth = new_depth;
+                    let scrutinee = expand_word_scalar(&mut ctx, unit, scrutinee_word)?;
+                    let frame = frames.last_mut().expect("active frame");
+                    frame.case_stack.push(ActiveCase {
+                        scrutinee,
+                        matched: false,
+                    });
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::RepeatNext { exit_pc } => {
-                let frame = frames.last_mut().expect("active frame");
-                if let Some(IterState::Repeat { remaining }) = frame.iter_stack.last_mut()
-                    && *remaining > 0
-                {
-                    *remaining -= 1;
-                } else {
-                    frame.pc = exit_pc as usize;
-                }
-                Ok(ControlFlow::Normal)
-            }
-            Op::CaseInit(scrutinee_word) => {
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                let scrutinee = expand_word_scalar(&mut ctx, unit, scrutinee_word)?;
-                let frame = frames.last_mut().expect("active frame");
-                frame.case_stack.push(ActiveCase {
-                    scrutinee,
-                    matched: false,
-                });
-                Ok(ControlFlow::Normal)
-            }
-            Op::CaseTestArm {
-                stmt,
-                arm_idx,
-                next_test_pc,
-            } => {
-                self.op_case_test(
-                    frames,
-                    unit,
+                Op::CaseTestArm {
                     stmt,
                     arm_idx,
                     next_test_pc,
-                    state,
-                    world,
-                    builtins,
-                    host,
-                )?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::CaseEnd => {
-                if let Some(done) = frames.last_mut().expect("active frame").case_stack.pop()
-                    && !done.matched
-                {
-                    state.last_status = ExitStatus::SUCCESS;
+                } => {
+                    self.op_case_test(
+                        frames,
+                        unit,
+                        stmt,
+                        arm_idx,
+                        next_test_pc,
+                        state,
+                        world,
+                        builtins,
+                        host,
+                    )?;
+                    Ok(ControlFlow::Normal)
                 }
-                Ok(ControlFlow::Normal)
-            }
-            Op::EnterAlwaysNormal {
-                always_pc,
-                after_pc,
-            } => {
-                let saved_status = state.last_status;
-                set_try_block_error(state, 0)?;
-                let frame = frames.last_mut().expect("active frame");
-                frame.always_stack.push(PendingAlways {
-                    flow: ControlFlow::Normal,
-                    pending_err: None,
-                    saved_status,
+                Op::CaseEnd => {
+                    if let Some(done) = frames.last_mut().expect("active frame").case_stack.pop()
+                        && !done.matched
+                    {
+                        state.last_status = ExitStatus::SUCCESS;
+                    }
+                    Ok(ControlFlow::Normal)
+                }
+                Op::EnterAlwaysNormal {
+                    always_pc,
                     after_pc,
-                });
-                frame.pc = always_pc as usize;
-                Ok(ControlFlow::Normal)
-            }
-            Op::TryAlwaysEnd => {
-                let frame = frames.last_mut().expect("active frame");
-                let Some(pending) = frame.always_stack.pop() else {
-                    return Ok(ControlFlow::Normal);
-                };
-                if let Some(err) = pending.pending_err {
-                    if read_try_block_error(state) != Some(0) {
-                        return Err(err);
-                    }
-                    state.last_status = ExitStatus::FAILURE;
-                    frame.pc = pending.after_pc as usize;
-                    return Ok(ControlFlow::Normal);
+                } => {
+                    let saved_status = state.last_status;
+                    set_try_block_error(state, 0)?;
+                    let frame = frames.last_mut().expect("active frame");
+                    frame.always_stack.push(PendingAlways {
+                        flow: ControlFlow::Normal,
+                        pending_err: None,
+                        saved_status,
+                        after_pc,
+                    });
+                    frame.pc = always_pc as usize;
+                    Ok(ControlFlow::Normal)
                 }
-                match pending.flow {
-                    ControlFlow::Normal => {
-                        state.last_status = pending.saved_status;
+                Op::TryAlwaysEnd => {
+                    let frame = frames.last_mut().expect("active frame");
+                    let Some(pending) = frame.always_stack.pop() else {
+                        return Ok(ControlFlow::Normal);
+                    };
+                    if let Some(err) = pending.pending_err {
+                        if read_try_block_error(state) != Some(0) {
+                            return Err(err);
+                        }
+                        state.last_status = ExitStatus::FAILURE;
                         frame.pc = pending.after_pc as usize;
-                        Ok(ControlFlow::Normal)
+                        return Ok(ControlFlow::Normal);
                     }
-                    other => Ok(other),
+                    match pending.flow {
+                        ControlFlow::Normal => {
+                            state.last_status = pending.saved_status;
+                            frame.pc = pending.after_pc as usize;
+                            Ok(ControlFlow::Normal)
+                        }
+                        other => Ok(other),
+                    }
+                }
+                Op::Flow(stmt_id) => self.op_flow(unit, stmt_id, state, world, builtins, host),
+                Op::Safepoint => {
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    poll_signal_traps(&mut ctx)?;
+                    Ok(ControlFlow::Normal)
+                }
+                Op::ReturnFrame => {
+                    let finished = frames.pop().expect("active frame");
+                    let was_fn = finished.is_function;
+                    let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
+                    if let Some(tf) = trap_flow {
+                        return Ok(tf);
+                    }
+                    if was_fn && !frames.is_empty() {
+                        return check_err_action(state, world, host);
+                    }
+                    Ok(ControlFlow::Normal)
                 }
             }
-            Op::Flow(stmt_id) => self.op_flow(unit, stmt_id, state, world, builtins, host),
-            Op::Safepoint => {
-                let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                poll_signal_traps(&mut ctx)?;
-                Ok(ControlFlow::Normal)
-            }
-            Op::ReturnFrame => {
-                let finished = frames.pop().expect("active frame");
-                let was_fn = finished.is_function;
-                let trap_flow = cleanup_finished_frame(finished, state, world, host)?;
-                if let Some(tf) = trap_flow {
-                    return Ok(tf);
-                }
-                if was_fn && !frames.is_empty() {
-                    return check_err_action(state, world, host);
-                }
-                Ok(ControlFlow::Normal)
-            }
+        })();
+        if let Some(prev) = saved_cmdstack {
+            state.prompt_cmdstack = prev;
         }
+        res
     }
 
     #[expect(
@@ -652,8 +672,24 @@ pub(super) fn unwind_or_drain<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
+    let fn_err_ctx = err
+        .as_ref()
+        .filter(|e| !matches!(e, VmError::Exit(_) | VmError::Control(_)))
+        .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
     if let Err(e) = unwind_frames(frames, flow, err, state, world, host) {
         drain_all_frames(frames, state, world, host);
+        if let Some((fn_name, in_eval)) = fn_err_ctx
+            && !matches!(e, VmError::Exit(_) | VmError::Control(_))
+        {
+            let msg = format!("{fn_name}: {e}\n");
+            let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, msg.as_bytes());
+            state.last_status = ExitStatus::FAILURE;
+            return if in_eval {
+                Ok(())
+            } else {
+                Err(VmError::Exit(ExitStatus::FAILURE))
+            };
+        }
         return Err(e);
     }
     Ok(())

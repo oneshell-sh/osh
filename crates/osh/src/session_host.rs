@@ -279,7 +279,7 @@ impl SessionHost {
                         Some(fctx) => {
                             format_file_syntax_error(fctx.path, source, diag.span.start, false)
                         }
-                        None => diag.to_string(),
+                        None => format_diag_for_dialect(state.policy.dialect, &diag),
                     };
                     return Err(VmError::SyntaxError(msg));
                 }
@@ -349,7 +349,7 @@ impl SessionHost {
                         Some((p, wrapped)) => {
                             format_file_syntax_error(p, source, d.span.start, wrapped)
                         }
-                        None => d.to_string(),
+                        None => format_diag_for_dialect(state.policy.dialect, &d),
                     };
                     VmError::SyntaxError(msg)
                 })?
@@ -559,5 +559,20 @@ impl SessionHost {
             builtins,
             recorded.into_iter().map(|r| r.chunk),
         )
+    }
+}
+
+/// Formats a parse diagnostic for user-facing stderr output.
+///
+/// In Zsh dialect, omits the byte-span prefix (`syntax error at X..Y: `) and normalizes
+/// unterminated single/double quotes to Zsh's `unmatched '` / `unmatched "`.
+fn format_diag_for_dialect(dialect: DialectId, diag: &osh_frontend::Diagnostic) -> String {
+    if dialect != DialectId::Zsh {
+        return diag.to_string();
+    }
+    match diag.message.as_str() {
+        "unterminated single-quoted string" => "unmatched '".to_owned(),
+        "unterminated double-quoted string" => "unmatched \"".to_owned(),
+        other => other.to_owned(),
     }
 }

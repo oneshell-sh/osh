@@ -12,7 +12,8 @@ use osh_vm::{EvalHost, VmError};
 use crate::flags::FlagParser;
 use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
 use crate::util::{
-    quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd, write_stderr,
+    quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd, write_shell_stderr,
+    write_stderr,
 };
 
 /// Sorted table of Zsh 5.9.2 reserved words for `whence` / `type`.
@@ -211,9 +212,9 @@ fn spawn_external_direct<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
     let Some(program) = resolve_path_exec(state, world, cmd, path_override) else {
-        write_stderr(
+        write_shell_stderr(
+            state,
             world,
-            "command",
             &format!("command not found: {}", String::from_utf8_lossy(cmd)),
         );
         return Ok(ExitStatus::NOT_FOUND);

@@ -96,6 +96,7 @@ pub struct Lexer<'src, 'view, 'c> {
     cursor: &'c mut SourceCursor<'src>,
     view: SyntaxView<'view>,
     frames: Vec<AliasFrame>,
+    last_alias_name: Option<SmallBytes>,
     pub(crate) brace_depth: usize,
 }
 
@@ -107,8 +108,16 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             cursor,
             view,
             frames: Vec::new(),
+            last_alias_name: None,
             brace_depth: 0,
         }
+    }
+
+    /// Returns the most recently expanded alias name (for Zsh `ALIAS_FUNC_DEF` diagnostics).
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_alias_name(&self) -> Option<&[u8]> {
+        self.last_alias_name.as_ref().map(SmallBytes::as_bytes)
     }
 
     /// Returns the source identifier of the underlying cursor.
@@ -347,8 +356,10 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     && let Some(expanded) = self.view.aliases.lookup_global(op_bytes)
                 {
                     let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
+                    let alias_sb = SmallBytes::from_slice(op_bytes);
+                    self.last_alias_name = Some(alias_sb.clone());
                     self.frames.push(AliasFrame {
-                        name: SmallBytes::from_slice(op_bytes),
+                        name: alias_sb,
                         buf: expanded.to_vec(),
                         pos: 0,
                         origin: span,
@@ -388,6 +399,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 if allow_aliases && let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos)
                 {
                     let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
+                    self.last_alias_name = Some(word.clone());
                     self.frames.push(AliasFrame {
                         name: word,
                         buf: expanded.to_vec(),
@@ -407,6 +419,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     buf.extend_from_slice(expanded);
                     buf.push(b' ');
                     buf.extend_from_slice(word.as_bytes());
+                    self.last_alias_name = Some(word.clone());
                     self.frames.push(AliasFrame {
                         name: word,
                         buf,

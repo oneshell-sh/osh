@@ -16,7 +16,9 @@ use crate::flags::FlagParser;
 use crate::io_columns::format_print_columns;
 use crate::printf::run_printf;
 use crate::printf::spec::expand_tabs_into;
-use crate::util::{is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_stderr};
+use crate::util::{
+    is_valid_ident, parse_int_arg, unescape_bytes, write_all_fd, write_shell_stderr, write_stderr,
+};
 
 /// `echo [-neE] [args...]`
 ///
@@ -73,7 +75,7 @@ pub(crate) fn builtin_echo<W: OsWorld>(
     if !no_newline && !stopped {
         out.push(b'\n');
     }
-    write_print_output(world, Fd::STDOUT, &out, "echo", state.cmd_closed_stdout)
+    write_print_output(state, world, Fd::STDOUT, &out)
 }
 
 /// `print [-rRnNlPuofz] [args...]`
@@ -350,23 +352,22 @@ pub(crate) fn builtin_print<W: OsWorld>(
             &policy,
         )?;
     } else {
-        return write_print_output(world, out_fd, &out, "print", state.cmd_closed_stdout);
+        return write_print_output(state, world, out_fd, &out);
     }
     Ok(ExitStatus::SUCCESS)
 }
 
 fn write_print_output<W: OsWorld>(
+    state: &ShellState,
     world: &mut W,
     fd: Fd,
     data: &[u8],
-    cmd: &str,
-    cmd_closed_stdout: bool,
 ) -> Result<ExitStatus, VmError> {
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(e) if e.errno() == crate::util::ERRNO_EBADF => {
-            if !(fd == Fd::STDOUT && cmd_closed_stdout) {
-                write_stderr(world, cmd, "write error: bad file descriptor");
+            if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
+                write_shell_stderr(state, world, "write error: bad file descriptor");
             }
             Ok(ExitStatus::SUCCESS)
         }

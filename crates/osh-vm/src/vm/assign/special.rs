@@ -222,8 +222,7 @@ pub(crate) fn maybe_warn_nested_var<W: OsWorld>(
     let kind_label = match assigned_val {
         Value::DenseArray(_) => "array",
         Value::AssocArray(_) => "association",
-        Value::Integer(_) => "integer",
-        Value::Float(_) => "float",
+        Value::Integer(_) | Value::Float(_) => "numeric",
         Value::Scalar(_) => "scalar",
     };
     maybe_warn_nested_var_kind(state, world, sym, kind_label);

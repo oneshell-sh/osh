@@ -49,9 +49,10 @@ fn validate_zsh_zwc_header(raw: &[u8]) -> Option<bool> {
     Some(start.saturating_add(len) <= total_words && npats <= len)
 }
 
-/// Writes Zsh-compatible `<zwc_path>: invalid description: <name>\n` diagnostic to stderr.
+/// Writes Zsh-compatible `osh: <zwc_path>: invalid description: <name>\n` diagnostic to stderr.
 pub(crate) fn write_zwc_corrupted_diag<W: OsWorld>(world: &mut W, zwc_path: &[u8], name: &[u8]) {
-    let mut line = Vec::with_capacity(zwc_path.len() + name.len() + 24);
+    let mut line = Vec::with_capacity(zwc_path.len() + name.len() + 30);
+    line.extend_from_slice(b"osh: ");
     line.extend_from_slice(zwc_path);
     line.extend_from_slice(b": invalid description: ");
     line.extend_from_slice(name);

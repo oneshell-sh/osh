@@ -217,7 +217,7 @@ def normalize_err_spec(spec: list[tuple[bool, str]]) -> list[tuple[bool, str]]:
     for is_pat, line in spec:
         if is_pat:
             norm = re.sub(
-                r"^(?:\\\(eval\\\)|\\\(anon\\\)|zsh):(?![0-9]+:)([^:\s]+):(?:(?:\d+|\*|\?):)? ",
+                r"^(?:\\\(eval\\\)|\\\(anon\\\)|zsh):(?!(?:[0-9]+|\*|\?):)([^:\s]+):(?:(?:\d+|\*|\?):)? ",
                 r"<sh>: \1: ",
                 line,
             )
@@ -513,7 +513,34 @@ def run_file_suite(
                 err_ok = True
             elif case.expected_err_spec and "q" not in case.flags:
                 norm_err_spec = normalize_err_spec(case.expected_err_spec)
-                err_ok = matches_expected_spec(o_err_norm, norm_err_spec)
+                if matches_expected_spec(o_err_norm, norm_err_spec):
+                    err_ok = True
+                else:
+                    # When unset `$ZTST_fd` produces identical leading `print -u` lines in both
+                    # shells, strip matching leading lines and verify the remaining lines against
+                    # `norm_err_spec` (e.g. `D03procsubst#20` with PID-suffixed `nosuchcommand$$`).
+                    z_lines = z_err_norm.splitlines(keepends=True)
+                    o_lines = o_err_norm.splitlines(keepends=True)
+                    common = 0
+                    while (
+                        common < len(z_lines)
+                        and common < len(o_lines)
+                        and z_lines[common] == o_lines[common]
+                    ):
+                        common += 1
+                    err_ok = common > 0 and matches_expected_spec(
+                        b"".join(o_lines[common:]), norm_err_spec
+                    )
+            elif (
+                "q" in case.flags
+                and case.expected_err_spec
+                and any("$myfd" in line for _, line in case.expected_err_spec)
+            ):
+                # Upstream `q` tests explicitly interpolate the shell-allocated `{myfd}` (>= 10)
+                # because different shells keep different internal FDs open above 9.
+                z_fd_norm = re.sub(rb"\b[1-9][0-9]+\b", b"<ALLOC_FD>", z_err_norm)
+                o_fd_norm = re.sub(rb"\b[1-9][0-9]+\b", b"<ALLOC_FD>", o_err_norm)
+                err_ok = o_fd_norm == z_fd_norm
             else:
                 err_ok = False
 

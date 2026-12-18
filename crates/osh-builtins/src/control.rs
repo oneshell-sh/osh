@@ -245,7 +245,10 @@ fn run_source<W: OsWorld>(
             Ok(st)
         }
         Err(VmError::SyntaxError(msg)) => {
-            write_stderr(world, "source", &msg);
+            let mut line = Vec::with_capacity(msg.len() + 1);
+            line.extend_from_slice(msg.as_bytes());
+            line.push(b'\n');
+            let _ = write_all_fd(world, Fd::STDERR, &line);
             let st = ExitStatus(126);
             state.last_status = st;
             Ok(st)

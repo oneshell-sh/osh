@@ -17,8 +17,8 @@ use crate::vm::assign::slice::{
     resolve_dense_subscript_plan,
 };
 use crate::vm::assign::special::{
-    alias_table_kind, define_function_from_body, get_alias_entry, maybe_warn_nested_var,
-    maybe_warn_nested_var_kind, set_alias_entry,
+    alias_table_kind, define_function_from_body, get_alias_entry, maybe_warn_nested_var_kind,
+    set_alias_entry,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -181,9 +181,6 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 assign.append,
             )?;
             let container = Value::Scalar(updated);
-            if !env_prefix && scope == AssignScope::Default {
-                maybe_warn_nested_var(ctx.state, ctx.world, var, &container);
-            }
             ctx.state
                 .scopes
                 .set_var(var, container, scope, &ctx.state.policy)
@@ -222,7 +219,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             "{var_name}: attempt to set slice of associative array"
         )));
     }
-    if !env_prefix && scope == AssignScope::Default {
+    if !try_in_place && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "association");
     }
     let mut key_opt = Some(key);
@@ -322,7 +319,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<(), VmError> {
     let key = expand_word_scalar(ctx, unit, index)?;
     let plan = resolve_dense_subscript_plan(ctx, Some(var), &[], key.as_bytes(), append)?;
-    if !env_prefix && scope == AssignScope::Default {
+    if !try_in_place && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "array");
     }
     let base = ctx.state.policy.array_base;

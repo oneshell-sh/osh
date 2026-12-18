@@ -9,7 +9,9 @@ use osh_sys::OsWorld;
 use osh_vm::VmError;
 use rustc_hash::FxHashMap;
 
-use crate::util::{is_valid_ident, write_all_fd, write_stderr};
+use crate::util::{
+    is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr, write_stderr,
+};
 use crate::zmodload::{ZmodloadOpts, is_module_loaded, resolve_module_name};
 use crate::zmodload_catalog::{
     MODULE_CATALOG, POSIX_ERRNOS, catalog_features, is_vm_lazy_param, lookup_module,
@@ -307,7 +309,8 @@ fn list_module_features<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     if !is_module_loaded(state, canon) {
-        write_stderr(
+        write_builtin_stderr(
+            state,
             world,
             "zmodload",
             &format!("no such module {}", String::from_utf8_lossy(raw_mod)),
@@ -410,12 +413,13 @@ fn enable_module_param<W: OsWorld>(
             None
         };
         if let Some(reason) = reason {
-            write_stderr(
+            write_shell_stderr(
+                state,
                 world,
-                "zmodload",
                 &format!("Can't add module parameter `{name_s}': {reason}"),
             );
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 &mod_s,
                 &format!("error when adding parameter `{name_s}'"),

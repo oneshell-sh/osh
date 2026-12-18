@@ -113,6 +113,10 @@ pub struct ShellState {
     pub call_trace: Vec<(SmallBytes, u32)>,
     /// Currently active sticky emulation profile (`emulate <mode> -c` or sticky function call).
     pub active_sticky: Option<Box<StickyEmulation>>,
+    /// Active control-structure stack (`if`, `then`, `while`, `for`, `case`, ...) for `%_` prompt escape.
+    pub prompt_cmdstack: Vec<&'static str>,
+    /// Suppresses tracing the next simple command (used for internal hook calls like `zsh_directory_name`).
+    pub suppress_next_xtrace: bool,
 }
 
 impl Default for ShellState {
@@ -190,6 +194,8 @@ impl ShellState {
             zpty_table: BTreeMap::new(),
             call_trace: Vec::new(),
             active_sticky: None,
+            prompt_cmdstack: Vec::new(),
+            suppress_next_xtrace: false,
         }
     }
 

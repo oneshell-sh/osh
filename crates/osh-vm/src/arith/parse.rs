@@ -7,7 +7,8 @@ use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
 use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::{ArithVal, eval_arith, eval_math_func};
+use crate::arith::mathfunc::eval_math_func_with_raw;
+use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
 use crate::expand::param::eval_lazy_exists;
 use crate::expand::subscript::{expand_assoc_key_word, strip_exact_subscript_flag_bytes};
@@ -57,7 +58,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 evaluated_args.push(coerce_scalar_to_arith(ctx, trimmed_arg, depth + 1)?);
             }
         }
-        return eval_math_func(fn_name, &evaluated_args);
+        return eval_math_func_with_raw(fn_name, &evaluated_args, Some(arg_slice));
     }
     if depth < MAX_ARITH_DEREF_DEPTH && is_valid_ident(trimmed) {
         if let Some(sym) = ctx.state.interner.lookup(trimmed) {

@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::word::{WordCtx, parse_word_expr};
+pub(crate) use assign::token_display_near;
 use assign::{
     decl_builtin_base_scope, is_decl_flag_arg, is_standalone_bang_end, is_stray_closing_resword,
     update_decl_scope,
@@ -460,6 +461,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         let mut decl_is_readonly = false;
         let mut decl_needs_predeclare = false;
         let mut any_arg_from_alias = false;
+        let mut alias_func_name: Option<SmallBytes> = None;
         let mut decl_flags_done = false;
         let mut decl_has_non_flag_args = false;
         let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
@@ -481,6 +483,9 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                     let tok = self.next_tok(cmd_pos)?;
                     if tok.from_alias {
                         any_arg_from_alias = true;
+                        if let Some(name) = self.lexer.last_alias_name() {
+                            alias_func_name = Some(SmallBytes::from_slice(name));
+                        }
                     }
                     next_alias_cmd_pos = tok.alias_allows_next;
                     let TokenKind::Word(raw) = tok.kind else {
@@ -591,9 +596,15 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         && !lp.from_alias
                         && !self.lexer.view().options.alias_func_def
                     {
+                        let alias_label = alias_func_name
+                            .as_ref()
+                            .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
+                            .unwrap_or_default();
                         return Err(Diagnostic::new(
                             start_span,
-                            "defining function based on alias",
+                            format!(
+                                "defining function based on alias `{alias_label}'\nosh: parse error near `()'"
+                            ),
                         ));
                     }
                     self.skip_newlines()?;
@@ -655,7 +666,13 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
 
         if assigns.is_empty() && args.is_empty() && redirs.is_empty() {
             let bad = self.next_tok(false)?;
-            return Err(Diagnostic::new(bad.span, "expected command"));
+            if bad.kind == TokenKind::Eof {
+                return Err(Diagnostic::new(bad.span, "expected command"));
+            }
+            return Err(Diagnostic::new(
+                bad.span,
+                format!("parse error near `{}'", assign::token_display_near(&bad)),
+            ));
         }
 
         if !args.is_empty() {

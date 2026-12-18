@@ -133,7 +133,21 @@ fn expand_prompt_into(
             b'?' => out.extend_from_slice(state.last_status.code().to_string().as_bytes()),
             b'#' => out.push(if world.euid() == 0 { b'#' } else { b'%' }),
             b'h' | b'!' => out.extend_from_slice(state.history.len().to_string().as_bytes()),
-            b'_' => {}
+            b'_' => {
+                let slice = match num {
+                    Some(n) if n > 0 => {
+                        let keep = (n as usize).min(state.prompt_cmdstack.len());
+                        &state.prompt_cmdstack[state.prompt_cmdstack.len() - keep..]
+                    }
+                    _ => state.prompt_cmdstack.as_slice(),
+                };
+                for (idx, word) in slice.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(word.as_bytes());
+                }
+            }
             b'L' => out.extend_from_slice(resolve_shlvl(state).to_string().as_bytes()),
             b'B' => emit_sgr(term_supports_sgr(state), b"\x1b[1m", out),
             b'b' => emit_sgr(term_supports_sgr(state), b"\x1b[0m", out),
@@ -449,7 +463,7 @@ fn eval_ternary_cond(
         b'g' => u32::try_from(n).is_ok_and(|target| world.egid() == target),
         b'j' => usize::try_from(n).is_ok_and(|min| state.jobs.len() >= min),
         b'L' => resolve_shlvl(state) >= n,
-        b'e' | b'_' => {
+        b'e' => {
             let depth = state
                 .scopes
                 .frames
@@ -458,6 +472,7 @@ fn eval_ternary_cond(
                 .count();
             usize::try_from(n).is_ok_and(|min| depth >= min)
         }
+        b'_' => usize::try_from(n).is_ok_and(|min| state.prompt_cmdstack.len() >= min),
         b'/' | b'd' => {
             let cwd = resolve_cwd(state, world);
             let comps = cwd

@@ -404,6 +404,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         &param.zsh_flags,
         param.split_override,
         target_sym,
+        &param.target,
         param.subscript.as_ref(),
         in_double_quotes,
         &mut consumed,
@@ -452,16 +453,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamOp::None | ParamOp::Trim { .. } | ParamOp::Replace { .. }
         )
     {
-        let label = match (target_sym, &param.target) {
-            (Some(sym), _) => ctx
-                .state
-                .interner
-                .try_resolve(sym)
-                .map(|b| String::from_utf8_lossy(b).into_owned()),
-            (None, osh_hir::ParamTarget::Positional(n)) => Some(n.to_string()),
-            _ => None,
-        };
-        let msg = match label {
+        let msg = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
             Some(name) => format!("{name}: parameter not set"),
             None => "parameter not set".to_owned(),
         };
@@ -483,6 +475,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     zsh_flags: &[ZshParamFlag],
     split_override: Option<bool>,
     target_sym: Option<Symbol>,
+    target: &osh_hir::ParamTarget,
     subscript: Option<&Subscript>,
     in_double_quotes: bool,
     consumed: &mut ConsumedZshFlags,
@@ -580,17 +573,27 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Some(w) => expand_word_scalar(ctx, unit, *w)?,
                     None => SmallBytes::from("parameter null or not set"),
                 };
-                Err(VmError::Runtime(
-                    String::from_utf8_lossy(message.as_bytes()).into_owned(),
-                ))
+                let text = String::from_utf8_lossy(message.as_bytes());
+                let full = match ops::resolve_param_label(ctx.state, target_sym, target) {
+                    Some(name) => format!("{name}: {text}"),
+                    None => text.into_owned(),
+                };
+                Err(VmError::Runtime(full))
             } else {
                 Ok(val)
             }
         }
         ParamOp::Alternate { colon_null, word } => {
-            if let Some(set_res) =
-                ops::try_apply_array_set_op(ctx, unit, &val, *word, zsh_flags, in_double_quotes)?
-            {
+            let lhs_label = ops::resolve_param_label(ctx.state, target_sym, target);
+            if let Some(set_res) = ops::try_apply_array_set_op(
+                ctx,
+                unit,
+                &val,
+                *word,
+                zsh_flags,
+                in_double_quotes,
+                lhs_label.as_deref(),
+            )? {
                 return Ok(set_res);
             }
             if ops::is_missing(&val, *colon_null) {

@@ -8,7 +8,10 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{eval_shift_count, is_valid_ident, write_all_fd, write_stderr};
+use crate::util::{
+    eval_shift_count, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
+    write_stderr,
+};
 use crate::vars::print_vars_matching;
 
 /// `unset [-fvm] [name ...]`
@@ -122,7 +125,7 @@ fn run_unset<W: OsWorld>(
             }
             for sym in matching {
                 if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
-                    write_stderr(world, "unset", &err.format_with_interner(&state.interner));
+                    report_unset_err(state, world, "unset", &err);
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -149,7 +152,7 @@ fn run_unset<W: OsWorld>(
                     .scopes
                     .set_var(sym, val, AssignScope::Default, &policy)
                 {
-                    write_stderr(world, "unset", &err.format_with_interner(&state.interner));
+                    report_unset_err(state, world, "unset", &err);
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -158,7 +161,7 @@ fn run_unset<W: OsWorld>(
 
         if let Some(sym) = state.interner.lookup(raw) {
             if let Err(err) = state.scopes.unset_var(sym, state.policy.scope_mode) {
-                write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+                report_unset_err(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
             if let Some((peer_name, _)) = super::tied::special_tied_peer(raw)
@@ -313,7 +316,8 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 Some(name_b) => {
                     if let Err(err) = state.set_zsh_option(&String::from_utf8_lossy(name_b), enable)
                     {
-                        write_stderr(world, "set", &err.to_string());
+                        let msg = format_opt_err(err);
+                        write_builtin_stderr(state, world, "set", &msg);
                         return Ok(ExitStatus::FAILURE);
                     }
                 }
@@ -480,7 +484,7 @@ fn run_setopt<W: OsWorld>(
                 if let Some(opt_arg) = args.get(idx) {
                     let name = String::from_utf8_lossy(opt_arg.as_bytes());
                     if let Err(err) = set_option_checked(state, &name, effective) {
-                        write_stderr(world, cmd_name, &err);
+                        write_builtin_stderr(state, world, cmd_name, &err);
                         status = ExitStatus::FAILURE;
                     }
                     idx += 1;
@@ -514,13 +518,34 @@ fn run_setopt<W: OsWorld>(
         } else {
             let name = String::from_utf8_lossy(b);
             if let Err(err) = set_option_checked(state, &name, enable) {
-                write_stderr(world, cmd_name, &err);
+                write_builtin_stderr(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
             }
         }
         idx += 1;
     }
     Ok(status)
+}
+
+fn report_unset_err<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    cmd_name: &str,
+    err: &osh_state::StateError,
+) {
+    let msg = err.format_with_interner(&state.interner);
+    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
+        write_shell_stderr(state, world, &msg);
+    } else {
+        write_builtin_stderr(state, world, cmd_name, &msg);
+    }
+}
+
+fn format_opt_err(err: osh_state::StateError) -> String {
+    match err {
+        osh_state::StateError::UnknownOption { name } => format!("no such option: {name}"),
+        other => other.to_string(),
+    }
 }
 
 fn set_option_checked(state: &mut ShellState, name: &str, enable: bool) -> Result<(), String> {
@@ -537,9 +562,7 @@ fn set_option_checked(state: &mut ShellState, name: &str, enable: bool) -> Resul
     if base == "restricted" && !target_on && state.hot_opt(osh_state::HotOptions::RESTRICTED) {
         return Err("can't change option: restricted".to_owned());
     }
-    state
-        .set_zsh_option(name, enable)
-        .map_err(|e| e.to_string())
+    state.set_zsh_option(name, enable).map_err(format_opt_err)
 }
 
 /// Formats a `set -o` option line matching Zsh's `options.c` convention: options whose default

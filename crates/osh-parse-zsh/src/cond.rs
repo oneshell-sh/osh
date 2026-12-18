@@ -1,4 +1,3 @@
-use osh_core::Span;
 use osh_frontend::Diagnostic;
 use osh_hir::{CondExpr, CondId};
 
@@ -13,12 +12,10 @@ use crate::word::{WordCtx, parse_word_expr, parse_word_no_glob};
 pub(crate) fn parse_cond_expr(
     lexer: &mut Lexer<'_, '_, '_>,
     ctx: &mut WordCtx<'_, '_>,
-    start_span: Span,
 ) -> Result<CondId, Diagnostic> {
     let mut p = CondParser {
         lexer,
         peeked: None,
-        start_span,
     };
     let expr = p.parse_or(ctx)?;
     let end = p.next_tok(false)?;
@@ -34,7 +31,6 @@ pub(crate) fn parse_cond_expr(
 struct CondParser<'src, 'view, 'c, 'l> {
     lexer: &'l mut Lexer<'src, 'view, 'c>,
     peeked: Option<Token>,
-    start_span: Span,
 }
 
 impl CondParser<'_, '_, '_, '_> {
@@ -225,7 +221,7 @@ impl CondParser<'_, '_, '_, '_> {
                 Ok(ctx.unit.alloc_cond(CondExpr::WordNonEmpty(lhs), tok.span))
             }
             TokenKind::Eof => Err(Diagnostic::new(
-                self.start_span,
+                tok.span,
                 "unterminated '[[' conditional expression",
             )),
             _ => Err(Diagnostic::new(

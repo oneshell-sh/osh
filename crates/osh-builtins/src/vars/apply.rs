@@ -12,7 +12,10 @@ use super::format::{
     encode_int_base, format_var_assign_only,
 };
 use super::tied::{ensure_special_tied_initialized, special_tied_peer};
-use crate::util::{eval_arith_int_arg, is_valid_ident, parse_int_arg, write_all_fd, write_stderr};
+use crate::util::{
+    eval_arith_int_arg, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
+    write_shell_stderr,
+};
 
 #[derive(Default)]
 pub(super) struct TypesetOpts {
@@ -90,10 +93,24 @@ fn find_slot_location(state: &ShellState, sym: Symbol, local_only: bool) -> Opti
     }
 }
 
-fn format_vm_err(err: &VmError, state: &ShellState) -> String {
+fn report_var_state_err<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    cmd_name: &str,
+    err: &osh_state::StateError,
+) {
+    let msg = err.format_with_interner(&state.interner);
+    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
+        write_shell_stderr(state, world, &msg);
+    } else {
+        write_builtin_stderr(state, world, cmd_name, &msg);
+    }
+}
+
+fn report_var_vm_err<W: OsWorld>(state: &ShellState, world: &mut W, cmd_name: &str, err: &VmError) {
     match err {
-        VmError::State(se) => se.format_with_interner(&state.interner),
-        other => other.to_string(),
+        VmError::State(se) => report_var_state_err(state, world, cmd_name, se),
+        other => write_builtin_stderr(state, world, cmd_name, &other.to_string()),
     }
 }
 
@@ -120,7 +137,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
 
     let Some((fi, si)) = existing_loc else {
         if make_local {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -152,7 +170,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             .scopes
             .set_var(sym, new_val, AssignScope::Global, &policy)
         {
-            write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+            report_var_state_err(state, world, cmd_name, &err);
             return Ok(false);
         }
         return Ok(true);
@@ -173,9 +191,9 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         _ => return Ok(true),
     };
     if is_readonly {
-        write_stderr(
+        write_shell_stderr(
+            state,
             world,
-            cmd_name,
             &format!("read-only variable: {}", String::from_utf8_lossy(base)),
         );
         return Ok(false);
@@ -367,7 +385,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                     opts.justify_width,
                     true,
                 ) {
-                    write_stderr(world, cmd_name, &format_vm_err(&err, state));
+                    report_var_vm_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                 }
             } else {
@@ -386,7 +404,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
                     existing_val
                 };
                 if let Err(err) = state.scopes.declare_local(sym, val_to_set, new_flags) {
-                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+                    report_var_state_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -398,7 +416,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
             opts.justify_width,
             false,
         ) {
-            write_stderr(world, cmd_name, &format_vm_err(&err, state));
+            report_var_vm_err(state, world, cmd_name, &err);
             status = ExitStatus::FAILURE;
         }
     }
@@ -440,10 +458,16 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             continue;
         }
         if !is_valid_ident(name_b) {
-            write_stderr(
+            let reason = if name_b.first().is_some_and(u8::is_ascii_digit) {
+                "not an identifier"
+            } else {
+                "not valid in this context"
+            };
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
-                &format!("not valid identifier: {}", String::from_utf8_lossy(name_b)),
+                &format!("{reason}: {}", String::from_utf8_lossy(name_b)),
             );
             status = ExitStatus::FAILURE;
             continue;
@@ -510,7 +534,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 || (opts.array && !existing_is_arr)
                 || (opts.assoc && !existing_is_assoc))
         {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 cmd_name,
                 &format!(
@@ -605,13 +630,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     opts.justify_width,
                     true,
                 ) {
-                    write_stderr(world, cmd_name, &format_vm_err(&err, state));
+                    report_var_vm_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                     continue;
                 }
             } else {
                 if let Err(err) = state.scopes.declare_local(sym, val_to_set, effective_add) {
-                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+                    report_var_state_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                     continue;
                 }
@@ -635,7 +660,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     AssignScope::Default
                 };
                 if let Err(err) = state.scopes.set_var(sym, val, scope, &policy) {
-                    write_stderr(world, cmd_name, &err.format_with_interner(&state.interner));
+                    report_var_state_err(state, world, cmd_name, &err);
                     status = ExitStatus::FAILURE;
                     continue;
                 }
@@ -679,7 +704,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     false,
                 )
             {
-                write_stderr(world, cmd_name, &format_vm_err(&err, state));
+                report_var_vm_err(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
                 continue;
             }

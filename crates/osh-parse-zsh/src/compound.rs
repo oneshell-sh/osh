@@ -143,7 +143,7 @@ impl ZshParser<'_, '_, '_, '_> {
                 interner: self.interner,
                 unit: self.unit,
             };
-            parse_cond_expr(&mut self.lexer, &mut ctx, open.span)?
+            parse_cond_expr(&mut self.lexer, &mut ctx)?
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self
@@ -153,6 +153,9 @@ impl ZshParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_if(&mut self) -> Result<StmtId, Diagnostic> {
         let if_tok = self.next_tok(true)?;
+        if self.peek(true)?.kind == TokenKind::Eof {
+            return Err(Diagnostic::new(if_tok.span, "parse error near `if'"));
+        }
         let mut branches: SmallVec<[(StmtId, StmtId); 2]> = SmallVec::new();
         let mut else_body = None;
 
@@ -617,10 +620,15 @@ impl ZshParser<'_, '_, '_, '_> {
             self.parse_and_or()?
         } else {
             let tok = self.next_tok(true)?;
-            return Err(Diagnostic::new(
-                tok.span,
-                "expected 'do' starting 'repeat' loop body",
-            ));
+            let msg = if tok.kind == TokenKind::Eof {
+                "expected 'do' starting 'repeat' loop body".to_owned()
+            } else {
+                format!(
+                    "parse error near `{}'",
+                    crate::parser::token_display_near(&tok)
+                )
+            };
+            return Err(Diagnostic::new(tok.span, msg));
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self.unit.alloc_stmt(
@@ -671,10 +679,15 @@ impl ZshParser<'_, '_, '_, '_> {
             self.parse_and_or()
         } else {
             let tok = self.next_tok(true)?;
-            Err(Diagnostic::new(
-                tok.span,
-                "expected 'do' starting loop body",
-            ))
+            let msg = if tok.kind == TokenKind::Eof {
+                "expected 'do' starting loop body".to_owned()
+            } else {
+                format!(
+                    "parse error near `{}'",
+                    crate::parser::token_display_near(&tok)
+                )
+            };
+            Err(Diagnostic::new(tok.span, msg))
         }
     }
 

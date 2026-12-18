@@ -75,9 +75,10 @@ pub(super) fn parse_spec(
     cursor: &mut ArgCursor<'_>,
     state: &ShellState,
 ) -> Result<(FmtSpec, usize), SpecErr> {
+    let spec_start = i.saturating_sub(1);
     let mut spec = FmtSpec::default();
     if i >= fmt.len() || fmt[i] == 0 {
-        return Err(SpecErr::InvalidDirective(b"%".to_vec()));
+        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
     }
 
     // Optional positional argument index `N$` before flags (may also appear mixed with flags).
@@ -158,12 +159,12 @@ pub(super) fn parse_spec(
         }
     }
 
-    while i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'z' | b'j' | b't') {
+    if i < fmt.len() && matches!(fmt[i], b'l' | b'h' | b'L') {
         i += 1;
     }
 
     if i >= fmt.len() || fmt[i] == 0 {
-        return Err(SpecErr::InvalidDirective(b"%".to_vec()));
+        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
     }
     let conv = fmt[i];
     i += 1;
@@ -186,7 +187,7 @@ pub(super) fn parse_spec(
             | b'G'
             | b'n'
     ) {
-        return Err(SpecErr::InvalidDirective(vec![b'%', conv]));
+        return Err(SpecErr::InvalidDirective(fmt[spec_start..i].to_vec()));
     }
     spec.conv = conv;
     Ok((spec, i))
@@ -202,6 +203,55 @@ fn try_parse_dollar_pos(fmt: &[u8], start: usize) -> Option<(usize, usize)> {
         return Some((pos, j + 1));
     }
     None
+}
+
+/// Formats a Zsh-compatible `bad math expression: ...` diagnostic for an invalid `printf` numeric argument.
+pub(super) fn format_printf_math_err(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "bad math expression: operand expected at end of string".to_owned();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let num_start = i;
+    if bytes
+        .get(i..i + 2)
+        .is_some_and(|p| p == b"0x" || p == b"0X")
+    {
+        i += 2;
+        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    if i > num_start && i < bytes.len() {
+        let rest = trimmed[i..].trim_start();
+        if !rest.is_empty() {
+            return format!("bad math expression: operator expected at `{rest}'");
+        }
+    }
+    if let Some(&last) = bytes.last()
+        && matches!(
+            last,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'?' | b':' | b','
+        )
+    {
+        return "bad math expression: operand expected at end of string".to_owned();
+    }
+    format!("bad math expression: {trimmed}")
 }
 
 /// Evaluates a Zsh `printf` integer argument (char quote `'A`, int, float, or variable name).

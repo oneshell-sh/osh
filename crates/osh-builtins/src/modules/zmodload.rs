@@ -9,7 +9,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{write_all_fd, write_stderr};
+use crate::util::{write_all_fd, write_builtin_stderr};
 use crate::zmodload_catalog::{
     canonicalize_module_name, catalog_features, feature_kind_error_label, lookup_module,
 };
@@ -179,10 +179,11 @@ fn handle_aliases<W: OsWorld>(
         {
             format_alias_line(opts.list_commands, b, t, &mut out);
         } else {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zmodload",
-                &format!("no such alias: {}", String::from_utf8_lossy(b)),
+                &format!("no such module alias: {}", String::from_utf8_lossy(b)),
             );
             status = ExitStatus::FAILURE;
         }
@@ -220,10 +221,14 @@ fn handle_remove_aliases<W: OsWorld>(
             .remove_alias(arg.as_bytes())
             .is_none()
         {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "zmodload",
-                &format!("no such alias: {}", String::from_utf8_lossy(arg.as_bytes())),
+                &format!(
+                    "no such module alias: {}",
+                    String::from_utf8_lossy(arg.as_bytes())
+                ),
             );
             status = ExitStatus::FAILURE;
         }
@@ -303,7 +308,8 @@ fn handle_legacy_autoloads<W: OsWorld>(
                         ))
                         .is_some());
             if !removed && !opts.ignore_errors {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zmodload",
                     &format!(
@@ -384,7 +390,8 @@ fn handle_unload<W: OsWorld>(
         if canon.as_bytes() == b"zsh/main" {
             if !state.modules.features.is_main_loaded() {
                 if !opts.ignore_errors {
-                    write_stderr(
+                    write_builtin_stderr(
+                        state,
                         world,
                         "zmodload",
                         &format!("no such module {}", String::from_utf8_lossy(m.as_bytes())),
@@ -409,7 +416,8 @@ fn handle_unload<W: OsWorld>(
                 continue;
             }
             if !opts.ignore_errors {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zmodload",
                     &format!("no such module {}", String::from_utf8_lossy(m.as_bytes())),
@@ -473,7 +481,8 @@ fn handle_load<W: OsWorld>(
         }
         let Some(entry) = lookup_module(canon.as_bytes()) else {
             if !opts.silent {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "zmodload",
                     &format!("no such module: {}", String::from_utf8_lossy(m.as_bytes())),

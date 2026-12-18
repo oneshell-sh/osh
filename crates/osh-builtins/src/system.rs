@@ -20,7 +20,9 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_stderr};
+use crate::util::{
+    get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr, write_stderr, zsh_errno_msg,
+};
 
 #[derive(Copy, Clone, Default)]
 struct CdOpts {
@@ -167,10 +169,15 @@ fn change_directory<W: OsWorld>(
             cdable_ok = true;
         }
         if !cdable_ok {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "cd",
-                &format!("{}: {err}", String::from_utf8_lossy(target.as_bytes())),
+                &format!(
+                    "{}: {}",
+                    zsh_errno_msg(err.errno()),
+                    String::from_utf8_lossy(target.as_bytes())
+                ),
             );
             return Ok(ExitStatus::FAILURE);
         }

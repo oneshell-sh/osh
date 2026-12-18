@@ -164,11 +164,7 @@ impl<'a> FlagParser<'a> {
         flag: u8,
     ) -> Result<&'a [u8], ExitStatus> {
         self.take_arg().ok_or_else(|| {
-            write_stderr(
-                world,
-                cmd,
-                &format!("option requires an argument: -{}", flag as char),
-            );
+            write_stderr(world, cmd, &format!("argument expected: -{}", flag as char));
             ExitStatus::FAILURE
         })
     }
@@ -219,11 +215,27 @@ impl<'a> FlagParser<'a> {
         flag: u8,
     ) -> Result<Fd, ExitStatus> {
         let raw = self.take_arg_or_err(world, cmd, flag)?;
-        parse_int_arg(raw)
-            .and_then(|n| i32::try_from(n).ok())
-            .and_then(|n| Fd::new(n).ok())
+        let Some(n) = parse_int_arg(raw) else {
+            write_stderr(
+                world,
+                cmd,
+                &format!(
+                    "number expected after -{}: {}",
+                    flag as char,
+                    String::from_utf8_lossy(raw)
+                ),
+            );
+            return Err(ExitStatus::FAILURE);
+        };
+        i32::try_from(n)
+            .ok()
+            .and_then(|fd| Fd::new(fd).ok())
             .ok_or_else(|| {
-                write_stderr(world, cmd, "bad file descriptor");
+                write_stderr(
+                    world,
+                    cmd,
+                    &format!("bad file number: {}", String::from_utf8_lossy(raw)),
+                );
                 ExitStatus::FAILURE
             })
     }

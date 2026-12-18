@@ -269,6 +269,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             AutoloadOutcome::NotFound => {
                 if !spec.silent {
                     let _ = write_stderr_msg(
+                        ctx.state,
                         ctx.world,
                         cmd_name.as_bytes(),
                         "function definition file not found",
@@ -282,7 +283,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 2c. Emit Zsh XTRACE line BEFORE applying simple-command redirections (Zsh semantics:
     // `print foo 2>file` traces to enclosing stderr, whereas `{ print foo } 2>file` traces to file).
-    crate::vm::xtrace::emit_xtrace_argv(ctx.state, ctx.world, &argv);
+    if !std::mem::take(&mut ctx.state.suppress_next_xtrace) {
+        crate::vm::xtrace::emit_xtrace_argv(ctx.state, ctx.world, &argv);
+    }
 
     // 3. Apply redirections before dispatch; restore on any failure.
     ctx.vm.pipe_multio_in = stage_pipe_in;
@@ -542,7 +545,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     let cmd = argv[0].as_bytes();
     let has_slash = cmd.contains(&b'/');
     if has_slash && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        let _ = write_stderr_msg(ctx.world, cmd, "restricted");
+        let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "restricted");
         return Ok(ExitStatus::FAILURE);
     }
     let program = if has_slash {
@@ -557,7 +560,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(found) = resolve_command_path(ctx, cmd) {
                 found
             } else {
-                let _ = write_stderr_msg(ctx.world, cmd, "no such file or directory");
+                let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "no such file or directory");
                 return Ok(ExitStatus::NOT_FOUND);
             }
         } else if ctx.world.spawn_validates_program() {
@@ -572,7 +575,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Err(_) => Some(("no such file or directory", ExitStatus::NOT_FOUND)),
             };
             if let Some((msg, st)) = err_pair {
-                let _ = write_stderr_msg(ctx.world, cmd, msg);
+                let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
                 return Ok(st);
             }
             nfb
@@ -592,7 +595,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             let dialect = ctx.state.policy.dialect;
             return ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &invoke);
         }
-        let _ = write_stderr_msg(ctx.world, cmd, "command not found");
+        let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "command not found");
         return Ok(ExitStatus::NOT_FOUND);
     };
 
@@ -634,7 +637,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 "command not found"
             };
-            let _ = write_stderr_msg(ctx.world, cmd, msg);
+            let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
             Ok(ExitStatus::NOT_FOUND)
         }
         Err(err) if err.to_io_error().kind() == io::ErrorKind::PermissionDenied => {
@@ -644,7 +647,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 "permission denied"
             };
-            let _ = write_stderr_msg(ctx.world, cmd, msg);
+            let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
             Ok(ExitStatus::NOT_EXECUTABLE)
         }
         Err(err) => Err(VmError::Sys(err)),
@@ -696,15 +699,13 @@ fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
 }
 
 fn write_stderr_msg<W: OsWorld>(
+    state: &osh_state::ShellState,
     world: &mut W,
     cmd: &[u8],
     msg: &str,
 ) -> Result<(), osh_sys::SysError> {
-    write_all_fd(
-        world,
-        Fd::STDERR,
-        &[b"osh: ", cmd, b": ", msg.as_bytes(), b"\n"].concat(),
-    )
+    let buf = crate::vm::xtrace::format_exec_stderr_msg(state, cmd, msg);
+    write_all_fd(world, Fd::STDERR, &buf)
 }
 
 fn write_redir_error<W: OsWorld>(world: &mut W, err: &VmError) -> Result<(), osh_sys::SysError> {

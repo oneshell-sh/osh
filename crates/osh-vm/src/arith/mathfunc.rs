@@ -5,6 +5,26 @@ use osh_core::SmallBytes;
 use crate::arith::ArithVal;
 use crate::error::VmError;
 
+/// Formats Zsh's `wrong number of arguments: <name>(<args>)` diagnostic.
+pub(crate) fn format_wrong_arity(
+    name: &[u8],
+    args: &[ArithVal],
+    raw_args: Option<&[u8]>,
+) -> String {
+    let args_text = match raw_args {
+        Some(raw) => String::from_utf8_lossy(raw).into_owned(),
+        None => args
+            .iter()
+            .map(|a| String::from_utf8_lossy(a.to_small_bytes().as_bytes()).into_owned())
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    format!(
+        "wrong number of arguments: {}({args_text})",
+        String::from_utf8_lossy(name),
+    )
+}
+
 /// Evaluates a standard Zsh `zsh/mathfunc` function in pure safe Rust.
 ///
 /// # Errors
@@ -12,12 +32,19 @@ use crate::error::VmError;
 /// Returns [`VmError::Runtime`] if the function name is unknown, argument count mismatches,
 /// or a domain error occurs.
 pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmError> {
+    eval_math_func_with_raw(name, args, None)
+}
+
+/// Evaluates a standard Zsh `zsh/mathfunc` function, preserving original call-argument text
+/// for Zsh's `wrong number of arguments: name(args)` diagnostic.
+pub(crate) fn eval_math_func_with_raw(
+    name: &[u8],
+    args: &[ArithVal],
+    raw_args: Option<&[u8]>,
+) -> Result<ArithVal, VmError> {
     let expect_arity = |expected: usize| -> Result<(), VmError> {
         if args.len() != expected {
-            return Err(VmError::Runtime(format!(
-                "wrong number of arguments: {}",
-                String::from_utf8_lossy(name),
-            )));
+            return Err(VmError::Runtime(format_wrong_arity(name, args, raw_args)));
         }
         Ok(())
     };
@@ -90,9 +117,7 @@ pub fn eval_math_func(name: &[u8], args: &[ArithVal]) -> Result<ArithVal, VmErro
             2 => Ok(ArithVal::Float(
                 args[0].to_float().atan2(args[1].to_float()),
             )),
-            _ => Err(VmError::Runtime(
-                "wrong number of arguments: atan".to_owned(),
-            )),
+            _ => Err(VmError::Runtime(format_wrong_arity(name, args, raw_args))),
         },
         b"atan2" => {
             expect_arity(2)?;

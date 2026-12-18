@@ -381,14 +381,12 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.world.isatty(fd)
         }
         other => {
-            if let Some(cname) = other.strip_prefix(b"-")
-                && crate::vm::mod_autoload::try_autoload_module_feature(
+            if let Some(cname) = other.strip_prefix(b"-") {
+                let _ = crate::vm::mod_autoload::try_autoload_module_feature(
                     ctx,
                     osh_state::zsh_ext::ModuleFeatureKind::Condition,
                     cname,
-                )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
-            {
-                return Err(VmError::Exit(osh_core::ExitStatus(2)));
+                )?;
             }
             let msg = format!(
                 "osh: unknown condition: {}\n",
@@ -578,14 +576,12 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             res
         }
         other => {
-            if let Some(cname) = other.strip_prefix(b"-")
-                && crate::vm::mod_autoload::try_autoload_module_feature(
+            if let Some(cname) = other.strip_prefix(b"-") {
+                let _ = crate::vm::mod_autoload::try_autoload_module_feature(
                     ctx,
                     osh_state::zsh_ext::ModuleFeatureKind::InfixCond,
                     cname,
-                )? == crate::vm::mod_autoload::ModAutoloadOutcome::Failed
-            {
-                return Err(VmError::Exit(osh_core::ExitStatus(2)));
+                )?;
             }
             let msg = format!(
                 "osh: unknown condition: {}\n",

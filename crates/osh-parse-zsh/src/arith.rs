@@ -6,9 +6,10 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordE
 use smallvec::SmallVec;
 
 use crate::arith::helpers::{
-    ArithFormatSpec, decode_hash_hash_expr, has_c_prec_sensitive_ops,
+    ArithFormatSpec, decode_hash_hash_expr, encode_leading_zero_int, has_c_prec_sensitive_ops,
     has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
-    peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, strip_underscores_bytes,
+    peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
+    unexpected_primary_diagnostic,
 };
 use crate::param::{find_matching_bracket, parse_braced_param};
 use crate::word::{WordCtx, parse_word_expr};
@@ -96,13 +97,7 @@ fn parse_arith_expr_with_prec(
     }
     p.skip_ws();
     if p.pos < p.input.len() {
-        return Err(Diagnostic::new(
-            span,
-            format!(
-                "unexpected trailing token in arithmetic expression near '{}'",
-                String::from_utf8_lossy(&p.input[p.pos..p.input.len().min(p.pos + 16)])
-            ),
-        ));
+        return Err(trailing_arith_diagnostic(span, &p.input[p.pos..]));
     }
     Ok(wrap_format(ctx, fmt, expr, span))
 }
@@ -241,10 +236,7 @@ impl<'a> ArithParser<'a> {
                     .unit
                     .alloc_arith(ArithExpr::Comma { lhs, rhs: value }, self.span));
             }
-            return Err(Diagnostic::new(
-                self.span,
-                "arithmetic assignment or increment requires a variable lvalue",
-            ));
+            return Err(Diagnostic::new(self.span, "lvalue required"));
         }
         Ok(lhs)
     }
@@ -286,10 +278,7 @@ impl<'a> ArithParser<'a> {
             let then_expr = self.parse_comma(ctx)?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(Diagnostic::new(
-                    self.span,
-                    "expected ':' in ternary arithmetic expression",
-                ));
+                return Err(Diagnostic::new(self.span, "':' expected"));
             }
             self.pos += 1;
             let else_expr = self.parse_ternary(ctx)?;
@@ -433,7 +422,7 @@ impl<'a> ArithParser<'a> {
         let Some(b) = self.peek() else {
             return Err(Diagnostic::new(
                 self.span,
-                "unexpected end of arithmetic expression",
+                "operand expected at end of string",
             ));
         };
         if b == b'(' {
@@ -599,12 +588,9 @@ impl<'a> ArithParser<'a> {
             let word_id = ctx.unit.alloc_word(word, self.span);
             return Ok(ctx.unit.alloc_arith(ArithExpr::Word(word_id), self.span));
         }
-        Err(Diagnostic::new(
+        Err(unexpected_primary_diagnostic(
             self.span,
-            format!(
-                "unexpected character '{}' in arithmetic expression",
-                b as char
-            ),
+            &self.input[self.pos..],
         ))
     }
 
@@ -620,12 +606,13 @@ impl<'a> ArithParser<'a> {
             {
                 self.pos += 1;
             }
-            if self.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
-                return Err(Diagnostic::new(self.span, "invalid binary integer literal"));
-            }
             let cleaned = strip_underscores(&self.input[digits_start..self.pos]);
-            let val = i64::from_str_radix(&cleaned, 2)
-                .map_err(|_| Diagnostic::new(self.span, "invalid binary integer literal"))?;
+            let val = if cleaned.is_empty() {
+                0
+            } else {
+                i64::from_str_radix(&cleaned, 2)
+                    .map_err(|_| Diagnostic::new(self.span, "invalid binary integer literal"))?
+            };
             return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
         }
         if self.starts_with(b"0x") || self.starts_with(b"0X") {
@@ -639,8 +626,12 @@ impl<'a> ArithParser<'a> {
                 self.pos += 1;
             }
             let cleaned = strip_underscores(&self.input[digits_start..self.pos]);
-            let val = i64::from_str_radix(&cleaned, 16)
-                .map_err(|_| Diagnostic::new(self.span, "invalid hex integer literal"))?;
+            let val = if cleaned.is_empty() {
+                0
+            } else {
+                i64::from_str_radix(&cleaned, 16)
+                    .map_err(|_| Diagnostic::new(self.span, "invalid hex integer literal"))?
+            };
             return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
         }
         while self
@@ -658,7 +649,7 @@ impl<'a> ArithParser<'a> {
             if !(2..=36).contains(&base) {
                 return Err(Diagnostic::new(
                     self.span,
-                    "arithmetic radix base must be in 2..=36",
+                    format!("invalid base (must be 2 to 36 inclusive): {base}"),
                 ));
             }
             self.pos += 1;
@@ -672,13 +663,17 @@ impl<'a> ArithParser<'a> {
             while self
                 .input
                 .get(self.pos)
-                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                .is_some_and(|&c| c == b'_' || (c as char).is_digit(base))
             {
                 self.pos += 1;
             }
             let cleaned = strip_underscores(&self.input[digits_start..self.pos]);
-            let val = i64::from_str_radix(&cleaned, base)
-                .map_err(|_| Diagnostic::new(self.span, "invalid base#num integer literal"))?;
+            let val = if cleaned.is_empty() {
+                0
+            } else {
+                i64::from_str_radix(&cleaned, base)
+                    .map_err(|_| Diagnostic::new(self.span, "invalid base#num integer literal"))?
+            };
             return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
         }
         let mut is_float = false;
@@ -716,7 +711,7 @@ impl<'a> ArithParser<'a> {
         }
         if cleaned.len() > 1 && cleaned.starts_with('0') {
             return Ok(ctx.unit.alloc_arith(
-                ArithExpr::LeadingZeroInt(strip_underscores_bytes(&self.input[start..self.pos])),
+                ArithExpr::LeadingZeroInt(encode_leading_zero_int(self.input, start, self.pos)),
                 self.span,
             ));
         }
@@ -739,9 +734,6 @@ fn extract_lvalue(
     match ctx.unit.arith(id) {
         Some((ArithExpr::Var(sym), _)) => Ok((*sym, None)),
         Some((ArithExpr::Subscript { var, index }, _)) => Ok((*var, Some(*index))),
-        _ => Err(Diagnostic::new(
-            span,
-            "arithmetic assignment or increment requires a variable lvalue",
-        )),
+        _ => Err(Diagnostic::new(span, "lvalue required")),
     }
 }

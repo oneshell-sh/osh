@@ -159,6 +159,20 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
     if target_valid {
         Ok(ModAutoloadOutcome::Loaded)
     } else {
+        let kind_label = match kind {
+            ModuleFeatureKind::Builtin => Some("builtin"),
+            ModuleFeatureKind::Param => Some("parameter"),
+            ModuleFeatureKind::MathFunc => Some("math function"),
+            ModuleFeatureKind::Condition | ModuleFeatureKind::InfixCond => None,
+        };
+        if let Some(label) = kind_label {
+            let msg = format!(
+                "osh: autoloading module {} failed to define {label}: {}\n",
+                String::from_utf8_lossy(canon.as_bytes()),
+                String::from_utf8_lossy(name),
+            );
+            let _ = write_all_fd(ctx.world, Fd::STDERR, msg.as_bytes());
+        }
         Ok(ModAutoloadOutcome::Failed)
     }
 }

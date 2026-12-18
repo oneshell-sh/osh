@@ -383,7 +383,9 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if let Ok(fd) = Fd::new(raw as i32) {
                     if let Err(err) = ctx.world.close_fd(fd) {
                         if is_ebadf(err) {
-                            return Err(VmError::Runtime(format!("{raw}: bad file descriptor")));
+                            return Err(VmError::Runtime(format!(
+                                "failed to close file descriptor {raw}: bad file descriptor"
+                            )));
                         }
                         return Err(VmError::Sys(err));
                     }
@@ -393,6 +395,13 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Err(VmError::Runtime(format!(
             "cannot close file descriptor from parameter {var_name}"
+        )));
+    }
+    if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && slot.flags.contains(VarFlags::READONLY)
+    {
+        return Err(VmError::Runtime(format!(
+            "can't allocate file descriptor to readonly parameter {var_name}"
         )));
     }
     if ctx.state.policy.noclobber
@@ -440,12 +449,15 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
     let policy = ctx.state.policy.clone();
-    ctx.state.scopes.set_var(
-        sym,
-        Value::Integer(i64::from(hi_fd.as_raw())),
-        AssignScope::Default,
-        &policy,
-    )?;
+    ctx.state
+        .scopes
+        .set_var(
+            sym,
+            Value::Integer(i64::from(hi_fd.as_raw())),
+            AssignScope::Default,
+            &policy,
+        )
+        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
     Ok(())
 }
 
@@ -506,7 +518,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         let allow_empty = meta.size == 0 && ctx.state.hot_opt(osh_state::HotOptions::CLOBBER_EMPTY);
         if !allow_empty {
             return Err(VmError::Runtime(format!(
-                "file exists (noclobber): {}",
+                "file exists: {}",
                 String::from_utf8_lossy(raw_path)
             )));
         }
@@ -536,7 +548,20 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
             nonblock: false,
         },
     };
-    ctx.world.open_fd(&path, flags, 0o666).map_err(VmError::Sys)
+    ctx.world.open_fd(&path, flags, 0o666).map_err(|err| {
+        let path_s = String::from_utf8_lossy(raw_path);
+        match err.to_io_error().kind() {
+            io::ErrorKind::NotFound => {
+                VmError::Runtime(format!("no such file or directory: {path_s}"))
+            }
+            io::ErrorKind::PermissionDenied => {
+                VmError::Runtime(format!("permission denied: {path_s}"))
+            }
+            io::ErrorKind::IsADirectory => VmError::Runtime(format!("is a directory: {path_s}")),
+            io::ErrorKind::AlreadyExists => VmError::Runtime(format!("file exists: {path_s}")),
+            _ => VmError::Sys(err),
+        }
+    })
 }
 
 fn open_pipe_with_payload<W: OsWorld>(world: &mut W, payload: &[u8]) -> Result<Fd, VmError> {

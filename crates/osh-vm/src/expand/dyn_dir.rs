@@ -26,6 +26,7 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
         .is_some_and(|sym| ctx.state.functions.contains(sym));
     if has_fn {
         let saved_status = ctx.state.last_status;
+        let saved_lineno = ctx.state.current_lineno;
         let reply_sym = ctx.state.intern_str("reply");
         let _ = ctx
             .state
@@ -33,7 +34,10 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
             .unset_var(reply_sym, ctx.state.policy.scope_mode);
         let cmd = build_dyn_dir_call(b"n", name);
         let dialect = ctx.state.policy.dialect;
+        ctx.state.suppress_next_xtrace = true;
         let res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &cmd);
+        ctx.state.suppress_next_xtrace = false;
+        ctx.state.current_lineno = saved_lineno;
         let resolved = if res.as_ref().is_ok_and(|st| st.is_success()) {
             ctx.state
                 .scopes
@@ -83,11 +87,15 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
         return None;
     }
     let saved_status = state.last_status;
+    let saved_lineno = state.current_lineno;
     let reply_sym = state.intern_str("reply");
     let _ = state.scopes.unset_var(reply_sym, state.policy.scope_mode);
     let cmd = build_dyn_dir_call(b"d", pwd);
     let dialect = state.policy.dialect;
+    state.suppress_next_xtrace = true;
     let res = host.eval_bytes(state, world, dialect, &cmd);
+    state.suppress_next_xtrace = false;
+    state.current_lineno = saved_lineno;
     let elems = if res.as_ref().is_ok_and(|st| st.is_success()) {
         state
             .scopes

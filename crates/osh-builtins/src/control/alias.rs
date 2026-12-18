@@ -8,7 +8,7 @@ use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
 use crate::flags::FlagParser;
-use crate::util::{single_quote_bytes, write_all_fd, write_stderr};
+use crate::util::{single_quote_bytes, write_all_fd, write_shell_stderr, write_stderr};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum AliasKind {
@@ -35,20 +35,41 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     let mut scope = AliasScope::Default;
     let mut reusable = false;
     let mut pattern_mode = false;
-    let mut fp = FlagParser::new(args);
-    while let Some((_, c)) = fp.next_flag() {
+    let mut names_only = false;
+    let mut fp = FlagParser::new(args).with_plus();
+    while let Some((is_plus, c)) = fp.next_flag() {
         match c {
-            b'g' => scope = AliasScope::Global,
-            b's' => scope = AliasScope::Suffix,
-            b'r' => scope = AliasScope::Normal,
+            b'g' => {
+                scope = AliasScope::Global;
+                if is_plus {
+                    names_only = true;
+                }
+            }
+            b's' => {
+                scope = AliasScope::Suffix;
+                if is_plus {
+                    names_only = true;
+                }
+            }
+            b'r' => {
+                scope = AliasScope::Normal;
+                if is_plus {
+                    names_only = true;
+                }
+            }
             b'L' => reusable = true,
-            b'm' => pattern_mode = true,
+            b'm' => {
+                pattern_mode = true;
+                if is_plus {
+                    names_only = true;
+                }
+            }
             _ => return Ok(fp.bad_option(world, "alias", c)),
         }
     }
     let rest = fp.rest();
     if rest.is_empty() {
-        return print_aliases(state, world, scope, None, reusable);
+        return print_aliases(state, world, scope, None, reusable, names_only);
     }
 
     if pattern_mode {
@@ -60,7 +81,15 @@ pub(crate) fn builtin_alias<W: OsWorld>(
         let mut out = Vec::new();
         for arg in rest {
             let pat = compile_pattern_bytes(arg.as_bytes(), opts);
-            collect_aliases_formatted(state, world, scope, Some(&pat), reusable, &mut out);
+            collect_aliases_formatted(
+                state,
+                world,
+                scope,
+                Some(&pat),
+                reusable,
+                names_only,
+                &mut out,
+            );
         }
         write_all_fd(world, Fd::STDOUT, &out)?;
         return Ok(ExitStatus::SUCCESS);
@@ -114,9 +143,9 @@ pub(crate) fn builtin_alias<W: OsWorld>(
             });
             if let Some((kind, val)) = found {
                 if b.contains(&b'=') {
-                    write_stderr(
+                    write_shell_stderr(
+                        state,
                         world,
-                        "alias",
                         &format!(
                             "invalid alias '{}' encountered while printing aliases",
                             String::from_utf8_lossy(b)
@@ -124,7 +153,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
                     );
                 } else {
                     let mut line = Vec::new();
-                    format_alias_line(b, val.as_bytes(), kind, reusable, &mut line);
+                    format_alias_line(b, val.as_bytes(), kind, reusable, names_only, &mut line);
                     write_all_fd(world, Fd::STDOUT, &line)?;
                 }
             } else {
@@ -141,9 +170,10 @@ fn print_aliases<W: OsWorld>(
     scope: AliasScope,
     pat: Option<&Pattern>,
     reusable: bool,
+    names_only: bool,
 ) -> Result<ExitStatus, VmError> {
     let mut out = Vec::new();
-    collect_aliases_formatted(state, world, scope, pat, reusable, &mut out);
+    collect_aliases_formatted(state, world, scope, pat, reusable, names_only, &mut out);
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
 }
@@ -154,6 +184,7 @@ fn collect_aliases_formatted<W: OsWorld>(
     scope: AliasScope,
     pat: Option<&Pattern>,
     reusable: bool,
+    names_only: bool,
     out: &mut Vec<u8>,
 ) {
     let mut items: Vec<(&[u8], &[u8], AliasKind)> = Vec::new();
@@ -192,9 +223,9 @@ fn collect_aliases_formatted<W: OsWorld>(
 
     for (k, v, kind) in items {
         if k.contains(&b'=') {
-            write_stderr(
+            write_shell_stderr(
+                state,
                 world,
-                "alias",
                 &format!(
                     "invalid alias '{}' encountered while printing aliases",
                     String::from_utf8_lossy(k)
@@ -202,7 +233,7 @@ fn collect_aliases_formatted<W: OsWorld>(
             );
             continue;
         }
-        format_alias_line(k, v, kind, reusable, out);
+        format_alias_line(k, v, kind, reusable, names_only, out);
     }
 }
 
@@ -234,7 +265,19 @@ fn is_safe_unquoted_alias_token(bytes: &[u8]) -> bool {
         })
 }
 
-fn format_alias_line(name: &[u8], val: &[u8], kind: AliasKind, reusable: bool, out: &mut Vec<u8>) {
+fn format_alias_line(
+    name: &[u8],
+    val: &[u8],
+    kind: AliasKind,
+    reusable: bool,
+    names_only: bool,
+    out: &mut Vec<u8>,
+) {
+    if names_only && !reusable {
+        out.extend_from_slice(name);
+        out.push(b'\n');
+        return;
+    }
     if reusable {
         out.extend_from_slice(b"alias ");
         match kind {

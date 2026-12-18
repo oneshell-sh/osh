@@ -10,9 +10,12 @@ use osh_vm::VmError;
 
 use crate::flags::FlagParser;
 use crate::printf::spec::{
-    ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, parse_spec, quote_printf_q,
+    ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, format_printf_math_err, parse_spec,
+    quote_printf_q,
 };
-use crate::util::{is_valid_ident, unescape_bytes, write_all_fd, write_stderr};
+use crate::util::{
+    is_valid_ident, unescape_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr,
+};
 
 /// Runs `printf [-v var] format [args...]`, writing output to `out_fd` unless `-v` is given.
 pub(crate) fn run_printf<W: OsWorld>(
@@ -40,7 +43,7 @@ pub(crate) fn run_printf<W: OsWorld>(
 
     let rest = fp.rest();
     let Some((fmt_arg, val_args)) = rest.split_first() else {
-        write_stderr(world, "printf", "not enough arguments");
+        write_builtin_stderr(state, world, "printf", "not enough arguments");
         return Ok(ExitStatus::FAILURE);
     };
     let fmt_bytes = fmt_arg.as_bytes();
@@ -71,7 +74,7 @@ pub(crate) fn run_printf<W: OsWorld>(
 
     if let Some(var_name) = target_var {
         if !is_valid_ident(var_name) {
-            write_stderr(world, "printf", "invalid variable name");
+            write_builtin_stderr(state, world, "printf", "invalid variable name");
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name);
@@ -133,7 +136,8 @@ fn format_once<W: OsWorld>(
                 let (spec, next_i) = match parse_spec(fmt, i + 1, cursor, state) {
                     Ok(pair) => pair,
                     Err(SpecErr::OutOfRange(n)) => {
-                        write_stderr(
+                        write_builtin_stderr(
+                            state,
                             world,
                             "printf",
                             &format!("{n}: argument specifier out of range"),
@@ -142,7 +146,8 @@ fn format_once<W: OsWorld>(
                         return Ok(true);
                     }
                     Err(SpecErr::InvalidDirective(dir)) => {
-                        write_stderr(
+                        write_builtin_stderr(
+                            state,
                             world,
                             "printf",
                             &format!("{}: invalid directive", String::from_utf8_lossy(&dir)),
@@ -305,7 +310,8 @@ fn format_arg<W: OsWorld>(
     let raw = match cursor.take_for_spec(spec.val_pos) {
         Ok(b) => b,
         Err(SpecErr::OutOfRange(n)) => {
-            write_stderr(
+            write_builtin_stderr(
+                state,
                 world,
                 "printf",
                 &format!("{n}: argument specifier out of range"),
@@ -353,11 +359,7 @@ fn format_arg<W: OsWorld>(
         b'd' | b'i' => {
             let (n, ok) = eval_int_arg(raw, state);
             if !ok {
-                write_stderr(
-                    world,
-                    "printf",
-                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
-                );
+                write_shell_stderr(state, world, &format_printf_math_err(raw));
                 *status = ExitStatus::FAILURE;
             }
             let sign = if n < 0 {
@@ -375,11 +377,7 @@ fn format_arg<W: OsWorld>(
         b'u' => {
             let (n, ok) = eval_int_arg(raw, state);
             if !ok {
-                write_stderr(
-                    world,
-                    "printf",
-                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
-                );
+                write_shell_stderr(state, world, &format_printf_math_err(raw));
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
@@ -388,11 +386,7 @@ fn format_arg<W: OsWorld>(
         b'x' | b'X' => {
             let (n, ok) = eval_int_arg(raw, state);
             if !ok {
-                write_stderr(
-                    world,
-                    "printf",
-                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
-                );
+                write_shell_stderr(state, world, &format_printf_math_err(raw));
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
@@ -411,11 +405,7 @@ fn format_arg<W: OsWorld>(
         b'o' => {
             let (n, ok) = eval_int_arg(raw, state);
             if !ok {
-                write_stderr(
-                    world,
-                    "printf",
-                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
-                );
+                write_shell_stderr(state, world, &format_printf_math_err(raw));
                 *status = ExitStatus::FAILURE;
             }
             let u = n as u64;
@@ -426,11 +416,7 @@ fn format_arg<W: OsWorld>(
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
             let (f, ok) = eval_float_arg(raw, state);
             if !ok {
-                write_stderr(
-                    world,
-                    "printf",
-                    &format!("bad math expression: {}", String::from_utf8_lossy(raw)),
-                );
+                write_shell_stderr(state, world, &format_printf_math_err(raw));
                 *status = ExitStatus::FAILURE;
             }
             if f.is_nan() {

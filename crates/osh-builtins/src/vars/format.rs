@@ -11,7 +11,7 @@ pub(super) use super::funcs::list_functions;
 pub(crate) use super::funcs::{
     apply_function_trace_flags, copy_function_entry, format_autoload_entry, format_function_entry,
 };
-use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd, write_stderr};
+use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd, write_builtin_stderr};
 
 /// Bit shift inside `VarFlags` storing Zsh integer output radix (`2..=36`, `0` = base 10).
 pub(super) const INT_BASE_SHIFT: u32 = 16;
@@ -172,7 +172,8 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
             {
                 entries.push((want, slot));
             } else {
-                write_stderr(
+                write_builtin_stderr(
+                    state,
                     world,
                     "typeset",
                     &format!("no such variable: {}", String::from_utf8_lossy(want)),
