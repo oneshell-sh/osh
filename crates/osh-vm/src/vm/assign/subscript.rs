@@ -14,6 +14,7 @@ use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::resolve_var_name_lossy;
@@ -146,6 +147,18 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         append: assign.append,
     };
     write_element(ctx, unit, var, ElementIndex::Word(index), rhs, write)
+}
+
+/// Converts `text` as an element of `var` and returns how `+=` joins it.
+fn convert_for<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    var: Symbol,
+    text: SmallBytes,
+) -> Result<(SmallBytes, StoreAttr), VmError> {
+    let flags = StoreAttr::flags_of(ctx.state, var);
+    let attr = StoreAttr::of_elements(flags, ctx.state.policy.dialect);
+    let text = attr.element(text, |raw| coerce_scalar_to_arith(ctx, raw, 0))?;
+    Ok((text, attr))
 }
 
 fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -354,8 +367,9 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !try_in_place && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "association");
     }
+    let (val, attr) = convert_for(ctx, var, rhs.into_scalar())?;
     let mut key_opt = Some(key);
-    let mut val_opt = Some(rhs.into_scalar());
+    let mut val_opt = Some(val);
     if try_in_place {
         let outcome = ctx
             .state
@@ -374,7 +388,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                     k = strip_nul_bytes(k);
                     v = strip_nul_bytes(v);
                 }
-                insert_assoc_entry(map, k, v, append);
+                insert_assoc_entry(map, k, v, append, attr);
                 true
             })
             .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
@@ -393,7 +407,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(Value::AssocArray(old)) => (**old).clone(),
         _ => FxHashMap::default(),
     };
-    insert_assoc_entry(&mut map, k, v, append);
+    insert_assoc_entry(&mut map, k, v, append, attr);
     ctx.state
         .scopes
         .set_var(
@@ -430,9 +444,10 @@ fn insert_assoc_entry(
     key: SmallBytes,
     val: SmallBytes,
     append: bool,
+    attr: StoreAttr,
 ) {
     if append && let Some(existing) = map.get_mut(&key) {
-        *existing = concat_bytes(existing.as_bytes(), val.as_bytes());
+        *existing = attr.append(existing, &val);
     } else {
         map.insert(key, val);
     }
@@ -558,7 +573,8 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         } else {
             val
         };
-        insert_assoc_entry(&mut map, k, v, assign.append);
+        let (v, attr) = convert_for(ctx, target, v)?;
+        insert_assoc_entry(&mut map, k, v, assign.append, attr);
         ctx.state
             .scopes
             .set_var(
@@ -609,6 +625,7 @@ fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         val
     };
+    let (val, attr) = convert_for(ctx, var, val)?;
     let mut val_opt = Some(val);
     if try_in_place {
         let outcome = ctx
@@ -625,7 +642,7 @@ fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return true;
                 };
                 if append && let Some(existing) = map.get_mut(&key) {
-                    *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
+                    *existing = attr.append(existing, &v);
                 } else {
                     map.insert(key, v);
                 }
@@ -650,7 +667,7 @@ fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(key) = resolve_sparse_index(idx, &map, ArrayBase::ZeroBased) {
         let v = val_opt.unwrap_or_default();
         if append && let Some(existing) = map.get_mut(&key) {
-            *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
+            *existing = attr.append(existing, &v);
         } else {
             map.insert(key, v);
         }

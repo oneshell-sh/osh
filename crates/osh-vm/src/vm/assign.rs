@@ -14,6 +14,7 @@ use osh_sys::OsWorld;
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
+use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::append::{
@@ -74,6 +75,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     env_prefix: bool,
     restricted: bool,
 ) -> Result<AssignOutcome, VmError> {
+    let plain = StoreAttr::Plain;
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
             let msg = format!("{}: restricted", String::from_utf8_lossy(name));
@@ -82,8 +84,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
             let name_owned = name.to_vec();
-            let (val, _) =
-                eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, false, false)?;
+            let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, plain)?;
             let scalar = val.to_scalar_bytes(b' ');
             if !env_prefix {
                 assign_numeric_param(ctx, &name_owned, scalar, assign.append)?;
@@ -100,7 +101,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_get(sym, ctx.state.policy.scope_mode)?
             .is_none()
     {
-        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, false, false)?;
+        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, plain)?;
         let mut next = if assign.append {
             ctx.state.scopes.positional_params().to_vec()
         } else {
@@ -123,15 +124,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_resolve(sym)
             .and_then(alias_table_kind)
     {
-        let (val, _) = eval_fresh_rhs(
-            ctx,
-            unit,
-            &assign.rhs,
-            AssignScope::Assoc,
-            true,
-            false,
-            false,
-        )?;
+        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_alias_table_assign(ctx, alias_kind, *pairs, assign.append);
         }
@@ -147,15 +140,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"functions")
     {
-        let (val, _) = eval_fresh_rhs(
-            ctx,
-            unit,
-            &assign.rhs,
-            AssignScope::Assoc,
-            true,
-            false,
-            false,
-        )?;
+        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_functions_table_assign(ctx, *pairs, assign.append);
         }
@@ -171,15 +156,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"options")
     {
-        let (val, _) = eval_fresh_rhs(
-            ctx,
-            unit,
-            &assign.rhs,
-            AssignScope::Assoc,
-            true,
-            false,
-            false,
-        )?;
+        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_options_table_assign(ctx, *pairs);
         }
@@ -210,8 +187,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         hidden_enclosing_private,
         existing_is_readonly,
         existing_is_assoc,
-        existing_is_int,
-        existing_is_float,
+        existing_flags,
     ) = {
         let existing = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
         match existing {
@@ -222,8 +198,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 slot.flags.contains(VarFlags::READONLY),
                 matches!(slot.value, Some(Value::AssocArray(_)))
                     || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC)),
-                slot.flags.contains(VarFlags::INTEGER),
-                slot.flags.contains(VarFlags::FLOAT),
+                slot.flags,
             ),
             None => {
                 let hidden_priv =
@@ -239,7 +214,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                             })
                         })
                     };
-                (false, hidden_priv, false, false, false, false)
+                (false, hidden_priv, false, false, VarFlags::empty())
             }
         }
     };
@@ -260,7 +235,16 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let (uid_name, tied_name, path_kind) = classify_special_var_name(ctx, sym);
-    let existing_is_numeric = existing_is_int || existing_is_float;
+    let dialect = ctx.state.policy.dialect;
+    let is_zsh = dialect == osh_core::DialectId::Zsh;
+    let attr = if env_prefix && !is_zsh {
+        plain
+    } else if is_array_rhs {
+        StoreAttr::of_elements(existing_flags, dialect)
+    } else {
+        StoreAttr::of(existing_flags, dialect)
+    };
+    let existing_is_numeric = StoreAttr::of(existing_flags, dialect).is_numeric();
 
     if assign.append
         && let AssignRhs::Array(items) = &assign.rhs
@@ -286,8 +270,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         &assign.rhs,
         assign.scope,
         is_array_rhs && existing_is_assoc,
-        existing_is_numeric,
-        existing_is_int,
+        attr,
     )?;
 
     if assign.append {
@@ -295,12 +278,12 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             && !existing_is_numeric
             && !clear_numeric
             && try_append_scalar_in_place(
-                ctx, sym, &mut val, scope, env_prefix, tied_name, path_kind,
+                ctx, sym, &mut val, scope, env_prefix, tied_name, path_kind, attr,
             )?
         {
             return Ok(AssignOutcome::Ok);
         }
-        let (appended, demoted) = append_value_fallback(ctx, sym, val)?;
+        let (appended, demoted) = append_value_fallback(ctx, sym, val, attr)?;
         val = appended;
         clear_numeric |= demoted;
     } else if matches!(val, Value::DenseArray(_) | Value::SparseArray(_)) && existing_is_numeric {
@@ -315,7 +298,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
     }
-    if clear_numeric {
+    if clear_numeric && is_zsh {
         clear_numeric_flags(ctx, sym);
     }
     if !env_prefix
@@ -497,8 +480,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     rhs: &AssignRhs,
     scope: AssignScope,
     existing_is_assoc: bool,
-    existing_is_numeric: bool,
-    existing_is_int: bool,
+    attr: StoreAttr,
 ) -> Result<(Value, bool), VmError> {
     match rhs {
         AssignRhs::Scalar(word_id) => {
@@ -512,41 +494,21 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     let fields =
                         expand_word_fields_with_glob(ctx, unit, *word_id, GlobMode::Normal)?;
                     if fields.len() > 1 {
-                        return Ok((Value::DenseArray(fields), existing_is_numeric));
+                        return Ok((Value::DenseArray(fields), attr.is_numeric()));
                     }
                     if let Some(single) = fields.into_iter().next() {
-                        return Ok((Value::Scalar(single), existing_is_numeric));
+                        return Ok((Value::Scalar(single), attr.is_numeric()));
                     }
                 }
-                if existing_is_numeric {
-                    let av = coerce_scalar_to_arith(ctx, raw_word.as_bytes(), 0)?;
-                    return Ok((
-                        if existing_is_int {
-                            Value::Integer(av.to_int())
-                        } else {
-                            Value::Float(av.to_float())
-                        },
-                        false,
-                    ));
-                }
-                return Ok((Value::Scalar(raw_word), false));
+                let val = attr.scalar(raw_word, |text| coerce_scalar_to_arith(ctx, text, 0))?;
+                return Ok((val, false));
             }
             let raw = expand_word_scalar(ctx, unit, *word_id)?;
-            if existing_is_numeric {
-                let av = coerce_scalar_to_arith(ctx, raw.as_bytes(), 0)?;
-                return Ok((
-                    if existing_is_int {
-                        Value::Integer(av.to_int())
-                    } else {
-                        Value::Float(av.to_float())
-                    },
-                    false,
-                ));
-            }
-            Ok((Value::Scalar(raw), false))
+            let val = attr.scalar(raw, |text| coerce_scalar_to_arith(ctx, text, 0))?;
+            Ok((val, false))
         }
         AssignRhs::Array(items) => Ok((
-            eval_array_init_fresh(ctx, unit, items, scope, existing_is_assoc)?,
+            eval_array_init_fresh(ctx, unit, items, scope, existing_is_assoc, attr)?,
             false,
         )),
     }

@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
+use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::array_init::{
@@ -61,7 +62,7 @@ fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     if uid_name.is_some() && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var(ctx.state, ctx.world, sym, &val);
     }
-    if demoted {
+    if demoted && ctx.state.policy.dialect == DialectId::Zsh {
         clear_numeric_flags(ctx, sym);
     }
     ctx.state
@@ -81,9 +82,13 @@ fn append_scalar_to_dense(elems: &mut Vec<SmallBytes>, s: SmallBytes, ksh_arrays
 }
 
 /// Appends to the element the bare name of a Bash associative array stands for.
-fn append_to_key_zero(map: &mut FxHashMap<SmallBytes, SmallBytes>, s: &SmallBytes) {
+fn append_to_key_zero(
+    map: &mut FxHashMap<SmallBytes, SmallBytes>,
+    s: &SmallBytes,
+    attr: StoreAttr,
+) {
     let first = map.entry(SmallBytes::from(b"0".as_slice())).or_default();
-    *first = concat_bytes(first.as_bytes(), s.as_bytes());
+    *first = attr.append(first, s);
 }
 
 fn prepend_scalar_to_dense(head: SmallBytes, tail: Vec<SmallBytes>) -> Vec<SmallBytes> {
@@ -113,9 +118,13 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_assoc =
         rhs_scope == AssignScope::Assoc || (rhs_scope != AssignScope::Array && existing_is_assoc);
     let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
+    let attr = StoreAttr::of_elements(
+        StoreAttr::flags_of(ctx.state, sym),
+        ctx.state.policy.dialect,
+    );
 
     if is_assoc {
-        let mut delta = Some(eval_assoc_array_delta(ctx, unit, items)?);
+        let mut delta = Some(eval_assoc_array_delta(ctx, unit, items)?.convert(ctx, attr)?);
         if uid_name.is_none() {
             prepare_in_place_append(ctx, sym, scope, env_prefix, "association", tied_name);
             let outcome =
@@ -126,7 +135,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                             return false;
                         };
                         if let Some(d) = delta.take() {
-                            apply_assoc_delta(map, d, strip_nuls);
+                            apply_assoc_delta(map, d, attr, strip_nuls);
                         }
                         true
                     })?;
@@ -145,7 +154,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => FxHashMap::default(),
         };
         if let Some(d) = delta {
-            apply_assoc_delta(&mut map, d, false);
+            apply_assoc_delta(&mut map, d, attr, false);
         }
         return commit_array_append_fallback(
             ctx,
@@ -159,7 +168,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         );
     }
 
-    let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?);
+    let mut delta = Some(eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?);
     let use_sparse = ctx.state.policy.dialect == osh_core::DialectId::Bash
         || matches!(
             ctx.state
@@ -180,7 +189,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                             return false;
                         };
                         if let Some(d) = delta.take()
-                            && let Err(e) = apply_sparse_delta(map, d, strip_nuls)
+                            && let Err(e) = apply_sparse_delta(map, d, attr, strip_nuls)
                         {
                             sparse_err = Some(e);
                         }
@@ -203,7 +212,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             promote_existing_to_sparse(existing)
         };
         if let Some(d) = delta {
-            apply_sparse_delta(&mut map, d, false).map_err(VmError::Runtime)?;
+            apply_sparse_delta(&mut map, d, attr, false).map_err(VmError::Runtime)?;
         }
         return commit_array_append_fallback(
             ctx,
@@ -261,6 +270,10 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "in-place append needs target metadata, special-var flags, and scope"
+)]
 pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
@@ -269,6 +282,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
     env_prefix: bool,
     tied_name: Option<&'static [u8]>,
     path_kind: PathVarKind,
+    attr: StoreAttr,
 ) -> Result<bool, VmError> {
     let kind_label = {
         let Some(existing) = ctx
@@ -315,7 +329,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                 let s = std::mem::take(rhs).to_scalar_bytes(b' ');
                 let s = if strip_nuls { strip_nul_bytes(s) } else { s };
                 if let Some(existing) = map.get_mut(&0) {
-                    *existing = concat_bytes(existing.as_bytes(), s.as_bytes());
+                    *existing = attr.append(existing, &s);
                 } else {
                     map.insert(0, s);
                 }
@@ -331,7 +345,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                     add
                 };
                 if !add.is_empty() {
-                    *cur = concat_bytes(cur.as_bytes(), add.as_bytes());
+                    *cur = attr.append(cur, &add);
                 }
                 true
             }
@@ -350,7 +364,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                         if is_zsh {
                             *val = Value::Scalar(s);
                         } else {
-                            append_to_key_zero(a, &s);
+                            append_to_key_zero(a, &s, attr);
                         }
                     }
                 }
@@ -371,6 +385,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
     rhs: Value,
+    attr: StoreAttr,
 ) -> Result<(Value, bool), VmError> {
     let existing = ctx
         .state
@@ -396,7 +411,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             let mut out = (**a).clone();
             let s = other.to_scalar_bytes(b' ');
             if let Some(existing) = out.get_mut(&0) {
-                *existing = concat_bytes(existing.as_bytes(), s.as_bytes());
+                *existing = attr.append(existing, &s);
             } else {
                 out.insert(0, s);
             }
@@ -409,7 +424,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (Value::AssocArray(a), other) if ctx.state.policy.dialect != DialectId::Zsh => {
             let mut out = (**a).clone();
-            append_to_key_zero(&mut out, &other.to_scalar_bytes(b' '));
+            append_to_key_zero(&mut out, &other.to_scalar_bytes(b' '), attr);
             Ok((Value::AssocArray(Box::new(out)), false))
         }
         (Value::AssocArray(_), other) => Ok((Value::Scalar(other.to_scalar_bytes(b' ')), false)),
@@ -437,13 +452,15 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
             let add_val = coerce_scalar_to_arith(ctx, rhs_bytes.as_bytes(), 0)?;
             Ok((Value::Float(f + add_val.to_float()), false))
         }
+        (Value::Scalar(old), Value::Integer(add)) if attr == StoreAttr::Integer => {
+            let old = old.clone();
+            let old = coerce_scalar_to_arith(ctx, old.as_bytes(), 0)?.to_int();
+            Ok((Value::Integer(old.wrapping_add(add)), false))
+        }
         (old_scalar, new_scalar) => {
             let a = old_scalar.to_scalar_bytes(b' ');
             let b = new_scalar.to_scalar_bytes(b' ');
-            Ok((
-                Value::Scalar(concat_bytes(a.as_bytes(), b.as_bytes())),
-                false,
-            ))
+            Ok((Value::Scalar(attr.append(&a, &b)), false))
         }
     }
 }

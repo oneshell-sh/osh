@@ -10,15 +10,17 @@ use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
 use crate::redir::write_all_fd;
-use crate::traits::BuiltinDispatcher;
+use crate::store_attr::store_text;
+use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::ExecCtx;
 
 /// Assigns a loop iteration value (`for`/`select`) to `var`, handling numeric positional targets.
-pub(crate) fn assign_for_var(
+pub(crate) fn assign_for_var<W: OsWorld>(
     state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
     var: Symbol,
     val: SmallBytes,
-    policy: &osh_core::SemanticsPolicy,
 ) -> Result<(), VmError> {
     if let Some(name) = state.interner.try_resolve(var)
         && !name.is_empty()
@@ -39,13 +41,7 @@ pub(crate) fn assign_for_var(
         }
         return Ok(());
     }
-    state.scopes.set_var(
-        var,
-        Value::Scalar(val),
-        osh_hir::AssignScope::Default,
-        policy,
-    )?;
-    Ok(())
+    store_text(var, val, state, world, host)
 }
 
 /// Returns `true` when `wid` starts with a literal `-...a...` attached `exec -a` option word

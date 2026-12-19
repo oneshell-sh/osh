@@ -7,7 +7,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, store_text};
 
 use crate::flags::FlagParser;
 use crate::printf::spec::{
@@ -96,12 +96,12 @@ pub(crate) fn run_printf<W: OsWorld>(
             .get(sym, state.policy.scope_mode)
             .and_then(|s| s.value.as_ref())
             .is_some_and(Value::is_array);
+        if pass_outputs.len() <= 1 || !existing_is_array {
+            store_text(sym, SmallBytes::from(combined), state, world, host)?;
+            return Ok(status);
+        }
         let policy = state.policy.clone();
-        let val = if pass_outputs.len() > 1 && existing_is_array {
-            Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect())
-        } else {
-            Value::Scalar(SmallBytes::from(combined))
-        };
+        let val = Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect());
         state
             .scopes
             .set_var(sym, val, AssignScope::Default, &policy)?;

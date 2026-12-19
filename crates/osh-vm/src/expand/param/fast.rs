@@ -28,7 +28,8 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
         return Ok(None);
     };
-    if slot.flags.intersects(FORMAT_FLAGS) {
+    let is_array = slot.value.as_ref().is_some_and(Value::is_array);
+    if !is_array && slot.flags.intersects(FORMAT_FLAGS) {
         return Ok(None);
     }
     if matches!(slot.value, Some(Value::AssocArray(_)))

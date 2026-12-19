@@ -627,12 +627,6 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
             return Ok(None);
         };
-        if slot
-            .flags
-            .intersects(crate::expand::var_format::FORMAT_FLAGS)
-        {
-            return Ok(None);
-        }
         match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {
                 if ctx.state.interner.try_resolve(sym) == Some(b"sysparams") {

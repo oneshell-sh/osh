@@ -16,6 +16,7 @@ use crate::expand::param::slice_ops::{
     apply_subscript, expand_assign_array_elems, expand_fallback_word_fragment, join_with_ifs,
 };
 use crate::expand::zsh_flags::ParamVal;
+use crate::store_attr::store_text;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::assign_element;
@@ -79,18 +80,15 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let fallback = expand_word_scalar(ctx, unit, word)?;
     if let Some(sym) = place.sym {
-        let policy = ctx.state.policy.clone();
         if let Some(sub) = &param.subscript
             && assign_element(ctx, place.unit, sym, sub, fallback.clone())?
         {
             return Ok(ParamVal::Scalar(fallback));
         }
-        ctx.state.scopes.set_var(
-            sym,
-            Value::Scalar(fallback.clone()),
-            AssignScope::Default,
-            &policy,
-        )?;
+        store_text(sym, fallback.clone(), ctx.state, ctx.world, ctx.host)?;
+        if ctx.state.policy.dialect != DialectId::Zsh {
+            return Ok(resolve_named(ctx, sym)?.val);
+        }
     }
     Ok(ParamVal::Scalar(fallback))
 }

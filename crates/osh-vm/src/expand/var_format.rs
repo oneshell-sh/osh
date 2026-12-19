@@ -1,7 +1,7 @@
 //! Zsh variable read-time formatting (`-u`, `-l`, `-L n`, `-R n`, `-Z n`, integer/float flags).
 
-use osh_core::SmallBytes;
-use osh_state::{Value, VarFlags};
+use osh_core::{DialectId, SmallBytes};
+use osh_state::{CaseMap, Value, VarFlags};
 
 use crate::expand::zsh_flags::ParamVal;
 
@@ -51,60 +51,23 @@ pub(crate) fn format_borrowed_slot_value(
             let cased = apply_case_bytes(formatted, flags);
             ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Float))
         }
-        Value::DenseArray(v) => ParamVal::Array(if !has_fmt {
-            v.clone()
-        } else {
-            v.iter()
-                .map(|s| apply_case_bytes(s.clone(), flags))
-                .collect()
-        }),
-        Value::SparseArray(m) => ParamVal::Array(if !has_fmt {
-            m.values().cloned().collect()
-        } else {
-            m.values()
-                .map(|s| apply_case_bytes(s.clone(), flags))
-                .collect()
-        }),
+        // Attributes do not change what the elements of an array look like.
+        Value::DenseArray(v) => ParamVal::Array(v.clone()),
+        Value::SparseArray(m) => ParamVal::Array(m.values().cloned().collect()),
         Value::AssocArray(m) => {
-            let mut pairs: Vec<(SmallBytes, SmallBytes)> = m
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        if has_fmt {
-                            apply_case_bytes(v.clone(), flags)
-                        } else {
-                            v.clone()
-                        },
-                    )
-                })
-                .collect();
+            let mut pairs: Vec<(SmallBytes, SmallBytes)> =
+                m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             ParamVal::Assoc(pairs)
         }
     }
 }
 
+/// Zsh converts the case of a scalar when it is read.
 fn apply_case_bytes(input: SmallBytes, flags: VarFlags) -> SmallBytes {
-    let to_lower = flags.contains(VarFlags::LOWERCASE);
-    let to_upper = !to_lower && flags.contains(VarFlags::UPPERCASE);
-    if !to_lower && !to_upper {
-        return input;
-    }
-    if let Ok(s) = input.as_str() {
-        SmallBytes::from(if to_lower {
-            s.to_lowercase()
-        } else {
-            s.to_uppercase()
-        })
-    } else {
-        let mut bytes = input.as_bytes().to_vec();
-        if to_lower {
-            bytes.make_ascii_lowercase();
-        } else {
-            bytes.make_ascii_uppercase();
-        }
-        SmallBytes::from(bytes)
+    match CaseMap::of(flags, DialectId::Zsh) {
+        Some(map) => map.apply(&input),
+        None => input,
     }
 }
 

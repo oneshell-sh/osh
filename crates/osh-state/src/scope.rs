@@ -339,6 +339,10 @@ impl ScopeStack {
         if self.allexport {
             flags |= VarFlags::EXPORT;
         }
+        // Zsh arrays do not hold numbers.
+        if val.is_array() && policy.dialect == DialectId::Zsh {
+            flags.remove(VarFlags::INTEGER | VarFlags::FLOAT);
+        }
         let is_scalar = !val.is_array() && scope != AssignScope::Array;
         let kept_array = existing_slot
             .filter(|_| is_scalar && policy.array_base == ArrayBase::ZeroBased)

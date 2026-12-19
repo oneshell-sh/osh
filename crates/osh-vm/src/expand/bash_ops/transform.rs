@@ -2,7 +2,7 @@
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{BashTransform, CaseMode};
-use osh_state::{Value, VarFlags};
+use osh_state::{Value, bash_attribute_letters};
 use osh_sys::OsWorld;
 
 use crate::expand::param::slice_ops::active_str_indexing;
@@ -315,39 +315,11 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(sym) = target_sym else {
         return SmallBytes::empty();
     };
-    let mut out = Vec::new();
-    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
-        return SmallBytes::empty();
-    };
-    let f = slot.flags;
-    if matches!(
-        slot.value,
-        Some(Value::DenseArray(_) | Value::SparseArray(_))
-    ) || f.contains(VarFlags::ARRAY)
-    {
-        out.push(b'a');
-    } else if matches!(slot.value, Some(Value::AssocArray(_))) || f.contains(VarFlags::ASSOC) {
-        out.push(b'A');
-    }
-    if f.contains(VarFlags::INTEGER) {
-        out.push(b'i');
-    }
-    if f.contains(VarFlags::LOWERCASE) {
-        out.push(b'l');
-    }
-    if f.contains(VarFlags::READONLY) {
-        out.push(b'r');
-    }
-    if f.contains(VarFlags::TAGGED) {
-        out.push(b't');
-    }
-    if f.contains(VarFlags::UPPERCASE) {
-        out.push(b'u');
-    }
-    if f.contains(VarFlags::EXPORT) {
-        out.push(b'x');
-    }
-    SmallBytes::from(out)
+    ctx.state
+        .scopes
+        .get(sym, ctx.state.policy.scope_mode)
+        .map(|slot| SmallBytes::from(bash_attribute_letters(slot)))
+        .unwrap_or_default()
 }
 
 fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(

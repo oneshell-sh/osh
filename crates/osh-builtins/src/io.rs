@@ -8,9 +8,9 @@ pub(crate) use read::builtin_read;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ShellState, Value};
+use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, expand_prompt_with_host};
+use osh_vm::{EvalHost, VmError, expand_prompt_with_host, store_text};
 
 use crate::flags::FlagParser;
 use crate::io_columns::format_print_columns;
@@ -350,13 +350,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
         let sym = state.intern(var_name.as_bytes());
-        let policy = state.policy.clone();
-        state.scopes.set_var(
-            sym,
-            Value::Scalar(SmallBytes::from(out)),
-            AssignScope::Default,
-            &policy,
-        )?;
+        store_text(sym, SmallBytes::from(out), state, world, host)?;
     } else {
         return write_print_output(state, world, out_fd, &out);
     }

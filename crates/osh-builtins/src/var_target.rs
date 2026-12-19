@@ -4,7 +4,7 @@ use osh_core::{DialectId, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, element_text, store_text};
 
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
@@ -44,12 +44,10 @@ pub(crate) fn assign_target<W: OsWorld>(
     let policy = state.policy.clone();
     let Some((name, subscript)) = split_subscript(target) else {
         let sym = state.intern(target);
-        state
-            .scopes
-            .set_var(sym, Value::Scalar(text), AssignScope::Default, &policy)?;
-        return Ok(());
+        return store_text(sym, text, state, world, host);
     };
     let sym = state.intern(name);
+    let text = element_text(sym, text, state, world, host)?;
     let (value, flags) = state
         .scopes
         .get(sym, policy.scope_mode)

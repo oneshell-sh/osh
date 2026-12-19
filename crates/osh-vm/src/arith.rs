@@ -20,7 +20,7 @@ use crate::arith::parse::{
     read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
 };
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
-pub(crate) use crate::arith::str_eval::{eval_rand48, stored_int};
+pub(crate) use crate::arith::str_eval::{eval_rand48, signed_int_constant, stored_int};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::traits::BuiltinDispatcher;

@@ -58,6 +58,7 @@ pub mod shell_state;
 mod special_vars;
 pub mod tables;
 pub mod value;
+mod var_attrs;
 mod zle_engine;
 pub mod zpty;
 pub mod zsh_ext;
@@ -87,6 +88,7 @@ pub use tables::{
     ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index, strip_nul_bytes};
+pub use var_attrs::{CaseMap, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{

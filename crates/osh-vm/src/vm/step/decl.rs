@@ -3,21 +3,23 @@
 
 use osh_core::{ArrayBase, ExitStatus, SmallBytes, Symbol};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, DeclCmd, DeclOperand, HirUnit,
-    Stmt, StmtId,
+    AssignRhs, AssignScope, AssignTarget, Assignment, DeclCmd, DeclOperand, HirUnit, Stmt, StmtId,
 };
 use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
-use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
-use crate::expand::subscript::expand_assoc_key_word;
-use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::expand::expand_word_fields;
 use crate::redir::apply_redirs;
+use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
+use crate::vm::assign::array_init::{
+    AssocInitDelta, IndexedInitDelta, IndexedInitOp, apply_assoc_delta, build_bash_sparse_decl,
+    eval_assoc_array_delta, eval_indexed_array_delta, promote_existing_to_dense,
+};
 use crate::vm::assign::special::AssignOutcome;
 
 const MAX_DENSE_ARRAY_LEN: usize = 1_048_576;
@@ -31,20 +33,9 @@ struct DeclHeaderInfo<'a> {
     pre_flags: Vec<SmallBytes>,
 }
 
-enum ExpandedIndexedOp {
-    Push(SmallBytes),
-    Keyed {
-        idx: i64,
-        val: SmallBytes,
-        append: bool,
-    },
-}
-
-enum ExpandedArrayPayload {
-    AssocPairs(Vec<SmallBytes>),
-    AssocKeyed(Vec<(SmallBytes, SmallBytes, bool)>),
-    IndexedValues(Vec<SmallBytes>),
-    IndexedOps(Vec<ExpandedIndexedOp>),
+enum ExpandedArray {
+    Assoc(AssocInitDelta),
+    Indexed(IndexedInitDelta),
 }
 
 struct ExpandedDeclPlan {
@@ -165,14 +156,14 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                 AssignTarget::Var(sym) => {
                     let name = ctx.state.interner.resolve_small(sym).clone();
                     let is_assoc = resolve_operand_is_assoc(ctx.state, sym, target_scope, &hdr);
-                    let payload = match &arr_a.rhs {
-                        AssignRhs::Array(items) => {
-                            expand_array_payload(ctx, unit, items, is_assoc)?
-                        }
-                        AssignRhs::Scalar(w) => {
-                            let s = expand_word_scalar(ctx, unit, *w)?;
-                            ExpandedArrayPayload::IndexedValues(vec![s])
-                        }
+                    let items = match &arr_a.rhs {
+                        AssignRhs::Array(items) => items.as_slice(),
+                        AssignRhs::Scalar(_) => &[],
+                    };
+                    let payload = if is_assoc {
+                        ExpandedArray::Assoc(eval_assoc_array_delta(ctx, unit, items)?)
+                    } else {
+                        ExpandedArray::Indexed(eval_indexed_array_delta(ctx, unit, items)?)
                     };
                     // Bash `W_COMPASSIGN`: compound array operands assign during word expansion
                     // (without applying `-r` yet) so later operands observe the array value
@@ -188,15 +179,7 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                         ctx.host,
                     )?;
                     let op_status = if pre_st.is_success() {
-                        commit_expanded_array(
-                            ctx,
-                            sym,
-                            &name,
-                            arr_a.append,
-                            is_assoc,
-                            payload,
-                            target_scope,
-                        )?
+                        commit_expanded_array(ctx, sym, &name, arr_a.append, payload, target_scope)?
                     } else {
                         pre_st
                     };
@@ -339,182 +322,50 @@ fn commit_decl_operands<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(())
 }
 
-fn expand_array_payload<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    items: &[ArrayInitItem],
-    is_assoc: bool,
-) -> Result<ExpandedArrayPayload, VmError> {
-    let has_keyed = items
-        .iter()
-        .any(|it| matches!(it, ArrayInitItem::Keyed { .. }));
-    if is_assoc {
-        let has_positional = items.iter().any(|it| matches!(it, ArrayInitItem::Value(_)));
-        if has_keyed && has_positional {
-            return Err(VmError::Runtime(
-                "bad [key]=value syntax for associative array".to_owned(),
-            ));
-        }
-        if has_keyed {
-            let mut ops = Vec::with_capacity(items.len());
-            for item in items {
-                if let ArrayInitItem::Keyed { key, value, append } = item {
-                    let k = expand_assoc_key_word(ctx, unit, *key)?;
-                    let v = expand_word_scalar(ctx, unit, *value)?;
-                    ops.push((k, v, *append));
-                }
-            }
-            return Ok(ExpandedArrayPayload::AssocKeyed(ops));
-        }
-        let mut flat = Vec::with_capacity(items.len());
-        for item in items {
-            if let ArrayInitItem::Value(w) = item {
-                flat.extend(expand_word_fields(ctx, unit, *w)?);
-            }
-        }
-        if !flat.len().is_multiple_of(2) {
-            return Err(VmError::Runtime(
-                "bad set of key/value pairs for associative array".to_owned(),
-            ));
-        }
-        return Ok(ExpandedArrayPayload::AssocPairs(flat));
-    }
-
-    if !has_keyed {
-        let mut values = Vec::with_capacity(items.len());
-        for item in items {
-            if let ArrayInitItem::Value(w) = item {
-                values.extend(expand_word_fields(ctx, unit, *w)?);
-            }
-        }
-        return Ok(ExpandedArrayPayload::IndexedValues(values));
-    }
-    let mut ops = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            ArrayInitItem::Value(w) => {
-                for field in expand_word_fields(ctx, unit, *w)? {
-                    ops.push(ExpandedIndexedOp::Push(field));
-                }
-            }
-            ArrayInitItem::Keyed { key, value, append } => {
-                let k_str = expand_word_scalar(ctx, unit, *key)?;
-                let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
-                let val = expand_word_scalar(ctx, unit, *value)?;
-                ops.push(ExpandedIndexedOp::Keyed {
-                    idx,
-                    val,
-                    append: *append,
-                });
-            }
-        }
-    }
-    Ok(ExpandedArrayPayload::IndexedOps(ops))
-}
-
 fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     sym: Symbol,
     name: &SmallBytes,
     append: bool,
-    is_assoc: bool,
-    payload: ExpandedArrayPayload,
+    payload: ExpandedArray,
     scope: AssignScope,
 ) -> Result<ExitStatus, VmError> {
-    let val = if is_assoc {
-        let mut map = if append {
-            match lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref()) {
-                Some(Value::AssocArray(old)) => (**old).clone(),
+    let flags = lookup_target_slot(ctx.state, sym, scope).map_or(VarFlags::empty(), |s| s.flags);
+    let attr = StoreAttr::of_elements(flags, ctx.state.policy.dialect);
+    let payload = match payload {
+        ExpandedArray::Assoc(delta) => ExpandedArray::Assoc(delta.convert(ctx, attr)?),
+        ExpandedArray::Indexed(delta) => ExpandedArray::Indexed(delta.convert(ctx, attr)?),
+    };
+    let existing = || lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref());
+    let is_bash = ctx.state.policy.dialect == osh_core::DialectId::Bash;
+    let built = match payload {
+        ExpandedArray::Assoc(delta) => {
+            let mut map = match existing() {
+                Some(Value::AssocArray(old)) if append => (**old).clone(),
                 _ => FxHashMap::default(),
-            }
-        } else {
-            FxHashMap::default()
-        };
-        match payload {
-            ExpandedArrayPayload::AssocPairs(flat) => {
-                map.reserve(flat.len() / 2);
-                let mut iter = flat.into_iter();
-                while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                    map.insert(k, v);
-                }
-            }
-            ExpandedArrayPayload::AssocKeyed(ops) => {
-                map.reserve(ops.len());
-                for (k, v, item_append) in ops {
-                    if item_append && let Some(existing) = map.get_mut(&k) {
-                        *existing = concat_small_bytes(existing.as_bytes(), v.as_bytes());
-                    } else {
-                        map.insert(k, v);
-                    }
-                }
-            }
-            ExpandedArrayPayload::IndexedValues(_) | ExpandedArrayPayload::IndexedOps(_) => {}
+            };
+            apply_assoc_delta(&mut map, delta, attr, false);
+            Ok(Value::AssocArray(Box::new(map)))
         }
-        Value::AssocArray(Box::new(map))
-    } else if ctx.state.policy.dialect == osh_core::DialectId::Bash {
-        use crate::vm::assign::array_init as ai;
-        let existing = lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref());
-        let delta = match payload {
-            ExpandedArrayPayload::IndexedValues(v) => Some(ai::IndexedInitDelta::Values(v)),
-            ExpandedArrayPayload::IndexedOps(ops) => Some(ai::IndexedInitDelta::Ops(
-                ops.into_iter()
-                    .map(|op| match op {
-                        ExpandedIndexedOp::Push(v) => ai::IndexedInitOp::Push(v),
-                        ExpandedIndexedOp::Keyed { idx, val, append } => {
-                            ai::IndexedInitOp::Keyed { idx, val, append }
-                        }
-                    })
-                    .collect(),
-            )),
-            ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => None,
-        };
-        match ai::build_bash_sparse_decl(existing, append, delta) {
-            Ok(v) => v,
-            Err(msg) => {
-                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-                return Ok(ExitStatus::FAILURE);
-            }
+        ExpandedArray::Indexed(delta) if is_bash => {
+            build_bash_sparse_decl(existing(), append, delta, attr)
         }
-    } else {
-        let mut elems = if append {
-            match lookup_target_slot(ctx.state, sym, scope).and_then(|s| s.value.as_ref()) {
-                Some(Value::DenseArray(old)) => old.clone(),
-                Some(Value::Scalar(s)) => vec![s.clone()],
-                Some(Value::Integer(n)) => vec![SmallBytes::from(n.to_string())],
-                Some(Value::Float(f)) => vec![SmallBytes::from(format!("{f}"))],
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-        let base = ctx.state.policy.array_base;
-        let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
-        let bounds_res = match payload {
-            ExpandedArrayPayload::IndexedValues(values) => {
-                if elems
-                    .len()
-                    .checked_add(values.len())
-                    .is_none_or(|n| n > MAX_DENSE_ARRAY_LEN)
-                {
-                    Err(format!(
-                        "{}: array length exceeds maximum dense array length ({MAX_DENSE_ARRAY_LEN})",
-                        String::from_utf8_lossy(name.as_bytes()),
-                    ))
-                } else {
-                    elems.extend(values);
-                    Ok(())
-                }
-            }
-            ExpandedArrayPayload::IndexedOps(ops) => {
-                apply_indexed_ops(name, &mut elems, ops, base, ksh_zero)
-            }
-            ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => Ok(()),
-        };
-        if let Err(msg) = bounds_res {
+        ExpandedArray::Indexed(delta) => {
+            let elems = if append {
+                promote_existing_to_dense(existing()).0
+            } else {
+                Vec::new()
+            };
+            let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
+            apply_dense_decl(name, elems, delta, ctx.state.policy.array_base, ksh_zero)
+        }
+    };
+    let val = match built {
+        Ok(val) => val,
+        Err(msg) => {
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(ExitStatus::FAILURE);
         }
-        Value::DenseArray(elems)
     };
 
     ctx.state
@@ -565,18 +416,23 @@ fn resolve_indexed_pos(
     Ok(pos)
 }
 
-fn apply_indexed_ops(
+/// Applies an initializer to the elements of a dense array and checks its subscripts.
+fn apply_dense_decl(
     name: &SmallBytes,
-    elems: &mut Vec<SmallBytes>,
-    ops: Vec<ExpandedIndexedOp>,
+    mut elems: Vec<SmallBytes>,
+    delta: IndexedInitDelta,
     base: ArrayBase,
     ksh_zero: bool,
-) -> Result<(), String> {
+) -> Result<Value, String> {
+    let ops = match delta {
+        IndexedInitDelta::Values(values) => values.into_iter().map(IndexedInitOp::Push).collect(),
+        IndexedInitDelta::Ops(ops) => ops,
+    };
     let mut next_pos = elems.len();
     for op in ops {
         let (pos, val, append) = match op {
-            ExpandedIndexedOp::Push(field) => (next_pos, field, false),
-            ExpandedIndexedOp::Keyed { idx, val, append } => {
+            IndexedInitOp::Push(field) => (next_pos, field, false),
+            IndexedInitOp::Keyed { idx, val, append } => {
                 let pos = resolve_indexed_pos(name, idx, elems.len(), base, ksh_zero)?;
                 (pos, val, append)
             }
@@ -594,20 +450,13 @@ fn apply_indexed_ops(
             elems.resize(needed, SmallBytes::empty());
         }
         elems[pos] = if append {
-            concat_small_bytes(elems[pos].as_bytes(), val.as_bytes())
+            StoreAttr::Plain.append(&elems[pos], &val)
         } else {
             val
         };
         next_pos = needed;
     }
-    Ok(())
-}
-
-fn concat_small_bytes(a: &[u8], b: &[u8]) -> SmallBytes {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    out.extend_from_slice(a);
-    out.extend_from_slice(b);
-    SmallBytes::from(out)
+    Ok(Value::DenseArray(elems))
 }
 
 fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> AssignScope {

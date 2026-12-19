@@ -13,6 +13,7 @@ use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
 use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
+use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::{
@@ -357,6 +358,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
     frame: &mut crate::vm::CallFrame,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
     var: osh_core::Symbol,
     exit_pc: u32,
 ) -> Result<(), VmError> {
@@ -402,13 +404,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
             return Ok(());
         }
         let reply_sym = state.intern_str("REPLY");
-        let policy = state.policy.clone();
-        let _ = state.scopes.set_var(
-            reply_sym,
-            osh_state::Value::Scalar(SmallBytes::from(line.clone())),
-            osh_hir::AssignScope::Default,
-            &policy,
-        );
+        let _ = store_text(reply_sym, line.clone().into(), state, world, host);
         let trimmed = std::str::from_utf8(&line).unwrap_or("").trim();
         if trimmed.is_empty() {
             if let Some(crate::vm::IterState::Select { printed_menu, .. }) =
@@ -425,17 +421,23 @@ pub(crate) fn step_select_next<W: OsWorld>(
             .and_then(|idx| items.get(idx))
             .cloned()
             .unwrap_or_default();
-        assign_for_var(state, var, chosen, &policy)?;
+        assign_for_var(state, world, host, var, chosen)?;
         return Ok(());
     }
 }
 
 /// Advances the top `ForIn` iterator into `var` (plus any extra Zsh multi-var loop variables).
-pub(crate) fn step_for_in_next(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a loop step reads the frame and assigns through the evaluator"
+)]
+pub(crate) fn step_for_in_next<W: OsWorld>(
     frame: &mut crate::vm::CallFrame,
     chunk: &crate::bytecode::BytecodeChunk,
     unit: &HirUnit,
-    state: &mut osh_state::ShellState,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
     var: osh_core::Symbol,
     exit_pc: u32,
 ) -> Result<(), VmError> {
@@ -468,11 +470,10 @@ pub(crate) fn step_for_in_next(
     };
     match next_vals {
         Some(mut vals) => {
-            let policy = state.policy.clone();
             let first_v = vals.remove(0);
-            assign_for_var(state, var, first_v, &policy)?;
+            assign_for_var(state, world, host, var, first_v)?;
             for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
-                assign_for_var(state, ev_sym, ev_val, &policy)?;
+                assign_for_var(state, world, host, ev_sym, ev_val)?;
             }
         }
         None => frame.pc = exit_pc as usize,

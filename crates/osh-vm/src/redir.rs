@@ -387,7 +387,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     let policy = ctx.state.policy.clone();
     let assigned = if is_positional_name(ctx.state, sym) {
         let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
-        crate::vm::assign::special::assign_for_var(ctx.state, sym, text, &policy)
+        crate::vm::assign::special::assign_for_var(ctx.state, ctx.world, ctx.host, sym, text)
     } else {
         ctx.state
             .scopes

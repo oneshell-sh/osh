@@ -4,7 +4,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::{OsWorld, SysError};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, element_text, store_text};
 
 use crate::flags::FlagParser;
 use crate::io_columns::{get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
@@ -202,9 +202,13 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             let sym = state.intern(target);
+            let mut elements = Vec::with_capacity(fields.len());
+            for field in fields {
+                elements.push(element_text(sym, field, state, world, host)?);
+            }
             state.scopes.set_var(
                 sym,
-                Value::indexed(fields, state.policy.sparse_arrays),
+                Value::indexed(elements, state.policy.sparse_arrays),
                 AssignScope::Default,
                 &policy,
             )?;
@@ -224,12 +228,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             let sym = state.intern_str("REPLY");
-            state.scopes.set_var(
-                sym,
-                Value::Scalar(SmallBytes::from(line)),
-                AssignScope::Default,
-                &policy,
-            )?;
+            store_text(sym, SmallBytes::from(line), state, world, host)?;
         }
         return Ok(if hit_eof {
             ExitStatus::FAILURE

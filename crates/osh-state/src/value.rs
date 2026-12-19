@@ -369,30 +369,6 @@ impl Value {
         }
     }
 
-    /// Returns a copy of this value with [`VarFlags::LOWERCASE`] or [`VarFlags::UPPERCASE`]
-    /// applied to scalar or array element text.
-    #[must_use]
-    pub fn apply_case_flags(&self, flags: VarFlags) -> Self {
-        let to_lower = flags.contains(VarFlags::LOWERCASE);
-        let to_upper = !to_lower && flags.contains(VarFlags::UPPERCASE);
-        if !to_lower && !to_upper {
-            return self.clone();
-        }
-        let transform = |b: &SmallBytes| transform_case(b, to_lower);
-        match self {
-            Self::Scalar(s) => Self::Scalar(transform(s)),
-            Self::Integer(n) => Self::Integer(*n),
-            Self::Float(f) => Self::Float(*f),
-            Self::DenseArray(v) => Self::DenseArray(v.iter().map(transform).collect()),
-            Self::SparseArray(m) => Self::SparseArray(Box::new(
-                m.iter().map(|(&k, v)| (k, transform(v))).collect(),
-            )),
-            Self::AssocArray(m) => Self::AssocArray(Box::new(
-                m.iter().map(|(k, v)| (k.clone(), transform(v))).collect(),
-            )),
-        }
-    }
-
     /// Returns a copy of this value with embedded NUL bytes stripped from scalar data.
     #[must_use]
     pub(crate) fn strip_nuls(self) -> Self {
@@ -530,25 +506,6 @@ fn resolve_dense_write_index(idx: i64, len: usize, base: ArrayBase) -> Option<us
                 }
             }
         }
-    }
-}
-
-fn transform_case(input: &SmallBytes, to_lower: bool) -> SmallBytes {
-    if let Ok(s) = input.as_str() {
-        let converted = if to_lower {
-            s.to_lowercase()
-        } else {
-            s.to_uppercase()
-        };
-        SmallBytes::from(converted)
-    } else {
-        let mut bytes = input.as_bytes().to_vec();
-        if to_lower {
-            bytes.make_ascii_lowercase();
-        } else {
-            bytes.make_ascii_uppercase();
-        }
-        SmallBytes::from(bytes)
     }
 }
 

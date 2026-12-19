@@ -1,23 +1,22 @@
 //! Helpers for `typeset` option parsing, subscript assignment, and slot flag updates.
 
-use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, StoreAttr, VmError};
 
 use super::format::{
     FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, encode_float_fmt, encode_int_base,
     format_var_assign_only,
 };
+use super::subscript::apply_typeset_subscript;
 use super::tied::{
     check_local_special_decl, ensure_special_tied_initialized, materialize_unhidden_lazy_special,
     special_tied_peer,
 };
-use crate::util::{
-    eval_arith_int_arg, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
-};
+use crate::util::{is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr};
 
 #[derive(Default)]
 pub(super) struct TypesetOpts {
@@ -51,6 +50,26 @@ pub(super) struct TypesetOpts {
 }
 
 impl TypesetOpts {
+    /// The attributes of a variable that had `old` once these options apply.
+    pub(super) const fn applied_to(&self, old: VarFlags) -> VarFlags {
+        old.union(self.add_flags).difference(self.remove_flags)
+    }
+
+    /// Why Bash refuses these options for a variable that is an array already.
+    const fn array_conflict(&self, indexed: bool, assoc: bool) -> Option<&'static str> {
+        if self.assoc && indexed && !assoc {
+            Some("cannot convert indexed to associative array")
+        } else if self.array && assoc {
+            Some("cannot convert associative to indexed array")
+        } else if (indexed && self.remove_flags.contains(VarFlags::ARRAY))
+            || (assoc && self.remove_flags.contains(VarFlags::ASSOC))
+        {
+            Some("cannot destroy array variables in this way")
+        } else {
+            None
+        }
+    }
+
     fn format_flag_masks(&self) -> (VarFlags, VarFlags) {
         let mut add = self.int_base.map_or(VarFlags::empty(), encode_int_base);
         if let Some(fixed) = self.float_fixed {
@@ -82,7 +101,11 @@ pub(super) fn local_frame_idx(state: &ShellState) -> usize {
     GLOBAL_FRAME_IDX
 }
 
-fn find_slot_location(state: &ShellState, sym: Symbol, local_only: bool) -> Option<(usize, usize)> {
+pub(super) fn find_slot_location(
+    state: &ShellState,
+    sym: Symbol,
+    local_only: bool,
+) -> Option<(usize, usize)> {
     if local_only {
         let fi = local_frame_idx(state);
         state.scopes.frames[fi].find_slot(sym).map(|si| (fi, si))
@@ -97,7 +120,7 @@ fn find_slot_location(state: &ShellState, sym: Symbol, local_only: bool) -> Opti
     }
 }
 
-fn report_var_state_err<W: OsWorld>(
+pub(super) fn report_var_state_err<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
     cmd_name: &str,
@@ -116,143 +139,6 @@ fn report_var_vm_err<W: OsWorld>(state: &ShellState, world: &mut W, cmd_name: &s
         VmError::State(se) => report_var_state_err(state, world, cmd_name, se),
         other => write_builtin_stderr(state, world, cmd_name, &other.to_string()),
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "typeset subscript assignment carries flags, key/value slices, scope, and eval host"
-)]
-pub(super) fn apply_typeset_subscript<W: OsWorld>(
-    cmd_name: &str,
-    base: &[u8],
-    key: &[u8],
-    val: &[u8],
-    opts: &TypesetOpts,
-    make_local: bool,
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<bool, VmError> {
-    let base_idx = state.policy.array_base;
-    let existing_loc = state
-        .interner
-        .lookup(base)
-        .and_then(|sym| find_slot_location(state, sym, make_local));
-
-    let Some((fi, si)) = existing_loc else {
-        if make_local {
-            write_builtin_stderr(
-                state,
-                world,
-                cmd_name,
-                &format!(
-                    "{}[{}]: can't create local array elements",
-                    String::from_utf8_lossy(base),
-                    String::from_utf8_lossy(key)
-                ),
-            );
-            return Ok(false);
-        }
-        let sym = state.intern(base);
-        let new_val = if opts.assoc {
-            let mut map = rustc_hash::FxHashMap::default();
-            map.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
-            Value::AssocArray(Box::new(map))
-        } else {
-            let n = eval_arith_int_arg(key, state, world, host)?;
-            let mut arr = if state.policy.dialect == osh_core::DialectId::Bash {
-                Value::SparseArray(Box::default())
-            } else {
-                Value::DenseArray(Vec::new())
-            };
-            arr.set_indexed(n, base_idx, SmallBytes::from_slice(val))?;
-            arr
-        };
-        let policy = state.policy.clone();
-        if let Err(err) = state
-            .scopes
-            .set_var(sym, new_val, AssignScope::Global, &policy)
-        {
-            report_var_state_err(state, world, cmd_name, &err);
-            return Ok(false);
-        }
-        return Ok(true);
-    };
-
-    let (is_readonly, kind) = match &state.scopes.frames[fi].slots[si] {
-        ScopeCell::Slot(slot) => (
-            slot.flags.contains(VarFlags::READONLY),
-            match slot.value.as_ref() {
-                Some(Value::AssocArray(_)) => 0u8,
-                Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
-                Some(Value::Scalar(_)) => 2u8,
-                None if opts.assoc => 0u8,
-                None => 1u8,
-                _ => 3u8,
-            },
-        ),
-        _ => return Ok(true),
-    };
-    if is_readonly {
-        write_shell_stderr(
-            state,
-            world,
-            &state.message(Message::Readonly {
-                name: &String::from_utf8_lossy(base),
-            }),
-        );
-        return Ok(false);
-    }
-    let parsed_idx = if kind == 1 || kind == 2 {
-        let n = eval_arith_int_arg(key, state, world, host)?;
-        Some(n)
-    } else {
-        None
-    };
-
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        let cur = slot.value.get_or_insert_with(|| {
-            if opts.assoc {
-                Value::AssocArray(Box::default())
-            } else if state.policy.dialect == osh_core::DialectId::Bash {
-                Value::SparseArray(Box::default())
-            } else {
-                Value::DenseArray(Vec::new())
-            }
-        });
-        match cur {
-            Value::AssocArray(m) => {
-                m.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
-            }
-            Value::DenseArray(_) | Value::SparseArray(_) => {
-                if let Some(n) = parsed_idx {
-                    cur.set_indexed(n, base_idx, SmallBytes::from_slice(val))?;
-                }
-            }
-            Value::Scalar(s) => {
-                if let Some(n) = parsed_idx {
-                    let raw = s.as_bytes();
-                    let pos = if base_idx == ArrayBase::OneBased {
-                        n.saturating_sub(1).max(0) as usize
-                    } else {
-                        n.max(0) as usize
-                    };
-                    let mut out = Vec::with_capacity(raw.len() + val.len());
-                    if pos >= raw.len() {
-                        out.extend_from_slice(raw);
-                        out.extend_from_slice(val);
-                    } else {
-                        out.extend_from_slice(&raw[..pos]);
-                        out.extend_from_slice(val);
-                        out.extend_from_slice(&raw[pos + 1..]);
-                    }
-                    *s = SmallBytes::from(out);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(true)
 }
 
 pub(super) fn update_slot_flags(
@@ -283,11 +169,7 @@ pub(super) fn update_slot_flags(
             slot.justify_width = w;
         }
         if let Some(ref mut val) = slot.value {
-            if slot.flags.contains(VarFlags::INTEGER) {
-                *val = Value::Integer(val.to_int());
-            } else if slot.flags.contains(VarFlags::FLOAT) {
-                *val = Value::Float(val.to_float());
-            }
+            convert_stored(val, slot.flags, state.policy.dialect);
             if slot.flags.contains(VarFlags::UNIQUE) {
                 val.apply_unique();
                 if slot.tied_peer.is_some() {
@@ -306,6 +188,33 @@ pub(super) fn update_slot_flags(
         let _ = state.scopes.set_var(sym, val, scope, &policy);
     }
     Ok(())
+}
+
+/// Changes the stored value as the attributes `flags` ask once they apply to its variable.
+fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
+    if dialect == DialectId::Bash {
+        // New attributes leave the text alone, but a scalar becomes element 0 of an array.
+        if val.is_array() {
+            return;
+        }
+        let text = val.to_scalar_bytes(b' ');
+        if flags.contains(VarFlags::ARRAY) {
+            *val = Value::SparseArray(Box::new([(0, text)].into()));
+        } else if flags.contains(VarFlags::ASSOC) {
+            *val = Value::AssocArray(Box::new(
+                [(SmallBytes::from("0"), text)].into_iter().collect(),
+            ));
+        } else if flags.contains(VarFlags::INTEGER) {
+            let number = val.to_int();
+            if text.as_bytes() == number.to_string().as_bytes() {
+                *val = Value::Integer(number);
+            }
+        }
+    } else if flags.contains(VarFlags::INTEGER) {
+        *val = Value::Integer(if val.is_array() { 0 } else { val.to_int() });
+    } else if flags.contains(VarFlags::FLOAT) {
+        *val = Value::Float(if val.is_array() { 0.0 } else { val.to_float() });
+    }
 }
 
 pub(super) fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
@@ -442,7 +351,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
+    let dialect = state.policy.dialect;
+    let is_bash = dialect == DialectId::Bash;
     let typeset_to_unset = state.hot_opt(osh_state::HotOptions::TYPESET_TO_UNSET) || is_bash;
     let typeset_silent = state.hot_opt(osh_state::HotOptions::TYPESET_SILENT);
     let mut status = ExitStatus::SUCCESS;
@@ -451,6 +361,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         let (name_b, val_opt) = split_name_val(arg.as_bytes());
         if let Some((base, subscript)) = osh_core::split_subscript(name_b)
             && is_valid_ident(base)
+            && !(is_bash && matches!(cmd_name, "export" | "readonly"))
         {
             if !apply_typeset_subscript(
                 cmd_name,
@@ -464,6 +375,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 host,
             )? {
                 status = ExitStatus::FAILURE;
+            } else if is_bash {
+                let sym = state.intern(base);
+                let (add, remove) = (opts.add_flags, opts.remove_flags);
+                update_slot_flags(state, sym, add, remove, None, make_local)?;
             }
             continue;
         }
@@ -531,6 +446,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
         let exists_in_target_slot = existing_in_target.is_some();
+        let old_flags = existing_in_target.map_or(VarFlags::empty(), |s| s.flags);
 
         if make_local
             && existing_is_private
@@ -555,6 +471,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             continue;
         }
 
+        if is_bash && let Some(problem) = opts.array_conflict(existing_is_arr, existing_is_assoc) {
+            let name = String::from_utf8_lossy(name_b);
+            write_builtin_stderr(state, world, cmd_name, &format!("{name}: {problem}"));
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+
         let is_local_special_arr = make_local
             && !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
             && !opts.assoc
@@ -563,40 +486,45 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 .intersects(VarFlags::INTEGER | VarFlags::FLOAT)
             && matches!(special_tied_peer(name_b), Some((_, false)));
 
-        let initial_val = match val_opt {
-            Some(v) => Some(if opts.assoc {
-                Value::AssocArray(Box::default())
-            } else if opts.array || is_local_special_arr {
-                if is_local_special_arr && v.is_empty() {
-                    Value::DenseArray(Vec::new())
-                } else if is_bash {
-                    Value::SparseArray(Box::new(std::collections::BTreeMap::from([(
-                        0,
-                        SmallBytes::from_slice(v),
-                    )])))
-                } else {
-                    Value::DenseArray(vec![SmallBytes::from_slice(v)])
+        let new_flags = opts.applied_to(old_flags);
+        if val_opt.is_some()
+            && old_flags.intersects(opts.remove_flags)
+            && !old_flags.contains(VarFlags::READONLY)
+        {
+            // The attributes that go away do not apply to the new value.
+            let none = VarFlags::empty();
+            update_slot_flags(state, sym, none, opts.remove_flags, None, make_local)?;
+        }
+        let mut store = |attr: StoreAttr, text: &[u8]| {
+            attr.scalar(SmallBytes::from_slice(text), |raw| {
+                host.eval_arith(state, world, raw)
+            })
+            .map_err(|err| match err {
+                VmError::Arith(msg) if state.policy.dialect != DialectId::Zsh => {
+                    VmError::Arith(format!("{cmd_name}: {msg}"))
                 }
-            } else if opts.add_flags.contains(VarFlags::INTEGER) {
-                let n = match eval_arith_int_arg(v, state, world, host) {
-                    Err(VmError::Arith(msg))
-                        if state.policy.dialect != osh_core::DialectId::Zsh =>
-                    {
-                        return Err(VmError::Arith(format!("{cmd_name}: {msg}")));
-                    }
-                    n => n?,
-                };
-                Value::Integer(n)
-            } else if opts.add_flags.contains(VarFlags::FLOAT) {
-                let f = if v.iter().all(u8::is_ascii_whitespace) {
-                    0.0
-                } else {
-                    Value::Scalar(SmallBytes::from_slice(v)).to_float()
-                };
-                Value::Float(f)
-            } else {
-                Value::Scalar(SmallBytes::from_slice(v))
-            }),
+                err => err,
+            })
+        };
+        let element_attr = StoreAttr::of_elements(new_flags, dialect);
+        let initial_val = match val_opt {
+            // The value goes to element 0 of an array that exists.
+            Some(v) if is_bash && (existing_is_assoc || (existing_is_arr && !opts.assoc)) => {
+                Some(store(element_attr, v)?)
+            }
+            Some(v) if opts.assoc && is_bash => {
+                let first = store(element_attr, v)?.to_scalar_bytes(b' ');
+                Some(Value::AssocArray(Box::new(
+                    [(SmallBytes::from("0"), first)].into_iter().collect(),
+                )))
+            }
+            Some(_) if opts.assoc => Some(Value::AssocArray(Box::default())),
+            Some(v) if is_local_special_arr && v.is_empty() => Some(Value::DenseArray(Vec::new())),
+            Some(v) if opts.array || is_local_special_arr => {
+                let first = store(element_attr, v)?.to_scalar_bytes(b' ');
+                Some(Value::indexed(vec![first], is_bash))
+            }
+            Some(v) => Some(store(StoreAttr::of(new_flags, dialect), v)?),
             None if opts.assoc && !existing_is_assoc && !typeset_to_unset => {
                 Some(Value::AssocArray(Box::default()))
             }

@@ -10,6 +10,7 @@ pub(crate) mod format;
 mod func_format;
 mod funcs;
 mod opts;
+mod subscript;
 mod tied;
 
 pub(crate) use emulate::builtin_emulate;
@@ -22,7 +23,7 @@ use bash_list::{Selection, list_assignments, list_declarations, print_declaratio
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
 use osh_core::{DialectId, ExitStatus, SmallBytes};
-use osh_state::{ScopeKind, ShellState, VarFlags};
+use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use tied::{ensure_special_tied_initialized, handle_tied_typeset};
@@ -152,6 +153,10 @@ fn run_typeset<W: OsWorld>(
                 if let Some(n) = fp.take_opt_num(0, 1024) {
                     opts.func_tab_spaces = Some(n as usize);
                 }
+            }
+            b'l' | b'u' | b'c' if state.policy.dialect == DialectId::Bash => {
+                set_case_flag(&mut opts, c, adding);
+                opts.has_attr_flags = true;
             }
             b'x' | b'r' | b'U' | b'l' | b'u' | b'H' | b'h' => {
                 let flag = match c {
@@ -455,6 +460,24 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
                     || (cmd_name == "readonly"
                         && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))
         }
+    }
+}
+
+/// Applies the Bash options `-l`, `-u` and `-c`. They exclude each other, and two of them in one
+/// command turn all of them off.
+fn set_case_flag(opts: &mut TypesetOpts, letter: u8, adding: bool) {
+    let flag = match letter {
+        b'l' => VarFlags::LOWERCASE,
+        b'u' => VarFlags::UPPERCASE,
+        _ => CaseMap::CAPITAL_FLAGS,
+    };
+    if !adding {
+        set_flag(opts, flag, false);
+    } else if opts.add_flags.intersects(CaseMap::CAPITAL_FLAGS) {
+        set_flag(opts, CaseMap::CAPITAL_FLAGS, false);
+    } else {
+        set_flag(opts, CaseMap::CAPITAL_FLAGS, false);
+        set_flag(opts, flag, true);
     }
 }
 

@@ -2,7 +2,7 @@
 //! associative arrays, and namerefs).
 
 use osh_core::{SmallBytes, Symbol, split_subscript};
-use osh_state::{ShellState, Value, VarFlags, VarSlot};
+use osh_state::{ShellState, Value, VarFlags, VarSlot, bash_attribute_letters};
 
 use crate::util::{is_valid_ident, single_quote_bytes};
 
@@ -69,36 +69,12 @@ pub(super) fn format_bash_assignment(name: &[u8], value: Option<&Value>, out: &m
 
 /// Formats a Bash `declare -p` line for a `VarSlot` into `out`.
 pub(super) fn format_bash_declare_p_slot(name: &[u8], slot: &VarSlot, out: &mut Vec<u8>) {
-    let mut flag_str = Vec::new();
-    if is_indexed_slot(slot) {
-        flag_str.push(b'a');
-    } else if is_assoc_slot(slot) {
-        flag_str.push(b'A');
-    }
-    if slot.flags.contains(VarFlags::INTEGER) {
-        flag_str.push(b'i');
-    }
-    if slot.flags.contains(VarFlags::LOWERCASE) {
-        flag_str.push(b'l');
-    }
-    if slot.flags.contains(VarFlags::READONLY) {
-        flag_str.push(b'r');
-    }
-    if slot.flags.contains(VarFlags::TAGGED) {
-        flag_str.push(b't');
-    }
-    if slot.flags.contains(VarFlags::UPPERCASE) {
-        flag_str.push(b'u');
-    }
-    if slot.flags.contains(VarFlags::EXPORT) {
-        flag_str.push(b'x');
-    }
-
+    let letters = bash_attribute_letters(slot);
     out.extend_from_slice(b"declare -");
-    if flag_str.is_empty() {
+    if letters.is_empty() {
         out.push(b'-');
     } else {
-        out.extend_from_slice(&flag_str);
+        out.extend_from_slice(&letters);
     }
     out.push(b' ');
     out.extend_from_slice(name);

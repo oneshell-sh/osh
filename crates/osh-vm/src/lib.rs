@@ -44,6 +44,7 @@ pub mod error;
 pub mod expand;
 pub mod osr;
 pub mod redir;
+mod store_attr;
 pub mod traits;
 pub mod vm;
 
@@ -68,6 +69,7 @@ pub use expand::{
 };
 pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};
+pub use store_attr::{StoreAttr, element_text, store_text};
 pub use traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
 pub use vm::diag::report_arith_error;
 pub use vm::fd_ops::{

@@ -421,12 +421,12 @@ impl ShellVm {
                 }
                 Op::ForInNext { var, exit_pc } => {
                     let frame = frames.last_mut().expect("active frame");
-                    step_for_in_next(frame, chunk, unit, state, var, exit_pc)?;
+                    step_for_in_next(frame, chunk, unit, state, world, host, var, exit_pc)?;
                     Ok(ControlFlow::Normal)
                 }
                 Op::SelectNext { var, exit_pc } => {
                     let frame = frames.last_mut().expect("active frame");
-                    step_select_next(frame, state, world, var, exit_pc)?;
+                    step_select_next(frame, state, world, host, var, exit_pc)?;
                     Ok(ControlFlow::Normal)
                 }
                 Op::RepeatInit { count_word } => {

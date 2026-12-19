@@ -78,18 +78,6 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
     let assoc = Value::AssocArray(Box::new(map));
     assert_eq!(assoc.get_assoc(b"a"), Some("Hello".into()));
     assert_eq!(assoc.to_scalar_bytes(b','), "Hello,World");
-    assert_eq!(
-        assoc
-            .apply_case_flags(VarFlags::LOWERCASE)
-            .to_scalar_bytes(b','),
-        "hello,world"
-    );
-    assert_eq!(
-        assoc
-            .apply_case_flags(VarFlags::UPPERCASE)
-            .to_scalar_bytes(b','),
-        "HELLO,WORLD"
-    );
 
     let mut dup = Value::DenseArray(vec![
         "/usr/bin".into(),

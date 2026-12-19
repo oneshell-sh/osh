@@ -188,7 +188,7 @@ impl ScopeStack {
     /// [`Self::set_var`].
     ///
     /// Returns [`InPlaceOutcome::Fallback`] without mutating the slot when the target frame has
-    /// no initialized `Slot`, when numeric coercion flags (`INTEGER`/`FLOAT`) apply, or when
+    /// no initialized `Slot`, when a scalar has the `INTEGER` or `FLOAT` attribute, or when
     /// `mutate` returns `false`. Callers are responsible for honoring `policy.nul_in_scalar` on
     /// any newly inserted bytes so existing container elements are not rescanned.
     pub fn mutate_var_in_place<F>(
@@ -207,8 +207,10 @@ impl ScopeStack {
         else {
             return Ok(InPlaceOutcome::Fallback);
         };
-        let (old_flags, tied_peer) = match &self.frames[target_frame].slots[idx] {
-            ScopeCell::Slot(slot) if slot.value.is_some() => (slot.flags, slot.tied_peer),
+        let (old_flags, tied_peer, is_array) = match &self.frames[target_frame].slots[idx] {
+            ScopeCell::Slot(slot) if let Some(val) = &slot.value => {
+                (slot.flags, slot.tied_peer, val.is_array())
+            }
             _ => return Ok(InPlaceOutcome::Fallback),
         };
         if old_flags.contains(VarFlags::READONLY) {
@@ -225,7 +227,7 @@ impl ScopeStack {
         if self.allexport {
             new_flags |= VarFlags::EXPORT;
         }
-        if new_flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT) {
+        if !is_array && new_flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT) {
             return Ok(InPlaceOutcome::Fallback);
         }
 
@@ -728,11 +730,14 @@ pub(crate) fn prepare_value(
     } else {
         val
     };
-    let mut val = if flags.contains(VarFlags::INTEGER) {
+    // The elements of an array have been converted one by one.
+    let mut val = if val.is_array() {
+        val
+    } else if flags.contains(VarFlags::INTEGER) {
         Value::Integer(val.to_int())
     } else if flags.contains(VarFlags::FLOAT) {
         Value::Float(val.to_float())
-    } else if scope == AssignScope::Array && !val.is_array() {
+    } else if scope == AssignScope::Array {
         Value::DenseArray(vec![val.to_scalar_bytes(b' ')])
     } else {
         val

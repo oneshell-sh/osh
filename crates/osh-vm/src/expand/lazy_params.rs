@@ -5,10 +5,10 @@ use std::borrow::Cow;
 
 pub(super) mod history;
 
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
+use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
 use osh_state::zsh_ext::ModuleFeatureKind;
-use osh_state::{ModuleState, Value, VarFlags};
+use osh_state::{CaseMap, ModuleState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::eval_assoc_key;
@@ -165,8 +165,12 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
         let is_sysparams = matches!(val, Value::AssocArray(_))
             && ctx.state.interner.try_resolve(sym) == Some(b"sysparams")
             && !is_locally_shadowed(ctx.state, sym);
-        let (flags, justify_width, tied_peer_some) =
+        let (mut flags, justify_width, tied_peer_some) =
             (slot.flags, slot.justify_width, slot.tied_peer.is_some());
+        if ctx.state.policy.dialect != DialectId::Zsh {
+            // The text was converted when it was stored.
+            flags.remove(CaseMap::CAPITAL_FLAGS);
+        }
         let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
         let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
         let eff_val: Cow<'_, Value> = if is_float_seconds {

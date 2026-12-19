@@ -12,6 +12,7 @@ use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
+use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::slice::concat_bytes;
@@ -22,7 +23,7 @@ fn maybe_strip(s: SmallBytes, strip_nuls: bool) -> SmallBytes {
 }
 
 /// Validated associative-array initializer delta evaluated before mutating the target slot.
-pub(super) enum AssocInitDelta {
+pub(crate) enum AssocInitDelta {
     /// Positional `k1 v1 k2 v2 ...` pairs (guaranteed even length).
     Pairs(Vec<SmallBytes>),
     /// Keyed `[k]=v` or `[k]+=v` entries.
@@ -54,23 +55,24 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
     items: &[ArrayInitItem],
     scope: AssignScope,
     existing_is_assoc: bool,
+    attr: StoreAttr,
 ) -> Result<Value, VmError> {
     let is_assoc =
         scope == AssignScope::Assoc || (scope != AssignScope::Array && existing_is_assoc);
     if is_assoc {
-        let delta = eval_assoc_array_delta(ctx, unit, items)?;
+        let delta = eval_assoc_array_delta(ctx, unit, items)?.convert(ctx, attr)?;
         let cap = match &delta {
             AssocInitDelta::Pairs(flat) => flat.len() / 2,
             AssocInitDelta::Keyed(ops) => ops.len(),
         };
         let mut map = FxHashMap::with_capacity_and_hasher(cap, Default::default());
-        apply_assoc_delta(&mut map, delta, false);
+        apply_assoc_delta(&mut map, delta, attr, false);
         Ok(Value::AssocArray(Box::new(map)))
     } else {
-        let delta = eval_indexed_array_delta(ctx, unit, items)?;
+        let delta = eval_indexed_array_delta(ctx, unit, items)?.convert(ctx, attr)?;
         if ctx.state.policy.dialect == DialectId::Bash {
             let mut map = BTreeMap::new();
-            apply_sparse_delta(&mut map, delta, false).map_err(VmError::Runtime)?;
+            apply_sparse_delta(&mut map, delta, attr, false).map_err(VmError::Runtime)?;
             return Ok(Value::SparseArray(Box::new(map)));
         }
         let base = ctx.state.policy.array_base;
@@ -86,8 +88,59 @@ pub(crate) fn eval_array_init_fresh<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+impl AssocInitDelta {
+    /// Converts the values as the attributes of the array ask.
+    pub(crate) fn convert<W: OsWorld, B: BuiltinDispatcher<W>>(
+        mut self,
+        ctx: &mut ExecCtx<'_, W, B>,
+        attr: StoreAttr,
+    ) -> Result<Self, VmError> {
+        match &mut self {
+            _ if attr == StoreAttr::Plain => {}
+            Self::Pairs(flat) => convert_all(ctx, attr, flat.iter_mut().skip(1).step_by(2))?,
+            Self::Keyed(ops) => convert_all(ctx, attr, ops.iter_mut().map(|(_, val, _)| val))?,
+        }
+        Ok(self)
+    }
+}
+
+impl IndexedInitDelta {
+    /// Converts the values as the attributes of the array ask.
+    pub(crate) fn convert<W: OsWorld, B: BuiltinDispatcher<W>>(
+        mut self,
+        ctx: &mut ExecCtx<'_, W, B>,
+        attr: StoreAttr,
+    ) -> Result<Self, VmError> {
+        match &mut self {
+            _ if attr == StoreAttr::Plain => {}
+            Self::Values(values) => convert_all(ctx, attr, values.iter_mut())?,
+            Self::Ops(ops) => convert_all(
+                ctx,
+                attr,
+                ops.iter_mut().map(|op| match op {
+                    IndexedInitOp::Push(val) | IndexedInitOp::Keyed { val, .. } => val,
+                }),
+            )?,
+        }
+        Ok(self)
+    }
+}
+
+fn convert_all<'v, W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    attr: StoreAttr,
+    values: impl Iterator<Item = &'v mut SmallBytes>,
+) -> Result<(), VmError> {
+    for val in values {
+        *val = attr.element(std::mem::take(val), |raw| {
+            coerce_scalar_to_arith(ctx, raw, 0)
+        })?;
+    }
+    Ok(())
+}
+
 /// Evaluates an associative-array initializer without mutating or cloning any existing map.
-pub(super) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     items: &[ArrayInitItem],
@@ -127,9 +180,10 @@ pub(super) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 /// Applies an [`AssocInitDelta`] directly into `map` in place.
-pub(super) fn apply_assoc_delta(
+pub(crate) fn apply_assoc_delta(
     map: &mut FxHashMap<SmallBytes, SmallBytes>,
     delta: AssocInitDelta,
+    attr: StoreAttr,
     strip_nuls: bool,
 ) {
     match delta {
@@ -145,7 +199,7 @@ pub(super) fn apply_assoc_delta(
             for (k, v, append) in ops {
                 let (k, v) = (maybe_strip(k, strip_nuls), maybe_strip(v, strip_nuls));
                 if append && let Some(existing) = map.get_mut(&k) {
-                    *existing = concat_bytes(existing.as_bytes(), v.as_bytes());
+                    *existing = attr.append(existing, &v);
                 } else {
                     map.insert(k, v);
                 }
@@ -155,7 +209,7 @@ pub(super) fn apply_assoc_delta(
 }
 
 /// Evaluates an indexed-array initializer without mutating or cloning any existing array.
-pub(super) fn eval_indexed_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_indexed_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     items: &[ArrayInitItem],
@@ -257,6 +311,7 @@ fn apply_indexed_ops(
 pub(crate) fn apply_sparse_delta(
     map: &mut BTreeMap<usize, SmallBytes>,
     delta: IndexedInitDelta,
+    attr: StoreAttr,
     strip_nuls: bool,
 ) -> Result<(), String> {
     let mut next_key = map.keys().next_back().map_or(0, |&k| k.saturating_add(1));
@@ -279,7 +334,7 @@ pub(crate) fn apply_sparse_delta(
                     }
                 };
                 if append && let Some(existing) = map.get_mut(&key) {
-                    *existing = concat_bytes(existing.as_bytes(), val.as_bytes());
+                    *existing = attr.append(existing, &val);
                 } else {
                     map.insert(key, val);
                 }
@@ -294,16 +349,15 @@ pub(crate) fn apply_sparse_delta(
 pub(crate) fn build_bash_sparse_decl(
     existing: Option<&Value>,
     append: bool,
-    delta: Option<IndexedInitDelta>,
+    delta: IndexedInitDelta,
+    attr: StoreAttr,
 ) -> Result<Value, String> {
     let mut map = if append {
         promote_existing_to_sparse(existing).0
     } else {
         BTreeMap::new()
     };
-    if let Some(d) = delta {
-        apply_sparse_delta(&mut map, d, false)?;
-    }
+    apply_sparse_delta(&mut map, delta, attr, false)?;
     Ok(Value::SparseArray(Box::new(map)))
 }
 
@@ -325,7 +379,7 @@ pub(crate) fn promote_existing_to_sparse(
 }
 
 /// Materializes an existing non-`DenseArray` value into a `Vec<SmallBytes>` for `a+=(...)` fallback.
-pub(super) fn promote_existing_to_dense(existing: Option<&Value>) -> (Vec<SmallBytes>, bool) {
+pub(crate) fn promote_existing_to_dense(existing: Option<&Value>) -> (Vec<SmallBytes>, bool) {
     match existing {
         Some(Value::DenseArray(old)) => (old.clone(), false),
         Some(Value::SparseArray(old)) => (old.values().cloned().collect(), false),
