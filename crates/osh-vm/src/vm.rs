@@ -3,6 +3,7 @@
 pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
+mod line_cache;
 mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;
 mod coproc;
@@ -267,7 +268,9 @@ pub struct ShellVm {
     pub(crate) in_tail_exec: bool,
     pub(crate) sym_underscore: Option<Symbol>,
     sym_cache: [SymCacheSlot; 4],
-    pub(crate) last_line_scan: Option<(usize, usize, u32)>,
+    /// `(unit, end_offset, line)` of the last line lookup. The weak handle keeps the address from
+    /// being reused by another unit.
+    pub(crate) last_line_scan: Option<(std::sync::Weak<HirUnit>, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
     pub(crate) arith_parser: Option<ArithParserFn>,
@@ -369,31 +372,6 @@ impl ShellVm {
     #[inline]
     pub(crate) fn lookup_getopts_off_sym(&mut self, interner: &Arc<Interner>) -> Option<Symbol> {
         self.lookup_sym_cached(3, interner, b"__osh_getopts_off")
-    }
-
-    /// Computes 1-based file line at `offset` in O(N) amortized forward passes across `unit`.
-    pub(crate) fn file_line_at_offset_cached(
-        &mut self,
-        unit: &Arc<HirUnit>,
-        offset: u32,
-    ) -> Option<u32> {
-        if unit.source_line_base == 0 {
-            return None;
-        }
-        let Some(src) = unit.source.as_ref().map(SmallBytes::as_bytes) else {
-            return Some(unit.source_line_base);
-        };
-        let end = (offset.saturating_sub(unit.source_byte_base) as usize).min(src.len());
-        let ptr = Arc::as_ptr(unit) as usize;
-        let line = match self.last_line_scan {
-            Some((c_ptr, prev_end, prev_line)) if c_ptr == ptr && end >= prev_end => prev_line
-                .saturating_add(src[prev_end..end].iter().filter(|&&b| b == b'\n').count() as u32),
-            _ => unit
-                .source_line_base
-                .saturating_add(src[..end].iter().filter(|&&b| b == b'\n').count() as u32),
-        };
-        self.last_line_scan = Some((ptr, end, line));
-        Some(line)
     }
 
     /// Creates a new `ShellVm` with lazy Forge JIT instantiation.
