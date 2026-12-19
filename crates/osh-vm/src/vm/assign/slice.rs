@@ -408,11 +408,7 @@ fn resolve_array_sub_idx<W: OsWorld, B: BuiltinDispatcher<W>>(
             let pat = (!exact).then(|| {
                 osh_pattern::compile_pattern_bytes(
                     pat_bytes,
-                    osh_pattern::PatternOpts {
-                        extended_glob: ctx.state.syntax.extended_glob,
-                        ksh_glob: ctx.state.syntax.ksh_glob,
-                        nocase: ctx.state.policy.glob_nocase,
-                    },
+                    osh_pattern::PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
                 )
             });
             let elems: &[SmallBytes] = if let Some(sym) = var_sym {

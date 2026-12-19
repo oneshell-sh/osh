@@ -1,5 +1,6 @@
 //! Helper parsers for Zsh arithmetic output-base prefixes, `##` character escapes, and dynamic word triggers.
 
+use crate::word::SCAN;
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 
@@ -454,18 +455,12 @@ pub(super) fn scan_embedded_word_pos(input: &[u8], start: usize, is_posix: bool)
 }
 
 fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
-    let rest = &input[start..];
-    if rest.starts_with(b"${") {
-        crate::word::find_matching_brace(input, start + 1).map_or(input.len(), |e| e + 1)
-    } else if rest.starts_with(b"$[") {
-        crate::word::find_bracket_arith_end(input, start + 2).map_or(input.len(), |e| e + 1)
-    } else if rest.starts_with(b"$((") {
-        crate::word::find_arith_end(input, start + 3).map_or(input.len(), |e| e + 2)
-    } else if rest.starts_with(b"$(") {
-        crate::word::find_matching_paren_shell(input, start + 1).map_or(input.len(), |e| e + 1)
-    } else if rest.starts_with(b"$'") {
-        crate::word::skip_ansi_c_quoted(input, start).unwrap_or(input.len())
-    } else if input.get(start) == Some(&b'$') {
+    if input.get(start) != Some(&b'\\')
+        && let Some(end) = SCAN.try_skip_atom(input, start, false)
+    {
+        return end.unwrap_or(input.len());
+    }
+    if input.get(start) == Some(&b'$') {
         let mut pos = start + 1;
         let mut p = pos;
         let mut saw_hash = false;
@@ -498,7 +493,7 @@ fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
                 pos += 1;
             }
             while input.get(pos) == Some(&b'[')
-                && let Some(rb) = crate::param::find_matching_bracket(input, pos)
+                && let Some(rb) = SCAN.find_matching_bracket(input, pos)
             {
                 pos = rb + 1;
             }
@@ -515,12 +510,6 @@ fn scan_embedded_atom(input: &[u8], start: usize, is_posix: bool) -> usize {
             pos += 1;
         }
         pos
-    } else if input.get(start) == Some(&b'\'') {
-        crate::word::skip_single_quoted(input, start).unwrap_or(input.len())
-    } else if input.get(start) == Some(&b'"') {
-        crate::word::skip_double_quoted(input, start).unwrap_or(input.len())
-    } else if input.get(start) == Some(&b'`') {
-        crate::word::skip_backtick(input, start).unwrap_or(input.len())
     } else {
         start
     }

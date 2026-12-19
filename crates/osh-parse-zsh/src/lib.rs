@@ -23,11 +23,9 @@
 
 pub mod arith;
 pub mod compound;
-pub mod cond;
 pub mod lexer;
 pub mod param;
 pub mod parser;
-pub mod redir;
 pub mod word;
 
 #[cfg(test)]
@@ -35,11 +33,14 @@ mod tests;
 #[cfg(test)]
 mod tests_w5a;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, Interner, SourceId, SyntaxOptions};
+use osh_frontend::grammar::Grammar;
+use osh_frontend::runtime::{self, finish_unit};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef, WordId, WordPart};
+use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef};
 
 use crate::parser::ZshParser;
+use crate::word::Zsh;
 
 /// Stateless Zsh dialect frontend implementing [`DialectFrontend`].
 #[derive(Copy, Clone, Default, Eq, PartialEq, Debug)]
@@ -61,27 +62,15 @@ impl DialectFrontend for ZshFrontend {
         view: &SyntaxView<'_>,
         interner: &mut Interner,
     ) -> Result<Option<HirUnit>, Diagnostic> {
-        let start_pos = cursor.pos();
+        let start = cursor.pos();
         let mut unit = HirUnit::new(DialectId::Zsh);
-        let root = {
-            let mut parser = ZshParser::new(cursor, *view, interner, &mut unit);
-            parser.parse_top_unit()
-        };
-        let root = root.map_err(|diag| diag.located_in(cursor.bytes()))?;
-        let Some(root_id) = root else {
-            return Ok(None);
-        };
-        let end_pos = cursor.pos().max(start_pos);
-        let line_base = cursor.line_at_pos(start_pos);
-        let full_bytes = cursor.bytes();
-        unit.source_byte_base = start_pos as u32;
-        unit.source_line_base = line_base;
-        let slice_end = end_pos.min(full_bytes.len());
-        let slice_start = start_pos.min(slice_end);
-        let slice = &full_bytes[slice_start..slice_end];
-        unit.source = Some(SmallBytes::from_slice(slice));
-        unit.set_root(root_id);
-        Ok(Some(unit))
+        let root = ZshParser::new(cursor, *view, interner, &mut unit)
+            .parse_top_unit()
+            .map_err(|diag| diag.located_in(cursor.bytes()))?;
+        Ok(root.map(|root| {
+            finish_unit(&mut unit, root, cursor, start);
+            unit
+        }))
     }
 }
 
@@ -96,66 +85,31 @@ pub fn parse_zsh_all(
     view: &SyntaxView<'_>,
     interner: &mut Interner,
 ) -> Result<Vec<HirUnit>, Diagnostic> {
-    let frontend = ZshFrontend::new();
-    let mut cursor = SourceCursor::new(source_id, source);
-    let mut units = Vec::new();
-    while let Some(unit) = frontend.parse_next_unit(&mut cursor, view, interner)? {
-        units.push(unit);
-    }
-    Ok(units)
+    runtime::parse_all::<ZshFrontend>(source, source_id, view, interner)
 }
 
-/// Parses an already-expanded Zsh arithmetic expression string into a standalone [`HirUnit`].
+/// Parses an arithmetic expression whose expansions have been done.
 ///
 /// # Errors
 ///
 /// Returns an error message when `input` is not a valid arithmetic expression.
 pub fn parse_arith_str(
     interner: &mut Interner,
-    opts: &SyntaxOptions,
+    options: &SyntaxOptions,
     input: &[u8],
 ) -> Result<(HirUnit, ArithId), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let span = Span::new(SourceId(0), 0, input.len() as u32);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let aid = arith::parse_arith_expr_mode(input, span, &mut wctx, false).map_err(|d| d.message)?;
-    Ok((unit, aid))
+    runtime::parse_standalone(interner, options, input, |span, ctx| {
+        arith::parse_arith_expr_mode(input, span, ctx, false)
+    })
 }
 
 /// Runtime parsing in the Zsh dialect.
 pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
     arith: parse_arith_str,
     var_ref: parse_var_ref,
-    text: parse_text,
-    commands: check_commands,
+    text: runtime::parse_text::<Zsh>,
+    commands: runtime::check_commands::<ZshFrontend>,
 };
-
-/// Checks that `text` is a list of complete commands.
-///
-/// # Errors
-///
-/// Returns the first syntax error.
-pub fn check_commands(
-    interner: &mut Interner,
-    opts: &SyntaxOptions,
-    text: &[u8],
-) -> Result<(), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut cursor = SourceCursor::new(SourceId(0), text);
-    loop {
-        match ZshFrontend::new().parse_next_unit(&mut cursor, &view, interner) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(()),
-            Err(diag) => return Err(diag.message),
-        }
-    }
-}
 
 /// Parses the parameter reference at the start of `text`, ignoring whatever follows it.
 ///
@@ -164,47 +118,11 @@ pub fn check_commands(
 /// Returns an error message if a subscript is not closed or is malformed.
 pub fn parse_var_ref(
     interner: &mut Interner,
-    opts: &SyntaxOptions,
+    options: &SyntaxOptions,
     text: &[u8],
 ) -> Result<Option<VarRef>, String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let span = Span::new(SourceId(0), 0, text.len() as u32);
-    let parsed = param::parse_var_ref(text, span, &mut wctx).map_err(|d| d.message)?;
+    let (unit, parsed) = runtime::parse_standalone(interner, options, text, |span, ctx| {
+        param::parse_var_ref(text, span, ctx)
+    })?;
     Ok(parsed.map(|(param, len)| VarRef { unit, param, len }))
-}
-
-/// Parses `text` like a here-document, for values whose expansions have yet to be done.
-///
-/// # Errors
-///
-/// Returns an error message if an expansion in `text` is malformed.
-pub fn parse_text(
-    interner: &mut Interner,
-    opts: &SyntaxOptions,
-    text: &[u8],
-    quoted: bool,
-) -> Result<(HirUnit, WordId), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let span = Span::new(SourceId(0), 0, text.len() as u32);
-    let mut word = word::parse_heredoc_word(text, span, &mut wctx).map_err(|d| d.message)?;
-    if quoted {
-        let parts = std::mem::take(&mut word.parts).into_vec();
-        word.parts.push(WordPart::DoubleQuoted(parts));
-    }
-    let id = unit.alloc_word(word, span);
-    Ok((unit, id))
 }

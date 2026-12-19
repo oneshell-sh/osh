@@ -463,11 +463,9 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));
             }
-            let opts = PatternOpts {
-                extended_glob: ctx.state.syntax.extended_glob,
-                ksh_glob: ctx.state.syntax.ksh_glob,
-                nocase,
-            };
+            let mut opts = PatternOpts::of(&ctx.state.syntax, nocase);
+            // `[[` of Bash has extended globs without `extglob` too.
+            opts.ksh_glob |= ctx.state.policy.dialect == DialectId::Bash;
             let disabled_mask = if ctx.state.disabled_patterns.is_empty() {
                 0
             } else {
@@ -475,10 +473,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.disabled_patterns.iter().map(SmallBytes::as_bytes),
                 )
             };
-            let flags = osh_pattern::PatternCompileFlags {
-                sh_glob: ctx.state.syntax.sh_glob,
-                disabled_mask,
-            };
+            let flags = osh_pattern::PatternCompileFlags { disabled_mask };
             let needs_char_class_env = pb.windows(2).any(|w| w == b"[:");
             let env_ifs = needs_char_class_env
                 .then(|| {

@@ -5,18 +5,19 @@
 
 pub mod arith;
 pub mod compound;
-pub mod cond;
 pub mod lexer;
 pub mod param;
 pub mod parser;
-pub mod scan;
 pub mod word;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, Interner, SourceId, SyntaxOptions};
+use osh_frontend::grammar::Grammar;
+use osh_frontend::runtime::{self, finish_unit};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef, WordId, WordPart};
+use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef};
 
 use crate::parser::BashParser;
+use crate::word::Bash;
 
 /// Stateless Bash 5.x / POSIX dialect frontend implementing [`DialectFrontend`].
 ///
@@ -41,37 +42,24 @@ impl DialectFrontend for BashFrontend {
         view: &SyntaxView<'_>,
         interner: &mut Interner,
     ) -> Result<Option<HirUnit>, Diagnostic> {
-        let start_pos = cursor.pos();
-        let dialect = match view.options.dialect {
+        let start = cursor.pos();
+        let mut unit = HirUnit::new(match view.options.dialect {
             DialectId::Posix => DialectId::Posix,
             _ => DialectId::Bash,
-        };
-        let mut unit = HirUnit::new(dialect);
-        let root = {
-            let mut parser = BashParser::new(cursor, *view, interner, &mut unit, dialect);
-            parser.parse_top_unit()
-        };
-        let root = root.map_err(|diag| diag.located_in(cursor.bytes()));
-        let root = root.inspect_err(|diag| {
-            if diag.discards_line {
-                cursor.set_pos(diag.span.start as usize);
-                let _ = cursor.read_line();
-            }
-        })?;
-        let Some(root_id) = root else {
-            return Ok(None);
-        };
-        let end_pos = cursor.pos().max(start_pos);
-        let line_base = cursor.line_at_pos(start_pos);
-        let full_bytes = cursor.bytes();
-        unit.source_byte_base = start_pos as u32;
-        unit.source_line_base = line_base;
-        let slice_end = end_pos.min(full_bytes.len());
-        let slice_start = start_pos.min(slice_end);
-        let slice = &full_bytes[slice_start..slice_end];
-        unit.source = Some(SmallBytes::from_slice(slice));
-        unit.set_root(root_id);
-        Ok(Some(unit))
+        });
+        let root = BashParser::new(cursor, *view, interner, &mut unit)
+            .parse_top_unit()
+            .map_err(|diag| diag.located_in(cursor.bytes()))
+            .inspect_err(|diag| {
+                if diag.discards_line {
+                    cursor.set_pos(diag.span.start as usize);
+                    cursor.read_line();
+                }
+            })?;
+        Ok(root.map(|root| {
+            finish_unit(&mut unit, root, cursor, start);
+            unit
+        }))
     }
 }
 
@@ -86,66 +74,31 @@ pub fn parse_bash_all(
     view: &SyntaxView<'_>,
     interner: &mut Interner,
 ) -> Result<Vec<HirUnit>, Diagnostic> {
-    let frontend = BashFrontend::new();
-    let mut cursor = SourceCursor::new(source_id, source);
-    let mut units = Vec::new();
-    while let Some(unit) = frontend.parse_next_unit(&mut cursor, view, interner)? {
-        units.push(unit);
-    }
-    Ok(units)
+    runtime::parse_all::<BashFrontend>(source, source_id, view, interner)
 }
 
-/// Parses an already-expanded Bash/POSIX arithmetic expression into a standalone [`HirUnit`].
+/// Parses an arithmetic expression whose expansions have been done.
 ///
 /// # Errors
 ///
 /// Returns an error message when `input` is not a valid arithmetic expression.
 pub fn parse_arith_str(
     interner: &mut Interner,
-    opts: &SyntaxOptions,
+    options: &SyntaxOptions,
     input: &[u8],
 ) -> Result<(HirUnit, ArithId), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let span = Span::new(SourceId(0), 0, input.len() as u32);
-    let id = arith::parse_expanded(input, span, &mut wctx).map_err(|d| d.message)?;
-    Ok((unit, id))
+    runtime::parse_standalone(interner, options, input, |span, ctx| {
+        arith::parse_expanded(input, span, ctx)
+    })
 }
 
 /// Runtime parsing in the Bash dialect.
 pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
     arith: parse_arith_str,
     var_ref: parse_var_ref,
-    text: parse_text,
-    commands: check_commands,
+    text: runtime::parse_text::<Bash>,
+    commands: runtime::check_commands::<BashFrontend>,
 };
-
-/// Checks that `text` is a list of complete commands.
-///
-/// # Errors
-///
-/// Returns the first syntax error.
-pub fn check_commands(
-    interner: &mut Interner,
-    opts: &SyntaxOptions,
-    text: &[u8],
-) -> Result<(), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut cursor = SourceCursor::new(SourceId(0), text);
-    loop {
-        match BashFrontend::new().parse_next_unit(&mut cursor, &view, interner) {
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(()),
-            Err(diag) => return Err(diag.message),
-        }
-    }
-}
 
 /// Parses `text` as one parameter reference, or returns `None` if it is anything else.
 ///
@@ -154,53 +107,17 @@ pub fn check_commands(
 /// Returns an error message if the subscript is malformed.
 pub fn parse_var_ref(
     interner: &mut Interner,
-    opts: &SyntaxOptions,
+    options: &SyntaxOptions,
     text: &[u8],
 ) -> Result<Option<VarRef>, String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let span = Span::new(SourceId(0), 0, text.len() as u32);
-    let parsed = param::parse_var_ref(text, span, &mut wctx).map_err(|d| d.message)?;
-    Ok(parsed.map(|param| VarRef {
+    let (unit, param) = runtime::parse_standalone(interner, options, text, |span, ctx| {
+        param::parse_var_ref(text, span, ctx)
+    })?;
+    Ok(param.map(|param| VarRef {
         unit,
         param,
         len: text.len(),
     }))
-}
-
-/// Parses `text` like a here-document, for values whose expansions have yet to be done.
-///
-/// # Errors
-///
-/// Returns an error message if an expansion in `text` is malformed.
-pub fn parse_text(
-    interner: &mut Interner,
-    opts: &SyntaxOptions,
-    text: &[u8],
-    quoted: bool,
-) -> Result<(HirUnit, WordId), String> {
-    let view = SyntaxView::with_options(opts);
-    let mut unit = HirUnit::new(opts.dialect);
-    let mut wctx = word::WordCtx {
-        source_id: SourceId(0),
-        view: &view,
-        interner,
-        unit: &mut unit,
-    };
-    let span = Span::new(SourceId(0), 0, text.len() as u32);
-    let mut word = word::parse_heredoc_word(text, span, &mut wctx).map_err(|d| d.message)?;
-    if quoted {
-        let parts = std::mem::take(&mut word.parts).into_vec();
-        word.parts.push(WordPart::DoubleQuoted(parts));
-    }
-    let id = unit.alloc_word(word, span);
-    Ok((unit, id))
 }
 
 #[cfg(test)]

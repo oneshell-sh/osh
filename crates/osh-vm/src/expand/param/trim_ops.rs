@@ -70,8 +70,7 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         pat_bytes.as_bytes(),
         PatternOpts {
             extended_glob: ext_glob,
-            ksh_glob: ctx.state.syntax.ksh_glob,
-            nocase: ctx.state.policy.glob_nocase,
+            ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
         },
     )
     .with_multibyte(indexing.is_utf8());
@@ -168,8 +167,7 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         pat_slice,
         PatternOpts {
             extended_glob: ext_glob,
-            ksh_glob: ctx.state.syntax.ksh_glob,
-            nocase: ctx.state.policy.glob_nocase,
+            ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
         },
     )
     .with_multibyte(active_str_indexing(ctx).is_utf8());

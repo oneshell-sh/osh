@@ -1,13 +1,13 @@
 //! Parser for Zsh parameter-expansion flags: the `(...)` in `${(...)name}`.
 
 use osh_core::{SmallBytes, Span};
+use osh_frontend::scan::is_valid_ident;
 use osh_hir::{
     ArithId, CaseFlag, CommentWords, FlagText, FlagTextSource, LengthUnit, PadFlag, PromptFlag,
     QuoteFlag, WordSplitFlag, ZshFlags,
 };
 
 use crate::arith::parse_arith_expr_deferred;
-use crate::lexer::is_valid_ident;
 use crate::word::WordCtx;
 
 /// Finds the closing `)` of a Zsh parameter-expansion or subscript flag group `(...)`,

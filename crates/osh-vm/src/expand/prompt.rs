@@ -536,20 +536,24 @@ fn resolve_prompt_x(state: &ShellState) -> SmallBytes {
 }
 
 pub(crate) fn resolve_uid_username(uid: u32) -> SmallBytes {
-    if let Ok(passwd) = std::fs::read("/etc/passwd") {
-        let uid_str = uid.to_string();
-        for line in passwd.split(|&b| b == b'\n') {
-            let mut fields = line.split(|&b| b == b':');
-            let Some(name) = fields.next() else {
-                continue;
-            };
-            let _pw = fields.next();
-            if fields.next() == Some(uid_str.as_bytes()) && !name.is_empty() {
-                return SmallBytes::from_slice(name);
-            }
-        }
-    }
-    SmallBytes::from(uid.to_string())
+    let uid = uid.to_string();
+    find_passwd_entry(|fields| fields[2] == uid.as_bytes() && !fields[0].is_empty())
+        .map_or_else(|| SmallBytes::from(uid.clone()), |[name, _]| name)
+}
+
+/// Returns the home directory of the user `name`.
+pub(crate) fn user_home(name: &[u8]) -> Option<SmallBytes> {
+    find_passwd_entry(|fields| fields[0] == name).map(|[_, home]| home)
+}
+
+/// Returns the name and the home directory of the first user that `pred` accepts.
+fn find_passwd_entry(pred: impl Fn(&[&[u8]]) -> bool) -> Option<[SmallBytes; 2]> {
+    let passwd = std::fs::read("/etc/passwd").ok()?;
+    passwd.split(|&b| b == b'\n').find_map(|line| {
+        let fields: Vec<&[u8]> = line.split(|&b| b == b':').collect();
+        (fields.len() >= 7 && pred(&fields))
+            .then(|| [fields[0], fields[5]].map(SmallBytes::from_slice))
+    })
 }
 
 fn resolve_prompt_user(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {

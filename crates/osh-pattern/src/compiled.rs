@@ -7,10 +7,12 @@ mod parser;
 
 pub(crate) use anchors::{PatternAnchors, ends_with_bytes, starts_with_bytes};
 pub(crate) use char_class::UnicodeCharClass;
+pub use parser::parse_numeric_range;
+
 use normalize::{classify_node, extract_linear, normalize_node};
 
-use osh_core::SmallBytes;
-use osh_hir::{CharClassItem, ExtGlobKind, GlobPart, HirUnit, WordExpr, WordId, WordPart};
+use osh_core::{DialectId, SmallBytes, SyntaxOptions};
+use osh_hir::ExtGlobKind;
 
 /// Compilation options controlling dialect-specific glob syntax and case sensitivity.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
@@ -19,8 +21,49 @@ pub struct PatternOpts {
     pub extended_glob: bool,
     /// Enable Ksh / Bash `extglob` operators (`?(...)`, `*(...)`, `+(...)`, `@(...)`, `!(...)`).
     pub ksh_glob: bool,
+    /// Read `(`, `|`, `)` and `<` as ordinary characters, as Bash and the `SH_GLOB` of Zsh do.
+    pub sh_glob: bool,
     /// Perform ASCII case-insensitive matching (`NO_CASE_GLOB` / `nocasematch`).
     pub nocase: bool,
+}
+
+/// Adds `raw` to `out` so that a pattern matches it literally.
+pub fn escape_pattern_bytes(raw: &[u8], out: &mut Vec<u8>) {
+    for &b in raw {
+        if matches!(
+            b,
+            b'*' | b'?'
+                | b'['
+                | b']'
+                | b'\\'
+                | b'('
+                | b')'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'#'
+                | b'<'
+                | b'>'
+                | b'-'
+                | b'!'
+        ) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+}
+
+impl PatternOpts {
+    /// Returns the operators that patterns have in a shell with the options `syntax`.
+    #[must_use]
+    pub fn of(syntax: &SyntaxOptions, nocase: bool) -> Self {
+        Self {
+            extended_glob: syntax.extended_glob,
+            ksh_glob: syntax.ksh_glob,
+            sh_glob: syntax.sh_glob || syntax.dialect != DialectId::Zsh,
+            nocase,
+        }
+    }
 }
 
 /// Bitmask constants for Zsh `disable -p` pattern operator suppression.
@@ -65,11 +108,9 @@ pub mod pattern_disable {
     }
 }
 
-/// Extended compilation flags for Zsh `SH_GLOB` and `disable -p` operator suppression.
+/// Extended compilation flags for the `disable -p` operator suppression.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Default, Debug)]
 pub struct PatternCompileFlags {
-    /// Disable Zsh `(a|b)` grouping and `<m-n>` numeric range globbing (`SH_GLOB`).
-    pub sh_glob: bool,
     /// Bitmask of pattern operators disabled via `disable -p` (see [`pattern_disable`]).
     pub disabled_mask: u16,
 }
@@ -180,10 +221,6 @@ impl ByteSet {
                 self.insert(byte.to_ascii_uppercase());
             }
         }
-    }
-
-    pub(crate) fn insert_posix_class(&mut self, name: &[u8]) -> bool {
-        self.insert_posix_class_with_env(name, PatternEnv::default())
     }
 
     pub(crate) fn insert_posix_class_with_env(&mut self, name: &[u8], env: PatternEnv<'_>) -> bool {
@@ -429,143 +466,6 @@ pub fn compile_pattern_bytes_full(
 ) -> Pattern {
     let root = normalize_node(parser::parse_pattern_bytes(pat, opts, env, flags));
     classify_node(root, opts.nocase)
-}
-
-/// Compiles structured [`GlobPart`] operators into a [`Pattern`].
-///
-/// For `WordId`-referencing operators (`ExtGlob`, `ZshNegate`, `ZshExclude`, `ZshRepeat`),
-/// prefer [`compile_glob_parts_in_unit`] when a [`HirUnit`] is available.
-#[must_use]
-pub fn compile_glob_parts(parts: &[GlobPart], opts: PatternOpts) -> Pattern {
-    let nodes = compile_parts_list(None, parts, opts);
-    let root = normalize_node(GlobNode::Seq(nodes));
-    classify_node(root, opts.nocase)
-}
-
-/// Compiles structured [`GlobPart`] operators with full [`HirUnit`] resolution
-/// for nested `WordId` operands.
-#[must_use]
-pub fn compile_glob_parts_in_unit(
-    unit: &HirUnit,
-    parts: &[GlobPart],
-    opts: PatternOpts,
-) -> Pattern {
-    let nodes = compile_parts_list(Some(unit), parts, opts);
-    let root = normalize_node(GlobNode::Seq(nodes));
-    classify_node(root, opts.nocase)
-}
-
-/// Compiles a HIR [`WordExpr`] into a [`Pattern`], keeping literal segments unescaped
-/// and compiling [`WordPart::Glob`] segments into structured glob nodes.
-#[must_use]
-pub fn compile_word_expr_in_unit(unit: &HirUnit, word: &WordExpr, opts: PatternOpts) -> Pattern {
-    let root = normalize_node(compile_word_expr_node(unit, word, opts));
-    classify_node(root, opts.nocase)
-}
-
-fn compile_word_expr_node(unit: &HirUnit, word: &WordExpr, opts: PatternOpts) -> GlobNode {
-    let mut nodes = Vec::with_capacity(word.parts.len());
-    for part in &word.parts {
-        push_word_part(unit, part, opts, &mut nodes);
-    }
-    GlobNode::Seq(nodes)
-}
-
-fn push_word_part(unit: &HirUnit, part: &WordPart, opts: PatternOpts, out: &mut Vec<GlobNode>) {
-    match part {
-        WordPart::Literal { bytes, .. } if !bytes.is_empty() => {
-            out.push(GlobNode::Literal(bytes.clone()));
-        }
-        WordPart::DoubleQuoted(inner) => {
-            for sub in inner {
-                push_word_part(unit, sub, opts, out);
-            }
-        }
-        WordPart::Glob(gp) => {
-            if let Some(node) = compile_single_glob_part(Some(unit), gp, opts) {
-                out.push(node);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn compile_word_id(unit: Option<&HirUnit>, id: WordId, opts: PatternOpts) -> GlobNode {
-    let Some(hir) = unit else {
-        return GlobNode::Literal(SmallBytes::empty());
-    };
-    hir.word(id)
-        .map_or(GlobNode::Literal(SmallBytes::empty()), |(w, _)| {
-            normalize_node(compile_word_expr_node(hir, w, opts))
-        })
-}
-
-fn compile_parts_list(
-    unit: Option<&HirUnit>,
-    parts: &[GlobPart],
-    opts: PatternOpts,
-) -> Vec<GlobNode> {
-    parts
-        .iter()
-        .filter_map(|part| compile_single_glob_part(unit, part, opts))
-        .collect()
-}
-
-fn compile_single_glob_part(
-    unit: Option<&HirUnit>,
-    part: &GlobPart,
-    opts: PatternOpts,
-) -> Option<GlobNode> {
-    match part {
-        GlobPart::Star | GlobPart::GlobStar | GlobPart::GlobStarFollow => Some(GlobNode::Star),
-        GlobPart::Question => Some(GlobNode::AnyByte),
-        GlobPart::CharClass { negated, items } => {
-            let mut set = ByteSet::empty();
-            for item in items {
-                match item {
-                    CharClassItem::Byte(b) => set.insert(*b),
-                    CharClassItem::Range(lo, hi) => set.insert_range(*lo, *hi),
-                    CharClassItem::Named(name) => {
-                        let _ = set.insert_posix_class(name.as_bytes());
-                    }
-                }
-            }
-            if opts.nocase {
-                set.fold_ascii_case();
-            }
-            if *negated {
-                set.invert();
-            }
-            Some(GlobNode::CharClass(set))
-        }
-        GlobPart::ZshNumericRange { start, end } => Some(GlobNode::NumericRange {
-            start: *start,
-            end: *end,
-        }),
-        GlobPart::ExtGlob { kind, patterns } => {
-            let branches: Vec<GlobNode> = patterns
-                .iter()
-                .map(|&id| compile_word_id(unit, id, opts))
-                .collect();
-            Some(wrap_extglob(*kind, normalize_node(GlobNode::Alt(branches))))
-        }
-        GlobPart::ZshNegate(id) => {
-            Some(GlobNode::Negate(Box::new(compile_word_id(unit, *id, opts))))
-        }
-        GlobPart::ZshExclude { include, exclude } => Some(GlobNode::Exclude {
-            include: Box::new(compile_word_id(unit, *include, opts)),
-            excludes: vec![compile_word_id(unit, *exclude, opts)],
-        }),
-        GlobPart::ZshRepeat {
-            pattern,
-            one_or_more,
-        } => Some(GlobNode::Repeat {
-            inner: Box::new(compile_word_id(unit, *pattern, opts)),
-            min: u8::from(*one_or_more),
-            max: None,
-        }),
-        GlobPart::ZshQualifiers(_) => None,
-    }
 }
 
 pub(super) fn wrap_extglob(kind: ExtGlobKind, inner: GlobNode) -> GlobNode {

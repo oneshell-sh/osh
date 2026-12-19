@@ -67,7 +67,7 @@ impl PatternParser<'_> {
 
     #[inline]
     const fn allow_pipe(&self, in_group: bool) -> bool {
-        in_group || !self.flags.sh_glob
+        in_group || !self.opts.sh_glob
     }
 
     fn peek(&self) -> Option<u8> {
@@ -220,7 +220,7 @@ impl PatternParser<'_> {
                 max: None,
             };
         }
-        if !self.flags.sh_glob
+        if !self.opts.sh_glob
             && !self.is_disabled(pattern_disable::PAREN)
             && self.src[self.pos..].starts_with(b"(#c")
             && let Some((min, max, next_pos)) = parse_count_repeat(self.src, self.pos + 3)
@@ -311,7 +311,7 @@ impl PatternParser<'_> {
                     ParsedGlobFlag::Node(self.literal_byte(b'['))
                 }
             }
-            b'(' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::PAREN) => {
+            b'(' if !self.opts.sh_glob && !self.is_disabled(pattern_disable::PAREN) => {
                 if self.opts.extended_glob
                     && self.src.get(self.pos + 1) == Some(&b'#')
                     && let Some((flag, next_pos)) = self.try_parse_glob_flags()
@@ -328,7 +328,7 @@ impl PatternParser<'_> {
                     ParsedGlobFlag::Node(self.literal_byte(b'('))
                 }
             }
-            b'<' if !self.flags.sh_glob && !self.is_disabled(pattern_disable::LT) => {
+            b'<' if !self.opts.sh_glob && !self.is_disabled(pattern_disable::LT) => {
                 if let Some((start, end, next_pos)) = parse_numeric_range(self.src, self.pos + 1) {
                     self.pos = next_pos;
                     ParsedGlobFlag::Node(GlobNode::NumericRange { start, end })
@@ -608,7 +608,11 @@ fn read_bracket_item(src: &[u8], idx: &mut usize) -> Option<BracketItem> {
     }
 }
 
-fn parse_numeric_range(src: &[u8], mut i: usize) -> Option<(Option<u64>, Option<u64>, usize)> {
+/// Parses a range such as `1-9>` at `i`, after its `<`.
+///
+/// Returns its bounds, if it has them, and the position after the `>`.
+#[must_use]
+pub fn parse_numeric_range(src: &[u8], mut i: usize) -> Option<(Option<u64>, Option<u64>, usize)> {
     let start_begin = i;
     while i < src.len() && src[i].is_ascii_digit() {
         i += 1;

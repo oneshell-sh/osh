@@ -73,11 +73,7 @@ pub(crate) fn builtin_alias<W: OsWorld>(
     }
 
     if pattern_mode {
-        let opts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
+        let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         let mut out = Vec::new();
         for arg in rest {
             let pat = compile_pattern_bytes(arg.as_bytes(), opts);
@@ -351,11 +347,7 @@ pub(crate) fn builtin_unalias<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
 
-    let opts = PatternOpts {
-        extended_glob: state.syntax.extended_glob,
-        ksh_glob: state.syntax.ksh_glob,
-        nocase: state.policy.glob_nocase,
-    };
+    let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
 
     let mut status = ExitStatus::SUCCESS;
     for arg in rest {

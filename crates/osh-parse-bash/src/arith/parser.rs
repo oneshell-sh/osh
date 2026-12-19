@@ -5,13 +5,11 @@
 
 use osh_core::{SmallBytes, Span, Symbol, int_constant_len, parse_int_constant};
 use osh_frontend::Diagnostic;
+use osh_frontend::scan::{is_ident_cont, is_ident_start};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithText, ArithUnaryOp};
 
 use super::lexer::{Token, operator, precedence};
-use crate::scan::{
-    find_matching_bracket, find_matching_param_brace, is_ident_cont, is_ident_start,
-};
-use crate::word::{WordCtx, parse_arith_dynamic_word};
+use crate::word::{SCAN, WordCtx, parse_arith_dynamic_word};
 
 /// Nesting beyond this is reported instead of overflowing the stack.
 const MAX_NESTING: u16 = 512;
@@ -172,7 +170,7 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
             .intern(&self.text[self.pos..self.pos + len]);
         let end = self.pos + len;
         let index = if self.text.get(end) == Some(&b'[') {
-            let Some(close) = find_matching_bracket(self.text, end) else {
+            let Some(close) = SCAN.find_matching_bracket(self.text, end) else {
                 return Err(self.error("bad array subscript"));
             };
             let index = self.subscript(&self.text[end + 1..close]);
@@ -216,7 +214,8 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
     /// Reads `$name` or `${…}` at the start of `rest`.
     fn expansion(&mut self, rest: &[u8]) -> Parsed<()> {
         let len = if rest.get(1) == Some(&b'{') {
-            find_matching_param_brace(rest, 1, false).map(|close| close + 1)
+            SCAN.find_matching_param_brace(rest, 1, false)
+                .map(|close| close + 1)
         } else {
             let name = rest[1..].iter().take_while(|&&b| is_ident_cont(b)).count();
             (name > 0).then_some(name + 1)

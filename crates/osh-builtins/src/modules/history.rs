@@ -145,16 +145,9 @@ fn run_fc<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     };
-    let compiled_pat = match_pat.as_ref().map(|p| {
-        compile_pattern_bytes(
-            p.as_bytes(),
-            PatternOpts {
-                extended_glob: state.syntax.extended_glob,
-                ksh_glob: state.syntax.ksh_glob,
-                nocase: false,
-            },
-        )
-    });
+    let compiled_pat = match_pat
+        .as_ref()
+        .map(|p| compile_pattern_bytes(p.as_bytes(), PatternOpts::of(&state.syntax, false)));
 
     let mut slice: Vec<&HistoryEntry> = entries[start_idx..=end_idx].iter().collect();
     if reverse {

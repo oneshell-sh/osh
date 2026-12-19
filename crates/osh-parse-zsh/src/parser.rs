@@ -1,38 +1,107 @@
-mod assign;
+//! The parser for the commands of Zsh.
+
+mod declare;
 
 use osh_core::{Interner, SmallBytes, SourceId, Span};
-use osh_frontend::{Diagnostic, HereDocQueue, SourceCursor, SyntaxView};
-use osh_hir::{
-    AssignScope, Assignment, BlockScopeKind, FuncDefAttrs, HirUnit, ListOp, SimpleCmd, Stmt,
-    StmtId, TimeFormat, WordId,
-};
-use smallvec::SmallVec;
+use osh_frontend::grammar::{AssignGrammar, ClauseGrammar, Grammar, Lookahead, RedirGrammar};
+use osh_frontend::token::{Token, TokenKind};
+use osh_frontend::{Diagnostic, HereDocQueue, ShellInput, SourceCursor, SyntaxView};
+use osh_hir::{AssignScope, HirUnit, SimpleCmd, Stmt, StmtId, TimeFormat};
 
-use crate::lexer::{Lexer, Token, TokenKind};
-use crate::word::{WordCtx, parse_word_expr};
-pub(crate) use assign::token_display_near;
-use assign::{
-    decl_builtin_base_scope, is_decl_flag_arg, is_standalone_bang_end, is_stray_closing_resword,
-    update_decl_scope,
-};
+use crate::lexer::Lexer;
+use crate::word::{WordCtx, Zsh};
+use declare::Declaration;
 
-/// Grammar-context mode under which a lookahead token was lexed.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum LexMode {
-    CmdPos,
-    ArgPos,
-}
-
-/// Incremental recursive-descent Zsh parser lowering directly into [`HirUnit`].
+/// A recursive-descent parser that adds what it parses to a [`HirUnit`].
 pub(crate) struct ZshParser<'src, 'view, 'b, 'c> {
     pub(crate) lexer: Lexer<'src, 'view, 'c>,
     pub(crate) interner: &'b mut Interner,
     pub(crate) unit: &'b mut HirUnit,
-    pub(crate) heredocs: HereDocQueue,
-    pub(crate) brace_depth: usize,
     pub(crate) if_depth: usize,
     pub(crate) loop_depth: usize,
-    peeked: Option<(Token, LexMode)>,
+    heredocs: HereDocQueue,
+    lookahead: Lookahead,
+}
+
+impl<'src, 'view, 'c> Grammar<'src, 'view, 'c> for ZshParser<'src, 'view, '_, 'c> {
+    type Syntax = Zsh;
+
+    fn input(&mut self) -> &mut ShellInput<'src, 'view, 'c> {
+        &mut self.lexer.input
+    }
+
+    fn unit(&mut self) -> &mut HirUnit {
+        self.unit
+    }
+
+    fn heredocs(&mut self) -> &mut HereDocQueue {
+        &mut self.heredocs
+    }
+
+    fn lookahead(&mut self) -> &mut Lookahead {
+        &mut self.lookahead
+    }
+
+    fn word_ctx(&mut self) -> WordCtx<'view, '_> {
+        self.input_and_ctx().1
+    }
+
+    fn input_and_ctx(&mut self) -> (&mut ShellInput<'src, 'view, 'c>, WordCtx<'view, '_>) {
+        let input = &mut self.lexer.input;
+        let ctx = WordCtx::new(input.source_id(), &input.view, self.interner, self.unit);
+        (input, ctx)
+    }
+
+    fn lex(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
+        self.lexer.next_token(cmd_pos)
+    }
+
+    fn parse_pipeline(&mut self) -> Result<StmtId, Diagnostic> {
+        let start = self.peek(true)?.span;
+        let (mut timed, mut negated, mut has_bang) = (None, false, false);
+        loop {
+            if timed.is_none() && self.peek(true)?.is_keyword(b"time") {
+                timed = Some(TimeFormat::Configured);
+            } else if self.peek(true)?.is_keyword(b"!") {
+                negated = !negated;
+                has_bang = true;
+            } else {
+                break;
+            }
+            self.next_tok(true)?;
+        }
+        if has_bang && self.is_at_command_end()? {
+            let stmt = self.make_standalone_bang(negated, start);
+            return self.finish_pipeline(stmt, start, false, timed);
+        }
+        let first = self.parse_command()?;
+        self.finish_pipeline(first, start, negated, timed)
+    }
+
+    fn parse_command(&mut self) -> Result<StmtId, Diagnostic> {
+        let token = self.peek(true)?;
+        match token.kind {
+            TokenKind::ArithCmd(_) => return self.parse_arith_cmd(),
+            TokenKind::LParen => return self.parse_subshell_or_anon_func(),
+            _ => {}
+        }
+        match token.unquoted_word() {
+            Some(b"{" | b"{}") => self.parse_brace_or_try_always(),
+            Some(b"[[") => self.parse_cond_cmd(),
+            Some(b"if") => self.parse_if(),
+            Some(b"while") => self.parse_while_until(false),
+            Some(b"until") => self.parse_while_until(true),
+            Some(b"for") => self.parse_for_or_select(false),
+            Some(b"foreach") => self.parse_foreach(),
+            Some(b"select") => self.parse_for_or_select(true),
+            Some(b"repeat") => self.parse_repeat(),
+            Some(b"case") => self.parse_case(),
+            Some(b"function") => self.parse_function_kw(),
+            Some(b"coproc") => self.parse_coproc(),
+            Some(b"end") => Err(error_near(token)),
+            _ => self.parse_simple_or_funcdef(),
+        }
+    }
 }
 
 impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
@@ -46,660 +115,182 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             lexer: Lexer::new(cursor, view),
             interner,
             unit,
-            heredocs: HereDocQueue::new(),
-            brace_depth: 0,
             if_depth: 0,
             loop_depth: 0,
-            peeked: None,
+            heredocs: HereDocQueue::new(),
+            lookahead: None,
         }
     }
 
-    pub(crate) fn word_ctx(&mut self) -> WordCtx<'_, '_> {
-        let source_id = self.lexer.source_id();
-        let view = self.lexer.view();
-        WordCtx {
-            source_id,
-            view,
-            interner: self.interner,
-            unit: self.unit,
-        }
+    /// Returns `true` if what is next cannot start a command, so a `!` before it stands alone.
+    fn is_at_command_end(&mut self) -> Result<bool, Diagnostic> {
+        let in_braces = self.lexer.brace_depth > 0;
+        let token = self.peek(true)?;
+        Ok(match token.unquoted_word() {
+            Some(b"}") => in_braces,
+            Some(word) => is_closing_keyword(word),
+            None => {
+                token.kind.ends_case_clause()
+                    || matches!(
+                        token.kind,
+                        TokenKind::Semi
+                            | TokenKind::Newline
+                            | TokenKind::Eof
+                            | TokenKind::AndIf
+                            | TokenKind::OrIf
+                            | TokenKind::Amp
+                            | TokenKind::AmpBang
+                            | TokenKind::AmpPipe
+                            | TokenKind::RParen
+                    )
+            }
+        })
     }
 
-    pub(crate) fn alloc_word(&mut self, raw: &[u8], span: Span) -> Result<WordId, Diagnostic> {
-        let word = {
-            let mut ctx = self.word_ctx();
-            parse_word_expr(raw, span, &mut ctx)?
-        };
-        Ok(self.unit.alloc_word(word, span))
-    }
-
-    pub(crate) fn current_source_pos(&self) -> usize {
-        self.peeked.as_ref().map_or_else(
-            || self.lexer.current_span().start as usize,
-            |(t, _)| t.span.start as usize,
+    pub(crate) fn make_standalone_bang(&mut self, negated: bool, span: Span) -> osh_hir::StmtId {
+        let val = i64::from(!negated);
+        let aid = self.unit.alloc_arith(osh_hir::ArithExpr::Int(val), span);
+        self.unit.alloc_stmt(
+            osh_hir::Stmt::ArithCmd {
+                expr: aid,
+                redirs: smallvec::SmallVec::new(),
+            },
+            span,
         )
     }
 
-    pub(crate) fn peek(&mut self, cmd_pos: bool) -> Result<&Token, Diagnostic> {
-        let mode = if cmd_pos {
-            LexMode::CmdPos
-        } else {
-            LexMode::ArgPos
-        };
-        if let Some((tok, cached)) = &self.peeked {
-            debug_assert!(
-                !matches!(tok.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
-                    || tok.is_keyword(b"}")
-                    || *cached == mode,
-                "stale lookahead token lexed in {cached:?} consumed in {mode:?}: {tok:?}"
-            );
-        } else {
-            self.lexer.brace_depth = self.brace_depth;
-            self.peeked = Some((self.lexer.next_token(cmd_pos)?, mode));
-        }
-        Ok(&self.peeked.as_ref().expect("just filled").0)
-    }
-
-    pub(crate) fn next_tok(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
-        let mode = if cmd_pos {
-            LexMode::CmdPos
-        } else {
-            LexMode::ArgPos
-        };
-        if let Some((tok, cached)) = self.peeked.take() {
-            debug_assert!(
-                !matches!(tok.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
-                    || tok.is_keyword(b"}")
-                    || cached == mode,
-                "stale lookahead token lexed in {cached:?} consumed in {mode:?}: {tok:?}"
-            );
-            return Ok(tok);
-        }
-        self.lexer.brace_depth = self.brace_depth;
-        self.lexer.next_token(cmd_pos)
-    }
-
-    pub(crate) fn put_back(&mut self, tok: Token, mode: LexMode) {
-        self.peeked = Some((tok, mode));
-    }
-
-    pub(crate) fn has_peeked(&self) -> bool {
-        self.peeked.is_some()
-    }
-
-    pub(crate) fn take_peeked_if(&mut self, pred: impl FnOnce(&Token) -> bool) -> Option<Token> {
-        if self.peeked.as_ref().is_some_and(|(t, _)| pred(t)) {
-            self.peeked.take().map(|(t, _)| t)
-        } else {
-            None
-        }
-    }
-
-    /// Parses one complete top-level command unit (a single physical line's list,
-    /// spanning lines as needed for compound commands, line continuations, and heredocs).
-    pub(crate) fn parse_top_unit(&mut self) -> Result<Option<StmtId>, Diagnostic> {
-        self.skip_newlines()?;
-        if self.peek(true)?.kind == TokenKind::Eof {
-            return Ok(None);
-        }
-        let (mut lhs, mut prev_async) = self.parse_list_item()?;
-        loop {
-            if prev_async {
-                match self.peek(true)?.kind {
-                    TokenKind::Newline => {
-                        self.next_tok(true)?;
-                        self.drain_heredocs()?;
-                        break;
-                    }
-                    TokenKind::Eof => {
-                        self.drain_heredocs()?;
-                        break;
-                    }
-                    TokenKind::Semi => {
-                        self.next_tok(false)?;
-                        match self.peek(true)?.kind {
-                            TokenKind::Newline => {
-                                self.next_tok(true)?;
-                                self.drain_heredocs()?;
-                                break;
-                            }
-                            TokenKind::Eof => break,
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-                let span = self.lexer.current_span();
-                let (rhs, rhs_async) = self.parse_list_item()?;
-                lhs = self.unit.alloc_stmt(
-                    Stmt::List {
-                        first: lhs,
-                        op: ListOp::Seq,
-                        second: rhs,
-                    },
-                    span,
-                );
-                prev_async = rhs_async;
-                continue;
-            }
-            match self.peek(true)?.kind {
-                TokenKind::Semi => {
-                    let sep = self.next_tok(true)?;
-                    match self.peek(true)?.kind {
-                        TokenKind::Newline => {
-                            self.next_tok(true)?;
-                            self.drain_heredocs()?;
-                            break;
-                        }
-                        TokenKind::Eof => break,
-                        _ => {
-                            let (rhs, rhs_async) = self.parse_list_item()?;
-                            lhs = self.unit.alloc_stmt(
-                                Stmt::List {
-                                    first: lhs,
-                                    op: ListOp::Seq,
-                                    second: rhs,
-                                },
-                                sep.span,
-                            );
-                            prev_async = rhs_async;
-                        }
-                    }
-                }
-                TokenKind::Newline => {
-                    self.next_tok(true)?;
-                    self.drain_heredocs()?;
-                    break;
-                }
-                TokenKind::Eof => {
-                    self.drain_heredocs()?;
-                    break;
-                }
-                _ => {
-                    let bad = self.next_tok(true)?;
-                    return Err(Diagnostic::new(bad.span, "unexpected token at command end"));
-                }
-            }
-        }
-        self.drain_heredocs()?;
-        Ok(Some(lhs))
-    }
-
-    pub(crate) fn parse_compound_list(
-        &mut self,
-        stop: impl Fn(&Token) -> bool,
-    ) -> Result<StmtId, Diagnostic> {
-        loop {
-            self.skip_newlines()?;
-            if self.peek(true)?.kind == TokenKind::Semi {
-                let _s = self.next_tok(true)?;
-                continue;
-            }
-            break;
-        }
-        if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
-            let span = self.lexer.current_span();
-            return Ok(self.unit.alloc_stmt(Stmt::Empty, span));
-        }
-        let (mut lhs, mut prev_async) = self.parse_list_item()?;
-        loop {
-            if prev_async {
-                loop {
-                    self.skip_newlines()?;
-                    if self.peek(true)?.kind == TokenKind::Semi {
-                        let _ = self.next_tok(true)?;
-                        continue;
-                    }
-                    break;
-                }
-                if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
-                    return Ok(lhs);
-                }
-                let span = self.lexer.current_span();
-                let (rhs, rhs_async) = self.parse_list_item()?;
-                lhs = self.unit.alloc_stmt(
-                    Stmt::List {
-                        first: lhs,
-                        op: ListOp::Seq,
-                        second: rhs,
-                    },
-                    span,
-                );
-                prev_async = rhs_async;
-                continue;
-            }
-            match self.peek(true)?.kind {
-                TokenKind::Semi | TokenKind::Newline => {
-                    let sep = self.next_tok(true)?;
-                    if sep.kind == TokenKind::Newline {
-                        self.drain_heredocs()?;
-                    }
-                    loop {
-                        self.skip_newlines()?;
-                        if self.peek(true)?.kind == TokenKind::Semi {
-                            let _ = self.next_tok(true)?;
-                            continue;
-                        }
-                        break;
-                    }
-                    if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
-                        return Ok(lhs);
-                    }
-                    let (rhs, rhs_async) = self.parse_list_item()?;
-                    lhs = self.unit.alloc_stmt(
-                        Stmt::List {
-                            first: lhs,
-                            op: ListOp::Seq,
-                            second: rhs,
-                        },
-                        sep.span,
-                    );
-                    prev_async = rhs_async;
-                }
-                _ => return Ok(lhs),
-            }
-        }
-    }
-
-    fn parse_list_item(&mut self) -> Result<(StmtId, bool), Diagnostic> {
-        let item = self.parse_and_or()?;
-        match self.peek(true)?.kind {
-            TokenKind::Amp | TokenKind::AmpBang | TokenKind::AmpPipe => {
-                let sep = self.next_tok(true)?;
-                let op = if sep.kind == TokenKind::Amp {
-                    ListOp::Async
-                } else {
-                    ListOp::Disown
-                };
-                let empty = self.unit.alloc_stmt(Stmt::Empty, sep.span);
-                Ok((
-                    self.unit.alloc_stmt(
-                        Stmt::List {
-                            first: item,
-                            op,
-                            second: empty,
-                        },
-                        sep.span,
-                    ),
-                    true,
-                ))
-            }
-            _ => Ok((item, false)),
-        }
-    }
-
-    pub(crate) fn parse_and_or(&mut self) -> Result<StmtId, Diagnostic> {
-        let first = self.parse_pipeline()?;
-        self.finish_and_or_from(first)
-    }
-
-    pub(crate) fn finish_and_or_from(&mut self, mut lhs: StmtId) -> Result<StmtId, Diagnostic> {
-        loop {
-            let op = match self.peek(true)?.kind {
-                TokenKind::AndIf => ListOp::And,
-                TokenKind::OrIf => ListOp::Or,
-                _ => return Ok(lhs),
-            };
-            let op_tok = self.next_tok(true)?;
-            self.skip_newlines_and_semis()?;
-            let rhs = self.parse_pipeline()?;
-            let lhs_span = self.unit.stmt(lhs).map_or(op_tok.span, |(_, s)| *s);
-            let rhs_span = self.unit.stmt(rhs).map_or(op_tok.span, |(_, s)| *s);
-            let list_span = Span::new(lhs_span.source, lhs_span.start, rhs_span.end);
-            lhs = self.unit.alloc_stmt(
-                Stmt::List {
-                    first: lhs,
-                    op,
-                    second: rhs,
-                },
-                list_span,
-            );
-        }
-    }
-
-    fn parse_pipeline(&mut self) -> Result<StmtId, Diagnostic> {
-        let mut timed = None;
-        let mut negated = false;
-        let start_span = self.peek(true)?.span;
-
-        let mut saw_bang = false;
-        loop {
-            if timed.is_none() && self.peek(true)?.is_keyword(b"time") {
-                let _t = self.next_tok(true)?;
-                timed = Some(TimeFormat::Configured);
-            } else if self.peek(true)?.is_keyword(b"!") {
-                let _b = self.next_tok(true)?;
-                negated = !negated;
-                saw_bang = true;
-            } else {
-                break;
-            }
-        }
-
-        let brace_depth = self.brace_depth;
-        if saw_bang && is_standalone_bang_end(self.peek(true)?, brace_depth) {
-            let stmt = self.make_standalone_bang(negated, start_span);
-            return self.finish_pipeline_from(stmt, start_span, false, timed);
-        }
-
-        let first = self.parse_command()?;
-        self.finish_pipeline_from(first, start_span, negated, timed)
-    }
-
-    pub(crate) fn finish_pipeline_from(
-        &mut self,
-        first: StmtId,
-        start_span: Span,
-        negated: bool,
-        timed: Option<TimeFormat>,
-    ) -> Result<StmtId, Diagnostic> {
-        let mut stages: SmallVec<[StmtId; 4]> = SmallVec::new();
-        let mut pipe_stderr: SmallVec<[bool; 4]> = SmallVec::new();
-        stages.push(first);
-
-        loop {
-            let is_err = match self.peek(true)?.kind {
-                TokenKind::Pipe => false,
-                TokenKind::PipeAmp => true,
-                _ => break,
-            };
-            let _op = self.next_tok(true)?;
-            self.skip_newlines_and_semis()?;
-            pipe_stderr.push(is_err);
-            stages.push(self.parse_command()?);
-        }
-
-        if stages.len() == 1 && !negated && timed.is_none() {
-            return Ok(first);
-        }
-        Ok(self.unit.alloc_stmt(
-            Stmt::Pipeline {
-                stages,
-                pipe_stderr,
-                negated,
-                timed,
-            },
-            start_span,
-        ))
-    }
-
-    pub(crate) fn parse_command(&mut self) -> Result<StmtId, Diagnostic> {
-        let tok = self.peek(true)?;
-        match tok.kind {
-            TokenKind::ArithCmd(_) => self.parse_arith_cmd(),
-            TokenKind::LParen => self.parse_subshell_or_anon_func(),
-            _ => match tok.unquoted_word() {
-                Some(b"{" | b"{}") => self.parse_brace_or_try_always(),
-                Some(b"[[") => self.parse_cond_cmd(),
-                Some(b"if") => self.parse_if(),
-                Some(b"while") => self.parse_while_until(false),
-                Some(b"until") => self.parse_while_until(true),
-                Some(b"for") => self.parse_for_or_select(false),
-                Some(b"foreach") => self.parse_foreach(),
-                Some(b"select") => self.parse_for_or_select(true),
-                Some(b"repeat") => self.parse_repeat(),
-                Some(b"case") => self.parse_case(),
-                Some(b"function") => self.parse_function_kw(),
-                Some(b"coproc") => self.parse_coproc(),
-                Some(b"end") => {
-                    let bad = self.next_tok(true)?;
-                    Err(Diagnostic::new(bad.span, "parse error near `end'"))
-                }
-                _ => self.parse_simple_or_funcdef(),
-            },
-        }
-    }
-
     fn parse_simple_or_funcdef(&mut self) -> Result<StmtId, Diagnostic> {
-        let start_span = self.peek(true)?.span;
-        let mut assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
-        let mut args: SmallVec<[WordId; 4]> = SmallVec::new();
-        let mut redirs: SmallVec<[osh_hir::RedirId; 2]> = SmallVec::new();
-        let mut next_alias_cmd_pos = true;
-        let mut decl_scope: Option<AssignScope> = None;
-        let mut decl_is_local = false;
-        let mut decl_is_readonly = false;
-        let mut decl_needs_predeclare = false;
-        let mut any_arg_from_alias = false;
-        let mut alias_func_name: Option<SmallBytes> = None;
-        let mut decl_flags_done = false;
-        let mut decl_has_non_flag_args = false;
-        let mut decl_array_assigns: SmallVec<[Assignment; 2]> = SmallVec::new();
-
+        let start = self.peek(true)?.span;
+        let mut command = SimpleCmd::default();
+        let mut declaration: Option<Declaration> = None;
+        let mut next_can_be_alias = false;
+        let mut name_alias: Option<SmallBytes> = None;
         loop {
-            let cmd_pos = args.is_empty() || next_alias_cmd_pos;
-            if let Some(r) = self.try_parse_redir_with_pos(cmd_pos)? {
-                redirs.push(r);
+            let is_first = command.args.is_empty();
+            self.lexer.in_declaration = declaration.is_some();
+            self.lexer.after_blank_alias = next_can_be_alias;
+            if let Some(redir) = self.parse_redir(is_first)? {
+                command.redirs.push(redir);
                 continue;
             }
-            if self.brace_depth > 0
-                && (!self.lexer.view().options.ignore_braces || cmd_pos)
-                && self.peek(cmd_pos)?.is_keyword(b"}")
-            {
+            let ignores_braces = self.lexer.input.view.options.ignore_braces;
+            let in_braces = self.lexer.brace_depth > 0 && (!ignores_braces || is_first);
+            let token = self.peek(is_first)?;
+            if in_braces && token.is_keyword(b"}") {
                 break;
             }
-            match self.peek(cmd_pos)?.kind {
-                TokenKind::Word(_) => {
-                    let tok = self.next_tok(cmd_pos)?;
-                    if tok.from_alias {
-                        any_arg_from_alias = true;
-                        if let Some(name) = self.lexer.last_alias_name() {
-                            alias_func_name = Some(SmallBytes::from_slice(name));
-                        }
-                    }
-                    next_alias_cmd_pos = tok.alias_allows_next;
-                    let TokenKind::Word(raw) = tok.kind else {
-                        unreachable!();
-                    };
-                    if args.is_empty()
-                        && let Some(assign) = self.try_parse_assignment(&raw, tok.span)?
-                    {
-                        assigns.push(assign);
-                        continue;
-                    }
-                    if args.is_empty() && !tok.quoted {
-                        let resword_disabled = self
-                            .lexer
-                            .view()
-                            .aliases
-                            .is_resword_disabled(raw.as_bytes());
-                        if assigns.is_empty()
-                            && redirs.is_empty()
-                            && !resword_disabled
-                            && is_stray_closing_resword(raw.as_bytes())
-                        {
-                            return Err(Diagnostic::new(
-                                tok.span,
-                                format!(
-                                    "parse error near `{}'",
-                                    String::from_utf8_lossy(raw.as_bytes())
-                                ),
-                            ));
-                        }
-                        decl_scope = if resword_disabled {
-                            None
-                        } else {
-                            decl_builtin_base_scope(raw.as_bytes())
-                        };
-                        decl_is_local = decl_scope == Some(AssignScope::Local);
-                        decl_is_readonly = !resword_disabled && raw.as_bytes() == b"readonly";
-                        if !resword_disabled && matches!(raw.as_bytes(), b"readonly" | b"export") {
-                            decl_needs_predeclare = true;
-                        }
-                    } else if let Some(scope) = decl_scope.as_mut() {
-                        if !decl_flags_done && !tok.quoted && is_decl_flag_arg(raw.as_bytes()) {
-                            if raw.as_bytes() == b"--" {
-                                decl_flags_done = true;
-                            } else {
-                                let fb = raw.as_bytes();
-                                if fb.first() == Some(&b'-') {
-                                    for &ch in &fb[1..] {
-                                        if ch == b'r' {
-                                            decl_is_readonly = true;
-                                            decl_needs_predeclare = true;
-                                        } else if matches!(
-                                            ch,
-                                            b'U' | b'l'
-                                                | b'u'
-                                                | b'x'
-                                                | b'H'
-                                                | b'g'
-                                                | b'T'
-                                                | b'P'
-                                                | b'L'
-                                                | b'R'
-                                                | b'Z'
-                                        ) || (decl_is_local && ch == b'A')
-                                        {
-                                            decl_needs_predeclare = true;
-                                        }
-                                    }
-                                }
-                                update_decl_scope(scope, fb);
-                            }
-                        } else if let Some(arr_assign) =
-                            self.try_parse_decl_array_assign(&raw, tok.span, *scope)?
-                        {
-                            decl_array_assigns.push(arr_assign);
-                            continue;
-                        } else if let Some(wid) =
-                            self.try_alloc_decl_scalar_assign_word(&raw, tok.span)?
-                        {
-                            decl_has_non_flag_args = true;
-                            args.push(wid);
-                            continue;
-                        } else {
-                            decl_has_non_flag_args = true;
-                        }
-                    }
-                    args.push(self.alloc_word(raw.as_bytes(), tok.span)?);
-                }
-                TokenKind::LParen
-                    if assigns.is_empty()
-                        && redirs.is_empty()
-                        && !args.is_empty()
-                        && decl_array_assigns.is_empty() =>
+            let is_func_def = token.kind == TokenKind::LParen
+                && command.assigns.is_empty()
+                && command.redirs.is_empty()
+                && !is_first
+                && declaration.as_ref().is_none_or(|d| d.arrays.is_empty());
+            if is_func_def {
+                let paren = self.next_tok(false)?;
+                self.expect_func_paren()?;
+                if let Some(alias) = name_alias
+                    && !paren.from_alias
+                    && !self.lexer.input.view.options.alias_func_def
                 {
-                    let lp = self.next_tok(false)?;
-                    let rp = self.next_tok(false)?;
-                    if rp.kind != TokenKind::RParen {
-                        return Err(Diagnostic::new(
-                            rp.span,
-                            "expected ')' after '(' in function definition",
-                        ));
-                    }
-                    if any_arg_from_alias
-                        && !lp.from_alias
-                        && !self.lexer.view().options.alias_func_def
-                    {
-                        let alias_label = alias_func_name
-                            .as_ref()
-                            .map(|b| String::from_utf8_lossy(b.as_bytes()).into_owned())
-                            .unwrap_or_default();
-                        return Err(Diagnostic::new(
-                            start_span,
-                            format!(
-                                "defining function based on alias `{alias_label}'\nosh: parse error near `()'"
-                            ),
-                        ));
-                    }
-                    self.skip_newlines()?;
-                    let body_start = self.peek(true)?.span.start as usize;
-                    let body = self.parse_command()?;
-                    let body_end = self.peeked.as_ref().map_or_else(
-                        || self.lexer.current_span().start as usize,
-                        |(t, _)| t.span.start as usize,
+                    let alias = String::from_utf8_lossy(alias.as_bytes()).into_owned();
+                    let message = format!(
+                        "defining function based on alias `{alias}'\nosh: parse error near `()'"
                     );
-                    let source_text = self
-                        .lexer
-                        .source_slice(body_start, body_end)
-                        .map(|s| SmallBytes::from_slice(s.trim_ascii()));
-                    let trailing = self.parse_trailing_redirs()?;
-                    let has_trailing_redirs = !trailing.is_empty();
-                    let body = if has_trailing_redirs {
-                        self.unit.alloc_stmt(
-                            Stmt::Block {
-                                body,
-                                scope: BlockScopeKind::Shared,
-                                redirs: trailing,
-                            },
-                            start_span,
-                        )
-                    } else {
-                        body
-                    };
-                    let names: SmallVec<[WordId; 1]> = args.into_iter().collect();
-                    return Ok(self.unit.alloc_stmt(
-                        Stmt::FuncDef {
-                            names,
-                            body,
-                            attrs: FuncDefAttrs {
-                                sticky_emulation: None,
-                                has_trailing_redirs,
-                                traced: false,
-                                source_text,
-                            },
-                        },
-                        start_span,
-                    ));
+                    return Err(Diagnostic::new(start, message));
                 }
-                _ => break,
+                return self.finish_func_def(command.args.into_iter().collect(), false, start);
             }
+            if !matches!(token.kind, TokenKind::Word(_)) {
+                break;
+            }
+            let token = self.next_tok(is_first)?;
+            let TokenKind::Word(raw) = &token.kind else {
+                break;
+            };
+            let (raw, span) = (raw.as_bytes(), token.span);
+            if token.from_alias {
+                name_alias.clone_from(&self.lexer.last_alias_name);
+            }
+            next_can_be_alias = token.alias_allows_next;
+            if is_first {
+                if let Some(assignment) = self.parse_assignment(raw, span)? {
+                    command.assigns.push(assignment);
+                    continue;
+                }
+                let is_disabled = self.lexer.input.view.aliases.is_resword_disabled(raw);
+                if !token.quoted && !is_disabled {
+                    let is_bare = command.assigns.is_empty() && command.redirs.is_empty();
+                    if is_bare && (is_closing_keyword(raw) || matches!(raw, b"}" | b"end")) {
+                        return Err(error_near(&token));
+                    }
+                    declaration = Declaration::of_builtin(raw);
+                }
+            } else if let Some(declaration) = &mut declaration
+                && !declaration.is_option(raw, token.quoted)
+            {
+                let scope = declaration.scope;
+                if let Some(array) = self.parse_array_assignment(raw, span, scope)? {
+                    declaration.arrays.push(array);
+                    continue;
+                }
+                declaration.has_scalars = true;
+                if let Some(word) = self.parse_assignment_arg(raw, span)? {
+                    command.args.push(word);
+                    continue;
+                }
+            }
+            command.args.push(self.alloc_word(raw, span)?);
         }
+        self.lexer.in_declaration = false;
+        self.lexer.after_blank_alias = false;
 
-        if !decl_array_assigns.is_empty() {
-            return Ok(self.finalize_decl_array_assigns(
-                assigns,
-                args,
-                redirs,
-                decl_array_assigns,
-                decl_has_non_flag_args,
-                decl_needs_predeclare,
-                decl_is_readonly,
-                start_span,
-            ));
+        if let Some(declaration) = declaration
+            && !declaration.arrays.is_empty()
+        {
+            return Ok(self.finish_declaration(declaration, command, start));
         }
-
-        if assigns.is_empty() && args.is_empty() && redirs.is_empty() {
+        if command == SimpleCmd::default() {
             let bad = self.next_tok(false)?;
             if bad.kind == TokenKind::Eof {
                 return Err(Diagnostic::new(bad.span, "expected command"));
             }
-            return Err(Diagnostic::new(
-                bad.span,
-                format!("parse error near `{}'", assign::token_display_near(&bad)),
-            ));
+            return Err(error_near(&bad));
         }
-
-        if !args.is_empty() {
-            for a in &mut assigns {
-                a.scope = AssignScope::EnvPrefix;
+        if !command.args.is_empty() {
+            for assignment in &mut command.assigns {
+                assignment.scope = AssignScope::EnvPrefix;
             }
         }
-
-        Ok(self.unit.alloc_stmt(
-            Stmt::Simple(SimpleCmd {
-                assigns,
-                args,
-                redirs,
-            }),
-            start_span,
-        ))
+        Ok(self.unit.alloc_stmt(Stmt::Simple(command), start))
     }
 }
 
-/// Recursively parses a nested shell snippet (for `$(...)`, `` `...` ``, `<(...)`, etc.)
-/// directly into `unit`.
+/// Returns `true` for reserved words that end a part of a compound command.
+fn is_closing_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"then" | b"elif" | b"else" | b"fi" | b"do" | b"done" | b"esac"
+    )
+}
+
+/// Returns the error that Zsh reports for a token that cannot be here.
+pub(crate) fn error_near(token: &Token) -> Diagnostic {
+    Diagnostic::new(
+        token.span,
+        format!("parse error near `{}'", token.display()),
+    )
+}
+
+/// Parses the code of a substitution into `unit`.
 pub(crate) fn parse_nested_stmt(
-    bytes: &[u8],
+    source: &[u8],
     source_id: SourceId,
     view: &SyntaxView<'_>,
     interner: &mut Interner,
     unit: &mut HirUnit,
 ) -> Result<StmtId, Diagnostic> {
-    let mut cursor = SourceCursor::new(source_id, bytes);
+    let mut cursor = SourceCursor::new(source_id, source);
     let mut parser = ZshParser::new(&mut cursor, *view, interner, unit);
-    let stmt = parser.parse_compound_list(|t| t.kind == TokenKind::Eof)?;
+    let list = parser.parse_commands(|token| token.kind == TokenKind::Eof)?;
     parser.drain_heredocs()?;
-    Ok(stmt)
+    Ok(list)
 }

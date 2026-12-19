@@ -158,11 +158,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !matches!(val, ParamVal::Assoc(_))
         && let Some((lhs_parts, rhs_parts)) = range::split_parts_at_top_level_comma(&word.parts)
     {
-        let opts = PatternOpts {
-            extended_glob: ctx.state.syntax.extended_glob,
-            ksh_glob: ctx.state.syntax.ksh_glob,
-            nocase: ctx.state.policy.glob_nocase,
-        };
+        let opts = PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase);
         let base = ctx.state.policy.array_base;
         if let Some(sliced) = range::try_apply_pattern_range_parts(
             ctx, unit, val, &lhs_parts, &rhs_parts, opts, base,
@@ -228,11 +224,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         let words = scalar::split_scalar_sub_words(ctx, s.as_bytes(), &flags);
         let base = ctx.state.policy.array_base;
         if let Some(mode) = flags.mode {
-            let opts = PatternOpts {
-                extended_glob: ctx.state.syntax.extended_glob,
-                ksh_glob: ctx.state.syntax.ksh_glob,
-                nocase: ctx.state.policy.glob_nocase,
-            };
+            let opts = PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase);
             let begin = match &flags.begin_expr {
                 Some(expr) => Some(coerce_scalar_to_arith(ctx, expr.as_bytes(), 0)?.to_int()),
                 None => None,
@@ -283,11 +275,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     };
 
-    let opts = PatternOpts {
-        extended_glob: ctx.state.syntax.extended_glob,
-        ksh_glob: ctx.state.syntax.ksh_glob,
-        nocase: ctx.state.policy.glob_nocase,
-    };
+    let opts = PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase);
     let base = ctx.state.policy.array_base;
 
     let begin = match &flags.begin_expr {

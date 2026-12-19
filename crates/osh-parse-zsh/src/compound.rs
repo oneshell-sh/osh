@@ -1,721 +1,447 @@
-mod case_fn;
-use case_fn::{EnclosingScope, is_cond_list_continuation, is_valid_loop_var};
+//! The compound commands of Zsh.
 
-use osh_core::Span;
+mod function;
+
+use osh_core::{Span, Symbol};
 use osh_frontend::Diagnostic;
-use osh_hir::{BlockScopeKind, ListOp, LoopStmt, Stmt, StmtId, WordId};
-use smallvec::SmallVec;
+use osh_frontend::grammar::{ClauseGrammar, Grammar, RedirGrammar};
+use osh_frontend::scan::is_valid_ident;
+use osh_frontend::token::{Token, TokenKind};
+use osh_hir::{BlockScopeKind, ListOp, LoopStmt, RedirId, Stmt, StmtId, WordId};
+use smallvec::{SmallVec, smallvec};
 
-use crate::arith::{parse_arith_expr, parse_arith_expr_deferred, split_cfor_clauses};
-use crate::cond::parse_cond_expr;
-use crate::lexer::{Token, TokenKind};
-use crate::parser::ZshParser;
-use crate::word::WordCtx;
+use crate::parser::{ZshParser, error_near};
 
 impl ZshParser<'_, '_, '_, '_> {
     pub(crate) fn parse_brace_or_try_always(&mut self) -> Result<StmtId, Diagnostic> {
-        let open = self.next_tok(true)?;
-        let body = if open.is_keyword(b"{}") {
-            self.unit.alloc_stmt(Stmt::Empty, open.span)
-        } else {
-            self.brace_depth += 1;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
-            self.brace_depth -= 1;
-            let close = self.next_tok(true)?;
-            if !close.is_keyword(b"}") {
-                return Err(Diagnostic::new(
-                    close.span,
-                    "expected '}' closing brace group",
-                ));
-            }
-            body
-        };
+        let start = self.peek(true)?.span;
+        let body = self.parse_braces()?;
         let redirs = self.parse_trailing_redirs()?;
-        let try_stmt = self.unit.alloc_stmt(
-            Stmt::Block {
-                body,
-                scope: BlockScopeKind::Shared,
-                redirs,
-            },
-            open.span,
-        );
-        if (self.has_peeked() && self.peek(true)?.is_keyword(b"always"))
-            || (!self.has_peeked() && self.lexer.is_keyword_ahead(b"always"))
-        {
-            let _always = self.next_tok(true)?;
-            self.skip_newlines()?;
-            let always_open = self.next_tok(true)?;
-            let always_inner = if always_open.is_keyword(b"{}") {
-                self.unit.alloc_stmt(Stmt::Empty, always_open.span)
-            } else if always_open.is_keyword(b"{") {
-                self.brace_depth += 1;
-                let inner = self.parse_compound_list(|t| t.is_keyword(b"}"))?;
-                self.brace_depth -= 1;
-                let always_close = self.next_tok(true)?;
-                if !always_close.is_keyword(b"}") {
-                    return Err(Diagnostic::new(
-                        always_close.span,
-                        "expected '}' closing 'always' block",
-                    ));
-                }
-                inner
-            } else {
-                return Err(Diagnostic::new(
-                    always_open.span,
-                    "expected '{' after 'always'",
-                ));
-            };
-            let always_redirs = self.parse_trailing_redirs()?;
-            let always_body = if always_redirs.is_empty() {
-                always_inner
-            } else {
-                self.unit.alloc_stmt(
-                    Stmt::Block {
-                        body: always_inner,
-                        scope: BlockScopeKind::Shared,
-                        redirs: always_redirs,
-                    },
-                    always_open.span,
-                )
-            };
-            return Ok(self.unit.alloc_stmt(
-                Stmt::TryAlways {
-                    try_body: try_stmt,
-                    always_body,
-                },
-                open.span,
+        let group = Stmt::Block {
+            body,
+            scope: BlockScopeKind::Shared,
+            redirs,
+        };
+        let group = self.unit.alloc_stmt(group, start);
+        let has_always = match self.lookahead() {
+            Some((token, _)) => token.is_keyword(b"always"),
+            None => self.input().is_keyword_ahead(b"always"),
+        };
+        if !has_always {
+            return Ok(group);
+        }
+        self.next_tok(true)?;
+        self.skip_newlines()?;
+        let start_always = self.peek(true)?.span;
+        let always_body = self.parse_braces()?;
+        let redirs = self.parse_trailing_redirs()?;
+        let always_body = self.redirect_stmt(always_body, redirs, start_always);
+        let command = Stmt::TryAlways {
+            try_body: group,
+            always_body,
+        };
+        Ok(self.unit.alloc_stmt(command, start))
+    }
+
+    /// Parses `{ commands }`.
+    fn parse_braces(&mut self) -> Result<StmtId, Diagnostic> {
+        let open = self.next_tok(true)?;
+        if open.is_keyword(b"{}") {
+            return Ok(self.unit.alloc_stmt(Stmt::Empty, open.span));
+        }
+        if !open.is_keyword(b"{") {
+            return Err(Diagnostic::new(open.span, "expected '{'"));
+        }
+        self.lexer.brace_depth += 1;
+        let body = self.parse_commands(|token| token.is_keyword(b"}"));
+        self.lexer.brace_depth -= 1;
+        let body = body?;
+        let close = self.next_tok(true)?;
+        if !close.is_keyword(b"}") {
+            return Err(Diagnostic::new(
+                close.span,
+                "expected '}' closing brace group",
             ));
         }
-        Ok(try_stmt)
-    }
-
-    pub(crate) fn parse_arith_cmd(&mut self) -> Result<StmtId, Diagnostic> {
-        let tok = self.next_tok(true)?;
-        let TokenKind::ArithCmd(raw) = tok.kind else {
-            unreachable!("checked ArithCmd");
-        };
-        let expr = {
-            let mut ctx = self.word_ctx();
-            parse_arith_expr_deferred(raw.as_bytes(), tok.span.trim(2, 2), &mut ctx)
-        };
-        let redirs = self.parse_trailing_redirs()?;
-        Ok(self
-            .unit
-            .alloc_stmt(Stmt::ArithCmd { expr, redirs }, tok.span))
-    }
-
-    pub(crate) fn parse_cond_cmd(&mut self) -> Result<StmtId, Diagnostic> {
-        let open = self.next_tok(true)?;
-        let expr = {
-            let source_id = self.lexer.source_id();
-            let view = *self.lexer.view();
-            let mut ctx = WordCtx {
-                source_id,
-                view: &view,
-                interner: self.interner,
-                unit: self.unit,
-            };
-            parse_cond_expr(&mut self.lexer, &mut ctx)?
-        };
-        let redirs = self.parse_trailing_redirs()?;
-        Ok(self
-            .unit
-            .alloc_stmt(Stmt::CondCmd { expr, redirs }, open.span))
+        Ok(body)
     }
 
     pub(crate) fn parse_if(&mut self) -> Result<StmtId, Diagnostic> {
-        let if_tok = self.next_tok(true)?;
+        let start = self.next_tok(true)?.span;
         if self.peek(true)?.kind == TokenKind::Eof {
-            return Err(Diagnostic::new(if_tok.span, "parse error near `if'"));
+            return Err(Diagnostic::new(start, "parse error near `if'"));
         }
         let mut branches: SmallVec<[(StmtId, StmtId); 2]> = SmallVec::new();
-        let mut else_body = None;
-
-        if self.lexer.view().options.short_loops && self.is_short_cond_start()? {
+        let mut first = None;
+        if self.lexer.input.view.options.short_loops && self.is_short_cond_start()? {
             let cond = self.parse_command()?;
             let next = self.peek(true)?;
+            if next.is_keyword(b"{") || next.is_keyword(b"{}") {
+                return self.finish_if_with_braces(cond, start);
+            }
             if !is_cond_list_continuation(&next.kind) && !next.is_keyword(b"then") {
-                if next.is_keyword(b"{") || next.is_keyword(b"{}") {
-                    let body = self.parse_brace_or_try_always()?;
-                    branches.push((cond, body));
-                    while self.peek(true)?.is_keyword(b"elif") {
-                        let _elif = self.next_tok(true)?;
-                        let ec = self.parse_command()?;
-                        let eb = self.parse_brace_or_try_always()?;
-                        branches.push((ec, eb));
-                    }
-                    if self.peek(true)?.is_keyword(b"else") {
-                        let _else = self.next_tok(true)?;
-                        else_body = Some(self.parse_brace_or_try_always()?);
-                    }
-                    let redirs = self.parse_trailing_redirs()?;
-                    return Ok(self.unit.alloc_stmt(
-                        Stmt::If {
-                            branches,
-                            else_body,
-                            redirs,
-                        },
-                        if_tok.span,
-                    ));
-                }
                 let body = self.parse_and_or()?;
-                branches.push((cond, body));
-                let redirs = self.parse_trailing_redirs()?;
-                return Ok(self.unit.alloc_stmt(
-                    Stmt::If {
-                        branches,
-                        else_body: None,
-                        redirs,
-                    },
-                    if_tok.span,
-                ));
+                return self.finish_if(smallvec![(cond, body)], None, start);
             }
-            let enclosing = self.enclosing_scope();
-            let cond_full =
-                self.finish_cond_list(cond, |t| t.is_keyword(b"then") || enclosing.closes_on(t))?;
-            if self.peek(true)?.is_keyword(b"then") {
-                self.expect_keyword(b"then")?;
-                self.if_depth += 1;
-                let body = self.parse_compound_list(|t| {
-                    t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-                });
-                self.if_depth -= 1;
-                branches.push((cond_full, body?));
-            } else if enclosing.closes_on(self.peek(true)?) {
-                let empty = self.unit.alloc_stmt(Stmt::Empty, if_tok.span);
-                branches.push((cond_full, empty));
-                let redirs = self.parse_trailing_redirs()?;
-                return Ok(self.unit.alloc_stmt(
-                    Stmt::If {
-                        branches,
-                        else_body: None,
-                        redirs,
-                    },
-                    if_tok.span,
-                ));
-            } else {
-                self.expect_keyword(b"then")?;
-            }
-        } else {
-            let enclosing = self.enclosing_scope();
-            let cond =
-                self.parse_compound_list(|t| t.is_keyword(b"then") || enclosing.closes_on(t))?;
-            if self.peek(true)?.is_keyword(b"then") {
-                self.expect_keyword(b"then")?;
-                self.if_depth += 1;
-                let body = self.parse_compound_list(|t| {
-                    t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-                });
-                self.if_depth -= 1;
-                branches.push((cond, body?));
-            } else if enclosing.closes_on(self.peek(true)?) {
-                let empty = self.unit.alloc_stmt(Stmt::Empty, if_tok.span);
-                branches.push((cond, empty));
-                let redirs = self.parse_trailing_redirs()?;
-                return Ok(self.unit.alloc_stmt(
-                    Stmt::If {
-                        branches,
-                        else_body: None,
-                        redirs,
-                    },
-                    if_tok.span,
-                ));
-            } else {
-                self.expect_keyword(b"then")?;
-            }
+            first = Some(cond);
         }
-
+        // A condition can end where a command around it does, and then it has no commands.
+        let (in_braces, in_if, in_loop) = (
+            self.lexer.brace_depth > 0,
+            self.if_depth > 0,
+            self.loop_depth > 0,
+        );
+        let closes_outer = |token: &Token| match token.unquoted_word() {
+            Some(b"}") => in_braces,
+            Some(b"fi") => in_if,
+            Some(b"done") => in_loop,
+            _ => false,
+        };
+        let stop = |token: &Token| token.is_keyword(b"then") || closes_outer(token);
+        let cond = match first {
+            Some(first) => self.finish_cond_list(first, stop)?,
+            None => self.parse_commands(stop)?,
+        };
+        if closes_outer(self.peek(true)?) {
+            let empty = self.unit.alloc_stmt(Stmt::Empty, start);
+            return self.finish_if(smallvec![(cond, empty)], None, start);
+        }
+        self.expect_keyword("then")?;
+        branches.push((cond, self.parse_if_body()?));
         while self.peek(true)?.is_keyword(b"elif") {
-            let _elif = self.next_tok(true)?;
-            let cond = self.parse_compound_list(|t| t.is_keyword(b"then"))?;
-            self.expect_keyword(b"then")?;
-            self.if_depth += 1;
-            let body = self.parse_compound_list(|t| {
-                t.is_keyword(b"elif") || t.is_keyword(b"else") || t.is_keyword(b"fi")
-            });
-            self.if_depth -= 1;
-            branches.push((cond, body?));
+            self.next_tok(true)?;
+            let cond = self.parse_list_until("then")?;
+            branches.push((cond, self.parse_if_body()?));
         }
-
+        let mut else_body = None;
         if self.peek(true)?.is_keyword(b"else") {
-            let _else = self.next_tok(true)?;
-            self.if_depth += 1;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"fi"));
-            self.if_depth -= 1;
-            else_body = Some(body?);
+            self.next_tok(true)?;
+            else_body = Some(self.parse_if_body()?);
         }
+        self.expect_keyword("fi")?;
+        self.finish_if(branches, else_body, start)
+    }
 
-        self.expect_keyword(b"fi")?;
+    fn parse_if_body(&mut self) -> Result<StmtId, Diagnostic> {
+        self.if_depth += 1;
+        let body = self.parse_commands(|token| {
+            matches!(token.unquoted_word(), Some(b"elif" | b"else" | b"fi"))
+        });
+        self.if_depth -= 1;
+        body
+    }
+
+    /// Parses `{ ... } elif condition { ... } else { ... }` after the first condition.
+    fn finish_if_with_braces(
+        &mut self,
+        cond: StmtId,
+        start: osh_core::Span,
+    ) -> Result<StmtId, Diagnostic> {
+        let body = self.parse_brace_or_try_always()?;
+        let mut branches: SmallVec<[(StmtId, StmtId); 2]> = smallvec![(cond, body)];
+        while self.peek(true)?.is_keyword(b"elif") {
+            self.next_tok(true)?;
+            let cond = self.parse_command()?;
+            branches.push((cond, self.parse_brace_or_try_always()?));
+        }
+        let mut else_body = None;
+        if self.peek(true)?.is_keyword(b"else") {
+            self.next_tok(true)?;
+            else_body = Some(self.parse_brace_or_try_always()?);
+        }
+        self.finish_if(branches, else_body, start)
+    }
+
+    fn finish_if(
+        &mut self,
+        branches: SmallVec<[(StmtId, StmtId); 2]>,
+        else_body: Option<StmtId>,
+        start: osh_core::Span,
+    ) -> Result<StmtId, Diagnostic> {
         let redirs = self.parse_trailing_redirs()?;
-        Ok(self.unit.alloc_stmt(
-            Stmt::If {
-                branches,
-                else_body,
-                redirs,
-            },
-            if_tok.span,
-        ))
+        let command = Stmt::If {
+            branches,
+            else_body,
+            redirs,
+        };
+        Ok(self.unit.alloc_stmt(command, start))
     }
 
     pub(crate) fn parse_while_until(&mut self, is_until: bool) -> Result<StmtId, Diagnostic> {
-        let kw = self.next_tok(true)?;
-        let (cond, body) = if self.lexer.view().options.csh_junkie_loops {
+        let start = self.next_tok(true)?.span;
+        let options = self.lexer.input.view.options;
+        let (cond, body) = if options.csh_junkie_loops {
             let cond = if self.is_short_cond_start()? {
                 let first = self.parse_command()?;
-                let piped = self.finish_pipeline_from(first, kw.span, false, None)?;
-                self.finish_and_or_from(piped)?
+                let first = self.finish_pipeline(first, start, false, None)?;
+                self.finish_and_or(first)?
             } else {
                 self.parse_and_or()?
             };
             self.skip_list_sep()?;
-            let body = if self.peek(true)?.is_keyword(b"do") {
-                let _do = self.next_tok(true)?;
-                self.loop_depth += 1;
-                let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
-                self.loop_depth -= 1;
-                let body = body?;
-                self.expect_keyword(b"done")?;
-                body
-            } else {
-                self.loop_depth += 1;
-                let body = self.parse_compound_list(|t| t.is_keyword(b"end"));
-                self.loop_depth -= 1;
-                let body = body?;
-                self.expect_keyword(b"end")?;
-                body
-            };
-            (cond, body)
-        } else if self.lexer.view().options.short_loops && self.is_short_cond_start()? {
+            (cond, self.parse_loop_body(false)?)
+        } else if options.short_loops && self.is_short_cond_start()? {
             let first = self.parse_command()?;
             let next = self.peek(true)?;
-            if !is_cond_list_continuation(&next.kind) && !next.is_keyword(b"do") {
-                let body = self.parse_and_or()?;
-                (first, body)
+            if is_cond_list_continuation(&next.kind) || next.is_keyword(b"do") {
+                let cond = self.finish_cond_list(first, |token| token.is_keyword(b"do"))?;
+                (cond, self.parse_do_group()?)
             } else {
-                let cond = self.finish_cond_list(first, |t| t.is_keyword(b"do"))?;
-                self.expect_keyword(b"do")?;
-                self.loop_depth += 1;
-                let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
-                self.loop_depth -= 1;
-                let body = body?;
-                self.expect_keyword(b"done")?;
-                (cond, body)
+                (first, self.parse_and_or()?)
             }
         } else {
-            let cond = self.parse_compound_list(|t| t.is_keyword(b"do"))?;
-            self.expect_keyword(b"do")?;
-            self.loop_depth += 1;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
-            self.loop_depth -= 1;
-            let body = body?;
-            self.expect_keyword(b"done")?;
-            (cond, body)
+            let cond = self.parse_commands(|token| token.is_keyword(b"do"))?;
+            (cond, self.parse_do_group()?)
         };
         let redirs = self.parse_trailing_redirs()?;
-        let lp = if is_until {
+        let command = if is_until {
             LoopStmt::Until { cond, body, redirs }
         } else {
             LoopStmt::While { cond, body, redirs }
         };
-        Ok(self.unit.alloc_stmt(Stmt::Loop(lp), kw.span))
+        Ok(self.unit.alloc_stmt(Stmt::Loop(command), start))
     }
 
     pub(crate) fn parse_for_or_select(&mut self, is_select: bool) -> Result<StmtId, Diagnostic> {
-        let kw = self.next_tok(true)?;
-        if !is_select && !self.has_peeked() && self.lexer.starts_with_double_lparen() {
-            return self.parse_c_for(kw.span);
-        }
-        let var_tok = self.next_tok(false)?;
-        let TokenKind::Word(var_raw) = var_tok.kind else {
-            return Err(Diagnostic::new(
-                var_tok.span,
-                "expected loop variable name after 'for'",
-            ));
-        };
-        if !is_valid_loop_var(var_raw.as_bytes()) {
-            return Err(Diagnostic::new(
-                var_tok.span,
-                "invalid loop variable identifier",
-            ));
-        }
-        let var = self.interner.intern(var_raw.as_bytes());
-        let mut all_vars: SmallVec<[osh_core::Symbol; 4]> = smallvec::smallvec![var];
-
-        // Zsh multi-variable `for k v in ...` / `for k v ( ... )` / `for 2 3 4 in ...`.
-        if !is_select {
-            while self.has_peeked()
-                || (!self.lexer.is_keyword_ahead(b"in") && !self.lexer.is_keyword_ahead(b"do"))
-            {
-                let Some(extra) = self.peek(false)?.unquoted_word() else {
-                    break;
-                };
-                if extra == b"in" || extra == b"do" || !is_valid_loop_var(extra) {
-                    break;
-                }
-                let extra_tok = self.next_tok(false)?;
-                if let TokenKind::Word(ew) = extra_tok.kind {
-                    all_vars.push(self.interner.intern(ew.as_bytes()));
-                }
-            }
-        }
-
-        let has_lparen = if self.has_peeked() {
-            self.peek(false)?.kind == TokenKind::LParen
-        } else {
-            self.lexer.starts_lparen_ahead()
-        };
-        if !is_select && has_lparen {
-            let _lp = self.next_tok(false)?;
-            let mut items: SmallVec<[WordId; 4]> = SmallVec::new();
-            loop {
-                self.skip_newlines()?;
-                if self.peek(false)?.kind == TokenKind::RParen {
-                    let _rp = self.next_tok(false)?;
-                    break;
-                }
-                let tok = self.next_tok(false)?;
-                let TokenKind::Word(w) = tok.kind else {
-                    return Err(Diagnostic::new(
-                        tok.span,
-                        "expected word or ')' in short 'for' list",
-                    ));
-                };
-                items.push(self.alloc_word(w.as_bytes(), tok.span)?);
-            }
+        let start = self.next_tok(true)?.span;
+        if !is_select && self.input().is_text_ahead(b"((") {
+            let [init, cond, step] = self.parse_c_for_header()?;
             self.skip_list_sep()?;
-            let body = self.parse_loop_body()?;
+            let body = self.parse_loop_body(false)?;
             let redirs = self.parse_trailing_redirs()?;
-            let sid = self.unit.alloc_stmt(
-                Stmt::Loop(LoopStmt::ForIn {
-                    var,
-                    items: Some(items),
-                    body,
-                    redirs,
-                }),
-                kw.span,
-            );
-            if all_vars.len() > 1 {
-                self.unit
-                    .for_extra_vars
-                    .push((sid, all_vars[1..].iter().copied().collect()));
-            }
-            return Ok(sid);
+            let command = LoopStmt::CFor {
+                init,
+                cond,
+                step,
+                body,
+                redirs,
+            };
+            return Ok(self.unit.alloc_stmt(Stmt::Loop(command), start));
         }
-
-        self.skip_newlines()?;
-        let has_in = if self.has_peeked() {
-            self.peek(false)?.is_keyword(b"in")
+        let vars = self.parse_loop_vars(is_select)?;
+        let items = if !is_select && self.input().take_paren() {
+            Some(self.parse_paren_items()?)
         } else {
-            self.lexer.is_keyword_ahead(b"in")
+            self.skip_newlines()?;
+            let has_items = self.input().is_keyword_ahead(b"in");
+            has_items.then(|| self.parse_in_items()).transpose()?
         };
-        let items = if has_in {
-            let _in_tok = self.next_tok(false)?;
-            let mut words: SmallVec<[WordId; 4]> = SmallVec::new();
-            loop {
-                match self.peek(false)?.kind {
-                    TokenKind::Semi | TokenKind::Newline | TokenKind::Eof => break,
-                    TokenKind::Word(_) => {
-                        let tok = self.next_tok(false)?;
-                        if let TokenKind::Word(w) = tok.kind {
-                            words.push(self.alloc_word(w.as_bytes(), tok.span)?);
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            Some(words)
-        } else {
-            None
-        };
-
         self.skip_list_sep()?;
-        let body = self.parse_loop_body()?;
+        let body = self.parse_loop_body(false)?;
         let redirs = self.parse_trailing_redirs()?;
-        let lp = if is_select {
-            LoopStmt::Select {
-                var,
+        if is_select {
+            let command = LoopStmt::Select {
+                var: vars[0],
                 items,
                 body,
                 redirs,
-            }
-        } else {
-            LoopStmt::ForIn {
-                var,
-                items,
-                body,
-                redirs,
-            }
-        };
-        let sid = self.unit.alloc_stmt(Stmt::Loop(lp), kw.span);
-        if !is_select && all_vars.len() > 1 {
-            self.unit
-                .for_extra_vars
-                .push((sid, all_vars[1..].iter().copied().collect()));
+            };
+            return Ok(self.unit.alloc_stmt(Stmt::Loop(command), start));
         }
-        Ok(sid)
+        Ok(self.alloc_for_in(&vars, items, body, redirs, start))
+    }
+
+    fn alloc_for_in(
+        &mut self,
+        vars: &[Symbol],
+        items: Option<SmallVec<[WordId; 4]>>,
+        body: StmtId,
+        redirs: SmallVec<[RedirId; 2]>,
+        start: Span,
+    ) -> StmtId {
+        let command = LoopStmt::ForIn {
+            var: vars[0],
+            items,
+            body,
+            redirs,
+        };
+        let id = self.unit.alloc_stmt(Stmt::Loop(command), start);
+        if vars.len() > 1 {
+            let extra_vars = vars[1..].iter().copied().collect();
+            self.unit.for_extra_vars.push((id, extra_vars));
+        }
+        id
+    }
+
+    /// Parses the names of the variables of a loop, of which there is at least one.
+    fn parse_loop_vars(&mut self, is_select: bool) -> Result<Vec<Symbol>, Diagnostic> {
+        let mut vars = vec![self.parse_loop_var()?];
+        while !is_select
+            && !self.input().is_keyword_ahead(b"in")
+            && !self.input().is_keyword_ahead(b"do")
+            && self
+                .input()
+                .peek_raw()
+                .is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric())
+        {
+            vars.push(self.parse_loop_var()?);
+        }
+        Ok(vars)
+    }
+
+    fn parse_loop_var(&mut self) -> Result<Symbol, Diagnostic> {
+        let token = self.next_tok(false)?;
+        match &token.kind {
+            TokenKind::Word(name) if is_valid_loop_var(name.as_bytes()) => {
+                Ok(self.interner.intern(name.as_bytes()))
+            }
+            _ => Err(Diagnostic::new(token.span, "expected loop variable name")),
+        }
+    }
+
+    /// Parses the words after `in`, which is next.
+    fn parse_in_items(&mut self) -> Result<SmallVec<[WordId; 4]>, Diagnostic> {
+        self.next_tok(false)?;
+        let mut items = SmallVec::new();
+        while matches!(self.peek(false)?.kind, TokenKind::Word(_)) {
+            items.extend(self.next_word()?);
+        }
+        Ok(items)
+    }
+
+    /// Parses the words of `(words)` after the `(`.
+    fn parse_paren_items(&mut self) -> Result<SmallVec<[WordId; 4]>, Diagnostic> {
+        let mut items = SmallVec::new();
+        loop {
+            self.skip_newlines()?;
+            if let Some(word) = self.next_word()? {
+                items.push(word);
+                continue;
+            }
+            let end = self.next_tok(false)?;
+            if end.kind == TokenKind::RParen {
+                return Ok(items);
+            }
+            let message = "expected word or ')' in the list of a loop";
+            return Err(Diagnostic::new(end.span, message));
+        }
     }
 
     pub(crate) fn parse_foreach(&mut self) -> Result<StmtId, Diagnostic> {
-        let kw = self.next_tok(true)?;
-        let var_tok = self.next_tok(false)?;
-        let TokenKind::Word(var_raw) = var_tok.kind else {
-            return Err(Diagnostic::new(
-                var_tok.span,
-                "expected loop variable name after 'foreach'",
-            ));
-        };
-        if !is_valid_loop_var(var_raw.as_bytes()) {
-            return Err(Diagnostic::new(
-                var_tok.span,
-                "invalid loop variable identifier",
-            ));
+        let start = self.next_tok(true)?.span;
+        let vars = self.parse_loop_vars(false)?;
+        if !self.input().take_paren() {
+            let message = "expected '(' in 'foreach' list";
+            return Err(Diagnostic::new(self.peek(false)?.span, message));
         }
-        let var = self.interner.intern(var_raw.as_bytes());
-        while let Some(extra) = self.peek(false)?.unquoted_word() {
-            if !is_valid_loop_var(extra) {
-                break;
-            }
-            let _extra_var = self.next_tok(false)?;
-        }
-        let lp = self.next_tok(false)?;
-        if lp.kind != TokenKind::LParen {
-            return Err(Diagnostic::new(lp.span, "expected '(' in 'foreach' list"));
-        }
-        let mut items: SmallVec<[WordId; 4]> = SmallVec::new();
-        loop {
-            self.skip_newlines()?;
-            match self.peek(false)?.kind {
-                TokenKind::RParen => {
-                    self.next_tok(false)?;
-                    break;
-                }
-                TokenKind::LParen => {
-                    let _ = self.next_tok(false)?;
-                    let (raw, span) = self.lexer.scan_word_after_lparen()?;
-                    items.push(self.alloc_word(raw.as_bytes(), span)?);
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.next_tok(false)?;
-                    if let TokenKind::Word(w) = tok.kind {
-                        items.push(self.alloc_word(w.as_bytes(), tok.span)?);
-                    }
-                }
-                _ => {
-                    let bad = self.next_tok(false)?;
-                    return Err(Diagnostic::new(
-                        bad.span,
-                        "expected word or ')' in 'foreach' list",
-                    ));
-                }
-            }
-        }
+        let items = Some(self.parse_paren_items()?);
         self.skip_list_sep()?;
         let body = if self.peek(true)?.is_keyword(b"do") {
-            let _do = self.next_tok(true)?;
-            let b = self.parse_compound_list(|t| t.is_keyword(b"done"))?;
-            self.expect_keyword(b"done")?;
-            b
+            self.parse_do_group()?
         } else {
-            let b = self.parse_compound_list(|t| t.is_keyword(b"end"))?;
-            self.expect_keyword(b"end")?;
-            b
+            self.parse_until_end()?
         };
         let redirs = self.parse_trailing_redirs()?;
-        Ok(self.unit.alloc_stmt(
-            Stmt::Loop(LoopStmt::ForIn {
-                var,
-                items: Some(items),
-                body,
-                redirs,
-            }),
-            kw.span,
-        ))
-    }
-
-    fn parse_c_for(&mut self, span: Span) -> Result<StmtId, Diagnostic> {
-        let hdr = self.next_tok(true)?;
-        let TokenKind::ArithCmd(raw) = hdr.kind else {
-            return Err(Diagnostic::unclosed(
-                hdr.span,
-                b')',
-                "unterminated '((' loop header",
-            ));
-        };
-        let clauses = split_cfor_clauses(raw.as_bytes(), hdr.span)?;
-        let mut parsed = [None, None, None];
-        let mut rest = hdr.span.trim(2, 2);
-        for (slot, clause) in parsed.iter_mut().zip(clauses) {
-            let clause_span = rest.trim(0, rest.len().saturating_sub(clause.len() as u32));
-            rest = rest.trim(clause.len() as u32 + 1, 0);
-            if !clause.iter().all(u8::is_ascii_whitespace) {
-                let mut ctx = self.word_ctx();
-                *slot = Some(parse_arith_expr(clause, clause_span, &mut ctx)?);
-            }
-        }
-        self.skip_list_sep()?;
-        let body = self.parse_loop_body()?;
-        let redirs = self.parse_trailing_redirs()?;
-        Ok(self.unit.alloc_stmt(
-            Stmt::Loop(LoopStmt::CFor {
-                init: parsed[0],
-                cond: parsed[1],
-                step: parsed[2],
-                body,
-                redirs,
-            }),
-            span,
-        ))
+        Ok(self.alloc_for_in(&vars, items, body, redirs, start))
     }
 
     pub(crate) fn parse_repeat(&mut self) -> Result<StmtId, Diagnostic> {
-        let kw = self.next_tok(true)?;
-        let count_tok = self.next_tok(false)?;
-        let TokenKind::Word(raw) = count_tok.kind else {
-            return Err(Diagnostic::new(
-                count_tok.span,
-                "expected count expression after 'repeat'",
-            ));
+        let start = self.next_tok(true)?.span;
+        let Some(count) = self.next_word()? else {
+            let message = "expected count expression after 'repeat'";
+            return Err(Diagnostic::new(self.peek(false)?.span, message));
         };
-        let count = self.alloc_word(raw.as_bytes(), count_tok.span)?;
         self.skip_list_sep()?;
-        let body = if self.peek(true)?.is_keyword(b"do") {
-            let _do = self.next_tok(true)?;
-            self.loop_depth += 1;
-            let b = self.parse_compound_list(|t| t.is_keyword(b"done"));
-            self.loop_depth -= 1;
-            let b = b?;
-            self.expect_keyword(b"done")?;
-            b
-        } else if self.lexer.view().options.csh_junkie_loops {
-            self.loop_depth += 1;
-            let b = self.parse_compound_list(|t| t.is_keyword(b"end"));
-            self.loop_depth -= 1;
-            let b = b?;
-            self.expect_keyword(b"end")?;
-            b
-        } else if self.peek(true)?.is_keyword(b"{") || self.peek(true)?.is_keyword(b"{}") {
-            self.parse_brace_or_try_always()?
-        } else if self.lexer.view().options.short_loops || self.lexer.view().options.short_repeat {
-            self.parse_and_or()?
-        } else {
-            let tok = self.next_tok(true)?;
-            let msg = if tok.kind == TokenKind::Eof {
-                "expected 'do' starting 'repeat' loop body".to_owned()
-            } else {
-                format!(
-                    "parse error near `{}'",
-                    crate::parser::token_display_near(&tok)
-                )
-            };
-            return Err(Diagnostic::new(tok.span, msg));
-        };
+        let body = self.parse_loop_body(true)?;
         let redirs = self.parse_trailing_redirs()?;
-        Ok(self.unit.alloc_stmt(
-            Stmt::Loop(LoopStmt::Repeat {
-                count,
-                body,
-                redirs,
-            }),
-            kw.span,
-        ))
+        let command = LoopStmt::Repeat {
+            count,
+            body,
+            redirs,
+        };
+        Ok(self.unit.alloc_stmt(Stmt::Loop(command), start))
+    }
+
+    /// Parses the body of a loop in any of the forms that the options allow.
+    fn parse_loop_body(&mut self, is_repeat: bool) -> Result<StmtId, Diagnostic> {
+        let options = self.lexer.input.view.options;
+        let token = self.peek(true)?;
+        let in_braces = token.is_keyword(b"{") || token.is_keyword(b"{}");
+        if token.is_keyword(b"do") {
+            self.parse_do_group()
+        } else if options.csh_junkie_loops {
+            self.parse_until_end()
+        } else if is_repeat && in_braces {
+            self.parse_brace_or_try_always()
+        } else if options.short_loops || (is_repeat && options.short_repeat) {
+            self.parse_and_or()
+        } else if token.kind == TokenKind::Eof {
+            let message = "expected 'do' starting loop body";
+            Err(Diagnostic::new(token.span, message))
+        } else {
+            Err(error_near(token))
+        }
+    }
+
+    /// Parses `do ... done`.
+    fn parse_do_group(&mut self) -> Result<StmtId, Diagnostic> {
+        self.expect_keyword("do")?;
+        self.loop_depth += 1;
+        let body = self.parse_list_until("done");
+        self.loop_depth -= 1;
+        body
+    }
+
+    /// Parses the body of a loop in the style of csh, which only has an `end`.
+    fn parse_until_end(&mut self) -> Result<StmtId, Diagnostic> {
+        self.loop_depth += 1;
+        let body = self.parse_list_until("end");
+        self.loop_depth -= 1;
+        body
     }
 
     fn is_short_cond_start(&mut self) -> Result<bool, Diagnostic> {
-        let tok = self.peek(true)?;
+        let token = self.peek(true)?;
         Ok(
-            matches!(tok.kind, TokenKind::ArithCmd(_) | TokenKind::LParen)
-                || tok.is_keyword(b"[[")
-                || tok.is_keyword(b"{")
-                || tok.is_keyword(b"{}"),
+            matches!(token.kind, TokenKind::ArithCmd(_) | TokenKind::LParen)
+                || matches!(token.unquoted_word(), Some(b"[[" | b"{" | b"{}")),
         )
     }
 
-    fn enclosing_scope(&self) -> EnclosingScope {
-        EnclosingScope {
-            in_brace: self.brace_depth > 0,
-            in_if: self.if_depth > 0,
-            in_loop: self.loop_depth > 0,
-        }
-    }
-
-    fn parse_loop_body(&mut self) -> Result<StmtId, Diagnostic> {
-        if self.peek(true)?.is_keyword(b"do") {
-            let _do = self.next_tok(true)?;
-            self.loop_depth += 1;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"done"));
-            self.loop_depth -= 1;
-            let body = body?;
-            self.expect_keyword(b"done")?;
-            Ok(body)
-        } else if self.lexer.view().options.csh_junkie_loops {
-            self.loop_depth += 1;
-            let body = self.parse_compound_list(|t| t.is_keyword(b"end"));
-            self.loop_depth -= 1;
-            let body = body?;
-            self.expect_keyword(b"end")?;
-            Ok(body)
-        } else if self.lexer.view().options.short_loops {
-            self.parse_and_or()
-        } else {
-            let tok = self.next_tok(true)?;
-            let msg = if tok.kind == TokenKind::Eof {
-                "expected 'do' starting loop body".to_owned()
-            } else {
-                format!(
-                    "parse error near `{}'",
-                    crate::parser::token_display_near(&tok)
-                )
-            };
-            Err(Diagnostic::new(tok.span, msg))
-        }
-    }
-
-    fn skip_list_sep(&mut self) -> Result<(), Diagnostic> {
-        if self.take_peeked_if(|t| t.kind == TokenKind::Semi).is_none() && !self.has_peeked() {
-            self.lexer.skip_ws_and_comments();
-            if self.lexer.peek_byte() == Some(b';')
-                && !matches!(self.lexer.peek_byte_n(1), Some(b';' | b'&' | b'|'))
-            {
-                let _ = self.lexer.bump_byte();
-            }
-        }
-        self.skip_newlines()
-    }
-
+    /// Parses the rest of a condition after its first command, up to what `stop` accepts.
     fn finish_cond_list(
         &mut self,
         first: StmtId,
         stop: impl Fn(&Token) -> bool,
     ) -> Result<StmtId, Diagnostic> {
-        let first_span = self
-            .unit
-            .stmt(first)
-            .map_or_else(|| self.lexer.current_span(), |s| s.1);
-        let piped = self.finish_pipeline_from(first, first_span, false, None)?;
-        let mut acc = self.finish_and_or_from(piped)?;
-        loop {
-            match self.peek(true)?.kind {
-                TokenKind::Semi | TokenKind::Newline => {
-                    let sep = self.next_tok(true)?;
-                    if sep.kind == TokenKind::Newline {
-                        self.drain_heredocs()?;
-                    }
-                    self.skip_newlines()?;
-                    if stop(self.peek(true)?) {
-                        return Ok(acc);
-                    }
-                    let next = self.parse_and_or()?;
-                    acc = self.unit.alloc_stmt(
-                        Stmt::List {
-                            first: acc,
-                            op: ListOp::Seq,
-                            second: next,
-                        },
-                        sep.span,
-                    );
-                }
-                _ => return Ok(acc),
+        let span = match self.unit.stmt(first) {
+            Some((_, span)) => *span,
+            None => self.lexer.input.current_span(),
+        };
+        let first = self.finish_pipeline(first, span, false, None)?;
+        let mut list = self.finish_and_or(first)?;
+        while matches!(self.peek(true)?.kind, TokenKind::Semi | TokenKind::Newline) {
+            let separator = self.next_tok(true)?;
+            if separator.kind == TokenKind::Newline {
+                self.drain_heredocs()?;
             }
+            self.skip_newlines()?;
+            if stop(self.peek(true)?) {
+                break;
+            }
+            let next = self.parse_and_or()?;
+            list = self.alloc_list(list, ListOp::Seq, next, separator.span);
         }
+        Ok(list)
     }
+}
+
+fn is_valid_loop_var(name: &[u8]) -> bool {
+    is_valid_ident(name) || (!name.is_empty() && name.iter().all(u8::is_ascii_digit))
+}
+
+const fn is_cond_list_continuation(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Semi
+            | TokenKind::Newline
+            | TokenKind::Eof
+            | TokenKind::AndIf
+            | TokenKind::OrIf
+            | TokenKind::Pipe
+            | TokenKind::PipeAmp
+            | TokenKind::Amp
+            | TokenKind::AmpBang
+            | TokenKind::AmpPipe
+    )
 }

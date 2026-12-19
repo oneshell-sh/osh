@@ -7,7 +7,6 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::glob_ifs::escape_pattern_bytes;
 use crate::expand::locale::utf8_char_boundaries;
 use crate::expand::param::slice_ops::StrIndexing;
 use crate::expand::subscript::{ParsedSubFlags, SubFlagMode};
@@ -15,6 +14,7 @@ use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{append_fragment_pattern, append_fragment_scalar, expand_part};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use osh_pattern::escape_pattern_bytes;
 
 /// Normalizes index `0` to `1` when `KSH_ZERO_SUBSCRIPT` is active under 1-based indexing.
 #[inline]

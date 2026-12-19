@@ -68,6 +68,18 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
         }]));
     }
     let reverse_neg = ctx.state.policy.dialect != osh_core::DialectId::Bash;
+    // Zsh only drops the braces of a sequence of numbers whose step is zero.
+    if let BraceExpr::IntSeq {
+        start,
+        end,
+        step: Some(0),
+        ..
+    } = brace
+        && reverse_neg
+    {
+        let text = format!("{start}..{end}..0");
+        return Ok(WordFragment::Single(item(SmallBytes::from(text), false)));
+    }
     let mut items: Vec<Vec<Segment>> = Vec::new();
     match brace {
         BraceExpr::Alternation(words) => {
@@ -177,6 +189,46 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
+/// Returns the numbers of `{start..end..step}`.
+///
+/// The sequence goes towards `end` whatever the sign of `step` is. With `reverse_neg`, a negative
+/// one reverses the result.
+fn sequence(
+    start: i64,
+    end: i64,
+    step: Option<i64>,
+    reverse_neg: bool,
+) -> Result<Vec<i64>, VmError> {
+    let distance = step.map_or(1, i64::unsigned_abs).max(1);
+    let len = start.abs_diff(end) / distance;
+    if len >= MAX_BRACE_EXPANSION_ITEMS as u64 {
+        return Err(VmError::Runtime(
+            "brace expansion limit exceeded".to_owned(),
+        ));
+    }
+    let item = |i: u64| {
+        if start <= end {
+            start.wrapping_add_unsigned(i * distance)
+        } else {
+            start.wrapping_sub_unsigned(i * distance)
+        }
+    };
+    let mut items: Vec<i64> = (0..=len).map(item).collect();
+    if reverse_neg && step.is_some_and(|step| step < 0) {
+        items.reverse();
+    }
+    Ok(items)
+}
+
+fn item(bytes: SmallBytes, quoted: bool) -> Vec<Segment> {
+    vec![Segment {
+        bytes,
+        quoted,
+        split_eligible: false,
+        glob_eligible: false,
+    }]
+}
+
 pub(super) fn expand_int_seq(
     start: i64,
     end: i64,
@@ -185,45 +237,13 @@ pub(super) fn expand_int_seq(
     reverse_neg: bool,
     items: &mut Vec<Vec<Segment>>,
 ) -> Result<(), VmError> {
-    let raw_step = step.unwrap_or(if start <= end { 1 } else { -1 });
-    if raw_step == 0 {
-        return Err(VmError::Runtime(
-            "brace sequence step cannot be 0".to_owned(),
-        ));
-    }
-    let dir_step = if start <= end {
-        raw_step.abs()
-    } else {
-        -raw_step.abs()
-    };
-    let reverse_order = reverse_neg && step.is_some_and(|s| s < 0);
-    let mut cur = start;
     let width = usize::from(pad_width);
-    while (dir_step > 0 && cur <= end) || (dir_step < 0 && cur >= end) {
-        if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
-            return Err(VmError::Runtime(
-                "brace expansion limit exceeded".to_owned(),
-            ));
-        }
-        let formatted = if width > 0 {
-            format!("{cur:0width$}")
-        } else {
-            cur.to_string()
-        };
-        items.push(vec![Segment {
-            bytes: SmallBytes::from(formatted),
-            quoted: false,
-            split_eligible: false,
-            glob_eligible: false,
-        }]);
-        let Some(next) = cur.checked_add(dir_step) else {
-            break;
-        };
-        cur = next;
-    }
-    if reverse_order {
-        items.reverse();
-    }
+    let numbers = sequence(start, end, step, reverse_neg)?;
+    items.extend(
+        numbers
+            .into_iter()
+            .map(|n| item(SmallBytes::from(format!("{n:0width$}")), false)),
+    );
     Ok(())
 }
 
@@ -234,46 +254,23 @@ pub(super) fn expand_char_seq(
     reverse_neg: bool,
     items: &mut Vec<Vec<Segment>>,
 ) -> Result<(), VmError> {
-    let s = i64::from(u32::from(start));
-    let e = i64::from(u32::from(end));
-    let raw_step = step.unwrap_or(if s <= e { 1 } else { -1 });
-    if raw_step == 0 {
-        return Err(VmError::Runtime(
-            "brace sequence step cannot be 0".to_owned(),
-        ));
-    }
-    let dir_step = if s <= e {
-        raw_step.abs()
-    } else {
-        -raw_step.abs()
-    };
-    let reverse_order = reverse_neg && step.is_some_and(|st| st < 0);
-    let mut cur = s;
-    while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
-        if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
-            return Err(VmError::Runtime(
-                "brace expansion limit exceeded".to_owned(),
-            ));
-        }
-        if let Some(ch) = u32::try_from(cur).ok().and_then(char::from_u32) {
-            let bytes = if (cur as u32) < 0x20 || (cur as u32) == 0x7f {
-                format_zsh_nicebyte(cur as u8, false)
-            } else {
-                let mut buf = [0u8; 4];
-                SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes())
-            };
-            items.push(vec![Segment {
-                bytes,
-                quoted: true,
-                split_eligible: false,
-                glob_eligible: false,
-            }]);
-        }
-        cur += dir_step;
-    }
-    if reverse_order {
-        items.reverse();
-    }
+    let codes = sequence(
+        i64::from(u32::from(start)),
+        i64::from(u32::from(end)),
+        step,
+        reverse_neg,
+    )?;
+    let chars = codes
+        .into_iter()
+        .filter_map(|code| u32::try_from(code).ok().and_then(char::from_u32));
+    items.extend(chars.map(|ch| {
+        let text = if ch.is_ascii_control() {
+            format_zsh_nicebyte(ch as u8, false)
+        } else {
+            SmallBytes::from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes())
+        };
+        item(text, true)
+    }));
     Ok(())
 }
 
@@ -336,38 +333,12 @@ fn expand_byte_seq(
     utf8_loc: bool,
     items: &mut Vec<Vec<Segment>>,
 ) -> Result<(), VmError> {
-    let s = i64::from(start);
-    let e = i64::from(end);
-    let raw_step = step.unwrap_or(if s <= e { 1 } else { -1 });
-    if raw_step == 0 {
-        return Err(VmError::Runtime(
-            "brace sequence step cannot be 0".to_owned(),
-        ));
-    }
-    let dir_step = if s <= e {
-        raw_step.abs()
-    } else {
-        -raw_step.abs()
-    };
-    let reverse_order = step.is_some_and(|st| st < 0);
-    let mut cur = s;
-    while (dir_step > 0 && cur <= e) || (dir_step < 0 && cur >= e) {
-        if items.len() >= MAX_BRACE_EXPANSION_ITEMS {
-            return Err(VmError::Runtime(
-                "brace expansion limit exceeded".to_owned(),
-            ));
-        }
-        items.push(vec![Segment {
-            bytes: format_zsh_nicebyte(cur as u8, utf8_loc),
-            quoted: true,
-            split_eligible: false,
-            glob_eligible: false,
-        }]);
-        cur += dir_step;
-    }
-    if reverse_order {
-        items.reverse();
-    }
+    let bytes = sequence(i64::from(start), i64::from(end), step, true)?;
+    items.extend(
+        bytes
+            .into_iter()
+            .map(|b| item(format_zsh_nicebyte(b as u8, utf8_loc), true)),
+    );
     Ok(())
 }
 

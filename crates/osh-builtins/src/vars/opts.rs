@@ -48,11 +48,7 @@ fn run_unset<W: OsWorld>(
     }
 
     let mut status = ExitStatus::SUCCESS;
-    let opts = PatternOpts {
-        extended_glob: state.syntax.extended_glob,
-        ksh_glob: state.syntax.ksh_glob,
-        nocase: state.policy.glob_nocase,
-    };
+    let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
     let strict_unfunc = state.policy.dialect == DialectId::Zsh
         && !state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
 
@@ -609,14 +605,7 @@ fn run_setopt<W: OsWorld>(
         }
 
         if pattern_mode {
-            let pat = compile_pattern_bytes(
-                b,
-                PatternOpts {
-                    extended_glob: state.syntax.extended_glob,
-                    ksh_glob: state.syntax.ksh_glob,
-                    nocase: true,
-                },
-            );
+            let pat = compile_pattern_bytes(b, PatternOpts::of(&state.syntax, true));
             let matching: Vec<SmallBytes> = state
                 .list_zsh_options()
                 .into_iter()

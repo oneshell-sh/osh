@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Dialect-agnostic shell frontend interfaces: source cursors, syntax views,
-//! alias lookup abstraction, here-document queues, and parser diagnostics.
+//! What the frontends of all dialects share: source cursors, syntax views, alias lookup,
+//! here-document queues, diagnostics, and the parser for words.
 //!
 //! # Examples
 //!
@@ -18,14 +18,22 @@
 //! assert_eq!(view.aliases.fingerprint(), 0);
 //! ```
 
+pub mod cond;
 pub mod context;
 pub mod cursor;
+pub mod grammar;
+pub mod input;
+pub mod runtime;
+pub mod scan;
+pub mod token;
+pub mod word;
 
 pub use context::{
     AliasLookup, Diagnostic, DiagnosticKind, DialectFrontend, EmptyAliases, HereDocQueue,
     PendingHereDoc, SyntaxView,
 };
 pub use cursor::{OpenHereDoc, SourceCursor};
+pub use input::{Mark, ShellInput};
 
 #[cfg(test)]
 mod tests {

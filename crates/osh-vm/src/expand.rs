@@ -22,14 +22,14 @@ pub use prompt::{expand_prompt, expand_prompt_with_host};
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{GlobPart, HirUnit, WordExpr, WordId, WordPart, ZshGlobQualifier};
-use osh_pattern::has_inline_qualifiers;
+use osh_pattern::escape_pattern_bytes;
 use osh_sys::OsWorld;
 
 use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::glob_ifs::{
-    CshNullGlobTracker, concat_segments_literal, escape_pattern_bytes, expand_brace,
-    expand_field_glob, expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
+    CshNullGlobTracker, concat_segments_literal, expand_brace, expand_field_glob,
+    expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
     parts_have_brace_syntax, read_ifs, render_glob_part, render_zsh_qualifiers_literal,
     split_field_by_ifs,
 };
@@ -382,10 +382,6 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(None);
                 }
             }
-            let bq = ctx.state.extra_option("bareglobqual", true);
-            let has_bare_qual = ctx.state.policy.dialect == DialectId::Zsh
-                && bytes.as_bytes().ends_with(b")")
-                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob, bq);
             let skip_glob = *quoted
                 || glob_mode == GlobMode::Disabled
                 || (glob_mode == GlobMode::SuppressOnAssign
@@ -394,11 +390,7 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                         .iter()
                         .position(|&b| b == b'=')
                         .is_some_and(|p| p > 0))
-                || (!has_glob_meta(
-                    bytes.as_bytes(),
-                    ctx.state.syntax.extended_glob,
-                    ctx.state.syntax.ksh_glob,
-                ) && !has_bare_qual);
+                || !has_glob_meta(ctx.state, bytes.as_bytes());
             if skip_glob {
                 if ctx.state.syntax.posix_strings
                     && let Some(nul) = bytes.as_bytes().iter().position(|&b| b == 0)

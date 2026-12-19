@@ -1,0 +1,237 @@
+//! Reads operators, redirections and here-document bodies.
+
+use osh_core::{AliasMode, DialectId, Fd, SmallBytes};
+
+use super::{Mark, ShellInput};
+use crate::context::PendingHereDoc;
+use crate::scan::{Scanner, is_valid_ident};
+use crate::token::{RedirOp, RedirPrefix, Token, TokenKind};
+
+impl<'view> ShellInput<'_, 'view, '_> {
+    /// Returns a token from `mark` to the current position.
+    #[must_use]
+    pub fn token(&self, kind: TokenKind, mark: Mark) -> Token {
+        Token {
+            kind,
+            span: self.finish_span(mark),
+            quoted: false,
+            alias_allows_next: false,
+            from_alias: mark.alias.is_some(),
+        }
+    }
+
+    pub(crate) fn is_zsh(&self) -> bool {
+        self.syntax == Scanner::ZSH
+    }
+
+    /// Returns `false` for a POSIX shell, which has none of the extensions.
+    pub(super) fn has_extensions(&self) -> bool {
+        self.is_zsh() || self.view.options.dialect != DialectId::Posix
+    }
+
+    /// Returns the text of the alias `name`, unless it is being read.
+    ///
+    /// Only global aliases expand outside of the command position.
+    #[must_use]
+    pub fn lookup_alias(&self, name: &[u8], cmd_pos: bool) -> Option<&'view [u8]> {
+        let aliases = self.view.aliases;
+        let mode = self.view.options.alias_mode;
+        if name.is_empty() || mode == AliasMode::Disabled || self.is_expanding(name) {
+            return None;
+        }
+        let normal = cmd_pos.then(|| aliases.lookup_normal(name)).flatten();
+        if mode == AliasMode::GlobalAndSuffix {
+            normal.or_else(|| aliases.lookup_global(name))
+        } else {
+            normal
+        }
+    }
+
+    /// Returns `true` if a process substitution starts here.
+    #[must_use]
+    pub fn is_process_subst_ahead(&self) -> bool {
+        self.is_process_subst_at(0)
+    }
+
+    fn is_process_subst_at(&self, offset: usize) -> bool {
+        let starts = match self.peek_raw_n(offset) {
+            Some(b'<' | b'>') => self.has_extensions(),
+            Some(b'=') => self.is_zsh(),
+            _ => false,
+        };
+        starts && self.view.options.process_subst && self.peek_raw_n(offset + 1) == Some(b'(')
+    }
+
+    /// Returns `true` if a range of numbers like `<1-9>` starts here, which Zsh has.
+    #[must_use]
+    pub fn is_numeric_range_ahead(&self) -> bool {
+        self.is_numeric_range_at(0)
+    }
+
+    /// Reads a range of numbers, which is next.
+    pub fn scan_numeric_range(&mut self, out: &mut Vec<u8>) {
+        while self.peek_raw().is_some_and(|b| b != b'>') {
+            self.copy(1, out);
+        }
+        self.copy(1, out);
+    }
+
+    fn is_numeric_range_at(&self, offset: usize) -> bool {
+        if !self.is_zsh() || self.view.options.sh_glob || self.peek_raw_n(offset) != Some(b'<') {
+            return false;
+        }
+        let dash = self.after_digits(offset + 1);
+        self.peek_raw_n(dash) == Some(b'-')
+            && self.peek_raw_n(self.after_digits(dash + 1)) == Some(b'>')
+    }
+
+    fn after_digits(&self, mut offset: usize) -> usize {
+        while self.peek_raw_n(offset).is_some_and(|b| b.is_ascii_digit()) {
+            offset += 1;
+        }
+        offset
+    }
+
+    /// Reads a control operator or a redirection.
+    pub fn scan_operator(&mut self) -> Option<TokenKind> {
+        if self.is_process_subst_ahead() || self.is_numeric_range_ahead() {
+            return None;
+        }
+        if let Some((prefix, len)) = self.redir_prefix_ahead() {
+            self.skip(len);
+            let op = self.scan_redir_op()?;
+            return Some(TokenKind::Redir { prefix, op });
+        }
+        if let Some(op) = self.scan_redir_op() {
+            return Some(TokenKind::redir(op));
+        }
+        let (zsh, extended) = (self.is_zsh(), self.has_extensions());
+        let next = [self.peek_raw_n(1), self.peek_raw_n(2)];
+        let (kind, len) = match (self.peek_raw()?, next) {
+            (b';', [Some(b';'), Some(b'&')]) if extended => (TokenKind::DoubleSemiAmp, 3),
+            (b';', [Some(b';'), _]) => (TokenKind::DoubleSemi, 2),
+            (b';', [Some(b'&'), _]) => (TokenKind::SemiAmp, 2),
+            (b';', [Some(b'|'), _]) if zsh => (TokenKind::SemiPipe, 2),
+            (b';', _) => (TokenKind::Semi, 1),
+            (b'&', [Some(b'&'), _]) => (TokenKind::AndIf, 2),
+            (b'&', [Some(b'!'), _]) if zsh => (TokenKind::AmpBang, 2),
+            (b'&', [Some(b'|'), _]) if zsh => (TokenKind::AmpPipe, 2),
+            (b'&', _) => (TokenKind::Amp, 1),
+            (b'|', [Some(b'|'), _]) => (TokenKind::OrIf, 2),
+            (b'|', [Some(b'&'), _]) if extended => (TokenKind::PipeAmp, 2),
+            (b'|', _) => (TokenKind::Pipe, 1),
+            (b'(', _) => (TokenKind::LParen, 1),
+            (b')', _) => (TokenKind::RParen, 1),
+            _ => return None,
+        };
+        self.skip(len);
+        Some(kind)
+    }
+
+    fn scan_redir_op(&mut self) -> Option<RedirOp> {
+        let (zsh, extended) = (self.is_zsh(), self.has_extensions());
+        let next = [
+            self.peek_raw_n(1),
+            self.peek_raw_n(2),
+            self.peek_raw_n(3).filter(|_| zsh),
+        ];
+        let (op, len) = match (self.peek_raw()?, next) {
+            (b'<', [Some(b'<'), Some(b'<'), _]) if extended => (RedirOp::TLess, 3),
+            (b'<', [Some(b'<'), Some(b'-'), _]) => (RedirOp::DLessDash, 3),
+            (b'<', [Some(b'<'), ..]) => (RedirOp::DLess, 2),
+            (b'<', [Some(b'>'), ..]) => (RedirOp::LessGreat, 2),
+            (b'<', [Some(b'&'), ..]) => (RedirOp::LessAmp, 2),
+            (b'<', _) => (RedirOp::Less, 1),
+            (b'>', [Some(b'>'), Some(b'&'), Some(b'|' | b'!')]) => (RedirOp::AmpDGreatClobber, 4),
+            (b'>', [Some(b'>'), Some(b'&'), _]) if zsh => (RedirOp::AmpDGreat, 3),
+            (b'>', [Some(b'>'), Some(b'|' | b'!'), _]) if zsh => (RedirOp::AppendClobber, 3),
+            (b'>', [Some(b'>'), ..]) => (RedirOp::DGreater, 2),
+            (b'>', [Some(b'&'), Some(b'|' | b'!'), _]) if zsh => (RedirOp::AmpGreatClobber, 3),
+            (b'>', [Some(b'&'), ..]) => (RedirOp::GreatAmp, 2),
+            (b'>', [Some(b'|'), ..]) => (RedirOp::Clobber, 2),
+            (b'>', [Some(b'!'), ..]) if zsh => (RedirOp::Clobber, 2),
+            (b'>', _) => (RedirOp::Greater, 1),
+            (b'&', [Some(b'>'), Some(b'>'), Some(b'|' | b'!')]) => (RedirOp::AmpDGreatClobber, 4),
+            (b'&', [Some(b'>'), Some(b'>'), _]) if extended => (RedirOp::AmpDGreat, 3),
+            (b'&', [Some(b'>'), Some(b'|' | b'!'), _]) if zsh => (RedirOp::AmpGreatClobber, 3),
+            (b'&', [Some(b'>'), ..]) if extended => (RedirOp::AmpGreat, 2),
+            _ => return None,
+        };
+        self.skip(len);
+        Some(op)
+    }
+
+    /// Returns the file descriptor before a redirection operator, and its length.
+    fn redir_prefix_ahead(&self) -> Option<(RedirPrefix, usize)> {
+        let in_braces = self.has_extensions() && self.peek_raw() == Some(b'{');
+        let text: Vec<u8> = (usize::from(in_braces)..)
+            .map_while(|i| self.peek_raw_n(i))
+            .take_while(|&b| {
+                b.is_ascii_digit() || (in_braces && (b == b'_' || b.is_ascii_alphabetic()))
+            })
+            .collect();
+        let len = text.len() + 2 * usize::from(in_braces);
+        if text.is_empty()
+            || (in_braces && self.peek_raw_n(len - 1) != Some(b'}'))
+            || !matches!(self.peek_raw_n(len), Some(b'<' | b'>'))
+            || self.is_process_subst_at(len)
+            || self.is_numeric_range_at(len)
+        {
+            return None;
+        }
+        if !in_braces {
+            let fd = std::str::from_utf8(&text).ok()?.parse().ok()?;
+            return Some((RedirPrefix::Fd(Fd::new(fd).ok()?), len));
+        }
+        // In Zsh `{1}<&-` closes the file descriptor that is in `$1`.
+        let is_name =
+            is_valid_ident(&text) || (self.is_zsh() && text.iter().all(u8::is_ascii_digit));
+        is_name.then(|| (RedirPrefix::Var(SmallBytes::from(text)), len))
+    }
+
+    /// Returns `true` if a redirection follows the blanks here.
+    pub fn is_redir_ahead(&mut self) -> bool {
+        self.skip_horizontal_ws();
+        if self.is_process_subst_ahead() {
+            return false;
+        }
+        match self.peek_raw() {
+            Some(b'<' | b'>') => true,
+            Some(b'&') => self.has_extensions() && self.peek_raw_n(1) == Some(b'>'),
+            _ => self.redir_prefix_ahead().is_some(),
+        }
+    }
+
+    /// Reads the body of `heredoc`. If its delimiter is missing, the cursor records that.
+    ///
+    /// Without quotes, an escaped newline joins two lines before one is compared to the delimiter.
+    pub fn read_heredoc(&mut self, heredoc: &PendingHereDoc) -> SmallBytes {
+        let start = self.cursor.pos();
+        let mut body = Vec::new();
+        'lines: while !self.cursor.is_eof() {
+            let line_start = body.len();
+            let mut strips_tabs = heredoc.strip_tabs;
+            while let Some(line) = self.cursor.read_line() {
+                let tabs = line.iter().take_while(|&&b| b == b'\t').count();
+                let has_newline = self.cursor.bytes()[..self.cursor.pos()].ends_with(b"\n");
+                body.extend_from_slice(&line[if strips_tabs { tabs } else { 0 }..]);
+                strips_tabs = false;
+                let escapes = line.iter().rev().take_while(|&&b| b == b'\\').count();
+                if heredoc.quoted || !has_newline || escapes % 2 == 0 {
+                    if body[line_start..] == *heredoc.delimiter.as_bytes() {
+                        body.truncate(line_start);
+                        return SmallBytes::from(body);
+                    }
+                    if has_newline || !self.is_zsh() {
+                        body.push(b'\n');
+                    }
+                    continue 'lines;
+                }
+                body.pop();
+            }
+        }
+        self.cursor
+            .set_open_heredoc(start, heredoc.delimiter.clone());
+        SmallBytes::from(body)
+    }
+}

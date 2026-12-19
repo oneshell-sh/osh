@@ -25,12 +25,8 @@ pub struct GlobFsOpts {
     pub dotglob: bool,
     /// Enable `**` (and `***`) recursive directory traversal.
     pub globstar: bool,
-    /// Perform ASCII case-insensitive filename matching.
-    pub nocase: bool,
-    /// Enable Zsh `EXTENDED_GLOB` syntax inside path segments.
-    pub extended_glob: bool,
-    /// Enable Ksh / Bash `extglob` syntax inside path segments.
-    pub ksh_glob: bool,
+    /// The syntax of the segments of the path.
+    pub pattern: PatternOpts,
     /// Sort matching filenames numerically on embedded digit runs (`NUMERIC_GLOB_SORT` / `(n)`).
     pub numeric_glob_sort: bool,
     /// Zsh glob qualifiers applied to matched paths (merged with any inline trailing `(...)`).
@@ -50,9 +46,7 @@ impl Default for GlobFsOpts {
         Self {
             dotglob: false,
             globstar: false,
-            nocase: false,
-            extended_glob: false,
-            ksh_glob: false,
+            pattern: PatternOpts::default(),
             numeric_glob_sort: false,
             qualifiers: Vec::new(),
             collate_locale: None,
@@ -126,7 +120,7 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob, opts.bare_glob_qual)
+        strip_inline_qualifiers(pattern, opts.pattern.ksh_glob, opts.bare_glob_qual)
             .map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
@@ -134,13 +128,9 @@ where
         return finish_empty(qual.nullglob);
     }
 
-    let pat_opts = PatternOpts {
-        extended_glob: opts.extended_glob,
-        ksh_glob: opts.ksh_glob,
-        nocase: opts.nocase,
-    };
+    let pat_opts = opts.pattern;
 
-    let (include_pat, exclude_pats) = if opts.extended_glob {
+    let (include_pat, exclude_pats) = if opts.pattern.extended_glob {
         split_top_level_excludes(core_pattern)
     } else {
         (core_pattern, Vec::new())
@@ -232,7 +222,7 @@ where
     }
 
     let (core_pattern, inline_quals) =
-        strip_inline_qualifiers(pattern, opts.ksh_glob, opts.bare_glob_qual)
+        strip_inline_qualifiers(pattern, opts.pattern.ksh_glob, opts.bare_glob_qual)
             .map_err(qual_err_to_sys)?;
     let qual = EffectiveQualifiers::from_opts_and_inline(&opts, inline_quals);
 
@@ -240,13 +230,9 @@ where
         return finish_empty(qual.nullglob);
     }
 
-    let pat_opts = PatternOpts {
-        extended_glob: opts.extended_glob,
-        ksh_glob: opts.ksh_glob,
-        nocase: opts.nocase,
-    };
+    let pat_opts = opts.pattern;
 
-    let (include_pat, exclude_pats) = if opts.extended_glob {
+    let (include_pat, exclude_pats) = if opts.pattern.extended_glob {
         split_top_level_excludes(core_pattern)
     } else {
         (core_pattern, Vec::new())

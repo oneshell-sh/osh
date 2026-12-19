@@ -497,25 +497,6 @@ impl Printer<'_> {
                 GlobPart::ExtGlob { kind, patterns } => {
                     sx!(self, ("glob ext {kind:?}"), self.word_group(patterns));
                 }
-                GlobPart::ZshNegate(w) => sx!(self, ("glob neg"), self.word(*w)),
-                GlobPart::ZshExclude { include, exclude } => {
-                    sx!(
-                        self,
-                        ("glob excl"),
-                        self.word(*include),
-                        self.word(*exclude)
-                    );
-                }
-                GlobPart::ZshRepeat {
-                    pattern,
-                    one_or_more,
-                } => {
-                    sx!(
-                        self,
-                        ("glob repeat(plus={one_or_more})"),
-                        self.word(*pattern)
-                    );
-                }
                 other => w!(self, "(glob {other:?})"),
             },
         }

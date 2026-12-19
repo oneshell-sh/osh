@@ -83,7 +83,6 @@ pub(crate) struct CompiledOsrLoop {
     patterns: Vec<OsrPatternSlot>,
     match_patterns: Vec<Option<Pattern>>,
     pattern_opts: PatternOpts,
-    sh_glob: bool,
     glob_subst: bool,
     array_base: ArrayBase,
     exit_pc: u32,
@@ -190,12 +189,7 @@ impl ShellVm {
             return Ok(OsrBackedgeOutcome::NotRun);
         }
 
-        let current_opts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
-        let cur_sh_glob = state.syntax.sh_glob;
+        let current_opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         let cur_glob_subst = state.policy.glob_on_expansion;
         let cur_array_base = state.policy.array_base;
 
@@ -207,7 +201,6 @@ impl ShellVm {
             }
             Some(OsrCacheEntry::Compiled(entry)) => {
                 entry.pattern_opts != current_opts
-                    || entry.sh_glob != cur_sh_glob
                     || entry.glob_subst != cur_glob_subst
                     || entry.array_base != cur_array_base
                     || !inline_call::inlined_funcs_ids_match(&entry.layout.inlined_funcs, state)
@@ -415,13 +408,8 @@ impl ShellVm {
             }
         }
 
-        let sh_glob = state.syntax.sh_glob;
         let glob_subst = state.policy.glob_on_expansion;
         let mut match_patterns: Vec<Option<Pattern>> = vec![None; mir.patterns.len()];
-        let flags = PatternCompileFlags {
-            sh_glob,
-            disabled_mask: 0,
-        };
         for &(pidx, ref raw) in &layout.match_pat_raws {
             if raw
                 .as_bytes()
@@ -434,7 +422,7 @@ impl ShellVm {
                 raw.as_bytes(),
                 pattern_opts,
                 PatternEnv::default(),
-                flags,
+                PatternCompileFlags::default(),
             ));
         }
 
@@ -464,7 +452,6 @@ impl ShellVm {
             patterns,
             match_patterns,
             pattern_opts,
-            sh_glob,
             glob_subst,
             array_base,
             exit_pc: meta.exit_pc,

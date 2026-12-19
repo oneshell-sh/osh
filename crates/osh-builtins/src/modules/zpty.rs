@@ -457,11 +457,7 @@ fn zpty_read<W: OsWorld>(
     if let Some(pat_arg) = pattern {
         let pat = compile_pattern_bytes(
             pat_arg.as_bytes(),
-            PatternOpts {
-                extended_glob: state.syntax.extended_glob,
-                ksh_glob: state.syntax.ksh_glob,
-                nocase: state.policy.glob_nocase,
-            },
+            PatternOpts::of(&state.syntax, state.policy.glob_nocase),
         );
         let mut byte = [0u8; 1];
         let matched = loop {

@@ -243,11 +243,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let popts = PatternOpts {
-        extended_glob: state.syntax.extended_glob,
-        ksh_glob: state.syntax.ksh_glob,
-        nocase: state.policy.glob_nocase,
-    };
+    let popts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
     let mut matched: Vec<(Symbol, Option<Value>, VarFlags)> = Vec::new();
     let mut lazy_special_matches: Vec<(&'static [u8], VarFlags)> = Vec::new();
     {

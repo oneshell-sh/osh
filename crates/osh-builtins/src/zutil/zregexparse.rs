@@ -4,19 +4,14 @@
 
 use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes};
+use osh_pattern::{Pattern, compile_pattern_bytes};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
+use super::ZUTIL_PATTERN_OPTS;
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, write_builtin_stderr};
-
-const ZREGEX_PATTERN_OPTS: PatternOpts = PatternOpts {
-    extended_glob: true,
-    ksh_glob: false,
-    nocase: false,
-};
 
 struct CompiledElement {
     pattern: CompiledPat,
@@ -41,7 +36,7 @@ impl CompiledPat {
             return Self::Never;
         }
         let wrapped = wrap_top_level_alt(raw);
-        let pat = compile_pattern_bytes(wrapped.as_slice(), ZREGEX_PATTERN_OPTS);
+        let pat = compile_pattern_bytes(wrapped.as_slice(), ZUTIL_PATTERN_OPTS);
         Self::Glob(pat)
     }
 

@@ -360,11 +360,7 @@ fn run_whence<W: OsWorld>(
         if pattern_mode {
             let pat = compile_pattern_bytes(
                 raw,
-                PatternOpts {
-                    extended_glob: state.syntax.extended_glob,
-                    ksh_glob: state.syntax.ksh_glob,
-                    nocase: state.policy.glob_nocase,
-                },
+                PatternOpts::of(&state.syntax, state.policy.glob_nocase),
             );
             let mut matched = false;
             for (&sym, _) in state.functions.iter() {

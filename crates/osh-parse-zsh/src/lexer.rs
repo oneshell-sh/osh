@@ -1,744 +1,330 @@
-mod cond_scan;
-mod scan;
+//! The lexer of Zsh.
 
-pub(crate) use cond_scan::{
-    decode_utf8_char_at, is_valid_ident_with, operator_token_bytes, scan_ident_end,
-};
-use osh_core::{AliasMode, Fd, SmallBytes, SourceId, Span};
-use osh_frontend::{Diagnostic, SourceCursor, SyntaxView};
+use osh_core::{AliasMode, SmallBytes, Span};
+use osh_frontend::scan::{Scanner, is_meta};
+use osh_frontend::token::{Token, TokenKind};
+use osh_frontend::{Diagnostic, Mark, ShellInput, SourceCursor, SyntaxView};
 
-/// Lexical token kind produced by [`Lexer`].
-#[derive(Clone, Eq, PartialEq, Debug)]
-pub enum TokenKind {
-    Word(SmallBytes),
-    IoNumber(Fd),
-    IoVar(SmallBytes),
-    Newline,
-    Semi,
-    DoubleSemi,
-    SemiAmp,
-    SemiPipe,
-    DoubleSemiAmp,
-    Amp,
-    AmpBang,
-    AmpPipe,
-    AndIf,
-    Pipe,
-    OrIf,
-    PipeAmp,
-    LParen,
-    RParen,
-    ArithCmd(SmallBytes),
-    Less,
-    Greater,
-    DGreater,
-    Clobber,
-    AppendClobber,
-    LessGreat,
-    LessAmp,
-    GreatAmp,
-    AmpGreat,
-    AmpGreatClobber,
-    AmpDGreat,
-    AmpDGreatClobber,
-    DLess,
-    DLessDash,
-    TLess,
-    Eof,
-}
+use crate::word::SCAN;
 
-/// Positioned lexical token with quoting metadata.
-#[derive(Clone, Eq, PartialEq, Debug)]
-pub struct Token {
-    pub kind: TokenKind,
-    pub span: Span,
-    /// `true` if any quote or backslash escape appeared in a word token.
-    pub quoted: bool,
-    /// `true` if this token originated from an alias ending in whitespace.
-    pub alias_allows_next: bool,
-    /// `true` if this token was scanned from an expanded alias body.
-    pub from_alias: bool,
-}
-
-impl Token {
-    /// Returns the word bytes if this token is an unquoted [`TokenKind::Word`].
-    #[inline]
-    #[must_use]
-    pub fn unquoted_word(&self) -> Option<&[u8]> {
-        if self.quoted {
-            return None;
-        }
-        match &self.kind {
-            TokenKind::Word(b) => Some(b.as_bytes()),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` if this token is an unquoted word matching `kw`.
-    #[inline]
-    #[must_use]
-    pub fn is_keyword(&self, kw: &[u8]) -> bool {
-        self.unquoted_word() == Some(kw)
-    }
-}
-
-/// Active alias expansion frame stacked above the physical [`SourceCursor`].
-#[derive(Clone, Debug)]
-struct AliasFrame {
-    name: SmallBytes,
-    buf: Vec<u8>,
-    pos: usize,
-    origin: Span,
-    ends_with_space: bool,
-}
-
-/// Byte-level Zsh lexer with alias expansion, cycle protection, and modal scanning.
+/// Reads tokens from a [`SourceCursor`].
 #[derive(Debug)]
-pub struct Lexer<'src, 'view, 'c> {
-    cursor: &'c mut SourceCursor<'src>,
-    view: SyntaxView<'view>,
-    frames: Vec<AliasFrame>,
-    last_alias_name: Option<SmallBytes>,
+pub(crate) struct Lexer<'src, 'view, 'c> {
+    pub(crate) input: ShellInput<'src, 'view, 'c>,
+    /// The alias that expanded last, which an error message names.
+    pub(crate) last_alias_name: Option<SmallBytes>,
+    /// How many `{` have yet to be closed. Outside of them `}` is an ordinary character.
     pub(crate) brace_depth: usize,
+    /// Set for the arguments of `typeset` and the like, which can be array assignments.
+    pub(crate) in_declaration: bool,
+    /// Set after an alias whose text ends with a blank. The next word can be an alias then.
+    pub(crate) after_blank_alias: bool,
 }
 
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
-    /// Creates a new Zsh lexer over `cursor` using `view`.
-    #[must_use]
-    pub fn new(cursor: &'c mut SourceCursor<'src>, view: SyntaxView<'view>) -> Self {
+    pub(crate) fn new(cursor: &'c mut SourceCursor<'src>, view: SyntaxView<'view>) -> Self {
         Self {
-            cursor,
-            view,
-            frames: Vec::new(),
+            input: ShellInput::new(cursor, view, SCAN),
             last_alias_name: None,
             brace_depth: 0,
+            in_declaration: false,
+            after_blank_alias: false,
         }
     }
 
-    /// Returns the most recently expanded alias name (for Zsh `ALIAS_FUNC_DEF` diagnostics).
-    #[inline]
-    #[must_use]
-    pub(crate) fn last_alias_name(&self) -> Option<&[u8]> {
-        self.last_alias_name.as_ref().map(SmallBytes::as_bytes)
-    }
-
-    /// Returns the source identifier of the underlying cursor.
-    #[inline]
-    #[must_use]
-    pub const fn source_id(&self) -> SourceId {
-        self.cursor.source_id()
-    }
-
-    /// Returns the active [`SyntaxView`].
-    #[inline]
-    #[must_use]
-    pub const fn view(&self) -> &SyntaxView<'view> {
-        &self.view
-    }
-
-    /// Slices the underlying physical source buffer over `[start..end]` if in bounds.
-    #[inline]
-    #[must_use]
-    pub fn source_slice(&self, start: usize, end: usize) -> Option<&'src [u8]> {
-        let bytes = self.cursor.bytes();
-        if start <= end && end <= bytes.len() {
-            Some(&bytes[start..end])
-        } else {
-            None
+    /// Reads the next token in command or argument position.
+    pub(crate) fn next_token(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
+        loop {
+            self.input.skip_ws_and_comments();
+            let mark = self.input.mark_start();
+            let Some(kind) = self.scan_non_word(cmd_pos, mark)? else {
+                if let Some(token) = self.scan_word_token(cmd_pos, mark)? {
+                    return Ok(token);
+                }
+                continue;
+            };
+            let token = self.input.token(kind, mark);
+            let name = match &token.kind {
+                TokenKind::Word(brace) if brace.as_bytes() == b"{" => brace.as_bytes(),
+                kind => kind.control_operator().unwrap_or_default().as_bytes(),
+            };
+            let is_brace = name == b"{";
+            let Some(text) = self.input.lookup_alias(name, is_brace && cmd_pos) else {
+                return Ok(token);
+            };
+            let mut text = text.to_vec();
+            if is_brace && self.input.peek_raw().is_some_and(|b| !is_meta(b)) {
+                text.push(b' ');
+            }
+            self.push_alias(SmallBytes::from_slice(name), text, token.span);
         }
     }
 
-    /// Reads one physical line for a pending here-document body along with whether it ended in `\n`.
-    pub fn read_heredoc_line_with_nl(&mut self) -> Option<(&'src [u8], bool)> {
-        let before = self.cursor.pos();
-        let line = self.cursor.read_line()?;
-        let had_nl = self.cursor.pos() > before + line.len();
-        Some((line, had_nl))
-    }
-
-    /// Records that the text ended before the here-document did.
-    pub fn set_open_heredoc(&mut self, delimiter: SmallBytes) {
-        let end = self.cursor.pos();
-        self.cursor.set_open_heredoc(end, delimiter);
-    }
-
-    /// Returns the current byte span anchor (the alias origin when inside an expansion).
-    #[must_use]
-    pub fn current_span(&self) -> Span {
-        if let Some(frame) = self.frames.last() {
-            frame.origin
-        } else {
-            let p = self.cursor.pos();
-            self.cursor.span(p, p)
+    /// Reads a token that is not an ordinary word.
+    fn scan_non_word(
+        &mut self,
+        cmd_pos: bool,
+        mark: Mark,
+    ) -> Result<Option<TokenKind>, Diagnostic> {
+        let Some(b) = self.input.peek_raw() else {
+            return Ok(Some(TokenKind::Eof));
+        };
+        if b == b'\n' {
+            self.input.skip(1);
+            return Ok(Some(TokenKind::Newline));
         }
+        if cmd_pos && self.input.starts_with(b"((") && self.input.is_arith_ahead(2) {
+            let mut body = Vec::new();
+            self.input.skip(2);
+            self.input.scan_arith(&mut body, mark)?;
+            return Ok(Some(TokenKind::ArithCmd(SmallBytes::from(body))));
+        }
+        // Like `(a|b)*`. Outside of the command position only `()` is an operator.
+        if b == b'('
+            && !cmd_pos
+            && !self.input.view.options.sh_glob
+            && self.input.peek_raw_n(1) != Some(b')')
+        {
+            return Ok(None);
+        }
+        if let Some(operator) = self.input.scan_operator() {
+            return Ok(Some(operator));
+        }
+        let is_brace = !self.input.view.options.ignore_braces
+            && match b {
+                b'{' => cmd_pos,
+                b'}' => self.brace_depth > 0,
+                _ => false,
+            };
+        if is_brace {
+            self.input.skip(1);
+        }
+        Ok(is_brace.then(|| TokenKind::Word(SmallBytes::from_slice(&[b]))))
     }
 
-    pub(super) fn pop_exhausted_frames(&mut self) {
-        while let Some(frame) = self.frames.last() {
-            if frame.pos >= frame.buf.len() {
-                self.frames.pop();
-            } else {
+    /// Reads a word, or returns `None` if it was an alias, whose text is next then.
+    fn scan_word_token(&mut self, cmd_pos: bool, mark: Mark) -> Result<Option<Token>, Diagnostic> {
+        let (word, quoted) = self.scan_word(cmd_pos, mark)?;
+        let span = self.input.finish_span(mark);
+        let is_reserved = self.input.view.options.posix_aliases && is_reserved_word(&word);
+        if !is_reserved
+            && let Some(text) = self
+                .input
+                .lookup_alias(&word, cmd_pos || self.after_blank_alias)
+        {
+            self.push_alias(SmallBytes::from(word), text.to_vec(), span);
+            return Ok(None);
+        }
+        if cmd_pos
+            && !quoted
+            && let Some(command) = self.lookup_suffix_alias(&word)
+        {
+            let text = [command, b" ", &word].concat();
+            self.push_alias(SmallBytes::from(word), text, span);
+            return Ok(None);
+        }
+        let alias_allows_next = self.input.is_at_alias_final_blank();
+        let word = TokenKind::Word(SmallBytes::from(word));
+        Ok(Some(Token {
+            quoted,
+            alias_allows_next,
+            ..self.input.token(word, mark)
+        }))
+    }
+
+    fn push_alias(&mut self, name: SmallBytes, text: Vec<u8>, origin: Span) {
+        self.last_alias_name = Some(name.clone());
+        self.input.push_alias(name, text, origin);
+    }
+
+    /// Returns the command for files whose names end like `word`.
+    fn lookup_suffix_alias(&self, word: &[u8]) -> Option<&'view [u8]> {
+        let has_suffixes = self.input.view.options.alias_mode == AliasMode::GlobalAndSuffix;
+        if !has_suffixes || word.contains(&b'/') || self.input.is_expanding(word) {
+            return None;
+        }
+        let dot = word.iter().rposition(|&b| b == b'.').filter(|&i| i > 0)?;
+        let suffix = word.get(dot + 1..).filter(|s| !s.is_empty())?;
+        self.input.view.aliases.lookup_suffix(suffix)
+    }
+
+    fn scan_word(&mut self, cmd_pos: bool, mark: Mark) -> Result<(Vec<u8>, bool), Diagnostic> {
+        let takes_arrays = (cmd_pos || self.in_declaration) && !self.input.in_array_items;
+        let (mut out, mut quoted) = (Vec::new(), false);
+        let (mut has_glob, mut depth) = (false, 0usize);
+        let options = self.input.view.options;
+        while let Some(b) = self.input.peek_raw() {
+            let is_word_start = out.is_empty() || out.last() == Some(&b'=');
+            if self.input.is_process_subst_ahead() && (b != b'=' || is_word_start) {
+                self.input.copy(2, &mut out);
+                self.input.scan_shell_parens(&mut out, mark)?;
+                continue;
+            }
+            if self.input.is_numeric_range_ahead() {
+                has_glob = true;
+                self.input.scan_numeric_range(&mut out);
+                continue;
+            }
+            if is_meta(b) {
+                let is_array =
+                    takes_arrays && out.ends_with(b"=") && self.ends_with_assign_op(&out);
+                let is_ksh_group = options.ksh_glob
+                    && matches!(out.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'));
+                let is_group =
+                    !options.sh_glob && (has_glob || self.input.peek_raw_n(1) != Some(b')'));
+                if b != b'(' || is_array || !(is_ksh_group || is_group) {
+                    break;
+                }
+                self.input.copy(1, &mut out);
+                self.input.scan_pattern_parens(&mut out, mark)?;
+                continue;
+            }
+            if !options.ignore_braces && self.brace_depth > 0 {
+                match b {
+                    b'{' => depth += 1,
+                    b'}' if depth == 0 => break,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if self.input.scan_atom(&mut out, &mut quoted, mark)?.is_some() {
+                continue;
+            }
+            has_glob |= matches!(b, b'*' | b'?' | b'[');
+            self.input.copy(1, &mut out);
+            if b == b'[' {
+                self.scan_bracket_members(&mut out, &mut quoted, mark)?;
+            }
+        }
+        Ok((out, quoted))
+    }
+
+    /// Reads the members of a bracket expression, where `(`, `{` and `}` are ordinary characters.
+    fn scan_bracket_members(
+        &mut self,
+        out: &mut Vec<u8>,
+        quoted: &mut bool,
+        mark: Mark,
+    ) -> Result<(), Diagnostic> {
+        let (start, mut depth) = (out.len(), 0usize);
+        while let Some(b) = self.input.peek_raw() {
+            match b {
+                b'(' => depth += 1,
+                b')' if depth > 0 => depth -= 1,
+                _ if is_meta(b) => break,
+                _ => {}
+            }
+            if self.input.scan_atom(out, quoted, mark)?.is_some() {
+                continue;
+            }
+            let is_first = out[start..].iter().all(|m| matches!(m, b'!' | b'^'));
+            self.input.copy(1, out);
+            if b == b'[' && self.input.peek_raw() == Some(b':') {
+                while self
+                    .input
+                    .peek_raw()
+                    .is_some_and(|b| b != b']' && !is_meta(b))
+                {
+                    self.input.copy(1, out);
+                }
+                self.input.copy(1, out);
+            } else if b == b']' && !is_first {
                 break;
             }
         }
+        Ok(())
     }
 
-    fn active_frame_idx(&self) -> Option<usize> {
-        self.frames.iter().rposition(|f| f.pos < f.buf.len())
-    }
-
-    pub(super) fn peek_raw(&self) -> Option<u8> {
-        if let Some(idx) = self.active_frame_idx() {
-            let f = &self.frames[idx];
-            f.buf.get(f.pos).copied()
-        } else {
-            self.cursor.peek()
-        }
-    }
-
-    pub(super) fn peek_raw_n(&self, n: usize) -> Option<u8> {
-        if let Some(idx) = self.active_frame_idx() {
-            let f = &self.frames[idx];
-            let rem = f.buf.len() - f.pos;
-            if n < rem {
-                return Some(f.buf[f.pos + n]);
-            }
-            let mut left = n - rem;
-            for earlier in self.frames[..idx].iter().rev() {
-                let erem = earlier.buf.len() - earlier.pos;
-                if left < erem {
-                    return Some(earlier.buf[earlier.pos + left]);
-                }
-                left -= erem;
-            }
-            self.cursor.peek_n(left)
-        } else {
-            self.cursor.peek_n(n)
-        }
-    }
-
-    pub(super) fn bump_raw(&mut self) -> Option<u8> {
-        if let Some(idx) = self.active_frame_idx() {
-            let f = &mut self.frames[idx];
-            let b = f.buf[f.pos];
-            f.pos += 1;
-            Some(b)
-        } else {
-            self.cursor.bump()
-        }
-    }
-
-    pub(super) fn mark_start(&self) -> (usize, Option<Span>) {
-        if let Some(idx) = self.active_frame_idx() {
-            (self.frames[idx].pos, Some(self.frames[idx].origin))
-        } else {
-            (self.cursor.pos(), None)
-        }
-    }
-
-    pub(super) fn finish_span(&self, mark: (usize, Option<Span>)) -> Span {
-        if let Some(origin) = mark.1 {
-            origin
-        } else {
-            self.cursor.span_from(mark.0)
-        }
-    }
-
-    pub(super) fn skip_horizontal_ws(&mut self) {
-        loop {
-            match self.peek_raw() {
-                Some(b' ' | b'\t' | b'\r') => {
-                    self.bump_raw();
-                }
-                Some(b'\\') if self.peek_raw_n(1) == Some(b'\n') => {
-                    self.bump_raw();
-                    self.bump_raw();
-                }
-                _ => break,
-            }
-        }
-    }
-
-    pub(super) fn skip_comment_if_any(&mut self) {
-        if self.view.options.interactive_comments && self.peek_raw() == Some(b'#') {
-            while let Some(b) = self.peek_raw() {
-                if b == b'\n' {
-                    break;
-                }
-                self.bump_raw();
-            }
-        }
-    }
-
-    /// Scans the next shell token, expanding aliases when `cmd_pos` or global aliases apply.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Diagnostic`] on unterminated quotes or nested substitutions.
-    pub fn next_token(&mut self, cmd_pos: bool) -> Result<Token, Diagnostic> {
-        self.next_token_with_alias(cmd_pos, true)
-    }
-
-    fn next_token_with_alias(
-        &mut self,
-        cmd_pos: bool,
-        allow_aliases: bool,
-    ) -> Result<Token, Diagnostic> {
-        self.pop_exhausted_frames();
-        loop {
-            self.skip_horizontal_ws();
-            self.skip_comment_if_any();
-            let from_alias = self.active_frame_idx().is_some();
-            let mark = self.mark_start();
-            let Some(b) = self.peek_raw() else {
-                return Ok(Token {
-                    kind: TokenKind::Eof,
-                    span: self.finish_span(mark),
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            };
-            if b == b'\n' {
-                self.bump_raw();
-                return Ok(Token {
-                    kind: TokenKind::Newline,
-                    span: self.finish_span(mark),
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            if !self.view.options.ignore_braces
-                && cmd_pos
-                && b == b'{'
-                && !self.starts_io_var_brace()
-            {
-                self.bump_raw();
-                let span = self.finish_span(mark);
-                if allow_aliases && let Some(expanded) = self.lookup_alias(b"{", cmd_pos) {
-                    let sep = self.peek_raw().is_some_and(|c| !is_meta(c));
-                    self.push_alias_frame(SmallBytes::from_slice(b"{"), expanded, span, sep);
-                    continue;
-                }
-                return Ok(Token {
-                    kind: TokenKind::Word(SmallBytes::from_slice(b"{")),
-                    span,
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            if !self.view.options.ignore_braces && self.brace_depth > 0 && b == b'}' {
-                self.bump_raw();
-                return Ok(Token {
-                    kind: TokenKind::Word(SmallBytes::from_slice(b"}")),
-                    span: self.finish_span(mark),
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            if self.starts_process_subst() || self.starts_numeric_range_glob() {
-                let (word, quoted) = self.scan_word(false)?;
-                return Ok(Token {
-                    kind: TokenKind::Word(word),
-                    span: self.finish_span(mark),
-                    quoted,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            if cmd_pos && self.is_arith_cmd_ahead() {
-                let (body, span) = self.read_arith_cmd_body()?;
-                return Ok(Token {
-                    kind: TokenKind::ArithCmd(body),
-                    span,
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            if let Some(op) = self.try_scan_operator() {
-                let span = self.finish_span(mark);
-                if allow_aliases
-                    && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
-                    && self.view.aliases.fingerprint() != 0
-                    && let Some(op_bytes) = operator_token_bytes(&op)
-                    && !self.frames.iter().any(|f| f.name.as_bytes() == op_bytes)
-                    && let Some(expanded) = self.view.aliases.lookup_global(op_bytes)
-                {
-                    self.push_alias_frame(SmallBytes::from_slice(op_bytes), expanded, span, false);
-                    continue;
-                }
-                return Ok(Token {
-                    kind: op,
-                    span,
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias,
-                });
-            }
-            let (word, quoted) = self.scan_word(false)?;
-            let span = self.finish_span(mark);
-            if !quoted {
-                if let Some(fd) = self.try_io_number(&word) {
-                    return Ok(Token {
-                        kind: TokenKind::IoNumber(fd),
-                        span,
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias,
-                    });
-                }
-                if let Some(var) = self.try_io_var(&word) {
-                    return Ok(Token {
-                        kind: TokenKind::IoVar(var),
-                        span,
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias,
-                    });
-                }
-            }
-            if allow_aliases && let Some(expanded) = self.lookup_alias(word.as_bytes(), cmd_pos) {
-                self.push_alias_frame(word, expanded, span, false);
-                continue;
-            }
-            if !quoted
-                && allow_aliases
-                && cmd_pos
-                && self.view.options.alias_mode == AliasMode::GlobalAndSuffix
-                && self.view.aliases.fingerprint() != 0
-                && let Some(expanded) = self.lookup_suffix_alias(word.as_bytes())
-            {
-                let mut buf = Vec::with_capacity(expanded.len() + 1 + word.len());
-                buf.extend_from_slice(expanded);
-                buf.push(b' ');
-                buf.extend_from_slice(word.as_bytes());
-                self.last_alias_name = Some(word.clone());
-                self.frames.push(AliasFrame {
-                    name: word,
-                    buf,
-                    pos: 0,
-                    origin: span,
-                    ends_with_space: false,
-                });
-                continue;
-            }
-            let alias_allows_next = self.frames.iter().any(|f| {
-                f.ends_with_space
-                    && f.pos < f.buf.len()
-                    && f.buf[f.pos..].iter().all(|&c| matches!(c, b' ' | b'\t'))
-            });
-            return Ok(Token {
-                kind: TokenKind::Word(word),
-                span,
-                quoted,
-                alias_allows_next,
-                from_alias,
-            });
-        }
-    }
-
-    /// Scans the next token inside a `[[ ... ]]` conditional expression.
-    ///
-    /// When `allow_regex_parens` is `true` (after `=~`), balanced unquoted `(...)`
-    /// groups stay part of the returned word token.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Diagnostic`] on unterminated quotes or substitutions.
-    pub fn next_cond_token(&mut self, allow_regex_parens: bool) -> Result<Token, Diagnostic> {
-        self.pop_exhausted_frames();
-        loop {
-            self.skip_horizontal_ws();
-            if self.peek_raw() == Some(b'\n') {
-                self.bump_raw();
-                continue;
-            }
-            self.skip_comment_if_any();
-            if self.peek_raw() == Some(b'\n') {
-                self.bump_raw();
-                continue;
-            }
-            let mark = self.mark_start();
-            let Some(b) = self.peek_raw() else {
-                return Ok(Token {
-                    kind: TokenKind::Eof,
-                    span: self.finish_span(mark),
-                    quoted: false,
-                    alias_allows_next: false,
-                    from_alias: false,
-                });
-            };
-            if !allow_regex_parens {
-                if b == b'&' && self.peek_raw_n(1) == Some(b'&') {
-                    self.bump_raw();
-                    self.bump_raw();
-                    return Ok(Token {
-                        kind: TokenKind::AndIf,
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-                if b == b'|' && self.peek_raw_n(1) == Some(b'|') {
-                    self.bump_raw();
-                    self.bump_raw();
-                    return Ok(Token {
-                        kind: TokenKind::OrIf,
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-                if b == b'(' {
-                    self.bump_raw();
-                    return Ok(Token {
-                        kind: TokenKind::LParen,
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-                if b == b')' {
-                    self.bump_raw();
-                    return Ok(Token {
-                        kind: TokenKind::RParen,
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-                if b == b';' {
-                    self.bump_raw();
-                    return Ok(Token {
-                        kind: TokenKind::Semi,
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-                if (b == b'<' || b == b'>')
-                    && !self.starts_process_subst()
-                    && !self.starts_numeric_range_glob()
-                {
-                    self.bump_raw();
-                    let w = SmallBytes::from_slice(&[b]);
-                    return Ok(Token {
-                        kind: TokenKind::Word(w),
-                        span: self.finish_span(mark),
-                        quoted: false,
-                        alias_allows_next: false,
-                        from_alias: false,
-                    });
-                }
-            }
-            let (word, quoted) = self.scan_cond_word(allow_regex_parens)?;
-            return Ok(Token {
-                kind: TokenKind::Word(word),
-                span: self.finish_span(mark),
-                quoted,
-                alias_allows_next: false,
-                from_alias: false,
-            });
-        }
-    }
-
-    pub(super) fn starts_process_subst(&self) -> bool {
-        if !self.view.options.process_subst {
-            return false;
-        }
-        matches!(self.peek_raw(), Some(b'<' | b'>' | b'=')) && self.peek_raw_n(1) == Some(b'(')
-    }
-
-    pub(super) fn starts_io_var_brace(&self) -> bool {
-        if self.peek_raw() != Some(b'{') {
-            return false;
-        }
-        let mut i = 1usize;
-        let Some(first) = self.peek_raw_n(i) else {
-            return false;
-        };
-        if !(first.is_ascii_alphabetic() || first == b'_') {
-            return false;
-        }
-        i += 1;
-        while let Some(c) = self.peek_raw_n(i) {
-            if c.is_ascii_alphanumeric() || c == b'_' {
-                i += 1;
-            } else if c == b'}' {
-                return matches!(self.peek_raw_n(i + 1), Some(b'<' | b'>'));
-            } else {
-                return false;
-            }
-        }
-        false
-    }
-
-    fn push_alias_frame(
-        &mut self,
-        name: SmallBytes,
-        expanded: &[u8],
-        origin: Span,
-        separate_word: bool,
-    ) {
-        let ends_with_space = expanded.ends_with(b" ") || expanded.ends_with(b"\t");
-        let mut buf = expanded.to_vec();
-        if separate_word && !ends_with_space {
-            buf.push(b' ');
-        }
-        self.last_alias_name = Some(name.clone());
-        self.frames.push(AliasFrame {
-            name,
-            buf,
-            pos: 0,
-            origin,
-            ends_with_space,
-        });
-    }
-
-    fn lookup_suffix_alias(&self, word: &[u8]) -> Option<&'view [u8]> {
-        if word.contains(&b'/') || self.frames.iter().any(|f| f.name.as_bytes() == word) {
-            return None;
-        }
-        let dot = word.iter().rposition(|&b| b == b'.')?;
-        if dot == 0 || dot + 1 >= word.len() {
-            return None;
-        }
-        self.view.aliases.lookup_suffix(&word[dot + 1..])
-    }
-
-    fn lookup_alias(&self, word: &[u8], cmd_pos: bool) -> Option<&'view [u8]> {
-        if word.is_empty() || self.frames.iter().any(|f| f.name.as_bytes() == word) {
-            return None;
-        }
-        if self.view.options.posix_aliases && cond_scan::is_zsh_reserved_word(word) {
-            return None;
-        }
-        match self.view.options.alias_mode {
-            AliasMode::Disabled => None,
-            AliasMode::CommandPosition => {
-                if cmd_pos {
-                    self.view.aliases.lookup_normal(word)
-                } else {
-                    None
-                }
-            }
-            AliasMode::GlobalAndSuffix => {
-                if cmd_pos {
-                    self.view
-                        .aliases
-                        .lookup_normal(word)
-                        .or_else(|| self.view.aliases.lookup_global(word))
-                } else {
-                    self.view.aliases.lookup_global(word)
-                }
-            }
-        }
-    }
-
-    fn try_io_number(&self, word: &SmallBytes) -> Option<Fd> {
-        if !matches!(self.peek_raw(), Some(b'<' | b'>')) {
-            return None;
-        }
-        let bytes = word.as_bytes();
-        if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        let s = std::str::from_utf8(bytes).ok()?;
-        let n: i32 = s.parse().ok()?;
-        Fd::new(n).ok()
-    }
-
-    fn try_io_var(&self, word: &SmallBytes) -> Option<SmallBytes> {
-        if !matches!(self.peek_raw(), Some(b'<' | b'>')) {
-            return None;
-        }
-        let bytes = word.as_bytes();
-        if bytes.len() < 3 || bytes[0] != b'{' || bytes[bytes.len() - 1] != b'}' {
-            return None;
-        }
-        let inner = &bytes[1..bytes.len() - 1];
-        // Zsh accepts identifiers and positional names (`{1}<&-` closes the fd held in `$1`).
-        if is_valid_ident(inner) || inner.iter().all(u8::is_ascii_digit) {
-            Some(SmallBytes::from_slice(inner))
-        } else {
-            None
-        }
-    }
-
-    fn try_scan_operator(&mut self) -> Option<TokenKind> {
-        let b0 = self.peek_raw()?;
-        let b1 = self.peek_raw_n(1);
-        let b2 = self.peek_raw_n(2);
-        let b3 = self.peek_raw_n(3);
-        let (kind, consume) = match (b0, b1, b2, b3) {
-            (b';', Some(b';'), Some(b'&'), _) => (TokenKind::DoubleSemiAmp, 3),
-            (b';', Some(b';'), _, _) => (TokenKind::DoubleSemi, 2),
-            (b';', Some(b'&'), _, _) => (TokenKind::SemiAmp, 2),
-            (b';', Some(b'|'), _, _) => (TokenKind::SemiPipe, 2),
-            (b';', _, _, _) => (TokenKind::Semi, 1),
-            (b'&', Some(b'&'), _, _) => (TokenKind::AndIf, 2),
-            (b'&', Some(b'>'), Some(b'>'), Some(b'|' | b'!')) => (TokenKind::AmpDGreatClobber, 4),
-            (b'&', Some(b'>'), Some(b'>'), _) => (TokenKind::AmpDGreat, 3),
-            (b'&', Some(b'>'), Some(b'|' | b'!'), _) => (TokenKind::AmpGreatClobber, 3),
-            (b'&', Some(b'>'), _, _) => (TokenKind::AmpGreat, 2),
-            (b'&', Some(b'!'), _, _) => (TokenKind::AmpBang, 2),
-            (b'&', Some(b'|'), _, _) => (TokenKind::AmpPipe, 2),
-            (b'&', _, _, _) => (TokenKind::Amp, 1),
-            (b'|', Some(b'|'), _, _) => (TokenKind::OrIf, 2),
-            (b'|', Some(b'&'), _, _) => (TokenKind::PipeAmp, 2),
-            (b'|', _, _, _) => (TokenKind::Pipe, 1),
-            (b'(', _, _, _) => (TokenKind::LParen, 1),
-            (b')', _, _, _) => (TokenKind::RParen, 1),
-            (b'<', Some(b'<'), Some(b'<'), _) => (TokenKind::TLess, 3),
-            (b'<', Some(b'<'), Some(b'-'), _) => (TokenKind::DLessDash, 3),
-            (b'<', Some(b'<'), _, _) => (TokenKind::DLess, 2),
-            (b'<', Some(b'>'), _, _) => (TokenKind::LessGreat, 2),
-            (b'<', Some(b'&'), _, _) => (TokenKind::LessAmp, 2),
-            (b'<', _, _, _) => (TokenKind::Less, 1),
-            (b'>', Some(b'>'), Some(b'&'), Some(b'|' | b'!')) => (TokenKind::AmpDGreatClobber, 4),
-            (b'>', Some(b'>'), Some(b'&'), _) => (TokenKind::AmpDGreat, 3),
-            (b'>', Some(b'>'), Some(b'|' | b'!'), _) => (TokenKind::AppendClobber, 3),
-            (b'>', Some(b'>'), _, _) => (TokenKind::DGreater, 2),
-            (b'>', Some(b'&'), Some(b'|' | b'!'), _) => (TokenKind::AmpGreatClobber, 3),
-            (b'>', Some(b'|' | b'!'), _, _) => (TokenKind::Clobber, 2),
-            (b'>', Some(b'&'), _, _) => (TokenKind::GreatAmp, 2),
-            (b'>', _, _, _) => (TokenKind::Greater, 1),
-            _ => return None,
-        };
-        for _ in 0..consume {
-            self.bump_raw();
-        }
-        Some(kind)
+    /// Returns `true` for `name=`, `name+=` and `name[subscript]=`.
+    fn ends_with_assign_op(&self, word: &[u8]) -> bool {
+        Scanner::split_assignment(SCAN, word).is_some_and(|text| {
+            text.value.is_empty()
+                && is_valid_ident_with(text.name, self.input.view.options.posix_identifiers)
+        })
     }
 }
 
-#[inline]
-pub(crate) fn is_valid_ident(bytes: &[u8]) -> bool {
-    let Some((&first, rest)) = bytes.split_first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-#[inline]
-pub(super) fn is_meta(b: u8) -> bool {
+fn is_reserved_word(word: &[u8]) -> bool {
     matches!(
-        b,
-        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        word,
+        b"!" | b"[["
+            | b"{"
+            | b"}"
+            | b"always"
+            | b"case"
+            | b"coproc"
+            | b"declare"
+            | b"do"
+            | b"done"
+            | b"elif"
+            | b"else"
+            | b"end"
+            | b"esac"
+            | b"export"
+            | b"fi"
+            | b"float"
+            | b"for"
+            | b"foreach"
+            | b"function"
+            | b"if"
+            | b"integer"
+            | b"local"
+            | b"nocorrect"
+            | b"private"
+            | b"readonly"
+            | b"repeat"
+            | b"select"
+            | b"then"
+            | b"time"
+            | b"typeset"
+            | b"until"
+            | b"while"
     )
 }
 
-#[inline]
-pub(super) fn is_extglob_prefix(out: &[u8]) -> bool {
-    matches!(out.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'))
+pub(crate) fn decode_utf8_char_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let rest = bytes.get(pos..)?;
+    let ch = match std::str::from_utf8(rest) {
+        Ok(s) => s.chars().next()?,
+        Err(e) if e.valid_up_to() > 0 => std::str::from_utf8(&rest[..e.valid_up_to()])
+            .ok()?
+            .chars()
+            .next()?,
+        Err(_) => return None,
+    };
+    Some((ch, ch.len_utf8()))
+}
+
+pub(crate) fn scan_ident_end(bytes: &[u8], start: usize, posix_identifiers: bool) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            let ok = if i == start {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            };
+            if ok {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if posix_identifiers {
+            break;
+        }
+        if let Some((ch, len)) = decode_utf8_char_at(bytes, i)
+            && ch.is_alphanumeric()
+        {
+            i += len;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+pub(crate) fn is_valid_ident_with(bytes: &[u8], posix_identifiers: bool) -> bool {
+    !bytes.is_empty() && scan_ident_end(bytes, 0, posix_identifiers) == bytes.len()
 }

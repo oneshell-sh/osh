@@ -6,12 +6,12 @@ use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::expand::Segment;
-use crate::expand::glob_ifs::escape_pattern_bytes;
 use crate::expand::modifiers::parse_hist_subst_anchors;
 use crate::expand::param::backref::{has_backref_or_match_flag, replace_slice_with_backrefs};
 use crate::expand::zsh_flags::eval_e_string;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use osh_pattern::escape_pattern_bytes;
 
 /// Parsed `:s` / `:gs` / `:fs` substitution modifier extracted from a trailing glob qualifier.
 pub(super) struct GlobSubstMod {
@@ -84,15 +84,8 @@ pub(super) fn apply_hist_subst_glob_mods<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             (false, false)
         };
-        let compiled = (!has_b && !has_m).then(|| {
-            compile_pattern_bytes(
-                eff_pat,
-                PatternOpts {
-                    extended_glob: ext_glob,
-                    ..PatternOpts::default()
-                },
-            )
-        });
+        let compiled = (!has_b && !has_m)
+            .then(|| compile_pattern_bytes(eff_pat, PatternOpts::of(&ctx.state.syntax, false)));
         for item in &mut matches {
             let max_iters = if m.repeat { 10_000 } else { 1 };
             for _ in 0..max_iters {

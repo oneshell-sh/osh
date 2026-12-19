@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use osh_core::{ExitStatus, SmallBytes};
-use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes};
+use osh_pattern::{Pattern, PatternOpts, compile_pattern_bytes, escape_pattern_bytes};
 use osh_state::comp_state::{CompDescribeGroup, CompDescribeState, CompTagsFrame};
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -598,11 +598,16 @@ pub(crate) fn builtin_compfiles<W: OsWorld>(
                     continue;
                 }
                 let mut item = Vec::with_capacity(dir_part.len() + 1 + name.len());
-                item.extend_from_slice(dir_part.as_bytes());
+                // The caller takes paths, and expands the patterns that this returns.
+                escape_pattern_bytes(dir_part.as_bytes(), &mut item);
                 if !dir_part.is_empty() && !dir_part.ends_with('/') {
                     item.push(b'/');
                 }
-                item.extend_from_slice(name);
+                escape_pattern_bytes(name, &mut item);
+                if item.contains(&b'\\') {
+                    // Without an operator the caller would not expand it, and keep the escapes.
+                    item.extend_from_slice(b"(N)");
+                }
                 results.push(SmallBytes::from(item));
             }
         }

@@ -586,11 +586,7 @@ impl ShellVm {
             .and_then(|f| f.case_stack.last())
             .map(|c| c.scrutinee.clone())
             .unwrap_or_default();
-        let opts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
+        let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         let mut matched = false;
         {
             let mut ctx = ExecCtx::new(state, world, builtins, host, self);

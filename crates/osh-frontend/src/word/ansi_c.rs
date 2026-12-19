@@ -1,58 +1,74 @@
-//! ANSI-C `$'...'` escape decoder for Zsh words.
+//! Decodes `$'...'`.
 
-use osh_core::{Interner, SmallBytes, Span};
-use osh_frontend::Diagnostic;
+use osh_core::{SmallBytes, SourceId, Span};
 use osh_hir::WordPart;
 
-pub(super) enum AnsiCSegment {
+use super::param::bad_subst_param;
+use super::{ParsedPart, WordCtx, WordSyntax};
+use crate::context::Diagnostic;
+
+enum AnsiCSegment {
     Bytes(SmallBytes),
     Unicode(char),
 }
 
-pub(super) enum AnsiCResult {
+enum AnsiCResult {
     Bytes(SmallBytes),
     Deferred(Vec<AnsiCSegment>),
     RuntimeError(&'static str),
 }
 
-pub(super) fn ansi_c_result_to_part(res: AnsiCResult, interner: &mut Interner) -> WordPart {
-    match res {
-        AnsiCResult::Bytes(bytes) => WordPart::Literal {
-            bytes,
-            quoted: true,
-        },
-        AnsiCResult::RuntimeError(msg) => WordPart::Param(Box::new(crate::param::bad_subst_param(
-            SmallBytes::from_slice(msg.as_bytes()),
-            interner,
-        ))),
-        AnsiCResult::Deferred(segs) => {
-            let mut parts = Vec::with_capacity(segs.len());
-            for seg in segs {
-                match seg {
-                    AnsiCSegment::Bytes(bytes) => {
-                        if !bytes.is_empty() {
-                            parts.push(WordPart::Literal {
-                                bytes,
-                                quoted: true,
-                            });
-                        }
-                    }
-                    AnsiCSegment::Unicode(ch) => {
-                        parts.push(WordPart::UnicodeEscape(ch));
-                    }
-                }
-            }
-            WordPart::DoubleQuoted(parts)
-        }
-    }
+/// How a dialect decodes escapes.
+#[derive(Copy, Clone)]
+struct Escapes {
+    /// `\C-x` and `\M-x` are escapes, and a hexadecimal escape can have no digits.
+    zsh: bool,
+    /// A NUL ends the string.
+    stop_at_nul: bool,
 }
 
-pub(super) fn parse_ansi_c_quoted(
+/// Parses the string whose `$` is at `start`.
+pub(super) fn parse_ansi_c_quoted<S: WordSyntax>(
     raw: &[u8],
     start: usize,
-    posix_strings: bool,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_, S>,
+) -> ParsedPart {
+    let escapes = Escapes {
+        zsh: S::ZSH,
+        stop_at_nul: !S::ZSH || ctx.view.options.posix_strings,
+    };
+    let (result, end) = decode(raw, start, escapes, span)?;
+    let literal = |bytes| WordPart::Literal {
+        bytes,
+        quoted: true,
+    };
+    let part = match result {
+        AnsiCResult::Bytes(bytes) => literal(bytes),
+        AnsiCResult::RuntimeError(message) => WordPart::Param(Box::new(bad_subst_param(
+            SmallBytes::from(message),
+            ctx.interner,
+        ))),
+        AnsiCResult::Deferred(segments) => WordPart::DoubleQuoted(
+            segments
+                .into_iter()
+                .map(|segment| match segment {
+                    AnsiCSegment::Bytes(bytes) => literal(bytes),
+                    AnsiCSegment::Unicode(ch) => WordPart::UnicodeEscape(ch),
+                })
+                .collect(),
+        ),
+    };
+    Ok((part, end))
+}
+
+fn decode(
+    raw: &[u8],
+    start: usize,
+    escapes: Escapes,
     span: Span,
 ) -> Result<(AnsiCResult, usize), Diagnostic> {
+    let Escapes { zsh, stop_at_nul } = escapes;
     let mut out = Vec::new();
     let mut segs: Vec<AnsiCSegment> = Vec::new();
     let mut deferred = false;
@@ -72,14 +88,14 @@ pub(super) fn parse_ansi_c_quoted(
                 }
                 return Ok((AnsiCResult::Deferred(segs), i));
             }
-            if posix_strings && let Some(nul) = out.iter().position(|&c| c == 0) {
+            if stop_at_nul && let Some(nul) = out.iter().position(|&c| c == 0) {
                 out.truncate(nul);
             }
             return Ok((AnsiCResult::Bytes(SmallBytes::from(out)), i));
         }
         if b != b'\\' {
             if !truncated_nul {
-                if posix_strings && b == 0 {
+                if stop_at_nul && b == 0 {
                     truncated_nul = true;
                 } else {
                     out.push(b);
@@ -109,12 +125,29 @@ pub(super) fn parse_ansi_c_quoted(
             b'"' => out.push(b'"'),
             b'?' => out.push(b'?'),
             b'x' => {
+                let start = i;
                 let val = read_hex_digits(raw, &mut i, 2);
-                out.push(val as u8);
+                if i == start && !zsh {
+                    out.extend_from_slice(b"\\x");
+                } else {
+                    out.push(val as u8);
+                }
             }
             b'u' | b'U' => {
                 let max_d = if esc == b'u' { 4 } else { 8 };
+                let start = i;
                 let code = read_hex_digits(raw, &mut i, max_d);
+                if !zsh {
+                    if i > start
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    } else {
+                        out.extend_from_slice(&[b'\\', esc]);
+                        i = start;
+                    }
+                    continue;
+                }
                 let Some(ch) = char::from_u32(code) else {
                     out_of_range = true;
                     continue;
@@ -122,7 +155,7 @@ pub(super) fn parse_ansi_c_quoted(
                 if code <= 0x7f {
                     out.push(code as u8);
                 } else if !truncated_nul {
-                    if posix_strings && let Some(nul) = out.iter().position(|&c| c == 0) {
+                    if stop_at_nul && let Some(nul) = out.iter().position(|&c| c == 0) {
                         out.truncate(nul);
                         truncated_nul = true;
                     } else {
@@ -136,7 +169,7 @@ pub(super) fn parse_ansi_c_quoted(
                     }
                 }
             }
-            b'C' if raw.get(i) == Some(&b'-') => {
+            b'C' if zsh && raw.get(i) == Some(&b'-') => {
                 if let Some(&ctrl) = raw.get(i + 1) {
                     out.push(if ctrl == b'?' { 0x7f } else { ctrl & 0x1f });
                     i += 2;
@@ -145,7 +178,7 @@ pub(super) fn parse_ansi_c_quoted(
                     out.push(b'C');
                 }
             }
-            b'M' if raw.get(i) == Some(&b'-') => {
+            b'M' if zsh && raw.get(i) == Some(&b'-') => {
                 if raw.get(i + 1) == Some(&b'\\') {
                     // `\M-\...` metafies the escaped character (e.g., `\M-\\`, `\M-\C-x`, `\M-\'`).
                     i += 2;
@@ -161,7 +194,11 @@ pub(super) fn parse_ansi_c_quoted(
             }
             b'c' => {
                 if let Some(&ctrl) = raw.get(i) {
-                    out.push(ctrl & 0x1f);
+                    out.push(if ctrl == b'?' && !zsh {
+                        0x7f
+                    } else {
+                        ctrl & 0x1f
+                    });
                     i += 1;
                 }
             }
@@ -259,22 +296,24 @@ fn read_hex_digits(raw: &[u8], pos: &mut usize, max_digits: usize) -> u32 {
     val
 }
 
-/// Strips shell quotes from a here-document delimiter, returning `(delimiter, was_quoted)`.
+/// Removes the quotes from the delimiter of a here-document.
+///
+/// Returns the delimiter and whether it had quotes, which make the body literal.
 #[must_use]
-pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
+pub fn unquote_heredoc_delimiter<S: WordSyntax>(raw: &[u8], rc_quotes: bool) -> (SmallBytes, bool) {
     let mut out = Vec::with_capacity(raw.len());
     let mut quoted = false;
     let mut i = 0usize;
     while i < raw.len() {
         match raw[i] {
+            b'$' if !S::ZSH && raw.get(i + 1) == Some(&b'"') => i += 1,
             b'$' if raw.get(i + 1) == Some(&b'\'') => {
                 quoted = true;
-                match parse_ansi_c_quoted(
-                    raw,
-                    i,
-                    false,
-                    osh_core::Span::new(osh_core::SourceId(0), 0, 0),
-                ) {
+                let escapes = Escapes {
+                    zsh: S::ZSH,
+                    stop_at_nul: false,
+                };
+                match decode(raw, i, escapes, Span::new(SourceId(0), 0, 0)) {
                     Ok((AnsiCResult::Bytes(decoded), next_i)) => {
                         out.extend_from_slice(decoded.as_bytes());
                         i = next_i;

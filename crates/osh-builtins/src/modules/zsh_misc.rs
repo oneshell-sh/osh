@@ -142,11 +142,7 @@ pub(crate) fn builtin_functions<W: OsWorld>(
     if rest.is_empty() {
         selected = all_names;
     } else if pattern_mode {
-        let popts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
+        let popts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
             for &(name, is_auto) in &all_names {

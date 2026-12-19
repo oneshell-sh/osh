@@ -64,7 +64,10 @@ fn glob_fs_nocase_extended_ksh_sort_slice_and_nul_error() {
         &world,
         b"*.rs",
         GlobFsOpts {
-            nocase: true,
+            pattern: PatternOpts {
+                nocase: true,
+                ..PatternOpts::default()
+            },
             ..GlobFsOpts::default()
         },
     )
@@ -79,7 +82,10 @@ fn glob_fs_nocase_extended_ksh_sort_slice_and_nul_error() {
         &world,
         b"*~*.txt",
         GlobFsOpts {
-            extended_glob: true,
+            pattern: PatternOpts {
+                extended_glob: true,
+                ..PatternOpts::default()
+            },
             ..GlobFsOpts::default()
         },
     )
@@ -94,7 +100,10 @@ fn glob_fs_nocase_extended_ksh_sort_slice_and_nul_error() {
         &world,
         b"!(*.txt)",
         GlobFsOpts {
-            ksh_glob: true,
+            pattern: PatternOpts {
+                ksh_glob: true,
+                ..PatternOpts::default()
+            },
             ..GlobFsOpts::default()
         },
     )

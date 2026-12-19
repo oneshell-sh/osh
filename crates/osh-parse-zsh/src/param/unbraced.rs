@@ -1,10 +1,10 @@
-use osh_core::{Interner, SmallBytes, Span};
+use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 use osh_hir::{ParamExpand, ParamOp, ParamTarget, SpecialParam, WordPart};
 
-use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
+use super::{parse_subscript, parse_unbraced_modifiers};
 use crate::arith::parse_arith_expr;
-use crate::word::{WordCtx, parse_word_expr, skip_double_quoted, skip_single_quoted};
+use crate::word::{SCAN, WordCtx, parse_word_expr};
 
 pub(crate) fn has_unbraced_zsh_prefixed_param(
     raw: &[u8],
@@ -149,7 +149,7 @@ pub(crate) fn attach_unbraced_subscripts(
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(ParamExpand, usize), Diagnostic> {
     while raw.get(pos) == Some(&b'[') {
-        let Some(end) = find_matching_bracket(raw, pos) else {
+        let Some(end) = SCAN.find_matching_bracket(raw, pos) else {
             break;
         };
         let next_sub = parse_subscript(&raw[pos + 1..end], in_double, span, ctx)?;
@@ -162,13 +162,6 @@ pub(crate) fn attach_unbraced_subscripts(
     }
     pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param)?;
     Ok((param, pos))
-}
-
-pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut Interner) -> ParamExpand {
-    ParamExpand {
-        op: ParamOp::BadSubst(msg),
-        ..ParamExpand::named(interner.intern(b""))
-    }
 }
 
 /// Parses `:offset` / `:offset:length`; `None` if `rest` is some other operator.
@@ -189,7 +182,7 @@ pub(crate) fn try_parse_colon_slice(
     ) {
         return Ok(None);
     }
-    let (offset, length) = split_top_level_colon(after);
+    let (offset, length) = SCAN.split_slice(after);
     let Ok(offset) = parse_arith_expr(offset, span, ctx) else {
         let word = parse_word_expr(after, span, ctx)?;
         return Ok(Some(ParamOp::SliceText(ctx.unit.alloc_word(word, span))));
@@ -212,27 +205,4 @@ pub(crate) fn try_parse_colon_slice(
         },
     };
     Ok(Some(ParamOp::Slice { offset, length }))
-}
-
-fn split_top_level_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'\'' => i = skip_single_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'"' => i = skip_double_quoted(bytes, i).unwrap_or(bytes.len()),
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b':' if depth == 0 => return (&bytes[..i], Some(&bytes[i + 1..])),
-            _ => i += 1,
-        }
-    }
-    (bytes, None)
 }

@@ -333,11 +333,7 @@ pub(crate) fn apply_bash_case_mod<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(
             compile_pattern_bytes(
                 pat_bytes.as_bytes(),
-                PatternOpts {
-                    extended_glob: ctx.state.syntax.extended_glob,
-                    ksh_glob: ctx.state.syntax.ksh_glob,
-                    nocase: false,
-                },
+                PatternOpts::of(&ctx.state.syntax, false),
             )
             .with_multibyte(indexing.is_utf8()),
         )

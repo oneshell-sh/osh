@@ -38,9 +38,8 @@ pub mod matcher;
 
 pub use compiled::{
     CompiledPattern, GlobProgram, Pattern, PatternCompileFlags, PatternEnv, PatternOpts,
-    compile_glob_parts, compile_glob_parts_in_unit, compile_pattern_bytes,
-    compile_pattern_bytes_full, compile_pattern_bytes_with_env, compile_word_expr_in_unit,
-    pattern_disable,
+    compile_pattern_bytes, compile_pattern_bytes_full, compile_pattern_bytes_with_env,
+    escape_pattern_bytes, parse_numeric_range, pattern_disable,
 };
 pub use glob_fs::{
     GlobFsOpts, expand_pathname_glob, expand_pathname_glob_with_eval, has_inline_qualifiers,
@@ -49,13 +48,9 @@ pub use glob_fs::{
 
 #[cfg(test)]
 mod tests {
-    use osh_core::{DialectId, NulFreeBytes, SmallBytes, SourceId, Span};
-    use osh_hir::{
-        CharClassItem, ExtGlobKind, GlobPart, HirUnit, ReplaceMode, WordExpr, WordPart,
-        ZshGlobQualifier,
-    };
+    use osh_core::{NulFreeBytes, SmallBytes};
+    use osh_hir::{ReplaceMode, ZshGlobQualifier};
     use osh_sys::{MockWorld, OsWorld};
-    use smallvec::smallvec;
 
     use super::*;
 
@@ -355,55 +350,6 @@ mod tests {
     }
 
     #[test]
-    fn compile_hir_glob_parts_and_unit_resolution() {
-        let parts = vec![
-            GlobPart::CharClass {
-                negated: false,
-                items: smallvec![CharClassItem::Range(b'a', b'z')],
-            },
-            GlobPart::Star,
-            GlobPart::Question,
-        ];
-        let pat = compile_glob_parts(&parts, PatternOpts::default());
-        assert!(pat.is_match(b"a_x"));
-        assert!(pat.is_match(b"z1"));
-        assert!(!pat.is_match(b"A1"));
-        assert!(!pat.is_match(b"a"));
-
-        // Unit-backed ExtGlob + ZshExclude compilation.
-        let mut unit = HirUnit::new(DialectId::Zsh);
-        let span = Span::new(SourceId(0), 0, 1);
-        let w_foo = unit.alloc_word(WordExpr::literal("foo", false), span);
-        let w_bar = unit.alloc_word(WordExpr::literal("bar", false), span);
-        let ext_part = GlobPart::ExtGlob {
-            kind: ExtGlobKind::OneOrMore,
-            patterns: smallvec![w_foo, w_bar],
-        };
-        let compiled = compile_glob_parts_in_unit(&unit, &[ext_part], ksh_opts());
-        assert!(compiled.is_match(b"foo"));
-        assert!(compiled.is_match(b"foobarfoo"));
-        assert!(!compiled.is_match(b""));
-        assert!(!compiled.is_match(b"baz"));
-
-        let word = WordExpr {
-            parts: smallvec![
-                WordPart::Literal {
-                    bytes: SmallBytes::from("pre_"),
-                    quoted: true,
-                },
-                WordPart::Glob(GlobPart::ZshNumericRange {
-                    start: Some(10),
-                    end: Some(20),
-                }),
-            ],
-            concat_override: None,
-        };
-        let wpat = compile_word_expr_in_unit(&unit, &word, PatternOpts::default());
-        assert!(wpat.is_match(b"pre_15"));
-        assert!(!wpat.is_match(b"pre_9"));
-    }
-
-    #[test]
     fn mock_world_filesystem_globbing_globstar_dotfiles_and_qualifiers() {
         let mut world = MockWorld::new();
         world.add_dir("/proj/src/sub");
@@ -557,30 +503,19 @@ mod tests {
 
     #[test]
     fn sh_glob_and_disabled_pattern_operators() {
-        let sh = PatternCompileFlags {
+        let sh = PatternOpts {
             sh_glob: true,
-            disabled_mask: 0,
+            ..PatternOpts::default()
         };
-        let p_group = compile_pattern_bytes_full(
-            b"a(b|c)",
-            PatternOpts::default(),
-            PatternEnv::default(),
-            sh,
-        );
+        let p_group = compile_pattern_bytes(b"a(b|c)", sh);
         assert!(p_group.is_match(b"a(b|c)"));
         assert!(!p_group.is_match(b"ab"));
 
-        let p_range = compile_pattern_bytes_full(
-            b"a<1-10>",
-            PatternOpts::default(),
-            PatternEnv::default(),
-            sh,
-        );
+        let p_range = compile_pattern_bytes(b"a<1-10>", sh);
         assert!(p_range.is_match(b"a<1-10>"));
         assert!(!p_range.is_match(b"a9"));
 
         let dis_star = PatternCompileFlags {
-            sh_glob: false,
             disabled_mask: pattern_disable::mask_from_bytes([b"*".as_slice()]),
         };
         let p_star = compile_pattern_bytes_full(
@@ -593,7 +528,6 @@ mod tests {
         assert!(!p_star.is_match(b"forthcoming"));
 
         let dis_ksh = PatternCompileFlags {
-            sh_glob: false,
             disabled_mask: pattern_disable::mask_from_bytes([b"@(".as_slice()]),
         };
         let p_ksh = compile_pattern_bytes_full(

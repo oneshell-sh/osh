@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 
 use super::zsh_flags::{find_zsh_flag_end, read_delimiter, scan_delimited, scan_until};
 use crate::arith::parse_arith_expr;
-use crate::word::{WordCtx, parse_backtick_part, parse_dollar_part, try_skip_shell_atom};
+use crate::word::{SCAN, WordCtx, parse_backtick_part, parse_dollar_part};
 
 pub(crate) fn parse_subscript(
     raw: &[u8],
@@ -160,31 +160,6 @@ fn is_plain_decimal_or_ident(raw: &[u8]) -> bool {
         (first.is_ascii_alphabetic() || first == b'_')
             && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
     }
-}
-
-pub(crate) fn find_matching_bracket(bytes: &[u8], open: usize) -> Option<usize> {
-    if bytes.get(open) != Some(&b'[') {
-        return None;
-    }
-    let (mut depth, mut i) = (0usize, open);
-    while i < bytes.len() {
-        if let Some(res) = try_skip_shell_atom(bytes, i, false, true) {
-            i = res.ok()?;
-            continue;
-        }
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 pub(crate) fn is_history_modifier_start(rest: &[u8]) -> bool {
@@ -472,7 +447,7 @@ fn find_top_level_comma(bytes: &[u8]) -> Option<usize> {
     let (mut depth, mut i) = (0usize, 0usize);
     while i < bytes.len() {
         if (bytes[i] != b'$' || bytes.get(i + 1) == Some(&b'\''))
-            && let Some(res) = try_skip_shell_atom(bytes, i, false, false)
+            && let Some(res) = SCAN.try_skip_atom(bytes, i, false)
         {
             i = res.unwrap_or(bytes.len());
             continue;

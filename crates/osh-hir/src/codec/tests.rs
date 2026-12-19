@@ -266,29 +266,9 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                     dir: ProcSubstDir::TempFile,
                     body: empty_stmt
                 },
-                WordPart::Glob(GlobPart::CharClass {
-                    negated: true,
-                    items: smallvec![
-                        CharClassItem::Byte(b'x'),
-                        CharClassItem::Range(b'0', b'9'),
-                        CharClassItem::Named(SmallBytes::from("alpha")),
-                    ],
-                }),
                 WordPart::Glob(GlobPart::ExtGlob {
                     kind: ExtGlobKind::Not,
                     patterns: smallvec![w_pat]
-                }),
-                WordPart::Glob(GlobPart::ZshNumericRange {
-                    start: Some(1),
-                    end: Some(99)
-                }),
-                WordPart::Glob(GlobPart::ZshExclude {
-                    include: w_pat,
-                    exclude: w_rep
-                }),
-                WordPart::Glob(GlobPart::ZshRepeat {
-                    pattern: w_pat,
-                    one_or_more: true
                 }),
                 WordPart::Glob(GlobPart::ZshQualifiers(smallvec![
                     ZshGlobQualifier::PlainFile,

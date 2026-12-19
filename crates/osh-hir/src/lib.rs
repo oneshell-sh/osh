@@ -70,9 +70,9 @@ pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken
 pub use verify::{HirVerifyError, verify_hir};
 pub use word::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, ArrayOp, BashTransform, BraceExpr,
-    CaseMode, CharClassItem, CmdSubstMode, CondExpr, ExtGlobKind, FishIndex, GlobPart, ParamExpand,
-    ParamOp, ParamTarget, ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix,
-    TrimSide, WordExpr, WordPart, ZshGlobQualifier, ZshModifier,
+    CaseMode, CmdSubstMode, CondExpr, ExtGlobKind, FishIndex, GlobPart, ParamExpand, ParamOp,
+    ParamTarget, ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix, TrimSide,
+    WordExpr, WordPart, ZshGlobQualifier, ZshModifier,
 };
 pub use zsh_text::format_zsh_stmt;
 

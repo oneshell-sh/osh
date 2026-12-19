@@ -141,26 +141,9 @@ pub enum GlobPart {
     GlobStar,
     GlobStarFollow,
     Question,
-    CharClass {
-        negated: bool,
-        items: SmallVec<[CharClassItem; 4]>,
-    },
     ExtGlob {
         kind: ExtGlobKind,
         patterns: SmallVec<[WordId; 2]>,
-    },
-    ZshNumericRange {
-        start: Option<u64>,
-        end: Option<u64>,
-    },
-    ZshNegate(WordId),
-    ZshExclude {
-        include: WordId,
-        exclude: WordId,
-    },
-    ZshRepeat {
-        pattern: WordId,
-        one_or_more: bool,
     },
     ZshQualifiers(SmallVec<[ZshGlobQualifier; 2]>),
 }
@@ -181,15 +164,6 @@ pub enum ExtGlobKind {
     ExactlyOne,
     /// `!(pat|...)`
     Not,
-}
-
-/// Element inside a `[...]` bracket character class.
-#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub enum CharClassItem {
-    Byte(u8),
-    Range(u8, u8),
-    Named(SmallBytes),
 }
 
 /// Zsh trailing glob qualifier inside `*(...)`.

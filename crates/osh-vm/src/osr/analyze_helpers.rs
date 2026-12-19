@@ -2,9 +2,9 @@
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{
-    ArithBinOp, ArithExpr, ArithId, AssignRhs, AssignTarget, CharClassItem, CondExpr, CondId,
-    GlobPart, HirUnit, LoopStmt, ParamExpand, ParamOp, ParamTarget, SimpleForm, Stmt, StmtId,
-    Subscript, WordId, WordPart, is_glob_meta_byte,
+    ArithBinOp, ArithExpr, ArithId, AssignRhs, AssignTarget, CondExpr, CondId, GlobPart, HirUnit,
+    LoopStmt, ParamExpand, ParamOp, ParamTarget, SimpleForm, Stmt, StmtId, Subscript, WordId,
+    WordPart, is_glob_meta_byte,
 };
 use osh_mir::CompiledPattern;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -100,28 +100,6 @@ pub(super) fn extract_constant_pattern(unit: &HirUnit, word_id: WordId) -> Optio
             }
             WordPart::Glob(GlobPart::Star) => raw.push(b'*'),
             WordPart::Glob(GlobPart::Question) => raw.push(b'?'),
-            WordPart::Glob(GlobPart::CharClass { negated, items }) => {
-                raw.push(b'[');
-                if *negated {
-                    raw.push(b'!');
-                }
-                for item in items {
-                    match item {
-                        CharClassItem::Byte(b) => raw.push(*b),
-                        CharClassItem::Range(lo, hi) => {
-                            raw.push(*lo);
-                            raw.push(b'-');
-                            raw.push(*hi);
-                        }
-                        CharClassItem::Named(name) => {
-                            raw.extend_from_slice(b"[:");
-                            raw.extend_from_slice(name.as_bytes());
-                            raw.extend_from_slice(b":]");
-                        }
-                    }
-                }
-                raw.push(b']');
-            }
             _ => return None,
         }
     }

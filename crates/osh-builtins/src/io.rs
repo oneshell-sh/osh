@@ -176,11 +176,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
         let pat_raw = items.remove(0);
         let pat = compile_pattern_bytes(
             pat_raw.as_bytes(),
-            PatternOpts {
-                extended_glob: state.syntax.extended_glob,
-                ksh_glob: state.syntax.ksh_glob,
-                nocase: state.policy.glob_nocase,
-            },
+            PatternOpts::of(&state.syntax, state.policy.glob_nocase),
         );
         items.retain(|it| pat.is_match(it.as_bytes()));
         if items.is_empty() {

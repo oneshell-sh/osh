@@ -11,8 +11,8 @@ use crate::arith::helpers::{
     peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
     unexpected_primary_diagnostic,
 };
-use crate::param::{find_matching_bracket, parse_braced_param};
-use crate::word::{WordCtx, parse_word_expr, parse_word_no_glob};
+use crate::param::parse_braced_param;
+use crate::word::{SCAN, WordCtx, parse_word_expr, parse_word_no_glob};
 
 /// Parses a top-level Zsh `$((...))` / `((...))` expression, deferring math syntax errors
 /// into [`ArithExpr::Error`] so they fail at runtime with exit status `1` (matching Zsh).
@@ -120,38 +120,6 @@ fn wrap_format(
     }
 }
 
-/// Splits a `for (( init; cond; step ))` header into its three semicolon-separated clauses.
-///
-/// # Errors
-///
-/// Returns [`Diagnostic`] if the header does not contain exactly two top-level `;` separators.
-pub(crate) fn split_cfor_clauses(input: &[u8], span: Span) -> Result<[&[u8]; 3], Diagnostic> {
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(3);
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < input.len() {
-        match input[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b';' if depth == 0 => {
-                parts.push(&input[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    parts.push(&input[start..]);
-    if parts.len() != 3 {
-        return Err(Diagnostic::new(
-            span,
-            "expected 'for (( init; cond; step ))' with 3 clauses",
-        ));
-    }
-    Ok([parts[0], parts[1], parts[2]])
-}
-
 struct ArithParser<'a> {
     input: &'a [u8],
     pos: usize,
@@ -176,7 +144,7 @@ impl<'a> ArithParser<'a> {
     fn parse_output_base_prefix(&mut self) -> Option<ArithFormatSpec> {
         self.skip_ws();
         if self.starts_with(b"[#")
-            && let Some(end) = find_matching_bracket(self.input, self.pos)
+            && let Some(end) = SCAN.find_matching_bracket(self.input, self.pos)
         {
             let inner = &self.input[self.pos + 2..end];
             if let Some(spec) = parse_format_prefix_inner(inner) {
@@ -524,7 +492,7 @@ impl<'a> ArithParser<'a> {
             }
             if self.peek() == Some(b'[') {
                 let lb = self.pos;
-                if let Some(rb) = find_matching_bracket(self.input, lb) {
+                if let Some(rb) = SCAN.find_matching_bracket(self.input, lb) {
                     let sub_slice = &self.input[lb + 1..rb];
                     if let Ok(index) = parse_arith_expr(sub_slice, self.span, ctx) {
                         self.pos = rb + 1;

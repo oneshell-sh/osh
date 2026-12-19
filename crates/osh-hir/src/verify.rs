@@ -503,17 +503,8 @@ impl<'a> Verifier<'a> {
                 self.stack.push(Work::EnterStmt(*body));
             }
             WordPart::Arith(id) => self.stack.push(Work::EnterArith(*id)),
-            WordPart::Glob(glob) => match glob {
-                GlobPart::ExtGlob { patterns, .. } => self.push_words(patterns),
-                GlobPart::ZshNegate(w) | GlobPart::ZshRepeat { pattern: w, .. } => {
-                    self.stack.push(Work::EnterWord(*w));
-                }
-                GlobPart::ZshExclude { include, exclude } => {
-                    self.stack.push(Work::EnterWord(*exclude));
-                    self.stack.push(Work::EnterWord(*include));
-                }
-                _ => {}
-            },
+            WordPart::Glob(GlobPart::ExtGlob { patterns, .. }) => self.push_words(patterns),
+            WordPart::Glob(_) => {}
         }
     }
 

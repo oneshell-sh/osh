@@ -592,10 +592,10 @@ fn parses_plugin_hardening_braces_cmdsubst_case_and_nested_if() {
     assert_eq!(alts.len(), 2);
 
     // `case ... esac` inside `$(...)` with bare `)`, optional `(pat)`, glob groups,
-    // `[)]` char classes, literal `esac` arguments, and nested `case`.
+    // `[\)]` char classes, literal `esac` arguments, and nested `case`.
     let case_snippets: &[&[u8]] = &[
         b"local x=$(\n  case \"${v:-}\" in\n  a) echo 1 ;;\n  *) echo 2 ;;\n  esac\n)\n",
-        b"x=$(case $v in (a|b) echo 1;; (c|d)e) echo 2;; [)]) echo 3;; esac)\n",
+        b"x=$(case $v in (a|b) echo 1;; (c|d)e) echo 2;; [\\)]) echo 3;; esac)\n",
         b"x=$(case $v in a) echo esac;; esac)\n",
         b"x=$(case $v in a) case $w in b) echo 1;; esac;; esac)\n",
         b"x=\"$(case $v in a) echo hi;; esac)\"\n",

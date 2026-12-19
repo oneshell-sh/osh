@@ -20,9 +20,10 @@ use crate::util::{is_valid_ident, quote_zsh_minimal, write_all_fd, write_builtin
 /// Internal sentinel prefix stored as element 0 of `ZStyleRule::values` for `zstyle -e`.
 const ZSTYLE_EVAL_MARKER: &[u8] = b"\0__osh_zstyle_eval__";
 
-const ZSTYLE_PATTERN_OPTS: PatternOpts = PatternOpts {
+const ZUTIL_PATTERN_OPTS: PatternOpts = PatternOpts {
     extended_glob: true,
     ksh_glob: false,
+    sh_glob: false,
     nocase: false,
 };
 
@@ -150,7 +151,7 @@ fn list_zstyles_commands<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let pat_filter = args
         .first()
-        .map(|p| compile_pattern_bytes(p.as_bytes(), ZSTYLE_PATTERN_OPTS));
+        .map(|p| compile_pattern_bytes(p.as_bytes(), ZUTIL_PATTERN_OPTS));
     let style_filter = args.get(1).map(SmallBytes::as_bytes);
 
     let mut matched_rules: Vec<&osh_state::ZStyleRule> = state
@@ -208,7 +209,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     let raw: Option<Vec<SmallBytes>> = state
         .zstyles
         .lookup_with(ctx, style, |pat, text| {
-            compile_pattern_bytes(pat, ZSTYLE_PATTERN_OPTS).is_match(text)
+            compile_pattern_bytes(pat, ZUTIL_PATTERN_OPTS).is_match(text)
         })
         .map(<[SmallBytes]>::to_vec);
 
@@ -400,7 +401,7 @@ fn match_zstyle<W: OsWorld>(
     else {
         return Ok(ExitStatus::FAILURE);
     };
-    let pat = compile_pattern_bytes(args[2].as_bytes(), ZSTYLE_PATTERN_OPTS);
+    let pat = compile_pattern_bytes(args[2].as_bytes(), ZUTIL_PATTERN_OPTS);
     let matched = vals.iter().any(|v| pat.is_match(v.as_bytes()));
     Ok(if matched {
         ExitStatus::SUCCESS

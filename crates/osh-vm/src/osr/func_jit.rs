@@ -49,7 +49,6 @@ pub(crate) struct CompiledJitFunc {
     patterns: Vec<OsrPatternSlot>,
     match_patterns: Vec<Option<Pattern>>,
     pattern_opts: PatternOpts,
-    sh_glob: bool,
     glob_subst: bool,
     array_base: ArrayBase,
     deopt_streak: AtomicU32,
@@ -108,12 +107,7 @@ impl ShellVm {
             return Ok(None);
         }
 
-        let current_opts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
-        let cur_sh_glob = state.syntax.sh_glob;
+        let current_opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         let cur_glob_subst = state.policy.glob_on_expansion;
         let cur_array_base = state.policy.array_base;
 
@@ -123,7 +117,6 @@ impl ShellVm {
             Some(OsrCacheEntry::Ineligible) => return Ok(None),
             Some(OsrCacheEntry::CompiledFunc(cached)) => {
                 cached.pattern_opts != current_opts
-                    || cached.sh_glob != cur_sh_glob
                     || cached.glob_subst != cur_glob_subst
                     || cached.array_base != cur_array_base
             }
@@ -285,13 +278,8 @@ impl ShellVm {
             }
         }
 
-        let sh_glob = state.syntax.sh_glob;
         let glob_subst = state.policy.glob_on_expansion;
         let mut match_patterns: Vec<Option<Pattern>> = vec![None; mir.patterns.len()];
-        let flags = PatternCompileFlags {
-            sh_glob,
-            disabled_mask: 0,
-        };
         for &(pidx, ref raw) in &layout.match_pat_raws {
             if raw
                 .as_bytes()
@@ -304,7 +292,7 @@ impl ShellVm {
                 raw.as_bytes(),
                 pattern_opts,
                 PatternEnv::default(),
-                flags,
+                PatternCompileFlags::default(),
             ));
         }
 
@@ -334,7 +322,6 @@ impl ShellVm {
             patterns,
             match_patterns,
             pattern_opts,
-            sh_glob,
             glob_subst,
             array_base,
             deopt_streak: AtomicU32::new(0),

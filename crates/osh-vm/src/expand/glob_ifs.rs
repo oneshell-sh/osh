@@ -8,14 +8,12 @@ pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
-use osh_hir::{
-    AssignScope, CharClassItem, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier,
-};
+use osh_hir::{AssignScope, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier};
 use osh_pattern::{
-    GlobFsOpts, expand_pathname_glob_with_eval, has_inline_qualifiers,
-    strip_inline_qualifiers_prefix,
+    GlobFsOpts, PatternOpts, escape_pattern_bytes, expand_pathname_glob_with_eval,
+    parse_numeric_range, strip_inline_qualifiers_prefix,
 };
-use osh_state::Value;
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -46,6 +44,9 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             if lookup_scalar(b"USER").as_ref() == Some(user)
                 && let Some(home) = lookup_scalar(b"HOME")
             {
+                return home;
+            }
+            if let Some(home) = super::prompt::user_home(user.as_bytes()) {
                 return home;
             }
             let mut out = Vec::with_capacity(user.len() + 1);
@@ -187,19 +188,12 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let ksh = ctx.state.syntax.ksh_glob;
     let bare_qual =
         ctx.state.policy.dialect == DialectId::Zsh && ctx.state.extra_option("bareglobqual", true);
-    let has_meta = !qualifiers.is_empty()
-        || field
-            .iter()
-            .any(|s| s.glob_eligible && has_glob_meta(s.bytes.as_bytes(), ext, ksh));
-
-    let trailing_bare_qual = !has_meta
-        && ctx.state.policy.dialect == DialectId::Zsh
-        && (bare_qual || ext)
-        && field
-            .iter()
-            .rev()
-            .find(|s| !s.bytes.is_empty())
-            .is_some_and(|s| s.glob_eligible && s.bytes.as_bytes().ends_with(b")"));
+    // An operator can span segments: the `]` of a bracket expression may follow a quote.
+    let can_glob = field
+        .iter()
+        .any(|s| s.glob_eligible && s.bytes.as_bytes().iter().any(|b| b"*?[^#@+!(<".contains(b)));
+    let has_meta =
+        !qualifiers.is_empty() || (can_glob && has_glob_meta(ctx.state, &field_pattern(field)));
 
     let bad_pat_opt = ctx.state.policy.dialect == DialectId::Zsh
         && ctx.state.hot_opt(osh_state::HotOptions::BAD_PATTERN);
@@ -208,7 +202,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
             .iter()
             .any(|s| s.glob_eligible && s.bytes.as_bytes().contains(&b'['));
 
-    if !has_meta && !trailing_bare_qual && !has_unquoted_bracket {
+    if !has_meta && !has_unquoted_bracket {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -219,15 +213,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         (stripped, Some(mods))
     } else {
-        let mut buf = Vec::new();
-        for seg in field {
-            if seg.glob_eligible {
-                buf.extend_from_slice(seg.bytes.as_bytes());
-            } else {
-                escape_pattern_bytes(seg.bytes.as_bytes(), &mut buf);
-            }
-        }
-        (buf, None)
+        (field_pattern(field), None)
     };
 
     if bad_pat_opt {
@@ -241,7 +227,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    if !has_meta && (!trailing_bare_qual || !has_inline_qualifiers(&pat_buf, ksh, bare_qual)) {
+    if !has_meta {
         out.push(concat_segments_literal(field));
         return Ok(());
     }
@@ -258,9 +244,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
     let opts = GlobFsOpts {
         dotglob: ctx.state.policy.glob_dot,
         globstar: ctx.state.policy.glob_star,
-        nocase: ctx.state.policy.glob_nocase,
-        extended_glob: ext,
-        ksh_glob: ksh,
+        pattern: PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
         numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
         qualifiers: effective_quals,
         collate_locale: crate::expand::locale::effective_lc_collate(ctx.state),
@@ -360,39 +344,6 @@ pub(super) fn render_glob_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         GlobPart::GlobStar => Ok(SmallBytes::from("**")),
         GlobPart::GlobStarFollow => Ok(SmallBytes::from("***")),
         GlobPart::Question => Ok(SmallBytes::from("?")),
-        GlobPart::CharClass { negated, items } => {
-            let mut out = vec![b'['];
-            if *negated {
-                out.push(b'^');
-            }
-            for item in items {
-                match item {
-                    CharClassItem::Byte(b) => {
-                        if matches!(*b, b'-' | b'^' | b'!' | b'\\' | b']' | b'[') {
-                            out.push(b'\\');
-                        }
-                        out.push(*b);
-                    }
-                    CharClassItem::Range(lo, hi) => {
-                        out.push(*lo);
-                        out.push(b'-');
-                        out.push(*hi);
-                    }
-                    CharClassItem::Named(name) => {
-                        out.extend_from_slice(b"[:");
-                        let raw = name.as_bytes();
-                        if raw.contains(&b'$') {
-                            expand_dynamic_class_name(ctx, raw, &mut out);
-                        } else {
-                            out.extend_from_slice(raw);
-                        }
-                        out.extend_from_slice(b":]");
-                    }
-                }
-            }
-            out.push(b']');
-            Ok(SmallBytes::from(out))
-        }
         GlobPart::ExtGlob { kind, patterns } => {
             let mut out = vec![match kind {
                 ExtGlobKind::ZeroOrOne => b'?',
@@ -412,77 +363,27 @@ pub(super) fn render_glob_part<W: OsWorld, B: BuiltinDispatcher<W>>(
             out.push(b')');
             Ok(SmallBytes::from(out))
         }
-        GlobPart::ZshNumericRange { start, end } => {
-            let mut s = String::from("<");
-            if let Some(a) = start {
-                s.push_str(&a.to_string());
-            }
-            s.push('-');
-            if let Some(b) = end {
-                s.push_str(&b.to_string());
-            }
-            s.push('>');
-            Ok(SmallBytes::from(s))
-        }
-        GlobPart::ZshNegate(w) => {
-            let inner = expand_word_pattern(ctx, unit, *w)?;
-            let mut out = Vec::with_capacity(inner.len() + 1);
-            out.push(b'^');
-            out.extend_from_slice(inner.as_bytes());
-            Ok(SmallBytes::from(out))
-        }
-        GlobPart::ZshExclude { include, exclude } => {
-            let inc = expand_word_pattern(ctx, unit, *include)?;
-            let exc = expand_word_pattern(ctx, unit, *exclude)?;
-            let mut out = Vec::with_capacity(inc.len() + exc.len() + 1);
-            out.extend_from_slice(inc.as_bytes());
-            out.push(b'~');
-            out.extend_from_slice(exc.as_bytes());
-            Ok(SmallBytes::from(out))
-        }
-        GlobPart::ZshRepeat {
-            pattern,
-            one_or_more,
-        } => {
-            let inner = expand_word_pattern(ctx, unit, *pattern)?;
-            let mut out = Vec::with_capacity(inner.len() + 2);
-            out.extend_from_slice(inner.as_bytes());
-            out.push(b'#');
-            if *one_or_more {
-                out.push(b'#');
-            }
-            Ok(SmallBytes::from(out))
-        }
         GlobPart::ZshQualifiers(_) => Ok(SmallBytes::empty()),
     }
 }
 
-pub(super) fn escape_pattern_bytes(raw: &[u8], out: &mut Vec<u8>) {
-    for &b in raw {
-        if matches!(
-            b,
-            b'*' | b'?'
-                | b'['
-                | b']'
-                | b'\\'
-                | b'('
-                | b')'
-                | b'|'
-                | b'^'
-                | b'~'
-                | b'#'
-                | b'<'
-                | b'>'
-                | b'-'
-                | b'!'
-        ) {
-            out.push(b'\\');
+/// Returns the text of `field` as a pattern, where quoted characters are escaped.
+fn field_pattern(field: &[Segment]) -> Vec<u8> {
+    let mut pattern = Vec::new();
+    for segment in field {
+        if segment.glob_eligible {
+            pattern.extend_from_slice(segment.bytes.as_bytes());
+        } else {
+            escape_pattern_bytes(segment.bytes.as_bytes(), &mut pattern);
         }
-        out.push(b);
     }
+    pattern
 }
 
-pub(super) fn has_glob_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -> bool {
+/// Returns `true` if a word with the text `bytes` is a pattern that can match files.
+pub(super) fn has_glob_meta(state: &ShellState, bytes: &[u8]) -> bool {
+    let (extended_glob, ksh_glob) = (state.syntax.extended_glob, state.syntax.ksh_glob);
+    let is_zsh = state.policy.dialect == DialectId::Zsh;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -500,6 +401,12 @@ pub(super) fn has_glob_meta(bytes: &[u8], extended_glob: bool, ksh_glob: bool) -
             return true;
         }
         if ksh_glob && matches!(b, b'@' | b'+' | b'!') && bytes.get(i + 1) == Some(&b'(') {
+            return true;
+        }
+        if is_zsh && b == b'(' && !state.syntax.sh_glob {
+            return true;
+        }
+        if is_zsh && b == b'<' && parse_numeric_range(bytes, i + 1).is_some() {
             return true;
         }
         i += 1;
@@ -530,49 +437,6 @@ fn has_unclosed_bracket(bytes: &[u8]) -> bool {
         i += 1;
     }
     false
-}
-
-fn expand_dynamic_class_name<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    raw: &[u8],
-    out: &mut Vec<u8>,
-) {
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'$' {
-            if raw.get(i + 1) == Some(&b'{')
-                && let Some(rel) = raw[i + 2..].iter().position(|&b| b == b'}')
-            {
-                let vname = &raw[i + 2..i + 2 + rel];
-                if let Some(sym) = ctx.state.interner.lookup(vname)
-                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-                    && let Some(ref val) = slot.value
-                {
-                    out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
-                }
-                i += 3 + rel;
-                continue;
-            }
-            let start = i + 1;
-            let mut end = start;
-            while end < raw.len() && (raw[end].is_ascii_alphanumeric() || raw[end] == b'_') {
-                end += 1;
-            }
-            if end > start {
-                let vname = &raw[start..end];
-                if let Some(sym) = ctx.state.interner.lookup(vname)
-                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-                    && let Some(ref val) = slot.value
-                {
-                    out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
-                }
-                i = end;
-                continue;
-            }
-        }
-        out.push(raw[i]);
-        i += 1;
-    }
 }
 
 fn has_closing_bracket(bytes: &[u8], start: usize) -> bool {

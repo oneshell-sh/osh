@@ -53,11 +53,7 @@ pub(crate) fn builtin_hash<W: OsWorld>(
     }
 
     if pattern_mode {
-        let opts = PatternOpts {
-            extended_glob: state.syntax.extended_glob,
-            ksh_glob: state.syntax.ksh_glob,
-            nocase: state.policy.glob_nocase,
-        };
+        let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
         let mut status = ExitStatus::SUCCESS;
         for pat_arg in rest {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), opts);
@@ -329,11 +325,7 @@ pub(crate) fn builtin_unhash<W: OsWorld>(
         }
     }
 
-    let opts = PatternOpts {
-        extended_glob: state.syntax.extended_glob,
-        ksh_glob: state.syntax.ksh_glob,
-        nocase: state.policy.glob_nocase,
-    };
+    let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
 
     for arg in fp.rest() {
         let raw = arg.as_bytes();

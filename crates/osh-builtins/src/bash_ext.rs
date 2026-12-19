@@ -239,14 +239,7 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
         } else {
             (false, raw)
         };
-        let compiled = compile_pattern_bytes(
-            pat_b,
-            PatternOpts {
-                extended_glob: false,
-                ksh_glob: state.syntax.ksh_glob,
-                nocase: false,
-            },
-        );
+        let compiled = compile_pattern_bytes(pat_b, PatternOpts::of(&state.syntax, false));
         (invert, compiled)
     });
 

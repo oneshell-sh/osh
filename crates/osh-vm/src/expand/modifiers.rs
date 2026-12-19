@@ -117,13 +117,7 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                 }
                 let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;
-                let pat = compile_pattern_bytes(
-                    eff_pat,
-                    PatternOpts {
-                        extended_glob: ext_glob,
-                        ..PatternOpts::default()
-                    },
-                );
+                let pat = compile_pattern_bytes(eff_pat, PatternOpts::of(&ctx.state.syntax, false));
                 Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), mode)))
             } else {
                 let rep_bytes = expand_word_scalar(ctx, unit, *replacement)?;

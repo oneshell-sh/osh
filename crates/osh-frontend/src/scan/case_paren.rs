@@ -1,5 +1,7 @@
 use smallvec::SmallVec;
 
+use super::heredoc::HereDocScan;
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum CaseStage {
     Header,
@@ -13,49 +15,65 @@ enum CaseStage {
 /// Outside `case` patterns, `(` and `)` balance normally. Inside a `case` pattern
 /// list, an arm-terminating `)` transitions to [`CaseStage::Body`] instead of
 /// closing the enclosing substitution.
-pub(crate) struct CaseParenTracker {
+#[derive(Debug)]
+pub struct CaseParenTracker {
     depth: usize,
     cases: SmallVec<[CaseStage; 2]>,
     word: SmallVec<[u8; 8]>,
     word_invalid: bool,
     cmd_pos: bool,
+    pub(crate) heredocs: HereDocScan,
+}
+
+impl Default for CaseParenTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CaseParenTracker {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             depth: 1,
             cases: SmallVec::new(),
             word: SmallVec::new(),
             word_invalid: false,
             cmd_pos: true,
+            heredocs: HereDocScan::default(),
         }
     }
 
-    #[inline]
+    /// Returns `true` if a command can start here.
     #[must_use]
-    pub(crate) fn in_case_pattern(&self) -> bool {
-        matches!(self.cases.last(), Some(CaseStage::Pattern { .. }))
+    pub fn is_at_command(&self) -> bool {
+        self.cmd_pos
+            && self.is_between_words()
+            && !matches!(
+                self.cases.last(),
+                Some(CaseStage::Header | CaseStage::Pattern { .. })
+            )
     }
 
     #[inline]
-    pub(crate) fn on_opaque_part(&mut self) {
+    pub fn on_opaque_part(&mut self) {
         self.word_invalid = true;
     }
 
+    /// Returns `true` if a word, and so a comment, can start here.
     #[inline]
-    pub(crate) fn on_comment(&mut self) {
+    #[must_use]
+    pub fn is_between_words(&self) -> bool {
+        self.word.is_empty() && !self.word_invalid
+    }
+
+    #[inline]
+    pub fn on_whitespace(&mut self) {
         self.flush_word();
     }
 
     #[inline]
-    pub(crate) fn on_whitespace(&mut self) {
-        self.flush_word();
-    }
-
-    #[inline]
-    pub(crate) fn on_newline(&mut self) {
+    pub fn on_newline(&mut self) {
         self.flush_word();
         if !matches!(
             self.cases.last(),
@@ -67,7 +85,7 @@ impl CaseParenTracker {
 
     /// Handles `;` and reports whether `next` forms a 2-byte `case` arm terminator
     /// (`;;`, `;&`, `;|`) that the caller should consume alongside `;`.
-    pub(crate) fn on_semi(&mut self, next: Option<u8>) -> bool {
+    pub fn on_semi(&mut self, next: Option<u8>) -> bool {
         self.flush_word();
         if matches!(next, Some(b';' | b'&' | b'|')) {
             if let Some(CaseStage::Body { body_parens: 0 }) = self.cases.last_mut() {
@@ -86,7 +104,7 @@ impl CaseParenTracker {
     }
 
     #[inline]
-    pub(crate) fn on_amp_or_pipe(&mut self) {
+    pub fn on_amp_or_pipe(&mut self) {
         self.flush_word();
         if !matches!(
             self.cases.last(),
@@ -96,7 +114,7 @@ impl CaseParenTracker {
         }
     }
 
-    pub(crate) fn on_lparen(&mut self) {
+    pub fn on_lparen(&mut self) {
         self.flush_word();
         match self.cases.last_mut() {
             Some(CaseStage::Pattern { pat_parens }) => {
@@ -115,7 +133,7 @@ impl CaseParenTracker {
     }
 
     /// Handles `)` and returns `true` when it closes the outer substitution (`depth == 0`).
-    pub(crate) fn on_rparen(&mut self, next_byte: Option<u8>) -> bool {
+    pub fn on_rparen(&mut self, next_byte: Option<u8>) -> bool {
         self.flush_word();
         match self.cases.last_mut() {
             Some(CaseStage::Pattern { pat_parens }) => {
@@ -147,7 +165,7 @@ impl CaseParenTracker {
     }
 
     #[inline]
-    pub(crate) fn on_word_byte(&mut self, b: u8) {
+    pub fn on_word_byte(&mut self, b: u8) {
         if !self.word_invalid {
             if self.word.len() < 8 {
                 self.word.push(b);

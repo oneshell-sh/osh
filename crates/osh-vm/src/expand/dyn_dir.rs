@@ -120,7 +120,7 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
 }
 
 /// Inspects a word starting with `~[name]...` (parsed as `Tilde(Home)` or unquoted `Literal("~")`,
-/// followed by `[name]` as a `Literal` or `Glob(CharClass)`), returning `(name, tail_bytes, consumed_parts)`.
+/// followed by `[name]` as a `Literal`), returning `(name, tail_bytes, consumed_parts)`.
 pub(crate) fn extract_dyn_tilde_prefix(parts: &[WordPart]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
     let first = parts.first()?;
     if let WordPart::Literal {
@@ -148,28 +148,6 @@ pub(crate) fn extract_dyn_tilde_prefix(parts: &[WordPart]) -> Option<(Vec<u8>, V
             let rest = bytes.as_bytes().strip_prefix(b"[")?;
             let close = rest.iter().position(|&b| b == b']')?;
             Some((rest[..close].to_vec(), rest[close + 1..].to_vec(), 2))
-        }
-        WordPart::Glob(osh_hir::GlobPart::CharClass { negated, items }) => {
-            let mut name = Vec::new();
-            if *negated {
-                name.push(b'^');
-            }
-            for item in items {
-                match item {
-                    osh_hir::CharClassItem::Byte(b) => name.push(*b),
-                    osh_hir::CharClassItem::Range(lo, hi) => {
-                        name.push(*lo);
-                        name.push(b'-');
-                        name.push(*hi);
-                    }
-                    osh_hir::CharClassItem::Named(n) => {
-                        name.extend_from_slice(b"[:");
-                        name.extend_from_slice(n.as_bytes());
-                        name.extend_from_slice(b":]");
-                    }
-                }
-            }
-            Some((name, Vec::new(), 2))
         }
         _ => None,
     }
