@@ -79,18 +79,17 @@ while [[ "$ZTST_CACHE_DIR" != "/" && "$ZTST_CACHE_DIR" == */ ]]; do
 done
 
 if [[ -z "$OSH_BIN" ]]; then
-  if [[ -x "$ROOT_DIR/target/release/osh" ]]; then
-    OSH_BIN="$ROOT_DIR/target/release/osh"
-  elif [[ -x "$ROOT_DIR/target/forge/release/osh" ]]; then
-    OSH_BIN="$ROOT_DIR/target/forge/release/osh"
-  elif [[ -x "$ROOT_DIR/target/forge/debug/osh" ]]; then
-    OSH_BIN="$ROOT_DIR/target/forge/debug/osh"
-  elif [[ -x "$ROOT_DIR/target/debug/osh" ]]; then
-    OSH_BIN="$ROOT_DIR/target/debug/osh"
-  else
+  # Test the newest build: an older one left by install-local.sh would hide regressions.
+  for candidate in "$ROOT_DIR"/target/{release,forge/release,forge/debug,debug}/osh; do
+    if [[ -x "$candidate" && ( -z "$OSH_BIN" || "$candidate" -nt "$OSH_BIN" ) ]]; then
+      OSH_BIN="$candidate"
+    fi
+  done
+  if [[ -z "$OSH_BIN" ]]; then
     echo "error: osh binary not found; build first or pass --osh <path>" >&2
     exit 2
   fi
+  echo "==> Testing $OSH_BIN"
 fi
 
 if [[ ! -x "$ZSH_BIN" ]]; then
