@@ -228,7 +228,10 @@ impl MirLowerCtx<'_> {
             OsrBytesExpr::Literal(_) => false,
             OsrBytesExpr::Var(idx) => self.bytes_vars[*idx].written,
             OsrBytesExpr::Trim { .. } => self.has_fallible,
-            OsrBytesExpr::ArrayGet { .. } | OsrBytesExpr::AssocGet { .. } => true,
+            OsrBytesExpr::ArrayGet { .. }
+            | OsrBytesExpr::AssocGet { .. }
+            | OsrBytesExpr::IntToStr(_)
+            | OsrBytesExpr::Concat(_) => true,
         }
     }
 
@@ -467,6 +470,20 @@ impl MirLowerCtx<'_> {
                 let (k, after) = self.lower_bytes_expr(key, live)?;
                 let val = self.b.assoc_get(*var_sym, k, *assoc_slot, self.span);
                 Some((val, after))
+            }
+            OsrBytesExpr::IntToStr(inner) => {
+                let (n, after) = self.lower_int_expr(inner, live)?;
+                Some((self.b.int_to_bytes(n, self.span), after))
+            }
+            OsrBytesExpr::Concat(parts) => {
+                let (first, rest) = parts.split_first()?;
+                let (mut acc, mut cur) = self.lower_bytes_expr(first, live)?;
+                for part in rest {
+                    let (v, next) = self.lower_bytes_expr(part, cur)?;
+                    acc = self.b.bytes_concat(acc, v, self.span);
+                    cur = next;
+                }
+                Some((acc, cur))
             }
         }
     }

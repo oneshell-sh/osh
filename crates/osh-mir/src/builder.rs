@@ -216,6 +216,8 @@ impl MirBuilder {
         pub fn replace_fast(&mut self, src: MirVal, pat: u32, rep: MirVal, all: bool) -> MirTy::Bytes => ReplaceFast { src, pat, rep, all };
         pub fn assoc_get(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bytes => AssocGet { var, key, cache_slot };
         pub fn assoc_exists(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bool => AssocExists { var, key, cache_slot };
+        pub fn int_to_bytes(&mut self, src: MirVal) -> MirTy::Bytes => IntToBytes { src };
+        pub fn bytes_concat(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Bytes => BytesConcat { lhs, rhs };
         pub fn param_expand_general(&mut self, spec: u32, quoted: bool) -> MirTy::DynVal => ParamExpandGeneral { spec, quoted };
         pub fn word_build(&mut self, plan: u32, ty: MirTy) -> ty => WordBuild { plan };
         pub fn exec_builtin_fast(&mut self, builtin: BuiltinId, argv: MirVal) -> MirTy::Status => ExecBuiltinFast { builtin, argv };

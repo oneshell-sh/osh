@@ -6,7 +6,7 @@ use osh_hir::{
     ListOp, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId, WordPart,
 };
 use osh_mir::{CmpOp, CompiledPattern};
-use osh_state::Value;
+use osh_state::{Value, VarFlags};
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
@@ -14,6 +14,28 @@ use crate::osr::analyze_helpers::{
     is_plain_named_param, parse_decimal_i64, unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr};
+
+/// Upper bound on concatenated word parts so transient results never outlive the
+/// 32-entry OSR scratch ring within one expression.
+const MAX_CONCAT_PARTS: usize = 8;
+
+/// Variable attributes whose `$var` text is not the plain decimal form of its integer value.
+pub(super) const INT_STR_REJECT_FLAGS: VarFlags = VarFlags::INTEGER
+    .union(VarFlags::FLOAT)
+    .union(VarFlags::SPECIAL)
+    .union(VarFlags::LEFT_JUSTIFY)
+    .union(VarFlags::RIGHT_JUSTIFY)
+    .union(VarFlags::ZERO_FILL)
+    .union(VarFlags::LOWERCASE)
+    .union(VarFlags::UPPERCASE);
+
+/// Returns `true` when `b` is exactly the shell's decimal rendering of an `i64` (`0`, `-5`, `42`).
+pub(super) fn is_canonical_decimal(b: &[u8]) -> bool {
+    std::str::from_utf8(b)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|n| n.to_string().as_bytes() == b)
+}
 
 impl Analyzer<'_> {
     pub(super) fn check_arith(&mut self, id: ArithId) -> Option<()> {
@@ -177,6 +199,90 @@ impl Analyzer<'_> {
             WordPart::Param(p) => self.analyze_bytes_param(p),
             _ => None,
         }
+    }
+
+    /// Analyzes an assignment-context word (scalar RHS or associative key/value), where no
+    /// field splitting, globbing, or brace expansion applies, so literals, scalar parameters,
+    /// integer variables, and `$((...))` may be concatenated left to right.
+    pub(super) fn analyze_assign_bytes_word(&mut self, wid: WordId) -> Option<OsrBytesExpr> {
+        if let Some(expr) = self.analyze_bytes_word(wid) {
+            return Some(expr);
+        }
+        let unit = self.unit;
+        let mut out = Vec::new();
+        self.collect_assign_parts(&unit.word(wid)?.0.parts, false, &mut out)?;
+        match out.len() {
+            0 => Some(OsrBytesExpr::Literal(SmallBytes::empty())),
+            1 => out.pop(),
+            2..=MAX_CONCAT_PARTS => Some(OsrBytesExpr::Concat(out)),
+            _ => None,
+        }
+    }
+
+    fn collect_assign_parts(
+        &mut self,
+        parts: &[WordPart],
+        in_dquote: bool,
+        out: &mut Vec<OsrBytesExpr>,
+    ) -> Option<()> {
+        for (pos, part) in parts.iter().enumerate() {
+            let expr = match part {
+                WordPart::Literal { bytes, quoted } => {
+                    let b = bytes.as_bytes();
+                    // Unquoted `~`, glob metacharacters, and a leading `=` may expand.
+                    if !(in_dquote || *quoted)
+                        && (b.contains(&b'~')
+                            || b.iter().copied().any(is_glob_meta_byte)
+                            || (pos == 0 && b.first() == Some(&b'=')))
+                    {
+                        return None;
+                    }
+                    if b.is_empty() {
+                        continue;
+                    }
+                    OsrBytesExpr::Literal(bytes.clone())
+                }
+                WordPart::DoubleQuoted(inner) => {
+                    self.collect_assign_parts(inner, true, out)?;
+                    continue;
+                }
+                WordPart::Arith(aid) => {
+                    self.check_arith(*aid)?;
+                    OsrBytesExpr::IntToStr(Box::new(OsrIntExpr::Arith(*aid)))
+                }
+                WordPart::Param(p) => match self.analyze_bytes_param(p) {
+                    Some(expr) => expr,
+                    None => self.analyze_int_str_param(p)?,
+                },
+                _ => return None,
+            };
+            out.push(expr);
+        }
+        Some(())
+    }
+
+    /// Reads a plain integer-tracked `$i` as its decimal string; OSR entry re-verifies that the
+    /// shell value is canonical decimal text (`str_read`) so `"007"` never becomes `"7"`.
+    fn analyze_int_str_param(&mut self, p: &ParamExpand) -> Option<OsrBytesExpr> {
+        if !is_plain_named_param(p) {
+            return None;
+        }
+        let ParamTarget::Named(sym) = p.target else {
+            return None;
+        };
+        let slot = self
+            .state
+            .scopes
+            .try_get(sym, self.state.policy.scope_mode)
+            .ok()??;
+        if slot.flags.intersects(INT_STR_REJECT_FLAGS)
+            || !matches!(&slot.value, Some(Value::Scalar(s)) if is_canonical_decimal(s.as_bytes()))
+        {
+            return None;
+        }
+        let idx = self.use_int_var(sym, true, false, false)?;
+        self.mark_int_str_read(idx);
+        Some(OsrBytesExpr::IntToStr(Box::new(OsrIntExpr::Var(idx))))
     }
 
     fn analyze_bytes_param(&mut self, p: &ParamExpand) -> Option<OsrBytesExpr> {

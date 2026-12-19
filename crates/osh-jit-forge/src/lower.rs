@@ -9,9 +9,9 @@ use osh_mir::{
 
 use crate::abi::{
     JitCompileError, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL,
-    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
-    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
-    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL,
+    RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL,
+    RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 use crate::lower_ext::compute_rpo;
 use crate::osr_rt::{
@@ -81,6 +81,9 @@ const H_ARR_GET: usize = 6;
 const H_ASSOC_GET: usize = 7;
 const H_ASSOC_SET: usize = 8;
 const H_ASSOC_EXISTS: usize = 9;
+const H_INT_TO_BYTES: usize = 10;
+const H_BYTES_CONCAT: usize = 11;
+const H_COUNT: usize = 12;
 
 pub(crate) struct Lowerer<'a, 'b> {
     mir: &'a MirFunction,
@@ -95,7 +98,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     block_map: Vec<Option<Block>>,
     val_map: Vec<Option<Value>>,
     const_ints: Vec<Option<i64>>,
-    callees: [Option<FuncId>; 10],
+    callees: [Option<FuncId>; H_COUNT],
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -154,7 +157,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             block_map: vec![None; mir.blocks.len()],
             val_map: vec![None; mir.val_types.len()],
             const_ints: vec![None; mir.val_types.len()],
-            callees: [None; 10],
+            callees: [None; H_COUNT],
         }
     }
 
@@ -458,6 +461,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.def(dst, flag);
             }
             MirInst::ParamExpandGeneral { .. } => return unsupported_inst(bb, "param.expand"),
+            MirInst::IntToBytes { dst, src } => {
+                let args = [self.ctx_ptr, self.val(src)];
+                let res = self.call_helper_i64(H_INT_TO_BYTES, RT_INT_TO_BYTES_SYMBOL, &args)?;
+                self.def(dst, res);
+            }
+            MirInst::BytesConcat { dst, lhs, rhs } => {
+                let args = [self.ctx_ptr, self.val(lhs), self.val(rhs)];
+                let res = self.call_helper_i64(H_BYTES_CONCAT, RT_BYTES_CONCAT_SYMBOL, &args)?;
+                self.def(dst, res);
+            }
             MirInst::WordBuild { .. } => return unsupported_inst(bb, "word.build"),
             MirInst::ExecBuiltinFast { .. } => return unsupported_inst(bb, "exec.builtin"),
             MirInst::ExecSimple { .. } => return unsupported_inst(bb, "exec.simple"),

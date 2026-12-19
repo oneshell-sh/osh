@@ -247,6 +247,8 @@ pub(super) fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Sy
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_writes_sym(unit, index, sym),
         OsrBytesExpr::AssocGet { key, .. } => bytes_expr_writes_sym(unit, key, sym),
+        OsrBytesExpr::IntToStr(e) => int_expr_writes_sym(unit, e, sym),
+        OsrBytesExpr::Concat(parts) => parts.iter().any(|p| bytes_expr_writes_sym(unit, p, sym)),
     }
 }
 

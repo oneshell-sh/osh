@@ -141,8 +141,13 @@ impl<'a> Analyzer<'a> {
             written_as_scalar: write_scalar,
             read_before_write: is_read,
             is_local: false,
+            str_read: false,
         });
         Some(idx)
+    }
+
+    pub(super) fn mark_int_str_read(&mut self, idx: usize) {
+        self.int_vars[idx].str_read = true;
     }
 
     pub(super) fn use_bytes_var(
@@ -384,8 +389,8 @@ impl<'a> Analyzer<'a> {
                             if word_has_subscript_flags(self.unit, index) {
                                 return None;
                             }
-                            let key = self.analyze_bytes_word(index)?;
-                            let val = self.analyze_bytes_word(rhs_word)?;
+                            let key = self.analyze_assign_bytes_word(index)?;
+                            let val = self.analyze_assign_bytes_word(rhs_word)?;
                             let assoc_slot = self.use_assoc_var(var, true)?;
                             self.has_assoc_set = true;
                             seq.push(OsrStmt::AssocSet {
@@ -464,7 +469,7 @@ impl<'a> Analyzer<'a> {
             });
         }
 
-        let expr = self.analyze_bytes_word(rhs_word)?;
+        let expr = self.analyze_assign_bytes_word(rhs_word)?;
         let dst = self.use_bytes_var(dst_sym, false, true)?;
         Some(OsrStmt::BytesAssign { dst, expr })
     }
@@ -539,6 +544,14 @@ pub(super) fn analyze_osr_loop(
 
     let body = analyzer.analyze_stmt(body_id)?;
     if matches!(body, OsrStmt::Empty) && matches!(kind, OsrLoopKind::CFor { step: None, .. }) {
+        return None;
+    }
+    // A scalar write (`i=007`) can leave non-canonical text that `$i` must reproduce verbatim.
+    if analyzer
+        .int_vars
+        .iter()
+        .any(|v| v.str_read && v.written_as_scalar)
+    {
         return None;
     }
 

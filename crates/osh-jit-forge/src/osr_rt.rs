@@ -16,18 +16,9 @@ use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
 use rustc_hash::FxHashMap;
 
-use crate::abi::{
-    CompiledJitEntry, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL,
-    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
-    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
-    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
-};
+use crate::abi::{CompiledJitEntry, JitExecCtx, JitExitCode};
 use crate::osr_rt::buf::{SmallBytesBuf, StackOrVec};
-use crate::osr_rt::helpers::{
-    osh_rt_array_get, osh_rt_assoc_exists, osh_rt_assoc_get, osh_rt_assoc_set, osh_rt_bytes_copy,
-    osh_rt_bytes_eq, osh_rt_pattern_match, osh_rt_trim_fast, osh_rt_trim_lit_prefix,
-    osh_rt_trim_lit_suffix,
-};
+pub use crate::osr_rt::helpers::default_runtime_helpers;
 
 /// Number of scratch slots reserved for transient `ArrayGet` / `AssocGet` expression results.
 const SCRATCH_CAP: usize = 32;
@@ -418,32 +409,6 @@ fn slice_from_origin(orig: &SmallBytes, fs: FastSlice) -> SmallBytes {
     }
 }
 
-/// Returns the default [`RuntimeHelpers`] table with all built-in OSR runtime helpers.
-#[must_use]
-pub fn default_runtime_helpers() -> RuntimeHelpers {
-    // SAFETY: Every registered pointer is a crate-internal `extern "C"` leaf helper whose ABI
-    // signature and `OsrBridge` expectations match the corresponding `RT_*_SYMBOL` declaration.
-    unsafe {
-        RuntimeHelpers::new()
-            .register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
-            .register(
-                RT_TRIM_LIT_PREFIX_SYMBOL,
-                osh_rt_trim_lit_prefix as *const (),
-            )
-            .register(
-                RT_TRIM_LIT_SUFFIX_SYMBOL,
-                osh_rt_trim_lit_suffix as *const (),
-            )
-            .register(RT_BYTES_EQ_SYMBOL, osh_rt_bytes_eq as *const ())
-            .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
-            .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
-            .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
-            .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
-            .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
-            .register(RT_ASSOC_EXISTS_SYMBOL, osh_rt_assoc_exists as *const ())
-    }
-}
-
 /// Returns `true` when `pat` is a specialized fast-path pattern supported by `osh_rt_trim_fast`.
 #[inline]
 #[must_use]
@@ -505,7 +470,7 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         StackOrVec::<FastSlice, STACK_SLICES>::filled(FastSlice::EMPTY, total_slices);
     let mut origins =
         StackOrVec::<SliceOrigin, STACK_SLICES>::filled(SliceOrigin::Empty, total_slices);
-    let mut owned_slots = if env.assoc_maps.is_empty() {
+    let mut owned_slots = if env.assoc_maps.is_empty() && !entry.produces_owned_bytes() {
         SmallBytesBuf::<STACK_SLICES>::empty()
     } else {
         SmallBytesBuf::<STACK_SLICES>::filled_empty(total_slices)

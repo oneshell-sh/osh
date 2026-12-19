@@ -1,12 +1,105 @@
 //! `extern "C"` leaf runtime helper trampolines invoked by Forge-compiled OSR machine code.
 
-use crate::abi::JitExecCtx;
+use crate::abi::{
+    JitExecCtx, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL,
+    RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
+    RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL,
+    RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+};
 use crate::osr_ops::{
     match_compiled_pattern, resolve_dense_read_index, strip_nul_bytes, trim_prefix_range,
     trim_suffix_range,
 };
 use crate::osr_rt::{FastSlice, OsrBridge, SliceOrigin, VAR_POOL_WIDTH};
+use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
+
+/// Returns the default [`RuntimeHelpers`] table with all built-in OSR runtime helpers.
+#[must_use]
+pub fn default_runtime_helpers() -> RuntimeHelpers {
+    // SAFETY: Every registered pointer is a crate-internal `extern "C"` leaf helper whose ABI
+    // signature and `OsrBridge` expectations match the corresponding `RT_*_SYMBOL` declaration.
+    unsafe {
+        RuntimeHelpers::new()
+            .register(RT_TRIM_FAST_SYMBOL, osh_rt_trim_fast as *const ())
+            .register(
+                RT_TRIM_LIT_PREFIX_SYMBOL,
+                osh_rt_trim_lit_prefix as *const (),
+            )
+            .register(
+                RT_TRIM_LIT_SUFFIX_SYMBOL,
+                osh_rt_trim_lit_suffix as *const (),
+            )
+            .register(RT_BYTES_EQ_SYMBOL, osh_rt_bytes_eq as *const ())
+            .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
+            .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
+            .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
+            .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
+            .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
+            .register(RT_ASSOC_EXISTS_SYMBOL, osh_rt_assoc_exists as *const ())
+            .register(RT_INT_TO_BYTES_SYMBOL, osh_rt_int_to_bytes as *const ())
+            .register(RT_BYTES_CONCAT_SYMBOL, osh_rt_bytes_concat as *const ())
+    }
+}
+
+/// Formats `n` as a canonical base-10 integer (shell `$((n))` output) into `buf`.
+pub(super) fn format_i64(n: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut pos = buf.len();
+    let mut v = n.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+pub(super) extern "C" fn osh_rt_int_to_bytes(ctx_ptr: *mut JitExecCtx, n: i64) -> i64 {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    let mut buf = [0u8; 20];
+    let val = SmallBytes::from_slice(format_i64(n, &mut buf));
+    let dst_idx = bridge.alloc_scratch_slot();
+    if !bridge.write_owned(dst_idx, val) {
+        return bridge.empty_slot_idx as i64;
+    }
+    dst_idx as i64
+}
+
+pub(super) extern "C" fn osh_rt_bytes_concat(
+    ctx_ptr: *mut JitExecCtx,
+    lhs_val: i64,
+    rhs_val: i64,
+) -> i64 {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    let (lidx, ridx) = (lhs_val as usize, rhs_val as usize);
+    if lidx >= bridge.slices_len || ridx >= bridge.slices_len {
+        return bridge.empty_slot_idx as i64;
+    }
+    // SAFETY: Both indices are bounds-checked above and borrow live pinned slices; the bytes
+    // are copied out before `alloc_scratch_slot` may recycle either operand's scratch slot.
+    let joined = unsafe {
+        let a = (*bridge.slices_ptr.add(lidx)).as_bytes();
+        let b = (*bridge.slices_ptr.add(ridx)).as_bytes();
+        let mut v = Vec::with_capacity(a.len() + b.len());
+        v.extend_from_slice(a);
+        v.extend_from_slice(b);
+        v
+    };
+    let dst_idx = bridge.alloc_scratch_slot();
+    if !bridge.write_owned(dst_idx, SmallBytes::from(joined)) {
+        return bridge.empty_slot_idx as i64;
+    }
+    dst_idx as i64
+}
 
 #[inline]
 unsafe fn bridge_from_ctx<'a>(ctx_ptr: *mut JitExecCtx) -> &'a mut OsrBridge<'a> {
@@ -364,4 +457,29 @@ pub(super) extern "C" fn osh_rt_assoc_exists(
     // SAFETY: `kidx < slices_len` verified above and borrows a live pinned slice.
     let key_bytes = unsafe { (*bridge.slices_ptr.add(kidx)).as_bytes() };
     i64::from(bridge.assoc_maps[aidx].contains_key(key_bytes))
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::format_i64;
+
+    #[test]
+    fn format_i64_matches_std_decimal_for_edge_values() {
+        for n in [
+            0,
+            1,
+            -1,
+            9,
+            10,
+            -10,
+            255,
+            i64::MAX,
+            i64::MIN,
+            1_000_000_007,
+            -42,
+        ] {
+            let mut buf = [0u8; 20];
+            assert_eq!(format_i64(n, &mut buf), n.to_string().as_bytes(), "n={n}");
+        }
+    }
 }

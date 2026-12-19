@@ -367,6 +367,8 @@ fn is_pure_for_dce(inst: &MirInst, const_int: &[Option<i64>]) -> bool {
         | MirInst::BytesCopy { .. }
         | MirInst::ArrayGet { .. }
         | MirInst::TrimFast { .. }
+        | MirInst::IntToBytes { .. }
+        | MirInst::BytesConcat { .. }
         | MirInst::ReplaceFast { .. } => true,
         // IDiv can deopt/trap on rhs == 0 or i64::MIN / -1; only pure if divisor is a safe constant.
         MirInst::IDiv { rhs, .. } => matches!(

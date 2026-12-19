@@ -11,6 +11,11 @@ use osh_mir::{
 use rustc_hash::FxHashMap;
 
 use super::*;
+use crate::osr_rt::helpers::{
+    osh_rt_array_get, osh_rt_assoc_exists, osh_rt_assoc_get, osh_rt_assoc_set, osh_rt_bytes_concat,
+    osh_rt_bytes_copy, osh_rt_bytes_eq, osh_rt_int_to_bytes, osh_rt_pattern_match,
+    osh_rt_trim_fast, osh_rt_trim_lit_prefix, osh_rt_trim_lit_suffix,
+};
 #[cfg(not(miri))]
 use crate::{ForgeJitBackend, JitBackend, JitOptTier};
 
@@ -575,6 +580,22 @@ fn pure_memory_extern_c_helpers_roundtrip_and_bounds_under_miri() {
         assert_eq!(osh_rt_bytes_eq(p, copied, trimmed_both), 1);
         // Trim an Owned slice to exercise the Owned branch of `write_trimmed`.
         let owned_trimmed = osh_rt_trim_fast(p, copied, 4, 0, 0);
+        // Integer stringification + concatenation produce fresh Owned scratch slices.
+        let min_a = osh_rt_int_to_bytes(p, i64::MIN);
+        let min_b = osh_rt_int_to_bytes(p, i64::MIN);
+        assert_ne!(min_a, min_b);
+        assert_eq!(osh_rt_bytes_eq(p, min_a, min_b), 1);
+        let cat_a = osh_rt_bytes_concat(p, 1, min_a);
+        let cat_b = osh_rt_bytes_concat(p, 1, min_b);
+        assert_eq!(osh_rt_bytes_eq(p, cat_a, cat_b), 1);
+        assert_eq!(osh_rt_bytes_eq(p, cat_a, min_a), 0);
+        // Self-concatenation stays valid even when the result recycles an operand slot.
+        let mut acc = osh_rt_int_to_bytes(p, 1);
+        for _ in 0..40 {
+            acc = osh_rt_bytes_concat(p, acc, 1);
+        }
+        assert_eq!(osh_rt_bytes_eq(p, acc, acc), 1);
+        let _oob_cat = osh_rt_bytes_concat(p, -1, 99_999);
         // SAFETY: `local_slots_ptr` has 1 slot validated by `invoke_osr_ext`.
         unsafe {
             *ctx.local_slots_ptr = owned_trimmed as u64;

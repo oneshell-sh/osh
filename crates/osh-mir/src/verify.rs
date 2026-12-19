@@ -370,6 +370,15 @@ impl VerifyCtx<'_> {
                 self.use_ty(bb, pos, key, MirTy::Bytes)?;
                 self.def_ty(bb, dst, MirTy::Bool)?;
             }
+            MirInst::IntToBytes { dst, src } => {
+                self.use_ty(bb, pos, src, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
+            MirInst::BytesConcat { dst, lhs, rhs } => {
+                self.use_ty(bb, pos, lhs, MirTy::Bytes)?;
+                self.use_ty(bb, pos, rhs, MirTy::Bytes)?;
+                self.def_ty(bb, dst, MirTy::Bytes)?;
+            }
             MirInst::WordBuild { dst, .. } => {
                 let dt = self.func.val_types[dst.index()];
                 if !matches!(dt, MirTy::Fields | MirTy::Bytes) {

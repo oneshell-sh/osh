@@ -21,6 +21,8 @@ pub(super) struct OsrIntVar {
     pub(super) written_as_scalar: bool,
     pub(super) read_before_write: bool,
     pub(super) is_local: bool,
+    /// Read as a decimal string (`$i` in a word); entry requires canonical decimal text.
+    pub(super) str_read: bool,
 }
 
 /// Scalar byte-string variable slot tracked across an OSR-compiled loop.
@@ -98,6 +100,10 @@ pub(super) enum OsrBytesExpr {
         var_sym: Symbol,
         key: Box<OsrBytesExpr>,
     },
+    /// Canonical decimal string of an integer expression (`$((e))` or integer `$i`).
+    IntToStr(Box<OsrIntExpr>),
+    /// Left-to-right concatenation of 2..=8 word parts in an assignment context.
+    Concat(Vec<OsrBytesExpr>),
 }
 
 /// Boolean condition eligible for `while`, `until`, `if`/`elif`, or standalone `[[ ... ]]`.

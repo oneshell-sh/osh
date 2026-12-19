@@ -140,6 +140,12 @@ impl JitBackend for ForgeJitBackend {
             required_literals: mir.literals.len(),
             required_patterns: mir.patterns.len(),
             bytes_local_slots,
+            produces_owned_bytes: mir.blocks.iter().flat_map(|b| &b.insts).any(|(inst, _)| {
+                matches!(
+                    inst,
+                    osh_mir::MirInst::IntToBytes { .. } | osh_mir::MirInst::BytesConcat { .. }
+                )
+            }),
         };
 
         // SAFETY: `compiled` was emitted by Forge for the host ISA from `mir` after

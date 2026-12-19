@@ -53,6 +53,7 @@ pub(crate) struct JitSlabMeta {
     pub(crate) required_literals: usize,
     pub(crate) required_patterns: usize,
     pub(crate) bytes_local_slots: Box<[u16]>,
+    pub(crate) produces_owned_bytes: bool,
 }
 
 /// W^X executable memory slab holding one compiled native function plus its GOT/veneer slots.
@@ -125,6 +126,10 @@ impl CompiledJitEntry for JitSlab {
 
     fn bytes_local_slots(&self) -> &[u16] {
         &self.meta.bytes_local_slots
+    }
+
+    fn produces_owned_bytes(&self) -> bool {
+        self.meta.produces_owned_bytes
     }
 }
 

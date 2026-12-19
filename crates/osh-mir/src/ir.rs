@@ -202,6 +202,17 @@ pub enum MirInst {
         spec: u32,
         quoted: bool,
     },
+    /// Decimal string form of a 64-bit integer (`$((expr))` / integer `$var` in a word).
+    IntToBytes {
+        dst: MirVal,
+        src: MirVal,
+    },
+    /// Concatenation of two byte strings into a fresh transient byte string.
+    BytesConcat {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
 
     // Fast-path direct builtin / command / pipeline / subshell ops
     WordBuild {
@@ -275,6 +286,8 @@ impl MirInst {
             | Self::AssocGet { dst, .. }
             | Self::AssocExists { dst, .. }
             | Self::ParamExpandGeneral { dst, .. }
+            | Self::IntToBytes { dst, .. }
+            | Self::BytesConcat { dst, .. }
             | Self::WordBuild { dst, .. }
             | Self::ExecBuiltinFast { dst, .. }
             | Self::ExecSimple { dst, .. }
@@ -310,12 +323,14 @@ impl MirInst {
             | Self::IMul { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
             | Self::ICmp { lhs, rhs, .. }
+            | Self::BytesConcat { lhs, rhs, .. }
             | Self::BytesEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
             Self::BoolNot { src: v, .. }
             | Self::IntToStatus { src: v, .. }
+            | Self::IntToBytes { src: v, .. }
             | Self::StoreLocalInt { val: v, .. }
             | Self::StoreLocalBytes { val: v, .. }
             | Self::StoreDynVar { val: v, .. }
@@ -382,12 +397,14 @@ impl MirInst {
             | Self::IMul { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
             | Self::ICmp { lhs, rhs, .. }
+            | Self::BytesConcat { lhs, rhs, .. }
             | Self::BytesEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
             Self::BoolNot { src: v, .. }
             | Self::IntToStatus { src: v, .. }
+            | Self::IntToBytes { src: v, .. }
             | Self::StoreLocalInt { val: v, .. }
             | Self::StoreLocalBytes { val: v, .. }
             | Self::StoreDynVar { val: v, .. }

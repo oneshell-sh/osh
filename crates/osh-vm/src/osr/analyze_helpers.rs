@@ -547,6 +547,12 @@ fn def_bytes_expr(
     match expr {
         OsrBytesExpr::ArrayGet { index, .. } => def_int_expr(unit, index, int_index, dst_ints),
         OsrBytesExpr::AssocGet { key, .. } => def_bytes_expr(unit, key, int_index, dst_ints),
+        OsrBytesExpr::IntToStr(e) => def_int_expr(unit, e, int_index, dst_ints),
+        OsrBytesExpr::Concat(parts) => {
+            for p in parts {
+                def_bytes_expr(unit, p, int_index, dst_ints);
+            }
+        }
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => {}
     }
 }

@@ -36,6 +36,12 @@ pub const RT_ASSOC_SET_SYMBOL: &str = "osh_rt_assoc_set";
 /// Imported symbol name emitted for [`osh_mir::MirInst::AssocExists`].
 pub const RT_ASSOC_EXISTS_SYMBOL: &str = "osh_rt_assoc_exists";
 
+/// Imported symbol name emitted for [`osh_mir::MirInst::IntToBytes`].
+pub const RT_INT_TO_BYTES_SYMBOL: &str = "osh_rt_int_to_bytes";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::BytesConcat`].
+pub const RT_BYTES_CONCAT_SYMBOL: &str = "osh_rt_bytes_concat";
+
 /// Explicit reason a Tier-2 Forge JIT function returned control to the Tier-1 VM.
 #[repr(i32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -324,6 +330,13 @@ pub trait CompiledJitEntry: Send + Sync {
     /// Returns the local slot indices typed as [`osh_mir::MirTy::Bytes`] in the compiled MIR.
     fn bytes_local_slots(&self) -> &[u16] {
         &[]
+    }
+
+    /// Returns `true` when the compiled code synthesizes fresh owned byte strings
+    /// (`IntToBytes` / `BytesConcat`) and therefore needs owned scratch storage even without
+    /// associative arrays.
+    fn produces_owned_bytes(&self) -> bool {
+        false
     }
 }
 

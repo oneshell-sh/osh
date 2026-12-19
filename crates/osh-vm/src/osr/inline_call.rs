@@ -409,6 +409,8 @@ fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) -> bool {
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_may_have_effect(unit, index),
         OsrBytesExpr::AssocGet { key, .. } => bytes_expr_may_have_effect(unit, key),
+        OsrBytesExpr::IntToStr(e) => int_expr_may_have_effect(unit, e),
+        OsrBytesExpr::Concat(parts) => parts.iter().any(|p| bytes_expr_may_have_effect(unit, p)),
     }
 }
 
