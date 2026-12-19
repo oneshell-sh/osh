@@ -149,10 +149,155 @@ b",
             "x A ^A",
         ),
     ];
+    check(cases);
+}
+
+#[test]
+fn text_held_in_values_expands_like_zsh() {
+    check(&[
+        (
+            r#"a="x y"; s="a \"\$a\" \\\$a \\\" '\$a' \$(echo 1 2) \${a:-\"q w\"} \`echo 3 4\` \$[1+2] \$ * ~"; print -rl -- ${(e)s} -- "${(e)s}""#,
+            r#"a "x y" $a \" 'x y' 1
+2 x y 3
+4 3 $ * ~
+--
+a "x y" $a \" 'x y' 1 2 x y 3 4 3 $ * ~"#,
+        ),
+        (r#"s='$((1+2))x'; print -r -- ${(e)s} "${(e)s}""#, "3x 3x"),
+        (
+            r#"a=(1 2 3); s='<$a>'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"<1
+2
+3>
+<1 2 3>",
+        ),
+        (
+            r#"a=(1 2 3); s='<$a[2]>'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"<2>
+<2>",
+        ),
+        (
+            r#"a=(1 2 3); s='$a'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"1
+2
+3
+1 2 3",
+        ),
+        (
+            r#"a=(1 '' 3); s='$a'; print -rl -- ${(e)s} "${(e)s}" ${(e)=s}"#,
+            r"1
+3
+1  3
+1
+3",
+        ),
+        (
+            r#"s='a\nb\\n\$x'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"a\nb\n$x
+a\nb\n$x",
+        ),
+        (
+            r#"s='$(print "a  b")|$(print -l c d)'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"a
+b|c
+d
+a  b|c
+d",
+        ),
+        (
+            "s='$a${b}'; a=1 b=2; t=(${(e)s} ${(e)s}); print $#t $t",
+            "2 12 12",
+        ),
+        (
+            r#"arr=('$a x' '`echo b c`' '$(echo)'); a="1 2"; print -rl -- ${(e)arr} - "${(e)arr}" - "${(@e)arr}""#,
+            r"1 2 x
+b
+c
+-
+1 2 x b c 
+-
+1 2 x
+b
+c",
+        ),
+        (
+            "typeset -A h=(k '$a'); a=7; print -r -- ${(e)h} ${(ekv)h}",
+            "7 k 7",
+        ),
+        (
+            "a=*; s='$a'; cd /; print -r -- ${(e)s} ${~${(e)s}}",
+            "* app bin boot core.430398 core.437697 core.45 core.49 core.7464 dev etc fastboot home lib lib64 lost+found mnt opt proc root run sbin srv sys tmp usr var",
+        ),
+        (r"s='$(echo \*)'; cd /; print -r -- ${(e)s}", "*"),
+        (
+            "s='${(U)a} ${a/x/y} ${#a}'; a=xx; print -r -- ${(e)s}",
+            "XX yx 2",
+        ),
+        (
+            r#"s='\`x\` \" \a'; print -r -- ${(e)s} "${(e)s}""#,
+            r#"`x` \" \a `x` \" \a"#,
+        ),
+        (
+            "s='<(echo x) =(echo y) ~root {a,b}'; print -r -- ${(e)s}",
+            "<(echo x) =(echo y) ~root {a,b}",
+        ),
+        (
+            r#"setopt shwordsplit; a="1 2"; s='x$a'; print -rl -- ${(e)s} "${(e)s}""#,
+            r"x1
+2
+x1 2",
+        ),
+        (
+            "setopt extendedglob; a='b c'; s='$a'; x=foo; print -r -- ${(e)x:s/foo/$a/}; print -r -- ${x/foo/${(e)s}}",
+            r"b c
+b c",
+        ),
+        (
+            "a='$b' b='$c' c=3; print -r -- ${(e)a} ${(ee)a} ${(e)${(e)a}}",
+            "$c $c 3",
+        ),
+        (
+            r#"s='${(q)a}'; a='1 2'; print -r -- ${(e)s} "${(e)s}" "${(qe)s}" ${(qe)s}"#,
+            r"1\ 2 1\ 2 $\{\(q\)a\} $\{\(q\)a\}",
+        ),
+        (
+            "PS=','; a=(1 2); sep='$PS'; print -r -- ${(pj:$PS:)a} ${(j:$PS:)a}",
+            "1,2 1$PS2",
+        ),
+        ("s='$(exit 3)'; x=${(e)s}; echo $?", "3"),
+        (
+            r#"f() { s='$1'; print -r -- ${(e)s} "${(e)s}"; }; f 'a b'"#,
+            "a b a b",
+        ),
+        (
+            "s='${a::=5}$a'; print -r -- ${(e)s}; print $a",
+            r"55
+5",
+        ),
+        (r#"s='$((x=4))$x'; print -r -- "${(e)s}" $x"#, "44 4"),
+        (
+            r#"s='"a b" c'; print -rl -- ${(e)s}; s='$x"a b" c'; print -rl -- ${(e)s}"#,
+            r#""a b" c
+"a b" c"#,
+        ),
+        (
+            r"s=$'$x\n\\\nz'; print -rl -- ${(e)s}",
+            r"
+z",
+        ),
+        (
+            r#"setopt promptsubst; a='1 2'; s='$a-$(echo q)'; print -r -- ${(%%)s} "${(%%)s}""#,
+            "1 2-q 1 2-q",
+        ),
+    ]);
+}
+
+fn check(cases: &[(&str, &str)]) {
     let mut failures = Vec::new();
     for &(script, expected) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_osh"))
             .args(["-fc", script])
+            .current_dir("/")
             .output()
             .expect("run osh");
         let got = [out.stdout, out.stderr].concat();

@@ -14,7 +14,7 @@ pub mod word;
 
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef};
+use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef, WordId, WordPart};
 
 use crate::parser::BashParser;
 
@@ -128,6 +128,7 @@ pub fn parse_arith_str(
 pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
     arith: parse_arith_str,
     var_ref: parse_var_ref,
+    text: parse_text,
 };
 
 /// Parses `text` as one parameter reference, or returns `None` if it is anything else.
@@ -155,6 +156,35 @@ pub fn parse_var_ref(
         param,
         len: text.len(),
     }))
+}
+
+/// Parses `text` like a here-document, for values whose expansions have yet to be done.
+///
+/// # Errors
+///
+/// Returns an error message if an expansion in `text` is malformed.
+pub fn parse_text(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    text: &[u8],
+    quoted: bool,
+) -> Result<(HirUnit, WordId), String> {
+    let view = SyntaxView::with_options(opts);
+    let mut unit = HirUnit::new(opts.dialect);
+    let mut wctx = word::WordCtx {
+        source_id: SourceId(0),
+        view: &view,
+        interner,
+        unit: &mut unit,
+    };
+    let span = Span::new(SourceId(0), 0, text.len() as u32);
+    let mut word = word::parse_heredoc_word(text, span, &mut wctx).map_err(|d| d.message)?;
+    if quoted {
+        let parts = std::mem::take(&mut word.parts).into_vec();
+        word.parts.push(WordPart::DoubleQuoted(parts));
+    }
+    let id = unit.alloc_word(word, span);
+    Ok((unit, id))
 }
 
 #[cfg(test)]

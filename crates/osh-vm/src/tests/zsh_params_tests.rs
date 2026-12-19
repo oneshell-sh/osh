@@ -192,7 +192,7 @@ fn lazy_scalars_and_virtual_tables() {
 }
 
 #[test]
-fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
+fn subscript_pattern_flags_filtering_and_word_count() {
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     world.set_hostname("zenbook");
@@ -204,7 +204,6 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
     state.widgets.define_user("zle-line-finish", "_my_fin");
 
     let sym_arr = state.intern_str("arr");
-    let sym_tpl = state.intern_str("tpl");
     let sym_words = state.intern_str("words_str");
     let sym_pats = state.intern_str("pats");
     let policy = state.policy.clone();
@@ -218,15 +217,6 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
                 SmallBytes::from("foo2"),
                 SmallBytes::from("baz"),
             ]),
-            AssignScope::Default,
-            &policy,
-        )
-        .unwrap();
-    state
-        .scopes
-        .set_var(
-            sym_tpl,
-            Value::Scalar(SmallBytes::from("host=$HOST ver=$ZSH_VERSION")),
             AssignScope::Default,
             &policy,
         )
@@ -341,14 +331,6 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
                 ..ParamExpand::named(sym_arr)
             },
         ),
-        // ${(e)tpl}
-        param_word(
-            &mut unit,
-            ParamExpand {
-                zsh_flags: flags(|f| f.eval = true),
-                ..ParamExpand::named(sym_tpl)
-            },
-        ),
         // ${(w)#words_str}
         param_word(
             &mut unit,
@@ -370,7 +352,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
 
     assert_eq!(
         run_echo(&mut state, &mut world, unit, words),
-        "zsh/main zsh/parameter zsh/zle zle-line-finish zle-line-init 1 3 match_a a* bar baz 2 host=zenbook ver=5.9.2 3 array"
+        "zsh/main zsh/parameter zsh/zle zle-line-finish zle-line-init 1 3 match_a a* bar baz 2 3 array"
     );
 }
 

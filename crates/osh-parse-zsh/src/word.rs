@@ -438,7 +438,7 @@ pub(crate) fn parse_heredoc_word(
             }
             b'$' => {
                 flush_lit(&mut lit_buf, true, &mut parts);
-                let (part, next) = parse_dollar_part(raw, pos, false, span, ctx)?;
+                let (part, next) = parse_dollar_part(raw, pos, true, span, ctx)?;
                 parts.push(part);
                 pos = next;
             }
