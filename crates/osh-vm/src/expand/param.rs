@@ -21,7 +21,8 @@ use crate::expand::exists::eval_target_exists;
 use crate::expand::lazy_params::{resolve_target, try_resolve_lazy_subscript};
 use crate::expand::modifiers::apply_zsh_modifiers;
 use crate::expand::param::slice_ops::{
-    ParamTypeMeta, active_str_indexing, apply_colon_slice, apply_subscript, join_with_ifs,
+    ParamTypeMeta, active_str_indexing, apply_colon_slice, apply_subscript,
+    expand_fallback_word_fragment, join_with_ifs,
 };
 use crate::expand::param::unbraced::{
     append_ksh_suffix, has_unbraced_subscript, split_unbraced_ksh_subscripts,
@@ -75,29 +76,18 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             .glob_override
             .unwrap_or(ctx.state.policy.glob_on_expansion);
 
-    // Preserve per-part quoting, tilde, glob, and split attributes when a `${var:-word}` or
-    // `${var:+word}` fallback word is selected with no post-op flags or modifiers.
-    if param.zsh_flags.is_none()
-        && param.modifiers.is_empty()
-        && !param.exists_test
-        && matches!(
-            param.op,
-            ParamOp::Default { .. } | ParamOp::Alternate { .. }
-        )
-        && let Some(fallback_frag) =
-            ops::try_expand_fallback_op(ctx, unit, param, in_double_quotes)?
-    {
-        return Ok(fallback_frag);
-    }
-
-    let eval = eval_param_value_full(
+    let mut eval = eval_param_value_full(
         ctx,
         unit,
         param,
         in_double_quotes,
         glob_eligible,
         split_eligible,
+        true,
     )?;
+    if let Some(word) = eval.fallback_word.take() {
+        return Ok(word);
+    }
     if let Some(segs) = eval.mixed_glob_segments {
         return Ok(WordFragment::Single(segs));
     }
@@ -231,11 +221,13 @@ pub(super) fn eval_param_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     param: &ParamExpand,
     in_double_quotes: bool,
 ) -> Result<ParamVal, VmError> {
-    eval_param_value_full(ctx, unit, param, in_double_quotes, false, false).map(|e| e.val)
+    eval_param_value_full(ctx, unit, param, in_double_quotes, false, false, false).map(|e| e.val)
 }
 
 struct ParamEvalFull {
     val: ParamVal,
+    /// The word of `${name:-word}` or `${name:+word}`, expanded in place of a value.
+    fallback_word: Option<WordFragment>,
     mixed_glob_segments: Option<Vec<Segment>>,
     preserve_dquote_arr: bool,
     force_glob: bool,
@@ -245,6 +237,7 @@ impl ParamEvalFull {
     const fn plain(val: ParamVal) -> Self {
         Self {
             val,
+            fallback_word: None,
             mixed_glob_segments: None,
             preserve_dquote_arr: false,
             force_glob: false,
@@ -259,6 +252,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
     base_glob_eligible: bool,
     base_split_eligible: bool,
+    keep_word_quoting: bool,
 ) -> Result<ParamEvalFull, VmError> {
     let eval = ParamEval {
         unit,
@@ -268,6 +262,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         in_double_quotes,
         base_glob_eligible,
         base_split_eligible,
+        keep_word_quoting,
     };
     let ParamTarget::Indirect(inner) = &param.target else {
         return eval.run(ctx);
@@ -299,6 +294,9 @@ struct ParamEval<'a> {
     in_double_quotes: bool,
     base_glob_eligible: bool,
     base_split_eligible: bool,
+    /// The caller builds a word: a fallback word keeps the quoting, globbing and splitting of its
+    /// parts.
+    keep_word_quoting: bool,
 }
 
 impl ParamEval<'_> {
@@ -314,6 +312,7 @@ impl ParamEval<'_> {
             in_double_quotes,
             base_glob_eligible,
             base_split_eligible,
+            keep_word_quoting,
         } = self;
         if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
             let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
@@ -324,6 +323,7 @@ impl ParamEval<'_> {
                 in_double_quotes,
                 base_glob_eligible,
                 base_split_eligible,
+                false,
             )?;
             let mut out = ev.val.to_scalar(b" ").as_bytes().to_vec();
             out.extend_from_slice(suffix.as_bytes());
@@ -386,7 +386,11 @@ impl ParamEval<'_> {
         let join_at_subscript = in_double_quotes
             && !is_slice
             && param.zsh_flags.is_none()
-            && (is_zsh || matches!(param.op, ParamOp::None));
+            && (is_zsh
+                || matches!(
+                    param.op,
+                    ParamOp::None | ParamOp::Default { .. } | ParamOp::Alternate { .. }
+                ));
 
         // O(1) fast path for direct subscript reads on ScopeStack AssocArray/DenseArray values
         // (`$_comps[$k]`, `$ZSH_HIGHLIGHT_STYLES[$k]`, `$arr[$i]`) and lazy Zsh special tables
@@ -470,6 +474,27 @@ impl ParamEval<'_> {
             val = join_before_op(ctx, val, flags)?;
         }
 
+        if matches!(
+            param.op,
+            ParamOp::Default { .. }
+                | ParamOp::Alternate { .. }
+                | ParamOp::AssignDefault { .. }
+                | ParamOp::ErrorIfUnset { .. }
+        ) {
+            val = ops::as_tested_value(ctx, val, join_first);
+        }
+        if keep_word_quoting
+            && param.zsh_flags.is_none()
+            && param.modifiers.is_empty()
+            && let Some(word) = ops::selected_fallback_word(&param.op, &val)
+        {
+            let fragment = expand_fallback_word_fragment(ctx, unit, param, word, in_double_quotes)?;
+            return Ok(ParamEvalFull {
+                fallback_word: Some(fragment),
+                ..ParamEvalFull::plain(ParamVal::Unset)
+            });
+        }
+
         let mut default_glob_token = false;
         val = apply_param_op(
             ctx,
@@ -528,6 +553,7 @@ impl ParamEval<'_> {
 
         Ok(ParamEvalFull {
             val,
+            fallback_word: None,
             mixed_glob_segments,
             preserve_dquote_arr: false,
             force_glob,
@@ -630,7 +656,15 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamOp::Alternate { colon_null, word } => {
             if ops::is_missing(&val, *colon_null) {
-                Ok(ParamVal::Scalar(SmallBytes::empty()))
+                // `"${@+word}"` without parameters is no word at all in Bash.
+                let is_list = matches!(val, ParamVal::Unset)
+                    && ctx.state.policy.dialect == DialectId::Bash
+                    && keeps_elements_in_dquotes(unit, param);
+                Ok(if is_list {
+                    ParamVal::Array(Vec::new())
+                } else {
+                    ParamVal::Scalar(SmallBytes::empty())
+                })
             } else if ops::word_preserves_array_fields(unit, *word) {
                 let fields = expand_word_fields_with_glob(ctx, unit, *word, GlobMode::Disabled)?;
                 Ok(ParamVal::Array(fields))

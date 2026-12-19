@@ -8,13 +8,9 @@ use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
 
 use crate::error::VmError;
-use crate::expand::WordFragment;
-use crate::expand::bash_ops;
 use crate::expand::expand_word_scalar;
-use crate::expand::lazy_params::{resolve_named, resolve_target, try_resolve_lazy_subscript};
-use crate::expand::param::slice_ops::{
-    apply_subscript, expand_assign_array_elems, expand_fallback_word_fragment, join_with_ifs,
-};
+use crate::expand::lazy_params::resolve_named;
+use crate::expand::param::slice_ops::{expand_assign_array_elems, join_with_ifs};
 use crate::expand::zsh_flags::ParamVal;
 use crate::store_attr::store_text;
 use crate::traits::BuiltinDispatcher;
@@ -360,41 +356,37 @@ pub(super) fn word_has_unquoted_glob_token(unit: &HirUnit, word_id: WordId) -> b
     })
 }
 
-pub(super) fn try_expand_fallback_op<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    param: &ParamExpand,
-    in_double_quotes: bool,
-) -> Result<Option<WordFragment>, VmError> {
-    let val = if let (osh_hir::ParamTarget::Named(sym), Some(sub)) =
-        (&param.target, &param.subscript)
-        && let Some(direct) = try_resolve_lazy_subscript(ctx, unit, *sym, sub)?
-    {
-        direct
-    } else {
-        let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
-        let mut v = resolved.val;
-        if matches!(v, ParamVal::Unset)
-            && let Some(sym) = resolved.sym
-            && let Some(sp) = bash_ops::try_resolve_bash_special(ctx, sym)
-        {
-            v = sp;
-        }
-        if let Some(ref sub) = param.subscript {
-            v = apply_subscript(ctx, unit, v, sub, in_double_quotes, false, false)?;
-        }
-        v
-    };
-    let (take_word, word_id) = match &param.op {
-        ParamOp::Default { colon_null, word } => (is_missing(&val, *colon_null), *word),
-        ParamOp::Alternate { colon_null, word } => (!is_missing(&val, *colon_null), *word),
-        _ => return Ok(None),
-    };
-    if !take_word {
-        return Ok(None);
+/// The word that `${name:-word}` or `${name:+word}` stands for when the value of `name` is `val`.
+pub(super) fn selected_fallback_word(op: &ParamOp, val: &ParamVal) -> Option<WordId> {
+    match op {
+        ParamOp::Default { colon_null, word } if is_missing(val, *colon_null) => Some(*word),
+        ParamOp::Alternate { colon_null, word } if !is_missing(val, *colon_null) => Some(*word),
+        _ => None,
     }
-    let frag = expand_fallback_word_fragment(ctx, unit, param, word_id, in_double_quotes)?;
-    Ok(Some(frag))
+}
+
+/// The form in which `${name:-word}` and its relatives test a list.
+///
+/// A list that the quotes join is tested as one string. Bash also treats a list without elements
+/// as unset, and one whose only element is empty as null.
+pub(super) fn as_tested_value<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    val: ParamVal,
+    joined: bool,
+) -> ParamVal {
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let len = match &val {
+        ParamVal::Array(elems) => elems.len(),
+        ParamVal::Assoc(pairs) => pairs.len(),
+        ParamVal::Unset | ParamVal::Scalar(_) => return val,
+    };
+    if len == 0 {
+        return if is_bash { ParamVal::Unset } else { val };
+    }
+    if (joined || (is_bash && len == 1)) && join_with_ifs(ctx, &val).is_empty() {
+        return ParamVal::Scalar(SmallBytes::empty());
+    }
+    val
 }
 
 pub(super) fn is_missing(val: &ParamVal, colon_null: bool) -> bool {
