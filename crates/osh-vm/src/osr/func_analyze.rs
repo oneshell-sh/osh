@@ -2,7 +2,8 @@
 
 use osh_core::Symbol;
 use osh_hir::{
-    BlockScopeKind, HirUnit, ListOp, LoopStmt, ParamTarget, Stmt, StmtId, WordId, WordPart,
+    BlockScopeKind, HirUnit, ListOp, LoopStmt, ParamTarget, SimpleForm, Stmt, StmtId, WordId,
+    WordPart, literal_text,
 };
 use osh_mir::LocalSlot;
 use osh_state::{ShellState, Value};
@@ -10,8 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::{
-    def_arith, extract_pure_literal, is_plain_named_param, prescan_arith, prescan_var_hints,
-    unwrap_single_part,
+    def_arith, is_plain_named_param, prescan_arith, prescan_var_hints, unwrap_single_part,
 };
 use crate::osr::func_plan::{
     FuncBytesExpr, FuncBytesOrigin, FuncBytesVar, FuncIntOrigin, FuncIntVar, FuncPlan, FuncStmt,
@@ -49,6 +49,7 @@ pub(super) struct FuncAnalyzer<'a> {
     pub(super) has_deopt_fallback: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) unquoted_args: Option<bool>,
     pub(super) arith_word_assoc_exists: FxHashMap<WordId, (u16, Symbol, FuncBytesExpr)>,
     pub(super) arith_word_always_one: FxHashSet<WordId>,
     pub(super) loop_depth: u32,
@@ -91,6 +92,7 @@ impl<'a> FuncAnalyzer<'a> {
             has_deopt_fallback: false,
             has_local_decl: false,
             checked_builtins: SmallVec::new(),
+            unquoted_args: None,
             arith_word_assoc_exists: FxHashMap::default(),
             arith_word_always_one: FxHashSet::default(),
             loop_depth: 0,
@@ -421,6 +423,7 @@ pub(super) fn analyze_jit_function(
         has_deopt_fallback: analyzer.has_deopt_fallback,
         has_local_decl: analyzer.has_local_decl,
         checked_builtins: analyzer.checked_builtins,
+        unquoted_args: analyzer.unquoted_args,
         arith_word_assoc_exists: analyzer.arith_word_assoc_exists,
         arith_word_always_one: analyzer.arith_word_always_one,
         span: *span,
@@ -579,12 +582,6 @@ fn prescan_func_extra_hints(
             prescan_func_extra_hints(unit, body, state, forced_int, forced_bytes);
         }
         Stmt::Simple(cmd) if cmd.assigns.is_empty() && !cmd.args.is_empty() => {
-            let Some(first) = unit
-                .word(cmd.args[0])
-                .and_then(|(w, _)| extract_pure_literal(&w.parts))
-            else {
-                return;
-            };
             // `local b=$((a + 1))` reads `a` as an integer.
             for &w in &cmd.args[1..] {
                 if let Some((word, _)) = unit.word(w)
@@ -597,17 +594,15 @@ fn prescan_func_extra_hints(
                     }
                 }
             }
-            let is_integer = first.as_bytes() == b"integer"
-                || (matches!(first.as_bytes(), b"local" | b"typeset")
-                    && cmd.args[1..].iter().any(|&w| {
-                        unit.word(w)
-                            .and_then(|(w, _)| extract_pure_literal(&w.parts))
-                            .is_some_and(|l| l.as_bytes() == b"-i")
-                    }));
-            if is_integer {
-                for &w in &cmd.args[1..] {
+            if let SimpleForm::Declare {
+                integer: true,
+                operands,
+                ..
+            } = cmd.form(unit)
+            {
+                for &w in operands {
                     if let Some((word, _)) = unit.word(w) {
-                        if let Some(lit) = extract_pure_literal(&word.parts) {
+                        if let Some(lit) = literal_text(&word.parts) {
                             let b = lit.as_bytes();
                             if !b.starts_with(b"-") && !b.starts_with(b"+") {
                                 let name = b.split(|&c| c == b'=').next().unwrap_or(b);

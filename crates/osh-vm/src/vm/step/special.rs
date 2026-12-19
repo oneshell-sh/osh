@@ -3,12 +3,11 @@
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_hir::{HirUnit, Stmt, StmtId, WordId, WordPart};
+use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
-use crate::arith::static_literal_bytes;
 use crate::bytecode::compile_hir_subroot;
 use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
@@ -24,25 +23,6 @@ use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_co
 use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
-
-fn is_literal_word(unit: &HirUnit, wid: WordId, expected: &[u8]) -> bool {
-    let Some((word, _)) = unit.word(wid) else {
-        return false;
-    };
-    let mut buf: SmallVec<[u8; 8]> = SmallVec::new();
-    for part in &word.parts {
-        match part {
-            WordPart::Literal { bytes, .. } => {
-                if buf.len() + bytes.len() > 8 {
-                    return false;
-                }
-                buf.extend_from_slice(bytes.as_bytes());
-            }
-            _ => return false,
-        }
-    }
-    buf.as_slice() == expected
-}
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
 /// redirection-only commands before falling back to normal simple-command dispatch.
@@ -65,20 +45,14 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return super::nullcmd::try_exec_nullcmd(ctx, unit, &cmd.redirs);
     }
 
-    let is_exec = cmd
-        .args
-        .first()
-        .is_some_and(|&w| is_literal_word(unit, w, b"exec"));
+    let is_exec = cmd.args.first().is_some_and(|&w| unit.arg_is(w, b"exec"));
     let is_builtin_exec = !is_exec
         && is_unshadowed_builtin_cmd(ctx.state)
         && cmd
             .args
             .first()
-            .is_some_and(|&w| is_literal_word(unit, w, b"builtin"))
-        && cmd
-            .args
-            .get(1)
-            .is_some_and(|&w| is_literal_word(unit, w, b"exec"));
+            .is_some_and(|&w| unit.arg_is(w, b"builtin"))
+        && cmd.args.get(1).is_some_and(|&w| unit.arg_is(w, b"exec"));
     if !is_exec && !is_builtin_exec {
         return Ok(None);
     }
@@ -508,7 +482,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let func_line_base = vm.file_line_at_offset_cached(unit, span.start);
 
     let single_lit = if names.len() == 1 {
-        static_literal_bytes(unit, names[0]).map(SmallBytes::from_slice)
+        unit.word_literal(names[0])
     } else {
         None
     };

@@ -7,7 +7,7 @@
 
 use osh_hir::{
     ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamExpand, ParamOp, ParamTarget,
-    Subscript, WordPart,
+    Subscript, WordId, WordPart,
 };
 
 use crate::osr::analyze::Analyzer;
@@ -101,6 +101,14 @@ pub(super) fn element_index(p: &ParamExpand) -> Option<ArithId> {
         (Some(Subscript::Index(id) | Subscript::IndexOrKey { arith: id, .. }), ParamOp::None) => {
             Some(*id)
         }
+        _ => None,
+    }
+}
+
+/// Returns the arithmetic index of a word that is exactly `${a[index]}`.
+pub(super) fn word_element_index(unit: &HirUnit, wid: WordId) -> Option<ArithId> {
+    match unwrap_single_part(&unit.word(wid)?.0.parts)? {
+        WordPart::Param(p) => element_index(p),
         _ => None,
     }
 }

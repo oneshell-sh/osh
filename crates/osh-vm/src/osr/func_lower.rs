@@ -37,6 +37,7 @@ pub(super) struct FuncSlotLayout {
     pub(super) has_assoc_set: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    pub(super) unquoted_args: Option<bool>,
     pub(super) trim_pat_indices: Vec<usize>,
     pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
 }
@@ -323,6 +324,7 @@ pub(super) fn build_func_mir(
         has_assoc_set: plan.has_assoc_set,
         has_local_decl: plan.has_local_decl,
         checked_builtins: plan.checked_builtins.clone(),
+        unquoted_args: plan.unquoted_args,
         trim_pat_indices,
         match_pat_raws,
     };

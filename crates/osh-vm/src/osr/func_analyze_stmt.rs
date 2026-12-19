@@ -3,14 +3,14 @@
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{
     AssignRhs, AssignScope, AssignTarget, BlockScopeKind, CaseTerminator, FlowControl, GlobPart,
-    ListOp, LoopStmt, ParamExpand, ParamOp, ParamTarget, SimpleCmd, Stmt, StmtId, WordId, WordPart,
+    ListOp, LoopStmt, ParamExpand, ParamOp, ParamTarget, SimpleCmd, SimpleForm, Stmt, StmtId,
+    WordId, WordPart, is_glob_meta_byte, literal_text,
 };
 use osh_mir::CompiledPattern;
 use osh_state::Value;
 
 use crate::osr::analyze_helpers::{
-    extract_constant_pattern, extract_pure_literal, has_no_param_mods, is_flow_count_one,
-    is_glob_meta_byte, unwrap_single_part,
+    extract_constant_pattern, has_no_param_mods, is_flow_count_one, unwrap_single_part,
 };
 use crate::osr::func_analyze::{
     FuncAnalyzer, collect_seq_stmts, flatten_func_seq, stmt_can_return,
@@ -264,7 +264,7 @@ impl FuncAnalyzer<'_> {
         });
         if is_pure_lit
             && !self.state.policy.glob_nocase
-            && let Some(lit) = extract_pure_literal(&word.parts)
+            && let Some(lit) = literal_text(&word.parts)
         {
             return Some(FuncCasePattern::Literal(lit));
         }
@@ -286,91 +286,57 @@ impl FuncAnalyzer<'_> {
         if !cmd.redirs.is_empty() {
             return None;
         }
-        if cmd.args.is_empty() {
-            return self.analyze_bare_assigns(&cmd.assigns);
-        }
-        if !cmd.assigns.is_empty() {
-            return None;
-        }
-        let first = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
-        match first.as_bytes() {
-            b"return" if matches!(cmd.args.len(), 1 | 2) => {
+        match cmd.form(self.unit) {
+            SimpleForm::NoCommand => self.analyze_bare_assigns(&cmd.assigns),
+            _ if !cmd.assigns.is_empty() => None,
+            SimpleForm::Return(code) => {
                 self.mark_builtin_checked(b"return");
-                let code = match cmd.args.get(1) {
+                let code = match code {
                     None => None,
-                    Some(&w) => Some(self.analyze_int_word(w)?),
+                    Some(word) => Some(self.analyze_int_word(word)?),
                 };
                 Some(FuncStmt::Return(code))
             }
-            b":" if cmd.args.len() == 1 => {
-                self.mark_builtin_checked(b":");
-                Some(FuncStmt::SetStatus(0))
+            SimpleForm::Const { builtin, success } => {
+                self.mark_builtin_checked(builtin);
+                Some(FuncStmt::SetStatus(i64::from(!success)))
             }
-            b"true" if cmd.args.len() == 1 => {
-                self.mark_builtin_checked(b"true");
-                Some(FuncStmt::SetStatus(0))
+            form @ SimpleForm::Test { .. } => {
+                Some(FuncStmt::Cond(self.analyze_simple_cond(&form)?))
             }
-            b"false" if cmd.args.len() == 1 => {
-                self.mark_builtin_checked(b"false");
-                Some(FuncStmt::SetStatus(1))
-            }
-            b"break" if self.loop_depth > 0 && matches!(cmd.args.len(), 1 | 2) => {
-                if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
-                    return None;
-                }
+            SimpleForm::Break(count)
+                if self.loop_depth > 0 && is_flow_count_one(self.unit, count) =>
+            {
                 self.mark_builtin_checked(b"break");
                 Some(FuncStmt::Break)
             }
-            b"continue" if self.loop_depth > 0 && matches!(cmd.args.len(), 1 | 2) => {
-                if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
-                    return None;
-                }
+            SimpleForm::Continue(count)
+                if self.loop_depth > 0 && is_flow_count_one(self.unit, count) =>
+            {
                 self.mark_builtin_checked(b"continue");
                 Some(FuncStmt::Continue)
             }
-            b"local" => self.analyze_local_decl(b"local", &cmd.args[1..], false),
-            b"typeset" => self.analyze_local_decl(b"typeset", &cmd.args[1..], false),
-            b"integer" => self.analyze_local_decl(b"integer", &cmd.args[1..], true),
+            SimpleForm::Declare {
+                builtin,
+                integer,
+                operands,
+            } => self.analyze_local_decl(builtin, operands, integer),
             _ => None,
         }
     }
 
     fn analyze_local_decl(
         &mut self,
-        cmd_name: &'static [u8],
-        args: &[WordId],
-        mut is_int: bool,
+        builtin: &'static [u8],
+        operands: &[WordId],
+        is_int: bool,
     ) -> Option<FuncStmt> {
-        if self.cond_depth > 0 || args.is_empty() {
+        if self.cond_depth > 0 {
             return None;
         }
-        self.mark_builtin_checked(cmd_name);
-        let mut idx = 0usize;
-        while idx < args.len() {
-            let word = &self.unit.word(args[idx])?.0;
-            let Some(lit) = extract_pure_literal(&word.parts) else {
-                break;
-            };
-            let b = lit.as_bytes();
-            if b == b"--" {
-                idx += 1;
-                break;
-            }
-            if b == b"-i" {
-                is_int = true;
-                idx += 1;
-                continue;
-            }
-            if b.starts_with(b"-") || b.starts_with(b"+") {
-                return None;
-            }
-            break;
-        }
-        if idx >= args.len() {
-            return None;
-        }
-        let mut seq = Vec::with_capacity(args.len() - idx);
-        for &wid in &args[idx..] {
+        self.mark_builtin_checked(builtin);
+        let mut seq = Vec::with_capacity(operands.len());
+        for &wid in operands {
             seq.push(self.analyze_one_local_arg(wid, is_int)?);
         }
         Some(match seq.len() {
@@ -382,7 +348,7 @@ impl FuncAnalyzer<'_> {
 
     fn analyze_one_local_arg(&mut self, wid: WordId, force_int: bool) -> Option<FuncStmt> {
         let word = &self.unit.word(wid)?.0;
-        if let Some(lit) = extract_pure_literal(&word.parts) {
+        if let Some(lit) = literal_text(&word.parts) {
             let bytes = lit.as_bytes();
             let Some(eq_pos) = bytes.iter().position(|&b| b == b'=') else {
                 return self.analyze_valueless_local(bytes, force_int);
@@ -592,7 +558,7 @@ impl FuncAnalyzer<'_> {
         }
 
         if self.forced_int.contains(&dst_sym)
-            && let Some(lit) = extract_pure_literal(&word.parts)
+            && let Some(lit) = literal_text(&word.parts)
             && let Some(n) = parse_canonical_decimal(lit.as_bytes())
         {
             let dst = self.use_int_var(dst_sym, false, false, true)?;

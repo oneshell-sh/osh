@@ -5,16 +5,17 @@
 //! Tier-1, so the runtime journals writes and rolls back those made since the last iteration
 //! boundary (`ArrayCommit`).
 
-use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
-use osh_hir::{ArithAssignOp, ArithExpr, ArithId, ParamExpand, ParamTarget, WordId, WordPart};
+use osh_core::{ArrayBase, SmallBytes, Symbol};
+use osh_hir::{
+    ArithAssignOp, ArithExpr, ArithId, ParamExpand, ParamTarget, WordId, WordPart, literal_text,
+};
 use osh_jit_forge::OsrArray;
 use osh_mir::MirVal;
 use osh_state::{ScopeCell, ScopeStack, Value, VarFlags, VarSlot};
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
-    extract_pure_literal, has_no_param_mods, is_plain_named_param, unwrap_single_part,
-    word_has_subscript_flags,
+    has_no_param_mods, is_plain_named_param, unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::expanded_text::element_index;
 use crate::osr::int_text::parse_canonical_decimal;
@@ -77,7 +78,7 @@ impl Analyzer<'_> {
     /// Analyzes assignment subscript text, which Tier-1 expands and then evaluates as arithmetic.
     fn analyze_index_word(&mut self, wid: WordId) -> Option<OsrIntExpr> {
         let parts = &self.unit.word(wid)?.0.parts;
-        if let Some(lit) = extract_pure_literal(parts) {
+        if let Some(lit) = literal_text(parts) {
             let text = lit.as_bytes();
             if let Some(n) = parse_canonical_decimal(text) {
                 return Some(OsrIntExpr::Const(n));
@@ -280,11 +281,11 @@ impl MirLowerCtx<'_> {
         Some(result)
     }
 
-    /// Lowers `${a[i]}` read as an integer. An empty element leaves a hole in Bash expressions,
-    /// so only dialects that evaluate the expansion as a value read it as `0`.
+    /// Lowers `${a[i]}` read as an integer, deoptimizing unless the element is one.
     pub(super) fn lower_element_expansion(
         &mut self,
         p: &ParamExpand,
+        empty_is_zero: bool,
         cur_ints: &mut [MirVal],
         cur_bytes: &[MirVal],
         cur_dirty: &mut [MirVal],
@@ -295,7 +296,6 @@ impl MirLowerCtx<'_> {
         let arr = self.array_vars.iter().find(|a| a.sym == var)?.arr_slot;
         let i = self.lower_arith_val(element_index(p)?, cur_ints, cur_bytes, cur_dirty)?;
         let one_based = self.arrays_one_based();
-        let empty_is_zero = self.unit.dialect != DialectId::Bash;
         Some(
             self.b
                 .array_get_int(arr, i, one_based, empty_is_zero, self.span),

@@ -5,6 +5,7 @@ use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, HirUnit};
 use osh_mir::CmpOp;
 use rustc_hash::FxHashMap;
 
+use crate::osr::expanded_text::word_element_index;
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr, OsrLoopKind, OsrLoopPlan, OsrStmt};
 
 #[derive(Copy, Clone)]
@@ -246,6 +247,9 @@ pub(super) fn int_expr_writes_sym(unit: &HirUnit, expr: &OsrIntExpr, sym: Symbol
         OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
         OsrIntExpr::Arith(aid) => arith_writes_sym(unit, *aid, sym),
         OsrIntExpr::BytesLen(b) => bytes_expr_writes_sym(unit, b, sym),
+        OsrIntExpr::Element { word, .. } => {
+            word_element_index(unit, *word).is_none_or(|index| arith_writes_sym(unit, index, sym))
+        }
     }
 }
 
@@ -253,7 +257,9 @@ pub(super) fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Sy
     match expr {
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_writes_sym(unit, index, sym),
-        OsrBytesExpr::AssocGet { key, .. } => bytes_expr_writes_sym(unit, key, sym),
+        OsrBytesExpr::AssocGet { key, .. } | OsrBytesExpr::OneField(key) => {
+            bytes_expr_writes_sym(unit, key, sym)
+        }
         OsrBytesExpr::IntToStr(e) => int_expr_writes_sym(unit, e, sym),
         OsrBytesExpr::Concat(parts) => parts.iter().any(|p| bytes_expr_writes_sym(unit, p, sym)),
     }

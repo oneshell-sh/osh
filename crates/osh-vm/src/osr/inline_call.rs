@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use osh_core::Symbol;
-use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit};
+use osh_hir::{ArithBinOp, ArithExpr, ArithId, HirUnit, WordId};
 use rustc_hash::FxHashMap;
 
 use crate::osr::analyze::Analyzer;
-use crate::osr::analyze_helpers::extract_pure_literal;
 use crate::osr::counted::{bytes_expr_writes_sym, int_expr_writes_sym};
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{FuncLiveState, FuncLowerCtx};
@@ -27,13 +26,10 @@ const MAX_INLINE_SCRATCH: usize = 24;
 /// inlineable shell function call guarded by `(func_sym, entry.id)`.
 pub(super) fn try_analyze_inline_call(
     analyzer: &mut Analyzer<'_>,
-    cmd: &osh_hir::SimpleCmd,
+    name: &[u8],
+    call_args: &[WordId],
 ) -> Option<OsrStmt> {
-    if !cmd.assigns.is_empty() || !cmd.redirs.is_empty() || cmd.args.is_empty() {
-        return None;
-    }
-    let first = extract_pure_literal(&analyzer.unit.word(cmd.args[0])?.0.parts)?;
-    let func_sym = analyzer.state.interner.lookup(first.as_bytes())?;
+    let func_sym = analyzer.state.interner.lookup(name)?;
     let entry = analyzer.state.functions.get(func_sym)?.clone();
 
     if entry.traced
@@ -52,7 +48,6 @@ pub(super) fn try_analyze_inline_call(
         return None;
     }
 
-    let call_args = &cmd.args[1..];
     if analyzer.state.policy.nounset && call_args.len() < callee_plan.max_pos_arg {
         return None;
     }
@@ -124,6 +119,7 @@ pub(super) fn try_analyze_inline_call(
     analyzer.has_assoc_set |= callee_plan.has_assoc_set;
     analyzer.has_fallible_arith |= callee_plan.has_fallible_arith || callee_plan.has_deopt_fallback;
     analyzer.has_local_decl |= callee_plan.has_local_decl;
+    analyzer.unquoted_args = analyzer.unquoted_args.or(callee_plan.unquoted_args);
     for &bname in &callee_plan.checked_builtins {
         if !analyzer.checked_builtins.contains(&bname) {
             analyzer.checked_builtins.push(bname);
@@ -368,6 +364,7 @@ pub(super) fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> boo
         OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
         OsrIntExpr::Arith(aid) => arith_may_have_effect(unit, *aid),
         OsrIntExpr::BytesLen(b) => bytes_expr_may_have_effect(unit, b),
+        OsrIntExpr::Element { .. } => true,
     }
 }
 
@@ -387,6 +384,7 @@ pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) ->
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_may_have_effect(unit, index),
         OsrBytesExpr::AssocGet { key, .. } => bytes_expr_may_have_effect(unit, key),
         OsrBytesExpr::IntToStr(e) => int_expr_may_have_effect(unit, e),
+        OsrBytesExpr::OneField(_) => true,
         OsrBytesExpr::Concat(parts) => parts.iter().any(|p| bytes_expr_may_have_effect(unit, p)),
     }
 }

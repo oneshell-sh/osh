@@ -272,6 +272,8 @@ pub(super) struct FuncPlan {
     pub(super) has_deopt_fallback: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
+    /// `Some(splits)` when unquoted operands were compiled under that field-splitting mode.
+    pub(super) unquoted_args: Option<bool>,
     pub(super) arith_word_assoc_exists: FxHashMap<WordId, (u16, Symbol, FuncBytesExpr)>,
     pub(super) arith_word_always_one: FxHashSet<WordId>,
     pub(super) span: Span,

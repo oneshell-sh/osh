@@ -4,14 +4,14 @@ use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, BlockScopeKind, CondExpr, CondId,
     ListOp, ParamExpand, ParamOp, ParamTarget, SpecialParam, Stmt, StmtId, Subscript, WordId,
-    WordPart,
+    WordPart, is_glob_meta_byte, literal_text,
 };
 use osh_mir::{CmpOp, CompiledPattern};
 use osh_state::Value;
 
 use crate::osr::analyze_helpers::{
-    extract_constant_pattern, extract_pure_literal, has_no_param_mods, is_glob_meta_byte,
-    parse_decimal_i64, unwrap_single_part, word_has_subscript_flags,
+    extract_constant_pattern, has_no_param_mods, parse_decimal_i64, unwrap_single_part,
+    word_has_subscript_flags,
 };
 use crate::osr::func_analyze::FuncAnalyzer;
 use crate::osr::func_plan::{FuncBytesExpr, FuncCond, FuncIntExpr};
@@ -196,7 +196,7 @@ impl FuncAnalyzer<'_> {
     }
 
     pub(super) fn analyze_int_parts(&mut self, parts: &[WordPart]) -> Option<FuncIntExpr> {
-        if let Some(lit) = extract_pure_literal(parts) {
+        if let Some(lit) = literal_text(parts) {
             return Some(FuncIntExpr::Const(parse_decimal_i64(lit.as_bytes())?));
         }
         match unwrap_single_part(parts)? {
@@ -283,7 +283,7 @@ impl FuncAnalyzer<'_> {
         if parts.is_empty() {
             return Some(FuncBytesExpr::Literal(SmallBytes::empty()));
         }
-        if let Some(lit) = extract_pure_literal(parts) {
+        if let Some(lit) = literal_text(parts) {
             return Some(FuncBytesExpr::Literal(lit));
         }
         match unwrap_single_part(parts)? {
@@ -479,26 +479,7 @@ impl FuncAnalyzer<'_> {
                 let b = self.analyze_cond_stmt(*second)?;
                 Some(FuncCond::Or(Box::new(a), Box::new(b)))
             }
-            Stmt::Simple(cmd)
-                if cmd.assigns.is_empty() && cmd.redirs.is_empty() && cmd.args.len() == 1 =>
-            {
-                let first = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
-                match first.as_bytes() {
-                    b":" => {
-                        self.mark_builtin_checked(b":");
-                        Some(FuncCond::Const(true))
-                    }
-                    b"true" => {
-                        self.mark_builtin_checked(b"true");
-                        Some(FuncCond::Const(true))
-                    }
-                    b"false" => {
-                        self.mark_builtin_checked(b"false");
-                        Some(FuncCond::Const(false))
-                    }
-                    _ => None,
-                }
-            }
+            Stmt::Simple(cmd) if cmd.is_bare() => self.analyze_simple_cond(&cmd.form(self.unit)),
             _ => None,
         }
     }
@@ -591,7 +572,7 @@ impl FuncAnalyzer<'_> {
                 let Some((word, _)) = self.unit.word(*wid) else {
                     return false;
                 };
-                let Some(lit) = extract_pure_literal(&word.parts) else {
+                let Some(lit) = literal_text(&word.parts) else {
                     return false;
                 };
                 let Some(parsed) = parse_decimal_i64(lit.as_bytes()) else {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{SmallBytes, Span, Symbol};
-use osh_hir::{ArithId, HirUnit, TrimSide};
+use osh_hir::{ArithId, HirUnit, TrimSide, WordId};
 use osh_mir::{CmpOp, CompiledPattern, LocalSlot};
 use smallvec::SmallVec;
 
@@ -81,6 +81,11 @@ pub(super) enum OsrIntExpr {
     Var(usize),
     Arith(ArithId),
     BytesLen(Box<OsrBytesExpr>),
+    /// `${a[i]}` operand of `-lt` and similar; deoptimizes unless the element is an integer.
+    Element {
+        word: WordId,
+        empty_is_zero: bool,
+    },
 }
 
 /// Byte-string expression lowered inside an OSR loop.
@@ -107,6 +112,8 @@ pub(super) enum OsrBytesExpr {
     IntToStr(Box<OsrIntExpr>),
     /// Left-to-right concatenation of 2..=8 word parts in an assignment context.
     Concat(Vec<OsrBytesExpr>),
+    /// Unquoted expansion that deoptimizes unless it yields exactly one unchanged field.
+    OneField(Box<OsrBytesExpr>),
 }
 
 /// Boolean condition eligible for `while`, `until`, `if`/`elif`, or standalone `[[ ... ]]`.
@@ -226,7 +233,6 @@ pub(super) struct OsrLoopPlan {
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
     pub(super) has_arg_guard: bool,
-    pub(super) uses_flow_builtins: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,

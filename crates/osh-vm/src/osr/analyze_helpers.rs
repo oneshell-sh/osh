@@ -3,14 +3,15 @@
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{
     ArithBinOp, ArithExpr, ArithId, AssignRhs, AssignTarget, CharClassItem, CondExpr, CondId,
-    GlobPart, HirUnit, LoopStmt, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript,
-    WordId, WordPart,
+    GlobPart, HirUnit, LoopStmt, ParamExpand, ParamOp, ParamTarget, SimpleForm, Stmt, StmtId,
+    Subscript, WordId, WordPart, is_glob_meta_byte,
 };
 use osh_mir::CompiledPattern;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::osr::expanded_text::element_index;
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr, OsrLoopKind, OsrStmt};
+use crate::osr::simple_cmd::prescan_test;
 
 pub(super) fn flatten_seq(stmt: OsrStmt, out: &mut Vec<OsrStmt>) {
     match stmt {
@@ -24,13 +25,8 @@ pub(super) fn is_flow_count_one(unit: &HirUnit, opt: Option<WordId>) -> bool {
     let Some(wid) = opt else {
         return true;
     };
-    let Some((word, _)) = unit.word(wid) else {
-        return false;
-    };
-    let Some(lit) = extract_pure_literal(&word.parts) else {
-        return false;
-    };
-    parse_decimal_i64(lit.as_bytes()) == Some(1)
+    unit.word_literal(wid)
+        .is_some_and(|text| parse_decimal_i64(text.as_bytes()) == Some(1))
 }
 
 pub(super) fn unwrap_single_part(parts: &[WordPart]) -> Option<&WordPart> {
@@ -57,40 +53,6 @@ pub(super) fn is_plain_named_param(p: &ParamExpand) -> bool {
         && p.subscript.is_none()
         && matches!(p.op, ParamOp::None)
         && has_no_param_mods(p)
-}
-
-pub(super) fn extract_pure_literal(parts: &[WordPart]) -> Option<SmallBytes> {
-    if parts.is_empty() {
-        return Some(SmallBytes::empty());
-    }
-    if parts.len() == 1 {
-        match &parts[0] {
-            WordPart::Literal { bytes, .. } => return Some(bytes.clone()),
-            WordPart::DoubleQuoted(inner) if inner.is_empty() => return Some(SmallBytes::empty()),
-            WordPart::DoubleQuoted(inner) if inner.len() == 1 => {
-                if let WordPart::Literal { bytes, .. } = &inner[0] {
-                    return Some(bytes.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut buf = Vec::new();
-    for part in parts {
-        match part {
-            WordPart::Literal { bytes, .. } => buf.extend_from_slice(bytes.as_bytes()),
-            WordPart::DoubleQuoted(inner) => {
-                for sub in inner {
-                    let WordPart::Literal { bytes, .. } = sub else {
-                        return None;
-                    };
-                    buf.extend_from_slice(bytes.as_bytes());
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(SmallBytes::from(buf))
 }
 
 pub(super) fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
@@ -159,13 +121,6 @@ pub(super) fn extract_constant_pattern(unit: &HirUnit, word_id: WordId) -> Optio
         }
     }
     Some(CompiledPattern::Glob(SmallBytes::from(raw)))
-}
-
-pub(super) const fn is_glob_meta_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b'*' | b'?' | b'[' | b']' | b'\\' | b'(' | b')' | b'|' | b'^' | b'~' | b'#' | b'<' | b'>'
-    )
 }
 
 fn escape_glob_meta(bytes: &[u8], out: &mut Vec<u8>) {
@@ -283,6 +238,9 @@ pub(super) fn prescan_var_hints(
                     }
                 }
             }
+            if let SimpleForm::Test { expr, .. } = cmd.form(unit) {
+                prescan_test(unit, &expr, forced_int, forced_bytes);
+            }
             for &wid in &cmd.args {
                 if let Some((w, _)) = unit.word(wid)
                     && let Some(WordPart::Arith(aid)) = unwrap_single_part(&w.parts)
@@ -397,7 +355,7 @@ fn prescan_cond(
     }
 }
 
-fn prescan_word_as_int(
+pub(super) fn prescan_word_as_int(
     unit: &HirUnit,
     wid: WordId,
     forced_int: &mut FxHashSet<Symbol>,
@@ -422,12 +380,21 @@ fn prescan_word_as_int(
                     }
                 }
             }
+            WordPart::Param(p) => {
+                if let Some(index) = element_index(p) {
+                    prescan_arith(unit, index, forced_int, forced_bytes);
+                }
+            }
             _ => {}
         }
     }
 }
 
-fn prescan_word_as_bytes(unit: &HirUnit, wid: WordId, forced_bytes: &mut FxHashSet<Symbol>) {
+pub(super) fn prescan_word_as_bytes(
+    unit: &HirUnit,
+    wid: WordId,
+    forced_bytes: &mut FxHashSet<Symbol>,
+) {
     let Some((w, _)) = unit.word(wid) else {
         return;
     };
@@ -554,7 +521,7 @@ fn def_int_expr(
     match expr {
         OsrIntExpr::Arith(aid) => def_arith(unit, *aid, int_index, dst_ints),
         OsrIntExpr::BytesLen(b) => def_bytes_expr(unit, b, int_index, dst_ints),
-        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => {}
+        OsrIntExpr::Const(_) | OsrIntExpr::Var(_) | OsrIntExpr::Element { .. } => {}
     }
 }
 
@@ -566,7 +533,9 @@ fn def_bytes_expr(
 ) {
     match expr {
         OsrBytesExpr::ArrayGet { index, .. } => def_int_expr(unit, index, int_index, dst_ints),
-        OsrBytesExpr::AssocGet { key, .. } => def_bytes_expr(unit, key, int_index, dst_ints),
+        OsrBytesExpr::AssocGet { key, .. } | OsrBytesExpr::OneField(key) => {
+            def_bytes_expr(unit, key, int_index, dst_ints)
+        }
         OsrBytesExpr::IntToStr(e) => def_int_expr(unit, e, int_index, dst_ints),
         OsrBytesExpr::Concat(parts) => {
             for p in parts {

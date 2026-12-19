@@ -388,13 +388,7 @@ pub(crate) fn stmt_might_expand_prompt(unit: &HirUnit, stmt_id: StmtId) -> bool 
         return false;
     };
     let words: &[osh_hir::WordId] = &sc.args;
-    if let Some(&first) = words.first()
-        && let Some((w, _)) = unit.word(first)
-        && matches!(
-            w.parts.as_slice(),
-            [WordPart::Literal { bytes, .. }] if bytes.as_bytes() == b"print"
-        )
-    {
+    if words.first().is_some_and(|&w| unit.arg_is(w, b"print")) {
         return true;
     }
     words.iter().any(|&wid| {

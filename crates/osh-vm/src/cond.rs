@@ -1,18 +1,20 @@
 //! Full `[[ ... ]]` conditional expression evaluator.
 
+mod file_test;
 mod helpers;
 
+pub use file_test::{eval_file_binary, eval_file_unary};
 use helpers::{check_var_nameref, check_var_set, example_infix_ex_enabled, pcre_cond_enabled};
-use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
+use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
-    RedirKind, Stmt, StmtId, WordId,
+    RedirKind, Stmt, StmtId, TestBinaryOp, WordId,
 };
 use osh_pattern::{PatternEnv, PatternOpts};
 use osh_state::ShellState;
-use osh_sys::{FileMeta, OsWorld};
+use osh_sys::OsWorld;
 
-use crate::arith::{coerce_scalar_to_arith, pure_builtin_head, static_literal_bytes};
+use crate::arith::{coerce_scalar_to_arith, pure_builtin_head};
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
@@ -224,9 +226,10 @@ pub(crate) fn is_inproc_pure_subshell(
             if !sc.args.iter().all(|&w| pure_w(w)) {
                 return false;
             }
-            let Some((cmd, idx, _)) = pure_builtin_head(unit, &sc.args, state) else {
+            let Some(head) = pure_builtin_head(unit, &sc.args, state) else {
                 return false;
             };
+            let cmd = head.name.as_bytes();
             matches!(
                 cmd,
                 b":" | b"true"
@@ -246,11 +249,10 @@ pub(crate) fn is_inproc_pure_subshell(
                     | b"shift"
             ) || (cmd == b"let" && state.math_funcs.is_empty())
                 || (cmd == b"command"
-                    && sc
+                    && head
                         .args
-                        .get(idx + 1)
-                        .and_then(|&w| static_literal_bytes(unit, w))
-                        .is_some_and(|f| matches!(f, b"-v" | b"-V")))
+                        .first()
+                        .is_some_and(|&w| unit.arg_is(w, b"-v") || unit.arg_is(w, b"-V")))
         }
         Stmt::ArithCmd { expr, redirs } => {
             redirs.is_empty()
@@ -352,43 +354,21 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         };
     }
+    if let [b'-', letter] = *op
+        && let Some(matched) = eval_file_unary(letter, raw, ctx.state, ctx.world)
+    {
+        return Ok(if matched {
+            CondOutcome::True
+        } else {
+            CondOutcome::False
+        });
+    }
     let matched = match op {
         b"-z" => raw.is_empty(),
         b"-n" => !raw.is_empty(),
         b"-v" => check_var_set(ctx, raw),
         b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
             check_var_nameref(ctx, raw)
-        }
-        b"-e" | b"-a" => stat_path(ctx.world, raw, true).is_some(),
-        b"-f" => stat_path(ctx.world, raw, true).is_some_and(|m| m.is_file),
-        b"-d" => stat_path(ctx.world, raw, true).is_some_and(|m| m.is_dir),
-        b"-L" | b"-h" => stat_path(ctx.world, raw, false).is_some_and(|m| m.is_symlink),
-        b"-s" => stat_path(ctx.world, raw, true).is_some_and(|m| m.size > 0),
-        b"-r" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o444) != 0),
-        b"-w" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o222) != 0),
-        b"-x" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o111) != 0),
-        b"-u" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o4000) != 0),
-        b"-g" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o2000) != 0),
-        b"-k" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o1000) != 0),
-        b"-b" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o060_000),
-        b"-c" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o020_000),
-        b"-p" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o010_000),
-        b"-S" => stat_path(ctx.world, raw, true).is_some_and(|m| (m.mode & 0o170_000) == 0o140_000),
-        b"-O" => stat_path(ctx.world, raw, true).is_some_and(|m| m.uid == ctx.world.euid()),
-        b"-G" => stat_path(ctx.world, raw, true).is_some_and(|m| m.gid == ctx.world.egid()),
-        b"-N" => stat_path(ctx.world, raw, true).is_some_and(|m| m.mtime_sec >= m.atime_sec),
-        b"-t" => {
-            let Ok(fd_num) = std::str::from_utf8(raw)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .ok_or(())
-            else {
-                return Ok(CondOutcome::False);
-            };
-            let Ok(fd) = Fd::new(fd_num) else {
-                return Ok(CondOutcome::False);
-            };
-            crate::vm::fd_ops::check_user_fd(ctx.state, fd) && ctx.world.isatty(fd)
         }
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {
@@ -563,34 +543,16 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             };
             Ok(to_outcome(cmp))
         }
-        b"-ef" => {
+        b"-ef" | b"-nt" | b"-ot" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
-            let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
-            let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(to_outcome(match (m1, m2) {
-                (Some(a), Some(b)) => a.dev == b.dev && a.ino == b.ino,
-                _ => false,
-            }))
-        }
-        b"-nt" => {
-            let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
-            let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
-            let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(to_outcome(match (m1, m2) {
-                (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) > (b.mtime_sec, b.mtime_nsec),
-                (Some(_), None) => ctx.state.policy.dialect != osh_core::DialectId::Zsh,
-                _ => false,
-            }))
-        }
-        b"-ot" => {
-            let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
-            let m1 = stat_path(ctx.world, lhs.as_bytes(), true);
-            let m2 = stat_path(ctx.world, rhs.as_bytes(), true);
-            Ok(to_outcome(match (m1, m2) {
-                (Some(a), Some(b)) => (a.mtime_sec, a.mtime_nsec) < (b.mtime_sec, b.mtime_nsec),
-                (None, Some(_)) => ctx.state.policy.dialect != osh_core::DialectId::Zsh,
-                _ => false,
-            }))
+            let op = match op {
+                b"-ef" => TestBinaryOp::SameFile,
+                b"-nt" => TestBinaryOp::Newer,
+                _ => TestBinaryOp::Older,
+            };
+            let dialect = ctx.state.policy.dialect;
+            let matched = eval_file_binary(op, lhs.as_bytes(), rhs.as_bytes(), dialect, ctx.world);
+            Ok(to_outcome(matched == Some(true)))
         }
         b"-ex" => {
             if !example_infix_ex_enabled(ctx)? {
@@ -708,13 +670,4 @@ fn has_misplaced_count_flag(pat: &[u8]) -> bool {
         }
     }
     false
-}
-
-fn stat_path<W: OsWorld>(world: &W, raw: &[u8], follow: bool) -> Option<FileMeta> {
-    let nfb = NulFreeBytes::new(raw).ok()?;
-    if follow {
-        world.stat(&nfb).ok()
-    } else {
-        world.lstat(&nfb).ok()
-    }
 }

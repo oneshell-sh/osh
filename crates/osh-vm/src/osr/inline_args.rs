@@ -5,12 +5,12 @@
 //! decimal field (given a default `IFS`); byte strings are checked natively before each call.
 
 use osh_core::SmallBytes;
-use osh_hir::{ParamTarget, WordId, WordPart};
+use osh_hir::{ParamTarget, WordId, WordPart, literal_text};
 use osh_mir::{CmpOp, CompiledPattern, MirVal};
 use osh_state::ShellState;
 
 use crate::osr::analyze::Analyzer;
-use crate::osr::analyze_helpers::{extract_pure_literal, is_plain_named_param, unwrap_single_part};
+use crate::osr::analyze_helpers::{is_plain_named_param, unwrap_single_part};
 use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin, FuncPlan};
 use crate::osr::inline_call::{bytes_expr_may_have_effect, int_expr_may_have_effect};
 use crate::osr::int_text::parse_canonical_decimal;
@@ -88,30 +88,26 @@ fn analyze_call_arg(
     {
         return None;
     }
-    let unquoted = param.any_positional
-        && matches!(
-            parts.as_slice(),
-            [WordPart::Param(_)] | [WordPart::Arith(_)]
-        );
+    let unquoted = param.any_positional && is_unquoted_expansion(parts);
     if unquoted {
         analyzer.unquoted_args = Some(args_split(analyzer.state));
     }
 
     match (param.int, param.bytes) {
         (true, true) => {
-            let int = analyze_int_arg(analyzer, wid, param.int_text || unquoted)?;
-            let (bytes, _) = analyze_bytes_arg(analyzer, wid, false)?;
+            let int = analyzer.analyze_int_arg(wid, param.int_text || unquoted)?;
+            let (bytes, _) = analyzer.analyze_bytes_arg(wid, false)?;
             if int_expr_may_have_effect(unit, &int) || bytes_expr_may_have_effect(unit, &bytes) {
                 return None;
             }
             Some(OsrInlineArg::Both { bytes, int })
         }
         (true, false) => Some(OsrInlineArg::Int {
-            expr: analyze_int_arg(analyzer, wid, param.int_text || unquoted)?,
+            expr: analyzer.analyze_int_arg(wid, param.int_text || unquoted)?,
             bind: true,
         }),
         (false, true) => {
-            let (expr, guard) = analyze_bytes_arg(analyzer, wid, unquoted)?;
+            let (expr, guard) = analyzer.analyze_bytes_arg(wid, unquoted)?;
             Some(OsrInlineArg::Bytes {
                 expr,
                 bind: true,
@@ -119,7 +115,7 @@ fn analyze_call_arg(
             })
         }
         (false, false) => {
-            let (expr, guard) = analyze_bytes_arg(analyzer, wid, unquoted)?;
+            let (expr, guard) = analyzer.analyze_bytes_arg(wid, unquoted)?;
             Some(if guard || bytes_expr_may_have_effect(unit, &expr) {
                 OsrInlineArg::Bytes {
                     expr,
@@ -133,56 +129,63 @@ fn analyze_call_arg(
     }
 }
 
-/// `exact` requires the argument text to be the canonical decimal form of the integer.
-fn analyze_int_arg(analyzer: &mut Analyzer<'_>, wid: WordId, exact: bool) -> Option<OsrIntExpr> {
-    if exact {
-        let parts = &analyzer.unit.word(wid)?.0.parts;
-        if let Some(lit) = extract_pure_literal(parts) {
-            return parse_canonical_decimal(lit.as_bytes()).map(OsrIntExpr::Const);
+impl Analyzer<'_> {
+    /// `exact` requires the argument text to be the canonical decimal form of the integer.
+    pub(super) fn analyze_int_arg(&mut self, wid: WordId, exact: bool) -> Option<OsrIntExpr> {
+        if exact {
+            let parts = &self.unit.word(wid)?.0.parts;
+            if let Some(lit) = literal_text(parts) {
+                return parse_canonical_decimal(lit.as_bytes()).map(OsrIntExpr::Const);
+            }
+            if let Some(WordPart::Param(p)) = unwrap_single_part(parts)
+                && is_plain_named_param(p)
+                && let ParamTarget::Named(sym) = p.target
+            {
+                return self.read_int_text(sym).map(OsrIntExpr::Var);
+            }
         }
-        if let Some(WordPart::Param(p)) = unwrap_single_part(parts)
-            && is_plain_named_param(p)
-            && let ParamTarget::Named(sym) = p.target
-        {
-            return analyzer.read_int_text(sym).map(OsrIntExpr::Var);
-        }
+        self.analyze_int_word(wid)
     }
-    analyzer.analyze_int_word(wid)
+
+    /// Returns the argument text and whether it needs a native expansion guard.
+    pub(super) fn analyze_bytes_arg(
+        &mut self,
+        wid: WordId,
+        unquoted: bool,
+    ) -> Option<(OsrBytesExpr, bool)> {
+        let parts = &self.unit.word(wid)?.0.parts;
+        let int = match unwrap_single_part(parts) {
+            Some(WordPart::Arith(_)) => Some(self.analyze_int_word(wid)?),
+            Some(WordPart::Param(p)) if is_plain_named_param(p) => match p.target {
+                ParamTarget::Named(sym) if self.is_int_sym(sym) => {
+                    Some(OsrIntExpr::Var(self.read_int_text(sym)?))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(expr) = int {
+            return Some((OsrBytesExpr::IntToStr(Box::new(expr)), false));
+        }
+        let expr = self.analyze_bytes_word(wid)?;
+        if unquoted {
+            // A failed guard replays the iteration in Tier-1, so nothing may be committed before it.
+            if self.has_assoc_set {
+                return None;
+            }
+            self.has_arg_guard = true;
+        }
+        Some((expr, unquoted))
+    }
 }
 
-/// Returns the argument text and whether it needs a native expansion guard.
-fn analyze_bytes_arg(
-    analyzer: &mut Analyzer<'_>,
-    wid: WordId,
-    unquoted: bool,
-) -> Option<(OsrBytesExpr, bool)> {
-    let parts = &analyzer.unit.word(wid)?.0.parts;
-    let int = match unwrap_single_part(parts) {
-        Some(WordPart::Arith(_)) => Some(analyzer.analyze_int_word(wid)?),
-        Some(WordPart::Param(p)) if is_plain_named_param(p) => match p.target {
-            ParamTarget::Named(sym) if analyzer.is_int_sym(sym) => {
-                Some(OsrIntExpr::Var(analyzer.read_int_text(sym)?))
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(expr) = int {
-        return Some((OsrBytesExpr::IntToStr(Box::new(expr)), false));
-    }
-    let expr = analyzer.analyze_bytes_word(wid)?;
-    if unquoted {
-        // A failed guard replays the iteration in Tier-1, so nothing may be committed before it.
-        if analyzer.has_assoc_set {
-            return None;
-        }
-        analyzer.has_arg_guard = true;
-    }
-    Some((expr, unquoted))
+/// Returns `true` for a word that is a single unquoted `$x` or `$((e))`.
+pub(super) fn is_unquoted_expansion(parts: &[WordPart]) -> bool {
+    matches!(parts, [WordPart::Param(_)] | [WordPart::Arith(_)])
 }
 
 /// Returns `true` when unquoted expansions undergo field splitting or globbing.
-fn args_split(state: &ShellState) -> bool {
+pub(super) fn args_split(state: &ShellState) -> bool {
     state.policy.word_split_default || state.policy.glob_on_expansion
 }
 

@@ -60,7 +60,7 @@ pub use bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, LoopMeta, Op, UnwindEntry, UnwindKind, compile_hir,
     compile_hir_with_id,
 };
-pub use cond::eval_cond;
+pub use cond::{eval_cond, eval_file_binary, eval_file_unary};
 pub use error::{ControlFlow, VmError};
 pub use expand::{
     Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,

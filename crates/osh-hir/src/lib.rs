@@ -37,7 +37,9 @@ pub mod codec;
 pub mod ids;
 pub mod lazy;
 pub mod print;
+pub mod simple;
 pub mod stmt;
+pub mod test_expr;
 pub mod verify;
 pub mod word;
 pub mod zsh_text;
@@ -50,11 +52,13 @@ pub use codec::{
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use lazy::{LazyHirArchive, encode_hir_unit_aligned};
 pub use print::format_hir;
+pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, literal_text};
 pub use stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,
     CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit, ListOp,
     LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
 };
+pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 pub use verify::{HirVerifyError, verify_hir};
 pub use word::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, BraceExpr, CaseMode, CharClassItem,

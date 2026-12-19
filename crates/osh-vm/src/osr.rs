@@ -18,8 +18,10 @@ mod inline_args;
 mod inline_call;
 mod int_text;
 mod lower;
+mod lower_expr;
 mod lower_stmt;
 mod plan;
+mod simple_cmd;
 mod state_bridge;
 
 pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};

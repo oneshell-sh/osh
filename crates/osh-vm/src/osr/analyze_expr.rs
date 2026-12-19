@@ -3,16 +3,16 @@
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, BlockScopeKind, CondExpr, CondId,
-    ListOp, ParamExpand, ParamOp, ParamTarget, SimpleCmd, Stmt, StmtId, Subscript, WordId,
-    WordPart,
+    ListOp, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId, WordPart,
+    is_glob_meta_byte, literal_text,
 };
 use osh_mir::{CmpOp, CompiledPattern};
 use osh_state::Value;
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
-    extract_constant_pattern, extract_pure_literal, has_no_param_mods, is_glob_meta_byte,
-    is_plain_named_param, parse_decimal_i64, unwrap_single_part, word_has_subscript_flags,
+    extract_constant_pattern, has_no_param_mods, is_plain_named_param, parse_decimal_i64,
+    unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::expanded_text::element_index;
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr};
@@ -146,7 +146,7 @@ impl Analyzer<'_> {
 
     pub(super) fn analyze_int_word(&mut self, wid: WordId) -> Option<OsrIntExpr> {
         let word = &self.unit.word(wid)?.0;
-        if let Some(lit) = extract_pure_literal(&word.parts) {
+        if let Some(lit) = literal_text(&word.parts) {
             return Some(OsrIntExpr::Const(parse_decimal_i64(lit.as_bytes())?));
         }
         match unwrap_single_part(&word.parts)? {
@@ -183,7 +183,7 @@ impl Analyzer<'_> {
         if word.parts.is_empty() {
             return Some(OsrBytesExpr::Literal(SmallBytes::empty()));
         }
-        if let Some(lit) = extract_pure_literal(&word.parts) {
+        if let Some(lit) = literal_text(&word.parts) {
             return Some(OsrBytesExpr::Literal(lit));
         }
         match unwrap_single_part(&word.parts)? {
@@ -351,28 +351,6 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Analyzes a bare `:`, `true`, or `false` as a constant condition.
-    pub(super) fn analyze_const_command(&mut self, cmd: &SimpleCmd) -> Option<OsrCond> {
-        if cmd.args.len() != 1 || !cmd.assigns.is_empty() || !cmd.redirs.is_empty() {
-            return None;
-        }
-        let name = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
-        let (builtin, op): (&'static [u8], _) = match name.as_bytes() {
-            b":" => (b":", CmpOp::Eq),
-            b"true" => (b"true", CmpOp::Eq),
-            b"false" => (b"false", CmpOp::Ne),
-            _ => return None,
-        };
-        if !self.checked_builtins.contains(&builtin) {
-            self.checked_builtins.push(builtin);
-        }
-        Some(OsrCond::IntCmp {
-            op,
-            lhs: OsrIntExpr::Const(0),
-            rhs: OsrIntExpr::Const(0),
-        })
-    }
-
     pub(super) fn analyze_cond_stmt(&mut self, stmt_id: StmtId) -> Option<OsrCond> {
         let stmt = &self.unit.stmt(stmt_id)?.0;
         match stmt {
@@ -381,7 +359,7 @@ impl Analyzer<'_> {
                 Some(OsrCond::Arith(*expr))
             }
             Stmt::CondCmd { expr, redirs } if redirs.is_empty() => self.analyze_cond_expr(*expr),
-            Stmt::Simple(cmd) => self.analyze_const_command(cmd),
+            Stmt::Simple(cmd) if cmd.is_bare() => self.analyze_simple_cond(&cmd.form(self.unit)),
             Stmt::Block {
                 body,
                 scope: BlockScopeKind::Shared,
@@ -516,7 +494,7 @@ impl Analyzer<'_> {
                 let Some((word, _)) = self.unit.word(*wid) else {
                     return false;
                 };
-                let Some(lit) = extract_pure_literal(&word.parts) else {
+                let Some(lit) = literal_text(&word.parts) else {
                     return false;
                 };
                 let Some(parsed) = parse_decimal_i64(lit.as_bytes()) else {

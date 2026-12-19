@@ -24,6 +24,7 @@ use crate::error::VmError;
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, FuncSlotLayout, build_func_mir};
 use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin};
+use crate::osr::inline_args::unquoted_args_allow_osr;
 use crate::osr::int_text::{int_text_is_exact, parse_canonical_decimal};
 use crate::osr::state_bridge::{funcnest_allows_call, locate_plain_slot};
 use crate::osr::{FUNC_CACHE_LOOP_ID, OsrCacheEntry};
@@ -377,6 +378,9 @@ fn state_allows_func_jit(state: &ShellState, layout: &FuncSlotLayout, argc: usiz
         return false;
     }
     if (layout.has_assoc_set || layout.has_local_decl) && state.scopes.allexport {
+        return false;
+    }
+    if !unquoted_args_allow_osr(layout.unquoted_args, state) {
         return false;
     }
     for &name in &layout.checked_builtins {

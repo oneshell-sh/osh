@@ -5,9 +5,7 @@ pub(crate) mod parse;
 mod str_eval;
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{
-    ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordId, WordPart,
-};
+use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordId};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
@@ -296,34 +294,22 @@ fn arith_is_pure_rec(unit: &HirUnit, id: ArithId, depth: u8) -> bool {
     }
 }
 
-pub(crate) fn static_literal_bytes(unit: &HirUnit, wid: WordId) -> Option<&[u8]> {
-    match unit.word(wid)?.0.parts.as_slice() {
-        [WordPart::Literal { bytes, .. }] => Some(bytes.as_bytes()),
-        _ => None,
-    }
-}
-
+/// Returns the builtin a command runs when its name is fixed and no function shadows it.
 pub(crate) fn pure_builtin_head<'a>(
-    unit: &'a HirUnit,
-    args: &[WordId],
+    unit: &HirUnit,
+    args: &'a [WordId],
     state: &ShellState,
-) -> Option<(&'a [u8], usize, bool)> {
-    let first = static_literal_bytes(unit, *args.first()?)?;
-    let (cmd, idx, forced) = if first == b"builtin" {
-        (static_literal_bytes(unit, *args.get(1)?)?, 1usize, true)
-    } else {
-        (first, 0usize, false)
-    };
-    if !forced
-        && (state.disabled_builtins.contains(cmd)
+) -> Option<osh_hir::CommandHead<'a>> {
+    let head = unit.command_head(args)?;
+    let name = head.name.as_bytes();
+    let shadowed = || {
+        state.disabled_builtins.contains(name)
             || state
                 .interner
-                .lookup(cmd)
-                .is_some_and(|s| state.functions.contains(s) || state.autoloads.contains(s)))
-    {
-        return None;
-    }
-    Some((cmd, idx, forced))
+                .lookup(name)
+                .is_some_and(|s| state.functions.contains(s) || state.autoloads.contains(s))
+    };
+    (head.forced_builtin || !shadowed()).then_some(head)
 }
 
 fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(

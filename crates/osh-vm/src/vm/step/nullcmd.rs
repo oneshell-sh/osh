@@ -4,7 +4,7 @@ use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt};
 use osh_sys::OsWorld;
 
-use crate::arith::{pure_builtin_head, static_literal_bytes};
+use crate::arith::pure_builtin_head;
 use crate::error::VmError;
 use crate::expand::expand_word_fields;
 use crate::redir::{apply_redirs, write_all_fd};
@@ -278,15 +278,16 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         return Ok(None);
     }
-    let Some((cmd, arg_start, forced)) = pure_builtin_head(unit, &sc.args, ctx.state) else {
+    let Some(head) = pure_builtin_head(unit, &sc.args, ctx.state) else {
         return Ok(None);
     };
+    let cmd = head.name.as_bytes();
+    let forced = head.forced_builtin;
     let is_cmd_v = cmd == b"command"
-        && sc
+        && head
             .args
-            .get(arg_start + 1)
-            .and_then(|&w| static_literal_bytes(unit, w))
-            .is_some_and(|f| matches!(f, b"-v" | b"-V"));
+            .first()
+            .is_some_and(|&w| unit.arg_is(w, b"-v") || unit.arg_is(w, b"-V"));
     if !(is_cmd_v
         || matches!(
             cmd,
@@ -299,8 +300,8 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
     let res = special::with_subshell_vm_guard(ctx, true, |c| {
-        let mut args = Vec::with_capacity(sc.args.len().saturating_sub(arg_start + 1));
-        for &w in &sc.args[arg_start + 1..] {
+        let mut args = Vec::with_capacity(head.args.len());
+        for &w in head.args {
             args.extend(expand_word_fields(c, unit, w)?);
         }
         match cmd {

@@ -181,11 +181,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     // 1. Expand argv words left-to-right (precommand modifiers, `GLOB_ASSIGN`, `CSH_NULL_GLOB`).
     let dialect = ctx.state.policy.dialect;
     let dash_active = crate::vm::assign::special::is_unshadowed_dash_precommand(ctx.state);
-    let mut login_dash = dash_active
-        && cmd
-            .args
-            .first()
-            .is_some_and(|&w| crate::arith::static_literal_bytes(unit, w) == Some(b"-"));
+    let mut login_dash = dash_active && cmd.args.first().is_some_and(|&w| unit.arg_is(w, b"-"));
     let expand_slice = if login_dash {
         &cmd.args[1..]
     } else {

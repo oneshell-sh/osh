@@ -17,7 +17,6 @@ use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
 use smallvec::SmallVec;
 
-use crate::arith::static_literal_bytes;
 use crate::bytecode::codec::{BytecodeCodecError, CachedChunk, CachedChunkRef, align16};
 use crate::bytecode::{BytecodeChunk, Op, UnwindKind, compile_hir};
 use crate::error::VmError;
@@ -169,11 +168,11 @@ pub(super) fn try_encode_lazy_func_group(
         }
         let mut lit_names = Vec::with_capacity(names.len());
         for &word_id in names {
-            let lit = static_literal_bytes(&chunk.unit, word_id)?;
-            if lit.starts_with(b"TRAP") {
+            let lit = chunk.unit.word_literal(word_id)?;
+            if lit.as_bytes().starts_with(b"TRAP") {
                 return None;
             }
-            lit_names.push(lit.to_vec());
+            lit_names.push(lit.as_bytes().to_vec());
         }
         let func_line_base = chunk.unit.file_line_at_offset(span.start);
         let source_line = chunk.pc_lines.get(pc).copied().unwrap_or(u32::MAX);

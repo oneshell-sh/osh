@@ -2,8 +2,8 @@
 
 use osh_core::Symbol;
 use osh_hir::{
-    AssignRhs, AssignScope, AssignTarget, BlockScopeKind, FlowControl, HirUnit, ListOp, LoopStmt,
-    ParamOp, ParamTarget, Stmt, StmtId, WordId, WordPart,
+    AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, FlowControl, HirUnit, ListOp,
+    LoopStmt, ParamOp, ParamTarget, SimpleForm, Stmt, StmtId, WordId, WordPart, literal_text,
 };
 use osh_mir::LocalSlot;
 use osh_state::{ShellState, Value};
@@ -11,8 +11,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::{
-    compute_definitely_written, extract_pure_literal, flatten_seq, has_no_param_mods,
-    is_flow_count_one, is_plain_named_param, prescan_var_hints, unwrap_single_part,
+    compute_definitely_written, flatten_seq, has_no_param_mods, is_flow_count_one,
+    is_plain_named_param, prescan_var_hints, unwrap_single_part,
 };
 use crate::osr::inline_call::try_analyze_inline_call;
 use crate::osr::int_text::parse_canonical_decimal;
@@ -43,7 +43,6 @@ pub(super) struct Analyzer<'a> {
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
-    pub(super) uses_flow_builtins: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
@@ -79,12 +78,17 @@ impl<'a> Analyzer<'a> {
             has_assoc_get: false,
             has_assoc_set: false,
             has_fallible_arith: false,
-            uses_flow_builtins: false,
             has_local_decl: false,
             checked_builtins: SmallVec::new(),
             inlined_funcs: Vec::new(),
             has_arg_guard: false,
             unquoted_args: None,
+        }
+    }
+
+    pub(super) fn mark_builtin_checked(&mut self, name: &'static [u8]) {
+        if !self.checked_builtins.contains(&name) {
+            self.checked_builtins.push(name);
         }
     }
 
@@ -365,54 +369,52 @@ impl<'a> Analyzer<'a> {
                 }
                 _ => None,
             },
-            Stmt::Simple(cmd)
-                if cmd.assigns.is_empty() && cmd.redirs.is_empty() && !cmd.args.is_empty() =>
-            {
-                let first = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
-                if matches!(cmd.args.len(), 1 | 2)
-                    && matches!(first.as_bytes(), b"break" | b"continue")
-                {
-                    if !is_flow_count_one(self.unit, cmd.args.get(1).copied()) {
-                        return None;
-                    }
-                    self.uses_flow_builtins = true;
-                    return Some(if first.as_bytes() == b"break" {
-                        OsrStmt::Break
-                    } else {
-                        OsrStmt::Continue
-                    });
+            Stmt::Simple(cmd) if cmd.redirs.is_empty() => match cmd.form(self.unit) {
+                SimpleForm::NoCommand => self.analyze_bare_assigns(&cmd.assigns),
+                _ if !cmd.assigns.is_empty() => None,
+                SimpleForm::Break(count) if is_flow_count_one(self.unit, count) => {
+                    self.mark_builtin_checked(b"break");
+                    Some(OsrStmt::Break)
                 }
-                if let Some(cond) = self.analyze_const_command(cmd) {
-                    return Some(OsrStmt::Cond(cond));
+                SimpleForm::Continue(count) if is_flow_count_one(self.unit, count) => {
+                    self.mark_builtin_checked(b"continue");
+                    Some(OsrStmt::Continue)
                 }
-                try_analyze_inline_call(self, cmd)
-            }
-            Stmt::Simple(cmd) if cmd.args.is_empty() && cmd.redirs.is_empty() => {
-                let mut seq = Vec::with_capacity(cmd.assigns.len());
-                for assign in &cmd.assigns {
-                    if assign.scope != AssignScope::Default || assign.append {
-                        return None;
-                    }
-                    let AssignRhs::Scalar(rhs_word) = assign.rhs else {
-                        return None;
-                    };
-                    match assign.target {
-                        AssignTarget::Var(dst_sym) => {
-                            seq.push(self.analyze_var_assign(dst_sym, rhs_word)?);
-                        }
-                        AssignTarget::Subscript { var, index } => {
-                            seq.push(self.analyze_subscript_assign(var, index, rhs_word)?);
-                        }
-                    }
+                form @ (SimpleForm::Const { .. } | SimpleForm::Test { .. }) => {
+                    Some(OsrStmt::Cond(self.analyze_simple_cond(&form)?))
                 }
-                Some(match seq.len() {
-                    0 => OsrStmt::Empty,
-                    1 => seq.pop().expect("len 1"),
-                    _ => OsrStmt::Seq(seq),
-                })
-            }
+                SimpleForm::Call { name, args } => {
+                    try_analyze_inline_call(self, name.as_bytes(), args)
+                }
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    fn analyze_bare_assigns(&mut self, assigns: &[Assignment]) -> Option<OsrStmt> {
+        let mut seq = Vec::with_capacity(assigns.len());
+        for assign in assigns {
+            if assign.scope != AssignScope::Default || assign.append {
+                return None;
+            }
+            let AssignRhs::Scalar(rhs_word) = assign.rhs else {
+                return None;
+            };
+            match assign.target {
+                AssignTarget::Var(dst_sym) => {
+                    seq.push(self.analyze_var_assign(dst_sym, rhs_word)?);
+                }
+                AssignTarget::Subscript { var, index } => {
+                    seq.push(self.analyze_subscript_assign(var, index, rhs_word)?);
+                }
+            }
+        }
+        Some(match seq.len() {
+            0 => OsrStmt::Empty,
+            1 => seq.pop().expect("len 1"),
+            _ => OsrStmt::Seq(seq),
+        })
     }
 
     fn analyze_var_assign(&mut self, dst_sym: Symbol, rhs_word: WordId) -> Option<OsrStmt> {
@@ -470,7 +472,7 @@ impl<'a> Analyzer<'a> {
         }
 
         if self.forced_int.contains(&dst_sym)
-            && let Some(lit) = extract_pure_literal(&word.parts)
+            && let Some(lit) = literal_text(&word.parts)
             && let Some(n) = parse_canonical_decimal(lit.as_bytes())
         {
             let dst = self.use_int_var(dst_sym, false, false, true)?;
@@ -602,7 +604,6 @@ pub(super) fn analyze_osr_loop(
         has_assoc_get: analyzer.has_assoc_get,
         has_assoc_set: analyzer.has_assoc_set,
         has_fallible_arith: analyzer.has_fallible_arith,
-        uses_flow_builtins: analyzer.uses_flow_builtins,
         has_local_decl: analyzer.has_local_decl,
         checked_builtins: analyzer.checked_builtins,
         inlined_funcs: analyzer.inlined_funcs,
