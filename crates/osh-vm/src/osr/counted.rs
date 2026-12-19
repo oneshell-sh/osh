@@ -82,17 +82,17 @@ fn match_arith_upper_bound(
     plan: &OsrLoopPlan,
     int_index: &FxHashMap<Symbol, usize>,
 ) -> Option<(usize, Symbol, CountedBound)> {
-    let ArithExpr::Binary { op, lhs, rhs } = unit.arith(cond_id)?.0 else {
+    let ArithExpr::Binary { op, lhs, rhs } = unit.native_arith(cond_id)?.0 else {
         return None;
     };
     if !matches!(op, ArithBinOp::Lt | ArithBinOp::Le) {
         return None;
     }
-    let ArithExpr::Var(iv_sym) = unit.arith(lhs)?.0 else {
+    let ArithExpr::Var(iv_sym) = unit.native_arith(lhs)?.0 else {
         return None;
     };
     let iv = *int_index.get(&iv_sym)?;
-    let bound = match unit.arith(rhs)?.0 {
+    let bound = match unit.native_arith(rhs)?.0 {
         ArithExpr::Int(b) => CountedBound::Const(if op == ArithBinOp::Le {
             b.checked_add(1)?
         } else {
@@ -111,10 +111,14 @@ fn match_arith_upper_bound(
 }
 
 fn is_unit_inc_of(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
-    let is_sym =
-        |a: ArithId| matches!(unit.arith(a).map(|(e, _)| e), Some(ArithExpr::Var(v)) if *v == sym);
-    let is_one = |a: ArithId| matches!(unit.arith(a).map(|(e, _)| e), Some(ArithExpr::Int(1)));
-    match unit.arith(id).map(|(e, _)| e) {
+    let is_sym = |a: ArithId| matches!(unit.native_arith(a).map(|(e, _)| e), Some(ArithExpr::Var(v)) if *v == sym);
+    let is_one = |a: ArithId| {
+        matches!(
+            unit.native_arith(a).map(|(e, _)| e),
+            Some(ArithExpr::Int(1))
+        )
+    };
+    match unit.native_arith(id).map(|(e, _)| e) {
         Some(ArithExpr::PreInc { var, index: None } | ArithExpr::PostInc { var, index: None }) => {
             *var == sym
         }
@@ -130,7 +134,7 @@ fn is_unit_inc_of(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
             index: None,
             value,
         }) if *target == sym => matches!(
-            unit.arith(*value).map(|(e, _)| e),
+            unit.native_arith(*value).map(|(e, _)| e),
             Some(ArithExpr::Binary { op: ArithBinOp::Add, lhs, rhs })
                 if (is_sym(*lhs) && is_one(*rhs)) || (is_sym(*rhs) && is_one(*lhs))
         ),
@@ -256,7 +260,7 @@ pub(super) fn bytes_expr_writes_sym(unit: &HirUnit, expr: &OsrBytesExpr, sym: Sy
 }
 
 fn arith_writes_sym(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
-    match unit.arith(id).map(|(e, _)| e) {
+    match unit.native_arith(id).map(|(e, _)| e) {
         Some(ArithExpr::Assign {
             target,
             index,

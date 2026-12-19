@@ -507,7 +507,7 @@ impl MirLowerCtx<'_> {
         cur_bytes: &[MirVal],
         cur_dirty: &mut [MirVal],
     ) -> Option<MirVal> {
-        if let ArithExpr::Binary { op, lhs, rhs } = self.unit.arith(id)?.0
+        if let ArithExpr::Binary { op, lhs, rhs } = self.unit.native_arith(id)?.0
             && let Some(cmp) = binop_to_cmp(op)
         {
             let l = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
@@ -526,7 +526,7 @@ impl MirLowerCtx<'_> {
         cur_bytes: &[MirVal],
         cur_dirty: &mut [MirVal],
     ) -> Option<MirVal> {
-        match self.unit.arith(id)?.0 {
+        match self.unit.native_arith(id)?.0 {
             ArithExpr::Int(n) => Some(self.b.const_int(n, self.span)),
             ArithExpr::Var(sym) => Some(cur_ints[*self.int_index.get(&sym)?]),
             ArithExpr::Word(wid) => {
@@ -546,6 +546,9 @@ impl MirLowerCtx<'_> {
                             .parse::<i64>()
                             .ok()?;
                         Some(self.b.const_int(n, self.span))
+                    }
+                    WordPart::Param(p) if p.subscript.is_some() => {
+                        self.lower_element_expansion(p, cur_ints, cur_bytes, cur_dirty)
                     }
                     WordPart::Param(p) => {
                         let osh_hir::ParamTarget::Named(sym) = p.target else {

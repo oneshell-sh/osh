@@ -41,7 +41,19 @@ pub(crate) fn parse_arith_expr(
     if needs_bash_word_expansion(trimmed) {
         let word = parse_arith_dynamic_word(trimmed, span, ctx)?;
         let wid = ctx.unit.alloc_word(word, span);
-        return Ok(ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span));
+        let dynamic = ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span);
+        if has_only_plain_expansions(trimmed)
+            && let Ok(fixed) = osh_parse_zsh::parse_c_arith_into(
+                ctx.interner,
+                ctx.view.options,
+                ctx.unit,
+                trimmed,
+                span,
+            )
+        {
+            ctx.unit.expanded_ariths.push((dynamic, fixed));
+        }
+        return Ok(dynamic);
     }
     let (sub_unit, root_id) =
         osh_parse_zsh::parse_arith_str(ctx.interner, ctx.view.options, trimmed)
@@ -54,6 +66,38 @@ pub(crate) fn parse_arith_expr(
         return Ok(ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span));
     }
     Ok(splice_pure_arith(&sub_unit, eff_root, span, ctx.unit))
+}
+
+/// Returns `true` when every `$` starts `$name`, `$1`, `${name}`, `${name[..]}`, or `${#name}`,
+/// which the Zsh parser reads the same way as Bash.
+fn has_only_plain_expansions(bytes: &[u8]) -> bool {
+    let is_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let mut rest = bytes;
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b != b'$' {
+            if !is_name(&b) && !b" \t\n()[]{}+-*/%<>=!&|,".contains(&b) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(inner) = tail.strip_prefix(b"{") {
+            rest = inner.strip_prefix(b"#").unwrap_or(inner);
+            if !rest.first().is_some_and(is_name) {
+                return false;
+            }
+        } else if let Some(first) = tail.first().filter(|b| is_name(b)) {
+            // `$12` is `${1}2`, and `$a[1]` subscripts only in Zsh.
+            let len = tail.iter().take_while(|b| is_name(b)).count();
+            if (first.is_ascii_digit() && len > 1) || tail.get(len) == Some(&b'[') {
+                return false;
+            }
+            rest = &tail[len..];
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn needs_bash_word_expansion(bytes: &[u8]) -> bool {

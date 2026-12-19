@@ -399,10 +399,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 arr_slot,
                 index,
                 one_based,
+                empty_is_zero,
             } => {
                 let a = self.c64(i64::from(arr_slot));
                 let base = self.c64(i64::from(one_based));
-                let args = [self.ctx_ptr, a, self.val(index), base];
+                let zero = self.c64(i64::from(empty_is_zero));
+                let args = [self.ctx_ptr, a, self.val(index), base, zero];
                 let res = self.call_helper_i64(H_ARR_GET_INT, RT_ARRAY_GET_INT_SYMBOL, &args)?;
                 let failed = self.builder.icmp_imm(IntCC::Eq, res, NOT_CANONICAL_INT);
                 self.emit_cold_guard(failed, 0, JitExitCode::DeoptRuntimeError);

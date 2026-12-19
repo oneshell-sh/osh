@@ -5,6 +5,7 @@ mod analyze_expr;
 mod analyze_helpers;
 mod array_access;
 mod counted;
+mod expanded_text;
 mod func_analyze;
 mod func_analyze_expr;
 mod func_analyze_stmt;

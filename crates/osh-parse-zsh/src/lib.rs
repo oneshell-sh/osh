@@ -133,3 +133,26 @@ pub fn parse_arith_str(
     let aid = arith::parse_arith_expr_mode(input, span, &mut wctx, false).map_err(|d| d.message)?;
     Ok((unit, aid))
 }
+
+/// Parses a math expression with `$` expansions into `unit`, with C operator precedence.
+///
+/// # Errors
+///
+/// Returns the syntax error message when `input` is not a static arithmetic expression.
+pub fn parse_c_arith_into(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    unit: &mut HirUnit,
+    input: &[u8],
+    span: Span,
+) -> Result<ArithId, String> {
+    let view = SyntaxView::with_options(opts);
+    let mut wctx = word::WordCtx {
+        source_id: span.source,
+        view: &view,
+        interner,
+        unit,
+    };
+    let id = arith::parse_arith_expr_mode(input, span, &mut wctx, true).map_err(|d| d.message)?;
+    Ok(wctx.unit.c_prec_arith_for(id).unwrap_or(id))
+}

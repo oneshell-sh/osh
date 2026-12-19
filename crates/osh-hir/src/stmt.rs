@@ -22,6 +22,10 @@ pub struct HirUnit {
     /// Arithmetic form of array assignment subscripts such as `a[i % 8 + 1]=x`, keyed by the
     /// subscript word. Only Tier-2 uses it; Tier-1 expands the word and evaluates its text.
     pub subscript_ariths: Vec<(WordId, ArithId)>,
+    /// Arithmetic form of Bash expressions with `$` expansions (`$(( $i + 1 ))`), keyed by their
+    /// [`ArithExpr::Dynamic`] node. Only Tier-2 uses it, after checking that expanding the text
+    /// first cannot change the parse; Tier-1 expands the text and evaluates the result.
+    pub expanded_ariths: Vec<(ArithId, ArithId)>,
     /// Byte offset in the original source where `source` begins.
     pub source_byte_base: u32,
     /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
@@ -50,6 +54,7 @@ impl HirUnit {
             for_extra_vars: Vec::new(),
             arith_c_prec: Vec::new(),
             subscript_ariths: Vec::new(),
+            expanded_ariths: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,
             func_line_base: None,
@@ -75,6 +80,23 @@ impl HirUnit {
         self.subscript_ariths
             .iter()
             .find_map(|&(word, arith)| (word == index).then_some(arith))
+    }
+
+    /// Returns the static form recorded for a [`ArithExpr::Dynamic`] node, if any.
+    #[must_use]
+    pub fn expanded_arith_for(&self, id: ArithId) -> Option<ArithId> {
+        if !matches!(self.arith(id)?.0, ArithExpr::Dynamic(_)) {
+            return None;
+        }
+        self.expanded_ariths
+            .iter()
+            .find_map(|&(dynamic, fixed)| (dynamic == id).then_some(fixed))
+    }
+
+    /// Looks up `id` for Tier-2, seeing through [`Self::expanded_ariths`].
+    #[must_use]
+    pub fn native_arith(&self, id: ArithId) -> Option<&(ArithExpr, Span)> {
+        self.arith(self.expanded_arith_for(id).unwrap_or(id))
     }
 
     /// Returns `true` when subscript text is worth recording in [`Self::subscript_ariths`]:

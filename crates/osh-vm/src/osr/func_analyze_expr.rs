@@ -18,7 +18,11 @@ use crate::osr::func_plan::{FuncBytesExpr, FuncCond, FuncIntExpr};
 
 impl FuncAnalyzer<'_> {
     pub(super) fn check_arith(&mut self, id: ArithId) -> Option<()> {
-        let expr = &self.unit.arith(id)?.0;
+        if let Some(fixed) = self.unit.expanded_arith_for(id) {
+            self.check_expanded_text(fixed)?;
+            return self.check_arith(fixed);
+        }
+        let expr = &self.unit.native_arith(id)?.0;
         match expr {
             ArithExpr::Int(_) => Some(()),
             ArithExpr::Var(sym) => {
@@ -379,7 +383,7 @@ impl FuncAnalyzer<'_> {
             Subscript::Key(w) | Subscript::IndexOrKey { key: w, .. } => {
                 self.analyze_assoc_key_word(*w)
             }
-            Subscript::Index(aid) => match self.unit.arith(*aid)?.0 {
+            Subscript::Index(aid) => match self.unit.native_arith(*aid)?.0 {
                 ArithExpr::Var(ksym) => {
                     let bytes = self.state.interner.try_resolve(ksym)?;
                     Some(FuncBytesExpr::Literal(SmallBytes::from_slice(bytes)))
@@ -578,7 +582,7 @@ impl FuncAnalyzer<'_> {
     }
 
     fn is_safe_const_divisor(&self, id: ArithId) -> bool {
-        let Some((expr, _)) = self.unit.arith(id) else {
+        let Some((expr, _)) = self.unit.native_arith(id) else {
             return false;
         };
         let n = match expr {

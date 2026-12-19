@@ -165,13 +165,14 @@ pub enum MirInst {
         index: MirVal,
         one_based: bool,
     },
-    /// Reads an array element as an integer. Deoptimizes unless its text is empty (`0`) or
-    /// canonical decimal.
+    /// Reads an array element as an integer. Deoptimizes unless its text is canonical decimal,
+    /// or empty or unset (`0`) when `empty_is_zero`.
     ArrayGetInt {
         dst: MirVal,
         arr_slot: u16,
         index: MirVal,
         one_based: bool,
+        empty_is_zero: bool,
     },
     /// Writes an array element in place. Deoptimizes, without writing, when `index` needs Tier-1
     /// semantics (invalid, before the start, or far past the end).

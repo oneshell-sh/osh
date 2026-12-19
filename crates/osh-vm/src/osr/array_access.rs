@@ -5,19 +5,18 @@
 //! Tier-1, so the runtime journals writes and rolls back those made since the last iteration
 //! boundary (`ArrayCommit`).
 
-use osh_core::{ArrayBase, SmallBytes, Symbol};
-use osh_hir::{
-    ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamTarget, WordId,
-    WordPart,
-};
+use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
+use osh_hir::{ArithAssignOp, ArithExpr, ArithId, ParamExpand, ParamTarget, WordId, WordPart};
 use osh_jit_forge::OsrArray;
 use osh_mir::MirVal;
 use osh_state::{ScopeCell, ScopeStack, Value, VarFlags, VarSlot};
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
-    extract_pure_literal, is_plain_named_param, unwrap_single_part, word_has_subscript_flags,
+    extract_pure_literal, has_no_param_mods, is_plain_named_param, unwrap_single_part,
+    word_has_subscript_flags,
 };
+use crate::osr::expanded_text::element_index;
 use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
 use crate::osr::plan::{OsrArrayVar, OsrBytesExpr, OsrIntExpr, OsrStmt};
@@ -112,45 +111,40 @@ impl Analyzer<'_> {
         Some(OsrIntExpr::Arith(arith))
     }
 
-    /// Checks that pasting the text of each `$x` into the subscript parses like `x` itself. A
-    /// negative value after `-` would read as `--`, so `n-$x` stays in Tier-1.
-    fn check_expanded_text(&mut self, id: ArithId) -> Option<()> {
-        match self.unit.arith(id)?.0 {
-            ArithExpr::Int(_) | ArithExpr::Var(_) => Some(()),
-            ArithExpr::Word(wid) => {
-                let parts = &self.unit.word(wid)?.0.parts;
-                let Some(WordPart::Param(p)) = unwrap_single_part(parts) else {
-                    return None;
-                };
-                let ParamTarget::Named(sym) = p.target else {
-                    return None;
-                };
-                if !is_plain_named_param(p) {
-                    return None;
-                }
-                self.read_int_text(sym).map(|_| ())
-            }
-            ArithExpr::Unary { op, expr } => {
-                if matches!(op, ArithUnaryOp::Neg) && starts_with_word(self.unit, expr) {
-                    return None;
-                }
-                self.check_expanded_text(expr)
-            }
-            ArithExpr::Binary { op, lhs, rhs } => {
-                if matches!(op, ArithBinOp::Sub) && starts_with_word(self.unit, rhs) {
-                    return None;
-                }
-                self.check_expanded_text(lhs)?;
-                self.check_expanded_text(rhs)
-            }
-            ArithExpr::Subscript { index, .. } => self.check_expanded_text(index),
-            _ => None,
+    /// Checks `${a[i]}` read as an integer inside arithmetic.
+    pub(super) fn check_element_expansion(&mut self, p: &ParamExpand) -> Option<()> {
+        let ParamTarget::Named(var) = p.target else {
+            return None;
+        };
+        if !has_no_param_mods(p) {
+            return None;
         }
+        self.check_element(var, element_index(p)?, true, false)
+    }
+
+    fn check_element(
+        &mut self,
+        var: Symbol,
+        index: ArithId,
+        reads: bool,
+        writes: bool,
+    ) -> Option<()> {
+        if !matches!(
+            self.runtime_value_kind(var)?,
+            Value::DenseArray(_) | Value::SparseArray(_)
+        ) {
+            return None;
+        }
+        self.check_arith(index)?;
+        self.use_array_var(var, writes)?;
+        self.has_array_index_get |= reads;
+        self.has_fallible_arith = true;
+        Some(())
     }
 
     /// Checks element reads and writes inside arithmetic (`a[i]`, `a[i]=x`, `a[i]+=x`, `a[i]++`).
     pub(super) fn check_arith_element(&mut self, id: ArithId) -> Option<()> {
-        let (var, index, reads, writes) = match self.unit.arith(id)?.0 {
+        let (var, index, reads, writes) = match self.unit.native_arith(id)?.0 {
             ArithExpr::Subscript { var, index } => (var, index, true, false),
             ArithExpr::Assign {
                 op,
@@ -182,26 +176,7 @@ impl Analyzer<'_> {
             } => (var, index, true, true),
             _ => return None,
         };
-        if !matches!(
-            self.runtime_value_kind(var)?,
-            Value::DenseArray(_) | Value::SparseArray(_)
-        ) {
-            return None;
-        }
-        self.check_arith(index)?;
-        self.use_array_var(var, writes)?;
-        self.has_array_index_get |= reads;
-        self.has_fallible_arith = true;
-        Some(())
-    }
-}
-
-/// Returns `true` when the source text of `id` starts with an expansion such as `$x`.
-fn starts_with_word(unit: &HirUnit, id: ArithId) -> bool {
-    match unit.arith(id).map(|(expr, _)| expr) {
-        Some(ArithExpr::Word(_)) => true,
-        Some(ArithExpr::Binary { lhs, .. }) => starts_with_word(unit, *lhs),
-        _ => false,
+        self.check_element(var, index, reads, writes)
     }
 }
 
@@ -243,7 +218,7 @@ impl MirLowerCtx<'_> {
         cur_dirty: &mut [MirVal],
     ) -> Option<MirVal> {
         let one_based = self.arrays_one_based();
-        let expr = &self.unit.arith(id)?.0;
+        let expr = &self.unit.native_arith(id)?.0;
         let (var, index) = match *expr {
             ArithExpr::Subscript { var, index }
             | ArithExpr::Assign {
@@ -275,20 +250,20 @@ impl MirLowerCtx<'_> {
         // Tier-1 evaluates the right-hand side before it reads the old element.
         let (next, result) = match *expr {
             ArithExpr::Subscript { .. } => {
-                return Some(self.b.array_get_int(arr, i, one_based, self.span));
+                return Some(self.b.array_get_int(arr, i, one_based, true, self.span));
             }
             ArithExpr::Assign { op, value, .. } => {
                 let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
                 let next = if matches!(op, ArithAssignOp::Assign) {
                     rhs
                 } else {
-                    let old = self.b.array_get_int(arr, i, one_based, self.span);
+                    let old = self.b.array_get_int(arr, i, one_based, true, self.span);
                     self.apply_assign_op(op, old, rhs)?
                 };
                 (next, next)
             }
             _ => {
-                let old = self.b.array_get_int(arr, i, one_based, self.span);
+                let old = self.b.array_get_int(arr, i, one_based, true, self.span);
                 let one = self.b.const_int(1, self.span);
                 let is_inc = matches!(expr, ArithExpr::PreInc { .. } | ArithExpr::PostInc { .. });
                 let next = if is_inc {
@@ -303,6 +278,28 @@ impl MirLowerCtx<'_> {
         let text = self.b.int_to_bytes(next, self.span);
         self.b.array_set(arr, i, text, one_based, self.span);
         Some(result)
+    }
+
+    /// Lowers `${a[i]}` read as an integer. An empty element leaves a hole in Bash expressions,
+    /// so only dialects that evaluate the expansion as a value read it as `0`.
+    pub(super) fn lower_element_expansion(
+        &mut self,
+        p: &ParamExpand,
+        cur_ints: &mut [MirVal],
+        cur_bytes: &[MirVal],
+        cur_dirty: &mut [MirVal],
+    ) -> Option<MirVal> {
+        let ParamTarget::Named(var) = p.target else {
+            return None;
+        };
+        let arr = self.array_vars.iter().find(|a| a.sym == var)?.arr_slot;
+        let i = self.lower_arith_val(element_index(p)?, cur_ints, cur_bytes, cur_dirty)?;
+        let one_based = self.arrays_one_based();
+        let empty_is_zero = self.unit.dialect != DialectId::Bash;
+        Some(
+            self.b
+                .array_get_int(arr, i, one_based, empty_is_zero, self.span),
+        )
     }
 
     /// Computes the value stored by `lhs op= rhs`.

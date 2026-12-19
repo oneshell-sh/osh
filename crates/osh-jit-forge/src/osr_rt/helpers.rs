@@ -11,7 +11,7 @@ use crate::osr_ops::{
     match_compiled_pattern, resolve_dense_read_index, strip_nul_bytes, trim_prefix_range,
     trim_suffix_range,
 };
-use crate::osr_rt::arrays::parse_element_int;
+use crate::osr_rt::arrays::{NOT_CANONICAL_INT, parse_element_int};
 use crate::osr_rt::{FastSlice, OsrBridge, SliceOrigin, VAR_POOL_WIDTH};
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
@@ -418,6 +418,7 @@ pub(super) extern "C" fn osh_rt_array_get_int(
     arr_slot: i64,
     index: i64,
     one_based: i64,
+    empty_is_zero: i64,
 ) -> i64 {
     // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
@@ -429,7 +430,11 @@ pub(super) extern "C" fn osh_rt_array_get_int(
             resolve_dense_read_index(index, elems.len(), one_based).map(|pos| &elems[pos])
         }),
     };
-    elem.map_or(0, |e| parse_element_int(e.as_bytes()))
+    let text = elem.map_or(&b""[..], SmallBytes::as_bytes);
+    if text.is_empty() && empty_is_zero == 0 {
+        return NOT_CANONICAL_INT;
+    }
+    parse_element_int(text)
 }
 
 pub(super) extern "C" fn osh_rt_array_set(

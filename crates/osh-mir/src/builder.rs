@@ -212,7 +212,7 @@ impl MirBuilder {
         pub fn pattern_match(&mut self, src: MirVal, pat: u32) -> MirTy::Bool => PatternMatch { src, pat };
         pub fn bytes_copy(&mut self, src: MirVal, slot: LocalSlot) -> MirTy::Bytes => BytesCopy { src, slot };
         pub fn array_get(&mut self, arr_slot: u16, index: MirVal, one_based: bool) -> MirTy::Bytes => ArrayGet { arr_slot, index, one_based };
-        pub fn array_get_int(&mut self, arr_slot: u16, index: MirVal, one_based: bool) -> MirTy::Int64 => ArrayGetInt { arr_slot, index, one_based };
+        pub fn array_get_int(&mut self, arr_slot: u16, index: MirVal, one_based: bool, empty_is_zero: bool) -> MirTy::Int64 => ArrayGetInt { arr_slot, index, one_based, empty_is_zero };
         pub fn trim_fast(&mut self, src: MirVal, pat: u32, side: TrimSide, longest: bool) -> MirTy::Bytes => TrimFast { src, pat, side, longest };
         pub fn replace_fast(&mut self, src: MirVal, pat: u32, rep: MirVal, all: bool) -> MirTy::Bytes => ReplaceFast { src, pat, rep, all };
         pub fn assoc_get(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bytes => AssocGet { var, key, cache_slot };

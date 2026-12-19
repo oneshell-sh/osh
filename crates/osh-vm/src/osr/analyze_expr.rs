@@ -14,6 +14,7 @@ use crate::osr::analyze_helpers::{
     extract_constant_pattern, extract_pure_literal, has_no_param_mods, is_glob_meta_byte,
     is_plain_named_param, parse_decimal_i64, unwrap_single_part, word_has_subscript_flags,
 };
+use crate::osr::expanded_text::element_index;
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr};
 
 /// Upper bound on concatenated word parts so transient results never outlive the
@@ -22,7 +23,11 @@ const MAX_CONCAT_PARTS: usize = 8;
 
 impl Analyzer<'_> {
     pub(super) fn check_arith(&mut self, id: ArithId) -> Option<()> {
-        let expr = &self.unit.arith(id)?.0;
+        if let Some(fixed) = self.unit.expanded_arith_for(id) {
+            self.check_expanded_text(fixed)?;
+            return self.check_arith(fixed);
+        }
+        let expr = &self.unit.native_arith(id)?.0;
         match expr {
             ArithExpr::Int(_) => Some(()),
             ArithExpr::Var(sym) => {
@@ -42,6 +47,9 @@ impl Analyzer<'_> {
                         };
                         self.use_int_var(sym, true, false, false)?;
                         Some(())
+                    }
+                    WordPart::Param(p) if element_index(p).is_some() => {
+                        self.check_element_expansion(p)
                     }
                     WordPart::Param(p)
                         if matches!(p.op, ParamOp::Length)
@@ -300,7 +308,7 @@ impl Analyzer<'_> {
                         }
                         self.analyze_bytes_word(*w)?
                     }
-                    Subscript::Index(aid) => match self.unit.arith(*aid)?.0 {
+                    Subscript::Index(aid) => match self.unit.native_arith(*aid)?.0 {
                         ArithExpr::Var(ksym) => {
                             let bytes = self.state.interner.try_resolve(ksym)?;
                             OsrBytesExpr::Literal(SmallBytes::from_slice(bytes))
@@ -499,7 +507,7 @@ impl Analyzer<'_> {
     }
 
     fn is_safe_const_divisor(&self, id: ArithId) -> bool {
-        let Some((expr, _)) = self.unit.arith(id) else {
+        let Some((expr, _)) = self.unit.native_arith(id) else {
             return false;
         };
         let n = match expr {

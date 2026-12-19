@@ -48,7 +48,7 @@ pub(super) fn int_text_is_exact(slot: Option<&VarSlot>, at_entry: bool) -> bool 
 
 /// Returns the variable a whole `(( x = e ))` statement always assigns.
 fn arith_stmt_target(unit: &HirUnit, id: ArithId) -> Option<Symbol> {
-    match unit.arith(id)?.0 {
+    match unit.native_arith(id)?.0 {
         ArithExpr::Assign {
             op: ArithAssignOp::Assign,
             target,
@@ -108,7 +108,7 @@ impl FuncAnalyzer<'_> {
         Some(idx)
     }
 
-    fn note_text_read(&mut self, idx: usize) {
+    pub(super) fn note_text_read(&mut self, idx: usize) {
         let at_entry = !self.int_assigned.contains(&idx);
         let var = &mut self.int_vars[idx];
         var.str_read = true;

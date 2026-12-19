@@ -9,6 +9,7 @@ use osh_hir::{
 use osh_mir::CompiledPattern;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::osr::expanded_text::element_index;
 use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr, OsrLoopKind, OsrStmt};
 
 pub(super) fn flatten_seq(stmt: OsrStmt, out: &mut Vec<OsrStmt>) {
@@ -300,7 +301,7 @@ pub(super) fn prescan_arith(
     forced_int: &mut FxHashSet<Symbol>,
     forced_bytes: &mut FxHashSet<Symbol>,
 ) {
-    let Some((expr, _)) = unit.arith(id) else {
+    let Some((expr, _)) = unit.native_arith(id) else {
         return;
     };
     match expr {
@@ -310,9 +311,14 @@ pub(super) fn prescan_arith(
         ArithExpr::Word(wid) => {
             if let Some((w, _)) = unit.word(*wid)
                 && let Some(WordPart::Param(p)) = unwrap_single_part(&w.parts)
-                && p.subscript.is_none()
                 && let ParamTarget::Named(sym) = p.target
             {
+                if p.subscript.is_some() {
+                    if let Some(index) = element_index(p) {
+                        prescan_arith(unit, index, forced_int, forced_bytes);
+                    }
+                    return;
+                }
                 match p.op {
                     ParamOp::None => {
                         forced_int.insert(sym);
@@ -506,7 +512,7 @@ pub(super) fn def_arith(
     int_index: &FxHashMap<Symbol, usize>,
     dst_ints: &mut [bool],
 ) {
-    let Some((expr, _)) = unit.arith(id) else {
+    let Some((expr, _)) = unit.native_arith(id) else {
         return;
     };
     match expr {
