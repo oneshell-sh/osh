@@ -9,6 +9,7 @@ use osh_hir::AssignScope;
 use osh_state::{CaseMap, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
+use crate::arith::store::adopt_text_base;
 use crate::arith::{ArithVal, signed_int_constant};
 use crate::error::VmError;
 use crate::traits::EvalHost;
@@ -173,7 +174,11 @@ pub fn store_text<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
     let attr = StoreAttr::of(StoreAttr::flags_of(state, sym), state.policy.dialect);
-    let value = attr.scalar(text, |raw| host.eval_arith(state, world, raw))?;
+    let value = attr.scalar(text, |raw| {
+        let number = host.eval_arith(state, world, raw)?;
+        adopt_text_base(state, sym, raw);
+        Ok(number)
+    })?;
     state
         .scopes
         .set_var(sym, value, AssignScope::Default, &state.policy)?;

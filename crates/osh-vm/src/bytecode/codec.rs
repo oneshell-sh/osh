@@ -52,7 +52,7 @@ pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
 /// Version `4` extends the 80-byte `OSHB` header with `wire_bundle_len` (`bytes[72..80]`) and a
 /// 16-byte aligned trailing `body_blob` for lazy function-body deserialization. Version `5` drops
 /// what older parsers made of words that start with `(`, and adds operators of Zsh arithmetic.
-pub const BYTECODE_CACHE_VERSION: u32 = 5;
+pub const BYTECODE_CACHE_VERSION: u32 = 6;
 
 /// Compile-time 64-bit FNV-1a fingerprint over the archived IR and bytecode schema source files.
 ///

@@ -2,7 +2,7 @@
 
 mod append;
 pub(crate) mod array_init;
-mod slice;
+pub(crate) mod slice;
 pub(crate) mod special;
 mod subscript;
 
@@ -12,6 +12,7 @@ use osh_state::{Message, ScopeCell, Value, VarFlags, check_dense_subscript};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
+use crate::arith::store::adopt_text_base;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
 use crate::store_attr::StoreAttr;
@@ -94,7 +95,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
             let name_owned = name.to_vec();
-            let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, plain)?;
+            let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
             let scalar = val.to_scalar_bytes(b' ');
             if !env_prefix {
                 assign_numeric_param(ctx, &name_owned, scalar, assign.append)?;
@@ -111,7 +112,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_get(sym, ctx.state.policy.scope_mode)?
             .is_none()
     {
-        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, plain)?;
+        let (val, _) = eval_fresh_rhs(ctx, unit, sym, &assign.rhs, assign.scope, false, plain)?;
         let mut next = if assign.append {
             ctx.state.scopes.positional_params().to_vec()
         } else {
@@ -134,7 +135,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_resolve(sym)
             .and_then(alias_table_kind)
     {
-        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
+        let (val, _) =
+            eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_alias_table_assign(ctx, alias_kind, *pairs, assign.append);
         }
@@ -150,7 +152,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"functions")
     {
-        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
+        let (val, _) =
+            eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_functions_table_assign(ctx, *pairs, assign.append);
         }
@@ -166,7 +169,8 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_none()
         && ctx.state.interner.try_resolve(sym) == Some(b"options")
     {
-        let (val, _) = eval_fresh_rhs(ctx, unit, &assign.rhs, AssignScope::Assoc, true, plain)?;
+        let (val, _) =
+            eval_fresh_rhs(ctx, unit, sym, &assign.rhs, AssignScope::Assoc, true, plain)?;
         if let Value::AssocArray(pairs) = val {
             apply_options_table_assign(ctx, *pairs);
         }
@@ -277,6 +281,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (mut val, mut clear_numeric) = eval_fresh_rhs(
         ctx,
         unit,
+        sym,
         &assign.rhs,
         assign.scope,
         is_array_rhs && existing_is_assoc,
@@ -487,6 +492,7 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    sym: Symbol,
     rhs: &AssignRhs,
     scope: AssignScope,
     existing_is_assoc: bool,
@@ -516,7 +522,11 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let raw = expand_word_scalar(ctx, unit, *word_id)?;
             xtrace::record_scalar(ctx, raw.as_bytes());
-            let val = attr.scalar(raw, |text| coerce_scalar_to_arith(ctx, text, 0))?;
+            let val = attr.scalar(raw, |text| {
+                let number = coerce_scalar_to_arith(ctx, text, 0)?;
+                adopt_text_base(ctx.state, sym, text);
+                Ok(number)
+            })?;
             Ok((val, false))
         }
         AssignRhs::Array(items) => Ok((

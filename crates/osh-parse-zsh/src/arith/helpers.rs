@@ -3,6 +3,7 @@
 use crate::word::SCAN;
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
+use osh_hir::ArithOutput;
 
 /// Returns `true` for ASCII bytes that can start a valid Zsh math token.
 #[inline]
@@ -94,51 +95,38 @@ pub(super) fn encode_leading_zero_int(input: &[u8], start: usize, end: usize) ->
     SmallBytes::from(out)
 }
 
-/// Parsed Zsh `[#base]`, `[##base]`, `[#_]`, `[#base_group]` output formatting prefix.
-#[derive(Copy, Clone, Debug)]
-pub(super) struct ArithFormatSpec {
-    pub(super) base: Option<u8>,
-    pub(super) no_radix: bool,
-    pub(super) sep_group: Option<u8>,
-}
-
-/// Parses the contents inside `[#...]` (after the leading `[#`, before `]`).
-pub(super) fn parse_format_prefix_inner(inner: &[u8]) -> Option<ArithFormatSpec> {
+/// Parses what `[#…]` holds after the `#`: `16`, `#16`, `_4`, or `16_4`.
+pub(super) fn parse_output_format(inner: &[u8]) -> Result<ArithOutput, String> {
+    let bad_format = || "bad output format specification".to_owned();
+    let number = |digits: &[u8]| -> Result<u64, String> {
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return Err(bad_format());
+        }
+        let text = std::str::from_utf8(digits).map_err(|_| bad_format())?;
+        text.parse().map_err(|_| bad_format())
+    };
     let (no_radix, rest) = match inner.strip_prefix(b"#") {
-        Some(r) => (true, r),
+        Some(rest) => (true, rest),
         None => (false, inner),
     };
-    if rest.is_empty() {
-        return Some(ArithFormatSpec {
-            base: None,
-            no_radix,
-            sep_group: None,
-        });
-    }
-    let (base_part, sep_part) = match rest.iter().position(|&b| b == b'_') {
+    let (base, group) = match rest.iter().position(|&b| b == b'_') {
         Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
         None => (rest, None),
     };
-    let base = if base_part.is_empty() {
-        None
-    } else {
-        let s = std::str::from_utf8(base_part).ok()?;
-        let n: u8 = s.parse().ok()?;
-        if !(2..=36).contains(&n) {
-            return None;
-        }
-        Some(n)
-    };
-    let sep_group = match sep_part {
-        None => None,
-        Some(b"") => Some(3),
-        Some(sp) => {
-            let s = std::str::from_utf8(sp).ok()?;
-            let n: u8 = s.parse().ok()?;
-            Some(n.max(1))
+    let base = match (base, group) {
+        (b"", Some(_)) => None,
+        _ => {
+            let n = number(base)?;
+            let valid = u8::try_from(n).ok().filter(|n| (2..=36).contains(n));
+            Some(valid.ok_or_else(|| format!("invalid base (must be 2 to 36 inclusive): {n}"))?)
         }
     };
-    Some(ArithFormatSpec {
+    let sep_group = match group {
+        None => 0,
+        Some(b"") => 3,
+        Some(digits) => u8::try_from(number(digits)?).unwrap_or(u8::MAX),
+    };
+    Ok(ArithOutput {
         base,
         no_radix,
         sep_group,

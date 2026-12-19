@@ -187,11 +187,9 @@ impl<'a> FuncAnalyzer<'a> {
         self.has_local_decl = true;
         let idx = self.int_vars.len();
         self.int_index.insert(sym, idx);
-        self.int_vars.push(FuncIntVar {
-            written: true,
-            written_as_arith: true,
-            ..FuncIntVar::new(FuncIntOrigin::Local(sym))
-        });
+        let mut var = FuncIntVar::new(FuncIntOrigin::Local(sym));
+        var.uses.note(false, true, false);
+        self.int_vars.push(var);
         Some(idx)
     }
 
@@ -236,32 +234,18 @@ impl<'a> FuncAnalyzer<'a> {
         {
             return None;
         }
-        let is_write = write_arith || write_scalar;
-        if let Some(&idx) = self.int_index.get(&sym) {
-            let entry = &mut self.int_vars[idx];
-            if is_read && !entry.written {
-                entry.read_before_write = true;
+        let idx = match self.int_index.get(&sym) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.int_vars.len();
+                self.int_index.insert(sym, idx);
+                self.int_vars
+                    .push(FuncIntVar::new(FuncIntOrigin::Global(sym)));
+                idx
             }
-            if is_write {
-                entry.written = true;
-            }
-            if write_arith {
-                entry.written_as_arith = true;
-            }
-            if write_scalar {
-                entry.written_as_scalar = true;
-            }
-            return Some(idx);
-        }
-        let idx = self.int_vars.len();
-        self.int_index.insert(sym, idx);
-        self.int_vars.push(FuncIntVar {
-            written: is_write,
-            written_as_arith: write_arith,
-            written_as_scalar: write_scalar,
-            read_before_write: is_read,
-            ..FuncIntVar::new(FuncIntOrigin::Global(sym))
-        });
+        };
+        let uses = &mut self.int_vars[idx].uses;
+        uses.note(is_read, write_arith, write_scalar);
         Some(idx)
     }
 
@@ -397,7 +381,7 @@ pub(super) fn analyze_jit_function(
         &mut def_bytes,
     );
     for (idx, var) in analyzer.int_vars.iter_mut().enumerate() {
-        if var.is_global() && var.written && !def_ints[idx] {
+        if var.is_global() && var.uses.written && !def_ints[idx] {
             var.conditionally_written = true;
         }
     }

@@ -3,12 +3,15 @@ mod helpers;
 use osh_core::{SmallBytes, Span, Symbol};
 use osh_frontend::Diagnostic;
 use osh_frontend::arith::{ArithOperator, c_precedence, zsh_precedence};
-use osh_hir::{ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordExpr, WordPart};
+use osh_hir::{
+    ArithBinOp, ArithExpr, ArithId, ArithNumberFormat, ArithOutput, ArithUnaryOp, WordExpr,
+    WordPart,
+};
 use smallvec::SmallVec;
 
 use crate::arith::helpers::{
-    ArithFormatSpec, decode_hash_hash_expr, encode_leading_zero_int, has_c_prec_sensitive_ops,
-    has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
+    decode_hash_hash_expr, encode_leading_zero_int, has_c_prec_sensitive_ops,
+    has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_output_format,
     scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
     unexpected_primary_diagnostic,
 };
@@ -65,60 +68,21 @@ fn parse_arith_expr_with_prec(
         c_precedences,
         is_posix: ctx.view.options.dialect == osh_core::DialectId::Posix,
         allow_dynamic,
+        format: FormatSeen::default(),
+        format_error: None,
     };
-    let fmt = p.parse_output_base_prefix();
-    p.skip_ws();
-    if p.pos >= p.input.len() {
-        let zero = ctx.unit.alloc_arith(ArithExpr::Int(0), span);
-        return Ok(wrap_format(ctx, fmt, zero, span));
+    let parsed = p.parse_whole(ctx);
+    match p.format_error {
+        Some(message) => Err(Diagnostic::new(span, message)),
+        None => parsed,
     }
-    let body = &p.input[p.pos..];
-    if allow_dynamic && needs_dynamic_word_expansion(body) {
-        let word = parse_word_no_glob(body, span, ctx)?;
-        let wid = ctx.unit.alloc_word(word, span);
-        let dyn_id = ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span);
-        return Ok(wrap_format(ctx, fmt, dyn_id, span));
-    }
-    let mut expr = p.parse_comma(ctx)?;
-    if allow_dynamic {
-        loop {
-            p.skip_ws();
-            let lhs_is_word = matches!(ctx.unit.arith(expr), Some((ArithExpr::Word(_), _)));
-            if p.peek() == Some(b'$') || (lhs_is_word && p.pos < p.input.len()) {
-                let rhs = p.parse_comma(ctx)?;
-                expr = ctx
-                    .unit
-                    .alloc_arith(ArithExpr::Comma { lhs: expr, rhs }, span);
-            } else {
-                break;
-            }
-        }
-    }
-    p.skip_ws();
-    if p.pos < p.input.len() {
-        return Err(trailing_arith_diagnostic(span, &p.input[p.pos..]));
-    }
-    Ok(wrap_format(ctx, fmt, expr, span))
 }
 
-fn wrap_format(
-    ctx: &mut WordCtx<'_, '_>,
-    fmt: Option<ArithFormatSpec>,
-    expr: ArithId,
-    span: Span,
-) -> ArithId {
-    match fmt {
-        Some(spec) => ctx.unit.alloc_arith(
-            ArithExpr::Format {
-                base: spec.base,
-                no_radix: spec.no_radix,
-                sep_group: spec.sep_group,
-                expr,
-            },
-            span,
-        ),
-        None => expr,
-    }
+/// The parts of an expression read so far that say how to show numbers.
+#[derive(Copy, Clone, Default)]
+struct FormatSeen {
+    literal_base: Option<u8>,
+    output: Option<ArithOutput>,
 }
 
 struct ArithParser<'a> {
@@ -128,32 +92,107 @@ struct ArithParser<'a> {
     c_precedences: bool,
     is_posix: bool,
     allow_dynamic: bool,
+    format: FormatSeen,
+    format_error: Option<String>,
 }
 
 impl<'a> ArithParser<'a> {
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.input.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
+    fn parse_whole(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
+        let span = self.span;
+        self.skip_ws();
+        if self.pos >= self.input.len() {
+            let zero = ctx.unit.alloc_arith(ArithExpr::Int(0), span);
+            return Ok(self.finish(ctx, zero));
+        }
+        if self.allow_dynamic && needs_dynamic_word_expansion(&self.input[self.pos..]) {
+            // The expanded text is parsed again, with its output format.
+            let word = parse_word_no_glob(self.input, span, ctx)?;
+            let wid = ctx.unit.alloc_word(word, span);
+            return Ok(ctx.unit.alloc_arith(ArithExpr::Dynamic(wid), span));
+        }
+        let mut expr = self.parse_comma(ctx)?;
+        if self.allow_dynamic {
+            loop {
+                self.skip_ws();
+                let lhs_is_word = matches!(ctx.unit.arith(expr), Some((ArithExpr::Word(_), _)));
+                if self.peek() == Some(b'$') || (lhs_is_word && self.pos < self.input.len()) {
+                    let rhs = self.parse_comma(ctx)?;
+                    expr = ctx
+                        .unit
+                        .alloc_arith(ArithExpr::Comma { lhs: expr, rhs }, span);
+                } else {
+                    break;
+                }
             }
+        }
+        self.skip_ws();
+        if self.pos < self.input.len() {
+            return Err(trailing_arith_diagnostic(span, &self.input[self.pos..]));
+        }
+        Ok(self.finish(ctx, expr))
+    }
+
+    /// Applies the output format to the value of the whole expression.
+    fn finish(&self, ctx: &mut WordCtx<'_, '_>, expr: ArithId) -> ArithId {
+        self.note_format(ctx, expr);
+        match self.format.output {
+            Some(output) => ctx
+                .unit
+                .alloc_arith(ArithExpr::Format { output, expr }, self.span),
+            None => expr,
         }
     }
 
-    /// Parses Zsh arithmetic output-base prefix `[#base]`, `[##base]`, `[#_]`, `[#16_4]`.
-    fn parse_output_base_prefix(&mut self) -> Option<ArithFormatSpec> {
-        self.skip_ws();
-        if self.starts_with(b"[#")
-            && let Some(end) = SCAN.find_matching_bracket(self.input, self.pos)
-        {
-            let inner = &self.input[self.pos + 2..end];
-            if let Some(spec) = parse_format_prefix_inner(inner) {
-                self.pos = end + 1;
-                return Some(spec);
-            }
+    /// Records the number format that applies when node `id` is evaluated.
+    fn note_format(&self, ctx: &mut WordCtx<'_, '_>, id: ArithId) {
+        let FormatSeen {
+            literal_base,
+            output,
+        } = self.format;
+        if literal_base.is_none() && output.is_none() {
+            return;
         }
-        None
+        let formats = &mut ctx.unit.arith_formats;
+        if let Err(at) = formats.binary_search_by_key(&id, |f| f.id) {
+            formats.insert(
+                at,
+                ArithNumberFormat {
+                    id,
+                    literal_base,
+                    output,
+                },
+            );
+        }
+    }
+
+    fn alloc_store(&self, ctx: &mut WordCtx<'_, '_>, expr: ArithExpr) -> ArithId {
+        let id = ctx.unit.alloc_arith(expr, self.span);
+        self.note_format(ctx, id);
+        id
+    }
+
+    /// Skips blanks and output formats (`[#16]`), which Zsh takes anywhere between two tokens.
+    fn skip_ws(&mut self) {
+        loop {
+            let rest = &self.input[self.pos..];
+            self.pos += rest
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .count();
+            if !self.starts_with(b"[#") {
+                return;
+            }
+            let Some(end) = SCAN.find_matching_bracket(self.input, self.pos) else {
+                return;
+            };
+            match parse_output_format(&self.input[self.pos + 2..end]) {
+                Ok(output) => self.format.output = Some(output),
+                Err(message) => {
+                    self.format_error.get_or_insert(message);
+                }
+            }
+            self.pos = end + 1;
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -188,15 +227,13 @@ impl<'a> ArithParser<'a> {
             self.pos += len;
             let value = self.parse_assign(ctx)?;
             if let Ok((target, index)) = extract_lvalue(ctx, lhs, self.span) {
-                return Ok(ctx.unit.alloc_arith(
-                    ArithExpr::Assign {
-                        op,
-                        target,
-                        index,
-                        value,
-                    },
-                    self.span,
-                ));
+                let store = ArithExpr::Assign {
+                    op,
+                    target,
+                    index,
+                    value,
+                };
+                return Ok(self.alloc_store(ctx, store));
             }
             if matches!(ctx.unit.arith(lhs), Some((ArithExpr::Word(_), _))) {
                 return Ok(ctx
@@ -276,17 +313,13 @@ impl<'a> ArithParser<'a> {
             self.pos += 2;
             let operand = self.parse_postfix(ctx)?;
             let (var, index) = extract_lvalue(ctx, operand, self.span)?;
-            return Ok(ctx
-                .unit
-                .alloc_arith(ArithExpr::PreInc { var, index }, self.span));
+            return Ok(self.alloc_store(ctx, ArithExpr::PreInc { var, index }));
         }
         if self.starts_with(b"--") {
             self.pos += 2;
             let operand = self.parse_postfix(ctx)?;
             let (var, index) = extract_lvalue(ctx, operand, self.span)?;
-            return Ok(ctx
-                .unit
-                .alloc_arith(ArithExpr::PreDec { var, index }, self.span));
+            return Ok(self.alloc_store(ctx, ArithExpr::PreDec { var, index }));
         }
         if self.starts_with(b"##") {
             self.pos += 2;
@@ -351,16 +384,12 @@ impl<'a> ArithParser<'a> {
         if self.starts_with(b"++") {
             self.pos += 2;
             let (var, index) = extract_lvalue(ctx, expr, self.span)?;
-            return Ok(ctx
-                .unit
-                .alloc_arith(ArithExpr::PostInc { var, index }, self.span));
+            return Ok(self.alloc_store(ctx, ArithExpr::PostInc { var, index }));
         }
         if self.starts_with(b"--") {
             self.pos += 2;
             let (var, index) = extract_lvalue(ctx, expr, self.span)?;
-            return Ok(ctx
-                .unit
-                .alloc_arith(ArithExpr::PostDec { var, index }, self.span));
+            return Ok(self.alloc_store(ctx, ArithExpr::PostDec { var, index }));
         }
         Ok(expr)
     }
@@ -409,7 +438,10 @@ impl<'a> ArithParser<'a> {
                 self.pos += 1;
             }
             let ident = &self.input[start..self.pos];
-            self.skip_ws();
+            // `a[#b]` is a subscript.
+            if self.peek() != Some(b'[') {
+                self.skip_ws();
+            }
             if ctx.view.options.dialect == osh_core::DialectId::Zsh
                 && self.peek() == Some(b'[')
                 && (ident.eq_ignore_ascii_case(b"inf") || ident.eq_ignore_ascii_case(b"nan"))
@@ -422,6 +454,8 @@ impl<'a> ArithParser<'a> {
                 let raw_start = self.pos;
                 let saved_pos = self.pos;
                 let mut call_args: SmallVec<[ArithId; 2]> = SmallVec::new();
+                // Zsh evaluates the arguments as expressions of their own.
+                let format = std::mem::take(&mut self.format);
                 self.skip_ws();
                 let mut parsed_ok = true;
                 if self.peek() != Some(b')') {
@@ -441,6 +475,7 @@ impl<'a> ArithParser<'a> {
                         break;
                     }
                 }
+                self.format = format;
                 if parsed_ok && self.peek() == Some(b')') {
                     let raw_slice = &self.input[raw_start..self.pos];
                     self.pos += 1;
@@ -551,6 +586,7 @@ impl<'a> ArithParser<'a> {
                 i64::from_str_radix(&cleaned, 2)
                     .map_err(|_| Diagnostic::new(self.span, "invalid binary integer literal"))?
             };
+            self.format.literal_base = Some(2);
             return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
         }
         if self.starts_with(b"0x") || self.starts_with(b"0X") {
@@ -570,6 +606,7 @@ impl<'a> ArithParser<'a> {
                 i64::from_str_radix(&cleaned, 16)
                     .map_err(|_| Diagnostic::new(self.span, "invalid hex integer literal"))?
             };
+            self.format.literal_base = Some(16);
             return Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span));
         }
         while self
@@ -591,6 +628,7 @@ impl<'a> ArithParser<'a> {
                 ));
             }
             self.pos += 1;
+            self.format.literal_base = u8::try_from(base).ok();
             if matches!(self.peek(), Some(b'$' | b'`' | b'\'' | b'"')) {
                 self.scan_embedded_word();
                 let word = parse_word_expr(&self.input[start..self.pos], self.span, ctx)?;

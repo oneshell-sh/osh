@@ -51,6 +51,7 @@ pub mod vm;
 #[cfg(test)]
 mod tests;
 
+pub use arith::store::adopt_text_base;
 pub use arith::{ArithVal, eval_arith, eval_math_func};
 pub use bytecode::codec::{
     BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,

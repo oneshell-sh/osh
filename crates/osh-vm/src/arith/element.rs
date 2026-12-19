@@ -1,24 +1,28 @@
 //! Array elements as operands and targets of arithmetic.
 
 use osh_core::{DialectId, SmallBytes, Symbol};
-use osh_hir::{ArithId, AssignScope, HirUnit};
-use osh_state::{InPlaceOutcome, StateError, Value, VarFlags, resolve_sparse_index};
+use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
+use osh_state::{HotOptions, InPlaceOutcome, StateError, Value, VarFlags, resolve_sparse_index};
 use osh_sys::OsWorld;
 
 use crate::arith::parse::{
     check_declared_only, check_nounset, coerce_scalar_to_arith, eval_assoc_key,
-    is_zsh_inf_or_nan_ident,
+    is_zsh_inf_or_nan_ident, write_arith_target,
 };
+use crate::arith::store::number_text;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
 use crate::expand::exists::eval_lazy_exists;
 use crate::expand::param::label::{arith_subscript_source, warn_bad_subscript};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::assign::slice::ElementSpan;
 
 pub(super) enum SubscriptLoc {
     Assoc(SmallBytes),
     Index(i64),
+    /// `[first,last]` in Zsh.
+    Range(i64, i64),
 }
 
 pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -39,10 +43,16 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
             None => s.flags.contains(VarFlags::ASSOC),
         });
     if is_assoc {
-        Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?))
-    } else {
-        Ok(SubscriptLoc::Index(eval_arith(ctx, unit, index)?.to_int()))
+        return Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?));
     }
+    if ctx.state.policy.dialect == DialectId::Zsh
+        && let Some((ArithExpr::Comma { lhs, rhs }, _)) = unit.arith(index)
+    {
+        let first = eval_arith(ctx, unit, *lhs)?.to_int();
+        let last = eval_arith(ctx, unit, *rhs)?.to_int();
+        return Ok(SubscriptLoc::Range(first, last));
+    }
+    Ok(SubscriptLoc::Index(eval_arith(ctx, unit, index)?.to_int()))
 }
 
 pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -61,9 +71,29 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let is_float = slot.flags.contains(VarFlags::FLOAT);
     let is_bash = policy.dialect == DialectId::Bash;
+    // A Zsh number has no characters to select.
+    if !is_bash && let Some(number) = number_of(slot.flags, val) {
+        return Ok(number);
+    }
     let (is_valid, elem) = match loc {
         SubscriptLoc::Assoc(k) => (true, val.get_assoc(k.as_bytes())),
         // A scalar is an array with one element in Bash.
+        SubscriptLoc::Range(first, last) => {
+            let span = ElementSpan::Range(*first, Some(*last));
+            let text = match val {
+                Value::DenseArray(elems) => {
+                    let range = span.resolve(elems.len(), policy.array_base);
+                    Value::DenseArray(elems[range].to_vec()).to_scalar_bytes(b' ')
+                }
+                _ => {
+                    let text = val.to_scalar_bytes(b' ');
+                    let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
+                    let range = span.resolve_in_text(text.as_bytes(), policy.array_base, utf8);
+                    SmallBytes::from_slice(&text.as_bytes()[range])
+                }
+            };
+            (true, Some(text))
+        }
         SubscriptLoc::Index(i) if is_bash && !val.is_array() => {
             (*i >= 0, (*i == 0).then(|| val.to_scalar_bytes(b' ')))
         }
@@ -92,13 +122,25 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-/// Writes the element at `loc`, which `index` evaluated to.
+/// The number a Zsh variable with the integer or the float attribute holds.
+fn number_of(flags: VarFlags, val: &Value) -> Option<ArithVal> {
+    if val.is_array() {
+        None
+    } else if flags.contains(VarFlags::INTEGER) {
+        Some(ArithVal::Int(val.to_int()))
+    } else if flags.contains(VarFlags::FLOAT) {
+        Some(ArithVal::Float(val.to_float()))
+    } else {
+        None
+    }
+}
+
+/// Writes the element at `loc` for the store at node `id`. `index` is what `loc` comes from.
 pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    target: Symbol,
-    index: ArithId,
-    loc: SubscriptLoc,
+    (id, target, index): (ArithId, Symbol, ArithId),
+    mut loc: SubscriptLoc,
     val: ArithVal,
 ) -> Result<ArithVal, VmError> {
     let existing = ctx
@@ -112,19 +154,37 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let base = ctx.state.policy.array_base;
     if matches!(loc, SubscriptLoc::Index(0)) && base == osh_core::ArrayBase::OneBased {
-        let name = ctx
-            .state
-            .interner
-            .try_resolve(target)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        return Err(VmError::Arith(format!(
-            "{name}: assignment to invalid subscript range"
-        )));
+        if !ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
+            let name = ctx.state.interner.resolve_small(target).as_bytes();
+            let name = String::from_utf8_lossy(name);
+            return Err(VmError::Arith(format!(
+                "{name}: assignment to invalid subscript range"
+            )));
+        }
+        loc = SubscriptLoc::Index(1);
+    }
+    let format = unit.arith_format(id);
+    if ctx.state.policy.dialect == DialectId::Zsh
+        && let Some(old) = existing.and_then(|s| s.value.as_ref().filter(|v| !v.is_array()))
+        && let Some(span) = loc.span()
+    {
+        let flags = existing.map_or(VarFlags::empty(), |s| s.flags);
+        if number_of(flags, old).is_some() {
+            return write_arith_target(ctx, target, val, format);
+        }
+        let old = old.to_scalar_bytes(b' ');
+        let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
+        let digits = number_text(ctx.state, val, format.and_then(|f| f.output));
+        let text = span.replace_in_text(old.as_bytes(), digits.as_bytes(), base, utf8);
+        let policy = &ctx.state.policy;
+        ctx.state
+            .scopes
+            .set_var(target, Value::Scalar(text), AssignScope::Default, policy)?;
+        return Ok(val);
     }
 
     let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
-    let text = coerced.to_small_bytes();
+    let text = number_text(ctx.state, coerced, format.and_then(|f| f.output));
     let mut grown = Ok(());
     let outcome = ctx.state.scopes.mutate_var_in_place(
         target,
@@ -140,6 +200,11 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 if is_zsh && *idx < 0 && idx.unsigned_abs() > elems.len() as u64 =>
             {
                 elems.insert(0, text.clone());
+                true
+            }
+            (Value::DenseArray(elems), SubscriptLoc::Range(first, last)) => {
+                let range = ElementSpan::Range(*first, Some(*last)).resolve(elems.len(), base);
+                elems.splice(range, [text.clone()]);
                 true
             }
             (c @ (Value::DenseArray(_) | Value::SparseArray(_)), SubscriptLoc::Index(idx)) => {
@@ -173,18 +238,31 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     match loc {
         SubscriptLoc::Assoc(k) => container.set_assoc(k, text),
-        SubscriptLoc::Index(idx) => match container.set_indexed(idx, base, text) {
-            Err(StateError::BadSubscript) => {
-                warn_bad_element(ctx, unit, target, index);
-                return Ok(coerced);
+        SubscriptLoc::Index(idx) | SubscriptLoc::Range(_, idx) => {
+            match container.set_indexed(idx, base, text) {
+                Err(StateError::BadSubscript) => {
+                    warn_bad_element(ctx, unit, target, index);
+                    return Ok(coerced);
+                }
+                result => result?,
             }
-            result => result?,
-        },
+        }
     }
     ctx.state
         .scopes
         .set_var(target, container, AssignScope::Default, &ctx.state.policy)?;
     Ok(coerced)
+}
+
+impl SubscriptLoc {
+    /// The characters of a string at this place, unless it is a key.
+    const fn span(&self) -> Option<ElementSpan> {
+        match *self {
+            Self::Assoc(_) => None,
+            Self::Index(idx) => Some(ElementSpan::One(idx)),
+            Self::Range(first, last) => Some(ElementSpan::Range(first, Some(last))),
+        }
+    }
 }
 
 /// Warns that `target[index]` lies before the first element. Bash goes on without the write.

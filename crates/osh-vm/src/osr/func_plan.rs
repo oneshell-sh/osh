@@ -6,6 +6,7 @@ use osh_mir::{CmpOp, CompiledPattern, LocalSlot};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
+use crate::osr::int_slot::IntUse;
 use crate::osr::plan::{OsrArrayVar, OsrAssocVar};
 
 /// Storage origin of an integer slot inside a compiled shell function.
@@ -37,31 +38,19 @@ pub(super) enum FuncBytesOrigin {
 pub(super) struct FuncIntVar {
     pub(super) origin: FuncIntOrigin,
     pub(super) slot: LocalSlot,
-    pub(super) written: bool,
     pub(super) conditionally_written: bool,
     pub(super) dirty_slot: Option<LocalSlot>,
-    pub(super) written_as_arith: bool,
-    pub(super) written_as_scalar: bool,
-    pub(super) read_before_write: bool,
-    /// Read as text (`r=$x`); the variable must not carry a display format.
-    pub(super) str_read: bool,
-    /// The text read may see the value at function entry, which must be canonical decimal text.
-    pub(super) str_entry: bool,
+    pub(super) uses: IntUse,
 }
 
 impl FuncIntVar {
-    pub(super) const fn new(origin: FuncIntOrigin) -> Self {
+    pub(super) fn new(origin: FuncIntOrigin) -> Self {
         Self {
             origin,
             slot: LocalSlot(0),
-            written: false,
             conditionally_written: false,
             dirty_slot: None,
-            written_as_arith: false,
-            written_as_scalar: false,
-            read_before_write: false,
-            str_read: false,
-            str_entry: false,
+            uses: IntUse::default(),
         }
     }
 

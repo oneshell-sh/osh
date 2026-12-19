@@ -65,15 +65,17 @@ pub(super) fn try_analyze_inline_call(
             FuncIntOrigin::Global(sym) => {
                 let outer_idx = analyzer.use_int_var(
                     sym,
-                    var.read_before_write,
-                    var.written_as_arith,
-                    var.written_as_scalar,
+                    var.uses.read_before_write,
+                    var.uses.written_as_arith,
+                    var.uses.written_as_scalar,
                 )?;
-                if var.str_read {
-                    let at_entry = var.str_entry && !analyzer.int_assigned.contains(&outer_idx);
+                analyzer.int_vars[outer_idx].uses.literal_base |= var.uses.literal_base;
+                if var.uses.str_read {
+                    let at_entry =
+                        var.uses.str_entry && !analyzer.int_assigned.contains(&outer_idx);
                     analyzer.require_int_text(outer_idx, at_entry)?;
                 }
-                if var.written && !var.conditionally_written {
+                if var.uses.written && !var.conditionally_written {
                     assigned.push(outer_idx);
                 }
                 global_int_map.push(Some(outer_idx));
@@ -325,7 +327,7 @@ pub(super) fn lower_inline_call(
     outer.b.switch_to_block(after_inline_bb);
     for (ci, var) in plan.int_vars.iter().enumerate() {
         if let FuncIntOrigin::Global(_) = var.origin
-            && var.written
+            && var.uses.written
             && let Some(oi) = call.global_int_map[ci]
         {
             live.ints[oi] = after_state.ints[ci];
@@ -348,7 +350,7 @@ pub(super) fn inline_call_writes_sym(unit: &HirUnit, call: &OsrInlineCall, sym: 
     call.callee_plan
         .int_vars
         .iter()
-        .any(|v| v.written && v.origin == FuncIntOrigin::Global(sym))
+        .any(|v| v.uses.written && v.origin == FuncIntOrigin::Global(sym))
         || call.args.iter().any(|arg| match arg {
             OsrInlineArg::PureUnused => false,
             OsrInlineArg::Bytes { expr, .. } => bytes_expr_writes_sym(unit, expr, sym),

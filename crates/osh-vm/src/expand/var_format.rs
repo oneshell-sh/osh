@@ -1,6 +1,7 @@
 //! Zsh variable read-time formatting (`-u`, `-l`, `-L n`, `-R n`, `-Z n`, integer/float flags).
 
 use osh_core::{DialectId, SmallBytes};
+use osh_state::number_format::{format_var_float, format_var_int};
 use osh_state::{CaseMap, Value, VarFlags};
 
 use crate::expand::zsh_flags::ParamVal;
@@ -41,13 +42,12 @@ pub(crate) fn format_borrowed_slot_value(
             ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Scalar))
         }
         Value::Integer(n) => {
-            let formatted =
-                crate::arith::mathfunc::format_var_int(*n, flags, c_bases, octal_zeroes);
+            let formatted = format_var_int(*n, flags, c_bases, octal_zeroes);
             let cased = apply_case_bytes(formatted, flags);
             ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Integer))
         }
         Value::Float(f) => {
-            let formatted = crate::arith::mathfunc::format_var_float(*f, flags);
+            let formatted = format_var_float(*f, flags);
             let cased = apply_case_bytes(formatted, flags);
             ParamVal::Scalar(apply_justify(cased, flags, justify_width, NumKind::Float))
         }

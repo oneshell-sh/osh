@@ -15,6 +15,7 @@ use crate::osr::analyze_helpers::{
     is_plain_named_param, prescan_var_hints, unwrap_single_part,
 };
 use crate::osr::inline_call::try_analyze_inline_call;
+use crate::osr::int_slot::IntUse;
 use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::plan::{
     OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrIntExpr, OsrIntVar, OsrLoopKind,
@@ -119,42 +120,26 @@ impl<'a> Analyzer<'a> {
         {
             return None;
         }
-        let is_write = write_arith || write_scalar;
-        if let Some(&idx) = self.int_index.get(&sym) {
-            let entry = &mut self.int_vars[idx];
-            if is_read {
-                self.int_read[idx] = true;
-                if !entry.written {
-                    entry.read_before_write = true;
-                }
+        let idx = match self.int_index.get(&sym) {
+            Some(&idx) => idx,
+            None => {
+                let idx = self.int_vars.len();
+                self.int_index.insert(sym, idx);
+                self.int_read.push(false);
+                self.int_vars.push(OsrIntVar {
+                    sym,
+                    slot: LocalSlot(0),
+                    conditionally_written: false,
+                    dirty_slot: None,
+                    is_local: false,
+                    uses: IntUse::default(),
+                });
+                idx
             }
-            if is_write {
-                entry.written = true;
-            }
-            if write_arith {
-                entry.written_as_arith = true;
-            }
-            if write_scalar {
-                entry.written_as_scalar = true;
-            }
-            return Some(idx);
-        }
-        let idx = self.int_vars.len();
-        self.int_index.insert(sym, idx);
-        self.int_read.push(is_read);
-        self.int_vars.push(OsrIntVar {
-            sym,
-            slot: LocalSlot(0),
-            written: is_write,
-            conditionally_written: false,
-            dirty_slot: None,
-            written_as_arith: write_arith,
-            written_as_scalar: write_scalar,
-            read_before_write: is_read,
-            is_local: false,
-            str_read: false,
-            str_entry: false,
-        });
+        };
+        self.int_read[idx] |= is_read;
+        let uses = &mut self.int_vars[idx].uses;
+        uses.note(is_read, write_arith, write_scalar);
         Some(idx)
     }
 
@@ -580,9 +565,9 @@ pub(super) fn analyze_osr_loop(
         analyzer.bytes_vars.len(),
     );
     for (idx, var) in analyzer.int_vars.iter_mut().enumerate() {
-        var.conditionally_written = !var.is_local && var.written && !def_ints[idx];
+        var.conditionally_written = !var.is_local && var.uses.written && !def_ints[idx];
         if var.conditionally_written && analyzer.int_read[idx] {
-            var.read_before_write = true;
+            var.uses.read_before_write = true;
         }
     }
     for (idx, var) in analyzer.bytes_vars.iter_mut().enumerate() {

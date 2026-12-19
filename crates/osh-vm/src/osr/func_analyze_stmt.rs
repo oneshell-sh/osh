@@ -347,6 +347,10 @@ impl FuncAnalyzer<'_> {
     }
 
     fn analyze_one_local_arg(&mut self, wid: WordId, force_int: bool) -> Option<FuncStmt> {
+        // A local integer shows the base of the first number stored in it.
+        if force_int && !self.unit.arith_formats.is_empty() {
+            return None;
+        }
         let word = &self.unit.word(wid)?.0;
         if let Some(lit) = literal_text(&word.parts) {
             let bytes = lit.as_bytes();

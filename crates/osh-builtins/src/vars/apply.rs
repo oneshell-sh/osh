@@ -5,12 +5,9 @@ use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, StoreAttr, VmError};
+use osh_vm::{EvalHost, StoreAttr, VmError, adopt_text_base};
 
-use super::format::{
-    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, encode_float_fmt, encode_int_base,
-    format_var_assign_only,
-};
+use super::format::format_var_assign_only;
 use super::subscript::apply_typeset_subscript;
 use super::tied::{
     check_local_special_decl, ensure_special_tied_initialized, materialize_unhidden_lazy_special,
@@ -71,19 +68,21 @@ impl TypesetOpts {
     }
 
     fn format_flag_masks(&self) -> (VarFlags, VarFlags) {
-        let mut add = self.int_base.map_or(VarFlags::empty(), encode_int_base);
+        let mut add = self
+            .int_base
+            .map_or(VarFlags::empty(), VarFlags::of_int_base);
         if let Some(fixed) = self.float_fixed {
-            add |= encode_float_fmt(fixed, self.float_prec);
+            add |= VarFlags::of_float_format(fixed, self.float_prec);
         }
         let mut clear = self.remove_flags;
         if self.int_base.is_some() {
-            clear |= VarFlags::from_bits_retain(INT_BASE_MASK);
+            clear |= VarFlags::INT_BASE | VarFlags::FIXED;
         }
         if self.float_fixed.is_some() {
-            clear |= VarFlags::from_bits_retain(FLOAT_FIXED_BIT);
+            clear |= VarFlags::FIXED;
         }
         if self.float_prec.is_some() {
-            clear |= VarFlags::from_bits_retain(FLOAT_PREC_MASK);
+            clear |= VarFlags::PRECISION;
         }
         (add, clear)
     }
@@ -670,6 +669,9 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             }
         }
 
+        if let Some(text) = val_opt {
+            adopt_text_base(state, sym, text);
+        }
         if name_b == b"PATH" {
             state.path_cache.clear();
         }

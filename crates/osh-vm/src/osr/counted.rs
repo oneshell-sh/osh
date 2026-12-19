@@ -48,7 +48,7 @@ pub(super) fn detect_counted_loop(
                     *b
                 }),
                 OsrIntExpr::Var(b_idx)
-                    if *op == CmpOp::Lt && *b_idx != *iv && !plan.int_vars[*b_idx].written =>
+                    if *op == CmpOp::Lt && *b_idx != *iv && !plan.int_vars[*b_idx].uses.written =>
                 {
                     CountedBound::Var(*b_idx)
                 }
@@ -101,7 +101,7 @@ fn match_arith_upper_bound(
         }),
         ArithExpr::Var(b_sym) if op == ArithBinOp::Lt => {
             let b_idx = *int_index.get(&b_sym)?;
-            if b_idx == iv || plan.int_vars[b_idx].written {
+            if b_idx == iv || plan.int_vars[b_idx].uses.written {
                 return None;
             }
             CountedBound::Var(b_idx)

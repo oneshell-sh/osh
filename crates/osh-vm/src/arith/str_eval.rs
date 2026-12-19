@@ -113,7 +113,7 @@ impl ShellVm {
 pub(crate) fn format_arith_error(msg: &str) -> String {
     if msg.starts_with("bad math expression:")
         || msg.starts_with("invalid base (")
-        || msg == "bad base syntax"
+        || matches!(msg, "bad base syntax" | "bad output format specification")
     {
         msg.to_owned()
     } else {

@@ -7,6 +7,7 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
+use crate::number_format::format_exported_slot;
 use crate::scope::{
     GLOBAL_FRAME_IDX, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError, VarSlot,
 };
@@ -641,37 +642,6 @@ impl ScopeStack {
         }
         self.get(sym, mode).map(|slot| slot.flags)
     }
-}
-
-fn format_exported_slot(slot: &VarSlot, interner: &Interner) -> Option<NulFreeBytes> {
-    let val = slot.value.as_ref()?;
-    if matches!(
-        val,
-        Value::DenseArray(_) | Value::SparseArray(_) | Value::AssocArray(_)
-    ) && !slot.flags.contains(VarFlags::PATH_SPLIT)
-    {
-        return None;
-    }
-    let key = interner.try_resolve(slot.name)?;
-    if key.is_empty() || key.contains(&0) || key.contains(&b'=') {
-        return None;
-    }
-    let sep = if slot.flags.contains(VarFlags::PATH_SPLIT) {
-        slot.tied_peer.map_or(b':', |(_, delim)| delim)
-    } else {
-        b' '
-    };
-    let scalar = val.to_scalar_bytes(sep);
-    let raw_val = scalar.as_bytes();
-    let val_end = raw_val
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(raw_val.len());
-    let mut pair = Vec::with_capacity(key.len() + 1 + val_end);
-    pair.extend_from_slice(key);
-    pair.push(b'=');
-    pair.extend_from_slice(&raw_val[..val_end]);
-    NulFreeBytes::new(pair).ok()
 }
 
 /// Computes `(primary_val, peer_val)` for a tied scalar/array pair with separator `sep`.

@@ -91,16 +91,12 @@ impl FuncAnalyzer<'_> {
                 }
                 self.check_arith(*value)?;
                 let reads_target = !matches!(op, ArithAssignOp::Assign);
-                self.use_int_var(*target, reads_target, true, false)?;
-                Some(())
+                self.use_arith_target(id, *target, reads_target)
             }
             ArithExpr::PreInc { var, index: None }
             | ArithExpr::PreDec { var, index: None }
             | ArithExpr::PostInc { var, index: None }
-            | ArithExpr::PostDec { var, index: None } => {
-                self.use_int_var(*var, true, true, false)?;
-                Some(())
-            }
+            | ArithExpr::PostDec { var, index: None } => self.use_arith_target(id, *var, true),
             ArithExpr::Comma { lhs, rhs } => {
                 self.check_arith(*lhs)?;
                 self.check_arith(*rhs)

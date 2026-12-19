@@ -3,12 +3,13 @@
 use osh_core::{DialectId, SmallBytes, Symbol, is_valid_ident};
 use std::borrow::Cow;
 
-use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
+use osh_hir::{ArithExpr, ArithId, ArithNumberFormat, HirUnit};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::element::{SubscriptLoc, eval_subscript_loc, write_arith_target_at_loc};
+use crate::arith::element::SubscriptLoc;
 use crate::arith::mathfunc::eval_math_func_with_raw;
+use crate::arith::store::NumberStore;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
 use crate::expand::exists::eval_lazy_exists;
@@ -306,6 +307,7 @@ pub(super) fn check_nounset(
                 name.push_str(&format!("[{}]", String::from_utf8_lossy(key.as_bytes())));
             }
             Some(SubscriptLoc::Index(i)) => name.push_str(&format!("[{i}]")),
+            Some(SubscriptLoc::Range(i, j)) => name.push_str(&format!("[{i},{j}]")),
             None => {}
         }
     }
@@ -383,51 +385,16 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+/// Stores `val` in the variable `target`. `format` is what the expression says about showing it.
 pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
     target: Symbol,
-    index: Option<ArithId>,
     val: ArithVal,
+    format: Option<&ArithNumberFormat>,
 ) -> Result<ArithVal, VmError> {
-    if let Some(idx_id) = index {
-        let loc = eval_subscript_loc(ctx, unit, target, idx_id)?;
-        let kind = match loc {
-            SubscriptLoc::Assoc(_) => "association",
-            SubscriptLoc::Index(_) => "array",
-        };
-        crate::vm::assign::special::maybe_warn_nested_var_kind(ctx.state, ctx.world, target, kind);
-        return write_arith_target_at_loc(ctx, unit, target, idx_id, loc, val);
-    }
-
-    let policy = ctx.state.policy.clone();
-    let mode = policy.scope_mode;
-    let existing = ctx.state.scopes.try_get(target, mode)?;
-    let existing_flags = existing.map_or(VarFlags::empty(), |s| s.flags);
-    let existing_is_scalar = existing.is_some_and(|s| {
-        !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
-            && matches!(s.value, Some(Value::Scalar(_)))
-    });
-    let final_val = if existing_flags.contains(VarFlags::FLOAT) {
-        ArithVal::Float(val.to_float())
-    } else if existing_flags.contains(VarFlags::INTEGER) {
-        ArithVal::Int(val.to_int())
-    } else {
-        val
-    };
-    let store_val = if existing_is_scalar
-        || (existing_flags.is_empty()
-            && ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS))
-    {
-        Value::Scalar(final_val.to_small_bytes())
-    } else {
-        final_val.to_value()
-    };
-    crate::vm::assign::special::maybe_warn_nested_var(ctx.state, ctx.world, target, &store_val);
-    ctx.state
-        .scopes
-        .set_var(target, store_val, AssignScope::Default, &policy)?;
-    Ok(final_val)
+    let store = NumberStore::plan(ctx.state, target, val, format)?;
+    crate::vm::assign::special::maybe_warn_nested_var(ctx.state, ctx.world, target, &store.value);
+    store.commit(ctx.state, target, val)
 }
 
 pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(

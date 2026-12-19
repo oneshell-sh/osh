@@ -2,6 +2,7 @@
 
 use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
+use osh_state::number_format::format_var_float;
 use osh_state::{ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
@@ -11,37 +12,6 @@ pub(crate) use super::funcs::{
     apply_function_trace_flags, copy_function_entry, format_autoload_entry, format_function_entry,
 };
 use crate::util::{quote_zsh_minimal, single_quote_bytes, write_all_fd, write_builtin_stderr};
-
-/// Bit shift inside `VarFlags` storing Zsh integer output radix (`2..=36`, `0` = base 10).
-pub(super) const INT_BASE_SHIFT: u32 = 16;
-pub(super) const INT_BASE_MASK: u32 = 0x3f << INT_BASE_SHIFT;
-/// Bit 22 inside `VarFlags`: `1` = fixed-point `typeset -F`, `0` = scientific `typeset -E`.
-pub(super) const FLOAT_FIXED_BIT: u32 = 1 << 22;
-/// Bits 23..28 inside `VarFlags`: Zsh float precision (`1..=63`, `0` = default 10).
-pub(super) const FLOAT_PREC_SHIFT: u32 = 23;
-pub(super) const FLOAT_PREC_MASK: u32 = 0x3f << FLOAT_PREC_SHIFT;
-
-pub(super) fn encode_float_fmt(fixed: bool, prec: Option<u8>) -> VarFlags {
-    let mut bits = if fixed { FLOAT_FIXED_BIT } else { 0 };
-    if let Some(p) = prec {
-        bits |= (u32::from(p.min(63)) & 0x3f) << FLOAT_PREC_SHIFT;
-    }
-    VarFlags::from_bits_retain(bits)
-}
-
-pub(super) fn encode_int_base(base: u8) -> VarFlags {
-    let b = if (2..=36).contains(&base) && base != 10 {
-        u32::from(base)
-    } else {
-        0
-    };
-    VarFlags::from_bits_retain((b & 0x3f) << INT_BASE_SHIFT)
-}
-
-pub(super) fn decode_int_base(flags: VarFlags) -> Option<u8> {
-    let base = ((flags.bits() & INT_BASE_MASK) >> INT_BASE_SHIFT) as u8;
-    ((2..=36).contains(&base) && base != 10).then_some(base)
-}
 
 pub(crate) fn print_vars_matching<W: OsWorld>(
     state: &ShellState,
@@ -317,24 +287,6 @@ fn format_export_readonly_p(
     format_typeset_p_line(state, name, slot, in_fn, false, true, out);
 }
 
-fn format_float_for_display(f: f64, flags: VarFlags) -> String {
-    let fixed = (flags.bits() & FLOAT_FIXED_BIT) != 0;
-    let prec_raw = ((flags.bits() & FLOAT_PREC_MASK) >> FLOAT_PREC_SHIFT) as usize;
-    let prec = if prec_raw == 0 { 10 } else { prec_raw };
-    if fixed {
-        format!("{f:.prec$}")
-    } else {
-        let sig = prec.saturating_sub(1);
-        let s = format!("{f:.sig$e}");
-        if let Some((mant, exp_s)) = s.split_once('e')
-            && let Ok(e) = exp_s.parse::<i32>()
-        {
-            return format!("{mant}e{e:+03}");
-        }
-        s
-    }
-}
-
 pub(super) fn format_var_value_rhs(
     val: &Value,
     flags: VarFlags,
@@ -343,7 +295,7 @@ pub(super) fn format_var_value_rhs(
 ) {
     match val {
         Value::Integer(n) => out.extend_from_slice(n.to_string().as_bytes()),
-        Value::Float(f) => out.extend_from_slice(format_float_for_display(*f, flags).as_bytes()),
+        Value::Float(f) => out.extend_from_slice(format_var_float(*f, flags).as_bytes()),
         Value::Scalar(s) => out.extend_from_slice(&quote_zsh_minimal(s.as_bytes())),
         Value::DenseArray(elems) => {
             if elems.is_empty() {
@@ -444,7 +396,7 @@ fn format_var_type_words(
     let mut words: Vec<String> = Vec::new();
     if slot.flags.contains(VarFlags::INTEGER) {
         words.push("integer".to_owned());
-        if let Some(base) = decode_int_base(slot.flags) {
+        if let Some(base) = slot.flags.int_base() {
             words.push(base.to_string());
         }
     } else if slot.flags.contains(VarFlags::FLOAT) {
@@ -545,11 +497,14 @@ fn format_typeset_p_line(
     let is_local = slot.flags.contains(VarFlags::LOCAL) && in_current_frame;
     if slot.flags.contains(VarFlags::INTEGER) {
         flag_str.push('i');
-        if let Some(base) = decode_int_base(slot.flags) {
+        if let Some(base) = slot.flags.int_base() {
+            if slot.flags.contains(VarFlags::FIXED) {
+                flag_str.push('-');
+            }
             flag_str.push_str(&base.to_string());
         }
     } else if slot.flags.contains(VarFlags::FLOAT) {
-        if (slot.flags.bits() & FLOAT_FIXED_BIT) != 0 {
+        if slot.flags.contains(VarFlags::FIXED) {
             flag_str.push('F');
         } else {
             flag_str.push('E');

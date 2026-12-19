@@ -16,6 +16,7 @@ mod func_lower_expr;
 mod func_plan;
 mod inline_args;
 mod inline_call;
+mod int_slot;
 mod int_text;
 mod lower;
 mod lower_expr;

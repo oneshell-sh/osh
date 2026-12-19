@@ -309,7 +309,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
 
     // Magic, version, schema hash, and wire_bundle_len header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 5);
+    assert_eq!(BYTECODE_CACHE_VERSION, 6);
     assert_ne!(BYTECODE_SCHEMA_HASH, 0);
     assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     let wire_len = u64::from_le_bytes(encoded[72..80].try_into().unwrap()) as usize;

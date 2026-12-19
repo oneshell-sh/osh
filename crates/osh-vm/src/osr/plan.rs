@@ -8,23 +8,17 @@ use osh_mir::{CmpOp, CompiledPattern, LocalSlot};
 use smallvec::SmallVec;
 
 use crate::osr::func_plan::FuncPlan;
+use crate::osr::int_slot::IntUse;
 
 /// Integer variable slot tracked across an OSR-compiled loop.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(super) struct OsrIntVar {
     pub(super) sym: Symbol,
     pub(super) slot: LocalSlot,
-    pub(super) written: bool,
     pub(super) conditionally_written: bool,
     pub(super) dirty_slot: Option<LocalSlot>,
-    pub(super) written_as_arith: bool,
-    pub(super) written_as_scalar: bool,
-    pub(super) read_before_write: bool,
     pub(super) is_local: bool,
-    /// Read as text (`r=$i`, `"x$i"`); the variable must not carry a display format.
-    pub(super) str_read: bool,
-    /// The text read may see the value at OSR entry, which must be canonical decimal text.
-    pub(super) str_entry: bool,
+    pub(super) uses: IntUse,
 }
 
 /// Scalar byte-string variable slot tracked across an OSR-compiled loop.

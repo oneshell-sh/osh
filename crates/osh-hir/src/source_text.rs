@@ -3,7 +3,7 @@
 use osh_core::SmallBytes;
 
 use crate::ids::{ArithId, WordId};
-use crate::stmt::{ArithText, HirUnit};
+use crate::stmt::{ArithNumberFormat, ArithText, HirUnit};
 use crate::word::WordPart;
 
 impl ArithText {
@@ -70,5 +70,18 @@ impl HirUnit {
     pub fn arith_text(&self, id: ArithId) -> Option<&ArithText> {
         let at = self.arith_texts.binary_search_by_key(&id, |t| t.id).ok()?;
         self.arith_texts.get(at)
+    }
+
+    /// Returns the number format recorded for node `id`, if any.
+    #[must_use]
+    pub fn arith_format(&self, id: ArithId) -> Option<&ArithNumberFormat> {
+        if self.arith_formats.is_empty() {
+            return None;
+        }
+        let at = self
+            .arith_formats
+            .binary_search_by_key(&id, |f| f.id)
+            .ok()?;
+        self.arith_formats.get(at)
     }
 }

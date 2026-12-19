@@ -13,7 +13,6 @@ use crate::osr::func_analyze::FuncAnalyzer;
 use crate::osr::func_plan::FuncIntOrigin;
 
 /// Variable attributes whose `$var` text is not the plain decimal form of its integer value.
-/// Bits 16..=21 hold a non-decimal `typeset -i N` output radix.
 const INT_TEXT_REJECT_FLAGS: VarFlags = VarFlags::FLOAT
     .union(VarFlags::SPECIAL)
     .union(VarFlags::LEFT_JUSTIFY)
@@ -21,7 +20,7 @@ const INT_TEXT_REJECT_FLAGS: VarFlags = VarFlags::FLOAT
     .union(VarFlags::ZERO_FILL)
     .union(VarFlags::LOWERCASE)
     .union(VarFlags::UPPERCASE)
-    .union(VarFlags::from_bits_retain(0x3f << 16));
+    .union(VarFlags::INT_BASE);
 
 /// Parses `b` only when it is exactly the shell's decimal rendering of an `i64` (`0`, `-5`, `42`).
 pub(super) fn parse_canonical_decimal(b: &[u8]) -> Option<i64> {
@@ -75,8 +74,8 @@ impl Analyzer<'_> {
     /// Records a text read of `idx`, rejecting loops whose OSR entry guard would fail right away.
     pub(super) fn require_int_text(&mut self, idx: usize, at_entry: bool) -> Option<()> {
         let var = &mut self.int_vars[idx];
-        var.str_read = true;
-        var.str_entry |= at_entry;
+        var.uses.str_read = true;
+        var.uses.str_entry |= at_entry;
         let slot = self
             .state
             .scopes
@@ -111,8 +110,8 @@ impl FuncAnalyzer<'_> {
     pub(super) fn note_text_read(&mut self, idx: usize) {
         let at_entry = !self.int_assigned.contains(&idx);
         let var = &mut self.int_vars[idx];
-        var.str_read = true;
-        var.str_entry |= at_entry;
+        var.uses.str_read = true;
+        var.uses.str_entry |= at_entry;
     }
 
     /// Records `dst=$src` between integer slots. A local `dst` only passes the requirement on to
@@ -140,19 +139,19 @@ impl FuncAnalyzer<'_> {
         while changed {
             changed = false;
             for &(dst, src, src_at_entry) in &self.int_copies {
-                if !self.int_vars[dst].str_read {
+                if !self.int_vars[dst].uses.str_read {
                     continue;
                 }
                 let var = &mut self.int_vars[src];
-                changed |= !var.str_read || (src_at_entry && !var.str_entry);
-                var.str_read = true;
-                var.str_entry |= src_at_entry;
+                changed |= !var.uses.str_read || (src_at_entry && !var.uses.str_entry);
+                var.uses.str_read = true;
+                var.uses.str_entry |= src_at_entry;
             }
         }
         let reads_empty_local = self
             .int_vars
             .iter()
-            .any(|v| v.str_entry && matches!(v.origin, FuncIntOrigin::Local(_)));
+            .any(|v| v.uses.str_entry && matches!(v.origin, FuncIntOrigin::Local(_)));
         (!reads_empty_local).then_some(())
     }
 }

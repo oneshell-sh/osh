@@ -158,7 +158,7 @@ pub(super) fn build_func_mir(
     let mut dirty_slots = Vec::new();
     let mut int_dirty_idx = vec![None; int_vars.len()];
     for (idx, var) in int_vars.iter_mut().enumerate() {
-        if var.is_global() && var.written && var.conditionally_written {
+        if var.is_global() && var.uses.written && var.conditionally_written {
             let slot = add_slot(&mut b, Symbol(0), MirTy::Int64);
             var.dirty_slot = Some(slot);
             int_dirty_idx[idx] = Some(dirty_slots.len());
@@ -284,7 +284,7 @@ pub(super) fn build_func_mir(
     // Return block: commit only non-local mutated variables + dirty flags + exact status.
     ctx.b.switch_to_block(return_bb);
     for (idx, var) in ctx.int_vars.iter().enumerate() {
-        if var.is_global() && var.written {
+        if var.is_global() && var.uses.written {
             ctx.b
                 .store_local_int(var.slot, return_state.ints[idx], span);
         }

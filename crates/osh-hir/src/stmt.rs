@@ -16,6 +16,28 @@ pub struct ArithText {
     pub token: u32,
 }
 
+/// The format `[#base_group]` selects for the numbers an expression prints.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct ArithOutput {
+    pub base: Option<u8>,
+    /// `[##base]`: the digits without `base#`.
+    pub no_radix: bool,
+    /// How many digits `_` separates, or 0 for none.
+    pub sep_group: u8,
+}
+
+/// What Zsh has read of an expression when it evaluates node `id`, as far as it decides how a
+/// variable shows the number stored in it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct ArithNumberFormat {
+    pub id: ArithId,
+    /// The base of the last number written with one, such as `0xff` or `2#101`.
+    pub literal_base: Option<u8>,
+    pub output: Option<ArithOutput>,
+}
+
 /// Arena-backed semantic IR unit produced by a shell frontend parser.
 #[derive(Clone, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -40,6 +62,8 @@ pub struct HirUnit {
     pub expanded_ariths: Vec<(ArithId, ArithId)>,
     /// Source text of Bash arithmetic nodes that need it at runtime, sorted by node.
     pub arith_texts: Vec<ArithText>,
+    /// Number formats of Zsh assignments and whole expressions, sorted by node.
+    pub arith_formats: Vec<ArithNumberFormat>,
     /// Subscripts of parameter expansions as they were written, sorted by word. See
     /// [`Self::subscript_text`].
     pub subscript_texts: Vec<(WordId, SmallBytes)>,
@@ -73,6 +97,7 @@ impl HirUnit {
             subscript_ariths: Vec::new(),
             expanded_ariths: Vec::new(),
             arith_texts: Vec::new(),
+            arith_formats: Vec::new(),
             subscript_texts: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,

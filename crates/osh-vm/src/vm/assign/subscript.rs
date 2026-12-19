@@ -17,7 +17,7 @@ use crate::error::VmError;
 use crate::expand::param::label::{arith_subscript_source, name_element};
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
-use crate::store_attr::StoreAttr;
+use crate::store_attr::{StoreAttr, store_text};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::resolve_var_name_lossy;
@@ -318,6 +318,10 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(VmError::Runtime(
                     "attempt to add to slice of a numeric variable".to_owned(),
                 ));
+            }
+            if existing_kind == SubscriptTargetKind::Numeric {
+                // A number has no characters, so the subscript does not matter.
+                return store_text(var, rhs.into_scalar(), ctx.state, ctx.world, ctx.host);
             }
             let key = index.index_text(ctx, unit)?;
             let cur = ctx

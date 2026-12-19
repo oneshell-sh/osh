@@ -110,9 +110,11 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     let a_lz = u.alloc_arith(ArithExpr::LeadingZeroInt(SmallBytes::from("077")), sp(4, 7));
     let a_fmt = u.alloc_arith(
         ArithExpr::Format {
-            base: Some(16),
-            no_radix: true,
-            sep_group: Some(4),
+            output: ArithOutput {
+                base: Some(16),
+                no_radix: true,
+                sep_group: 4,
+            },
             expr: a_call,
         },
         sp(4, 12),

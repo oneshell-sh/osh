@@ -5,6 +5,7 @@ use smallvec::SmallVec;
 
 use crate::ids::{ArithId, CondId, StmtId, WordId};
 use crate::param_flags::{NO_FLAGS, ZshFlags};
+use crate::stmt::ArithOutput;
 
 /// Structured shell word expression with zero private-use sentinel bytes.
 #[derive(
@@ -586,11 +587,9 @@ pub enum ArithExpr {
     },
     /// Leading-zero integer literal (`077`, `09`) resolved dynamically per `OCTAL_ZEROES`.
     LeadingZeroInt(SmallBytes),
-    /// Zsh `[#base]` / `[##base]` / `[#base_group]` output formatting wrapper.
+    /// The value of a whole Zsh expression that contains `[#base_group]`.
     Format {
-        base: Option<u8>,
-        no_radix: bool,
-        sep_group: Option<u8>,
+        output: ArithOutput,
         expr: ArithId,
     },
     /// Deferred runtime math syntax error (Zsh returns status 1 at evaluation time).

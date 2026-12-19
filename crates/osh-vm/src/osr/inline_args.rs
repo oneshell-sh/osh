@@ -37,7 +37,7 @@ impl ParamUse {
             .find(|v| v.origin == FuncIntOrigin::Positional(pos));
         Self {
             int: int_var.is_some(),
-            int_text: int_var.is_some_and(|v| v.str_entry),
+            int_text: int_var.is_some_and(|v| v.uses.str_entry),
             bytes: plan
                 .bytes_vars
                 .iter()
@@ -59,7 +59,7 @@ pub(super) fn analyze_call_args(
 ) -> Option<Vec<OsrInlineArg>> {
     // A missing argument expands to empty text, which no integer can represent.
     if plan.int_vars.iter().any(|v| {
-        v.str_entry
+        v.uses.str_entry
             && matches!(v.origin, FuncIntOrigin::Positional(pos) if pos as usize > words.len())
     }) {
         return None;

@@ -49,6 +49,7 @@ mod exec_tables;
 pub mod hot_options;
 mod jobs;
 pub mod module_features;
+pub mod number_format;
 pub mod private_fd;
 pub mod scope;
 mod scope_frame;

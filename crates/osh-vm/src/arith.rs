@@ -4,10 +4,12 @@ mod element;
 pub(crate) mod mathfunc;
 mod ops;
 pub(crate) mod parse;
+pub(crate) mod store;
 pub(crate) mod str_eval;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordId};
+use osh_state::number_format::{format_zsh_arith_float, format_zsh_arith_int};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
@@ -16,14 +18,13 @@ use crate::arith::element::{
     write_arith_target_at_loc,
 };
 pub use crate::arith::mathfunc::eval_math_func;
-use crate::arith::mathfunc::{
-    eval_math_func_with_raw, format_wrong_arity, format_zsh_arith_float, format_zsh_arith_int,
-};
+use crate::arith::mathfunc::{eval_math_func_with_raw, format_wrong_arity};
 use crate::arith::ops::eval_binary_op;
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
 use crate::arith::parse::{
     eval_char_literal, read_char_code_var, read_var_arith, write_arith_target,
 };
+use crate::arith::store::format_number;
 pub(crate) use crate::arith::str_eval::{eval_rand48, signed_int_constant, stored_int};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
@@ -194,31 +195,9 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         ArithExpr::CharLiteral { raw, next_byte } => {
             eval_char_literal(ctx, raw.as_bytes(), *next_byte).map(ArithVal::Int)
         }
-        ArithExpr::Format {
-            base,
-            no_radix,
-            sep_group,
-            expr: inner,
-        } => {
-            let v = eval_arith(ctx, unit, *inner)?;
-            let c_bases = ctx.state.hot_opt(osh_state::HotOptions::C_BASES);
-            let octal_zeroes = ctx.state.hot_opt(osh_state::HotOptions::OCTAL_ZEROES);
-            let group = sep_group.unwrap_or(0);
-            if v.is_float() {
-                Ok(ArithVal::FormattedFloat {
-                    value: v.to_float(),
-                    sep_group: group,
-                })
-            } else {
-                Ok(ArithVal::FormattedInt {
-                    value: v.to_int(),
-                    base: base.unwrap_or(10),
-                    no_radix: *no_radix,
-                    sep_group: group,
-                    c_bases,
-                    octal_zeroes,
-                })
-            }
+        ArithExpr::Format { output, expr } => {
+            let v = eval_arith(ctx, unit, *expr)?;
+            Ok(format_number(ctx.state, v, *output))
         }
         ArithExpr::Error(msg) => Err(str_eval::syntax_error(
             ctx.state,
@@ -252,10 +231,10 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
             let _ = eval_arith(ctx, unit, *lhs)?;
             eval_arith(ctx, unit, *rhs)
         }
-        ArithExpr::PreInc { var, index } => eval_inc_dec(ctx, unit, *var, *index, 1, true),
-        ArithExpr::PreDec { var, index } => eval_inc_dec(ctx, unit, *var, *index, -1, true),
-        ArithExpr::PostInc { var, index } => eval_inc_dec(ctx, unit, *var, *index, 1, false),
-        ArithExpr::PostDec { var, index } => eval_inc_dec(ctx, unit, *var, *index, -1, false),
+        ArithExpr::PreInc { var, index } => eval_inc_dec(ctx, unit, id, *var, *index, 1, true),
+        ArithExpr::PreDec { var, index } => eval_inc_dec(ctx, unit, id, *var, *index, -1, true),
+        ArithExpr::PostInc { var, index } => eval_inc_dec(ctx, unit, id, *var, *index, 1, false),
+        ArithExpr::PostDec { var, index } => eval_inc_dec(ctx, unit, id, *var, *index, -1, false),
     }
 }
 
@@ -555,7 +534,7 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let value = eval_arith(ctx, unit, value_id)?;
         let loc = eval_subscript_loc(ctx, unit, target, index)?;
-        return write_arith_target_at_loc(ctx, unit, target, index, loc, value);
+        return write_arith_target_at_loc(ctx, unit, (id, target, index), loc, value);
     }
     let loc = index
         .map(|index| eval_subscript_loc(ctx, unit, target, index))
@@ -592,14 +571,17 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
     match loc.zip(index) {
-        Some((loc, index)) => write_arith_target_at_loc(ctx, unit, target, index, loc, result),
-        None => write_arith_target(ctx, unit, target, None, result),
+        Some((loc, index)) => {
+            write_arith_target_at_loc(ctx, unit, (id, target, index), loc, result)
+        }
+        None => write_arith_target(ctx, target, result, unit.arith_format(id)),
     }
 }
 
 fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    id: ArithId,
     var: Symbol,
     index: Option<ArithId>,
     delta: i64,
@@ -626,8 +608,8 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
         ArithVal::Int(cur.to_int().wrapping_add(delta))
     };
     let stored = match loc.zip(index) {
-        Some((loc, index)) => write_arith_target_at_loc(ctx, unit, var, index, loc, next)?,
-        None => write_arith_target(ctx, unit, var, None, next)?,
+        Some((loc, index)) => write_arith_target_at_loc(ctx, unit, (id, var, index), loc, next)?,
+        None => write_arith_target(ctx, var, next, unit.arith_format(id))?,
     };
     Ok(if is_pre { stored } else { cur })
 }

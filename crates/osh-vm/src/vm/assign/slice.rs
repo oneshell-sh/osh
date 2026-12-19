@@ -259,6 +259,60 @@ fn resolve_single_pos(idx: i64, len: usize, base: ArrayBase) -> usize {
     }
 }
 
+/// The part of a string or an array that a subscript names.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum ElementSpan {
+    One(i64),
+    /// `[first,last]`, up to the end without `last`.
+    Range(i64, Option<i64>),
+}
+
+impl ElementSpan {
+    /// Returns the positions the span covers among `len` elements.
+    pub(crate) fn resolve(self, len: usize, base: ArrayBase) -> std::ops::Range<usize> {
+        match self {
+            // Before the first element and after the last one there is nothing to replace.
+            Self::One(idx) if is_neg_oob(idx, len) => 0..0,
+            Self::One(idx) => {
+                let pos = resolve_single_pos(idx, len, base).min(len);
+                pos..(pos + 1).min(len)
+            }
+            Self::Range(first, last) => {
+                let lo = resolve_start_unclamped(first, len, base).min(len);
+                let hi = last.map_or(len, |last| resolve_slice_end(last, len, base).min(len));
+                lo..hi.max(lo)
+            }
+        }
+    }
+
+    /// Returns the bytes of `text` the span covers, counting characters if `utf8` is set.
+    pub(crate) fn resolve_in_text(
+        self,
+        text: &[u8],
+        base: ArrayBase,
+        utf8: bool,
+    ) -> std::ops::Range<usize> {
+        if !utf8 {
+            return self.resolve(text.len(), base);
+        }
+        let bounds = crate::expand::locale::utf8_char_boundaries(text);
+        let chars = self.resolve(bounds.len() - 1, base);
+        bounds[chars.start]..bounds[chars.end]
+    }
+
+    /// Replaces what the span covers of `text`.
+    pub(crate) fn replace_in_text(
+        self,
+        text: &[u8],
+        rhs: &[u8],
+        base: ArrayBase,
+        utf8: bool,
+    ) -> SmallBytes {
+        let range = self.resolve_in_text(text, base, utf8);
+        splice_bytes(text, range.start, range.end, rhs)
+    }
+}
+
 /// Applies `s[idx]=val`, `s[i,j]=val`, `s[idx]+=val`, or `s[i,j]+=val` on a scalar string.
 pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -270,63 +324,37 @@ pub(super) fn apply_scalar_subscript_assign<W: OsWorld, B: BuiltinDispatcher<W>>
 ) -> Result<SmallBytes, VmError> {
     let base = ctx.state.policy.array_base;
     let raw = scalar.as_bytes();
-    let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-    let bounds: Option<Vec<usize>> = utf8.then(|| crate::expand::locale::utf8_char_boundaries(raw));
-    let len = bounds.as_ref().map_or(raw.len(), |b| b.len() - 1);
-    let to_byte =
-        |pos: usize| -> usize { bounds.as_ref().map_or(pos, |b| b[pos.min(b.len() - 1)]) };
-
-    if let Some(comma) = find_top_level_comma(key_bytes) {
-        let start = coerce_scalar_to_arith(ctx, &key_bytes[..comma], 0)?.to_int();
-        let rhs_s = &key_bytes[comma + 1..];
-        let end = (!rhs_s.iter().all(u8::is_ascii_whitespace))
-            .then(|| coerce_scalar_to_arith(ctx, rhs_s, 0).map(|v| v.to_int()))
-            .transpose()?;
-        if append {
-            let end_idx = end.unwrap_or_else(|| default_end_idx(len, base));
-            let pos = resolve_slice_end(end_idx, len, base).min(len);
-            let bpos = to_byte(pos);
-            return Ok(splice_bytes(raw, bpos, bpos, rhs.as_bytes()));
+    let mut span = match find_top_level_comma(key_bytes) {
+        Some(comma) => {
+            let first = coerce_scalar_to_arith(ctx, &key_bytes[..comma], 0)?.to_int();
+            let last = &key_bytes[comma + 1..];
+            let last = (!last.iter().all(u8::is_ascii_whitespace))
+                .then(|| coerce_scalar_to_arith(ctx, last, 0).map(|v| v.to_int()))
+                .transpose()?;
+            ElementSpan::Range(first, last)
         }
-        let lo = resolve_start_unclamped(start, len, base).min(len);
-        let hi = end
-            .map_or(len, |e| resolve_slice_end(e, len, base).min(len))
-            .max(lo);
-        return Ok(splice_bytes(raw, to_byte(lo), to_byte(hi), rhs.as_bytes()));
-    }
-
-    let idx = coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int();
+        None => ElementSpan::One(coerce_scalar_to_arith(ctx, key_bytes, 0)?.to_int()),
+    };
+    let utf8 = crate::expand::locale::active_str_indexing(ctx).is_utf8();
     if append {
-        let pos = resolve_slice_end(idx, len, base).min(len);
-        let bpos = to_byte(pos);
-        return Ok(splice_bytes(raw, bpos, bpos, rhs.as_bytes()));
+        let last = match span {
+            ElementSpan::One(idx) => Some(idx),
+            ElementSpan::Range(_, last) => last,
+        };
+        let end = ElementSpan::Range(i64::from(base == ArrayBase::OneBased), last)
+            .resolve_in_text(raw, base, utf8)
+            .end;
+        return Ok(splice_bytes(raw, end, end, rhs.as_bytes()));
     }
-
-    // Non-append single char replacement.
-    let mut idx = idx;
-    if base == ArrayBase::OneBased && idx == 0 {
-        if ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
-            idx = 1;
-        } else {
+    if base == ArrayBase::OneBased && span == ElementSpan::One(0) {
+        if !ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT) {
             return Err(VmError::Runtime(format!(
                 "{var_name}: assignment to invalid subscript range"
             )));
         }
+        span = ElementSpan::One(1);
     }
-    if is_neg_oob(idx, len) {
-        return Ok(concat_bytes(rhs.as_bytes(), raw));
-    }
-    let pos = resolve_single_pos(idx, len, base);
-    if pos >= len {
-        Ok(concat_bytes(raw, rhs.as_bytes()))
-    } else {
-        Ok(splice_bytes(
-            raw,
-            to_byte(pos),
-            to_byte(pos + 1),
-            rhs.as_bytes(),
-        ))
-    }
+    Ok(span.replace_in_text(raw, rhs.as_bytes(), base, utf8))
 }
 
 fn resolve_start_unclamped(idx: i64, len: usize, base: ArrayBase) -> usize {

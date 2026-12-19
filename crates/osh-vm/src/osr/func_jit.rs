@@ -24,7 +24,8 @@ use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, FuncSlotLayout, build_func_mir};
 use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin};
 use crate::osr::inline_args::unquoted_args_allow_osr;
-use crate::osr::int_text::{int_text_is_exact, parse_canonical_decimal};
+use crate::osr::int_slot::{JUSTIFY_FLAGS, load_int, store_int};
+use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::state_bridge::{funcnest_allows_call, locate_plain_slot};
 use crate::osr::{FUNC_CACHE_LOOP_ID, OsrCacheEntry};
 use crate::traits::BuiltinDispatcher;
@@ -35,10 +36,6 @@ pub(crate) const FUNC_JIT_THRESHOLD: u32 = 16;
 
 /// Consecutive speculative fallback deopts before marking a function ineligible.
 const MAX_DEOPT_STREAK: u32 = 64;
-
-const FUNC_FORMAT_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
-    .union(VarFlags::RIGHT_JUSTIFY)
-    .union(VarFlags::ZERO_FILL);
 
 /// Compiled native Whole-Function JIT entry paired with its slot layout and precompiled patterns.
 #[derive(Debug)]
@@ -404,11 +401,11 @@ fn populate_and_validate_func_inputs(
             FuncIntOrigin::Local(_) => 0i64,
             FuncIntOrigin::ArgCount => i64::try_from(args.len()).unwrap_or(i64::MAX),
             FuncIntOrigin::Positional(pos) => match args.get((pos - 1) as usize) {
-                None if var.str_entry => return Ok(false),
+                None if var.uses.str_entry => return Ok(false),
                 None => 0i64,
                 Some(s) => {
                     let bytes = s.as_bytes();
-                    if var.str_entry && parse_canonical_decimal(bytes).is_none() {
+                    if var.uses.str_entry && parse_canonical_decimal(bytes).is_none() {
                         return Ok(false);
                     }
                     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -421,54 +418,10 @@ fn populate_and_validate_func_inputs(
                 }
             },
             FuncIntOrigin::Global(sym) => {
-                let Ok(slot_opt) = state.scopes.try_get(sym, mode) else {
+                let Some(init_val) = load_int(state, sym, var.uses) else {
                     return Ok(false);
                 };
-                if var.str_read && !int_text_is_exact(slot_opt, var.str_entry) {
-                    return Ok(false);
-                }
-                match slot_opt {
-                    None => {
-                        if state.policy.nounset && var.read_before_write {
-                            return Ok(false);
-                        }
-                        0i64
-                    }
-                    Some(slot) => {
-                        if slot.flags.intersects(VarFlags::SPECIAL | FUNC_FORMAT_FLAGS) {
-                            return Ok(false);
-                        }
-                        if var.written
-                            && (slot.tied_peer.is_some()
-                                || slot.flags.intersects(
-                                    VarFlags::READONLY
-                                        | VarFlags::FLOAT
-                                        | VarFlags::LOWERCASE
-                                        | VarFlags::UPPERCASE,
-                                ))
-                        {
-                            return Ok(false);
-                        }
-                        if slot.flags.contains(VarFlags::FLOAT) {
-                            return Ok(false);
-                        }
-                        match &slot.value {
-                            None => 0i64,
-                            Some(Value::Integer(n)) => *n,
-                            Some(Value::Scalar(s)) => {
-                                let bytes = s.as_bytes();
-                                if bytes.iter().all(u8::is_ascii_whitespace) {
-                                    0i64
-                                } else if let Some(n) = stored_int(state, bytes) {
-                                    n
-                                } else {
-                                    return Ok(false);
-                                }
-                            }
-                            Some(_) => return Ok(false),
-                        }
-                    }
-                }
+                init_val
             }
         };
         local_slots[var.slot.index()] = init_val as u64;
@@ -494,7 +447,7 @@ fn populate_and_validate_func_inputs(
                         SmallBytes::empty()
                     }
                     Some(slot) => {
-                        if slot.flags.intersects(VarFlags::SPECIAL | FUNC_FORMAT_FLAGS) {
+                        if slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
                             return Ok(false);
                         }
                         if var.written
@@ -532,7 +485,7 @@ fn populate_and_validate_func_inputs(
         let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
             return Ok(false);
         };
-        if slot.flags.intersects(VarFlags::SPECIAL | FUNC_FORMAT_FLAGS) {
+        if slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
             return Ok(false);
         }
         let Some(Value::DenseArray(ref elems)) = slot.value else {
@@ -554,8 +507,7 @@ fn populate_and_validate_func_inputs(
         let ScopeCell::Slot(ref slot) = state.scopes.frames[fi].slots[si] else {
             return Ok(false);
         };
-        if slot.tied_peer.is_some() || slot.flags.intersects(VarFlags::SPECIAL | FUNC_FORMAT_FLAGS)
-        {
+        if slot.tied_peer.is_some() || slot.flags.intersects(VarFlags::SPECIAL | JUSTIFY_FLAGS) {
             return Ok(false);
         }
         if assoc.written
@@ -598,20 +550,8 @@ fn writeback_func_outputs(
         let FuncIntOrigin::Global(sym) = var.origin else {
             continue;
         };
-        if var.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
-            let val = local_slots[var.slot.index()] as i64;
-            let keep_scalar = state.scopes.get(sym, policy.scope_mode).is_some_and(|s| {
-                !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
-                    && matches!(s.value, Some(Value::Scalar(_)))
-            });
-            let value = if (var.written_as_scalar && !var.written_as_arith) || keep_scalar {
-                Value::Scalar(SmallBytes::from(val.to_string()))
-            } else {
-                Value::Integer(val)
-            };
-            state
-                .scopes
-                .set_var(sym, value, AssignScope::Default, &policy)?;
+        if var.uses.written && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0) {
+            store_int(state, sym, local_slots[var.slot.index()] as i64, var.uses)?;
         }
     }
 

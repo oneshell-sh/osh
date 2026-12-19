@@ -78,7 +78,7 @@ pub(super) fn build_osr_mir(
     let mut dirty_slots = Vec::new();
     let mut int_dirty_idx = vec![None; int_vars.len()];
     for (idx, var) in int_vars.iter_mut().enumerate() {
-        if var.written && var.conditionally_written {
+        if var.uses.written && var.conditionally_written {
             let slot = add_slot(&mut b, Symbol(0), MirTy::Int64);
             var.dirty_slot = Some(slot);
             int_dirty_idx[idx] = Some(dirty_slots.len());
@@ -527,7 +527,7 @@ fn emit_slot_stores(
     status_slot: LocalSlot,
 ) {
     for (idx, var) in ctx.int_vars.iter().enumerate() {
-        if var.written {
+        if var.uses.written {
             ctx.b.store_local_int(var.slot, state.ints[idx], ctx.span);
         }
     }
