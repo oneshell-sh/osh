@@ -113,6 +113,13 @@ impl ShellState {
         SmallBytes::from(letters)
     }
 
+    /// The value of the `set -o` option `name`, if Bash has it.
+    #[must_use]
+    pub fn get_bash_option(&self, name: &str) -> Option<bool> {
+        self.list_bash_options()
+            .find_map(|(known, on)| (known == name).then_some(on))
+    }
+
     /// Every `set -o` option with its value.
     pub fn list_bash_options(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
         SET_OPTIONS.iter().map(|option| {

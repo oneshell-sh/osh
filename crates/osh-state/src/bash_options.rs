@@ -40,11 +40,19 @@ struct ShoptSpec {
 /// Supported Bash 5.x `shopt` options in strictly sorted ASCII order.
 const BASH_SHOPT_SPECS: &[ShoptSpec] = &[
     ShoptSpec {
+        name: "array_expand_once",
+        backing: ShoptBacking::Tracked(false),
+    },
+    ShoptSpec {
         name: "assoc_expand_once",
         backing: ShoptBacking::Tracked(false),
     },
     ShoptSpec {
         name: "autocd",
+        backing: ShoptBacking::Tracked(false),
+    },
+    ShoptSpec {
+        name: "bash_source_fullpath",
         backing: ShoptBacking::Tracked(false),
     },
     ShoptSpec {
@@ -222,6 +230,10 @@ const BASH_SHOPT_SPECS: &[ShoptSpec] = &[
     ShoptSpec {
         name: "nocasematch",
         backing: ShoptBacking::NoCaseMatch,
+    },
+    ShoptSpec {
+        name: "noexpand_translation",
+        backing: ShoptBacking::Tracked(false),
     },
     ShoptSpec {
         name: "nullglob",

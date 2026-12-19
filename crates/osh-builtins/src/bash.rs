@@ -9,23 +9,7 @@ use osh_vm::{ControlFlow, EvalHost, VmError};
 use crate::flags::FlagParser;
 use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
-/// Bash `set -o` option names exposed by `shopt -o`.
-const SET_O_NAMES: &[(&str, &str)] = &[
-    ("allexport", "allexport"),
-    ("braceexpand", "braceexpand"),
-    ("errexit", "errexit"),
-    ("hashall", "hashall"),
-    ("interactive-comments", "interactivecomments"),
-    ("monitor", "monitor"),
-    ("noclobber", "noclobber"),
-    ("noexec", "noexec"),
-    ("noglob", "noglob"),
-    ("nounset", "nounset"),
-    ("pipefail", "pipefail"),
-    ("posix", "posixbuiltins"),
-    ("verbose", "verbose"),
-    ("xtrace", "xtrace"),
-];
+const SHOPT_USAGE: &[u8] = b"shopt: usage: shopt [-pqsu] [-o] [optname ...]\n";
 
 /// `shopt [-pqsu] [-o] [optname ...]`
 pub(crate) fn builtin_shopt<W: OsWorld>(
@@ -48,7 +32,11 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             b'q' => quiet = true,
             b'p' => print_reusable = true,
             b'o' => use_set_o = true,
-            _ => return Ok(fp.bad_option(state, world, "shopt", c)),
+            _ => {
+                let status = fp.bad_option(state, world, "shopt", c);
+                write_all_fd(world, Fd::STDERR, SHOPT_USAGE)?;
+                return Ok(status);
+            }
         }
     }
     if set_mode && unset_mode {
@@ -83,10 +71,12 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
         };
         if set_mode || unset_mode {
             let val = set_mode;
-            let res = if use_set_o {
-                set_o_option(state, name, val)
-            } else {
+            let res = if !use_set_o {
                 state.set_bash_shopt(name, val)
+            } else if state.set_bash_option(name, val) {
+                Ok(())
+            } else {
+                Err(format!("{name}: invalid option name"))
             };
             if let Err(msg) = res {
                 write_builtin_stderr(state, world, "shopt", &msg);
@@ -94,7 +84,7 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
             }
         } else {
             let cur = if use_set_o {
-                get_o_option(state, name)
+                state.get_bash_option(name)
             } else {
                 state.get_bash_shopt(name)
             };
@@ -108,12 +98,9 @@ pub(crate) fn builtin_shopt<W: OsWorld>(
                     }
                 }
                 None => {
-                    write_builtin_stderr(
-                        state,
-                        world,
-                        "shopt",
-                        &format!("{name}: invalid shell option name"),
-                    );
+                    let kind = if use_set_o { "option" } else { "shell option" };
+                    let message = format!("{name}: invalid {kind} name");
+                    write_builtin_stderr(state, world, "shopt", &message);
                     status = ExitStatus::FAILURE;
                 }
             }
@@ -135,13 +122,18 @@ fn list_shopts<W: OsWorld>(
         return Ok(ExitStatus::SUCCESS);
     }
     if use_set_o {
-        for &(display, _) in SET_O_NAMES {
-            let on = get_o_option(state, display).unwrap_or(false);
+        let mut out = String::new();
+        for (name, on) in state.list_bash_options() {
             if (only_on && !on) || (only_off && on) {
                 continue;
             }
-            print_one_shopt(world, display, on, reusable, true)?;
+            out += &if reusable {
+                format!("set {}o {name}\n", if on { '-' } else { '+' })
+            } else {
+                format!("{name:<15}\t{}\n", if on { "on" } else { "off" })
+            };
         }
+        write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
         return Ok(ExitStatus::SUCCESS);
     }
     for (name, on) in state.list_bash_shopts() {
@@ -160,69 +152,13 @@ fn print_one_shopt<W: OsWorld>(
     reusable: bool,
     use_set_o: bool,
 ) -> Result<(), VmError> {
-    let line = if reusable {
-        if use_set_o {
-            let flag = if on { "-o" } else { "+o" };
-            format!("set {flag} {name}\n")
-        } else {
-            let flag = if on { "-s" } else { "-u" };
-            format!("shopt {flag} {name}\n")
-        }
-    } else {
-        let state_str = if on { "on" } else { "off" };
-        format!("{name:<16}\t{state_str}\n")
+    let line = match (reusable, use_set_o) {
+        (true, true) => format!("set {}o {name}\n", if on { '-' } else { '+' }),
+        (true, false) => format!("shopt {} {name}\n", if on { "-s" } else { "-u" }),
+        (false, _) => format!("{name:<20}\t{}\n", if on { "on" } else { "off" }),
     };
     write_all_fd(world, Fd::STDOUT, line.as_bytes())?;
     Ok(())
-}
-
-fn resolve_set_o_name(name: &str) -> Option<&'static str> {
-    SET_O_NAMES
-        .iter()
-        .find(|&&(disp, _)| disp == name)
-        .map(|&(_, zsh)| zsh)
-}
-
-fn get_o_option(state: &ShellState, name: &str) -> Option<bool> {
-    if name == "noglob" {
-        return state.get_zsh_option("glob").map(|g| !g);
-    }
-    if name == "noexec" {
-        return Some(state.no_exec);
-    }
-    if name == "noclobber" {
-        return Some(state.policy.noclobber);
-    }
-    if name == "nounset" {
-        return Some(state.policy.nounset);
-    }
-    let mapped = resolve_set_o_name(name)?;
-    state.get_zsh_option(mapped)
-}
-
-fn set_o_option(state: &mut ShellState, name: &str, val: bool) -> Result<(), String> {
-    if name == "noglob" {
-        return state
-            .set_zsh_option("glob", !val)
-            .map_err(|e| e.to_string());
-    }
-    if name == "noexec" {
-        state.no_exec = val;
-        return Ok(());
-    }
-    if name == "noclobber" {
-        state.policy_mut().noclobber = val;
-        state.sync_hot_options();
-        return Ok(());
-    }
-    if name == "nounset" {
-        state.policy_mut().nounset = val;
-        return Ok(());
-    }
-    let Some(mapped) = resolve_set_o_name(name) else {
-        return Err(format!("{name}: invalid option name"));
-    };
-    state.set_zsh_option(mapped, val).map_err(|e| e.to_string())
 }
 
 /// `mapfile` / `readarray` (`[-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C cb] [-c quantum] [array]`)
