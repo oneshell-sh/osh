@@ -1,23 +1,24 @@
 //! Simple command dispatch, variable assignment application, PATH lookup caching, and signal traps.
 
-use std::io;
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger, Value};
-use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
+use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec, SysError};
 
 use crate::arith::builtin_may_mutate_export_flags;
 use crate::error::VmError;
 use crate::expand::expand_command_argv;
-use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
+use crate::redir::{SavedFdFrame, apply_redirs};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::AssignOutcome;
 use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
+use crate::vm::diag::write_diag_stderr;
+use crate::vm::launch_error::LaunchError;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 use crate::vm::sticky::parse_emulate_c_sticky;
@@ -269,12 +270,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             AutoloadOutcome::NotFound => {
                 if !spec.silent {
-                    let _ = write_stderr_msg(
-                        ctx.state,
-                        ctx.world,
-                        cmd_name.as_bytes(),
-                        "function definition file not found",
-                    );
+                    let name = String::from_utf8_lossy(cmd_name.as_bytes());
+                    let text = format!("{name}: function definition file not found");
+                    write_diag_stderr(ctx.state, ctx.world, None, text.as_bytes());
                 }
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
@@ -577,8 +575,7 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     let cmd = argv[0].as_bytes();
     let has_slash = cmd.contains(&b'/');
     if has_slash && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
-        let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "restricted");
-        return Ok(ExitStatus::FAILURE);
+        return Ok(LaunchError::Restricted.report(ctx.state, ctx.world, cmd, None));
     }
     let program = if has_slash {
         let Ok(nfb) = NulFreeBytes::new(cmd) else {
@@ -592,23 +589,19 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             if let Some(found) = resolve_command_path(ctx, cmd) {
                 found
             } else {
-                let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "no such file or directory");
-                return Ok(ExitStatus::NOT_FOUND);
+                let error = LaunchError::System(SysError::NOT_FOUND);
+                return Ok(error.report(ctx.state, ctx.world, cmd, None));
             }
         } else if ctx.world.spawn_validates_program() {
             nfb
         } else {
-            let err_pair = match ctx.world.stat(&nfb) {
-                Ok(m) if m.is_dir => Some(("is a directory", ExitStatus::NOT_EXECUTABLE)),
-                Ok(m) if (m.mode & 0o111) == 0 => {
-                    Some(("permission denied", ExitStatus::NOT_EXECUTABLE))
-                }
+            let error = match ctx.world.stat(&nfb) {
+                Ok(m) if m.is_dir || (m.mode & 0o111) == 0 => Some(SysError::PERMISSION_DENIED),
                 Ok(_) => None,
-                Err(_) => Some(("no such file or directory", ExitStatus::NOT_FOUND)),
+                Err(_) => Some(SysError::NOT_FOUND),
             };
-            if let Some((msg, st)) = err_pair {
-                let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
-                return Ok(st);
+            if let Some(error) = error {
+                return Ok(report_launch_failure(ctx, cmd, &nfb, error));
             }
             nfb
         }
@@ -627,8 +620,8 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             let dialect = ctx.state.policy.dialect;
             return ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &invoke);
         }
-        let _ = write_stderr_msg(ctx.state, ctx.world, cmd, "command not found");
-        return Ok(ExitStatus::NOT_FOUND);
+        let error = LaunchError::unresolved(ctx.state.policy.dialect, cmd);
+        return Ok(error.report(ctx.state, ctx.world, cmd, None));
     };
 
     let mut fg = FgJobControl::enter(ctx.state, ctx.world);
@@ -661,8 +654,10 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     match ctx.world.spawn_external_with_envp(&spec, envp) {
         Ok(pid) => finish_spawned_child(ctx, &mut fg, pid, argv),
-        Err(err) if err.to_io_error().kind() == io::ErrorKind::NotFound => {
-            if is_exec_file(ctx.world, &spec.program)
+        Err(err) => {
+            if err.is_not_found()
+                && ctx.state.policy.dialect == DialectId::Zsh
+                && is_exec_file(ctx.world, &spec.program)
                 && let Some(new_spec) = crate::vm::autoload::build_slashless_shebang_spec(
                     ctx,
                     &spec,
@@ -672,26 +667,19 @@ fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 return finish_spawned_child(ctx, &mut fg, pid, argv);
             }
-            let msg = if has_slash {
-                "no such file or directory"
-            } else {
-                "command not found"
-            };
-            let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
-            Ok(ExitStatus::NOT_FOUND)
+            Ok(report_launch_failure(ctx, cmd, &spec.program, err))
         }
-        Err(err) if err.to_io_error().kind() == io::ErrorKind::PermissionDenied => {
-            let is_dir = has_slash && ctx.world.stat(&spec.program).is_ok_and(|m| m.is_dir);
-            let msg = if is_dir {
-                "is a directory"
-            } else {
-                "permission denied"
-            };
-            let _ = write_stderr_msg(ctx.state, ctx.world, cmd, msg);
-            Ok(ExitStatus::NOT_EXECUTABLE)
-        }
-        Err(err) => Err(VmError::Sys(err)),
     }
+}
+
+fn report_launch_failure<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    cmd: &[u8],
+    program: &NulFreeBytes,
+    error: SysError,
+) -> ExitStatus {
+    LaunchError::new(ctx.state.policy.dialect, ctx.world, program, error)
+        .report(ctx.state, ctx.world, cmd, None)
 }
 
 fn finish_spawned_child<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -720,18 +708,5 @@ fn format_argv_cmd(argv: &[SmallBytes]) -> SmallBytes {
             .map(SmallBytes::as_bytes)
             .collect::<Vec<_>>()
             .join(&b' '),
-    )
-}
-
-fn write_stderr_msg<W: OsWorld>(
-    state: &osh_state::ShellState,
-    world: &mut W,
-    cmd: &[u8],
-    msg: &str,
-) -> Result<(), osh_sys::SysError> {
-    write_all_fd(
-        world,
-        Fd::STDERR,
-        &crate::vm::diag::format_exec_stderr_msg(state, cmd, msg),
     )
 }

@@ -7,13 +7,13 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, LaunchError, VmError};
 
 use crate::flags::FlagParser;
 use crate::registry::{dispatch_builtin, is_builtin_for_dialect};
 use crate::util::{
     quote_zsh_minimal, resolve_all_path_execs, resolve_path_exec, write_all_fd,
-    write_builtin_stderr, write_shell_stderr,
+    write_builtin_stderr,
 };
 
 /// Sorted table of Zsh 5.9.2 reserved words for `whence` / `type`.
@@ -239,13 +239,15 @@ fn spawn_external_direct<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
-    let Some(program) = resolve_path_exec(state, world, cmd, path_override) else {
-        write_shell_stderr(
-            state,
-            world,
-            &format!("command not found: {}", String::from_utf8_lossy(cmd)),
+    let program = if cmd.contains(&b'/') {
+        NulFreeBytes::new(cmd).ok()
+    } else {
+        resolve_path_exec(state, world, cmd, path_override)
+    };
+    let Some(program) = program else {
+        return Ok(
+            LaunchError::unresolved(state.policy.dialect, cmd).report(state, world, cmd, None)
         );
-        return Ok(ExitStatus::NOT_FOUND);
     };
     let mut c_argv = Vec::with_capacity(argv.len());
     for a in argv {
@@ -265,7 +267,13 @@ fn spawn_external_direct<W: OsWorld>(
         pgid: None,
         reset_signals: SignalSet::EMPTY,
     };
-    let pid = world.spawn_external(&spec)?;
+    let pid = match world.spawn_external(&spec) {
+        Ok(pid) => pid,
+        Err(error) => {
+            let error = LaunchError::new(state.policy.dialect, world, &spec.program, error);
+            return Ok(error.report(state, world, cmd, None));
+        }
+    };
     loop {
         match world.wait_pid(pid, WaitOpts::default()) {
             Ok(WaitStatus::Exited(st)) => return Ok(st),

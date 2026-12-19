@@ -5,8 +5,8 @@ mod alias;
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_state::{ShellState, TrapAction, TrapTrigger};
-use osh_sys::{OsWorld, SigDisp};
+use osh_state::{Message, ShellState, TrapAction, TrapTrigger};
+use osh_sys::{OsWorld, SigDisp, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::test_expr::run_test;
@@ -344,20 +344,25 @@ fn run_source<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     let Some(resolved) = resolve_source_path(state, world, file.as_bytes(), cwd_first) else {
-        write_builtin_stderr(
-            state,
-            world,
-            cmd_name,
-            &format!(
-                "no such file or directory: {}",
-                String::from_utf8_lossy(file.as_bytes())
-            ),
-        );
+        let is_zsh = state.policy.dialect == DialectId::Zsh;
+        let text = state.message(Message::System {
+            subject: &String::from_utf8_lossy(file.as_bytes()),
+            reason: &SysError::NOT_FOUND.reason(),
+        });
+        if is_zsh {
+            write_builtin_stderr(state, world, cmd_name, &text);
+        } else {
+            write_shell_stderr(state, world, &text);
+        }
         if posix_fatal {
             state.last_status = ExitStatus::FAILURE;
             return Err(VmError::Exit(ExitStatus::FAILURE));
         }
-        return Ok(ExitStatus::NOT_FOUND);
+        return Ok(if is_zsh {
+            ExitStatus::NOT_FOUND
+        } else {
+            ExitStatus::FAILURE
+        });
     };
     let is_empty_source = NulFreeBytes::new(resolved.as_bytes())
         .ok()

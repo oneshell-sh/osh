@@ -4,6 +4,7 @@ pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
 pub(crate) mod diag;
+pub(crate) mod launch_error;
 mod line_cache;
 mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;

@@ -162,7 +162,10 @@ pub(super) fn build_slashless_shebang_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
     spec: &osh_sys::SpawnSpec,
     pgid: Option<osh_core::Pgid>,
 ) -> Option<osh_sys::SpawnSpec> {
-    let (interp, opt_arg) = read_slashless_shebang(ctx.world, &spec.program)?;
+    let (interp, opt_arg) = read_shebang(ctx.world, &spec.program)?;
+    if interp.contains(&b'/') {
+        return None;
+    }
     let resolved = crate::vm::exec::resolve_command_path(ctx, &interp)?;
     let mut new_argv = Vec::with_capacity(spec.argv.len() + 2);
     new_argv.push(resolved.clone());
@@ -181,8 +184,8 @@ pub(super) fn build_slashless_shebang_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
     ))
 }
 
-/// Parses a slashless `#!<interp>[ <arg>]` shebang line from an executable script (max 128 bytes).
-pub(super) fn read_slashless_shebang<W: OsWorld>(
+/// Parses the `#!<interp>[ <arg>]` line of an executable script (max 128 bytes).
+pub(crate) fn read_shebang<W: OsWorld>(
     world: &mut W,
     program: &NulFreeBytes,
 ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
@@ -207,7 +210,7 @@ pub(super) fn read_slashless_shebang<W: OsWorld>(
         .position(|b| matches!(b, b' ' | b'\t'))
         .unwrap_or(trimmed.len());
     let interp = &trimmed[..split];
-    if interp.is_empty() || interp.contains(&b'/') {
+    if interp.is_empty() {
         return None;
     }
     let opt_arg = trimmed[split..].trim_ascii();

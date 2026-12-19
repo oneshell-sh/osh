@@ -106,30 +106,6 @@ pub(crate) fn write_builtin_stderr<W: OsWorld>(
     let _ = write_all_fd(world, Fd::STDERR, &buf);
 }
 
-/// Formats a POSIX `errno` in Zsh's lowercase `strerror` style (e.g. `no such file or directory`).
-#[must_use]
-pub(crate) fn zsh_errno_msg(errno: i32) -> String {
-    match errno {
-        2 => "no such file or directory".to_owned(),
-        9 => "bad file descriptor".to_owned(),
-        13 => "permission denied".to_owned(),
-        20 => "not a directory".to_owned(),
-        36 => "file name too long".to_owned(),
-        40 => "too many levels of symbolic links".to_owned(),
-        other => {
-            let raw = std::io::Error::from_raw_os_error(other).to_string();
-            let trimmed = raw
-                .rsplit_once(" (os error ")
-                .map_or(raw.as_str(), |(head, _)| head);
-            let mut chars = trimmed.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
-                None => String::new(),
-            }
-        }
-    }
-}
-
 /// Returns `true` when `MULTIBYTE` is enabled and the effective locale (`LC_ALL` > `LC_CTYPE` >
 /// `LANG`) is UTF-8 rather than `C`/`POSIX`.
 #[must_use]

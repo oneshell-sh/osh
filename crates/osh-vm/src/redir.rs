@@ -7,7 +7,7 @@ use std::io;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
-use osh_state::{Value, VarFlags};
+use osh_state::{Message, Value, VarFlags};
 use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError};
 
 pub use self::frame::SavedFdFrame;
@@ -500,10 +500,9 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let allow_empty = meta.size == 0 && ctx.state.hot_opt(osh_state::HotOptions::CLOBBER_EMPTY);
         if !allow_empty {
-            return Err(VmError::Runtime(format!(
-                "file exists: {}",
-                String::from_utf8_lossy(raw_path)
-            )));
+            return Err(VmError::Runtime(ctx.state.message(Message::FileExists {
+                path: &String::from_utf8_lossy(raw_path),
+            })));
         }
     }
     let flags = match mode {
@@ -532,18 +531,10 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
         },
     };
     ctx.world.open_fd(&path, flags, 0o666).map_err(|err| {
-        let path_s = String::from_utf8_lossy(raw_path);
-        match err.to_io_error().kind() {
-            io::ErrorKind::NotFound => {
-                VmError::Runtime(format!("no such file or directory: {path_s}"))
-            }
-            io::ErrorKind::PermissionDenied => {
-                VmError::Runtime(format!("permission denied: {path_s}"))
-            }
-            io::ErrorKind::IsADirectory => VmError::Runtime(format!("is a directory: {path_s}")),
-            io::ErrorKind::AlreadyExists => VmError::Runtime(format!("file exists: {path_s}")),
-            _ => VmError::Sys(err),
-        }
+        VmError::Runtime(ctx.state.message(Message::System {
+            subject: &String::from_utf8_lossy(raw_path),
+            reason: &err.reason(),
+        }))
     })
 }
 

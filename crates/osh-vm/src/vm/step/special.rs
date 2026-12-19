@@ -21,6 +21,7 @@ use crate::vm::assign::special::{
 };
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
+use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::wait_for_exit_status;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
@@ -251,16 +252,19 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let dec_shlvl = !clear_env && (ctx.state.subshell_depth == 0 || ctx.vm.in_tail_exec);
     let argv0_env = crate::vm::unwind::adjust_owned_child_env(ctx.state, &mut envp, dec_shlvl);
 
-    let Some(program) = resolve_command_path(ctx, rest[0].as_bytes()) else {
+    let command = rest[0].as_bytes();
+    let program = if command.contains(&b'/') {
+        NulFreeBytes::new(command).ok()
+    } else {
+        resolve_command_path(ctx, command)
+    };
+    let Some(program) = program else {
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
-        let msg = format!(
-            "command not found: {}",
-            String::from_utf8_lossy(rest[0].as_bytes())
-        );
-        write_diag_stderr(ctx.state, ctx.world, Some("exec"), msg.as_bytes());
-        ctx.state.last_status = ExitStatus::NOT_FOUND;
-        return Err(VmError::Exit(ExitStatus::NOT_FOUND));
+        let error = LaunchError::unresolved(ctx.state.policy.dialect, command);
+        let status = error.report(ctx.state, ctx.world, command, Some("exec"));
+        ctx.state.last_status = status;
+        return Err(VmError::Exit(status));
     };
 
     let first_arg = argv0_override.or(argv0_env).unwrap_or_else(|| {
@@ -286,7 +290,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
     let status = match ctx.world.spawn_external(&spec) {
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
-        Err(_) => ExitStatus::NOT_FOUND,
+        Err(error) => {
+            let error = LaunchError::new(ctx.state.policy.dialect, ctx.world, &spec.program, error);
+            error.report(ctx.state, ctx.world, command, None)
+        }
     };
     let _ = saved.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);

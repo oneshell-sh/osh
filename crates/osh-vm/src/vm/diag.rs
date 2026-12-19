@@ -7,7 +7,6 @@ use osh_sys::OsWorld;
 use crate::error::VmError;
 use crate::redir::write_all_fd;
 use crate::vm::unwind::format_vm_err;
-use crate::vm::xtrace::format_zsh_visible_bytes;
 
 /// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
 pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
@@ -68,48 +67,6 @@ pub(crate) fn write_diag_stderr<W: OsWorld>(
     buf.extend_from_slice(msg);
     buf.push(b'\n');
     let _ = write_all_fd(world, Fd::STDERR, &buf);
-}
-
-/// Zsh writes the text of a system error in lower case, C libraries and Bash do not.
-fn capitalized_errno(msg: &str) -> std::borrow::Cow<'_, str> {
-    match msg {
-        "command not found" => msg.into(),
-        _ => {
-            let mut chars = msg.chars();
-            chars.next().map_or_else(Default::default, |first| {
-                format!("{}{}", first.to_uppercase(), chars.as_str()).into()
-            })
-        }
-    }
-}
-
-/// Formats a command-not-found / ENOENT / exec diagnostic line respecting dialect word order.
-pub(crate) fn format_exec_stderr_msg(state: &ShellState, cmd: &[u8], msg: &str) -> Vec<u8> {
-    if state.policy.dialect != DialectId::Zsh {
-        let mut buf = state.diag_prefix(None);
-        for part in [cmd, b": ", capitalized_errno(msg).as_bytes(), b"\n"] {
-            buf.extend_from_slice(part);
-        }
-        return buf;
-    }
-    let mut buf = vm_zsh_diag_prefix(state, None);
-    buf.reserve(cmd.len() + msg.len() + 4);
-    let vis = format_zsh_visible_bytes(state, cmd);
-    let msg_first = matches!(
-        msg,
-        "command not found" | "no such file or directory" | "is a directory" | "permission denied"
-    );
-    if msg_first {
-        buf.extend_from_slice(msg.as_bytes());
-        buf.extend_from_slice(b": ");
-        buf.extend_from_slice(&vis);
-    } else {
-        buf.extend_from_slice(&vis);
-        buf.extend_from_slice(b": ");
-        buf.extend_from_slice(msg.as_bytes());
-    }
-    buf.push(b'\n');
-    buf
 }
 
 /// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.

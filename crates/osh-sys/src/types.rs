@@ -50,6 +50,10 @@ impl SysError {
         Self { errno, context }
     }
 
+    pub const NOT_FOUND: Self = Self::new(libc::ENOENT, "lookup");
+    pub const PERMISSION_DENIED: Self = Self::new(libc::EACCES, "lookup");
+    pub const IS_A_DIRECTORY: Self = Self::new(libc::EISDIR, "lookup");
+
     /// Returns the raw POSIX `errno` value.
     #[inline]
     #[must_use]
@@ -90,6 +94,30 @@ impl SysError {
     #[must_use]
     pub const fn is_not_found(self) -> bool {
         self.errno == libc::ENOENT
+    }
+
+    /// Returns `true` if `errno` is `EACCES`.
+    #[inline]
+    #[must_use]
+    pub const fn is_permission_denied(self) -> bool {
+        self.errno == libc::EACCES
+    }
+
+    /// Returns `true` if `errno` is `ENOEXEC`.
+    #[inline]
+    #[must_use]
+    pub const fn is_exec_format(self) -> bool {
+        self.errno == libc::ENOEXEC
+    }
+
+    /// The text of the C library for `errno`, such as `No such file or directory`.
+    #[must_use]
+    pub fn reason(self) -> String {
+        let mut text = self.to_io_error().to_string();
+        if let Some(end) = text.rfind(" (os error ") {
+            text.truncate(end);
+        }
+        text
     }
 
     /// Returns `true` if `errno` is `ECHILD`.

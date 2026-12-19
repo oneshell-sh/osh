@@ -19,6 +19,15 @@ pub enum Message<'a> {
     BadOption {
         option: &'a str,
     },
+    /// The system refused to do something with `subject`, for the `reason` the C library gives.
+    System {
+        subject: &'a str,
+        reason: &'a str,
+    },
+    /// `noclobber` keeps a redirection from overwriting `path`.
+    FileExists {
+        path: &'a str,
+    },
     /// No variable or function is called `name`.
     NotFound {
         name: &'a str,
@@ -36,9 +45,26 @@ impl Message<'_> {
             Self::NotIdentifier { text } => format!("`{text}': not a valid identifier"),
             Self::BadOption { option } if is_zsh => format!("bad option: {option}"),
             Self::BadOption { option } => format!("{option}: invalid option"),
+            Self::System { subject, reason } if is_zsh => {
+                format!("{}: {subject}", lowercase_first(reason))
+            }
+            Self::System { subject, reason } => format!("{subject}: {reason}"),
+            Self::FileExists { path } if is_zsh => format!("file exists: {path}"),
+            Self::FileExists { path } => format!("{path}: cannot overwrite existing file"),
             Self::NotFound { name } if is_zsh => format!("no such variable: {name}"),
             Self::NotFound { name } => format!("{name}: not found"),
         }
+    }
+}
+
+/// Zsh writes the texts of the C library in lower case, except `I/O error`.
+fn lowercase_first(reason: &str) -> String {
+    let mut chars = reason.chars();
+    match chars.next() {
+        Some(first) if !reason.starts_with("I/O") => {
+            format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+        }
+        _ => reason.to_owned(),
     }
 }
 

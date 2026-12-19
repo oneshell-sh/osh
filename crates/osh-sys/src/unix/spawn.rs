@@ -1,6 +1,7 @@
 //! Process spawning (`posix_spawn` fast path + async-signal-safe `fork`/`execve`) and
 //! single-threaded forked `multios` tee/cat helpers for [`crate::UnixWorld`].
 
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::ptr;
 
@@ -372,24 +373,70 @@ fn spawn_via_posix_spawn(
     let attr_ptr = attr.as_ref().map_or(ptr::null(), SpawnAttr::as_ptr);
     let mut child_pid: libc::pid_t = 0;
 
-    // SAFETY: `spec.program`, `argv_ptrs`, and `envp_ptrs` hold valid NUL-terminated C strings
-    // kept alive across the call, terminated by null pointers. `actions_ptr` and `attr_ptr`
-    // are either null or point to initialized `posix_spawn` objects kept alive across the call.
-    // POSIX guarantees `posix_spawn` does not mutate `argv` or `envp` string contents.
-    let rc = unsafe {
-        libc::posix_spawn(
-            &raw mut child_pid,
-            spec.program.as_c_str().as_ptr(),
-            actions_ptr,
-            attr_ptr,
-            argv_ptrs.as_ptr(),
-            envp_ptrs.as_ptr(),
-        )
+    let mut spawn = |program: &CStr, argv: &[*mut libc::c_char]| {
+        // SAFETY: `program`, `argv`, and `envp_ptrs` hold valid NUL-terminated C strings kept alive
+        // across the call, terminated by null pointers. `actions_ptr` and `attr_ptr` are either
+        // null or point to initialized `posix_spawn` objects kept alive across the call. POSIX
+        // guarantees `posix_spawn` does not mutate `argv` or `envp` string contents.
+        unsafe {
+            libc::posix_spawn(
+                &raw mut child_pid,
+                program.as_ptr(),
+                actions_ptr,
+                attr_ptr,
+                argv.as_ptr(),
+                envp_ptrs.as_ptr(),
+            )
+        }
     };
+    let program = spec.program.as_c_str();
+    let mut rc = spawn(program, argv_ptrs);
+    if rc == libc::ENOEXEC && is_shell_text(program) {
+        rc = spawn(SCRIPT_SHELL, &script_shell_argv(program, argv_ptrs));
+    }
     if rc != 0 {
         return Err(SysError::new(rc, "posix_spawn"));
     }
     Ok(Pid(child_pid))
+}
+
+/// Runs executable files that have no `#!` line.
+const SCRIPT_SHELL: &CStr = c"/bin/sh";
+
+/// The arguments that make [`SCRIPT_SHELL`] run `program` with the arguments in `argv`.
+fn script_shell_argv(program: &CStr, argv: &[*mut libc::c_char]) -> Vec<*mut libc::c_char> {
+    let mut shell_argv = Vec::with_capacity(argv.len() + 2);
+    shell_argv.push(SCRIPT_SHELL.as_ptr().cast_mut());
+    if matches!(program.to_bytes().first(), Some(b'-' | b'+')) {
+        shell_argv.push(c"--".as_ptr().cast_mut());
+    }
+    shell_argv.push(program.as_ptr().cast_mut());
+    shell_argv.extend_from_slice(&argv[1..]);
+    shell_argv
+}
+
+/// Whether a file that the kernel does not recognize can be a shell script: its first line must
+/// not have a NUL byte. Makes only async-signal-safe calls.
+fn is_shell_text(program: &CStr) -> bool {
+    let mut head = [0u8; 128];
+    // SAFETY: `program` is NUL-terminated, `head` is valid storage, and the descriptor is closed
+    // before it can be used for anything else.
+    let len = unsafe {
+        let fd = libc::open(program.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return false;
+        }
+        let len = libc::read(fd, head.as_mut_ptr().cast::<libc::c_void>(), head.len());
+        let _ = libc::close(fd);
+        len
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    !head[..len]
+        .iter()
+        .take_while(|&&byte| byte != b'\n')
+        .any(|&byte| byte == 0)
 }
 
 fn spawn_via_fork_exec(
@@ -403,6 +450,7 @@ fn spawn_via_fork_exec(
     let program_ptr = spec.program.as_c_str().as_ptr();
     fill_cstr_ptrs_mut(argv_ptrs, &spec.argv, Some(&spec.program));
     fill_cstr_ptrs_mut(envp_ptrs, envp, None);
+    let shell_argv = script_shell_argv(spec.program.as_c_str(), argv_ptrs);
     let cwd_ptr = spec.cwd.as_ref().map(|p| p.as_c_str().as_ptr());
     let pgid = spec.pgid.map(|p| p.0);
     let reset_mask = spec.reset_signals.as_raw();
@@ -530,6 +578,16 @@ fn spawn_via_fork_exec(
             argv_ptrs.as_ptr().cast::<*const libc::c_char>(),
             envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
         );
+        if *crate::signal::errno_ptr() == libc::ENOEXEC {
+            if is_shell_text(spec.program.as_c_str()) {
+                libc::execve(
+                    SCRIPT_SHELL.as_ptr(),
+                    shell_argv.as_ptr().cast::<*const libc::c_char>(),
+                    envp_ptrs.as_ptr().cast::<*const libc::c_char>(),
+                );
+            }
+            libc::_exit(126);
+        }
         libc::_exit(127);
     }
 }

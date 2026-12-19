@@ -15,14 +15,12 @@ pub(crate) use lookup::{
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{
-    get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr, zsh_errno_msg,
-};
+use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr};
 
 #[derive(Copy, Clone, Default)]
 struct CdOpts {
@@ -174,11 +172,10 @@ fn change_directory<W: OsWorld>(
                 state,
                 world,
                 "cd",
-                &format!(
-                    "{}: {}",
-                    zsh_errno_msg(err.errno()),
-                    String::from_utf8_lossy(target.as_bytes())
-                ),
+                &state.message(Message::System {
+                    subject: &String::from_utf8_lossy(target.as_bytes()),
+                    reason: &err.reason(),
+                }),
             );
             return Ok(ExitStatus::FAILURE);
         }
