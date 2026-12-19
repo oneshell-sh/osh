@@ -10,8 +10,9 @@ use crate::expand::{Segment, WordFragment, combine_fragments, expand_part, expan
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// Hard safety cap on generated brace sequence elements to prevent OOM DoS.
-const MAX_BRACE_EXPANSION_ITEMS: usize = 65_536;
+/// Cap on the words of one brace expansion, far above what scripts use, so that a mistyped bound
+/// reports an error instead of using up the memory.
+const MAX_BRACE_EXPANSION_ITEMS: usize = 1 << 24;
 
 pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
