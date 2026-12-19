@@ -10,15 +10,13 @@ use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hot_options::HotOptions;
+pub use crate::scope_frame::ScopeFrame;
 use crate::scope_ops::{apply_scope_flags, prepare_value, split_tied_pair};
 use crate::tables::{FunctionEntry, TrapTable};
 use crate::value::{Value, VarFlags};
 
 /// Maximum nameref redirection depth before rejecting as a cycle.
 pub const MAX_NAMEREF_HOPS: usize = 16;
-
-/// Slot count threshold above which a [`ScopeFrame`] builds its lazy hash index.
-const LINEAR_SCAN_LIMIT: usize = 8;
 
 /// Index of the shell-global scope frame.
 pub(crate) const GLOBAL_FRAME_IDX: usize = 0;
@@ -161,86 +159,6 @@ pub enum ScopeKind {
     },
     LexicalBlock,
     TempEnv,
-}
-
-/// Single scope frame holding dense variable slots and a lazy symbol-to-slot index.
-#[derive(Clone, Debug)]
-pub struct ScopeFrame {
-    pub kind: ScopeKind,
-    pub slots: Vec<ScopeCell>,
-    pub index: Option<FxHashMap<Symbol, u32>>,
-    pub(crate) touched_export: bool,
-}
-
-impl ScopeFrame {
-    /// Creates an empty scope frame with zero heap allocations.
-    #[must_use]
-    pub const fn new(kind: ScopeKind) -> Self {
-        Self {
-            kind,
-            slots: Vec::new(),
-            index: None,
-            touched_export: false,
-        }
-    }
-
-    /// Finds the dense slot index for `name` within this frame.
-    #[must_use]
-    pub fn find_slot(&self, name: Symbol) -> Option<usize> {
-        if let Some(ref map) = self.index {
-            map.get(&name).map(|&idx| idx as usize)
-        } else {
-            self.slots
-                .iter()
-                .position(|cell| matches!(cell, ScopeCell::Slot(slot) if slot.name == name))
-        }
-    }
-
-    /// Materializes `self.index` if not already populated.
-    pub fn ensure_index(&mut self) -> &mut FxHashMap<Symbol, u32> {
-        if self.index.is_none() {
-            let mut map = FxHashMap::with_capacity_and_hasher(self.slots.len(), Default::default());
-            for (idx, cell) in self.slots.iter().enumerate() {
-                if let ScopeCell::Slot(slot) = cell {
-                    let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
-                    map.insert(slot.name, idx_u32);
-                }
-            }
-            self.index = Some(map);
-        }
-        self.index.as_mut().expect("index just initialized")
-    }
-
-    pub(super) fn push_slot(&mut self, slot: VarSlot) -> usize {
-        let name = slot.name;
-        let idx = self.slots.len();
-        self.slots.push(ScopeCell::Slot(slot));
-        if let Some(ref mut map) = self.index {
-            let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
-            map.insert(name, idx_u32);
-        } else if self.slots.len() > LINEAR_SCAN_LIMIT {
-            self.ensure_index();
-        }
-        idx
-    }
-
-    pub(crate) fn set_non_slot_cell(&mut self, name: Symbol, cell: ScopeCell) -> usize {
-        let map = self.ensure_index();
-        if let Some(&existing) = map.get(&name) {
-            let idx = existing as usize;
-            self.slots[idx] = cell;
-            idx
-        } else {
-            let idx = self.slots.len();
-            let idx_u32 = u32::try_from(idx).expect("scope frame exceeded u32::MAX slots");
-            self.slots.push(cell);
-            self.index
-                .as_mut()
-                .expect("index initialized")
-                .insert(name, idx_u32);
-            idx
-        }
-    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

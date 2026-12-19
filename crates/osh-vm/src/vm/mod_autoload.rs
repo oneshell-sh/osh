@@ -143,7 +143,7 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
                 String::from_utf8_lossy(canon.as_bytes()),
                 String::from_utf8_lossy(feat.format_spec().as_bytes()),
             );
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             ctx.state
                 .modules
                 .features
@@ -170,7 +170,7 @@ pub(crate) fn try_autoload_module_feature<W: OsWorld, B: BuiltinDispatcher<W>>(
                 String::from_utf8_lossy(canon.as_bytes()),
                 String::from_utf8_lossy(name),
             );
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
         }
         Ok(ModAutoloadOutcome::Failed)
     }

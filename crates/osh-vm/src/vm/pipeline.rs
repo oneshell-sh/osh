@@ -181,10 +181,10 @@ fn finish_child_and_exit<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             if log_err {
                 let text = match &err {
-                    VmError::State(se) => se.format_with_interner(&ctx.state.interner),
+                    VmError::State(se) => ctx.state.describe_error(se),
                     other => other.to_string(),
                 };
-                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, text.as_bytes());
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, text.as_bytes());
             }
             ExitStatus::FAILURE
         }

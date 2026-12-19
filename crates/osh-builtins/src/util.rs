@@ -30,9 +30,9 @@ fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
     if state.policy.dialect == DialectId::Zsh {
         for frame in state.eval_context.iter().rev() {
             match frame.as_bytes() {
-                b"shfunc" | b"file" => return state.zsh_diag_prefix(builtin),
+                b"shfunc" | b"file" => return state.diag_prefix(builtin),
                 b"eval" if state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
-                    return state.zsh_diag_prefix(builtin);
+                    return state.diag_prefix(builtin);
                 }
                 b"cmdarg" => {
                     let label: &[u8] = state
@@ -80,7 +80,7 @@ fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
             }
         }
     }
-    state.zsh_diag_prefix(builtin)
+    state.diag_prefix(builtin)
 }
 
 /// Writes a shell-level diagnostic line without a builtin prefix, matching Zsh `zerr`.

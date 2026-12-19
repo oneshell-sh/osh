@@ -42,13 +42,16 @@
 //! ```
 
 pub mod bash_options;
+mod bash_set;
 pub mod comp_state;
+mod diag;
 mod exec_tables;
 pub mod hot_options;
 mod jobs;
 pub mod module_features;
 pub mod private_fd;
 pub mod scope;
+mod scope_frame;
 mod scope_nameref;
 mod scope_ops;
 pub mod shell_state;
@@ -66,6 +69,7 @@ mod tests;
 #[cfg(test)]
 mod tests_zsh;
 
+pub use diag::Message;
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
@@ -75,7 +79,7 @@ pub use scope::{
 };
 pub use scope_ops::InPlaceOutcome;
 pub use shell_state::{
-    DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
+    CommandSource, DEFAULT_MAX_CALL_DEPTH, ResolvedOption, ShellState, ZshOption, resolve_option,
 };
 pub use tables::{
     AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,

@@ -63,7 +63,7 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map_err(|_| VmError::Runtime("invalid UTF-8 in =~ regular expression".to_owned()))?;
     let rematch_pcre = ctx.state.hot_opt(osh_state::HotOptions::REMATCH_PCRE);
     if !rematch_pcre && pat_str.contains("[:ascii:]") {
-        crate::vm::xtrace::write_diag_stderr(
+        crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
             None,

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod dialect_dispatch;
 mod histfile;
 pub mod interactive;
+mod parse_diag;
 pub mod session;
 mod session_host;
 mod session_host_eval;

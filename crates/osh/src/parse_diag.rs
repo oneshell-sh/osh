@@ -1,0 +1,177 @@
+//! Messages for syntax errors.
+
+use osh_core::DialectId;
+use osh_frontend::Diagnostic;
+use osh_state::ShellState;
+
+use crate::session_host::ParseOrigin;
+
+/// Formats a parse diagnostic for user-facing stderr output.
+pub(crate) fn format_parse_diag(
+    state: &ShellState,
+    source: &[u8],
+    diag: &Diagnostic,
+    origin: ParseOrigin,
+) -> String {
+    let raw = format_diag_for_dialect(state.policy.dialect, diag);
+    if state.policy.dialect != DialectId::Zsh || source.starts_with(b"__osh_e_") {
+        return raw;
+    }
+    let use_end = origin != ParseOrigin::Eval
+        && (diag.span.end as usize) == source.len()
+        && matches!(
+            raw.as_str(),
+            "unmatched '" | "unmatched \"" | "parse error near `$('"
+        );
+    let offset = (if use_end {
+        diag.span.end
+    } else {
+        diag.span.start
+    }) as usize;
+    let line = 1 + source[..offset.min(source.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+
+    let in_eval = origin == ParseOrigin::Eval
+        && state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
+        && (state
+            .eval_context
+            .last()
+            .is_some_and(|t| t.as_bytes() == b"eval")
+            || state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"));
+    if in_eval {
+        return prefix_diag_lines(&raw, &format!("(eval):{line}: "));
+    }
+    let prog = diag_prog_name(state);
+    match origin {
+        ParseOrigin::CommandString => prefix_diag_lines(&raw, &format!("{prog}:{line}: ")),
+        ParseOrigin::Stdin => prefix_diag_lines(&raw, &format!("{prog}: ")),
+        ParseOrigin::Eval => raw,
+    }
+}
+
+fn diag_prog_name(state: &ShellState) -> String {
+    let raw = state.arg0.as_bytes();
+    let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
+    let clean = base.strip_prefix(b"-").unwrap_or(base);
+    if clean.is_empty() {
+        "osh".to_owned()
+    } else {
+        String::from_utf8_lossy(clean).into_owned()
+    }
+}
+
+fn prefix_diag_lines(raw: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + prefix.len());
+    for (idx, part) in raw.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let clean = part.strip_prefix("osh: ").unwrap_or(part);
+        out.push_str(prefix);
+        out.push_str(clean);
+    }
+    out
+}
+
+fn format_diag_for_dialect(dialect: DialectId, diag: &Diagnostic) -> String {
+    if dialect != DialectId::Zsh {
+        return diag.to_string();
+    }
+    match diag.message.as_str() {
+        "unterminated single-quoted string" => "unmatched '".to_owned(),
+        "unterminated double-quoted string" => "unmatched \"".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Formats a syntax error the way Bash does: the unexpected token and the line it is in, or what
+/// was still open at the end of the text.
+pub(crate) fn format_sh_syntax_error(
+    state: &ShellState,
+    source: &[u8],
+    diag: &Diagnostic,
+    origin: ParseOrigin,
+) -> Vec<u8> {
+    let start = (diag.span.start as usize).min(source.len());
+    let end = (diag.span.end as usize).clamp(start, source.len());
+    let newlines = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count() as u32;
+    let first_line = 1 + state.text_line_base;
+    let mut label = state.sh_diag_label().to_vec();
+    match origin {
+        ParseOrigin::CommandString => label.extend_from_slice(b": -c"),
+        ParseOrigin::Eval
+            if state
+                .eval_context
+                .last()
+                .is_some_and(|c| c.as_bytes() == b"eval") =>
+        {
+            label.extend_from_slice(b": eval");
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    let mut report = |line: u32, parts: &[&[u8]]| {
+        out.extend_from_slice(&label);
+        if !state.interactive {
+            out.extend_from_slice(format!(": line {line}").as_bytes());
+        }
+        out.extend_from_slice(b": ");
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out.push(b'\n');
+    };
+    if let Some(close) = unclosed_delimiter(&diag.message) {
+        let line = first_line + newlines(&source[..start]);
+        let what = b"unexpected EOF while looking for matching `";
+        report(line, &[what, close.as_bytes(), b"'"]);
+        return out;
+    }
+    if source[start..].iter().all(u8::is_ascii_whitespace) && !source[start..].starts_with(b"\n") {
+        let open_line = u32::from(!source.ends_with(b"\n"));
+        let line = first_line + newlines(source) + open_line;
+        report(line, &[b"syntax error: unexpected end of file"]);
+        return out;
+    }
+    let line = first_line + newlines(&source[..start]);
+    let token: &[u8] = match &source[start..end] {
+        b"" | b"\n" => b"newline",
+        token => token,
+    };
+    report(
+        line,
+        &[b"syntax error near unexpected token `", token, b"'"],
+    );
+    let line_start = source[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let line_end = source[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(source.len(), |p| start + p);
+    report(line, &[b"`", &source[line_start..line_end], b"'"]);
+    out
+}
+
+/// What an "unterminated" diagnostic of the Bash parser was looking for.
+fn unclosed_delimiter(message: &str) -> Option<&'static str> {
+    let what = message.strip_prefix("unterminated ")?;
+    Some(match what {
+        "single-quoted string" | "ANSI-C string" => "'",
+        "double-quoted string" => "\"",
+        "backtick substitution" | "backtick command substitution" => "`",
+        "'${...}' expansion" | "'${...}'" => "}",
+        "subscript '['" => "]",
+        _ if what.contains("((")
+            || what.contains("$(")
+            || what.contains("substitution")
+            || what.contains("extglob") =>
+        {
+            ")"
+        }
+        _ => return None,
+    })
+}

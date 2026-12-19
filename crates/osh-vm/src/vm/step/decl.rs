@@ -108,7 +108,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             ctx.vm
                 .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            crate::vm::xtrace::write_diag_stderr(
+            crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
                 None,
@@ -243,8 +243,8 @@ fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(ExitStatus::FAILURE);
             }
             Err(VmError::State(err)) => {
-                let msg = err.format_with_interner(&ctx.state.interner);
-                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                let msg = ctx.state.describe_error(&err);
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 let _ = ctx.state.scopes.pop_frame();
                 return Ok(ExitStatus::FAILURE);
             }
@@ -322,8 +322,8 @@ fn commit_decl_operands<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Ok(AssignOutcome::Ok) => {}
                     Ok(AssignOutcome::AbortCommand) => *agg_status = ExitStatus::FAILURE,
                     Err(VmError::State(err)) => {
-                        let msg = err.format_with_interner(&ctx.state.interner);
-                        crate::vm::xtrace::write_diag_stderr(
+                        let msg = ctx.state.describe_error(&err);
+                        crate::vm::diag::write_diag_stderr(
                             ctx.state,
                             ctx.world,
                             None,
@@ -471,7 +471,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
         match ai::build_bash_sparse_decl(existing, append, delta) {
             Ok(v) => v,
             Err(msg) => {
-                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 return Ok(ExitStatus::FAILURE);
             }
         }
@@ -511,7 +511,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
             ExpandedArrayPayload::AssocPairs(_) | ExpandedArrayPayload::AssocKeyed(_) => Ok(()),
         };
         if let Err(msg) = bounds_res {
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(ExitStatus::FAILURE);
         }
         Value::DenseArray(elems)
@@ -520,7 +520,7 @@ fn commit_expanded_array<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state
         .scopes
         .set_var(sym, val, scope, &ctx.state.policy)
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if matches!(name.as_bytes(), b"PATH" | b"path") {
         ctx.state.path_cache.clear();
     }

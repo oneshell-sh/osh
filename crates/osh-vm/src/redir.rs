@@ -397,7 +397,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                 AssignScope::Default,
                 &policy,
             )
-            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))
     };
     if let Err(e) = assigned {
         let _ = ctx.world.close_fd(hi_fd);

@@ -358,7 +358,7 @@ pub(crate) fn set_option_entry<W: OsWorld>(
         b"off" => false,
         _ => {
             let msg = format!("invalid value: {}", String::from_utf8_lossy(val));
-            crate::vm::xtrace::write_diag_stderr(state, world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
             return;
         }
     };
@@ -367,7 +367,7 @@ pub(crate) fn set_option_entry<W: OsWorld>(
         .is_some_and(|name| state.set_zsh_option(name, on).is_ok());
     if !ok {
         let msg = format!("can't change option: {}", String::from_utf8_lossy(key));
-        crate::vm::xtrace::write_diag_stderr(state, world, None, msg.as_bytes());
+        crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
     }
 }
 
@@ -452,7 +452,7 @@ pub(crate) fn check_uid_assign<W: OsWorld>(
         .unwrap_or(0);
     let current = if is_euid { world.euid() } else { world.uid() };
     if target != current && world.euid() != 0 {
-        crate::vm::xtrace::write_diag_stderr(
+        crate::vm::diag::write_diag_stderr(
             state,
             world,
             None,
@@ -635,7 +635,7 @@ pub(crate) fn normalize_ifs_assign<W: OsWorld>(
         bytes.iter().all(u8::is_ascii)
     };
     if !valid {
-        crate::vm::xtrace::write_diag_stderr(
+        crate::vm::diag::write_diag_stderr(
             state,
             world,
             None,

@@ -19,9 +19,9 @@ use crate::vm::assign::special::{
     advance_exec_opt_scan, assign_for_var, format_select_menu, is_unshadowed_builtin_cmd,
     word_has_attached_exec_a,
 };
+use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
 use crate::vm::pipeline::wait_for_exit_status;
-use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
@@ -479,7 +479,10 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let body_root = *body;
-    let func_line_base = vm.file_line_at_offset_cached(unit, span.start);
+    // Only Zsh counts `LINENO` from the start of the function.
+    let func_line_base = (state.policy.dialect == DialectId::Zsh)
+        .then(|| vm.file_line_at_offset_cached(unit, span.start))
+        .flatten();
 
     let single_lit = if names.len() == 1 {
         unit.word_literal(names[0])

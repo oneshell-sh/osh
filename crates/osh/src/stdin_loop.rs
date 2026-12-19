@@ -50,6 +50,7 @@ impl<W: OsWorld> ShellSession<W> {
     fn run_stdin_loop(&mut self) -> ExitStatus {
         let mut pending = Vec::new();
         let mut line = Vec::new();
+        let mut lines_read = 0;
 
         loop {
             if self.state.interactive
@@ -87,6 +88,10 @@ impl<W: OsWorld> ShellSession<W> {
                 }
             }
 
+            if pending.is_empty() {
+                self.state.text_line_base = lines_read;
+            }
+            lines_read += 1;
             if pending.is_empty() && is_blank_line(&line) {
                 continue;
             }

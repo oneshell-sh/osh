@@ -11,6 +11,7 @@ use crate::arith::mathfunc::eval_math_func_with_raw;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
 use crate::expand::exists::eval_lazy_exists;
+use crate::expand::param::ops::unset_error;
 use crate::expand::subscript::{expand_assoc_key_word, strip_exact_subscript_flag_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -254,9 +255,8 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .state
                 .interner
                 .try_resolve(sym)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_else(|| format!("symbol#{}", sym.as_u32()));
-            return Err(VmError::Runtime(format!("{label}: parameter not set")));
+                .map(String::from_utf8_lossy);
+            return Err(unset_error(ctx.state, label.as_deref()));
         }
         return Ok(ArithVal::Int(0));
     };

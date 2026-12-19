@@ -203,7 +203,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(err);
             }
             Err(err) => {
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
@@ -297,7 +297,7 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Err(err);
         }
         Err(err) => {
-            crate::vm::xtrace::write_diag_stderr(
+            crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
                 None,
@@ -732,6 +732,6 @@ fn write_stderr_msg<W: OsWorld>(
     write_all_fd(
         world,
         Fd::STDERR,
-        &crate::vm::xtrace::format_exec_stderr_msg(state, cmd, msg),
+        &crate::vm::diag::format_exec_stderr_msg(state, cmd, msg),
     )
 }

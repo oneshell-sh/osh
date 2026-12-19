@@ -131,7 +131,7 @@ pub(super) fn load_autoloaded_function<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(AutoloadOutcome::Returned(st));
         }
         Err(VmError::SyntaxError(msg)) => {
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             ctx.state.last_status = osh_core::ExitStatus::FAILURE;
             return Ok(AutoloadOutcome::Returned(osh_core::ExitStatus::FAILURE));
         }

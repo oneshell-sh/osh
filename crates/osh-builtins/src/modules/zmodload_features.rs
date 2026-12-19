@@ -665,14 +665,13 @@ pub(crate) fn try_autoload_builtin<W: OsWorld>(
 }
 
 fn remove_global_slot(state: &mut ShellState, sym: osh_core::Symbol, only_special: bool) {
-    if let Some(frame) = state.scopes.frames.first_mut() {
-        frame.slots.retain(|cell| {
-            !matches!(
-                cell,
-                ScopeCell::Slot(slot)
-                    if slot.name == sym && (!only_special || slot.flags.contains(VarFlags::SPECIAL))
-            )
-        });
-        frame.index = None;
+    let Some(frame) = state.scopes.frames.first_mut() else {
+        return;
+    };
+    if let Some(idx) = frame.find_slot(sym)
+        && let ScopeCell::Slot(slot) = &frame.slots[idx]
+        && (!only_special || slot.flags.contains(VarFlags::SPECIAL))
+    {
+        frame.remove_slot(sym);
     }
 }

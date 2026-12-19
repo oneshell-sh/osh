@@ -94,6 +94,18 @@ pub(super) fn read_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W,
         .map_or_else(|| SmallBytes::from(" \t\n"), |v| v.to_scalar_bytes(b' '))
 }
 
+/// What the text before the current position of a split was.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SplitState {
+    /// Nothing but IFS whitespace.
+    Start,
+    InField,
+    /// IFS whitespace that ended a field. One other delimiter can still belong to it.
+    AfterSpace,
+    /// A delimiter that is not whitespace.
+    AfterDelimiter,
+}
+
 pub(super) fn split_field_by_ifs(
     field: Vec<Segment>,
     ifs: &SmallBytes,
@@ -108,11 +120,11 @@ pub(super) fn split_field_by_ifs(
     }
 
     let mut cur: Vec<Segment> = Vec::new();
-    let mut has_content = false;
+    let mut state = SplitState::Start;
 
     for seg in field {
         if !seg.split_eligible {
-            has_content |= seg.quoted || !seg.bytes.is_empty();
+            state = SplitState::InField;
             cur.push(seg);
             continue;
         }
@@ -120,26 +132,17 @@ pub(super) fn split_field_by_ifs(
         let mut i = 0;
         while i < bytes.len() {
             if is_ifs_whitespace(bytes[i], ifs_bytes) {
-                while i < bytes.len() && is_ifs_whitespace(bytes[i], ifs_bytes) {
-                    i += 1;
-                }
-                if !cur.is_empty() || has_content {
+                if state == SplitState::InField {
                     out.push(std::mem::take(&mut cur));
-                    has_content = false;
+                    state = SplitState::AfterSpace;
                 }
-                if i < bytes.len() && is_ifs_non_ws(bytes[i], ifs_bytes) {
-                    i += 1;
-                    while i < bytes.len() && is_ifs_whitespace(bytes[i], ifs_bytes) {
-                        i += 1;
-                    }
-                }
-            } else if is_ifs_non_ws(bytes[i], ifs_bytes) {
-                out.push(std::mem::take(&mut cur));
-                has_content = false;
                 i += 1;
-                while i < bytes.len() && is_ifs_whitespace(bytes[i], ifs_bytes) {
-                    i += 1;
+            } else if is_ifs_non_ws(bytes[i], ifs_bytes) {
+                if state != SplitState::AfterSpace {
+                    out.push(std::mem::take(&mut cur));
                 }
+                state = SplitState::AfterDelimiter;
+                i += 1;
             } else {
                 let start = i;
                 while i < bytes.len() && !ifs_bytes.contains(&bytes[i]) {
@@ -151,12 +154,12 @@ pub(super) fn split_field_by_ifs(
                     split_eligible: false,
                     glob_eligible: seg.glob_eligible,
                 });
-                has_content = true;
+                state = SplitState::InField;
             }
         }
     }
 
-    if !cur.is_empty() || has_content {
+    if state == SplitState::InField {
         out.push(cur);
     }
 }

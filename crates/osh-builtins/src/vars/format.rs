@@ -2,10 +2,9 @@
 
 use osh_core::{ExitStatus, Fd, SmallBytes, Symbol};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
-use rustc_hash::FxHashMap;
 
 pub(super) use super::funcs::list_functions;
 pub(crate) use super::funcs::{
@@ -62,47 +61,23 @@ pub(crate) fn print_vars_matching<W: OsWorld>(
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
-pub(super) enum PrintVarMode {
+pub(super) enum PrintVarMode<'a> {
     Normal,
     BareTypeset,
     BareTypesetPlus,
     PatternAssign,
     PatternTypes,
-    PatternPrintP { one_per_line: bool },
-    ExplicitPrintP { one_per_line: bool },
-    ExportReadonlyP { posix: bool, include_arrays: bool },
-}
-
-pub(super) fn collect_visible_slots(state: &ShellState) -> FxHashMap<Symbol, Option<&VarSlot>> {
-    let active_local = state.scopes.active_local_frame_idx();
-    let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-    for (frame_idx, frame) in state.scopes.frames.iter().enumerate() {
-        if let Some(ref index) = frame.index {
-            for (&sym, &slot_idx) in index {
-                match &frame.slots[slot_idx as usize] {
-                    ScopeCell::Slot(slot)
-                        if frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE) =>
-                    {
-                        visible.insert(sym, Some(slot));
-                    }
-                    ScopeCell::Slot(_) => {}
-                    ScopeCell::UnsetShadow => {
-                        visible.insert(sym, None);
-                    }
-                    ScopeCell::Nameref { .. } => {}
-                }
-            }
-        } else {
-            for cell in &frame.slots {
-                if let ScopeCell::Slot(slot) = cell
-                    && (frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE))
-                {
-                    visible.insert(slot.name, Some(slot));
-                }
-            }
-        }
-    }
-    visible
+    PatternPrintP {
+        one_per_line: bool,
+    },
+    ExplicitPrintP {
+        one_per_line: bool,
+        cmd_name: &'a str,
+    },
+    ExportReadonlyP {
+        posix: bool,
+        include_arrays: bool,
+    },
 }
 
 pub(super) fn print_vars_with_mode<W: OsWorld>(
@@ -111,9 +86,9 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
     required: VarFlags,
     filter_names: Option<&[&[u8]]>,
     prefix: &str,
-    mode: PrintVarMode,
+    mode: PrintVarMode<'_>,
 ) -> Result<ExitStatus, VmError> {
-    let visible = collect_visible_slots(state);
+    let visible = state.scopes.visible_slots();
     let in_fn = state
         .scopes
         .frames
@@ -160,39 +135,23 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
         }
     };
 
-    let is_bash = state.policy.dialect == osh_core::DialectId::Bash;
     let mut out = Vec::new();
-    if let PrintVarMode::ExplicitPrintP { .. } = mode
+    if let PrintVarMode::ExplicitPrintP { cmd_name, .. } = mode
         && let Some(names) = filter_names
     {
         for &want in names {
             if matches!(want, b"zsh_eval_context" | b"ZSH_EVAL_CONTEXT") {
                 continue;
             }
-            if is_bash
-                && let Some(sym) = state.interner.lookup(want)
-                && let Some((target, sub, flags)) = state
-                    .scopes
-                    .lookup_nameref_direct(sym, state.policy.scope_mode)
-            {
-                super::bash_format::format_bash_declare_p_nameref(
-                    state, want, target, sub, flags, &mut out,
-                );
-                continue;
-            }
             if let Some(sym) = state.interner.lookup(want)
                 && let Some(Some(slot)) = visible.get(&sym)
             {
-                if is_bash {
-                    super::bash_format::format_bash_declare_p_slot(want, slot, &mut out);
-                } else {
-                    entries.push((want, slot));
-                }
+                entries.push((want, slot));
             } else {
                 write_builtin_stderr(
                     state,
                     world,
-                    if is_bash { "declare" } else { "typeset" },
+                    cmd_name,
                     &format!("no such variable: {}", String::from_utf8_lossy(want)),
                 );
                 status = ExitStatus::FAILURE;
@@ -280,12 +239,8 @@ pub(super) fn print_vars_with_mode<W: OsWorld>(
                 format_var_type_words(state, name, slot, in_fn, show_val, &mut out);
             }
             PrintVarMode::PatternPrintP { one_per_line }
-            | PrintVarMode::ExplicitPrintP { one_per_line } => {
-                if is_bash {
-                    super::bash_format::format_bash_declare_p_slot(name, slot, &mut out);
-                } else {
-                    format_typeset_p_line(state, name, slot, in_fn, one_per_line, false, &mut out);
-                }
+            | PrintVarMode::ExplicitPrintP { one_per_line, .. } => {
+                format_typeset_p_line(state, name, slot, in_fn, one_per_line, false, &mut out);
             }
             PrintVarMode::ExportReadonlyP {
                 posix,

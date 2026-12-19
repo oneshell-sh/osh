@@ -33,9 +33,9 @@ pub(super) fn format_vm_err(state: &ShellState, err: &VmError) -> Vec<u8> {
     if matches!(err, VmError::Aborted(_)) {
         return Vec::new();
     }
-    let mut out = crate::vm::xtrace::vm_zsh_diag_prefix(state, None);
+    let mut out = crate::vm::diag::vm_zsh_diag_prefix(state, None);
     let text = match err {
-        VmError::State(se) => se.format_with_interner(&state.interner),
+        VmError::State(se) => state.describe_error(se),
         other => other.to_string(),
     };
     out.extend_from_slice(text.as_bytes());
@@ -72,7 +72,7 @@ impl ShellVm {
                 } else {
                     "continue"
                 };
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     state,
                     world,
                     Some(kw),
@@ -162,7 +162,7 @@ impl ShellVm {
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
                     if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
-                        crate::vm::xtrace::write_diag_stderr(
+                        crate::vm::diag::write_diag_stderr(
                             state,
                             world,
                             None,
@@ -183,7 +183,7 @@ impl ShellVm {
                     unwind_inner_entries_before_drop(&finished, cur_pc, state);
                     let _ = self.cleanup_finished_frame(finished, state, world, host)?;
                     if was_fn && state.hot_opt(osh_state::HotOptions::LOCAL_LOOPS) {
-                        crate::vm::xtrace::write_diag_stderr(
+                        crate::vm::diag::write_diag_stderr(
                             state,
                             world,
                             None,

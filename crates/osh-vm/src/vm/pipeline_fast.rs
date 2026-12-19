@@ -135,7 +135,7 @@ fn spawn_prepared_stages<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err) => {
                 on_stage_pipes(ctx.world, stage_idx);
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,

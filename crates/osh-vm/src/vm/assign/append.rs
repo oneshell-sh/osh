@@ -67,7 +67,7 @@ fn commit_array_append_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state
         .scopes
         .set_var(sym, val, scope, &ctx.state.policy)
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     Ok(AssignOutcome::Ok)
 }
@@ -346,7 +346,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             _ => false,
         })
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if outcome == InPlaceOutcome::Mutated {
         sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
         return Ok(true);

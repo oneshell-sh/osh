@@ -3,6 +3,8 @@
 
 mod apply;
 mod bash_format;
+mod bash_list;
+mod bash_set;
 mod emulate;
 pub(crate) mod format;
 mod func_format;
@@ -16,9 +18,10 @@ pub(crate) use opts::{
 };
 
 use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args, apply_typeset_pattern_decl};
+use bash_list::{Selection, list_assignments, list_declarations, print_declarations};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
-use osh_core::{ExitStatus, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::{ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
@@ -65,22 +68,26 @@ pub(crate) fn builtin_local<W: OsWorld>(
     run_typeset("local", args, VarFlags::empty(), true, state, world, host)
 }
 
-/// `typeset` / `declare`
+/// `typeset [opts] [name[=value] ...]`
 pub(crate) fn builtin_typeset<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_typeset(
-        "typeset",
-        args,
-        VarFlags::empty(),
-        false,
-        state,
-        world,
-        host,
-    )
+    let no_flags = VarFlags::empty();
+    run_typeset("typeset", args, no_flags, false, state, world, host)
+}
+
+/// `declare [opts] [name[=value] ...]`, the same as `typeset`
+pub(crate) fn builtin_declare<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let no_flags = VarFlags::empty();
+    run_typeset("declare", args, no_flags, false, state, world, host)
 }
 
 /// `integer [opts] [name[=value] ...]`
@@ -262,7 +269,7 @@ fn run_typeset<W: OsWorld>(
     let rest = fp.rest();
     let local_dash_filtered: Vec<SmallBytes>;
     let rest = if cmd_name == "local"
-        && state.policy.dialect == osh_core::DialectId::Bash
+        && state.policy.dialect == DialectId::Bash
         && rest.iter().any(|a| a.as_bytes() == b"-")
     {
         if !state.enable_bash_local_options() {
@@ -347,6 +354,19 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, Some(&pats), "typeset ", mode);
     }
+    if state.policy.dialect == DialectId::Bash {
+        if rest.is_empty() {
+            let selection = Selection::from_options(cmd_name, &opts);
+            return if selection.is_everything() && !opts.print_mode {
+                list_assignments(state, world)
+            } else {
+                list_declarations(&selection, state, world)
+            };
+        }
+        if opts.print_mode && !matches!(cmd_name, "export" | "readonly") {
+            return print_declarations(cmd_name, rest, state, world);
+        }
+    }
     if rest.is_empty() {
         if cmd_name == "export" || cmd_name == "readonly" {
             let posix = state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS);
@@ -386,7 +406,7 @@ fn run_typeset<W: OsWorld>(
         };
         return print_vars_with_mode(state, world, opts.add_flags, None, "typeset ", mode);
     }
-    if opts.print_mode {
+    if opts.print_mode && state.policy.dialect == DialectId::Zsh {
         if (cmd_name == "export" || cmd_name == "readonly")
             && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
         {
@@ -403,6 +423,7 @@ fn run_typeset<W: OsWorld>(
             Some(&names),
             "typeset ",
             PrintVarMode::ExplicitPrintP {
+                cmd_name,
                 one_per_line: opts.print_one_per_line,
             },
         );

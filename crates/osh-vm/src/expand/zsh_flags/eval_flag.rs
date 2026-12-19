@@ -6,6 +6,7 @@ use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::expand::lazy_params::{resolve_arg0, resolve_named};
+use crate::expand::lazy_tables::shell_pid;
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -492,7 +493,7 @@ fn append_simple_special<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) {
     match ch {
         b'?' => out.extend_from_slice(ctx.state.last_status.code().to_string().as_bytes()),
-        b'$' => out.extend_from_slice(ctx.world.pid().0.to_string().as_bytes()),
+        b'$' => out.extend_from_slice(shell_pid(ctx).0.to_string().as_bytes()),
         b'#' => out.extend_from_slice(
             ctx.state
                 .scopes

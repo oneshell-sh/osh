@@ -345,15 +345,7 @@ pub(super) fn materialize_unhidden_lazy_special<W: OsWorld>(
     } else {
         GLOBAL_FRAME_IDX
     };
-    let frame = &mut state.scopes.frames[frame_idx];
-    let cell = ScopeCell::Slot(osh_state::VarSlot::new(sym, Some(val), flags));
-    if let Some(si) = frame.find_slot(sym) {
-        frame.slots[si] = cell;
-    } else {
-        frame.slots.push(cell);
-        frame.index = None;
-        frame.ensure_index();
-    }
+    state.scopes.frames[frame_idx].put_slot(osh_state::VarSlot::new(sym, Some(val), flags));
     true
 }
 

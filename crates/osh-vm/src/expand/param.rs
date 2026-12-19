@@ -495,11 +495,8 @@ impl ParamEval<'_> {
                     | ParamOp::Transform(_)
             )
         {
-            let msg = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
-                Some(name) => format!("{name}: parameter not set"),
-                None => "parameter not set".to_owned(),
-            };
-            return Err(VmError::Runtime(msg));
+            let label = ops::resolve_param_label(ctx.state, target_sym, &param.target);
+            return Err(ops::unset_error(ctx.state, label.as_deref()));
         }
 
         let mut mixed_glob_segments = None;
@@ -619,14 +616,17 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let message = match msg {
                 Some(w) => expand_word_scalar(ctx, unit, *w)?,
-                None => SmallBytes::from("parameter null or not set"),
+                None if *colon_null || ctx.state.policy.dialect == DialectId::Zsh => {
+                    SmallBytes::from("parameter null or not set")
+                }
+                None => SmallBytes::from("parameter not set"),
             };
             let text = String::from_utf8_lossy(message.as_bytes());
             let full = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
                 Some(name) => format!("{name}: {text}"),
                 None => text.into_owned(),
             };
-            Err(VmError::Runtime(full))
+            Err(ops::missing_value_error(ctx.state, full))
         }
         ParamOp::Alternate { colon_null, word } => {
             if ops::is_missing(&val, *colon_null) {

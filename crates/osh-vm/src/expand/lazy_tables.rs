@@ -1,10 +1,9 @@
 //! Declarative metadata table and builders for lazy Zsh special parameters.
 
-use osh_core::{ArrayBase, NoMatchPolicy, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, NoMatchPolicy, Pid, SmallBytes, Symbol};
 use osh_hir::SpecialParam;
 use osh_state::{
-    AutoloadSpec, HotOptions, ModuleState, ScopeCell, ScopeKind, ShellState, Value, VarFlags,
-    VarSlot, WidgetKind,
+    AutoloadSpec, HotOptions, ModuleState, ScopeKind, ShellState, Value, VarFlags, WidgetKind,
 };
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
@@ -382,33 +381,7 @@ pub(super) fn build_functrace<W: OsWorld, B: BuiltinDispatcher<W>>(
 pub(super) fn build_parameters_assoc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
 ) -> ParamVal {
-    let active_local = ctx.state.scopes.active_local_frame_idx();
-    let mut visible: FxHashMap<Symbol, Option<&VarSlot>> = FxHashMap::default();
-    for (frame_idx, frame) in ctx.state.scopes.frames.iter().enumerate() {
-        if let Some(ref index) = frame.index {
-            for (&sym, &slot_idx) in index {
-                match &frame.slots[slot_idx as usize] {
-                    ScopeCell::Slot(slot)
-                        if frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE) =>
-                    {
-                        visible.insert(sym, Some(slot));
-                    }
-                    ScopeCell::UnsetShadow => {
-                        visible.insert(sym, None);
-                    }
-                    ScopeCell::Slot(_) | ScopeCell::Nameref { .. } => {}
-                }
-            }
-        } else {
-            for cell in &frame.slots {
-                if let ScopeCell::Slot(slot) = cell
-                    && (frame_idx == active_local || !slot.flags.contains(VarFlags::PRIVATE))
-                {
-                    visible.insert(slot.name, Some(slot));
-                }
-            }
-        }
-    }
+    let visible = ctx.state.scopes.visible_slots();
     sorted_assoc(visible.into_values().flatten().filter_map(|slot| {
         let val = slot.value.as_ref()?;
         let name = ctx.state.interner.try_resolve(slot.name)?;
@@ -549,8 +522,16 @@ pub(super) fn check_indexed_exists(len: usize, key: &[u8], base: ArrayBase) -> b
     }
 }
 
-/// Formats Zsh single-letter active option flags for `$-` using direct `policy` / `HotOptions` reads.
+/// `$$`: the process that the shell was started as, also in a subshell.
+pub(super) fn shell_pid<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &ExecCtx<'_, W, B>) -> Pid {
+    ctx.state.shell_pid.unwrap_or_else(|| ctx.world.pid())
+}
+
+/// The value of `$-`: the letters of the options that are on.
 pub(super) fn format_shell_flags(state: &ShellState) -> SmallBytes {
+    if state.policy.dialect != DialectId::Zsh {
+        return state.bash_flag_letters();
+    }
     let table: [(char, bool); 15] = [
         ('5', state.hot_opt(HotOptions::NOTIFY)),
         ('6', state.hot_opt(HotOptions::BG_NICE)),
@@ -694,7 +675,7 @@ pub(super) fn resolve_special<W: OsWorld, B: BuiltinDispatcher<W>>(
         SpecialParam::Status => {
             ParamVal::Scalar(SmallBytes::from(ctx.state.last_status.code().to_string()))
         }
-        SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(ctx.world.pid().0.to_string())),
+        SpecialParam::Pid => ParamVal::Scalar(SmallBytes::from(shell_pid(ctx).0.to_string())),
         SpecialParam::LastBgPid => ParamVal::Scalar(
             ctx.state
                 .last_bg_pid

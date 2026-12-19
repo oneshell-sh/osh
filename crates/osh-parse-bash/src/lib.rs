@@ -49,8 +49,14 @@ impl DialectFrontend for BashFrontend {
         let mut unit = HirUnit::new(dialect);
         let root = {
             let mut parser = BashParser::new(cursor, *view, interner, &mut unit, dialect);
-            parser.parse_top_unit()?
+            parser.parse_top_unit()
         };
+        let root = root.inspect_err(|diag| {
+            if diag.discards_line {
+                cursor.set_pos(diag.span.start as usize);
+                let _ = cursor.read_line();
+            }
+        })?;
         let Some(root_id) = root else {
             return Ok(None);
         };

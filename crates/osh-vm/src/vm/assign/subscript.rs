@@ -316,7 +316,7 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx.state
                 .scopes
                 .set_var(var, container, scope, &ctx.state.policy)
-                .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+                .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
             Ok(())
         }
     }
@@ -377,7 +377,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 insert_assoc_entry(map, k, v, append);
                 true
             })
-            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         if outcome == InPlaceOutcome::Mutated {
             return Ok(());
         }
@@ -402,7 +402,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             scope,
             &ctx.state.policy,
         )
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(())
 }
 
@@ -477,7 +477,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 true
             })
-            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         if outcome == InPlaceOutcome::Mutated {
             if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
                 ctx.state.path_cache.clear();
@@ -500,7 +500,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state
         .scopes
         .set_var(var, Value::DenseArray(elems), scope, &ctx.state.policy)
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     if matches!(ctx.state.interner.try_resolve(var), Some(b"path" | b"PATH")) {
         ctx.state.path_cache.clear();
     }
@@ -567,7 +567,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
                 scope,
                 &ctx.state.policy,
             )
-            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         return Ok(());
     }
     let existing_sparse = matches!(
@@ -631,7 +631,7 @@ fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 true
             })
-            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
         if outcome == InPlaceOutcome::Mutated {
             return Ok(());
         }
@@ -663,6 +663,6 @@ fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
             scope,
             &ctx.state.policy,
         )
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     Ok(())
 }

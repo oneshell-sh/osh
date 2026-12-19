@@ -187,10 +187,13 @@ impl BashParser<'_, '_, '_, '_> {
                 }
                 _ => {
                     let bad = self.next_tok(false)?;
-                    return Err(Diagnostic::new(
-                        bad.span,
-                        "expected array element or ')' in array literal",
-                    ));
+                    return Err(Diagnostic {
+                        discards_line: bad.kind != TokenKind::Eof,
+                        ..Diagnostic::new(
+                            bad.span,
+                            "expected array element or ')' in array literal",
+                        )
+                    });
                 }
             }
         }

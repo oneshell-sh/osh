@@ -19,6 +19,7 @@ use crate::error::{ControlFlow, VmError};
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::redir::apply_redirs;
 use crate::traits::{BuiltinDispatcher, EvalHost};
+use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
 use crate::vm::step::special::{
@@ -27,7 +28,6 @@ use crate::vm::step::special::{
 };
 use crate::vm::traps::{self, check_err_action};
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
-use crate::vm::xtrace::write_diag_stderr;
 use crate::vm::{
     ActiveCase, ActiveLoop, CallFrame, ExecCtx, IterState, PendingAlways, ShellVm,
     word_is_pure_no_side_effect,
@@ -665,7 +665,7 @@ impl ShellVm {
                     VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
                 )
             })
-            .and_then(|_| crate::vm::xtrace::active_zsh_fn_err_ctx(state));
+            .and_then(|_| crate::vm::diag::active_zsh_fn_err_ctx(state));
         if let Err(e) = self.unwind_frames(frames, flow, err, state, world, host) {
             self.drain_all_frames(frames, state, world, host);
             if let Some((mut prefix, in_eval)) = fn_err_ctx
@@ -675,7 +675,7 @@ impl ShellVm {
                 )
             {
                 let text = match &e {
-                    VmError::State(se) => se.format_with_interner(&state.interner),
+                    VmError::State(se) => state.describe_error(se),
                     other => other.to_string(),
                 };
                 prefix.extend_from_slice(text.as_bytes());

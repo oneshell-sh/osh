@@ -4,7 +4,7 @@ pub(crate) mod spec;
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value};
+use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -378,7 +378,9 @@ fn format_arg<W: OsWorld>(
                 write_shell_stderr(
                     state,
                     world,
-                    &format!("not an identifier: {}", String::from_utf8_lossy(raw)),
+                    &state.message(Message::NotIdentifier {
+                        text: &String::from_utf8_lossy(raw),
+                    }),
                 );
                 *status = ExitStatus::FAILURE;
             }

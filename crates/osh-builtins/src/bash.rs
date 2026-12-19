@@ -331,12 +331,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         {
             Ok(slot) => slot,
             Err(err) => {
-                write_builtin_stderr(
-                    state,
-                    world,
-                    "mapfile",
-                    &err.format_with_interner(&state.interner),
-                );
+                write_builtin_stderr(state, world, "mapfile", &state.describe_error(&err));
                 return Ok(ExitStatus::FAILURE);
             }
         };

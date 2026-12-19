@@ -39,6 +39,9 @@ pub(crate) fn try_resolve_bash_special<W: OsWorld, B: BuiltinDispatcher<W>>(
             SmallBytes::from("osh"),
             SmallBytes::from(std::env::consts::ARCH),
         ])),
+        b"BASHPID" => Some(ParamVal::Scalar(SmallBytes::from(
+            ctx.world.pid().0.to_string(),
+        ))),
         b"BASH_SUBSHELL" => Some(ParamVal::Scalar(SmallBytes::from(
             ctx.state.subshell_depth.to_string(),
         ))),
@@ -296,25 +299,17 @@ pub(crate) fn names_with_prefix<W: OsWorld, B: BuiltinDispatcher<W>>(
     let prefix = ctx.state.interner.try_resolve(prefix).unwrap_or(b"");
     let mut names: Vec<SmallBytes> = Vec::new();
     for frame in &ctx.state.scopes.frames {
-        for cell in &frame.slots {
-            if let ScopeCell::Slot(slot) = cell
-                && slot.value.is_some()
-                && let Some(bytes) = ctx.state.interner.try_resolve(slot.name)
-                && bytes.starts_with(prefix)
+        for (name, cell) in frame.cells() {
+            let is_set = match cell {
+                ScopeCell::Slot(slot) => slot.value.is_some(),
+                ScopeCell::Nameref { .. } => true,
+                ScopeCell::UnsetShadow => false,
+            };
+            if is_set
+                && let Some(name) = ctx.state.interner.try_resolve(name)
+                && name.starts_with(prefix)
             {
-                names.push(SmallBytes::from_slice(bytes));
-            }
-        }
-        if let Some(ref map) = frame.index {
-            for (&sym, &idx) in map {
-                if matches!(
-                    frame.slots.get(idx as usize),
-                    Some(ScopeCell::Nameref { .. })
-                ) && let Some(bytes) = ctx.state.interner.try_resolve(sym)
-                    && bytes.starts_with(prefix)
-                {
-                    names.push(SmallBytes::from_slice(bytes));
-                }
+                names.push(SmallBytes::from_slice(name));
             }
         }
     }

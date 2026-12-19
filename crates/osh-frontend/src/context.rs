@@ -162,6 +162,8 @@ impl HereDocQueue {
 pub struct Diagnostic {
     pub span: Span,
     pub message: String,
+    /// Bash only gives up the line with this error and goes on after it.
+    pub discards_line: bool,
 }
 
 impl Diagnostic {
@@ -172,6 +174,7 @@ impl Diagnostic {
         Self {
             span,
             message: message.into(),
+            discards_line: false,
         }
     }
 }

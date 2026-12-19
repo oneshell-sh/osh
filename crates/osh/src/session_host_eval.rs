@@ -65,13 +65,14 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         }
         let (bytes, meta) = read_file_with_meta_via_world(world, path.as_bytes())?;
         self.eval_depth += 1;
-        let zwc_prefix = state.zsh_diag_prefix(None);
+        let zwc_prefix = state.diag_prefix(None);
         let target_dialect = dialect.unwrap_or(state.policy.dialect);
         let prev_comments = state.syntax.interactive_comments;
         let prev_source = state.current_source_file.replace(path.clone());
         let prev_script_name = state.script_name.replace(path.clone());
         let prev_lineno = state.current_lineno;
         state.current_lineno = 1;
+        let prev_line_base = std::mem::take(&mut state.text_line_base);
         state.eval_context.push(SmallBytes::from("file"));
         let prev_arg0 = if state.get_zsh_option("function_argzero").unwrap_or(true) {
             Some(std::mem::replace(&mut state.arg0, path.clone()))
@@ -111,6 +112,7 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         state.syntax.interactive_comments = prev_comments;
         state.eval_context.pop();
         state.current_lineno = prev_lineno;
+        state.text_line_base = prev_line_base;
         state.current_source_file = prev_source;
         state.script_name = prev_script_name;
         if let Some(prev) = prev_arg0 {

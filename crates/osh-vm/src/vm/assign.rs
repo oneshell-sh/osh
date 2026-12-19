@@ -8,7 +8,7 @@ mod subscript;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit};
-use osh_state::{ScopeCell, Value, VarFlags, check_dense_subscript};
+use osh_state::{Message, ScopeCell, Value, VarFlags, check_dense_subscript};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -77,7 +77,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
             let msg = format!("{}: restricted", String::from_utf8_lossy(name));
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
         if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
@@ -190,7 +190,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
     {
         apply_nameref_subscript_write(
             ctx,
@@ -330,9 +330,9 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     if existing_is_readonly {
         let var_name = resolve_var_name_lossy(ctx, sym);
-        let msg = format!("read-only variable: {var_name}");
+        let msg = ctx.state.message(Message::Readonly { name: &var_name });
         if ctx.state.hot_opt(osh_state::HotOptions::CONTINUE_ON_ERROR) {
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }
         return Err(VmError::Runtime(msg));
@@ -340,7 +340,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx.state
         .scopes
         .set_var(sym, val, scope, &ctx.state.policy)
-        .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))?;
+        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     Ok(AssignOutcome::Ok)
 }

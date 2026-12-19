@@ -20,6 +20,8 @@ pub enum VmError {
     HirVerify(HirVerifyError),
     /// General runtime failure (division by zero, bad substitution, nomatch, etc.).
     Runtime(String),
+    /// A missing parameter value that ends a Bash or POSIX shell (`set -u`, `${x?word}`).
+    Fatal(String),
     /// Shell function call stack exceeded `ShellState::max_call_depth`.
     MaxCallDepth,
     /// Dynamic syntax or parsing failure (e.g. malformed arithmetic or pattern).
@@ -59,7 +61,7 @@ impl fmt::Display for VmError {
             Self::State(err) => write!(f, "state error: {err}"),
             Self::Sys(err) => write!(f, "system error: {err}"),
             Self::HirVerify(err) => write!(f, "hir verification failed: {err}"),
-            Self::Runtime(msg) => f.write_str(msg),
+            Self::Runtime(msg) | Self::Fatal(msg) => f.write_str(msg),
             Self::MaxCallDepth => f.write_str("maximum nested function level reached"),
             Self::SyntaxError(msg) => write!(f, "syntax error: {msg}"),
             Self::Exit(status) => write!(f, "shell exited with status {}", status.code()),
@@ -76,6 +78,7 @@ impl Error for VmError {
             Self::Sys(err) => Some(err),
             Self::HirVerify(err) => Some(err),
             Self::Runtime(_)
+            | Self::Fatal(_)
             | Self::MaxCallDepth
             | Self::SyntaxError(_)
             | Self::Exit(_)

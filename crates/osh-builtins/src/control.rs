@@ -190,7 +190,14 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     let dialect = state.policy.dialect;
     let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
     let prev_lineno = state.current_lineno;
-    let eval_lineno = state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let eval_lineno = is_zsh && state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
+    let line_base = if is_zsh {
+        0
+    } else {
+        prev_lineno.saturating_sub(1)
+    };
+    let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
     if eval_lineno {
         let caller = eval_caller_label(state);
         state.call_trace.push((caller, prev_lineno));
@@ -207,7 +214,7 @@ pub(crate) fn builtin_eval<W: OsWorld>(
             Ok(ExitStatus::FAILURE)
         }
         Err(VmError::State(se)) => {
-            let msg = se.format_with_interner(&state.interner);
+            let msg = state.describe_error(&se);
             write_shell_stderr(state, world, &msg);
             Ok(ExitStatus::FAILURE)
         }
@@ -225,6 +232,7 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         Err(err) => Err(err),
     };
     state.eval_context.pop();
+    state.text_line_base = prev_line_base;
     if eval_lineno {
         state.call_trace.pop();
     }

@@ -21,6 +21,7 @@ use crate::bc_cache::{
 };
 use crate::dialect_dispatch::AnyFrontend;
 use crate::histfile::HistFileTracker;
+use crate::parse_diag::{format_parse_diag, format_sh_syntax_error};
 use crate::stdin_loop::confirm_rm_star_if_needed;
 
 /// Parse origin controlling Zsh diagnostic prefixing (`-c`, stdin, or `eval`).
@@ -225,6 +226,7 @@ impl SessionHost {
         let source_id = self.alloc_source_id();
         let mut cursor = SourceCursor::new(source_id, source);
         let mut last_status = state.last_status;
+        let allow_tail = vm.tail_exit_eligible;
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if let Some(fctx) = file_ctx
@@ -278,7 +280,8 @@ impl SessionHost {
                     if entry.matches_guard(cur_opts, cur_alias_fp, cur_dis_fp) {
                         last_end_and_comments =
                             Some((entry.end_byte(), entry.syntax_opts().interactive_comments));
-                        last_status = exec_cached_entry(vm, state, world, builtins, self, entry)?;
+                        let result = exec_cached_entry(vm, state, world, builtins, self, entry);
+                        last_status = resume_after_discard(state, result)?;
                         state.last_status = last_status;
                     } else {
                         fallback_pos = Some(entry.start_byte() as usize);
@@ -328,8 +331,24 @@ impl SessionHost {
                 };
 
             let unit = match parsed {
-                Ok(Some(u)) => u,
+                Ok(Some(mut u)) => {
+                    if u.source_line_base > 0 {
+                        u.source_line_base += state.text_line_base;
+                    }
+                    u
+                }
                 Ok(None) => break,
+                Err(diag) if state.policy.dialect != DialectId::Zsh => {
+                    let msg = format_sh_syntax_error(state, source, &diag, origin);
+                    write_stderr_all(world, &msg);
+                    if diag.discards_line {
+                        last_status = ExitStatus::FAILURE;
+                        state.last_status = last_status;
+                        continue;
+                    }
+                    vm.tail_exit_eligible = allow_tail;
+                    return Ok(ExitStatus::MISUSE);
+                }
                 Err(diag) => {
                     let msg = match file_ctx {
                         Some(fctx) => format_file_syntax_error(fctx.path, source, &diag, false),
@@ -357,9 +376,13 @@ impl SessionHost {
                 });
             }
 
-            last_status = vm.exec_chunk(state, world, builtins, self, chunk)?;
+            vm.tail_exit_eligible =
+                allow_tail && cursor.remaining().iter().all(u8::is_ascii_whitespace);
+            let result = vm.exec_chunk(state, world, builtins, self, chunk);
+            last_status = resume_after_discard(state, result)?;
             state.last_status = last_status;
         }
+        vm.tail_exit_eligible = allow_tail;
 
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
@@ -449,6 +472,19 @@ impl SessionHost {
         force_comments: bool,
         origin: ParseOrigin,
     ) -> Result<ExitStatus, VmError> {
+        // Only Zsh parses the whole text before it runs the first command.
+        if state.policy.dialect != DialectId::Zsh {
+            return self.eval_incremental_with_origin(
+                state,
+                world,
+                vm,
+                builtins,
+                source,
+                force_comments,
+                None,
+                origin,
+            );
+        }
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
         let track_eval_lineno =
@@ -550,7 +586,7 @@ impl SessionHost {
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
         if meta.is_file {
-            let zwc_diag_prefix = (!wrapped).then(|| state.zsh_diag_prefix(None));
+            let zwc_diag_prefix = (!wrapped).then(|| state.diag_prefix(None));
             let zwc_hit = zwc_diag_prefix.as_deref().and_then(|prefix| {
                 load_zwc_or_warn(
                     world,
@@ -665,82 +701,20 @@ fn cached_entry_start_line(source: &[u8], entry: &CachedEntry) -> Option<u32> {
     Some(1 + source[..pos + ws].iter().filter(|&&b| b == b'\n').count() as u32)
 }
 
-/// Formats a parse diagnostic for user-facing stderr output.
-fn format_parse_diag(
+/// Bash and POSIX shells go on with the next command after an error that was already reported,
+/// except in a subshell.
+fn resume_after_discard(
     state: &ShellState,
-    source: &[u8],
-    diag: &osh_frontend::Diagnostic,
-    origin: ParseOrigin,
-) -> String {
-    let raw = format_diag_for_dialect(state.policy.dialect, diag);
-    if state.policy.dialect != DialectId::Zsh || source.starts_with(b"__osh_e_") {
-        return raw;
-    }
-    let use_end = origin != ParseOrigin::Eval
-        && (diag.span.end as usize) == source.len()
-        && matches!(
-            raw.as_str(),
-            "unmatched '" | "unmatched \"" | "parse error near `$('"
-        );
-    let offset = (if use_end {
-        diag.span.end
-    } else {
-        diag.span.start
-    }) as usize;
-    let line = 1 + source[..offset.min(source.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
-
-    let in_eval = origin == ParseOrigin::Eval
-        && state.hot_opt(osh_state::HotOptions::EVAL_LINENO)
-        && (state
-            .eval_context
-            .last()
-            .is_some_and(|t| t.as_bytes() == b"eval")
-            || state.script_name.as_ref().map(|s| s.as_bytes()) == Some(b"(eval)"));
-    if in_eval {
-        return prefix_diag_lines(&raw, &format!("(eval):{line}: "));
-    }
-    let prog = diag_prog_name(state);
-    match origin {
-        ParseOrigin::CommandString => prefix_diag_lines(&raw, &format!("{prog}:{line}: ")),
-        ParseOrigin::Stdin => prefix_diag_lines(&raw, &format!("{prog}: ")),
-        ParseOrigin::Eval => raw,
-    }
-}
-
-fn diag_prog_name(state: &ShellState) -> String {
-    let raw = state.arg0.as_bytes();
-    let base = raw.rsplit(|&b| b == b'/').next().unwrap_or(raw);
-    let clean = base.strip_prefix(b"-").unwrap_or(base);
-    if clean.is_empty() {
-        "osh".to_owned()
-    } else {
-        String::from_utf8_lossy(clean).into_owned()
-    }
-}
-
-fn prefix_diag_lines(raw: &str, prefix: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + prefix.len());
-    for (idx, part) in raw.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
+    result: Result<ExitStatus, VmError>,
+) -> Result<ExitStatus, VmError> {
+    match result {
+        Err(VmError::Aborted(status)) if state.policy.dialect != DialectId::Zsh => {
+            if state.subshell_depth > 0 {
+                Err(VmError::Exit(status))
+            } else {
+                Ok(status)
+            }
         }
-        let clean = part.strip_prefix("osh: ").unwrap_or(part);
-        out.push_str(prefix);
-        out.push_str(clean);
-    }
-    out
-}
-
-fn format_diag_for_dialect(dialect: DialectId, diag: &osh_frontend::Diagnostic) -> String {
-    if dialect != DialectId::Zsh {
-        return diag.to_string();
-    }
-    match diag.message.as_str() {
-        "unterminated single-quoted string" => "unmatched '".to_owned(),
-        "unterminated double-quoted string" => "unmatched \"".to_owned(),
-        other => other.to_owned(),
+        other => other,
     }
 }

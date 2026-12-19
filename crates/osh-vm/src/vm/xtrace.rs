@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, Fd, SmallBytes};
+use osh_core::{Fd, SmallBytes};
 use osh_hir::{ArithId, CondExpr, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
 use osh_state::{HotOptions, ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -411,92 +411,6 @@ pub(crate) enum CmdStackTarget {
     Arith(ArithId),
 }
 
-/// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
-pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.policy.dialect == DialectId::Zsh
-        && (state.current_source_file.is_some() || !state.arg0.is_empty())
-    {
-        let mut top_ctx: Option<&[u8]> = None;
-        for frame in state.eval_context.iter().rev() {
-            match frame.as_bytes() {
-                b"shfunc" | b"file" => return state.zsh_diag_prefix(builtin),
-                b"eval" if state.hot_opt(HotOptions::EVAL_LINENO) => {
-                    return state.zsh_diag_prefix(builtin);
-                }
-                b"toplevel" | b"cmdarg" => {
-                    top_ctx = Some(frame.as_bytes());
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let label: &[u8] = state
-            .current_source_file
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .map(SmallBytes::as_bytes)
-            .unwrap_or_else(|| {
-                let b = state.arg0.as_bytes();
-                b.rsplit(|&c| c == b'/').next().unwrap_or(b)
-            });
-        let include_line = state.current_lineno > 0
-            && (state.current_source_file.is_some()
-                || (top_ctx != Some(b"toplevel") && label != b"osh"));
-        let mut buf = Vec::with_capacity(label.len() + builtin.map_or(0, |b| b.len() + 1) + 16);
-        buf.extend_from_slice(label);
-        if let Some(b) = builtin {
-            buf.push(b':');
-            buf.extend_from_slice(b.as_bytes());
-        }
-        if include_line {
-            buf.push(b':');
-            buf.extend_from_slice(state.current_lineno.to_string().as_bytes());
-        }
-        buf.extend_from_slice(b": ");
-        return buf;
-    }
-    state.zsh_diag_prefix(builtin)
-}
-
-/// Writes `<zsh_diag_prefix><msg>\n` to stderr (best-effort).
-pub(crate) fn write_diag_stderr<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    builtin: Option<&str>,
-    msg: &[u8],
-) {
-    let mut buf = vm_zsh_diag_prefix(state, builtin);
-    buf.reserve(msg.len() + 1);
-    buf.extend_from_slice(msg);
-    buf.push(b'\n');
-    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &buf);
-}
-
-/// Formats a command-not-found / ENOENT / exec diagnostic line respecting dialect word order.
-pub(crate) fn format_exec_stderr_msg(state: &ShellState, cmd: &[u8], msg: &str) -> Vec<u8> {
-    if state.policy.dialect != DialectId::Zsh {
-        return [b"osh: ", cmd, b": ", msg.as_bytes(), b"\n"].concat();
-    }
-    let mut buf = vm_zsh_diag_prefix(state, None);
-    buf.reserve(cmd.len() + msg.len() + 4);
-    let vis = format_zsh_visible_bytes(state, cmd);
-    let msg_first = matches!(
-        msg,
-        "command not found" | "no such file or directory" | "is a directory" | "permission denied"
-    );
-    if msg_first {
-        buf.extend_from_slice(msg.as_bytes());
-        buf.extend_from_slice(b": ");
-        buf.extend_from_slice(&vis);
-    } else {
-        buf.extend_from_slice(&vis);
-        buf.extend_from_slice(b": ");
-        buf.extend_from_slice(msg.as_bytes());
-    }
-    buf.push(b'\n');
-    buf
-}
-
 /// Clears `pc_lines` for braceless single-statement functions (`f() g`) so `LINENO` inherits caller line.
 pub(crate) fn adjust_braceless_fn_chunk(
     chunk: Arc<BytecodeChunk>,
@@ -530,29 +444,6 @@ pub(crate) fn patch_anon_frame_lines(
         }
     }
     Ok(())
-}
-
-/// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.
-pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool)> {
-    if state.policy.dialect != DialectId::Zsh
-        || !state
-            .eval_context
-            .last()
-            .is_some_and(|t| t.as_bytes() == b"shfunc")
-    {
-        return None;
-    }
-    let has_fn = state
-        .scopes
-        .frames
-        .iter()
-        .rev()
-        .any(|f| matches!(f.kind, ScopeKind::Function { .. }));
-    if !has_fn {
-        return None;
-    }
-    let in_eval = state.eval_context.iter().any(|t| t.as_bytes() == b"eval");
-    Some((state.zsh_diag_prefix(None), in_eval))
 }
 
 /// Updates `state.prompt_cmdstack` for `op` when `XTRACE` is active or the statement may expand `%_`.

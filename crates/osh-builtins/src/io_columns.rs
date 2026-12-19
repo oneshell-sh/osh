@@ -171,50 +171,66 @@ pub(crate) fn split_ifs_all(line: &[u8], ifs: &SmallBytes, utf8: bool) -> Vec<Sm
     fields
 }
 
-pub(crate) fn split_ifs_n(line: &[u8], ifs: &SmallBytes, n: usize, utf8: bool) -> Vec<SmallBytes> {
+/// Splits `line` into at most `n` fields for `read`. The last one gets the rest of the line.
+///
+/// Bash drops the delimiter after the last field when the rest is one field (`lone_rest`), so
+/// `a:b:` gives `a` and `b`, but `a:b:c:` gives `a` and `b:c:`. Zsh keeps it.
+pub(crate) fn split_ifs_n(
+    line: &[u8],
+    ifs: &SmallBytes,
+    n: usize,
+    utf8: bool,
+    lone_rest: bool,
+) -> Vec<SmallBytes> {
     let ifs_b = ifs.as_bytes();
     if ifs_b.is_empty() {
         return vec![SmallBytes::from_slice(line)];
     }
     let mut fields = Vec::with_capacity(n);
     let mut i = 0;
-    while i < line.len() {
-        if let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
-            i += len;
-        } else {
-            break;
-        }
+    while let Some((len, true)) = next_ifs_match(&line[i..], ifs_b, utf8) {
+        i += len;
     }
     while fields.len() + 1 < n && i < line.len() {
-        let start = i;
-        while i < line.len() && next_ifs_match(&line[i..], ifs_b, utf8).is_none() {
-            i += if utf8 {
-                std::str::from_utf8(&line[i..])
-                    .ok()
-                    .and_then(|s| s.chars().next())
-                    .map_or(1, char::len_utf8)
-            } else {
-                1
-            };
-        }
-        fields.push(SmallBytes::from_slice(&line[start..i]));
-        let mut consumed_non_ws = false;
-        while i < line.len() {
-            let Some((len, ws)) = next_ifs_match(&line[i..], ifs_b, utf8) else {
-                break;
-            };
-            if !ws {
-                if consumed_non_ws {
-                    break;
-                }
-                consumed_non_ws = true;
-            }
-            i += len;
-        }
+        let (field, next) = next_ifs_field(line, i, ifs_b, utf8);
+        fields.push(SmallBytes::from_slice(field));
+        i = next;
     }
     if i < line.len() {
-        let rest = trim_ifs_ws(&line[i..], ifs_b);
+        let (field, next) = next_ifs_field(line, i, ifs_b, utf8);
+        let rest = if lone_rest && next == line.len() {
+            field
+        } else {
+            trim_ifs_ws(&line[i..], ifs_b)
+        };
         fields.push(SmallBytes::from_slice(rest));
     }
     fields
+}
+
+/// The field of `line` at `start`, and where the one after its delimiter begins.
+fn next_ifs_field<'a>(line: &'a [u8], start: usize, ifs: &[u8], utf8: bool) -> (&'a [u8], usize) {
+    let mut i = start;
+    while i < line.len() && next_ifs_match(&line[i..], ifs, utf8).is_none() {
+        i += if utf8 {
+            std::str::from_utf8(&line[i..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8)
+        } else {
+            1
+        };
+    }
+    let field = &line[start..i];
+    let mut saw_delimiter = false;
+    while let Some((len, space)) = next_ifs_match(&line[i..], ifs, utf8) {
+        if !space {
+            if saw_delimiter {
+                break;
+            }
+            saw_delimiter = true;
+        }
+        i += len;
+    }
+    (field, i)
 }

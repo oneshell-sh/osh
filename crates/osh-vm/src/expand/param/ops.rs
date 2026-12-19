@@ -1,7 +1,8 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
-use osh_core::{SmallBytes, Symbol};
+use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, WordId};
+use osh_state::ShellState;
 use osh_state::Value;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
@@ -18,6 +19,26 @@ use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::assign_element;
+
+/// The error for using an unset parameter under `set -u`.
+pub(crate) fn unset_error(state: &ShellState, label: Option<&str>) -> VmError {
+    let text = match state.policy.dialect {
+        DialectId::Zsh => "parameter not set",
+        _ => "unbound variable",
+    };
+    let message = match label {
+        Some(label) => format!("{label}: {text}"),
+        None => text.to_owned(),
+    };
+    missing_value_error(state, message)
+}
+
+pub(super) fn missing_value_error(state: &ShellState, message: String) -> VmError {
+    match state.policy.dialect {
+        DialectId::Zsh => VmError::Runtime(message),
+        _ => VmError::Fatal(message),
+    }
+}
 
 /// The parameter that `${name:=word}` assigns to.
 #[derive(Copy, Clone)]

@@ -126,7 +126,7 @@ define_builtins![
     (b"comptry", crate::comp::builtin_comptry),
     (b"compvalues", crate::comp::builtin_compvalues),
     (b"continue", control::builtin_continue),
-    (b"declare", vars::builtin_typeset),
+    (b"declare", vars::builtin_declare),
     (b"dirs", system::builtin_dirs),
     (b"disable", modules::builtin_disable),
     (b"disown", modules::builtin_disown),

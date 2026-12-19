@@ -344,12 +344,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Ok(CondOutcome::False)
                 } else {
                     let msg = format!("no such option: {}", String::from_utf8_lossy(raw));
-                    crate::vm::xtrace::write_diag_stderr(
-                        ctx.state,
-                        ctx.world,
-                        None,
-                        msg.as_bytes(),
-                    );
+                    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                     Ok(CondOutcome::InvalidOption)
                 }
             }
@@ -380,7 +375,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )?;
             }
             let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Err(VmError::Control(crate::error::ControlFlow::Return(
                 osh_core::ExitStatus(2),
             )));
@@ -433,7 +428,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && has_misplaced_count_flag(pb)
             {
                 let msg = format!("bad pattern: {}", String::from_utf8_lossy(pb));
-                crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
                 return Ok(CondOutcome::BadPattern);
             }
             if ctx.state.syntax.extended_glob
@@ -557,7 +552,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"-ex" => {
             if !example_infix_ex_enabled(ctx)? {
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
@@ -575,7 +570,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"-pcre-match" => {
             if !pcre_cond_enabled(ctx)? {
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
@@ -603,7 +598,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )?;
             }
             let msg = format!("unknown condition: {}", String::from_utf8_lossy(other));
-            crate::vm::xtrace::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             Err(VmError::Control(crate::error::ControlFlow::Return(
                 osh_core::ExitStatus(2),
             )))

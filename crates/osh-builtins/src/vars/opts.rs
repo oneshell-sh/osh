@@ -3,7 +3,7 @@
 use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -11,6 +11,8 @@ use crate::flags::FlagParser;
 use crate::util::{
     eval_shift_count, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
+use crate::vars::bash_list::list_assignments;
+use crate::vars::bash_set::builtin_bash_set;
 use crate::vars::print_vars_matching;
 
 /// `unset [-fvm] [-n] [name ...]`
@@ -172,7 +174,9 @@ fn run_unset<W: OsWorld>(
                 write_shell_stderr(
                     state,
                     world,
-                    &format!("read-only variable: {}", String::from_utf8_lossy(raw)),
+                    &state.message(Message::Readonly {
+                        name: &String::from_utf8_lossy(raw),
+                    }),
                 );
                 status = ExitStatus::FAILURE;
                 continue;
@@ -399,6 +403,12 @@ pub(crate) fn builtin_set<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        if args.is_empty() {
+            return list_assignments(state, world);
+        }
+        return builtin_bash_set(args, state, world);
+    }
     if args.is_empty() {
         return print_vars_matching(state, world, VarFlags::empty(), None, "");
     }
@@ -442,26 +452,13 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 }
                 Some(name_b) => {
                     let opt_s = String::from_utf8_lossy(name_b);
-                    if state.policy.dialect == DialectId::Bash
-                        && matches!(opt_s.as_ref(), "functrace" | "errtrace")
-                    {
-                        std::sync::Arc::make_mut(&mut state.extra_options)
-                            .insert(SmallBytes::from(opt_s.as_ref()), enable);
-                    } else if let Err(err) = state.set_zsh_option(&opt_s, enable) {
+                    if let Err(err) = state.set_zsh_option(&opt_s, enable) {
                         let msg = format_opt_err(err);
                         write_builtin_stderr(state, world, "set", &msg);
                         return Ok(ExitStatus::FAILURE);
                     }
                 }
             },
-            b'T' if state.policy.dialect == DialectId::Bash => {
-                std::sync::Arc::make_mut(&mut state.extra_options)
-                    .insert(SmallBytes::from("functrace"), enable);
-            }
-            b'E' if state.policy.dialect == DialectId::Bash => {
-                std::sync::Arc::make_mut(&mut state.extra_options)
-                    .insert(SmallBytes::from("errtrace"), enable);
-            }
             other => {
                 let sh_letters = state.policy.dialect == DialectId::Posix
                     || state.extra_option("shoptionletters", false);
@@ -504,7 +501,9 @@ fn apply_set_array<W: OsWorld>(
             state,
             world,
             "set",
-            &format!("not an identifier: {}", String::from_utf8_lossy(arr_name)),
+            &state.message(Message::NotIdentifier {
+                text: &String::from_utf8_lossy(arr_name),
+            }),
         );
         return Ok(ExitStatus::FAILURE);
     }
@@ -675,7 +674,7 @@ fn report_unset_err<W: OsWorld>(
     cmd_name: &str,
     err: &osh_state::StateError,
 ) {
-    let msg = err.format_with_interner(&state.interner);
+    let msg = state.describe_error(err);
     if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
         write_shell_stderr(state, world, &msg);
     } else {

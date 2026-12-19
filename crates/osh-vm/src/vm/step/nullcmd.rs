@@ -105,7 +105,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             Err(err) => {
                 ctx.vm
                     .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
@@ -124,7 +124,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(Some(status));
     }
     if ctx.state.hot_opt(osh_state::HotOptions::CSH_NULL_CMD) {
-        crate::vm::xtrace::write_diag_stderr(
+        crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
             None,
@@ -147,7 +147,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let (nullcmd_unset, nullcmd_val) = lookup_scalar(ctx, b"NULLCMD");
     if nullcmd_unset || nullcmd_val.as_ref().is_some_and(SmallBytes::is_empty) {
-        crate::vm::xtrace::write_diag_stderr(
+        crate::vm::diag::write_diag_stderr(
             ctx.state,
             ctx.world,
             None,
@@ -177,7 +177,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         Err(err) => {
             ctx.vm
                 .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            crate::vm::xtrace::write_diag_stderr(
+            crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
                 None,
@@ -322,10 +322,10 @@ pub(super) fn finish_inproc_status<W: OsWorld>(
         Ok(st) => st,
         Err(err) => {
             let text = match &err {
-                VmError::State(se) => se.format_with_interner(&state.interner),
+                VmError::State(se) => state.describe_error(se),
                 other => other.to_string(),
             };
-            crate::vm::xtrace::write_diag_stderr(state, world, None, text.as_bytes());
+            crate::vm::diag::write_diag_stderr(state, world, None, text.as_bytes());
             ExitStatus::FAILURE
         }
     }
@@ -363,7 +363,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     .iter()
                     .any(|c| c.as_bytes() == b"file");
             if ctx.state.policy.dialect == osh_core::DialectId::Bash && !in_func_or_source {
-                crate::vm::xtrace::write_diag_stderr(
+                crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     Some("return"),
@@ -392,12 +392,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && n <= 0
             {
                 let msg = format!("argument is not positive: {n}");
-                crate::vm::xtrace::write_diag_stderr(
-                    ctx.state,
-                    ctx.world,
-                    Some(kw),
-                    msg.as_bytes(),
-                );
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, Some(kw), msg.as_bytes());
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
@@ -405,7 +400,7 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && frames.first().is_some_and(|f| f.pushed_eval_context)
             {
                 if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
-                    crate::vm::xtrace::write_diag_stderr(
+                    crate::vm::diag::write_diag_stderr(
                         ctx.state,
                         ctx.world,
                         Some(kw),

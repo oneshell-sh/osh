@@ -35,8 +35,10 @@ impl<W: OsWorld> ShellSession<W> {
     pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
+        let mut state = ShellState::new(dialect, interactive);
+        state.shell_pid = Some(world.pid());
         Self {
-            state: ShellState::new(dialect, interactive),
+            state,
             world,
             vm,
             builtins: BuiltinRegistry::new(),
@@ -56,6 +58,7 @@ impl<W: OsWorld> ShellSession<W> {
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
         state.init_zsh_defaults();
+        state.shell_pid = Some(world.pid());
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         Self {
@@ -209,7 +212,7 @@ impl<W: OsWorld> ShellSession<W> {
                 let prev_source = self.state.current_source_file.replace(path_sb.clone());
                 let prev_script_name = self.state.script_name.replace(path_sb);
                 self.state.syntax.interactive_comments = true;
-                let diag_prefix = self.state.zsh_diag_prefix(None);
+                let diag_prefix = self.state.diag_prefix(None);
                 let fctx = meta.map(|m| FileCacheCtx {
                     path: &resolved_path,
                     meta: m,
@@ -286,7 +289,7 @@ impl<W: OsWorld> ShellSession<W> {
                 None
             };
             self.state.syntax.interactive_comments = true;
-            let diag_prefix = self.state.zsh_diag_prefix(None);
+            let diag_prefix = self.state.diag_prefix(None);
             let fctx = meta.map(|m| FileCacheCtx {
                 path,
                 meta: m,
@@ -440,9 +443,9 @@ impl<W: OsWorld> ShellSession<W> {
         let mut top_ctx: Option<&[u8]> = None;
         for frame in self.state.eval_context.iter().rev() {
             match frame.as_bytes() {
-                b"shfunc" | b"file" => return self.state.zsh_diag_prefix(None),
+                b"shfunc" | b"file" => return self.state.diag_prefix(None),
                 b"eval" if self.state.hot_opt(osh_state::HotOptions::EVAL_LINENO) => {
-                    return self.state.zsh_diag_prefix(None);
+                    return self.state.diag_prefix(None);
                 }
                 b"toplevel" | b"cmdarg" => {
                     top_ctx = Some(frame.as_bytes());

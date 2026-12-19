@@ -3,6 +3,7 @@
 pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
+pub(crate) mod diag;
 mod line_cache;
 mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;
@@ -682,8 +683,11 @@ impl ShellVm {
                 frames.last_mut().expect("active frame").pc = cur_pc + 1;
                 self.in_tail_exec =
                     self.tail_exit_eligible && unwind::is_tail_exit_op(op, &frames, state);
-                let op_res =
+                let mut op_res =
                     self.execute_op(&mut frames, &cur_chunk, op, state, world, builtins, host);
+                if state.policy.dialect != osh_core::DialectId::Zsh {
+                    op_res = op_res.map_err(|err| diag::report_sh_error(err, state, world));
+                }
                 self.in_tail_exec = false;
 
                 match op_res {

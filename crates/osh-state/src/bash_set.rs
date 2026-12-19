@@ -1,0 +1,153 @@
+//! Options of Bash's `set -o`.
+
+use std::sync::Arc;
+
+use osh_core::SmallBytes;
+
+use crate::shell_state::{CommandSource, ShellState};
+
+/// Where the value of an option is kept.
+enum Backing {
+    /// The Zsh option with the same meaning.
+    Zsh(&'static str),
+    /// A flag of its own, with its default.
+    Flag(bool),
+}
+
+struct SetOption {
+    name: &'static str,
+    letter: Option<u8>,
+    backing: Backing,
+}
+
+const fn zsh(name: &'static str, letter: Option<u8>, option: &'static str) -> SetOption {
+    SetOption {
+        name,
+        letter,
+        backing: Backing::Zsh(option),
+    }
+}
+
+const fn flag(name: &'static str, letter: Option<u8>, default: bool) -> SetOption {
+    SetOption {
+        name,
+        letter,
+        backing: Backing::Flag(default),
+    }
+}
+
+/// In the order that `set -o` lists them.
+const SET_OPTIONS: &[SetOption] = &[
+    zsh("allexport", Some(b'a'), "allexport"),
+    zsh("braceexpand", Some(b'B'), "noignorebraces"),
+    flag("emacs", None, false),
+    zsh("errexit", Some(b'e'), "errexit"),
+    flag("errtrace", Some(b'E'), false),
+    flag("functrace", Some(b'T'), false),
+    flag("hashall", Some(b'h'), true),
+    flag("histexpand", Some(b'H'), false),
+    flag("history", None, false),
+    flag("ignoreeof", None, false),
+    zsh("interactive-comments", None, "interactivecomments"),
+    flag("keyword", Some(b'k'), false),
+    zsh("monitor", Some(b'm'), "monitor"),
+    zsh("noclobber", Some(b'C'), "noclobber"),
+    zsh("noexec", Some(b'n'), "noexec"),
+    zsh("noglob", Some(b'f'), "noglob"),
+    flag("nolog", None, false),
+    flag("notify", Some(b'b'), false),
+    zsh("nounset", Some(b'u'), "nounset"),
+    flag("onecmd", Some(b't'), false),
+    zsh("physical", Some(b'P'), "chaselinks"),
+    zsh("pipefail", None, "pipefail"),
+    flag("posix", None, false),
+    zsh("privileged", Some(b'p'), "privileged"),
+    zsh("verbose", Some(b'v'), "verbose"),
+    flag("vi", None, false),
+    zsh("xtrace", Some(b'x'), "xtrace"),
+];
+
+impl ShellState {
+    /// Sets the `set -o` option `name`. Returns `false` if Bash has no such option.
+    pub fn set_bash_option(&mut self, name: &str, on: bool) -> bool {
+        let Some(option) = SET_OPTIONS.iter().find(|option| option.name == name) else {
+            return false;
+        };
+        match option.backing {
+            // Turning on `monitor` can fail without a terminal, which Bash does not report.
+            Backing::Zsh(zsh) => drop(self.set_zsh_option(zsh, on)),
+            Backing::Flag(_) => {
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
+            }
+        }
+        true
+    }
+
+    /// The name of the option that `set -letter` sets.
+    #[must_use]
+    pub fn bash_option_for_letter(letter: u8) -> Option<&'static str> {
+        SET_OPTIONS
+            .iter()
+            .find(|option| option.letter == Some(letter))
+            .map(|option| option.name)
+    }
+
+    /// The value of `$-` in Bash.
+    #[must_use]
+    pub fn bash_flag_letters(&self) -> SmallBytes {
+        let mut letters: Vec<u8> = SET_OPTIONS
+            .iter()
+            .zip(self.list_bash_options())
+            .filter(|(_, (_, on))| *on)
+            .filter_map(|(option, _)| option.letter)
+            .collect();
+        if self.interactive {
+            letters.push(b'i');
+        }
+        letters.sort_unstable_by_key(|letter| (letter.is_ascii_uppercase(), *letter));
+        match self.command_source {
+            CommandSource::File => {}
+            CommandSource::Argument => letters.push(b'c'),
+            CommandSource::Stdin => letters.push(b's'),
+        }
+        SmallBytes::from(letters)
+    }
+
+    /// Every `set -o` option with its value.
+    pub fn list_bash_options(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+        SET_OPTIONS.iter().map(|option| {
+            let on = match option.backing {
+                Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
+                Backing::Flag(default) => self.extra_option(option.name, default),
+            };
+            (option.name, on)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::DialectId;
+
+    use super::*;
+
+    #[test]
+    fn every_option_can_be_set_and_read_back() {
+        let mut state = ShellState::new(DialectId::Bash, false);
+        for option in SET_OPTIONS {
+            // `noexec` and `monitor` depend on the session.
+            if matches!(option.name, "monitor" | "noexec") {
+                continue;
+            }
+            for on in [true, false] {
+                assert!(state.set_bash_option(option.name, on), "{}", option.name);
+                let listed = state
+                    .list_bash_options()
+                    .find(|(name, _)| *name == option.name);
+                assert_eq!(listed, Some((option.name, on)));
+            }
+        }
+        assert!(!state.set_bash_option("nosuch", true));
+        assert_eq!(ShellState::bash_option_for_letter(b'C'), Some("noclobber"));
+    }
+}

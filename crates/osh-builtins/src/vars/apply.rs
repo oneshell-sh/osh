@@ -3,13 +3,13 @@
 use osh_core::{ArrayBase, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{Message, ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use super::format::{
-    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, collect_visible_slots, encode_float_fmt,
-    encode_int_base, format_var_assign_only,
+    FLOAT_FIXED_BIT, FLOAT_PREC_MASK, INT_BASE_MASK, encode_float_fmt, encode_int_base,
+    format_var_assign_only,
 };
 use super::tied::{
     check_local_special_decl, ensure_special_tied_initialized, materialize_unhidden_lazy_special,
@@ -104,7 +104,7 @@ fn report_var_state_err<W: OsWorld>(
     cmd_name: &str,
     err: &osh_state::StateError,
 ) {
-    let msg = err.format_with_interner(&state.interner);
+    let msg = state.describe_error(err);
     if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
         write_shell_stderr(state, world, &msg);
     } else {
@@ -203,7 +203,9 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         write_shell_stderr(
             state,
             world,
-            &format!("read-only variable: {}", String::from_utf8_lossy(base)),
+            &state.message(Message::Readonly {
+                name: &String::from_utf8_lossy(base),
+            }),
         );
         return Ok(false);
     }
@@ -342,7 +344,7 @@ pub(super) fn apply_typeset_pattern_decl<W: OsWorld>(
     let mut matched: Vec<(Symbol, Option<Value>, VarFlags)> = Vec::new();
     let mut lazy_special_matches: Vec<(&'static [u8], VarFlags)> = Vec::new();
     {
-        let visible = collect_visible_slots(state);
+        let visible = state.scopes.visible_slots();
         for pat_arg in pats {
             let pat = compile_pattern_bytes(pat_arg.as_bytes(), popts);
             for (&sym, slot_opt) in &visible {
@@ -477,17 +479,15 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             continue;
         }
         if !is_valid_ident(name_b) {
-            let reason = if name_b.first().is_some_and(u8::is_ascii_digit) {
-                "not an identifier"
+            let text = String::from_utf8_lossy(name_b);
+            let message = if state.policy.dialect != osh_core::DialectId::Zsh
+                || name_b.first().is_some_and(u8::is_ascii_digit)
+            {
+                state.message(Message::NotIdentifier { text: &text })
             } else {
-                "not valid in this context"
+                format!("not valid in this context: {text}")
             };
-            write_builtin_stderr(
-                state,
-                world,
-                cmd_name,
-                &format!("{reason}: {}", String::from_utf8_lossy(name_b)),
-            );
+            write_builtin_stderr(state, world, cmd_name, &message);
             status = ExitStatus::FAILURE;
             continue;
         }
@@ -709,11 +709,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     let _ = state.scopes.set_var(sym, v, AssignScope::Global, &policy);
                 } else {
                     let slot = VarSlot::new(sym, None, opts.add_flags);
-                    state.scopes.frames[GLOBAL_FRAME_IDX]
-                        .slots
-                        .push(ScopeCell::Slot(slot));
-                    state.scopes.frames[GLOBAL_FRAME_IDX].index = None;
-                    state.scopes.frames[GLOBAL_FRAME_IDX].ensure_index();
+                    state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
                 }
             }
             let (fmt_add, effective_remove) = opts.format_flag_masks();

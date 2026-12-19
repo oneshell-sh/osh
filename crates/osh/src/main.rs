@@ -7,7 +7,7 @@ use std::process;
 
 use osh::{RunMode, ShellSession, help_text, parse_args, version_banner};
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
-use osh_state::{HotOptions, ShellState};
+use osh_state::{CommandSource, HotOptions, ShellState};
 use osh_sys::{OsWorld, UnixWorld, os_environ_count, visit_os_environ};
 
 #[derive(Copy, Clone)]
@@ -183,7 +183,10 @@ fn main() {
 
     if !session.should_exit() {
         let _ = match config.mode {
-            RunMode::Command(cmd) => session.eval_command_string(cmd.as_bytes()),
+            RunMode::Command(cmd) => {
+                session.state.command_source = CommandSource::Argument;
+                session.eval_command_string(cmd.as_bytes())
+            }
             RunMode::Script(path) => session.run_file(path.as_bytes()),
             RunMode::Stdin
                 if interactive
@@ -192,7 +195,10 @@ fn main() {
             {
                 session.run_interactive_zle()
             }
-            RunMode::Stdin => session.run_stdin(),
+            RunMode::Stdin => {
+                session.state.command_source = CommandSource::Stdin;
+                session.run_stdin()
+            }
             RunMode::Version | RunMode::Help => ExitStatus::SUCCESS,
         };
     }

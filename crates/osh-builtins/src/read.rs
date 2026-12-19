@@ -32,6 +32,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut in_fd = Fd::STDIN;
     let mut timeout_ms: Option<i32> = None;
     let utf8 = is_utf8_locale(state);
+    let bash = state.policy.dialect == DialectId::Bash;
     let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
     while let Some((_, c)) = fp.next_flag() {
@@ -242,17 +243,22 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if !no_assign && !check_target("read", name, state, world) {
             return Ok(ExitStatus::FAILURE);
         }
-        let trimmed = trim_ifs_ws(&line, ifs.as_bytes());
+        let trimmed = if bash {
+            let mut parts = split_ifs_n(&line, &ifs, 1, utf8, true);
+            parts.pop().unwrap_or_default()
+        } else {
+            SmallBytes::from_slice(trim_ifs_ws(&line, ifs.as_bytes()))
+        };
         if echo_output {
-            let mut out = trimmed.to_vec();
+            let mut out = trimmed.as_bytes().to_vec();
             out.push(b'\n');
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
         if !no_assign {
-            assign_target(name, SmallBytes::from_slice(trimmed), state, world, host)?;
+            assign_target(name, trimmed, state, world, host)?;
         }
     } else {
-        let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8);
+        let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8, bash);
         if echo_output {
             let mut out = Vec::new();
             for part in &parts {

@@ -1,0 +1,315 @@
+#![forbid(unsafe_code)]
+
+//! Scripts whose output, error messages and exit status were recorded from Bash 5.3: recovery
+//! from errors, `set`, `$$`, field splitting and variable listings.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+/// Runs `script` from standard input. Error messages are shortened to the line that they name.
+fn run(script: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osh"))
+        .arg("--dialect=bash")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run osh");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(script.as_bytes()).expect("write script");
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait for osh");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut text = stdout.into_owned();
+    for line in stderr.lines() {
+        if let Some((_, rest)) = line.split_once(": line ")
+            && let Some((number, _)) = rest.split_once(':')
+        {
+            text += &format!("error in line {number}\n");
+        }
+    }
+    text + &format!("exit {}", output.status.code().unwrap_or(-1))
+}
+
+fn check(cases: &[(&str, &str)]) {
+    for (script, expected) in cases {
+        assert_eq!(run(script), *expected, "{script}");
+    }
+}
+
+#[test]
+fn errors_discard_one_command() {
+    check(&[
+        (
+            r"echo $((1/0)); echo same
+echo next",
+            r"next
+error in line 1
+exit 0",
+        ),
+        (
+            r"f() { echo in; echo $((1/0)); echo after; }
+f; echo same
+echo next $?",
+            r"in
+next 1
+error in line 1
+exit 0",
+        ),
+        (
+            r"eval 'echo $((1/0))
+echo ev'; echo same
+echo next",
+            r"ev
+same
+next
+error in line 1
+exit 0",
+        ),
+        (
+            r#"x=$(echo $((1/0)); echo sub); echo "[$x]"
+echo next"#,
+            r"[]
+next
+error in line 1
+exit 0",
+        ),
+        (
+            r#"( echo $((1/0)); echo sub
+echo sub2 ); echo "st $?""#,
+            r"st 1
+error in line 1
+exit 0",
+        ),
+        (
+            r"readonly r=1
+r=2; echo same
+echo next $?",
+            r"next 1
+error in line 2
+exit 0",
+        ),
+        (
+            r"readonly r=1
+for i in 1 2; do r=3; echo loop; done; echo same
+echo next",
+            r"next
+error in line 2
+exit 0",
+        ),
+        (
+            r"echo ${a b}; echo same
+echo next",
+            r"next
+error in line 1
+exit 0",
+        ),
+        (
+            r"x=(1 & 2); echo same
+echo next $?",
+            r"next 1
+error in line 1
+error in line 1
+exit 0",
+        ),
+        (
+            r"eval 'echo )
+echo e'; echo same $?",
+            r"same 2
+error in line 1
+error in line 1
+exit 0",
+        ),
+        (
+            r"if true; then
+ echo $((1/0))
+ echo body
+fi
+echo next",
+            r"next
+error in line 2
+exit 0",
+        ),
+        (
+            r"echo ${u?msg}; echo same
+echo never",
+            r"error in line 1
+exit 1",
+        ),
+        (
+            r"set -u
+echo $q; echo same
+echo never",
+            r"error in line 2
+exit 1",
+        ),
+    ]);
+}
+
+#[test]
+fn shell_options() {
+    check(&[
+        (
+            "echo $-; set -f; echo $-; set -Cu; echo $-; set +fCu; echo $-",
+            r"hBs
+fhBs
+fhuBCs
+hBs
+exit 0",
+        ),
+        (
+            "set -o | head -3; set +o | grep noglob; set -o noglob; set +o | grep noglob",
+            r"allexport      	off
+braceexpand    	on
+emacs          	off
+set +o noglob
+set -o noglob
+exit 0",
+        ),
+        (
+            "set -o nosuch; echo $?",
+            r"2
+error in line 1
+exit 0",
+        ),
+        (
+            "set -Z; echo $?",
+            r"2
+error in line 1
+exit 0",
+        ),
+        (
+            "set -- a b; set -f; echo $#",
+            r"2
+exit 0",
+        ),
+    ]);
+}
+
+#[test]
+fn process_ids() {
+    check(&[
+        (
+            r"[ $$ = $BASHPID ] && echo same
+( [ $$ = $BASHPID ] || echo differs )",
+            r"same
+differs
+exit 0",
+        ),
+        (
+            r"x=$(echo $$); [ $x = $$ ] && echo same
+{ [ $$ = $x ] && echo background; } &
+wait",
+            r"same
+background
+exit 0",
+        ),
+    ]);
+}
+
+#[test]
+fn field_splitting() {
+    check(&[
+        (
+            r"n() { echo $#; }; IFS=': '
+for s in ' :' : :: a: ' a : b ' ': a' ' : : ' a::b; do n $s; done",
+            r"1
+1
+2
+1
+2
+2
+2
+3
+exit 0",
+        ),
+        (
+            r#"n() { echo $#; }; IFS=': '
+x='a '; y=:b; n $x$y; n "$x"$y; x=a: y=' :b'; n $x$y"#,
+            r"2
+2
+3
+exit 0",
+        ),
+        (
+            r#"IFS=': '
+for s in :: a:b: 'a:b: ' 'a b:' a:b:: a:b:c: 'a:b c:' 'a: :' ' a : '; do
+ read x y <<< "$s"; echo "($x)($y)"; read x <<< "$s"; echo "($x)"; done"#,
+            r"()()
+(::)
+(a)(b)
+(a:b:)
+(a)(b)
+(a:b:)
+(a)(b)
+(a b:)
+(a)(b::)
+(a:b::)
+(a)(b:c:)
+(a:b:c:)
+(a)(b c:)
+(a:b c:)
+(a)()
+(a: :)
+(a)()
+(a)
+exit 0",
+        ),
+    ]);
+}
+
+#[test]
+fn variable_listings() {
+    check(&[
+        (
+            r#"a=(1 2); declare -A h=([y\ z]="q'r"); declare -i n=3; readonly ro='v w'; declare -r un; declare -a ua
+declare -p a h n ro un ua nosuch"#,
+            r#"declare -a a=([0]="1" [1]="2")
+declare -A h=(["y z"]="q'r" )
+declare -i n="3"
+declare -r ro="v w"
+declare -r un
+declare -a ua
+error in line 2
+exit 1"#,
+        ),
+        (
+            r"a=(1 2); declare -a ua; declare -i n=3; readonly ro=v un; declare -n r=n
+declare -a | grep ' u\?a'; declare -i | grep ' n='; declare -r | grep ' [ru][on]'; declare -n; readonly | grep ro=; readonly -a | grep ' a'",
+            r#"declare -a a=([0]="1" [1]="2")
+declare -a ua
+declare -i n="3"
+declare -r ro="v"
+declare -r un
+declare -n r="n"
+declare -r ro="v"
+exit 1"#,
+        ),
+        (
+            "f() { local q=1 w; local -a l=(x); local; }; f",
+            r#"declare -a l=([0]="x")
+declare -- q="1"
+declare -- w
+exit 0"#,
+        ),
+        (
+            r"a=(1 2); b='q r'; c=$'t\tn'; e=; i=plain; set | grep '^[abcei]='",
+            r#"a=([0]="1" [1]="2")
+b='q r'
+c=$'t\tn'
+e=
+i=plain
+exit 0"#,
+        ),
+        (
+            "b=5; declare -n r=b; declare -a un; echo $r; declare -p r",
+            r#"5
+declare -n r="b"
+exit 0"#,
+        ),
+    ]);
+}

@@ -32,6 +32,16 @@ fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(FxHashMap::default())))
 }
 
+/// Where the shell was told to read its commands from.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum CommandSource {
+    #[default]
+    File,
+    /// The text after `-c`.
+    Argument,
+    Stdin,
+}
+
 /// Complete, instantiable shell runtime state with zero process-global mutable state.
 ///
 /// Cold construction via [`Self::new`] performs minimal allocations and no I/O so
@@ -77,7 +87,13 @@ pub struct ShellState {
     pub zsh_argzero: SmallBytes,
     pub script_name: Option<SmallBytes>,
     pub current_source_file: Option<SmallBytes>,
+    /// `$$`, which stays the same in subshells. `None` if the session has not recorded it.
+    pub shell_pid: Option<Pid>,
+    pub command_source: CommandSource,
     pub current_lineno: u32,
+    /// How many lines came before the text being run: those already read from standard input, or
+    /// those above an `eval`, from which Bash goes on counting.
+    pub text_line_base: u32,
     pub autoloads: AutoloadTable,
     pub zstyles: ZStyleTable,
     pub widgets: WidgetTable,
@@ -164,7 +180,10 @@ impl ShellState {
             zsh_argzero: SmallBytes::empty(),
             script_name: None,
             current_source_file: None,
+            shell_pid: None,
+            command_source: CommandSource::File,
             current_lineno: 0,
+            text_line_base: 0,
             autoloads: AutoloadTable::new(),
             zstyles: ZStyleTable::new(),
             widgets: WidgetTable::new(),
@@ -531,61 +550,6 @@ impl ShellState {
         let index = popped.index.take();
         self.scopes.recycle_frame_storage(slots, index);
         Some(popped)
-    }
-
-    /// Formats the canonical Zsh 5.9.2 diagnostic prefix for stderr output.
-    #[must_use]
-    pub fn zsh_diag_prefix(&self, builtin: Option<&str>) -> Vec<u8> {
-        let ctx = (self.policy.dialect == DialectId::Zsh)
-            .then(|| {
-                for frame in self.eval_context.iter().rev() {
-                    match frame.as_bytes() {
-                        b"shfunc" => {
-                            return self.scopes.frames.iter().rev().find_map(|f| match f.kind {
-                                ScopeKind::Function { name, .. } => self
-                                    .interner
-                                    .try_resolve(name)
-                                    .map(|n| (n, self.current_lineno)),
-                                _ => None,
-                            });
-                        }
-                        b"eval" if self.hot_opt(HotOptions::EVAL_LINENO) => {
-                            return Some((b"(eval)".as_slice(), self.current_lineno.max(1)));
-                        }
-                        b"file" => {
-                            return self
-                                .current_source_file
-                                .as_ref()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| (s.as_bytes(), self.current_lineno.max(1)));
-                        }
-                        b"toplevel" | b"cmdarg" => return None,
-                        _ => {}
-                    }
-                }
-                None
-            })
-            .flatten();
-        let mut buf = Vec::with_capacity(builtin.map_or(16, |b| b.len() + 20));
-        if let Some((label, lineno)) = ctx {
-            buf.extend_from_slice(label);
-            if let Some(b) = builtin {
-                buf.push(b':');
-                buf.extend_from_slice(b.as_bytes());
-            }
-            if lineno > 0 {
-                buf.push(b':');
-                buf.extend_from_slice(lineno.to_string().as_bytes());
-            }
-            buf.extend_from_slice(b": ");
-        } else {
-            buf.extend_from_slice(b"osh: ");
-            if let Some(b) = builtin {
-                buf.extend_from_slice(b.as_bytes());
-                buf.extend_from_slice(b": ");
-            }
-        }
-        buf
     }
 
     /// Returns `true` when executing inside any active shell function frame.
