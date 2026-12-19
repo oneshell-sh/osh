@@ -9,7 +9,7 @@ description: Run and maintain bounded TLA+ formal verification (`everystate 0.4.
 
 ## Sync record
 
-- `sync_commit`: `0e8a30ab08ffbdc3daf19e336514c8ffd83261c0` (verified clean against all 6 TLA+ specs, 18 negative-control mutants, and 7 real Rust conformance suites after Bash 5.x Waves 40–41, empty-line `^D` EOF handling ahead of wrapped widgets in `editor.rs`, and the OSR `str_read` entry guard in `state_bridge.rs` for JIT-compiled string concatenation / integer-to-string loop bodies).
+- `sync_commit`: `8d4bf3ada221d1a0ac103afd849a465e08aa606b` (verified clean against all 6 TLA+ specs, 18 negative-control mutants, and 7 real Rust conformance suites after the editor was lent to `ShellState` for user widgets in `editor.rs` / `fd_watch.rs`, and after OSR / whole-function entry guards gained `str_entry` canonical-text checks and unquoted-argument checks in `state_bridge.rs` / `func_jit.rs`).
 - Whenever any covered file changes after `sync_commit`, re-run `scripts/check-formal.sh --all`, inspect any violation or conformance diff against the code, and advance `sync_commit` only after confirming the model and trace harness still describe the code at the new commit.
 
 ## Coverage map
