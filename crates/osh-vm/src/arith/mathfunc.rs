@@ -44,7 +44,7 @@ pub(crate) fn eval_math_func_with_raw(
 ) -> Result<ArithVal, VmError> {
     let expect_arity = |expected: usize| -> Result<(), VmError> {
         if args.len() != expected {
-            return Err(VmError::Runtime(format_wrong_arity(name, args, raw_args)));
+            return Err(VmError::Arith(format_wrong_arity(name, args, raw_args)));
         }
         Ok(())
     };
@@ -100,7 +100,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if !(-1.0..=1.0).contains(&x) {
-                return Err(VmError::Runtime("math: asin domain error".to_owned()));
+                return Err(VmError::Arith("math: asin domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.asin()))
         }
@@ -108,7 +108,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if !(-1.0..=1.0).contains(&x) {
-                return Err(VmError::Runtime("math: acos domain error".to_owned()));
+                return Err(VmError::Arith("math: acos domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.acos()))
         }
@@ -117,7 +117,7 @@ pub(crate) fn eval_math_func_with_raw(
             2 => Ok(ArithVal::Float(
                 args[0].to_float().atan2(args[1].to_float()),
             )),
-            _ => Err(VmError::Runtime(format_wrong_arity(name, args, raw_args))),
+            _ => Err(VmError::Arith(format_wrong_arity(name, args, raw_args))),
         },
         b"atan2" => {
             expect_arity(2)?;
@@ -145,7 +145,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x < 1.0 {
-                return Err(VmError::Runtime("math: acosh domain error".to_owned()));
+                return Err(VmError::Arith("math: acosh domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.acosh()))
         }
@@ -153,7 +153,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x <= -1.0 || x >= 1.0 {
-                return Err(VmError::Runtime("math: atanh domain error".to_owned()));
+                return Err(VmError::Arith("math: atanh domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.atanh()))
         }
@@ -161,7 +161,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x <= 0.0 {
-                return Err(VmError::Runtime("math: log domain error".to_owned()));
+                return Err(VmError::Arith("math: log domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.ln()))
         }
@@ -169,7 +169,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x <= 0.0 {
-                return Err(VmError::Runtime("math: log10 domain error".to_owned()));
+                return Err(VmError::Arith("math: log10 domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.log10()))
         }
@@ -177,7 +177,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x <= 0.0 {
-                return Err(VmError::Runtime("math: log2 domain error".to_owned()));
+                return Err(VmError::Arith("math: log2 domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.log2()))
         }
@@ -185,7 +185,7 @@ pub(crate) fn eval_math_func_with_raw(
             expect_arity(1)?;
             let x = args[0].to_float();
             if x <= -1.0 {
-                return Err(VmError::Runtime("math: log1p domain error".to_owned()));
+                return Err(VmError::Arith("math: log1p domain error".to_owned()));
             }
             Ok(ArithVal::Float(x.ln_1p()))
         }
@@ -303,7 +303,7 @@ pub(crate) fn eval_math_func_with_raw(
             };
             Ok(ArithVal::Float(v))
         }
-        _ => Err(VmError::Runtime(format!(
+        _ => Err(VmError::Arith(format!(
             "unknown function: {}",
             String::from_utf8_lossy(name)
         ))),

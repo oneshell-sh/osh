@@ -16,8 +16,7 @@ use super::tied::{
     special_tied_peer,
 };
 use crate::util::{
-    eval_arith_int_arg, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
-    write_shell_stderr,
+    eval_arith_int_arg, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 
 #[derive(Default)]
@@ -160,12 +159,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             map.insert(SmallBytes::from_slice(key), SmallBytes::from_slice(val));
             Value::AssocArray(Box::new(map))
         } else {
-            let Some(n) = eval_arith_int_arg(key, state, world, host)? else {
-                return Err(VmError::Runtime(format!(
-                    "bad math expression: {}",
-                    String::from_utf8_lossy(key)
-                )));
-            };
+            let n = eval_arith_int_arg(key, state, world, host)?;
             let mut arr = if state.policy.dialect == osh_core::DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
@@ -210,12 +204,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         return Ok(false);
     }
     let parsed_idx = if kind == 1 || kind == 2 {
-        let Some(n) = eval_arith_int_arg(key, state, world, host)? else {
-            return Err(VmError::Runtime(format!(
-                "bad math expression: {}",
-                String::from_utf8_lossy(key)
-            )));
-        };
+        let n = eval_arith_int_arg(key, state, world, host)?;
         Some(n)
     } else {
         None
@@ -589,13 +578,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                     Value::DenseArray(vec![SmallBytes::from_slice(v)])
                 }
             } else if opts.add_flags.contains(VarFlags::INTEGER) {
-                let n = if v.iter().all(u8::is_ascii_whitespace) {
-                    0
-                } else if let Some(simple) = parse_int_arg(v) {
-                    simple
-                } else {
-                    eval_arith_int_arg(v, state, world, host)?
-                        .unwrap_or_else(|| Value::Scalar(SmallBytes::from_slice(v)).to_int())
+                let n = match eval_arith_int_arg(v, state, world, host) {
+                    Err(VmError::Arith(msg))
+                        if state.policy.dialect != osh_core::DialectId::Zsh =>
+                    {
+                        return Err(VmError::Arith(format!("{cmd_name}: {msg}")));
+                    }
+                    n => n?,
                 };
                 Value::Integer(n)
             } else if opts.add_flags.contains(VarFlags::FLOAT) {

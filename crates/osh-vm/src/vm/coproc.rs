@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
-use osh_hir::{AssignScope, HirUnit, StmtId};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::{PrivateFdKind, Value};
 use osh_sys::{ForkOutcome, OsWorld};
 
@@ -19,7 +19,7 @@ use crate::vm::exec::pipe_above_stdio;
 use crate::vm::fd_ops::{ForkChildPolicy, close_private_handle, lift_to_protected_slot};
 use crate::vm::pipeline::exec_async;
 
-/// Launches `body` as a Zsh coprocess wired to two CLOEXEC private pipes stored in
+/// Launches the body of `Stmt::Coproc` as a coprocess wired to two CLOEXEC private pipes stored in
 /// `ctx.state.coproc_fds`.
 ///
 /// Places both parent endpoints into unreserved high slots before `fork_subshell()` so any
@@ -28,9 +28,11 @@ use crate::vm::pipeline::exec_async;
 pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    name: Option<Symbol>,
-    body: StmtId,
+    stmt: StmtId,
 ) -> Result<ExitStatus, VmError> {
+    let Some(&(Stmt::Coproc { name, body }, _)) = unit.stmt(stmt) else {
+        return Ok(ctx.state.last_status);
+    };
     let is_bash = ctx.state.policy.dialect == DialectId::Bash;
     let (to_child_r, raw_to_child_w) = pipe_above_stdio(ctx.world)?;
     let (raw_from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {

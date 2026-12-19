@@ -309,16 +309,6 @@ pub(super) fn strip_underscores(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Value of a decimal literal in Bash, which wraps modulo 2^64 instead of reporting overflow.
-pub(super) fn wrapping_decimal(digits: &str) -> i64 {
-    digits
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .fold(0i64, |n, b| {
-            n.wrapping_mul(10).wrapping_add(i64::from(b - b'0'))
-        })
-}
-
 pub(super) fn has_exact_only_sub_flag_prefix(raw: &[u8]) -> bool {
     if raw.first() != Some(&b'(') {
         return false;

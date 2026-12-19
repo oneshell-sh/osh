@@ -540,11 +540,11 @@ pub(crate) fn validate_decoded_chunk(chunk: &BytecodeChunk) -> Result<(), Byteco
             | Op::CallAnonFunc(id)
             | Op::Flow(id)
             | Op::ForInInit { stmt: id, .. } => check_stmt(id)?,
-            Op::ExecArithCmd(id) | Op::ExecArithEval(id) => {
-                if (id.0 as usize) >= ariths {
-                    return Err(BytecodeCodecError::InvalidChunkIndex);
-                }
+            Op::ExecArithCmd(id) | Op::ForArith { expr: id, .. } if (id.0 as usize) >= ariths => {
+                return Err(BytecodeCodecError::InvalidChunkIndex);
             }
+            Op::ExecArithCmd(_) => {}
+            Op::ForArith { exit_pc, .. } => check_pc(exit_pc)?,
             Op::ExecCondCmd(id) => {
                 if (id.0 as usize) >= conds {
                     return Err(BytecodeCodecError::InvalidChunkIndex);

@@ -11,8 +11,7 @@ use osh_vm::{ControlFlow, EvalHost, VmError};
 
 use crate::test_expr::run_test;
 use crate::util::{
-    eval_arith_int_arg, get_var_scalar, parse_int_arg, write_all_fd, write_builtin_stderr,
-    write_shell_stderr,
+    CountArg, count_arg, get_var_scalar, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 
 /// `:` (null utility)
@@ -52,22 +51,10 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let code = match args.first() {
-        None => state.last_status,
-        Some(arg) => {
-            let parsed = if state.policy.dialect == DialectId::Zsh {
-                eval_arith_int_arg(arg.as_bytes(), state, world, host)?
-            } else {
-                parse_int_arg(arg.as_bytes())
-            };
-            match parsed {
-                Some(n) => ExitStatus((n & 0xff) as i32),
-                None => {
-                    write_builtin_stderr(state, world, "exit", "numeric argument required");
-                    ExitStatus::MISUSE
-                }
-            }
-        }
+    let code = match count_arg("exit", args, state, world, host)? {
+        CountArg::Absent => state.last_status,
+        CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
+        CountArg::Invalid => ExitStatus::MISUSE,
     };
     if state.interactive
         && state.subshell_depth == 0
@@ -98,15 +85,11 @@ pub(crate) fn builtin_return<W: OsWorld>(
         state.last_status = ExitStatus(2);
         return Ok(ExitStatus(2));
     }
-    let code = match args.first() {
-        None => state.last_status,
-        Some(arg) => match eval_arith_int_arg(arg.as_bytes(), state, world, host)? {
-            Some(n) => ExitStatus(n as i32),
-            None => {
-                write_builtin_stderr(state, world, "return", "numeric argument required");
-                return Ok(ExitStatus::FAILURE);
-            }
-        },
+    let code = match count_arg("return", args, state, world, host)? {
+        CountArg::Absent => state.last_status,
+        CountArg::Number(n) if state.policy.dialect == DialectId::Zsh => ExitStatus(n as i32),
+        CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
+        CountArg::Invalid => ExitStatus::MISUSE,
     };
     state.last_status = code;
     Err(VmError::Control(ControlFlow::Return(code)))
@@ -118,25 +101,27 @@ fn run_loop_flow<W: OsWorld>(
     is_break: bool,
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let levels = match args.first() {
-        None => 1u32,
-        Some(arg) => match parse_int_arg(arg.as_bytes()) {
-            Some(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
-            _ => {
-                write_builtin_stderr(
-                    state,
-                    world,
-                    cmd,
-                    &format!(
-                        "argument is not positive: {}",
-                        String::from_utf8_lossy(arg.as_bytes())
-                    ),
-                );
-                state.last_status = ExitStatus::FAILURE;
-                return Err(VmError::Exit(ExitStatus::FAILURE));
-            }
-        },
+    let levels = match count_arg(cmd, args, state, world, host)? {
+        CountArg::Absent => 1u32,
+        CountArg::Number(n) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
+        CountArg::Number(n) if state.policy.dialect == DialectId::Zsh => {
+            let msg = format!("argument is not positive: {n}");
+            write_builtin_stderr(state, world, cmd, &msg);
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
+        CountArg::Number(n) => {
+            let msg = format!("{n}: loop count out of range");
+            write_builtin_stderr(state, world, cmd, &msg);
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Control(ControlFlow::Break(u32::MAX)));
+        }
+        CountArg::Invalid if state.interactive => {
+            return Err(VmError::Aborted(ExitStatus::MISUSE));
+        }
+        CountArg::Invalid => return Err(VmError::Exit(ExitStatus::MISUSE)),
     };
     state.last_status = ExitStatus::SUCCESS;
     Err(VmError::Control(if is_break {
@@ -151,9 +136,9 @@ pub(crate) fn builtin_break<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_loop_flow("break", args, true, state, world)
+    run_loop_flow("break", args, true, state, world, host)
 }
 
 /// `continue [n]`
@@ -161,9 +146,9 @@ pub(crate) fn builtin_continue<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_loop_flow("continue", args, false, state, world)
+    run_loop_flow("continue", args, false, state, world, host)
 }
 
 /// `eval [arg ...]`
@@ -209,7 +194,7 @@ pub(crate) fn builtin_eval<W: OsWorld>(
         Ok(status) => Ok(status),
         Err(VmError::Aborted(status)) => Ok(status),
         Err(err @ (VmError::Exit(_) | VmError::Control(_))) => Err(err),
-        Err(VmError::Runtime(msg)) => {
+        Err(VmError::Runtime(msg) | VmError::Arith(msg)) => {
             write_shell_stderr(state, world, &msg);
             Ok(ExitStatus::FAILURE)
         }
@@ -466,28 +451,28 @@ pub(crate) fn builtin_let<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if args.is_empty() {
+    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let exprs = match args {
+        [first, rest @ ..] if !is_zsh && first.as_bytes() == b"--" => rest,
+        _ => args,
+    };
+    if exprs.is_empty() {
+        let msg = if is_zsh {
+            "not enough arguments"
+        } else {
+            "expression expected"
+        };
+        write_builtin_stderr(state, world, "let", msg);
         return Ok(ExitStatus::FAILURE);
     }
-    let dialect = state.policy.dialect;
-    let saved_lineno = state.current_lineno;
-    let pad_lines = if saved_lineno > 1 && saved_lineno <= 4096 {
-        (saved_lineno - 1) as usize
-    } else {
-        0
-    };
     let mut last = ExitStatus::FAILURE;
-    for expr in args {
-        let mut snippet = Vec::with_capacity(pad_lines + expr.len() + 6);
-        snippet.resize(pad_lines, b'\n');
-        snippet.extend_from_slice(b"(( ");
-        snippet.extend_from_slice(expr.as_bytes());
-        snippet.extend_from_slice(b" ))");
-        let res = host.eval_bytes(state, world, dialect, &snippet);
-        state.current_lineno = saved_lineno;
-        last = res?;
-        if !last.is_success() {
-            last = ExitStatus::FAILURE;
+    for expr in exprs {
+        match host.eval_arith(state, world, expr.as_bytes()) {
+            Ok(val) => last = ExitStatus(i32::from(!val.is_truthy())),
+            Err(err) => {
+                osh_vm::report_arith_error(state, world, "let", err)?;
+                return Ok(ExitStatus::FAILURE);
+            }
         }
     }
     Ok(last)

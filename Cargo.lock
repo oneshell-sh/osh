@@ -518,7 +518,6 @@ dependencies = [
  "osh-core",
  "osh-frontend",
  "osh-hir",
- "osh-parse-zsh",
  "smallvec",
 ]
 

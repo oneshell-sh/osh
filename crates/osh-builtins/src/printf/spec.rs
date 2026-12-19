@@ -3,6 +3,7 @@
 use osh_core::{DialectId, SmallBytes};
 use osh_state::{ShellState, Value};
 
+use super::c_number::{Read, read_float, read_int};
 use crate::util::parse_int_arg;
 
 #[derive(Default)]
@@ -16,6 +17,19 @@ pub(super) struct FmtSpec {
     pub(super) width: Option<usize>,
     pub(super) precision: Option<usize>,
     pub(super) conv: u8,
+    /// What is wrong with a width or precision that was given as an argument.
+    pub(super) error: Option<String>,
+}
+
+impl FmtSpec {
+    /// Reads a width or precision given as an argument. Zsh does not complain about it.
+    fn take_int(&mut self, raw: &[u8], state: &ShellState) -> i64 {
+        let read = eval_int_arg(raw, false, state);
+        if state.policy.dialect != DialectId::Zsh {
+            self.error = self.error.take().or(read.error);
+        }
+        read.value
+    }
 }
 
 pub(super) enum SpecErr {
@@ -128,7 +142,7 @@ pub(super) fn parse_spec(
         } else {
             cursor.take_seq()
         };
-        let (w, _) = eval_int_arg(raw, state);
+        let w = spec.take_int(raw, state);
         let w = to_c_int(w, state)?;
         spec.left |= w < 0;
         spec.width = Some(w.unsigned_abs() as usize);
@@ -154,7 +168,7 @@ pub(super) fn parse_spec(
             } else {
                 cursor.take_seq()
             };
-            let (p, _) = eval_int_arg(raw, state);
+            let p = spec.take_int(raw, state);
             spec.precision = usize::try_from(to_c_int(p, state)?).ok();
         } else {
             let start = i;
@@ -213,7 +227,7 @@ fn try_parse_dollar_pos(fmt: &[u8], start: usize) -> Option<(usize, usize)> {
 }
 
 /// Formats a Zsh-compatible `bad math expression: ...` diagnostic for an invalid `printf` numeric argument.
-pub(super) fn format_printf_math_err(raw: &[u8]) -> String {
+fn format_printf_math_err(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -261,8 +275,32 @@ pub(super) fn format_printf_math_err(raw: &[u8]) -> String {
     format!("bad math expression: {trimmed}")
 }
 
+/// Evaluates the argument of an integer conversion, which is `unsigned` for `%u` and the like.
+pub(super) fn eval_int_arg(raw: &[u8], unsigned: bool, state: &ShellState) -> Read<i64> {
+    if state.policy.dialect != DialectId::Zsh {
+        return read_int(raw, unsigned);
+    }
+    let (value, ok) = eval_zsh_int_arg(raw, state);
+    Read {
+        value,
+        error: (!ok).then(|| format_printf_math_err(raw)),
+    }
+}
+
+/// Evaluates the argument of a floating-point conversion.
+pub(super) fn eval_float_arg(raw: &[u8], state: &ShellState) -> Read<f64> {
+    if state.policy.dialect != DialectId::Zsh {
+        return read_float(raw);
+    }
+    let (value, ok) = eval_zsh_float_arg(raw, state);
+    Read {
+        value,
+        error: (!ok).then(|| format_printf_math_err(raw)),
+    }
+}
+
 /// Evaluates a Zsh `printf` integer argument (char quote `'A`, int, float, or variable name).
-pub(super) fn eval_int_arg(raw: &[u8], state: &ShellState) -> (i64, bool) {
+fn eval_zsh_int_arg(raw: &[u8], state: &ShellState) -> (i64, bool) {
     if raw.is_empty() {
         return (0, true);
     }
@@ -293,7 +331,7 @@ pub(super) fn eval_int_arg(raw: &[u8], state: &ShellState) -> (i64, bool) {
 }
 
 /// Evaluates a Zsh `printf` floating-point argument (char quote `'B`, inf/nan, float, int, or var).
-pub(super) fn eval_float_arg(raw: &[u8], state: &ShellState) -> (f64, bool) {
+fn eval_zsh_float_arg(raw: &[u8], state: &ShellState) -> (f64, bool) {
     if raw.is_empty() {
         return (0.0, true);
     }

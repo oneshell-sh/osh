@@ -107,8 +107,13 @@ pub enum Op {
     ExecCoproc(StmtId),
     /// Evaluates `(( expr ))`, setting status `0` when non-zero else `1`.
     ExecArithCmd(ArithId),
-    /// Evaluates an arithmetic expression for side effects without altering `$?` on zero.
-    ExecArithEval(ArithId),
+    /// Evaluates a clause of `for (( init; cond; step ))`. An error ends the loop at `exit_pc`,
+    /// and so does a zero value if the clause is the condition.
+    ForArith {
+        expr: ArithId,
+        is_cond: bool,
+        exit_pc: u32,
+    },
     /// Evaluates `[[ expr ]]`, setting status `0` when true else `1`.
     ExecCondCmd(CondId),
     /// Registers one or more functions from `Stmt::FuncDef`.

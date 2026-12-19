@@ -7,7 +7,7 @@ use osh_hir::{
     Subscript, TrimSide, WordId,
 };
 
-use crate::arith::parse_arith_expr;
+use crate::arith::{parse_arith_deferred, parse_arith_expr};
 use crate::scan::{
     find_matching_bracket, find_matching_param_brace, find_matching_paren_shell, is_ident_cont,
     is_ident_start, is_valid_ident, skip_double_quoted, skip_single_quoted,
@@ -259,9 +259,9 @@ fn try_parse_bash_colon_slice(
     }
     let (offset, length) = split_top_level_colon(after);
     Ok(Some(ParamOp::Slice {
-        offset: parse_arith_expr(offset, span, ctx)?,
+        offset: parse_arith_deferred(offset, span, ctx)?,
         length: match length {
-            Some(length) => Some(parse_arith_expr(length, span, ctx)?),
+            Some(length) => Some(parse_arith_deferred(length, span, ctx)?),
             None => None,
         },
     }))
@@ -478,12 +478,22 @@ fn is_param_start(b: u8) -> bool {
 
 fn split_top_level_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     let mut depth = 0usize;
+    // Colons that belong to a `?` before them.
+    let mut conditionals = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
             b'\'' => i = skip_single_quoted(bytes, i).unwrap_or(bytes.len()),
             b'"' => i = skip_double_quoted(bytes, i).unwrap_or(bytes.len()),
+            b'?' if depth == 0 => {
+                conditionals += 1;
+                i += 1;
+            }
+            b':' if depth == 0 && conditionals > 0 => {
+                conditionals -= 1;
+                i += 1;
+            }
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;

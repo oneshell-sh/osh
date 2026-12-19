@@ -1,5 +1,6 @@
 //! POSIX / Zsh `printf` builtin implementation (`-v var`, `%q`, `%b`, `%n`, positional args).
 
+mod c_number;
 pub(crate) mod spec;
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
@@ -10,8 +11,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::printf::spec::{
-    ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, format_printf_math_err, parse_spec,
-    quote_printf_q,
+    ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, parse_spec, quote_printf_q,
 };
 use crate::util::{
     is_valid_ident, unescape_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr,
@@ -142,7 +142,7 @@ fn format_once<W: OsWorld>(
                     i += 2;
                     continue;
                 }
-                let (spec, next_i) = match parse_spec(fmt, i + 1, cursor, state) {
+                let (mut spec, next_i) = match parse_spec(fmt, i + 1, cursor, state) {
                     Ok(pair) => pair,
                     Err(SpecErr::OutOfRange(n)) => {
                         write_builtin_stderr(
@@ -176,6 +176,7 @@ fn format_once<W: OsWorld>(
                     }
                 };
                 i = next_i;
+                report_number(state, world, spec.error.take(), status);
                 if format_arg(&spec, cursor, out, status, state, world)? {
                     return Ok(true);
                 }
@@ -187,6 +188,24 @@ fn format_once<W: OsWorld>(
         }
     }
     Ok(false)
+}
+
+/// Reports what is wrong with a numeric argument, if anything.
+fn report_number<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    error: Option<String>,
+    status: &mut ExitStatus,
+) {
+    let Some(msg) = error else {
+        return;
+    };
+    if state.policy.dialect == DialectId::Zsh {
+        write_shell_stderr(state, world, &msg);
+    } else {
+        write_builtin_stderr(state, world, "printf", &msg);
+    }
+    *status = ExitStatus::FAILURE;
 }
 
 /// Decodes one escape sequence at the start of `s` (starting with `\\`).
@@ -386,11 +405,9 @@ fn format_arg<W: OsWorld>(
             }
         }
         b'd' | b'i' => {
-            let (n, ok) = eval_int_arg(raw, state);
-            if !ok {
-                write_shell_stderr(state, world, &format_printf_math_err(raw));
-                *status = ExitStatus::FAILURE;
-            }
+            let read = eval_int_arg(raw, false, state);
+            report_number(state, world, read.error, status);
+            let n = read.value;
             let sign = if n < 0 {
                 "-"
             } else if spec.plus {
@@ -404,20 +421,16 @@ fn format_arg<W: OsWorld>(
             format_numeric(sign, &mag.to_string(), spec, out);
         }
         b'u' => {
-            let (n, ok) = eval_int_arg(raw, state);
-            if !ok {
-                write_shell_stderr(state, world, &format_printf_math_err(raw));
-                *status = ExitStatus::FAILURE;
-            }
+            let read = eval_int_arg(raw, true, state);
+            report_number(state, world, read.error, status);
+            let n = read.value;
             let u = n as u64;
             format_numeric("", &u.to_string(), spec, out);
         }
         b'x' | b'X' => {
-            let (n, ok) = eval_int_arg(raw, state);
-            if !ok {
-                write_shell_stderr(state, world, &format_printf_math_err(raw));
-                *status = ExitStatus::FAILURE;
-            }
+            let read = eval_int_arg(raw, true, state);
+            report_number(state, world, read.error, status);
+            let n = read.value;
             let u = n as u64;
             let digits = if spec.conv == b'x' {
                 format!("{u:x}")
@@ -432,22 +445,18 @@ fn format_arg<W: OsWorld>(
             format_numeric(prefix, &digits, spec, out);
         }
         b'o' => {
-            let (n, ok) = eval_int_arg(raw, state);
-            if !ok {
-                write_shell_stderr(state, world, &format_printf_math_err(raw));
-                *status = ExitStatus::FAILURE;
-            }
+            let read = eval_int_arg(raw, true, state);
+            report_number(state, world, read.error, status);
+            let n = read.value;
             let u = n as u64;
             let digits = format!("{u:o}");
             let prefix = if spec.alt && u != 0 { "0" } else { "" };
             format_numeric(prefix, &digits, spec, out);
         }
         b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
-            let (f, ok) = eval_float_arg(raw, state);
-            if !ok {
-                write_shell_stderr(state, world, &format_printf_math_err(raw));
-                *status = ExitStatus::FAILURE;
-            }
+            let read = eval_float_arg(raw, state);
+            report_number(state, world, read.error, status);
+            let f = read.value;
             if f.is_nan() {
                 let body = if matches!(spec.conv, b'F' | b'E' | b'G') {
                     "NAN"

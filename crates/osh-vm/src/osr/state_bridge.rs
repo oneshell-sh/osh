@@ -7,8 +7,7 @@ use osh_state::{
 };
 use smallvec::SmallVec;
 
-use crate::arith::ArithVal;
-use crate::arith::parse::parse_zsh_number;
+use crate::arith::stored_int;
 use crate::error::VmError;
 use crate::osr::CompiledOsrLoop;
 use crate::osr::array_access::array_slot_allows_osr;
@@ -194,7 +193,7 @@ pub(super) fn populate_and_validate_osr_inputs(
                         let bytes = s.as_bytes();
                         if bytes.iter().all(u8::is_ascii_whitespace) {
                             0i64
-                        } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
+                        } else if let Some(n) = stored_int(state, bytes) {
                             n
                         } else {
                             return Ok(false);

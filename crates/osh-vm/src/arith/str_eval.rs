@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use osh_core::Fd;
+use osh_core::{DialectId, Fd, int_constant_len, parse_int_constant};
+use osh_hir::ArithText;
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
@@ -10,15 +11,103 @@ use osh_sys::OsWorld;
 use crate::arith::mathfunc::{
     decode_rand48_seed, encode_rand48_seed, format_wrong_arity, step_rand48,
 };
-use crate::arith::parse::{is_valid_ident, trim_ascii_whitespace};
+use crate::arith::parse::{
+    is_valid_ident, parse_zsh_number, read_var_arith, trim_ascii_whitespace,
+};
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
-use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
+use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
+use crate::vm::{ExecCtx, ShellVm};
 
 /// Maximum nested dynamic arithmetic string evaluation depth.
 const MAX_ARITH_STR_DEPTH: u8 = 16;
+
+/// Maximum number of values that refer to each other in Bash. It is even, like Bash's own larger
+/// limit, so that the error names the same variable of a pair.
+const MAX_SH_VALUE_DEPTH: u8 = 62;
+
+/// Words the syntax error `msg` of the parser.
+pub(super) fn syntax_error(state: &ShellState, msg: &str) -> VmError {
+    VmError::Arith(if state.policy.dialect == DialectId::Zsh {
+        format_arith_error(msg)
+    } else {
+        msg.to_owned()
+    })
+}
+
+/// Evaluates the value of a Bash or POSIX variable, or an argument that must be a number.
+pub(super) fn eval_sh_value<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> Result<ArithVal, VmError> {
+    let text = trim_ascii_whitespace(raw);
+    if text.is_empty() {
+        return Ok(ArithVal::Int(0));
+    }
+    if let Some(n) = signed_int_constant(text) {
+        return Ok(ArithVal::Int(n));
+    }
+    if ctx.vm.arith_str_depth >= MAX_SH_VALUE_DEPTH {
+        let msg = ArithText::describe_at(raw, 0, "expression recursion level exceeded");
+        return Err(VmError::Arith(msg));
+    }
+    if !is_valid_ident(text) {
+        return eval_arith_str_strict(ctx, raw, 0);
+    }
+    let sym = ctx.state.intern(text);
+    ctx.vm.arith_str_depth += 1;
+    let val = read_var_arith(ctx, sym, 0);
+    ctx.vm.arith_str_depth -= 1;
+    val
+}
+
+/// Reads an optionally signed integer constant, the usual form of a number in Bash.
+pub(crate) fn signed_int_constant(text: &[u8]) -> Option<i64> {
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || int_constant_len(digits) != digits.len() {
+        return None;
+    }
+    let n = parse_int_constant(digits).ok()?;
+    Some(if negative { n.wrapping_neg() } else { n })
+}
+
+/// Reads the integer a variable holds, if its text is a plain number in the active dialect.
+pub(crate) fn stored_int(state: &ShellState, text: &[u8]) -> Option<i64> {
+    if state.policy.dialect == DialectId::Zsh {
+        match parse_zsh_number(text)? {
+            ArithVal::Int(n) => Some(n),
+            _ => None,
+        }
+    } else {
+        signed_int_constant(trim_ascii_whitespace(text))
+    }
+}
+
+impl ShellVm {
+    /// Evaluates the arithmetic expression `text`, which has been expanded already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::Arith`] if the expression is malformed or has no value.
+    pub fn eval_arith_text<W: OsWorld, B: BuiltinDispatcher<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtins: &mut B,
+        host: &mut dyn EvalHost<W>,
+        text: &[u8],
+    ) -> Result<ArithVal, VmError> {
+        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+        let val = eval_arith_str_strict(&mut ctx, text, 0)?;
+        ctx.state.last_arith_val = val.as_last_result();
+        Ok(val)
+    }
+}
 
 /// Formats a parser/evaluator arithmetic diagnostic using Zsh's prefix rules.
 ///
@@ -53,13 +142,13 @@ pub(crate) fn eval_leading_zero_int(raw: &[u8], octal_zeroes: bool) -> Result<i6
                     s[off..].to_owned()
                 }
             };
-            VmError::Runtime(format!(
+            VmError::Arith(format!(
                 "bad math expression: operator expected at `{rest}'"
             ))
         })
     } else {
         s.parse::<i64>()
-            .map_err(|_| VmError::Runtime(format!("bad math expression: {s}")))
+            .map_err(|_| VmError::Arith(format!("bad math expression: {s}")))
     }
 }
 
@@ -72,12 +161,14 @@ pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     if raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(ArithVal::Int(0));
     }
-    if depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH {
+    let dialect = ctx.state.policy.dialect;
+    if dialect == DialectId::Zsh
+        && (depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH)
+    {
         return Ok(ArithVal::Int(0));
     }
-    let dialect = ctx.state.policy.dialect;
     let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
-        return Err(VmError::Runtime(format!(
+        return Err(VmError::Arith(format!(
             "bad math expression: {}",
             String::from_utf8_lossy(raw)
         )));
@@ -85,7 +176,7 @@ pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     let opts = ctx.state.syntax;
     let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) {
         Ok(parsed) => parsed,
-        Err(msg) => return Err(VmError::Runtime(format_arith_error(&msg))),
+        Err(msg) => return Err(syntax_error(ctx.state, &msg)),
     };
     ctx.vm.arith_str_depth += 1;
     let res = eval_arith(ctx, &unit, aid);
@@ -141,16 +232,16 @@ pub(super) fn eval_systell<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw_args: Option<&[u8]>,
 ) -> Result<ArithVal, VmError> {
     if args.len() != 1 {
-        return Err(VmError::Runtime(format_wrong_arity(
+        return Err(VmError::Arith(format_wrong_arity(
             b"systell", args, raw_args,
         )));
     }
     let fd_num = args[0].to_int();
     if fd_num < 0 || fd_num > i64::from(i32::MAX) {
-        return Err(VmError::Runtime("file descriptor out of range".to_owned()));
+        return Err(VmError::Arith("file descriptor out of range".to_owned()));
     }
     let Ok(fd) = Fd::new(fd_num as i32) else {
-        return Err(VmError::Runtime("file descriptor out of range".to_owned()));
+        return Err(VmError::Arith("file descriptor out of range".to_owned()));
     };
     if !crate::vm::fd_ops::check_user_fd(ctx.state, fd) {
         return Ok(ArithVal::Int(-1));
@@ -188,7 +279,7 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ArithVal::Float(val));
     }
     if !is_valid_ident(trimmed) {
-        return Err(VmError::Runtime(format!(
+        return Err(VmError::Arith(format!(
             "not an identifier: {}",
             String::from_utf8_lossy(trimmed),
         )));

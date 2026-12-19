@@ -111,7 +111,17 @@ pub fn parse_arith_str(
     opts: &SyntaxOptions,
     input: &[u8],
 ) -> Result<(HirUnit, ArithId), String> {
-    osh_parse_zsh::parse_arith_str(interner, opts, input)
+    let view = SyntaxView::with_options(opts);
+    let mut unit = HirUnit::new(opts.dialect);
+    let mut wctx = word::WordCtx {
+        source_id: SourceId(0),
+        view: &view,
+        interner,
+        unit: &mut unit,
+    };
+    let span = Span::new(SourceId(0), 0, input.len() as u32);
+    let id = arith::parse_expanded(input, span, &mut wctx).map_err(|d| d.message)?;
+    Ok((unit, id))
 }
 
 /// Runtime parsing in the Bash dialect.

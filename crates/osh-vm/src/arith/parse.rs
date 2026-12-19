@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
-use osh_state::{InPlaceOutcome, Value, VarFlags};
+use osh_state::{InPlaceOutcome, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::mathfunc::eval_math_func_with_raw;
@@ -26,6 +26,9 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     raw: &[u8],
     depth: u8,
 ) -> Result<ArithVal, VmError> {
+    if ctx.state.policy.dialect != DialectId::Zsh {
+        return crate::arith::str_eval::eval_sh_value(ctx, raw);
+    }
     let trimmed = trim_ascii_whitespace(raw);
     if trimmed.is_empty() {
         return Ok(ArithVal::Int(0));
@@ -49,7 +52,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         if fn_name == b"rand48" {
             if !ctx.state.modules.is_loaded(b"zsh/mathfunc") {
-                return Err(VmError::Runtime("unknown function: rand48".to_owned()));
+                return Err(VmError::Arith("unknown function: rand48".to_owned()));
             }
             return crate::arith::eval_rand48(ctx, arg_slice);
         }
@@ -74,17 +77,17 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(val);
     }
     if trimmed.contains(&b')') {
-        return Err(VmError::Runtime(
+        return Err(VmError::Arith(
             "bad math expression: unexpected ')'".to_owned(),
         ));
     }
     if trimmed.contains(&b'(') {
-        return Err(VmError::Runtime(format!(
+        return Err(VmError::Arith(format!(
             "bad math expression: {}",
             String::from_utf8_lossy(trimmed)
         )));
     }
-    if depth < MAX_ARITH_DEREF_DEPTH && ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+    if depth < MAX_ARITH_DEREF_DEPTH {
         return crate::arith::str_eval::eval_arith_str_strict(ctx, trimmed, depth + 1);
     }
     Ok(ArithVal::Int(0))
@@ -250,18 +253,12 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 _ => {}
             }
         }
-        if ctx.state.policy.nounset {
-            let label = ctx
-                .state
-                .interner
-                .try_resolve(sym)
-                .map(String::from_utf8_lossy);
-            return Err(unset_error(ctx.state, label.as_deref()));
-        }
+        check_nounset(ctx.state, sym, None)?;
         return Ok(ArithVal::Int(0));
     };
 
     let Some(val) = value else {
+        check_declared_only(ctx.state, sym)?;
         return Ok(if flags.contains(VarFlags::FLOAT) {
             ArithVal::Float(0.0)
         } else {
@@ -286,12 +283,51 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
+/// Reports `sym` as unset under `set -u`. Zsh names the element that was read.
+#[inline]
+fn check_nounset(
+    state: &ShellState,
+    sym: Symbol,
+    element: Option<&SubscriptLoc>,
+) -> Result<(), VmError> {
+    if !state.policy.nounset {
+        return Ok(());
+    }
+    let mut label = state
+        .interner
+        .try_resolve(sym)
+        .map(|name| String::from_utf8_lossy(name).into_owned());
+    if state.policy.dialect == DialectId::Zsh
+        && let Some(name) = &mut label
+    {
+        match element {
+            Some(SubscriptLoc::Assoc(key)) => {
+                name.push_str(&format!("[{}]", String::from_utf8_lossy(key.as_bytes())));
+            }
+            Some(SubscriptLoc::Index(i)) => name.push_str(&format!("[{i}]")),
+            None => {}
+        }
+    }
+    Err(match unset_error(state, label.as_deref()) {
+        VmError::Runtime(msg) => VmError::Arith(msg),
+        other => other,
+    })
+}
+
+/// Reports a variable that was declared without a value, which only Zsh gives one.
+fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
+    if state.policy.dialect == DialectId::Zsh {
+        return Ok(());
+    }
+    check_nounset(state, sym, None)
+}
+
 /// The part of `val` a bare arithmetic operand reads, without copying a whole array.
 fn scalar_operand(val: &Value) -> Value {
     let first = match val {
         Value::DenseArray(elems) => elems.first(),
         Value::SparseArray(map) => map.get(&0),
-        Value::AssocArray(_) => None,
+        Value::AssocArray(map) => map.get(b"0".as_slice()),
         scalar => return scalar.clone(),
     };
     first.map_or(Value::Integer(0), |b| Value::Scalar(b.clone()))
@@ -309,7 +345,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     index: ArithId,
 ) -> Result<SubscriptLoc, VmError> {
     if is_zsh_inf_or_nan_ident(ctx.state, target) {
-        return Err(VmError::Runtime("bad base syntax".to_owned()));
+        return Err(VmError::Arith("bad base syntax".to_owned()));
     }
     let is_assoc = ctx
         .state
@@ -333,9 +369,11 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ArithVal, VmError> {
     let policy = &ctx.state.policy;
     let Some(slot) = ctx.state.scopes.try_get(var, policy.scope_mode)? else {
+        check_nounset(ctx.state, var, Some(loc))?;
         return Ok(ArithVal::Int(0));
     };
     let Some(val) = &slot.value else {
+        check_declared_only(ctx.state, var)?;
         return Ok(ArithVal::Int(0));
     };
     let is_float = slot.flags.contains(VarFlags::FLOAT);
@@ -377,7 +415,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
             .try_resolve(target)
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
-        return Err(VmError::Runtime(format!(
+        return Err(VmError::Arith(format!(
             "{name}: assignment to invalid subscript range"
         )));
     }
@@ -468,7 +506,7 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
         if raw.len() == 1 {
             return Ok(i64::from(raw[0]));
         }
-        return Err(VmError::Runtime(
+        return Err(VmError::Arith(
             "bad math expression: illegal character".to_owned(),
         ));
     }
@@ -479,7 +517,7 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     match next_byte {
         Some(b) => Ok(i64::from(b)),
-        None => Err(VmError::Runtime(
+        None => Err(VmError::Arith(
             "bad math expression: bad character after ##".to_owned(),
         )),
     }
@@ -492,7 +530,7 @@ pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     index: ArithId,
 ) -> Result<ArithVal, VmError> {
     if is_zsh_inf_or_nan_ident(ctx.state, var) {
-        return Err(VmError::Runtime("bad base syntax".to_owned()));
+        return Err(VmError::Arith("bad base syntax".to_owned()));
     }
     if let Some(name) = ctx.state.interner.try_resolve(var)
         && let Some(table) = name.strip_prefix(b"$+")
@@ -567,6 +605,9 @@ pub(crate) fn eval_assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid arith handle {index}")))?
         .0
         .clone();
+    if let Some(source) = unit.arith_text(index) {
+        return Ok(source.text.clone());
+    }
     match expr {
         ArithExpr::Var(sym) => Ok(ctx
             .state

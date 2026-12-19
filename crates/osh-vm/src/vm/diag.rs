@@ -69,6 +69,28 @@ pub(crate) fn write_diag_stderr<W: OsWorld>(
     let _ = write_all_fd(world, Fd::STDERR, &buf);
 }
 
+/// Reports an error in the arithmetic of `command`, which then fails without ending the line.
+/// Bash puts the name of the command first.
+///
+/// # Errors
+///
+/// Returns `err` if it is about something else.
+pub fn report_arith_error<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    command: &str,
+    err: VmError,
+) -> Result<(), VmError> {
+    let msg = match err {
+        VmError::Arith(msg) if state.policy.dialect == DialectId::Zsh => msg,
+        VmError::Arith(msg) => format!("{command}: {msg}"),
+        VmError::State(err) => state.describe_error(&err),
+        other => return Err(other),
+    };
+    write_diag_stderr(state, world, None, msg.as_bytes());
+    Ok(())
+}
+
 /// Captures `(diag_prefix, in_eval)` when a Zsh runtime error unwinds out of a shell function.
 pub(crate) fn active_zsh_fn_err_ctx(state: &ShellState) -> Option<(Vec<u8>, bool)> {
     if state.policy.dialect != DialectId::Zsh

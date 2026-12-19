@@ -5,6 +5,7 @@
 
 pub mod bytes;
 pub mod ids;
+mod int_constant;
 mod nul_free;
 pub mod policy;
 mod var_name;
@@ -13,6 +14,7 @@ pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes};
 pub use ids::{
     ExitStatus, Fd, Interner, InvalidFdError, JobId, Pgid, Pid, Signal, SourceId, Span, Symbol,
 };
+pub use int_constant::{IntConstantError, int_constant_len, parse_int_constant};
 pub use nul_free::{NulByteError, NulFreeBytes};
 pub use policy::{
     AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, ScopeLookupMode,

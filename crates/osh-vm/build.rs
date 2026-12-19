@@ -15,11 +15,17 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const FIXED_SCHEMA_FILES: &[&str] = &[
     "../osh-core/src/bytes.rs",
     "../osh-core/src/ids.rs",
+    "../osh-core/src/int_constant.rs",
     "../osh-core/src/policy.rs",
     "src/bytecode.rs",
 ];
 
-const SCHEMA_DIRS: &[&str] = &["../osh-hir/src", "../osh-parse-zsh/src", "src/bytecode"];
+const SCHEMA_DIRS: &[&str] = &[
+    "../osh-hir/src",
+    "../osh-parse-bash/src",
+    "../osh-parse-zsh/src",
+    "src/bytecode",
+];
 
 const TARGET_ENV_KEYS: &[&str] = &[
     "TARGET",

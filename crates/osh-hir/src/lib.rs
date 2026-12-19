@@ -61,9 +61,9 @@ pub use print::format_hir;
 pub use runtime_parse::{RuntimeParser, VarRef};
 pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, literal_text};
 pub use stmt::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,
-    CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit, ListOp,
-    LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
+    ArithText, ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind,
+    CaseArm, CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit,
+    ListOp, LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
 };
 pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 pub use verify::{HirVerifyError, verify_hir};

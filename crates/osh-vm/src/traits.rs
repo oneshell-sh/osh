@@ -5,6 +5,7 @@ use osh_hir::HirUnit;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 
+use crate::arith::ArithVal;
 use crate::error::VmError;
 
 /// Callback boundary allowing builtins and traps to parse, source, or execute shell code
@@ -101,6 +102,22 @@ pub trait EvalHost<W: OsWorld> {
         _text: &[u8],
     ) -> Result<bool, VmError> {
         Ok(false)
+    }
+
+    /// Evaluates `text`, the argument of a builtin, as an arithmetic expression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::Arith`] if the expression is malformed or has no value.
+    fn eval_arith(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _text: &[u8],
+    ) -> Result<ArithVal, VmError> {
+        Err(VmError::Runtime(
+            "arithmetic needs a parser, which this host lacks".to_owned(),
+        ))
     }
 
     /// Ensures any deferred interactive `$HISTFILE` startup load has completed before

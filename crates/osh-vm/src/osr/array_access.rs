@@ -246,19 +246,33 @@ impl MirLowerCtx<'_> {
             _ => return None,
         };
         let arr = self.array_vars.iter().find(|a| a.sym == var)?.arr_slot;
+        // A plain assignment in Bash evaluates its value before the subscript.
+        let early_value = match *expr {
+            ArithExpr::Assign { op, value, .. } if self.unit.reads_value_before_subscript(op) => {
+                Some(self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?)
+            }
+            _ => None,
+        };
         let i = self.lower_arith_val(index, cur_ints, cur_bytes, cur_dirty)?;
 
-        // Tier-1 evaluates the right-hand side before it reads the old element.
         let (next, result) = match *expr {
             ArithExpr::Subscript { .. } => {
                 return Some(self.b.array_get_int(arr, i, one_based, true, self.span));
             }
             ArithExpr::Assign { op, value, .. } => {
-                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
-                let next = if matches!(op, ArithAssignOp::Assign) {
+                let is_plain = matches!(op, ArithAssignOp::Assign);
+                let before = (!is_plain && self.unit.reads_assign_target_first())
+                    .then(|| self.b.array_get_int(arr, i, one_based, true, self.span));
+                let rhs = match early_value {
+                    Some(rhs) => rhs,
+                    None => self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?,
+                };
+                let next = if is_plain {
                     rhs
                 } else {
-                    let old = self.b.array_get_int(arr, i, one_based, true, self.span);
+                    let old = before.unwrap_or_else(|| {
+                        self.b.array_get_int(arr, i, one_based, true, self.span)
+                    });
                     self.apply_assign_op(op, old, rhs)?
                 };
                 (next, next)

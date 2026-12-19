@@ -233,7 +233,7 @@ fn is_set_bash<W: OsWorld, B: BuiltinDispatcher<W>>(
     let whole = matches!(param.subscript, Some(Subscript::At | Subscript::Star));
     // An index out of range is just not set.
     Ok(match eval_param_value(ctx, unit, param, false) {
-        Ok(ParamVal::Unset) | Err(VmError::Runtime(_)) => false,
+        Ok(ParamVal::Unset) | Err(VmError::Runtime(_) | VmError::Arith(_)) => false,
         Ok(ParamVal::Scalar(_)) => true,
         Ok(ParamVal::Array(elems)) => !elems.is_empty(),
         // `h[@]` looks for the key `@`.

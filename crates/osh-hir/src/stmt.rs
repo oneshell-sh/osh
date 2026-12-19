@@ -2,7 +2,41 @@ use osh_core::{DialectId, Fd, SmallBytes, Span, Symbol};
 use smallvec::SmallVec;
 
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
-use crate::word::{ArithExpr, CondExpr, WordExpr};
+use crate::word::{ArithAssignOp, ArithExpr, CondExpr, WordExpr};
+
+/// What the source said at an arithmetic node whose value alone is not enough at runtime.
+#[derive(Clone, PartialEq, Eq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub struct ArithText {
+    pub id: ArithId,
+    /// The key if `id` is the subscript of an associative array. For an operator that can fail,
+    /// the whole expression.
+    pub text: SmallBytes,
+    /// Where in `text` an error message points.
+    pub token: u32,
+}
+
+impl ArithText {
+    /// Words an error in the Bash manner: the expression, what is wrong, and where.
+    #[must_use]
+    pub fn describe(&self, message: &str) -> String {
+        Self::describe_at(self.text.as_bytes(), self.token as usize, message)
+    }
+
+    /// Like [`Self::describe`], for an error in `text` from byte `token` on.
+    #[must_use]
+    pub fn describe_at(text: &[u8], token: usize, message: &str) -> String {
+        let blanks = text
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        format!(
+            "{}: {message} (error token is \"{}\")",
+            String::from_utf8_lossy(&text[blanks..]),
+            String::from_utf8_lossy(text.get(token..).unwrap_or_default()),
+        )
+    }
+}
 
 /// Arena-backed semantic IR unit produced by a shell frontend parser.
 #[derive(Clone, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -26,6 +60,8 @@ pub struct HirUnit {
     /// [`ArithExpr::Dynamic`] node. Only Tier-2 uses it, after checking that expanding the text
     /// first cannot change the parse; Tier-1 expands the text and evaluates the result.
     pub expanded_ariths: Vec<(ArithId, ArithId)>,
+    /// Source text of Bash arithmetic nodes that need it at runtime, sorted by node.
+    pub arith_texts: Vec<ArithText>,
     /// Byte offset in the original source where `source` begins.
     pub source_byte_base: u32,
     /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
@@ -55,6 +91,7 @@ impl HirUnit {
             arith_c_prec: Vec::new(),
             subscript_ariths: Vec::new(),
             expanded_ariths: Vec::new(),
+            arith_texts: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,
             func_line_base: None,
@@ -91,6 +128,28 @@ impl HirUnit {
         self.expanded_ariths
             .iter()
             .find_map(|&(dynamic, fixed)| (dynamic == id).then_some(fixed))
+    }
+
+    /// Returns `true` if `n += expr` reads `n` before it evaluates `expr`, which `n += n++` can
+    /// tell. Zsh reads it afterwards.
+    #[must_use]
+    pub fn reads_assign_target_first(&self) -> bool {
+        self.dialect != DialectId::Zsh
+    }
+
+    /// Returns `true` if `a[i] op= value` evaluates `value` before `i`.
+    ///
+    /// Bash evaluates the subscript of a plain assignment when it stores the element.
+    #[must_use]
+    pub fn reads_value_before_subscript(&self, op: ArithAssignOp) -> bool {
+        op == ArithAssignOp::Assign && self.dialect != DialectId::Zsh
+    }
+
+    /// Returns the source text recorded for node `id`, if any.
+    #[must_use]
+    pub fn arith_text(&self, id: ArithId) -> Option<&ArithText> {
+        let at = self.arith_texts.binary_search_by_key(&id, |t| t.id).ok()?;
+        self.arith_texts.get(at)
     }
 
     /// Looks up `id` for Tier-2, seeing through [`Self::expanded_ariths`].

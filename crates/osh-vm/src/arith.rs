@@ -1,6 +1,7 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
 pub(crate) mod mathfunc;
+mod ops;
 pub(crate) mod parse;
 mod str_eval;
 
@@ -13,12 +14,13 @@ pub use crate::arith::mathfunc::eval_math_func;
 use crate::arith::mathfunc::{
     eval_math_func_with_raw, format_wrong_arity, format_zsh_arith_float, format_zsh_arith_int,
 };
+use crate::arith::ops::apply_binary_op;
 use crate::arith::parse::{
     SubscriptLoc, eval_char_literal, eval_subscript_loc, read_char_code_var, read_subscript_arith,
     read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
 };
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
-pub(crate) use crate::arith::str_eval::eval_rand48;
+pub(crate) use crate::arith::str_eval::{eval_rand48, stored_int};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
 use crate::traits::BuiltinDispatcher;
@@ -79,6 +81,15 @@ impl ArithVal {
             Self::Int(n) | Self::FormattedInt { value: n, .. } => n as f64,
             Self::Float(f) | Self::FormattedFloat { value: f, .. } => f,
         }
+    }
+
+    /// The form in which the shell remembers the last result for user math functions.
+    pub(crate) const fn as_last_result(self) -> (i64, bool, f64) {
+        (
+            self.to_int(),
+            matches!(self, Self::Float(_)),
+            self.to_float(),
+        )
     }
 
     /// Converts this arithmetic result into a [`Value`].
@@ -205,22 +216,23 @@ pub fn eval_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
                 })
             }
         }
-        ArithExpr::Error(msg) => Err(VmError::Runtime(str_eval::format_arith_error(
+        ArithExpr::Error(msg) => Err(str_eval::syntax_error(
+            ctx.state,
             &String::from_utf8_lossy(msg.as_bytes()),
-        ))),
+        )),
         ArithExpr::Call {
             name,
             args,
             raw_args,
         } => eval_math_call(ctx, unit, *name, args, raw_args.as_ref()),
         ArithExpr::Unary { op, expr } => eval_unary(ctx, unit, *op, *expr),
-        ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, *op, *lhs, *rhs),
+        ArithExpr::Binary { op, lhs, rhs } => eval_binary(ctx, unit, id, *op, *lhs, *rhs),
         ArithExpr::Assign {
             op,
             target,
             index,
             value,
-        } => eval_assign(ctx, unit, *op, *target, *index, *value),
+        } => eval_assign(ctx, unit, id, *op, *target, *index, *value),
         ArithExpr::Ternary {
             cond,
             then_expr,
@@ -370,11 +382,11 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
                             ctx.state.interner.try_resolve(*sym).unwrap_or(b"").to_vec()
                         }
                         _ => {
-                            return Err(VmError::Runtime("not an identifier: rand48".to_owned()));
+                            return Err(VmError::Arith("not an identifier: rand48".to_owned()));
                         }
                     },
                     None => {
-                        return Err(VmError::Runtime(format_wrong_arity(
+                        return Err(VmError::Arith(format_wrong_arity(
                             b"rand48",
                             &[],
                             raw_bytes,
@@ -394,7 +406,7 @@ fn eval_math_call<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         break;
     }
-    Err(VmError::Runtime(format!(
+    Err(VmError::Arith(format!(
         "unknown function: {}",
         String::from_utf8_lossy(&fn_name)
     )))
@@ -424,7 +436,7 @@ fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let argc = str_args.len() as u32;
     if argc < spec.min_args || spec.max_args.is_some_and(|m| argc > m) {
-        return Err(VmError::Runtime(format!(
+        return Err(VmError::Arith(format!(
             "wrong number of arguments: {}({})",
             String::from_utf8_lossy(fn_name),
             raw_args.map_or_else(String::new, |r| String::from_utf8_lossy(r.as_bytes())
@@ -480,7 +492,7 @@ fn eval_unary<W: OsWorld, B: BuiltinDispatcher<W>>(
         }),
         ArithUnaryOp::BitNot => {
             if v.is_float() {
-                Err(VmError::Runtime(
+                Err(VmError::Arith(
                     "bitwise complement requires integer operand".to_owned(),
                 ))
             } else {
@@ -494,6 +506,7 @@ fn eval_unary<W: OsWorld, B: BuiltinDispatcher<W>>(
 fn eval_binary<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    id: ArithId,
     op: ArithBinOp,
     lhs_id: ArithId,
     rhs_id: ArithId,
@@ -520,110 +533,50 @@ fn eval_binary<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let lhs = eval_arith(ctx, unit, lhs_id)?;
     let rhs = eval_arith(ctx, unit, rhs_id)?;
-    apply_binary_op(op, lhs, rhs)
-}
-
-fn apply_binary_op(op: ArithBinOp, lhs: ArithVal, rhs: ArithVal) -> Result<ArithVal, VmError> {
-    if lhs.is_float() || rhs.is_float() {
-        let a = lhs.to_float();
-        let b = rhs.to_float();
-        return match op {
-            ArithBinOp::Add => Ok(ArithVal::Float(a + b)),
-            ArithBinOp::Sub => Ok(ArithVal::Float(a - b)),
-            ArithBinOp::Mul => Ok(ArithVal::Float(a * b)),
-            ArithBinOp::Div => Ok(ArithVal::Float(a / b)),
-            ArithBinOp::Rem => Ok(ArithVal::Float(a % b)),
-            ArithBinOp::Pow => Ok(ArithVal::Float(a.powf(b))),
-            ArithBinOp::Eq => Ok(ArithVal::Int(i64::from(a == b))),
-            ArithBinOp::Ne => Ok(ArithVal::Int(i64::from(a != b))),
-            ArithBinOp::Lt => Ok(ArithVal::Int(i64::from(a < b))),
-            ArithBinOp::Le => Ok(ArithVal::Int(i64::from(a <= b))),
-            ArithBinOp::Gt => Ok(ArithVal::Int(i64::from(a > b))),
-            ArithBinOp::Ge => Ok(ArithVal::Int(i64::from(a >= b))),
-            ArithBinOp::Shl
-            | ArithBinOp::Shr
-            | ArithBinOp::BitAnd
-            | ArithBinOp::BitXor
-            | ArithBinOp::BitOr => Err(VmError::Runtime(
-                "bitwise operation requires integer operands".to_owned(),
-            )),
-            ArithBinOp::LogAnd | ArithBinOp::LogOr => {
-                unreachable!("short-circuit logical ops handled earlier")
-            }
-        };
-    }
-
-    let a = lhs.to_int();
-    let b = rhs.to_int();
-    match op {
-        ArithBinOp::Add => Ok(ArithVal::Int(a.wrapping_add(b))),
-        ArithBinOp::Sub => Ok(ArithVal::Int(a.wrapping_sub(b))),
-        ArithBinOp::Mul => Ok(ArithVal::Int(a.wrapping_mul(b))),
-        ArithBinOp::Div => {
-            if b == 0 {
-                Err(VmError::Runtime("division by zero".to_owned()))
-            } else {
-                Ok(ArithVal::Int(a.wrapping_div(b)))
-            }
-        }
-        ArithBinOp::Rem => {
-            if b == 0 {
-                Err(VmError::Runtime("division by zero".to_owned()))
-            } else {
-                Ok(ArithVal::Int(a.wrapping_rem(b)))
-            }
-        }
-        ArithBinOp::Pow => {
-            if b < 0 {
-                return Err(VmError::Runtime(
-                    "negative exponent in integer power".to_owned(),
-                ));
-            }
-            Ok(ArithVal::Int(int_pow_wrapping(a, b as u64)))
-        }
-        ArithBinOp::Shl => Ok(ArithVal::Int(a.wrapping_shl((b & 63) as u32))),
-        ArithBinOp::Shr => Ok(ArithVal::Int(a.wrapping_shr((b & 63) as u32))),
-        ArithBinOp::BitAnd => Ok(ArithVal::Int(a & b)),
-        ArithBinOp::BitXor => Ok(ArithVal::Int(a ^ b)),
-        ArithBinOp::BitOr => Ok(ArithVal::Int(a | b)),
-        ArithBinOp::Eq => Ok(ArithVal::Int(i64::from(a == b))),
-        ArithBinOp::Ne => Ok(ArithVal::Int(i64::from(a != b))),
-        ArithBinOp::Lt => Ok(ArithVal::Int(i64::from(a < b))),
-        ArithBinOp::Le => Ok(ArithVal::Int(i64::from(a <= b))),
-        ArithBinOp::Gt => Ok(ArithVal::Int(i64::from(a > b))),
-        ArithBinOp::Ge => Ok(ArithVal::Int(i64::from(a >= b))),
-        ArithBinOp::LogAnd | ArithBinOp::LogOr => {
-            unreachable!("short-circuit logical ops handled earlier")
-        }
-    }
+    apply_binary_op(op, lhs, rhs).map_err(|fault| fault.at(unit, id))
 }
 
 fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    id: ArithId,
     op: ArithAssignOp,
     target: Symbol,
     index: Option<ArithId>,
     value_id: ArithId,
 ) -> Result<ArithVal, VmError> {
-    let loc: Option<SubscriptLoc> = match index {
-        Some(idx_id) => Some(eval_subscript_loc(ctx, unit, target, idx_id)?),
-        None => {
-            if parse::is_zsh_inf_or_nan_ident(ctx.state, target) {
-                return Err(VmError::Runtime(
-                    "bad math expression: lvalue required".to_owned(),
-                ));
-            }
-            None
-        }
+    if index.is_none() && parse::is_zsh_inf_or_nan_ident(ctx.state, target) {
+        return Err(VmError::Arith(
+            "bad math expression: lvalue required".to_owned(),
+        ));
+    }
+    if let Some(index) = index
+        && unit.reads_value_before_subscript(op)
+    {
+        let value = eval_arith(ctx, unit, value_id)?;
+        let loc = eval_subscript_loc(ctx, unit, target, index)?;
+        return write_arith_target_at_loc(ctx, target, loc, value);
+    }
+    let loc = index
+        .map(|index| eval_subscript_loc(ctx, unit, target, index))
+        .transpose()?;
+    let current = |ctx: &mut ExecCtx<'_, W, B>| match &loc {
+        Some(l) => read_subscript_at_loc(ctx, target, l),
+        None => read_var_arith(ctx, target, 0),
+    };
+    let reads_first = op != ArithAssignOp::Assign && unit.reads_assign_target_first();
+    let before = if reads_first {
+        Some(current(ctx)?)
+    } else {
+        None
     };
     let rhs = eval_arith(ctx, unit, value_id)?;
     let result = match op {
         ArithAssignOp::Assign => rhs,
         other => {
-            let cur = match &loc {
-                Some(l) => read_subscript_at_loc(ctx, target, l)?,
-                None => read_var_arith(ctx, target, 0)?,
+            let cur = match before {
+                Some(val) => val,
+                None => current(ctx)?,
             };
             let bin = match other {
                 ArithAssignOp::AddAssign => ArithBinOp::Add,
@@ -638,7 +591,7 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 ArithAssignOp::BitOrAssign => ArithBinOp::BitOr,
                 ArithAssignOp::Assign => unreachable!(),
             };
-            apply_binary_op(bin, cur, rhs)?
+            apply_binary_op(bin, cur, rhs).map_err(|fault| fault.at(unit, id))?
         }
     };
     match loc {
@@ -659,7 +612,7 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(idx_id) => Some(eval_subscript_loc(ctx, unit, var, idx_id)?),
         None => {
             if parse::is_zsh_inf_or_nan_ident(ctx.state, var) {
-                return Err(VmError::Runtime(
+                return Err(VmError::Arith(
                     "bad math expression: lvalue required".to_owned(),
                 ));
             }
@@ -680,20 +633,6 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
         None => write_arith_target(ctx, unit, var, None, next)?,
     };
     Ok(if is_pre { stored } else { cur })
-}
-
-fn int_pow_wrapping(mut base: i64, mut exp: u64) -> i64 {
-    let mut acc: i64 = 1;
-    while exp > 0 {
-        if (exp & 1) != 0 {
-            acc = acc.wrapping_mul(base);
-        }
-        exp >>= 1;
-        if exp > 0 {
-            base = base.wrapping_mul(base);
-        }
-    }
-    acc
 }
 
 pub(crate) fn builtin_may_mutate_export_flags(argv: &[SmallBytes]) -> bool {

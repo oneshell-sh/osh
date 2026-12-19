@@ -12,5 +12,4 @@ workspace = true
 osh-core.workspace = true
 osh-frontend.workspace = true
 osh-hir.workspace = true
-osh-parse-zsh.workspace = true
 smallvec.workspace = true

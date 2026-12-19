@@ -66,12 +66,7 @@ pub(crate) fn assign_target<W: OsWorld>(
     if matches!(container, Value::AssocArray(_)) {
         container.set_assoc(SmallBytes::from_slice(subscript), text);
     } else {
-        let Some(index) = eval_arith_int_arg(subscript, state, world, host)? else {
-            return Err(VmError::Runtime(format!(
-                "bad math expression: {}",
-                String::from_utf8_lossy(subscript)
-            )));
-        };
+        let index = eval_arith_int_arg(subscript, state, world, host)?;
         container.set_indexed(index, policy.array_base, text)?;
     }
     state

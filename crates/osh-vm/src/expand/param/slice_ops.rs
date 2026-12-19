@@ -10,6 +10,7 @@ use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::resolve_arg0;
 pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
+use crate::expand::param::ops::resolve_param_label;
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
     normalize_ksh_zero_idx, resolve_pos, slice_param_val, try_apply_pattern_subscript,
@@ -254,7 +255,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(sparse_sym) =
         crate::expand::bash_ops::sparse_array_slice_target_sym(ctx, param)
     {
-        let (offset, length) = eval_colon_slice_args(ctx, unit, &param.op)?;
+        let (offset, length) = eval_colon_slice_args(ctx, unit, param)?;
         return crate::expand::bash_ops::slice_sparse_offset_len(ctx, sparse_sym, offset, length);
     } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
         && param.subscript.is_none()
@@ -269,7 +270,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
     }
 
-    let (offset, length) = eval_colon_slice_args(ctx, unit, &param.op)?;
+    let (offset, length) = eval_colon_slice_args(ctx, unit, param)?;
     let indexing = active_str_indexing(ctx);
     slice_offset_len(val, offset, length, indexing)
 }
@@ -304,19 +305,40 @@ pub(super) fn normalize_replace_anchors(
     }
 }
 
+/// Names what is sliced in a Bash error message.
+fn slice_label(state: &osh_state::ShellState, param: &ParamExpand) -> String {
+    let name = match &param.target {
+        ParamTarget::Named(sym) => Some(*sym),
+        _ => None,
+    };
+    let name = match param.target {
+        ParamTarget::Special(SpecialParam::AllAt) => "@".to_owned(),
+        ParamTarget::Special(SpecialParam::AllStar) => "*".to_owned(),
+        _ => resolve_param_label(state, name, &param.target).unwrap_or_default(),
+    };
+    match param.subscript {
+        Some(osh_hir::Subscript::At) => format!("{name}[@]"),
+        Some(osh_hir::Subscript::Star) => format!("{name}[*]"),
+        _ => name,
+    }
+}
+
 fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    op: &ParamOp,
+    param: &ParamExpand,
 ) -> Result<(i64, Option<i64>), VmError> {
-    match op {
+    match &param.op {
         ParamOp::Slice { offset, length } => {
-            let off = eval_arith(ctx, unit, *offset)?.to_int();
-            let len = match length {
-                Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
-                None => None,
+            let mut eval = |id| match eval_arith(ctx, unit, id) {
+                Ok(val) => Ok(val.to_int()),
+                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => Err(
+                    VmError::Arith(format!("{}: {msg}", slice_label(ctx.state, param))),
+                ),
+                Err(err) => Err(err),
             };
-            Ok((off, len))
+            let off = eval(*offset)?;
+            Ok((off, length.map(eval).transpose()?))
         }
         ParamOp::SliceText(wid) => {
             let raw = expand_word_scalar(ctx, unit, *wid)?;

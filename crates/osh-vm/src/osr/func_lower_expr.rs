@@ -302,9 +302,14 @@ impl FuncLowerCtx<'_> {
                 index: None,
                 value,
             } => {
-                let rhs = self.lower_arith_val(value, live)?;
                 let idx = *self.int_index.get(&target)?;
-                let lhs = live.ints[idx];
+                let before = live.ints[idx];
+                let rhs = self.lower_arith_val(value, live)?;
+                let lhs = if self.unit.reads_assign_target_first() {
+                    before
+                } else {
+                    live.ints[idx]
+                };
                 let res = match op {
                     ArithAssignOp::Assign => rhs,
                     ArithAssignOp::AddAssign => self.b.iadd(lhs, rhs, self.span),

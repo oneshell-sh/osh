@@ -1,6 +1,6 @@
 //! Loop and `case` statement bytecode lowering helpers.
 
-use osh_hir::{CaseArm, CaseTerminator, LoopStmt, RedirId, StmtId, WordId};
+use osh_hir::{ArithId, CaseArm, CaseTerminator, LoopStmt, RedirId, StmtId, WordId};
 use smallvec::SmallVec;
 
 use crate::bytecode::{Compiler, Op, UnwindEntry, UnwindKind};
@@ -168,35 +168,38 @@ impl Compiler<'_> {
                 let step = *step;
                 let body = *body;
                 self.with_redirs(redirs, |c| {
-                    if let Some(init_id) = init {
-                        c.emit(Op::ExecArithEval(init_id));
-                    }
                     let loop_id = c.alloc_loop_id(stmt_id);
                     let enter_idx = c.emit(Op::LoopEnter {
                         loop_id,
                         break_pc: 0,
                         continue_pc: 0,
                     });
-                    let cond_pc = c.pc();
-                    let j_exit = if let Some(cond_id) = cond {
-                        c.emit(Op::ExecArithCmd(cond_id));
-                        Some(c.emit(Op::JumpIfNonZero(0)))
-                    } else {
-                        None
+                    let mut clauses: SmallVec<[usize; 3]> = SmallVec::new();
+                    let mut emit_clause = |c: &mut Self, clause: Option<ArithId>, is_cond| {
+                        if let Some(expr) = clause {
+                            clauses.push(c.emit(Op::ForArith {
+                                expr,
+                                is_cond,
+                                exit_pc: 0,
+                            }));
+                        }
                     };
+                    emit_clause(c, init, false);
+                    let cond_pc = c.pc();
+                    emit_clause(c, cond, true);
                     c.emit(Op::LoopMarkBody);
                     c.compile_sublist(body)?;
                     let step_pc = c.pc();
-                    if let Some(step_id) = step {
-                        c.emit(Op::ExecArithEval(step_id));
-                    }
+                    emit_clause(c, step, false);
                     c.emit(Op::LoopBackedge {
                         loop_id,
                         target_pc: cond_pc,
                     });
                     let exit_pc = c.pc();
-                    if let Some(j) = j_exit {
-                        c.ops[j] = Op::JumpIfNonZero(exit_pc);
+                    for idx in clauses {
+                        if let Op::ForArith { exit_pc: pc, .. } = &mut c.ops[idx] {
+                            *pc = exit_pc;
+                        }
                     }
                     c.ops[enter_idx] = Op::LoopEnter {
                         loop_id,

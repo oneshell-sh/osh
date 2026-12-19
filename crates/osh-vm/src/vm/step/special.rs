@@ -19,7 +19,7 @@ use crate::vm::assign::special::{
     advance_exec_opt_scan, assign_for_var, format_select_menu, is_unshadowed_builtin_cmd,
     word_has_attached_exec_a,
 };
-use crate::vm::diag::write_diag_stderr;
+use crate::vm::diag::{report_arith_error, write_diag_stderr};
 use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
 use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::wait_for_exit_status;
@@ -301,46 +301,55 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     Err(VmError::Exit(status))
 }
 
-/// Evaluates `(( expr ))` or `for (( ... ))` arithmetic clause, printing runtime math errors
-/// to stderr and setting `$? = 1` without aborting the enclosing script (matching Zsh).
-pub(crate) fn run_arith_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+/// Runs `(( expr ))`. An error in it is reported and only makes the command fail.
+pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    arith_id: osh_hir::ArithId,
-    update_status: bool,
+    expr: osh_hir::ArithId,
 ) -> Result<(), VmError> {
-    match crate::arith::eval_arith(ctx, unit, arith_id) {
+    ctx.state.last_status = match crate::arith::eval_arith(ctx, unit, expr) {
         Ok(val) => {
-            ctx.state.last_arith_val = match val {
-                crate::arith::ArithVal::Float(f) => (val.to_int(), true, f),
-                _ => (val.to_int(), false, val.to_float()),
-            };
-            if update_status {
-                ctx.state.last_status = if val.is_truthy() {
-                    ExitStatus::SUCCESS
-                } else {
-                    ExitStatus::FAILURE
-                };
+            ctx.state.last_arith_val = val.as_last_result();
+            ExitStatus(i32::from(!val.is_truthy()))
+        }
+        Err(err) => {
+            report_arith_error(ctx.state, ctx.world, "((", err)?;
+            match ctx.state.policy.dialect {
+                osh_core::DialectId::Zsh => ExitStatus(2),
+                _ => ExitStatus::FAILURE,
             }
-            Ok(())
         }
-        Err(VmError::Runtime(msg))
-            if msg == "division by zero"
-                || msg == "bad base syntax"
-                || msg == "file descriptor out of range"
-                || msg.starts_with("unknown function:")
-                || msg.starts_with("bad math expression:")
-                || msg.starts_with("invalid base (")
-                || msg.starts_with("wrong number of arguments:")
-                || msg.ends_with(": assignment to invalid subscript range")
-                || msg.ends_with(": parameter not set") =>
-        {
-            write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-            ctx.state.last_status = ExitStatus(2);
-            Ok(())
+    };
+    Ok(())
+}
+
+/// Evaluates a clause of `for ((…))`, moving `frame` to `exit_pc` if the loop is over.
+pub(crate) fn run_for_clause<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    expr: osh_hir::ArithId,
+    is_cond: bool,
+    exit_pc: u32,
+    frame: &mut crate::vm::CallFrame,
+) -> Result<(), VmError> {
+    match crate::arith::eval_arith(ctx, unit, expr) {
+        Ok(val) => {
+            ctx.state.last_arith_val = val.as_last_result();
+            if !is_cond || val.is_truthy() {
+                return Ok(());
+            }
         }
-        Err(other) => Err(other),
+        Err(err) if ctx.state.policy.dialect == osh_core::DialectId::Zsh => return Err(err),
+        Err(err) => {
+            report_arith_error(ctx.state, ctx.world, "((", err)?;
+            if let Some(active) = frame.loop_stack.last_mut() {
+                active.ran_body = true;
+                active.last_body_status = ExitStatus::FAILURE;
+            }
+        }
     }
+    frame.pc = exit_pc as usize;
+    Ok(())
 }
 
 /// Prompts on stderr, reads `REPLY` from stdin, and assigns the selected menu item to `var`.

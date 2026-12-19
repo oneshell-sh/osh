@@ -9,7 +9,7 @@ use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{
-    eval_shift_count, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
+    CountArg, count_arg, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
 use crate::vars::bash_list::list_assignments;
 use crate::vars::bash_set::builtin_bash_set;
@@ -289,12 +289,9 @@ fn unset_array_element<W: OsWorld>(
             true
         }
         Value::SparseArray(_) | Value::DenseArray(_) => {
-            if let Some(idx) = crate::util::eval_arith_int_arg(key, state, world, host)? {
-                val.unset_indexed(idx, state.policy.array_base);
-                true
-            } else {
-                false
-            }
+            let idx = crate::util::eval_arith_int_arg(key, state, world, host)?;
+            val.unset_indexed(idx, state.policy.array_base);
+            true
         }
         _ => false,
     };
@@ -322,6 +319,15 @@ pub(crate) fn builtin_unfunction<W: OsWorld>(
 }
 
 /// `shift [-p] [n] [array_name ...]`
+/// Returns `true` if `name` is an array that `shift` can take elements from.
+fn is_dense_array(state: &ShellState, name: &[u8]) -> bool {
+    state
+        .interner
+        .lookup(name)
+        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .is_some_and(|slot| matches!(slot.value, Some(Value::DenseArray(_))))
+}
+
 pub(crate) fn builtin_shift<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
@@ -339,19 +345,31 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     }
 
     let rest = fp.rest();
-    let (count, targets): (usize, &[SmallBytes]) = if rest.is_empty() {
-        (1, &[])
-    } else if let Some(n) = eval_shift_count(rest[0].as_bytes(), state, world, host)? {
-        if n < 0 {
+    let is_zsh = state.policy.dialect == osh_core::DialectId::Zsh;
+    let names_array = rest
+        .first()
+        .is_some_and(|arg| is_zsh && is_dense_array(state, arg.as_bytes()));
+    let count = if names_array {
+        CountArg::Absent
+    } else {
+        count_arg("shift", rest, state, world, host)?
+    };
+    let (count, targets): (usize, &[SmallBytes]) = match count {
+        CountArg::Absent => (1, rest),
+        CountArg::Number(n) if n >= 0 => (n as usize, &rest[1..]),
+        CountArg::Number(_) if is_zsh => {
             write_builtin_stderr(state, world, "shift", "negative shift count");
             return Ok(ExitStatus::FAILURE);
         }
-        (n as usize, &rest[1..])
-    } else {
-        (1, rest)
+        CountArg::Number(n) => {
+            let msg = format!("{n}: shift count out of range");
+            write_builtin_stderr(state, world, "shift", &msg);
+            return Ok(ExitStatus::FAILURE);
+        }
+        CountArg::Invalid => return Ok(ExitStatus::MISUSE),
     };
 
-    if targets.is_empty() {
+    if targets.is_empty() || !is_zsh {
         let params = state.scopes.positional_params();
         if count > params.len() {
             return Ok(ExitStatus::FAILURE);

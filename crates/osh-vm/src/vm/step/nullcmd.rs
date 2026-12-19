@@ -54,6 +54,18 @@ pub(super) fn mark_loop_body(
     }
 }
 
+/// Ends the innermost loop, whose status is that of the last body it ran.
+pub(super) fn leave_loop(frame: &mut crate::vm::CallFrame, state: &mut osh_state::ShellState) {
+    if let Some(lp) = frame.loop_stack.pop() {
+        frame.iter_stack.truncate(lp.iter_depth);
+        state.last_status = if lp.ran_body {
+            lp.last_body_status
+        } else {
+            ExitStatus::SUCCESS
+        };
+    }
+}
+
 pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,

@@ -18,8 +18,7 @@ use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::arith::ArithVal;
-use crate::arith::parse::parse_zsh_number;
+use crate::arith::stored_int;
 use crate::error::VmError;
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, FuncSlotLayout, build_func_mir};
@@ -427,7 +426,7 @@ fn populate_and_validate_func_inputs(
                     }
                     if bytes.iter().all(u8::is_ascii_whitespace) {
                         0i64
-                    } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
+                    } else if let Some(n) = stored_int(state, bytes) {
                         n
                     } else {
                         return Ok(false);
@@ -473,7 +472,7 @@ fn populate_and_validate_func_inputs(
                                 let bytes = s.as_bytes();
                                 if bytes.iter().all(u8::is_ascii_whitespace) {
                                     0i64
-                                } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
+                                } else if let Some(n) = stored_int(state, bytes) {
                                     n
                                 } else {
                                     return Ok(false);

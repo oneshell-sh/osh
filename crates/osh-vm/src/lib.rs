@@ -69,6 +69,7 @@ pub use expand::{
 pub use osr::OSR_THRESHOLD;
 pub use redir::{SavedFdFrame, apply_redirs};
 pub use traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
+pub use vm::diag::report_arith_error;
 pub use vm::fd_ops::{
     ForkChildPolicy, check_user_fd, close_private_handle, discard_live_temp_dirfds,
     dup_protected_slot, lift_to_protected_slot, prepare_forked_child_fds, promote_private_fd,

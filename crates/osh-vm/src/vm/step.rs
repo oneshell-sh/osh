@@ -23,8 +23,8 @@ use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{SimpleOutcome, exec_simple_cmd, poll_signal_traps};
 use crate::vm::pipeline::{exec_async, exec_pipeline, exec_subshell, negate_status};
 use crate::vm::step::special::{
-    exec_call_anon, exec_def_func, run_arith_op, step_for_in_next, step_select_next,
-    try_exec_special_simple_cmd,
+    exec_call_anon, exec_def_func, run_arith_cmd, run_for_clause, step_for_in_next,
+    step_select_next, try_exec_special_simple_cmd,
 };
 use crate::vm::traps::{self, check_err_action};
 use crate::vm::unwind::{read_try_block_error, set_try_block_error};
@@ -262,21 +262,24 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecCoproc(stmt_id) => {
-                    if let Some((Stmt::Coproc { name, body }, _)) = unit.stmt(stmt_id) {
-                        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                        let _ = crate::vm::coproc::exec_coproc(&mut ctx, unit, *name, *body)?;
-                    }
+                    let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    crate::vm::coproc::exec_coproc(&mut ctx, unit, stmt_id)?;
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecArithCmd(arith_id) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    run_arith_op(&mut ctx, unit, arith_id, true)?;
+                    run_arith_cmd(&mut ctx, unit, arith_id)?;
                     check_err_action(state, world, host)
                 }
-                Op::ExecArithEval(arith_id) => {
+                Op::ForArith {
+                    expr,
+                    is_cond,
+                    exit_pc,
+                } => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    run_arith_op(&mut ctx, unit, arith_id, false)?;
+                    let frame = frames.last_mut().expect("active frame");
+                    run_for_clause(&mut ctx, unit, expr, is_cond, exit_pc, frame)?;
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecCondCmd(cond_id) => {
@@ -366,15 +369,7 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::LoopExit => {
-                    let frame = frames.last_mut().expect("active frame");
-                    if let Some(lp) = frame.loop_stack.pop() {
-                        frame.iter_stack.truncate(lp.iter_depth);
-                        state.last_status = if lp.ran_body {
-                            lp.last_body_status
-                        } else {
-                            ExitStatus::SUCCESS
-                        };
-                    }
+                    nullcmd::leave_loop(frames.last_mut().expect("active frame"), state);
                     Ok(ControlFlow::Normal)
                 }
                 Op::ForInInit { stmt, .. } => {

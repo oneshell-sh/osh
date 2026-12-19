@@ -193,9 +193,7 @@ fn expand_zformat_slice<W: OsWorld>(
                 })
             } else {
                 let val_num = match spec_val {
-                    Some(raw) if !raw.is_empty() => {
-                        eval_arith_int_arg(raw, state, world, host)?.unwrap_or(0)
-                    }
+                    Some(raw) if !raw.is_empty() => eval_arith_int_arg(raw, state, world, host)?,
                     _ => 0,
                 };
                 val_num == test_num

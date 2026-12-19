@@ -274,9 +274,14 @@ impl MirLowerCtx<'_> {
                 index: None,
                 value,
             } => {
-                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
                 let idx = *self.int_index.get(&target)?;
-                let lhs = cur_ints[idx];
+                let before = cur_ints[idx];
+                let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
+                let lhs = if self.unit.reads_assign_target_first() {
+                    before
+                } else {
+                    cur_ints[idx]
+                };
                 let res = self.apply_assign_op(op, lhs, rhs)?;
                 cur_ints[idx] = res;
                 self.mark_int_dirty(idx, cur_dirty);

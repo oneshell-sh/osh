@@ -508,8 +508,18 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
-            let a = coerce_scalar_to_arith(ctx, lhs.as_bytes(), 0)?;
-            let b = coerce_scalar_to_arith(ctx, rhs.as_bytes(), 0)?;
+            let operands = coerce_scalar_to_arith(ctx, lhs.as_bytes(), 0)
+                .and_then(|a| Ok((a, coerce_scalar_to_arith(ctx, rhs.as_bytes(), 0)?)));
+            let (a, b) = match operands {
+                Ok(operands) => operands,
+                Err(err) if ctx.state.policy.dialect == osh_core::DialectId::Zsh => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    crate::vm::diag::report_arith_error(ctx.state, ctx.world, "[[", err)?;
+                    return Ok(CondOutcome::False);
+                }
+            };
             let cmp = if matches!(a, crate::arith::ArithVal::Float(_))
                 || matches!(b, crate::arith::ArithVal::Float(_))
             {

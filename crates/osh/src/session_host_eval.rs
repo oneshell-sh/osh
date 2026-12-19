@@ -5,7 +5,7 @@ use osh_core::{AliasMode, DialectId, ExitStatus, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
-use osh_vm::{ControlFlow, EvalHost, FileStamp, VmError};
+use osh_vm::{ArithVal, ControlFlow, EvalHost, FileStamp, VmError};
 
 use crate::bc_cache::{
     FileCacheCtx, disabled_reswords_fp, encode_recorded_bundle, read_file_with_meta_via_world,
@@ -140,6 +140,19 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         let mut nested_vm = self.take_vm();
         let mut builtins = BuiltinRegistry::new();
         let res = nested_vm.is_set(state, world, &mut builtins, self, text);
+        self.return_vm(nested_vm);
+        res
+    }
+
+    fn eval_arith(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: &[u8],
+    ) -> Result<ArithVal, VmError> {
+        let mut nested_vm = self.take_vm();
+        let mut builtins = BuiltinRegistry::new();
+        let res = nested_vm.eval_arith_text(state, world, &mut builtins, self, text);
         self.return_vm(nested_vm);
         res
     }

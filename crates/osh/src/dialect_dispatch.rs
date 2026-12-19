@@ -10,7 +10,7 @@ use osh_parse_bash::BashFrontend;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, ShellVm, VmError, compile_hir};
+use osh_vm::{ArithVal, EvalHost, ShellVm, VmError, compile_hir};
 
 use crate::alias_snapshot::AliasSnapshot;
 
@@ -199,6 +199,17 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         let mut vm = ShellVm::new_lazy_jit(false);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
         vm.is_set(state, world, &mut BuiltinRegistry::new(), self, text)
+    }
+
+    fn eval_arith(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: &[u8],
+    ) -> Result<ArithVal, VmError> {
+        let mut vm = ShellVm::new_lazy_jit(false);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
+        vm.eval_arith_text(state, world, &mut BuiltinRegistry::new(), self, text)
     }
 
     fn exec_hir_unit(

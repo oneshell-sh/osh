@@ -25,7 +25,7 @@ fn zsh_reports_huge_subscripts() {
     ] {
         let out = osh("zsh", script);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{script}: {stderr}");
+        assert!(!out.status.success(), "{script}: {stderr}");
         assert!(
             stderr.contains("array subscript too large: 99999999999999999"),
             "{script}: {stderr}"

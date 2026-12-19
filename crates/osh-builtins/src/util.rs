@@ -1,7 +1,7 @@
 //! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
 
 use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{CommandSource, ShellState};
 use osh_sys::{OsWorld, SysError};
 
 /// POSIX `EBADF` errno value (Bad file descriptor).
@@ -163,11 +163,6 @@ pub(crate) fn parse_int_arg(bytes: &[u8]) -> Option<i64> {
             return None;
         }
         u64::from_str_radix(digits, base).ok()?
-    } else if rest.len() > 1
-        && rest.starts_with('0')
-        && rest.bytes().all(|b| (b'0'..=b'7').contains(&b))
-    {
-        u64::from_str_radix(&rest[1..], 8).ok()?
     } else {
         rest.parse::<u64>().ok()?
     };
@@ -454,74 +449,71 @@ pub(crate) fn resolve_all_path_execs<W: OsWorld>(
     scan_path_execs(state, world, cmd, None, false)
 }
 
-/// Evaluates `raw` as a Zsh integer or arithmetic expression (e.g., `return ret`, `shift OPTIND-1`).
+/// Evaluates `raw` as an arithmetic expression (`${a[OPTIND-1]}`, `declare -i n=a+1`).
 pub(crate) fn eval_arith_int_arg<W: OsWorld>(
     raw: &[u8],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn osh_vm::EvalHost<W>,
-) -> Result<Option<i64>, osh_vm::VmError> {
-    if let Some(n) = parse_int_arg(raw) {
-        return Ok(Some(n));
-    }
-    if !matches!(
-        state.policy.dialect,
-        osh_core::DialectId::Zsh | osh_core::DialectId::Bash
-    ) {
-        return Ok(None);
-    }
+) -> Result<i64, osh_vm::VmError> {
     if raw.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Some(0));
+        return Ok(0);
     }
-    let tmp_sym = state.intern(b"__osh_arith_arg__");
-    let prev = state
-        .scopes
-        .get(tmp_sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone());
-    let mut snippet = Vec::with_capacity(raw.len() + 28);
-    snippet.extend_from_slice(b"(( __osh_arith_arg__ = (");
-    snippet.extend_from_slice(raw);
-    snippet.extend_from_slice(b") ))");
-    let dialect = state.policy.dialect;
-    let res = host.eval_bytes(state, world, dialect, &snippet);
-    let val = state
-        .scopes
-        .get(tmp_sym, state.policy.scope_mode)
-        .and_then(|s| s.value.as_ref())
-        .and_then(|v| parse_int_arg(v.to_scalar_bytes(b' ').as_bytes()));
-    let policy = state.policy.clone();
-    match prev {
-        Some(old) => {
-            let _ = state
-                .scopes
-                .set_var(tmp_sym, old, osh_hir::AssignScope::Default, &policy);
-        }
-        None => {
-            let _ = state.scopes.unset_var(tmp_sym, policy.scope_mode);
-        }
+    // The usual case. A leading zero may mean octal.
+    let is_decimal = raw == b"0" || raw.first().is_some_and(|b| matches!(b, b'1'..=b'9'));
+    if let Some(n) = is_decimal.then(|| parse_int_arg(raw)).flatten() {
+        return Ok(n);
     }
-    if res.is_ok() { Ok(val) } else { Ok(None) }
+    Ok(host.eval_arith(state, world, raw)?.to_int())
 }
 
-/// Parses an optional Zsh arithmetic shift count (`shift 2`, `shift OPTIND-1`, `shift n`).
-/// Returns `Ok(None)` when `raw` names an existing dense array (e.g., `shift _i_line`).
-pub(crate) fn eval_shift_count<W: OsWorld>(
-    raw: &[u8],
+/// The number that `exit`, `return`, `shift`, `break`, and `continue` take.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum CountArg {
+    Absent,
+    Number(i64),
+    /// Not a number, which has been reported.
+    Invalid,
+}
+
+/// Reads the count argument of builtin `cmd`: a decimal number in Bash, an arithmetic expression
+/// in Zsh.
+pub(crate) fn count_arg<W: OsWorld>(
+    cmd: &str,
+    args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn osh_vm::EvalHost<W>,
-) -> Result<Option<i64>, osh_vm::VmError> {
-    if let Some(n) = parse_int_arg(raw) {
-        return Ok(Some(n));
+) -> Result<CountArg, osh_vm::VmError> {
+    if state.policy.dialect == osh_core::DialectId::Zsh {
+        return match args.first() {
+            None => Ok(CountArg::Absent),
+            Some(arg) => {
+                eval_arith_int_arg(arg.as_bytes(), state, world, host).map(CountArg::Number)
+            }
+        };
     }
-    if is_valid_ident(raw)
-        && let Some(sym) = state.interner.lookup(raw)
-        && state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .is_some_and(|s| matches!(s.value, Some(osh_state::Value::DenseArray(_))))
-    {
-        return Ok(None);
+    let args = match args {
+        [first, rest @ ..] if first.as_bytes() == b"--" => rest,
+        _ => args,
+    };
+    let Some(arg) = args.first() else {
+        return Ok(CountArg::Absent);
+    };
+    let text = String::from_utf8_lossy(arg.as_bytes());
+    let Ok(number) = text.trim_ascii().parse::<i64>() else {
+        let msg = format!("{text}: numeric argument required");
+        write_builtin_stderr(state, world, cmd, &msg);
+        return Ok(CountArg::Invalid);
+    };
+    if args.len() > 1 {
+        write_builtin_stderr(state, world, cmd, "too many arguments");
+        // Bash drops the line, or all of `-c`.
+        state.last_status = osh_core::ExitStatus::MISUSE;
+        return Err(match state.command_source {
+            CommandSource::Argument => osh_vm::VmError::Exit(osh_core::ExitStatus::FAILURE),
+            _ => osh_vm::VmError::Aborted(state.last_status),
+        });
     }
-    eval_arith_int_arg(raw, state, world, host)
+    Ok(CountArg::Number(number))
 }

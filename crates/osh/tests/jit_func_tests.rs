@@ -93,7 +93,7 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
                 st = s;
                 break;
             }
-            Err(VmError::Runtime(msg)) => {
+            Err(VmError::Runtime(msg) | VmError::Arith(msg)) => {
                 let _ = world.write_fd(Fd::STDERR, format!("osh: {msg}\n").as_bytes());
                 st = ExitStatus::FAILURE;
                 break;
