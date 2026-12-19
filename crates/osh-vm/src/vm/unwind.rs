@@ -397,6 +397,7 @@ impl ShellVm {
                     Err(_) => {}
                 }
             }
+            state.traps.restore_uninherited(frame.uninherited_traps);
             if let Some(Some(prev_ret)) = frame.saved_return_trap {
                 state.traps.set(osh_state::TrapTrigger::Return, prev_ret);
             }

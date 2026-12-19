@@ -220,10 +220,13 @@ impl ShellVm {
                             (cf.saved_underscore, cf.saved_sticky, cf.saved_optind) =
                                 (fn_last_arg, saved_sticky, saved_optind);
                             if state.policy.dialect == osh_core::DialectId::Bash
-                                && !state.extra_option("functrace", false)
+                                && !state.traps.is_empty()
                             {
-                                cf.saved_return_trap =
-                                    Some(state.traps.remove(osh_state::TrapTrigger::Return));
+                                if !state.extra_option("functrace", false) {
+                                    cf.saved_return_trap =
+                                        Some(state.traps.remove(osh_state::TrapTrigger::Return));
+                                }
+                                cf.uninherited_traps = state.take_uninherited_traps();
                             }
                             (cf.pushed_eval_context, cf.pushed_call_trace) = (true, true);
                             frames.push(cf);

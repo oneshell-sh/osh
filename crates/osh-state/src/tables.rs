@@ -268,6 +268,28 @@ impl TrapTable {
         self.traps.remove(&trigger)
     }
 
+    /// Takes out the traps that Bash functions and subshells do not inherit, unless `set -E` (for
+    /// `ERR`) or `set -T` (for `DEBUG`) says so.
+    pub fn take_uninherited(&mut self, errtrace: bool, functrace: bool) -> Self {
+        let mut taken = Self::default();
+        for (trigger, is_inherited) in [
+            (TrapTrigger::Err, errtrace),
+            (TrapTrigger::Debug, functrace),
+        ] {
+            if !is_inherited && let Some(action) = self.traps.remove(&trigger) {
+                taken.traps.insert(trigger, action);
+            }
+        }
+        taken
+    }
+
+    /// Puts back traps of [`Self::take_uninherited`], except where a new one has been set.
+    pub fn restore_uninherited(&mut self, taken: Self) {
+        for (trigger, action) in taken.traps {
+            self.traps.entry(trigger).or_insert(action);
+        }
+    }
+
     /// Iterates over all configured traps.
     pub fn iter(&self) -> impl Iterator<Item = (&TrapTrigger, &TrapAction)> {
         self.traps.iter()

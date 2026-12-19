@@ -4,11 +4,13 @@
 pub(crate) mod autoload_cmd;
 mod hash_cmd;
 mod jobs;
+mod kill;
 mod lookup;
 
 pub(crate) use autoload_cmd::builtin_autoload;
 pub(crate) use hash_cmd::{builtin_hash, builtin_rehash, builtin_unhash};
-pub(crate) use jobs::{builtin_jobs, builtin_kill, builtin_wait};
+pub(crate) use jobs::{builtin_jobs, builtin_wait};
+pub(crate) use kill::builtin_kill;
 pub(crate) use lookup::{
     builtin_builtin, builtin_command, builtin_exec, builtin_type, builtin_whence, builtin_which,
 };

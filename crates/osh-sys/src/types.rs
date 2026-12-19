@@ -316,6 +316,8 @@ pub enum WaitStatus {
 pub enum KillTarget {
     Pid(Pid),
     Pgid(Pgid),
+    /// The process group of the shell.
+    OwnGroup,
 }
 
 /// Process signal disposition configured via [`OsWorld::set_signal_disposition`].

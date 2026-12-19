@@ -179,6 +179,8 @@ pub(crate) struct CallFrame {
     pub(super) saved_sticky: Option<Box<crate::vm::sticky::SavedStickyState>>,
     pub(super) saved_optind: Option<(Option<osh_state::Value>, Option<osh_state::Value>)>,
     pub(super) saved_return_trap: Option<Option<osh_state::TrapAction>>,
+    /// `ERR` and `DEBUG` traps that a Bash function does not inherit.
+    pub(super) uninherited_traps: osh_state::TrapTable,
     pub(super) pushed_eval_context: bool,
     pub(super) pushed_call_trace: bool,
     pub(super) saved_redirs: Vec<(SavedFdFrame, Vec<tempfile::OwnedTempFile>)>,
@@ -210,6 +212,7 @@ impl CallFrame {
             saved_sticky: None,
             saved_optind: None,
             saved_return_trap: None,
+            uninherited_traps: osh_state::TrapTable::default(),
             pushed_eval_context: false,
             pushed_call_trace: false,
             saved_redirs: Vec::new(),

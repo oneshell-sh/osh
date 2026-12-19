@@ -316,6 +316,7 @@ impl OsWorld for UnixWorld {
                 }
                 -pg.0
             }
+            KillTarget::OwnGroup => 0,
         };
         // SAFETY: `kill` operates only on integer PID/PGID and signal numbers.
         let rc = unsafe { libc::kill(raw_pid, sig.0) };

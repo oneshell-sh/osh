@@ -5,7 +5,7 @@ use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{BuiltinDispatcher, EvalHost, VmError};
 
-use crate::{bash, control, io, modules, private, system, vars, zle_comp, zmodload, zutil};
+use crate::{bash, control, io, modules, private, system, trap, vars, zle_comp, zmodload, zutil};
 
 /// Function pointer signature implemented by every shell builtin.
 pub type BuiltinFn<W> = fn(
@@ -181,7 +181,7 @@ define_builtins![
     (b"syswrite", modules::builtin_syswrite),
     (b"test", control::builtin_test),
     (b"times", modules::builtin_times),
-    (b"trap", control::builtin_trap),
+    (b"trap", trap::builtin_trap),
     (b"true", control::builtin_true),
     (b"type", system::builtin_type),
     (b"typeset", vars::builtin_typeset),

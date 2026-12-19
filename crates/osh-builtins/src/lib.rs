@@ -38,6 +38,7 @@
 
 pub mod bash;
 mod bash_ext;
+mod bash_trap;
 mod comp;
 pub mod control;
 pub(crate) mod flags;
@@ -48,8 +49,10 @@ mod printf;
 #[path = "modules/private.rs"]
 mod private;
 pub mod registry;
+mod signals;
 pub mod system;
 mod test_expr;
+mod trap;
 mod util;
 mod var_target;
 pub mod vars;

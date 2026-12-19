@@ -570,6 +570,13 @@ impl ShellState {
         }
     }
 
+    /// Takes out the `ERR` and `DEBUG` traps on entry to a Bash function or subshell.
+    pub fn take_uninherited_traps(&mut self) -> TrapTable {
+        let errtrace = self.extra_option("errtrace", false);
+        let functrace = self.extra_option("functrace", false);
+        self.traps.take_uninherited(errtrace, functrace)
+    }
+
     /// Unrecords `sym` from active `TRAP*` functions.
     pub fn unrecord_trap_fn(&mut self, sym: Symbol) {
         self.active_trap_fns.retain(|&s| s != sym);
@@ -578,6 +585,9 @@ impl ShellState {
     /// Resets inherited `EXIT` traps when entering a child subshell, pipeline stage, or `$(...)`.
     pub fn reset_subshell_exit_traps(&mut self) {
         self.traps.remove(TrapTrigger::Exit);
+        if self.policy.dialect == DialectId::Bash {
+            self.take_uninherited_traps();
+        }
         self.func_exit_trap = None;
         self.jobs.mark_inherited_snapshot();
         if let Some(sym) = self.interner.lookup(b"TRAPEXIT") {

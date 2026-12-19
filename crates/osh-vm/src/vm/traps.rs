@@ -1,12 +1,31 @@
 //! Zsh `ZERR` trap dispatch, `ERR_EXIT`/`ERR_RETURN` checks, and function/subshell `EXIT` traps.
 
-use osh_core::{ExitStatus, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Signal, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, StmtId, format_zsh_stmt};
 use osh_state::{FuncExitTrap, ShellState, TrapAction, TrapTrigger, Value};
 use osh_sys::OsWorld;
 
 use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
+
+/// Runs the text of a trap. Bash counts its lines from the command that set the trap off.
+fn run_trap_text<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    dialect: DialectId,
+    source: &SmallBytes,
+) -> Result<ExitStatus, VmError> {
+    let line_base = if dialect == DialectId::Zsh {
+        0
+    } else {
+        state.current_lineno.saturating_sub(1)
+    };
+    let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
+    let result = host.eval_bytes(state, world, dialect, source.as_bytes());
+    state.text_line_base = prev_line_base;
+    result
+}
 
 /// Evaluates `ZERR` trap + `ERR_EXIT` + `ERR_RETURN` after a command or function finishes.
 pub(super) fn check_err_action<W: OsWorld>(
@@ -82,7 +101,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
     let _ = crate::vm::unwind::take_last_err_aborted();
 
     let res = if let Some(TrapAction::Run { source, dialect }) = trap_cmd {
-        match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+        match run_trap_text(state, world, host, dialect, &source) {
             Ok(_) => Ok(None),
             Err(VmError::Control(ControlFlow::Return(r))) => Ok(Some(ControlFlow::Return(r))),
             Err(VmError::Exit(e)) => {
@@ -179,7 +198,7 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
             if source.is_empty() {
                 Ok(None)
             } else {
-                match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+                match run_trap_text(state, world, host, dialect, &source) {
                     Ok(_) => Ok(None),
                     Err(VmError::Control(ControlFlow::Return(r))) => {
                         Ok(Some(ControlFlow::Return(r)))
@@ -248,7 +267,7 @@ pub(super) fn run_return_trap<W: OsWorld>(
         return Ok(None);
     };
     let saved_status = state.last_status;
-    let res = match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+    let res = match run_trap_text(state, world, host, dialect, &source) {
         Ok(_) => Ok(None),
         Err(VmError::Control(cf)) => Ok(Some(cf)),
         Err(VmError::Exit(code)) => Ok(Some(ControlFlow::Exit(code))),
@@ -288,7 +307,7 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
         return e;
     }
     if let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit) {
-        let res = host.eval_bytes(state, world, dialect, source.as_bytes());
+        let res = run_trap_text(state, world, host, dialect, &source);
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
             return e;
         }
@@ -380,7 +399,7 @@ pub(super) fn run_debug_trap<W: OsWorld>(
         if source.is_empty() {
             Ok(None)
         } else {
-            match host.eval_bytes(state, world, dialect, source.as_bytes()) {
+            match run_trap_text(state, world, host, dialect, source) {
                 Ok(_) => {
                     if before_cmd && !prev_errexit && state.policy.errexit {
                         state.policy_mut().errexit = false;
@@ -586,9 +605,7 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
         for _ in 0..runs {
             let action = ctx.state.traps.get(TrapTrigger::Signal(sig)).cloned();
             if let Some(TrapAction::Run { source, dialect }) = action {
-                let _ = ctx
-                    .host
-                    .eval_bytes(ctx.state, ctx.world, dialect, source.as_bytes())?;
+                run_trap_text(ctx.state, ctx.world, ctx.host, dialect, &source)?;
             } else if let Some(fn_name) = trap_fn_name_for_signal(sig)
                 && let Some(sym) = ctx.state.interner.lookup(fn_name)
                 && ctx.state.functions.contains(sym)

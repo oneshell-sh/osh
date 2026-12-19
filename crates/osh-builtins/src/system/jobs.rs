@@ -1,14 +1,13 @@
-//! Job control and signal builtins (`jobs`, `kill`, `wait`).
+//! Job control builtins (`jobs`, `wait`).
 
-use osh_core::{DialectId, ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, Pid, Signal, SmallBytes};
 use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
-use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
+use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{
-    SIGNALS, parse_int_arg, parse_signal, signal_name, write_all_fd, write_builtin_stderr,
-};
+use crate::signals::signal_name;
+use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `jobs [-lprs] [job ...]`
 pub(crate) fn builtin_jobs<W: OsWorld>(
@@ -177,7 +176,7 @@ fn poll_job_states<W: OsWorld>(state: &mut ShellState, world: &mut W) {
     }
 }
 
-fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
+pub(super) fn resolve_jobs_spec(state: &ShellState, raw: &[u8]) -> Option<JobId> {
     let s = String::from_utf8_lossy(raw);
     if let Some(rest) = s.strip_prefix('%') {
         return match rest {
@@ -415,7 +414,7 @@ enum WaitOutcome {
     Interrupted(ExitStatus),
 }
 
-fn dispatch_signal_trap<W: OsWorld>(
+pub(super) fn dispatch_signal_trap<W: OsWorld>(
     sig: Signal,
     state: &mut ShellState,
     world: &mut W,
@@ -427,7 +426,7 @@ fn dispatch_signal_trap<W: OsWorld>(
         let _ = host.eval_bytes(state, world, dialect, source.as_bytes())?;
         return Ok(true);
     }
-    if let Some(name) = signal_name(sig) {
+    if let Some(name) = signal_name(sig, state.policy.dialect) {
         let fn_name = format!("TRAP{name}");
         if state
             .interner
@@ -488,125 +487,6 @@ fn wait_one<W: OsWorld>(
             Err(_) => return Ok(WaitOutcome::NotChild),
         }
     }
-}
-
-/// `kill [-s sig | -SIG | -l [sig]] pid ...`
-pub(crate) fn builtin_kill<W: OsWorld>(
-    args: &[SmallBytes],
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<ExitStatus, VmError> {
-    if args.is_empty() {
-        write_builtin_stderr(state, world, "kill", "not enough arguments");
-        return Ok(ExitStatus::FAILURE);
-    }
-
-    if args[0].as_bytes() == b"-l" {
-        if let Some(spec) = args.get(1) {
-            let s = String::from_utf8_lossy(spec.as_bytes());
-            if let Ok(num) = s.parse::<i32>() {
-                let sig_num = if num > 128 { num - 128 } else { num };
-                if let Some(name) = signal_name(Signal(sig_num)) {
-                    write_all_fd(world, Fd::STDOUT, format!("{name}\n").as_bytes())?;
-                    return Ok(ExitStatus::SUCCESS);
-                }
-                return Ok(ExitStatus::FAILURE);
-            }
-            if let Some(sig) = parse_signal(&s) {
-                write_all_fd(world, Fd::STDOUT, format!("{}\n", sig.0).as_bytes())?;
-                return Ok(ExitStatus::SUCCESS);
-            }
-            return Ok(ExitStatus::FAILURE);
-        }
-        let line: Vec<&str> = SIGNALS.iter().map(|&(_, n)| n).collect();
-        let mut out = line.join(" ");
-        out.push('\n');
-        write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
-        return Ok(ExitStatus::SUCCESS);
-    }
-
-    let mut sig = Signal(15); // SIGTERM
-    let mut idx = 0usize;
-    if let Some(first) = args.first() {
-        let b = first.as_bytes();
-        if b == b"-s" {
-            idx += 1;
-            let Some(spec) = args.get(idx) else {
-                write_builtin_stderr(state, world, "kill", "option requires an argument: -s");
-                return Ok(ExitStatus::FAILURE);
-            };
-            let Some(parsed) = parse_signal(&String::from_utf8_lossy(spec.as_bytes())) else {
-                write_builtin_stderr(state, world, "kill", "unknown signal");
-                return Ok(ExitStatus::FAILURE);
-            };
-            sig = parsed;
-            idx += 1;
-        } else if b == b"--" {
-            idx += 1;
-        } else if b.len() >= 2
-            && b[0] == b'-'
-            && let Some(parsed) = parse_signal(&String::from_utf8_lossy(&b[1..]))
-        {
-            sig = parsed;
-            idx += 1;
-        }
-    }
-
-    if idx >= args.len() {
-        write_builtin_stderr(state, world, "kill", "not enough arguments");
-        return Ok(ExitStatus::FAILURE);
-    }
-
-    let mut errors: u32 = 0;
-    for arg in &args[idx..] {
-        let s = String::from_utf8_lossy(arg.as_bytes());
-        let target = if let Some(job_spec) = s.strip_prefix('%') {
-            let jid = if job_spec.is_empty() || job_spec == "+" {
-                state.jobs.current()
-            } else {
-                job_spec.parse::<u32>().ok().map(JobId)
-            };
-            match jid.and_then(|id| state.jobs.get(id)) {
-                Some(entry) => KillTarget::Pgid(entry.pgid),
-                None => {
-                    write_builtin_stderr(state, world, "kill", &format!("no such job: {s}"));
-                    errors = errors.saturating_add(1);
-                    continue;
-                }
-            }
-        } else if let Some(n) = parse_int_arg(arg.as_bytes()).and_then(|v| i32::try_from(v).ok()) {
-            if n < 0 {
-                KillTarget::Pgid(Pgid(-n))
-            } else {
-                KillTarget::Pid(Pid(n))
-            }
-        } else {
-            write_builtin_stderr(state, world, "kill", &format!("illegal pid: {s}"));
-            errors = errors.saturating_add(1);
-            continue;
-        };
-        if let Err(err) = world.send_signal(target, sig) {
-            write_builtin_stderr(state, world, "kill", &err.to_string());
-            errors = errors.saturating_add(1);
-            continue;
-        }
-        let pending = world.take_pending_signals();
-        if !pending.is_empty() {
-            for pending_sig in pending {
-                if let Some(TrapAction::Run { source, dialect }) =
-                    state.traps.get(TrapTrigger::Signal(pending_sig)).cloned()
-                {
-                    let _ = host.eval_bytes(state, world, dialect, source.as_bytes())?;
-                }
-            }
-        }
-    }
-    Ok(if errors == 0 {
-        ExitStatus::SUCCESS
-    } else {
-        ExitStatus(errors.min(255) as i32)
-    })
 }
 
 #[cfg(test)]

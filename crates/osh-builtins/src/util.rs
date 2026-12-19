@@ -1,6 +1,6 @@
 //! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
 
-use osh_core::{DialectId, Fd, NulFreeBytes, Signal, SmallBytes};
+use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::{OsWorld, SysError};
 
@@ -452,45 +452,6 @@ pub(crate) fn resolve_all_path_execs<W: OsWorld>(
     cmd: &[u8],
 ) -> Vec<NulFreeBytes> {
     scan_path_execs(state, world, cmd, None, false)
-}
-
-/// Static Linux POSIX signal table `(number, short_name)`.
-#[rustfmt::skip]
-pub(crate) const SIGNALS: &[(i32, &str)] = &[
-    (1, "HUP"), (2, "INT"), (3, "QUIT"), (4, "ILL"), (5, "TRAP"), (6, "ABRT"),
-    (7, "BUS"), (8, "FPE"), (9, "KILL"), (10, "USR1"), (11, "SEGV"), (12, "USR2"),
-    (13, "PIPE"), (14, "ALRM"), (15, "TERM"), (17, "CHLD"), (18, "CONT"), (19, "STOP"),
-    (20, "TSTP"), (21, "TTIN"), (22, "TTOU"), (23, "URG"), (24, "XCPU"), (25, "XFSZ"),
-    (26, "VTALRM"), (27, "PROF"), (28, "WINCH"), (29, "IO"), (30, "PWR"), (31, "SYS"),
-];
-
-/// Parses a POSIX signal specification (number or name with optional `SIG` prefix).
-#[must_use]
-pub(crate) fn parse_signal(spec: &str) -> Option<Signal> {
-    if let Ok(num) = spec.parse::<i32>() {
-        return (0..=63).contains(&num).then_some(Signal(num));
-    }
-    let upper = spec.to_ascii_uppercase();
-    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
-    if stripped == "IOT" {
-        return Some(Signal(6));
-    }
-    if stripped == "CLD" {
-        return Some(Signal(17));
-    }
-    SIGNALS
-        .iter()
-        .find(|(_, name)| *name == stripped)
-        .map(|&(num, _)| Signal(num))
-}
-
-/// Returns the short canonical signal name (`INT`, `TERM`, ...) for `sig`.
-#[must_use]
-pub(crate) fn signal_name(sig: Signal) -> Option<&'static str> {
-    SIGNALS
-        .iter()
-        .find(|&&(num, _)| num == sig.0)
-        .map(|&(_, name)| name)
 }
 
 /// Evaluates `raw` as a Zsh integer or arithmetic expression (e.g., `return ret`, `shift OPTIND-1`).
