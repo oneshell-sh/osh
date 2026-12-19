@@ -98,7 +98,7 @@ pub(crate) fn expand_command_argv<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut csh_tracker = CshNullGlobTracker {
         active: dialect == DialectId::Zsh
             && ctx.state.policy.glob_nomatch != NoMatchPolicy::NullGlob
-            && ctx.state.get_zsh_option("cshnullglob").unwrap_or(false),
+            && ctx.state.extra_option("cshnullglob", false),
         any_nomatch: false,
         any_match: false,
     };
@@ -379,11 +379,10 @@ fn try_zsh_fast_path<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(None);
                 }
             }
-            let bare_qual = ctx.state.policy.dialect == DialectId::Zsh
-                && ctx.state.get_zsh_option("bareglobqual").unwrap_or(true);
+            let bq = ctx.state.extra_option("bareglobqual", true);
             let has_bare_qual = ctx.state.policy.dialect == DialectId::Zsh
                 && bytes.as_bytes().ends_with(b")")
-                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob, bare_qual);
+                && has_inline_qualifiers(bytes.as_bytes(), ctx.state.syntax.ksh_glob, bq);
             let skip_glob = *quoted
                 || glob_mode == GlobMode::Disabled
                 || (glob_mode == GlobMode::SuppressOnAssign
@@ -522,7 +521,7 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::Glob(gp) => {
             if let GlobPart::ZshQualifiers(qs) = gp {
-                if ctx.state.get_zsh_option("bareglobqual").unwrap_or(true) {
+                if ctx.state.extra_option("bareglobqual", true) {
                     qualifiers.extend(qs.iter().cloned());
                     return Ok(WordFragment::Single(Vec::new()));
                 }

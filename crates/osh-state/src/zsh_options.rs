@@ -161,12 +161,20 @@ pub(crate) const OPTION_SPECS: &[OptionSpec] = opt_specs! {
 /// underscores ignored, and a single optional leading `no` prefix flips polarity.
 #[must_use]
 pub fn resolve_option(name: &str) -> Option<ResolvedOption> {
-    let normalized: String = name
-        .bytes()
-        .filter(|&b| b != b'_')
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    if let Some((option, negated)) = lookup_canonical_option(&normalized) {
+    // Zero-allocation normalization into a stack buffer: every canonical Zsh option name is
+    // far shorter than `MAX_OPTION_NAME`, so longer inputs can never resolve.
+    const MAX_OPTION_NAME: usize = 48;
+    let mut buf = [0u8; MAX_OPTION_NAME];
+    let mut len = 0usize;
+    for b in name.bytes().filter(|&b| b != b'_') {
+        if len == MAX_OPTION_NAME {
+            return None;
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let normalized = std::str::from_utf8(&buf[..len]).ok()?;
+    if let Some((option, negated)) = lookup_canonical_option(normalized) {
         return Some(ResolvedOption { option, negated });
     }
     let stripped = normalized.strip_prefix("no")?;
@@ -509,10 +517,9 @@ impl ShellState {
             }
             ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
             ZshOption::Extended("interactive") => self.interactive,
-            ZshOption::Extended(key) => self
-                .extra_options
-                .get(key.as_bytes())
-                .copied()
+            ZshOption::Extended(key) => (!self.extra_options.is_empty())
+                .then(|| self.extra_options.get(key.as_bytes()).copied())
+                .flatten()
                 .unwrap_or_else(|| extended_option_default(key, self.interactive)),
             _ => unreachable!("handled by try_get_bool_opt"),
         }

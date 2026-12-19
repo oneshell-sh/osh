@@ -266,6 +266,9 @@ pub struct ScopeStack {
     /// Sticky guard set once any `VarFlags::PRIVATE` variable is declared so variable lookup
     /// skips active-local-frame scans in 1 predicted branch on scripts without private vars.
     pub has_private_vars: bool,
+    /// Sticky guard set once any subscripted nameref (`declare -n r='a[1]'`) is declared so
+    /// per-read/per-write subscript-nameref resolution is a single predicted branch otherwise.
+    pub(crate) has_sub_namerefs: bool,
 }
 
 impl Default for ScopeStack {
@@ -287,6 +290,7 @@ impl ScopeStack {
             frame_storage_pool: Vec::new(),
             allexport: false,
             has_private_vars: false,
+            has_sub_namerefs: false,
         }
     }
 

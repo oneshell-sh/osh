@@ -18,6 +18,9 @@ impl ScopeStack {
         flags: VarFlags,
     ) {
         let frame_idx = self.local_target_frame_idx();
+        if subscript.is_some() {
+            self.has_sub_namerefs = true;
+        }
         self.frames[frame_idx].set_non_slot_cell(
             name,
             ScopeCell::Nameref {
@@ -57,6 +60,9 @@ impl ScopeStack {
         name: Symbol,
         mode: ScopeLookupMode,
     ) -> Result<Option<(Symbol, SmallBytes)>, StateError> {
+        if !self.has_sub_namerefs {
+            return Ok(None);
+        }
         let mut current = name;
         for hops in 0..=MAX_NAMEREF_HOPS {
             let Some((frame, slot)) = self.find_cell_in_visible_frames(current, mode) else {

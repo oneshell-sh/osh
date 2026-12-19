@@ -182,8 +182,8 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ext = ctx.state.syntax.extended_glob;
     let ksh = ctx.state.syntax.ksh_glob;
-    let bare_qual = ctx.state.policy.dialect == DialectId::Zsh
-        && ctx.state.get_zsh_option("bareglobqual").unwrap_or(true);
+    let bare_qual =
+        ctx.state.policy.dialect == DialectId::Zsh && ctx.state.extra_option("bareglobqual", true);
     let has_meta = !qualifiers.is_empty()
         || field
             .iter()
@@ -263,7 +263,7 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
         collate_locale: crate::expand::locale::effective_lc_collate(ctx.state),
         multibyte: crate::expand::locale::active_str_indexing(ctx).is_utf8(),
         bare_glob_qual: bare_qual,
-        mark_dirs: ctx.state.get_zsh_option("markdirs").unwrap_or(false),
+        mark_dirs: ctx.state.extra_option("markdirs", false),
     };
 
     let state = &mut *ctx.state;
