@@ -15,9 +15,7 @@ use osh_sys::OsWorld;
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
 use crate::expand::expand_word_pattern;
-use crate::expand::lazy_params::resolve_named;
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
-use crate::expand::subscript::index_param_val;
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -323,93 +321,6 @@ pub(crate) fn names_with_prefix<W: OsWorld, B: BuiltinDispatcher<W>>(
     names.sort_unstable();
     names.dedup();
     ParamVal::Array(names)
-}
-
-/// Evaluates Bash `${!ref}` indirect expansion, including subscripted names like
-/// `ref='arr[1]'`, `ref='arr[@]'`, `ref='arr[*]'`, and Bash special variables.
-///
-/// Returns `(resolved_value, preserve_dquote_array)`.
-pub(crate) fn eval_bash_indirect<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    val: &ParamVal,
-    in_double_quotes: bool,
-) -> Result<(ParamVal, bool), VmError> {
-    let name = val.to_scalar(b" ");
-    let raw = name.as_bytes();
-    if raw.is_empty() {
-        return Ok((ParamVal::Unset, false));
-    }
-    if let Some(open) = raw.iter().position(|&b| b == b'[')
-        && raw.ends_with(b"]")
-    {
-        let base_name = &raw[..open];
-        let sub_raw = &raw[open + 1..raw.len() - 1];
-        let Some(sym) = ctx.state.interner.lookup(base_name) else {
-            return Ok((ParamVal::Unset, false));
-        };
-        let mut target_val = resolve_named(ctx, sym)?.val;
-        if matches!(target_val, ParamVal::Unset)
-            && let Some(sp) = try_resolve_bash_special(ctx, sym)
-        {
-            target_val = sp;
-        }
-        if sub_raw == b"@" {
-            return Ok((target_val, true));
-        }
-        if sub_raw == b"*" {
-            let out = if in_double_quotes {
-                ParamVal::Scalar(crate::expand::param::slice_ops::join_with_ifs(
-                    ctx,
-                    &target_val,
-                ))
-            } else {
-                target_val
-            };
-            return Ok((out, false));
-        }
-        let indexed = match target_val {
-            ParamVal::Assoc(pairs) => {
-                let key = SmallBytes::from_slice(sub_raw);
-                pairs
-                    .into_iter()
-                    .find(|(k, _)| *k == key)
-                    .map_or(ParamVal::Unset, |(_, v)| ParamVal::Scalar(v))
-            }
-            other => {
-                let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
-                if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-                    && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
-                {
-                    osh_state::resolve_sparse_index(idx, map, ctx.state.policy.array_base)
-                        .and_then(|k| map.get(&k).cloned())
-                        .map_or(ParamVal::Unset, ParamVal::Scalar)
-                } else {
-                    index_param_val(
-                        other,
-                        idx,
-                        ctx.state.policy.array_base,
-                        active_str_indexing(ctx),
-                    )
-                }
-            }
-        };
-        return Ok((indexed, false));
-    }
-    let Some(sym) = ctx.state.interner.lookup(raw) else {
-        return Ok((ParamVal::Unset, false));
-    };
-    let mut resolved = resolve_named(ctx, sym)?.val;
-    if matches!(resolved, ParamVal::Unset)
-        && let Some(sp) = try_resolve_bash_special(ctx, sym)
-    {
-        resolved = sp;
-    }
-    if ctx.state.policy.array_base == ArrayBase::ZeroBased
-        && let ParamVal::Array(elems) = resolved
-    {
-        resolved = decay_bare_zero_based_array(ctx, Some(sym), elems);
-    }
-    Ok((resolved, false))
 }
 
 /// Applies Bash `${var^pat}`, `${var^^pat}`, `${var,pat}`, `${var,,pat}`, `${var~pat}`, `${var~~pat}`

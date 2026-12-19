@@ -1,7 +1,7 @@
 //! Bash 5.3 canonical `declare -p` formatting (scalars, integers, sparse/dense arrays,
 //! associative arrays, and namerefs).
 
-use osh_core::{SmallBytes, Symbol};
+use osh_core::{SmallBytes, Symbol, split_subscript};
 use osh_state::{ShellState, Value, VarFlags, VarSlot};
 
 use crate::util::is_valid_ident;
@@ -13,12 +13,11 @@ pub(super) fn declare_nameref_arg(
     target_b: &[u8],
     flags: VarFlags,
 ) {
-    if let Some(lb) = target_b.iter().position(|&b| b == b'[')
-        && target_b.ends_with(b"]")
-        && is_valid_ident(&target_b[..lb])
+    if let Some((name, subscript)) = split_subscript(target_b)
+        && is_valid_ident(name)
     {
-        let target = state.intern(&target_b[..lb]);
-        let sub = SmallBytes::from_slice(&target_b[lb + 1..target_b.len() - 1]);
+        let target = state.intern(name);
+        let sub = SmallBytes::from_slice(subscript);
         state
             .scopes
             .declare_nameref_sub(sym, target, Some(sub), flags);

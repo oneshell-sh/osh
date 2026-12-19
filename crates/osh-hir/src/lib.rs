@@ -38,6 +38,7 @@ pub mod ids;
 pub mod lazy;
 mod param_flags;
 pub mod print;
+mod runtime_parse;
 pub mod simple;
 pub mod stmt;
 pub mod test_expr;
@@ -57,6 +58,7 @@ pub use param_flags::{
     PromptFlag, QuoteFlag, SortFlag, WordSplitFlag, ZshFlags,
 };
 pub use print::format_hir;
+pub use runtime_parse::{RuntimeParser, VarRef};
 pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, literal_text};
 pub use stmt::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind, CaseArm,

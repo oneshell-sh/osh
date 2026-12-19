@@ -4,7 +4,8 @@ mod file_test;
 mod helpers;
 
 pub use file_test::{eval_file_binary, eval_file_unary};
-use helpers::{check_var_nameref, check_var_set, example_infix_ex_enabled, pcre_cond_enabled};
+pub use helpers::is_nameref;
+use helpers::{example_infix_ex_enabled, pcre_cond_enabled};
 use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
@@ -366,9 +367,9 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let matched = match op {
         b"-z" => raw.is_empty(),
         b"-n" => !raw.is_empty(),
-        b"-v" => check_var_set(ctx, raw),
+        b"-v" => crate::expand::var_ref::is_set(ctx, raw)?,
         b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
-            check_var_nameref(ctx, raw)
+            is_nameref(ctx.state, raw)
         }
         other => {
             if let Some(cname) = other.strip_prefix(b"-") {

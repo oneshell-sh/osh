@@ -2,6 +2,7 @@
 
 pub(crate) mod bash_ops;
 mod dyn_dir;
+pub(crate) mod exists;
 mod glob_ifs;
 mod lazy_langinfo;
 mod lazy_params;
@@ -14,6 +15,7 @@ pub mod prompt;
 mod prompt_date;
 pub(crate) mod subscript;
 mod var_format;
+pub(crate) mod var_ref;
 mod zsh_flags;
 
 pub use prompt::{expand_prompt, expand_prompt_with_host};

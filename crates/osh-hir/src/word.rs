@@ -277,6 +277,8 @@ pub enum ParamTarget {
     Special(SpecialParam),
     /// Zsh nested parameter expansion (`${${(f)x}[1]}`).
     Nested(#[rkyv(omit_bounds)] Box<ParamExpand>),
+    /// The parameter named by the value of another one (`${(P)ref}`, `${!ref}`).
+    Indirect(#[rkyv(omit_bounds)] Box<ParamExpand>),
 }
 
 /// Single-character POSIX/Zsh special shell parameters.
@@ -349,7 +351,6 @@ pub enum ParamOp {
     Keys {
         splice: bool,
     },
-    Indirect,
     Default {
         colon_null: bool,
         word: WordId,

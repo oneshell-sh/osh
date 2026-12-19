@@ -7,6 +7,7 @@ pub mod bytes;
 pub mod ids;
 mod nul_free;
 pub mod policy;
+mod var_name;
 
 pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes};
 pub use ids::{
@@ -17,6 +18,7 @@ pub use policy::{
     AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, ScopeLookupMode,
     SemanticsPolicy, SyntaxOptions,
 };
+pub use var_name::split_subscript;
 
 #[cfg(test)]
 mod tests {

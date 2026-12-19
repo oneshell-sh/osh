@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use osh_core::{ArrayBase, DialectId, NulPolicy, SmallBytes, Symbol};
-use osh_hir::{ArrayInitItem, AssignRhs, AssignScope, Assignment, HirUnit, WordId};
+use osh_hir::{
+    ArithId, ArrayInitItem, AssignRhs, AssignScope, Assignment, HirUnit, Subscript, WordId,
+};
 use osh_state::{InPlaceOutcome, Value, resolve_sparse_index, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
-use crate::arith::coerce_scalar_to_arith;
+use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::{expand_word_fields, expand_word_scalar};
@@ -36,6 +38,85 @@ enum SubscriptTargetKind {
     NewSparse,
 }
 
+/// Which element a write goes to.
+#[derive(Copy, Clone)]
+enum ElementIndex {
+    Word(WordId),
+    /// A plain number or name, as `${name[index]}` stores it.
+    Arith(ArithId),
+    /// `[@]` or `[*]`.
+    All,
+}
+
+impl ElementIndex {
+    const fn of(subscript: &Subscript) -> Option<Self> {
+        match subscript {
+            Subscript::Index(arith) => Some(Self::Arith(*arith)),
+            Subscript::IndexOrKey { key, .. }
+            | Subscript::Key(key)
+            | Subscript::Slice {
+                raw_key: Some(key), ..
+            } => Some(Self::Word(*key)),
+            Subscript::At | Subscript::Star => Some(Self::All),
+            Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => None,
+        }
+    }
+
+    fn assoc_key<W: OsWorld, B: BuiltinDispatcher<W>>(
+        self,
+        ctx: &mut ExecCtx<'_, W, B>,
+        unit: &HirUnit,
+    ) -> Result<SmallBytes, VmError> {
+        match self {
+            Self::Word(word) => expand_assoc_key_word(ctx, unit, word),
+            Self::Arith(arith) => eval_assoc_key(ctx, unit, arith),
+            Self::All => Ok(SmallBytes::from("@")),
+        }
+    }
+
+    /// The text of an index into an indexed array or a scalar.
+    fn index_text<W: OsWorld, B: BuiltinDispatcher<W>>(
+        self,
+        ctx: &mut ExecCtx<'_, W, B>,
+        unit: &HirUnit,
+    ) -> Result<SmallBytes, VmError> {
+        match self {
+            Self::Word(word) => expand_word_scalar(ctx, unit, word),
+            Self::Arith(arith) => Ok(eval_arith(ctx, unit, arith)?.to_small_bytes()),
+            Self::All => Ok(SmallBytes::from("@")),
+        }
+    }
+}
+
+/// Assigns `val` to the element of `var` that `subscript` selects, as `var[subscript]=val` would.
+///
+/// Returns `false` if `subscript` does not select an element.
+pub(crate) fn assign_element<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    var: Symbol,
+    subscript: &Subscript,
+    val: SmallBytes,
+) -> Result<bool, VmError> {
+    let Some(index) = ElementIndex::of(subscript) else {
+        return Ok(false);
+    };
+    let write = ElementWrite {
+        scope: AssignScope::Default,
+        env_prefix: false,
+        append: false,
+    };
+    write_element(ctx, unit, var, index, SubscriptRhs::Scalar(val), write)?;
+    Ok(true)
+}
+
+#[derive(Copy, Clone)]
+struct ElementWrite {
+    scope: AssignScope,
+    env_prefix: bool,
+    append: bool,
+}
+
 /// Applies `AssignTarget::Subscript { var, index }` in place when the target slot exists.
 pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -59,6 +140,27 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
+    let write = ElementWrite {
+        scope,
+        env_prefix,
+        append: assign.append,
+    };
+    write_element(ctx, unit, var, ElementIndex::Word(index), rhs, write)
+}
+
+fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    var: Symbol,
+    index: ElementIndex,
+    rhs: SubscriptRhs,
+    write: ElementWrite,
+) -> Result<(), VmError> {
+    let ElementWrite {
+        scope,
+        env_prefix,
+        append,
+    } = write;
     let existing_kind = {
         let existing_slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
         if existing_slot.is_none() {
@@ -66,21 +168,16 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && ctx.state.policy.dialect == osh_core::DialectId::Zsh
                 && ctx.state.interner.try_resolve(var) == Some(b"argv")
             {
-                let key = expand_word_scalar(ctx, unit, index)?;
+                let key = index.index_text(ctx, unit)?;
                 let mut params = ctx.state.scopes.positional_params().to_vec();
-                let plan = resolve_dense_subscript_plan(
-                    ctx,
-                    None,
-                    &params,
-                    key.as_bytes(),
-                    assign.append,
-                )?;
+                let plan =
+                    resolve_dense_subscript_plan(ctx, None, &params, key.as_bytes(), append)?;
                 apply_dense_subscript_plan(
                     &mut params,
                     ctx.state.policy.array_base,
                     plan,
                     rhs,
-                    assign.append,
+                    append,
                 );
                 ctx.state.scopes.set_positional_params(params);
                 return Ok(());
@@ -91,10 +188,10 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .try_resolve(var)
                 .and_then(alias_table_kind)
             {
-                let key = expand_assoc_key_word(ctx, unit, index)?;
+                let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
                 let ksym = ctx.state.intern(key.as_bytes());
-                let next_val = if assign.append {
+                let next_val = if append {
                     let existing = get_alias_entry(ctx, alias_kind, ksym).unwrap_or_default();
                     concat_bytes(existing.as_bytes(), rhs_scalar.as_bytes())
                 } else {
@@ -106,7 +203,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             if ctx.state.policy.dialect == osh_core::DialectId::Zsh
                 && ctx.state.interner.try_resolve(var) == Some(b"functions")
             {
-                let key = expand_assoc_key_word(ctx, unit, index)?;
+                let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
                 if !key.is_empty() {
                     define_function_from_body(ctx, key.as_bytes(), rhs_scalar.as_bytes());
@@ -117,7 +214,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && ctx.state.policy.dialect == osh_core::DialectId::Zsh
                 && ctx.state.interner.try_resolve(var) == Some(b"options")
             {
-                let key = expand_assoc_key_word(ctx, unit, index)?;
+                let key = index.assoc_key(ctx, unit)?;
                 let rhs_scalar = rhs.into_scalar();
                 set_option_entry(ctx.state, ctx.world, key.as_bytes(), rhs_scalar.as_bytes());
                 return Ok(());
@@ -156,7 +253,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             rhs,
             scope,
             env_prefix,
-            assign.append,
+            append,
             existing_kind == SubscriptTargetKind::Assoc,
             strip_nuls,
         ),
@@ -168,19 +265,19 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
             rhs,
             scope,
             env_prefix,
-            assign.append,
+            append,
             existing_kind == SubscriptTargetKind::Dense,
             strip_nuls,
         ),
         SubscriptTargetKind::Sparse | SubscriptTargetKind::NewSparse => {
-            let key = expand_word_scalar(ctx, unit, index)?;
+            let key = index.index_text(ctx, unit)?;
             apply_sparse_subscript_raw(
                 ctx,
                 var,
                 key.as_bytes(),
                 rhs.into_scalar(),
                 scope,
-                assign.append,
+                append,
                 existing_kind == SubscriptTargetKind::Sparse,
                 strip_nuls,
             )
@@ -192,12 +289,12 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                     "{var_name}: attempt to assign array value to non-array"
                 )));
             }
-            if existing_kind == SubscriptTargetKind::Numeric && assign.append {
+            if existing_kind == SubscriptTargetKind::Numeric && append {
                 return Err(VmError::Runtime(
                     "attempt to add to slice of a numeric variable".to_owned(),
                 ));
             }
-            let key = expand_word_scalar(ctx, unit, index)?;
+            let key = index.index_text(ctx, unit)?;
             let cur = ctx
                 .state
                 .scopes
@@ -213,7 +310,7 @@ pub(super) fn apply_subscript_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 &cur,
                 key.as_bytes(),
                 &rhs_scalar,
-                assign.append,
+                append,
             )?;
             let container = Value::Scalar(updated);
             ctx.state
@@ -233,7 +330,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     var: Symbol,
-    index: WordId,
+    index: ElementIndex,
     rhs: SubscriptRhs,
     scope: AssignScope,
     env_prefix: bool,
@@ -241,7 +338,7 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     try_in_place: bool,
     strip_nuls: bool,
 ) -> Result<(), VmError> {
-    let key = expand_assoc_key_word(ctx, unit, index)?;
+    let key = index.assoc_key(ctx, unit)?;
     if rhs.is_array()
         || is_unquoted_wildcard_assoc_subscript(unit, index)
         || matches!(
@@ -309,7 +406,12 @@ fn apply_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(())
 }
 
-fn is_unquoted_wildcard_assoc_subscript(unit: &HirUnit, index: WordId) -> bool {
+fn is_unquoted_wildcard_assoc_subscript(unit: &HirUnit, index: ElementIndex) -> bool {
+    let index = match index {
+        ElementIndex::Word(index) => index,
+        ElementIndex::Arith(_) => return false,
+        ElementIndex::All => return true,
+    };
     let Some((word, _)) = unit.word(index) else {
         return false;
     };
@@ -344,7 +446,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     var: Symbol,
-    index: WordId,
+    index: ElementIndex,
     rhs: SubscriptRhs,
     scope: AssignScope,
     env_prefix: bool,
@@ -352,7 +454,7 @@ fn apply_dense_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     try_in_place: bool,
     strip_nuls: bool,
 ) -> Result<(), VmError> {
-    let key = expand_word_scalar(ctx, unit, index)?;
+    let key = index.index_text(ctx, unit)?;
     let plan = resolve_dense_subscript_plan(ctx, Some(var), &[], key.as_bytes(), append)?;
     if !try_in_place && !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, var, "array");

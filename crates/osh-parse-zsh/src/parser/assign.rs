@@ -1,4 +1,4 @@
-use osh_core::{SmallBytes, Span};
+use osh_core::{SmallBytes, Span, split_subscript};
 use osh_frontend::Diagnostic;
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, ListOp, RedirId, SimpleCmd,
@@ -137,12 +137,11 @@ impl ZshParser<'_, '_, '_, '_> {
         span: Span,
     ) -> Result<Option<AssignTarget>, Diagnostic> {
         let posix_id = self.lexer.view().options.posix_identifiers;
-        if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-            if !lhs.ends_with(b"]") || !is_valid_ident_with(&lhs[..lb], posix_id) {
+        if let Some((name, raw)) = split_subscript(lhs) {
+            if !is_valid_ident_with(name, posix_id) {
                 return Ok(None);
             }
-            let var = self.interner.intern(&lhs[..lb]);
-            let raw = &lhs[lb + 1..lhs.len() - 1];
+            let var = self.interner.intern(name);
             let index = {
                 let mut ctx = self.word_ctx();
                 let word = crate::param::parse_subscript_word(raw, false, span, &mut ctx)?;
@@ -468,10 +467,9 @@ fn is_valid_assign_var(bytes: &[u8], posix_id: bool) -> bool {
 }
 
 fn is_valid_decl_assign_lhs(lhs: &[u8], posix_id: bool) -> bool {
-    if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-        lhs.ends_with(b"]") && is_valid_ident_with(&lhs[..lb], posix_id)
-    } else {
-        is_valid_assign_var(lhs, posix_id)
+    match split_subscript(lhs) {
+        Some((name, _)) => is_valid_ident_with(name, posix_id),
+        None => is_valid_assign_var(lhs, posix_id),
     }
 }
 

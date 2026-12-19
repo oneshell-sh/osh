@@ -3,29 +3,28 @@
 
 use std::borrow::Cow;
 
-mod history;
+pub(super) mod history;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
-use osh_hir::{HirUnit, ParamTarget, Subscript};
+use osh_hir::{HirUnit, ParamExpand, ParamTarget, Subscript};
 use osh_state::zsh_ext::ModuleFeatureKind;
-use osh_state::{ModuleState, ScopeKind, Value, VarFlags};
+use osh_state::{ModuleState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::{eval_arith, eval_assoc_key};
+use crate::arith::eval_assoc_key;
 use crate::error::VmError;
-use crate::expand::expand_word_scalar;
 use crate::expand::lazy_langinfo::{
     build_commands_assoc, build_langinfo_assoc, lookup_langinfo_entry,
 };
 pub(super) use crate::expand::lazy_tables::resolve_arg0;
 use crate::expand::lazy_tables::{
-    LazyKind, TraceMode, ZSH_RESWORDS, build_alias_assoc, build_colon_array, build_fpath_array,
+    TraceMode, ZSH_RESWORDS, build_alias_assoc, build_colon_array, build_fpath_array,
     build_fpath_scalar, build_funcstack, build_functions_assoc, build_functrace,
     build_jobdirs_assoc, build_jobstates_assoc, build_jobtexts_assoc, build_modules_assoc,
-    build_parameters_assoc, check_indexed_exists, default_ostype, default_vendor,
-    format_autoload_body, format_widget_kind, is_lazy_assoc_table, is_locally_shadowed,
-    lazy_special_type_meta, lookup_job_assoc_entry, lookup_lazy_spec, lookup_scope_scalar,
-    lookup_scope_scalar_sep, resolve_single_parameter_type, resolve_special, sorted_assoc,
+    build_parameters_assoc, default_ostype, default_vendor, format_autoload_body,
+    format_widget_kind, is_lazy_assoc_table, is_locally_shadowed, lazy_special_type_meta,
+    lookup_job_assoc_entry, lookup_scope_scalar, lookup_scope_scalar_sep,
+    resolve_single_parameter_type, resolve_special, sorted_assoc,
 };
 use crate::expand::param::slice_ops::{join_with_ifs, split_param_val_by_ifs};
 use crate::expand::param::{eval_param_value, preserves_array_in_dquotes};
@@ -34,156 +33,6 @@ use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
-
-/// Evaluates `${+name}` or `${+table[key]}` including all lazy Zsh special parameters.
-pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    name: &[u8],
-    key: Option<&[u8]>,
-) -> bool {
-    if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-        && let Some(ref val) = slot.value
-    {
-        return match key {
-            None => true,
-            Some(k) => match val {
-                Value::AssocArray(_) => val.get_assoc(k).is_some(),
-                _ => std::str::from_utf8(k)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_some_and(|idx| val.get_indexed(idx, ctx.state.policy.array_base).is_some()),
-            },
-        };
-    }
-
-    let Some(spec) = lookup_lazy_spec(name) else {
-        return false;
-    };
-    let Some(k) = key else {
-        return if name == b"PATH" {
-            lookup_scope_scalar(ctx, b"path").is_some()
-        } else {
-            ctx.state.modules.is_param_feature_enabled(name)
-        };
-    };
-    if !ctx.state.modules.is_param_feature_enabled(name) {
-        return false;
-    }
-
-    match spec.kind {
-        LazyKind::Assoc => match name {
-            b"functions" | b"functions_source" => ctx.state.interner.lookup(k).is_some_and(|s| {
-                ctx.state.functions.contains(s) || ctx.state.autoloads.contains(s)
-            }),
-            b"parameters" => k == b"parameters" || eval_lazy_exists(ctx, k, None),
-            _ => !matches!(
-                lookup_lazy_assoc_entry(ctx, name, k),
-                Ok(None | Some(ParamVal::Unset)) | Err(_)
-            ),
-        },
-        LazyKind::Array => {
-            let Some(len) = lazy_array_len(ctx, name) else {
-                return false;
-            };
-            check_indexed_exists(len, k, ctx.state.policy.array_base)
-        }
-        LazyKind::Scalar | LazyKind::Integer => false,
-    }
-}
-
-fn lazy_array_len<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    name: &[u8],
-) -> Option<usize> {
-    Some(match name {
-        b"pipestatus" => ctx.state.pipestatus.len(),
-        b"argv" => ctx.state.scopes.positional_params().len(),
-        b"dirstack" => ctx.state.dir_stack.len(),
-        b"reswords" => ZSH_RESWORDS
-            .iter()
-            .filter(|&&rw| !ctx.state.disabled_reswords.contains(rw.as_bytes()))
-            .count(),
-        b"dis_reswords" => ctx.state.disabled_reswords.len(),
-        b"funcstack" | b"functrace" | b"funcfiletrace" | b"funcsourcetrace" => ctx
-            .state
-            .scopes
-            .frames
-            .iter()
-            .filter(|f| matches!(f.kind, ScopeKind::Function { .. }))
-            .count(),
-        b"path" => build_colon_array(ctx, b"PATH").map_or(0, |v| v.len()),
-        b"fpath" => match build_fpath_array(ctx) {
-            ParamVal::Array(v) => v.len(),
-            _ => 0,
-        },
-        b"zsh_eval_context" => ctx.state.eval_context.len(),
-        b"historywords" => match history::build_historywords(ctx.state) {
-            ParamVal::Array(v) => v.len(),
-            _ => 0,
-        },
-        b"epochtime" => 2,
-        _ => return None,
-    })
-}
-
-pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    target: &ParamTarget,
-    subscript: Option<&Subscript>,
-) -> Result<bool, VmError> {
-    match target {
-        ParamTarget::Named(sym) => {
-            let Some(name_bytes) = ctx.state.interner.try_resolve(*sym).map(<[u8]>::to_vec) else {
-                return Ok(false);
-            };
-            let is_assoc = ctx
-                .state
-                .scopes
-                .get(*sym, ctx.state.policy.scope_mode)
-                .and_then(|s| s.value.as_ref())
-                .is_some_and(|v| matches!(v, Value::AssocArray(_)))
-                || is_lazy_assoc_table(&name_bytes);
-            let key = match subscript {
-                None | Some(Subscript::At | Subscript::Star | Subscript::Fish(_)) => None,
-                Some(Subscript::Key(w)) => Some(if is_assoc {
-                    expand_assoc_key_word(ctx, unit, *w)?
-                } else {
-                    expand_word_scalar(ctx, unit, *w)?
-                }),
-                Some(Subscript::Index(a)) => Some(if is_assoc {
-                    eval_assoc_key(ctx, unit, *a)?
-                } else {
-                    eval_arith(ctx, unit, *a)?.to_small_bytes()
-                }),
-                Some(Subscript::IndexOrKey { arith, key }) => Some(if is_assoc {
-                    expand_assoc_key_word(ctx, unit, *key)?
-                } else {
-                    eval_arith(ctx, unit, *arith)?.to_small_bytes()
-                }),
-                Some(Subscript::Slice { start, raw_key, .. }) => {
-                    Some(if is_assoc && let Some(kw) = raw_key {
-                        expand_assoc_key_word(ctx, unit, *kw)?
-                    } else {
-                        eval_arith(ctx, unit, *start)?.to_small_bytes()
-                    })
-                }
-            };
-            Ok(eval_lazy_exists(
-                ctx,
-                &name_bytes,
-                key.as_ref().map(SmallBytes::as_bytes),
-            ))
-        }
-        ParamTarget::Positional(0) | ParamTarget::Special(_) => Ok(true),
-        ParamTarget::Positional(n) => Ok(ctx.state.scopes.positional_params().len() >= *n as usize),
-        ParamTarget::Nested(inner) => Ok(!matches!(
-            eval_param_value(ctx, unit, inner, false)?,
-            ParamVal::Unset
-        )),
-    }
-}
 
 /// Resolved parameter target value paired with optional variable metadata and symbol.
 pub(super) struct ResolvedTarget {
@@ -226,7 +75,16 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamTarget::Special(sp) => Ok(ResolvedTarget::plain(resolve_special(ctx, *sp), None)),
         ParamTarget::Nested(inner) => {
-            let inner_is_pure_indirect = inner.flags().by_name
+            if let ParamTarget::Indirect(reference) = &inner.target
+                && let (ParamTarget::Named(sym), None) = (&reference.target, &reference.subscript)
+                && let ParamVal::Array(names) = resolve_named(ctx, *sym)?.val
+                && names.len() > 1
+            {
+                return Err(VmError::Runtime(
+                    "parameter name reference used with array".to_owned(),
+                ));
+            }
+            let inner_is_pure_indirect = matches!(inner.target, ParamTarget::Indirect(_))
                 && inner.subscript.is_none()
                 && matches!(inner.op, osh_hir::ParamOp::None)
                 && inner.modifiers.is_empty();
@@ -251,6 +109,11 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
             {
                 val = split_param_val_by_ifs(ctx, val);
             }
+            Ok(ResolvedTarget::plain(val, None))
+        }
+        ParamTarget::Indirect(_) => {
+            let param = ParamExpand::of(target.clone());
+            let val = eval_param_value(ctx, unit, &param, in_double_quotes)?;
             Ok(ResolvedTarget::plain(val, None))
         }
     }
@@ -596,7 +459,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     lookup_lazy_assoc_entry(ctx, &name, key.as_bytes())
 }
 
-fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(super) fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     table: &[u8],
     k: &[u8],

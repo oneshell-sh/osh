@@ -75,14 +75,15 @@ pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH {
         return Ok(ArithVal::Int(0));
     }
-    let Some(parser) = ctx.vm.arith_parser else {
+    let dialect = ctx.state.policy.dialect;
+    let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Err(VmError::Runtime(format!(
             "bad math expression: {}",
             String::from_utf8_lossy(raw)
         )));
     };
     let opts = ctx.state.syntax;
-    let (unit, aid) = match parser(Arc::make_mut(&mut ctx.state.interner), &opts, raw) {
+    let (unit, aid) = match (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) {
         Ok(parsed) => parsed,
         Err(msg) => return Err(VmError::Runtime(format_arith_error(&msg))),
     };
@@ -102,11 +103,12 @@ pub(super) fn eval_arith_str<W: OsWorld, B: BuiltinDispatcher<W>>(
     if depth >= MAX_ARITH_STR_DEPTH || ctx.vm.arith_str_depth >= MAX_ARITH_STR_DEPTH {
         return Ok(Some(ArithVal::Int(0)));
     }
-    let Some(parser) = ctx.vm.arith_parser else {
+    let dialect = ctx.state.policy.dialect;
+    let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) else {
         return Ok(None);
     };
     let opts = ctx.state.syntax;
-    let Ok((unit, aid)) = parser(Arc::make_mut(&mut ctx.state.interner), &opts, raw) else {
+    let Ok((unit, aid)) = (parser.arith)(Arc::make_mut(&mut ctx.state.interner), &opts, raw) else {
         return Ok(None);
     };
     ctx.vm.arith_str_depth += 1;

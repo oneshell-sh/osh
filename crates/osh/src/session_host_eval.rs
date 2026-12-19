@@ -129,6 +129,19 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         }
     }
 
+    fn is_set(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: &[u8],
+    ) -> Result<bool, VmError> {
+        let mut nested_vm = self.take_vm();
+        let mut builtins = BuiltinRegistry::new();
+        let res = nested_vm.is_set(state, world, &mut builtins, self, text);
+        self.return_vm(nested_vm);
+        res
+    }
+
     fn exec_hir_unit(
         &mut self,
         state: &mut ShellState,

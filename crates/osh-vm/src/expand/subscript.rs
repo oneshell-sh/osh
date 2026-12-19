@@ -55,6 +55,19 @@ impl ParsedSubFlags {
     }
 }
 
+/// Whether the subscript is a search with `(i)`.
+pub(super) fn finds_first_index(unit: &HirUnit, word: WordId) -> bool {
+    let Some(WordPart::Literal {
+        bytes,
+        quoted: false,
+    }) = unit.word(word).and_then(|(word, _)| word.parts.first())
+    else {
+        return false;
+    };
+    parse_subscript_flag_prefix(bytes.as_bytes())
+        .is_some_and(|(flags, _)| matches!(flags.mode, Some(SubFlagMode::FirstKey)))
+}
+
 /// Strips a leading exact-only Zsh subscript flag prefix (such as `(e)`) from a raw key slice.
 #[must_use]
 pub(crate) fn strip_exact_subscript_flag_bytes(raw: &[u8]) -> &[u8] {

@@ -458,14 +458,13 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
 
     for arg in rest {
         let (name_b, val_opt) = split_name_val(arg.as_bytes());
-        if let Some(lb) = name_b.iter().position(|&b| b == b'[')
-            && name_b.ends_with(b"]")
-            && is_valid_ident(&name_b[..lb])
+        if let Some((base, subscript)) = osh_core::split_subscript(name_b)
+            && is_valid_ident(base)
         {
             if !apply_typeset_subscript(
                 cmd_name,
-                &name_b[..lb],
-                &name_b[lb + 1..name_b.len() - 1],
+                base,
+                subscript,
                 val_opt.unwrap_or(b""),
                 opts,
                 make_local,

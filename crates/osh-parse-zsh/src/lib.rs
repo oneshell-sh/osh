@@ -37,7 +37,7 @@ mod tests_w5a;
 
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{ArithId, HirUnit};
+use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef};
 
 use crate::parser::ZshParser;
 
@@ -132,6 +132,35 @@ pub fn parse_arith_str(
     };
     let aid = arith::parse_arith_expr_mode(input, span, &mut wctx, false).map_err(|d| d.message)?;
     Ok((unit, aid))
+}
+
+/// Runtime parsing in the Zsh dialect.
+pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
+    arith: parse_arith_str,
+    var_ref: parse_var_ref,
+};
+
+/// Parses the parameter reference at the start of `text`, ignoring whatever follows it.
+///
+/// # Errors
+///
+/// Returns an error message if a subscript is not closed or is malformed.
+pub fn parse_var_ref(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    text: &[u8],
+) -> Result<Option<VarRef>, String> {
+    let view = SyntaxView::with_options(opts);
+    let mut unit = HirUnit::new(opts.dialect);
+    let mut wctx = word::WordCtx {
+        source_id: SourceId(0),
+        view: &view,
+        interner,
+        unit: &mut unit,
+    };
+    let span = Span::new(SourceId(0), 0, text.len() as u32);
+    let parsed = param::parse_var_ref(text, span, &mut wctx).map_err(|d| d.message)?;
+    Ok(parsed.map(|(param, len)| VarRef { unit, param, len }))
 }
 
 /// Parses a math expression with `$` expansions into `unit`, with C operator precedence.

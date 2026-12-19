@@ -136,12 +136,9 @@ fn run_unset<W: OsWorld>(
         }
 
         // Handle array / associative-array element removal: `unset 'a[1]'` / `unset 'map[key]'`.
-        if let Some(lb) = raw.iter().position(|&b| b == b'[')
-            && raw.ends_with(b"]")
-            && is_valid_ident(&raw[..lb])
+        if let Some((var_name, key)) = osh_core::split_subscript(raw)
+            && is_valid_ident(var_name)
         {
-            let var_name = &raw[..lb];
-            let key = &raw[lb + 1..raw.len() - 1];
             if let Some(sym) = state.interner.lookup(var_name)
                 && !unset_array_element(sym, key, state, world, host)?
             {

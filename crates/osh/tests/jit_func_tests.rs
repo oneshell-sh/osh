@@ -12,7 +12,7 @@ use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId};
 use osh_frontend::SyntaxView;
 use osh_hir::HirUnit;
-use osh_parse_zsh::{parse_arith_str, parse_zsh_all};
+use osh_parse_zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
 use osh_sys::{MockWorld, OsWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
@@ -36,7 +36,7 @@ impl EvalHost<MockWorld> for TestEvalHost {
         )
         .map_err(|d| VmError::Runtime(d.message))?;
         let mut vm = ShellVm::new_lazy_jit(true);
-        vm.set_arith_parser(parse_arith_str);
+        vm.set_runtime_parser(|_| RUNTIME_PARSER);
         let mut builtins = BuiltinRegistry::new();
         let mut status = ExitStatus::SUCCESS;
         for mut unit in units {
@@ -64,7 +64,7 @@ impl EvalHost<MockWorld> for TestEvalHost {
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
         let mut vm = ShellVm::new_lazy_jit(true);
-        vm.set_arith_parser(parse_arith_str);
+        vm.set_runtime_parser(|_| RUNTIME_PARSER);
         let mut builtins = BuiltinRegistry::new();
         vm.exec_hir(state, world, &mut builtins, self, unit)
     }
@@ -74,7 +74,7 @@ fn eval_on_vm(script: &str, jit_enabled: bool) -> (ShellVm, Vec<u8>, Vec<u8>, Ex
     let mut state = ShellState::new(DialectId::Zsh, false);
     let mut world = MockWorld::new();
     let mut vm = ShellVm::new_lazy_jit(jit_enabled);
-    vm.set_arith_parser(parse_arith_str);
+    vm.set_runtime_parser(|_| RUNTIME_PARSER);
     let mut builtins = BuiltinRegistry::new();
     let mut host = TestEvalHost;
     let view = SyntaxView::with_options(&state.syntax);

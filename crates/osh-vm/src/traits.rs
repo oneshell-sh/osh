@@ -89,6 +89,20 @@ pub trait EvalHost<W: OsWorld> {
         Ok(ExitStatus::SUCCESS)
     }
 
+    /// Returns whether `text`, a name with an optional subscript, refers to a parameter with a value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the reference is malformed or its subscript cannot be evaluated.
+    fn is_set(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _text: &[u8],
+    ) -> Result<bool, VmError> {
+        Ok(false)
+    }
+
     /// Ensures any deferred interactive `$HISTFILE` startup load has completed before
     /// a history-reading or history-writing builtin (`fc` / `history`) accesses history.
     fn ensure_history_loaded(&mut self, _state: &mut ShellState, _world: &mut W) {}

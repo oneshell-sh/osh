@@ -10,7 +10,7 @@ use osh_sys::OsWorld;
 use crate::arith::mathfunc::eval_math_func_with_raw;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
-use crate::expand::param::eval_lazy_exists;
+use crate::expand::exists::eval_lazy_exists;
 use crate::expand::subscript::{expand_assoc_key_word, strip_exact_subscript_flag_bytes};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -591,11 +591,8 @@ fn eval_dollar_plus_text<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     rest: &[u8],
 ) -> bool {
-    if let Some(open) = rest.iter().position(|&b| b == b'[')
-        && rest.ends_with(b"]")
-    {
-        let table = &rest[..open];
-        let key = strip_exact_subscript_flag_bytes(&rest[open + 1..rest.len() - 1]);
+    if let Some((table, key)) = osh_core::split_subscript(rest) {
+        let key = strip_exact_subscript_flag_bytes(key);
         return eval_lazy_exists(ctx, table, Some(key));
     }
     eval_lazy_exists(ctx, rest, None)
@@ -627,7 +624,7 @@ pub(super) fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-pub(super) fn is_valid_ident(bytes: &[u8]) -> bool {
+pub(crate) fn is_valid_ident(bytes: &[u8]) -> bool {
     let Some(&first) = bytes.first() else {
         return false;
     };

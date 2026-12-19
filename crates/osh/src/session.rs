@@ -10,6 +10,7 @@ use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
 
 pub use crate::alias_snapshot::AliasAdapter;
 use crate::bc_cache::{FileCacheCtx, write_stderr_all};
+use crate::dialect_dispatch::AnyFrontend;
 use crate::session_host::{ParseOrigin, SessionHost, read_file_with_meta_via_world};
 
 /// Complete `osh` shell session wiring [`ShellState`], [`ShellVm`], [`BuiltinRegistry`],
@@ -33,7 +34,7 @@ impl<W: OsWorld> ShellSession<W> {
     #[must_use]
     pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
         let mut vm = ShellVm::new_lazy_jit(true);
-        vm.set_arith_parser(osh_parse_zsh::parse_arith_str);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
         Self {
             state: ShellState::new(dialect, interactive),
             world,
@@ -56,7 +57,7 @@ impl<W: OsWorld> ShellSession<W> {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
         state.init_zsh_defaults();
         let mut vm = ShellVm::new_lazy_jit(true);
-        vm.set_arith_parser(osh_parse_zsh::parse_arith_str);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
         Self {
             state,
             world,

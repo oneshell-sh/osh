@@ -377,7 +377,9 @@ fn remap_param_symbols(
 ) -> Result<(), CodecError> {
     match &mut param.target {
         ParamTarget::Named(sym) => *sym = map(*sym)?,
-        ParamTarget::Nested(inner) => remap_param_symbols(inner, map)?,
+        ParamTarget::Nested(inner) | ParamTarget::Indirect(inner) => {
+            remap_param_symbols(inner, map)?;
+        }
         ParamTarget::Positional(_) | ParamTarget::Special(_) => {}
     }
     if let Some(flags) = &mut param.zsh_flags {

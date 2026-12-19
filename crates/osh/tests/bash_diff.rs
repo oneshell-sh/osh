@@ -78,7 +78,7 @@ fn run_osh_dialect(
                 "bash"
             });
             let mut vm = ShellVm::new_lazy_jit(false);
-            vm.set_arith_parser(osh_parse_bash::parse_arith_str);
+            vm.set_runtime_parser(|_| osh_parse_bash::RUNTIME_PARSER);
             let mut builtins = BuiltinRegistry::new();
             let mut host = DialectHost::new();
             let status = match host.eval_incremental(

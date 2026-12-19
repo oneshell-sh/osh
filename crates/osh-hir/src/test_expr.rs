@@ -36,6 +36,7 @@ pub enum TestToken {
     Close,
     /// `-a`, which is also the unary "exists" primary.
     And,
+    /// `-o`, which is also the unary "option is on" primary.
     Or,
     /// Unary primary, identified by its letter (`b'n'` for `-n`).
     Unary(u8),
@@ -68,7 +69,7 @@ impl TestToken {
             b"-nt" => Self::Binary(B::Newer),
             b"-ot" => Self::Binary(B::Older),
             b"-ef" => Self::Binary(B::SameFile),
-            [b'-', letter] if b"znefdLhsrwxbcpSugkOGNt".contains(letter) => Self::Unary(*letter),
+            [b'-', letter] if b"znefdLhsrwxbcpSugkOGNtvR".contains(letter) => Self::Unary(*letter),
             _ => Self::Operand,
         }
     }
@@ -152,6 +153,7 @@ fn two<T: Copy>(
         TestToken::Not => Ok(TestExpr::Not(Box::new(TestExpr::NonEmpty(b)))),
         TestToken::Unary(op) => Ok(TestExpr::Unary { op, arg: b }),
         TestToken::And => Ok(TestExpr::Unary { op: b'a', arg: b }),
+        TestToken::Or => Ok(TestExpr::Unary { op: b'o', arg: b }),
         TestToken::Dynamic => Err(TestParseError::Dynamic),
         _ => Err(TestParseError::UnknownUnary(a)),
     }

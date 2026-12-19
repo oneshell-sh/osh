@@ -12,6 +12,7 @@ impl Printer<'_> {
             ParamTarget::Positional(n) => w!(self, "${n}"),
             ParamTarget::Special(sp) => w!(self, "{sp:?}"),
             ParamTarget::Nested(inner) => self.param(inner),
+            ParamTarget::Indirect(inner) => self.form("indirect ", |p| p.param(inner)),
         }
         if let Some(sub) = &param.subscript {
             self.out.push_str(" [");
@@ -40,7 +41,6 @@ impl Printer<'_> {
             ParamOp::None => {}
             ParamOp::Length => self.out.push_str(" :len"),
             ParamOp::Keys { splice } => w!(self, " :keys(splice={splice})"),
-            ParamOp::Indirect => self.out.push_str(" :indirect"),
             ParamOp::Default { colon_null, word }
             | ParamOp::AssignDefault { colon_null, word }
             | ParamOp::Alternate { colon_null, word } => {
@@ -153,7 +153,6 @@ impl Printer<'_> {
             keys,
             values,
             type_name,
-            by_name,
             strict,
             extended_glob,
             substring,
@@ -191,7 +190,6 @@ impl Printer<'_> {
             (*keys, "keys"),
             (*values, "values"),
             (*type_name, "type-name"),
-            (*by_name, "by-name"),
             (*strict, "strict"),
             (*extended_glob, "extended-glob"),
             (*substring, "substring"),

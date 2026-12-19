@@ -1,6 +1,6 @@
 //! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
 
-use osh_core::{ArrayBase, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
 use osh_state::{HotOptions, Value};
 use osh_sys::OsWorld;
@@ -8,7 +8,7 @@ use osh_sys::OsWorld;
 use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
-use crate::expand::lazy_params::{resolve_arg0, resolve_named};
+use crate::expand::lazy_params::resolve_arg0;
 pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
@@ -276,64 +276,6 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
 
 pub(super) type ParamTypeMeta = (osh_state::Value, osh_state::VarFlags, bool);
 
-/// Resolves Zsh `(P)` indirect variable lookup, including internal `name[sub]` subscripts
-/// and rejecting multi-element array names (`parameter name reference used with array`).
-/// Returns `(resolved_val, optional_type_meta, optional_target_symbol)`.
-pub(super) fn resolve_indirect_p<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    val: &ParamVal,
-    type_meta: Option<&ParamTypeMeta>,
-    need_meta: bool,
-) -> Result<(ParamVal, Option<ParamTypeMeta>, Option<osh_core::Symbol>), VmError> {
-    if let ParamVal::Array(elems) = val
-        && elems.len() > 1
-    {
-        return Err(VmError::Runtime(
-            "parameter name reference used with array".to_owned(),
-        ));
-    }
-    let name = match type_meta {
-        Some((raw_v, _, _)) => raw_v.to_scalar_bytes(b' '),
-        None => val.to_scalar(b" "),
-    };
-    let raw = name.as_bytes();
-    if let Some(open) = raw.iter().position(|&b| b == b'[')
-        && raw.ends_with(b"]")
-    {
-        let base_name = &raw[..open];
-        let sub_raw = &raw[open + 1..raw.len() - 1];
-        let Some(sym) = ctx.state.interner.lookup(base_name) else {
-            return Ok((ParamVal::Unset, None, None));
-        };
-        let target_val = resolve_named(ctx, sym)?.val;
-        let indexed = match target_val {
-            ParamVal::Assoc(pairs) => {
-                let key = SmallBytes::from_slice(sub_raw);
-                pairs
-                    .into_iter()
-                    .find(|(k, _)| *k == key)
-                    .map_or(ParamVal::Unset, |(_, v)| ParamVal::Scalar(v))
-            }
-            other => {
-                let idx = coerce_scalar_to_arith(ctx, sub_raw, 0)?.to_int();
-                index_param_val(
-                    other,
-                    idx,
-                    ctx.state.policy.array_base,
-                    active_str_indexing(ctx),
-                )
-            }
-        };
-        return Ok((indexed, None, None));
-    }
-    if raw.is_empty() {
-        return Ok((ParamVal::Unset, None, None));
-    }
-    let sym = ctx.state.intern(raw);
-    let resolved = crate::expand::lazy_params::resolve_named_with_meta(ctx, sym, need_meta)?;
-    Ok((resolved.val, resolved.type_meta, Some(sym)))
-}
-
 /// Normalizes Zsh `#`, `%`, and `#%` anchor prefixes in `${var//pat/rep}` and `${var/#%pat/rep}`.
 pub(super) fn normalize_replace_anchors(
     mode: osh_hir::ReplaceMode,
@@ -517,6 +459,16 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<ParamVal, VmError> {
     let base = ctx.state.policy.array_base;
     let ksh_zero = ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT);
+    // Bash treats a scalar as an array with one element; elsewhere subscripts select characters.
+    let val = match val {
+        ParamVal::Scalar(s)
+            if ctx.state.policy.dialect == DialectId::Bash
+                && !matches!(sub, Subscript::At | Subscript::Star) =>
+        {
+            ParamVal::Array(vec![s])
+        }
+        val => val,
+    };
     match sub {
         Subscript::At => Ok(val),
         Subscript::Star => {

@@ -66,7 +66,7 @@ fn run_osh_bash(script: &str, cwd: Option<&Path>) -> (Vec<u8>, Vec<u8>, i32) {
             let mut state = ShellState::from_env_pairs_with(DialectId::Bash, false, &pairs);
             state.arg0 = SmallBytes::from("bash");
             let mut vm = ShellVm::new_lazy_jit(false);
-            vm.set_arith_parser(osh_parse_bash::parse_arith_str);
+            vm.set_runtime_parser(|_| osh_parse_bash::RUNTIME_PARSER);
             let mut builtins = BuiltinRegistry::new();
             let mut host = DialectHost::new();
             let mut status = match host.eval_incremental(

@@ -68,7 +68,7 @@ impl SessionHost {
     pub(crate) fn take_vm(&mut self) -> ShellVm {
         let mut vm = self.vm_pool.pop().unwrap_or_else(|| {
             let mut v = ShellVm::new_lazy_jit(self.jit_enabled);
-            v.set_arith_parser(osh_parse_zsh::parse_arith_str);
+            v.set_runtime_parser(AnyFrontend::runtime_parser);
             v.set_shared_chunk_cache(&self.shared_chunk_cache);
             v
         });

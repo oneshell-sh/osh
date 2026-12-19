@@ -5,7 +5,7 @@ use std::sync::Arc;
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Interner, SmallBytes, SourceId};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::HirUnit;
+use osh_hir::{HirUnit, RuntimeParser};
 use osh_parse_bash::BashFrontend;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::ShellState;
@@ -37,6 +37,15 @@ impl AnyFrontend {
         match dialect {
             DialectId::Bash | DialectId::Posix => Self::Bash(BashFrontend::new()),
             DialectId::Zsh | DialectId::Fish => Self::Zsh(ZshFrontend::new()),
+        }
+    }
+
+    /// The matching parser for text found at run time.
+    #[must_use]
+    pub const fn runtime_parser(dialect: DialectId) -> RuntimeParser {
+        match Self::for_dialect(dialect) {
+            Self::Zsh(_) => osh_parse_zsh::RUNTIME_PARSER,
+            Self::Bash(_) => osh_parse_bash::RUNTIME_PARSER,
         }
     }
 }
@@ -135,7 +144,7 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
             state.policy_mut().dialect = dialect;
         }
         let mut vm = ShellVm::new_lazy_jit(false);
-        vm.set_arith_parser(osh_parse_bash::parse_arith_str);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
         let mut builtins = BuiltinRegistry::new();
         let res = self.eval_incremental(state, world, &mut vm, &mut builtins, source);
         if state.policy.dialect != prev_dialect {
@@ -181,6 +190,17 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         res
     }
 
+    fn is_set(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: &[u8],
+    ) -> Result<bool, VmError> {
+        let mut vm = ShellVm::new_lazy_jit(false);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
+        vm.is_set(state, world, &mut BuiltinRegistry::new(), self, text)
+    }
+
     fn exec_hir_unit(
         &mut self,
         state: &mut ShellState,
@@ -188,7 +208,7 @@ impl<W: OsWorld> EvalHost<W> for DialectHost {
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
         let mut vm = ShellVm::new_lazy_jit(false);
-        vm.set_arith_parser(osh_parse_bash::parse_arith_str);
+        vm.set_runtime_parser(AnyFrontend::runtime_parser);
         let mut builtins = BuiltinRegistry::new();
         vm.exec_hir(state, world, &mut builtins, self, unit)
     }

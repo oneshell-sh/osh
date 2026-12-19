@@ -200,7 +200,7 @@ impl<'a> ZshFormatter<'a> {
                     ParamTarget::Named(sym) => s.sym(*sym),
                     ParamTarget::Positional(n) => s.put(n.to_string().as_bytes()),
                     ParamTarget::Special(sp) => s.out.push(special_param_byte(*sp)),
-                    ParamTarget::Nested(_) => {}
+                    ParamTarget::Nested(_) | ParamTarget::Indirect(_) => {}
                 }),
                 WordPart::CmdSubst { body, mode } => {
                     let (o, c): (&[u8], &[u8]) = match mode {

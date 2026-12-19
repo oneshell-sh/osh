@@ -25,6 +25,7 @@ use crate::vm::assign::special::{
     apply_options_table_assign, check_uid_assign, ensure_special_tied_on_assign,
     is_restricted_param, maybe_warn_nested_var,
 };
+pub(crate) use crate::vm::assign::subscript::assign_element;
 use crate::vm::assign::subscript::{apply_nameref_subscript_write, apply_subscript_assignment};
 
 #[derive(Copy, Clone, Eq, PartialEq)]

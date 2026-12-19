@@ -94,24 +94,38 @@ pub(super) fn parse_zsh_flags(
     body: &[u8],
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-) -> Result<(ZshFlags, usize), SmallBytes> {
+) -> Result<ParsedFlags, SmallBytes> {
     let mut p = FlagParser {
         body,
         pos: 1,
         escapes: false,
         pattern: false,
         quote: QuoteLetters::default(),
+        indirect: false,
         span,
         flags: ZshFlags::default(),
     };
     while let Some(&letter) = body.get(p.pos) {
         if letter == b')' {
             p.flags.quote = p.quote.resolve();
-            return Ok((p.flags, p.pos + 1));
+            return Ok(ParsedFlags {
+                flags: p.flags,
+                indirect: p.indirect,
+                end: p.pos + 1,
+            });
         }
         p.letter(letter, ctx)?;
     }
     Err(p.error(p.pos))
+}
+
+/// The flags of one expansion.
+pub(super) struct ParsedFlags {
+    pub(super) flags: ZshFlags,
+    /// `(P)`: the value names the parameter to expand.
+    pub(super) indirect: bool,
+    /// Position after the closing parenthesis.
+    pub(super) end: usize,
 }
 
 struct FlagParser<'a> {
@@ -122,6 +136,7 @@ struct FlagParser<'a> {
     /// `(~)` is in effect: string arguments are patterns.
     pattern: bool,
     quote: QuoteLetters,
+    indirect: bool,
     span: Span,
     flags: ZshFlags,
 }
@@ -177,7 +192,7 @@ impl<'a> FlagParser<'a> {
             b'k' => self.flags.keys = true,
             b'v' => self.flags.values = true,
             b't' => self.flags.type_name = true,
-            b'P' => self.flags.by_name = true,
+            b'P' => self.indirect = true,
             b'X' => self.flags.strict = true,
             b'*' => self.flags.extended_glob = true,
             b'S' => self.flags.substring = true,

@@ -273,10 +273,6 @@ fn is_assign_eq_prefix(out: &[u8]) -> bool {
     let Some(lhs) = out.strip_suffix(b"+=").or_else(|| out.strip_suffix(b"=")) else {
         return false;
     };
-    let name = match lhs.iter().position(|&b| b == b'[') {
-        Some(pos) if lhs.ends_with(b"]") => &lhs[..pos],
-        Some(_) => return false,
-        None => lhs,
-    };
+    let name = osh_core::split_subscript(lhs).map_or(lhs, |(name, _)| name);
     is_valid_ident(name)
 }

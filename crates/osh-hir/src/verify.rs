@@ -528,7 +528,6 @@ impl<'a> Verifier<'a> {
             ParamOp::None
             | ParamOp::Length
             | ParamOp::Keys { .. }
-            | ParamOp::Indirect
             | ParamOp::NamesWithPrefix { .. }
             | ParamOp::Transform(_)
             | ParamOp::BadSubst(_) => {}
@@ -587,7 +586,7 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        if let ParamTarget::Nested(inner) = &param.target {
+        if let ParamTarget::Nested(inner) | ParamTarget::Indirect(inner) = &param.target {
             self.stack.push(Work::Param(inner));
         }
     }

@@ -1,6 +1,6 @@
 //! Assignment, declaration-builtin, and array-literal parsing helpers for [`BashParser`].
 
-use osh_core::{SmallBytes, Span};
+use osh_core::{SmallBytes, Span, split_subscript};
 use osh_frontend::Diagnostic;
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, DeclCmd, DeclOperand, RedirId,
@@ -92,11 +92,7 @@ impl BashParser<'_, '_, '_, '_> {
         let Some((lhs, append, rhs_bytes)) = split_assignment(raw.as_bytes()) else {
             return Ok(None);
         };
-        let lhs_name = match lhs.iter().position(|&b| b == b'[') {
-            Some(lb) if lhs.ends_with(b"]") => &lhs[..lb],
-            Some(_) => return Ok(None),
-            None => lhs,
-        };
+        let lhs_name = split_subscript(lhs).map_or(lhs, |(name, _)| name);
         if !is_valid_ident(lhs_name) {
             return Ok(None);
         }
@@ -132,12 +128,11 @@ impl BashParser<'_, '_, '_, '_> {
         lhs: &[u8],
         span: Span,
     ) -> Result<Option<AssignTarget>, Diagnostic> {
-        if let Some(lb) = lhs.iter().position(|&b| b == b'[') {
-            if !self.is_bash() || !lhs.ends_with(b"]") || !is_valid_ident(&lhs[..lb]) {
+        if let Some((name, raw)) = split_subscript(lhs) {
+            if !self.is_bash() || !is_valid_ident(name) {
                 return Ok(None);
             }
-            let var = self.interner.intern(&lhs[..lb]);
-            let raw = &lhs[lb + 1..lhs.len() - 1];
+            let var = self.interner.intern(name);
             let index = {
                 let mut ctx = self.word_ctx();
                 let word = parse_word_no_glob(raw, span, &mut ctx)?;

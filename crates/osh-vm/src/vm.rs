@@ -30,8 +30,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use osh_core::{ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol, SyntaxOptions};
-use osh_hir::{ArithId, CmdSubstMode, HirUnit, ProcSubstDir, StmtId};
+use osh_core::{DialectId, ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol};
+use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RuntimeParser, StmtId};
 use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
 use osh_state::ShellState;
@@ -244,10 +244,6 @@ impl SharedChunkCache {
 
 type SymCacheSlot = Option<(usize, usize, Option<Symbol>)>;
 
-/// Function pointer type for canonical frontend arithmetic string parsing.
-pub type ArithParserFn =
-    fn(&mut Interner, &SyntaxOptions, &[u8]) -> Result<(HirUnit, ArithId), String>;
-
 /// Tier-1 register/slot bytecode virtual machine with explicit heap frames and Tier-2 JIT hook.
 pub struct ShellVm {
     jit: Option<Box<dyn JitBackend>>,
@@ -273,7 +269,7 @@ pub struct ShellVm {
     pub(crate) last_line_scan: Option<(std::sync::Weak<HirUnit>, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
-    pub(crate) arith_parser: Option<ArithParserFn>,
+    pub(crate) runtime_parser: Option<fn(DialectId) -> RuntimeParser>,
     pub(crate) arith_str_depth: u8,
     pub(crate) rng_state: u64,
     start_instant: Instant,
@@ -325,7 +321,7 @@ impl ShellVm {
             last_line_scan: None,
             cmd_subst_ran: false,
             autoload_sticky: FxHashMap::default(),
-            arith_parser: None,
+            runtime_parser: None,
             arith_str_depth: 0,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
@@ -382,10 +378,10 @@ impl ShellVm {
         vm
     }
 
-    /// Registers the canonical frontend arithmetic parser for dynamic arithmetic strings.
+    /// Registers the frontends that parse arithmetic and parameter references found in values.
     #[inline]
-    pub fn set_arith_parser(&mut self, parser: ArithParserFn) {
-        self.arith_parser = Some(parser);
+    pub fn set_runtime_parser(&mut self, parser: fn(DialectId) -> RuntimeParser) {
+        self.runtime_parser = Some(parser);
     }
 
     /// Enables or disables lazy Tier-2 OSR compilation (`--no-jit`).
@@ -494,6 +490,23 @@ impl ShellVm {
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
         self.exec_hir_arc(state, world, builtins, host, Arc::new(unit.clone()))
+    }
+
+    /// Returns whether `text`, a name with an optional subscript, refers to a parameter with a value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the reference is malformed or its subscript cannot be evaluated.
+    pub fn is_set<W: OsWorld, B: BuiltinDispatcher<W>>(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        builtins: &mut B,
+        host: &mut dyn EvalHost<W>,
+        text: &[u8],
+    ) -> Result<bool, VmError> {
+        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+        crate::expand::var_ref::is_set(&mut ctx, text)
     }
 
     /// Compiles and executes an `Arc<HirUnit>` using the explicit heap-stack VM loop.

@@ -615,9 +615,9 @@ pub(crate) fn builtin_test<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_test(args, state, world, false)
+    run_test(args, state, world, host, false)
 }
 
 /// `[ expr... ]`
@@ -625,9 +625,9 @@ pub(crate) fn builtin_bracket<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_test(args, state, world, true)
+    run_test(args, state, world, host, true)
 }
 
 /// `let expr [expr ...]`

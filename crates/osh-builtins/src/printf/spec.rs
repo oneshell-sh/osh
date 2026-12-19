@@ -1,6 +1,6 @@
 //! Format specification parsing and Zsh numeric argument evaluation for `printf`.
 
-use osh_core::SmallBytes;
+use osh_core::{DialectId, SmallBytes};
 use osh_state::{ShellState, Value};
 
 use crate::util::parse_int_arg;
@@ -21,6 +21,23 @@ pub(super) struct FmtSpec {
 pub(super) enum SpecErr {
     OutOfRange(usize),
     InvalidDirective(Vec<u8>),
+    /// A width or precision that does not fit a C `int`.
+    TooLarge,
+}
+
+/// Converts a width or precision to a C `int`. Zsh drops the high bits; others report an error.
+fn to_c_int(value: i64, state: &ShellState) -> Result<i32, SpecErr> {
+    if state.policy.dialect == DialectId::Zsh {
+        return Ok(value as i32);
+    }
+    i32::try_from(value).map_err(|_| SpecErr::TooLarge)
+}
+
+/// Reads decimal digits; a number beyond `i64` stays too large for [`to_c_int`] to accept.
+fn parse_digits(digits: &[u8]) -> i64 {
+    digits.iter().fold(0i64, |n, &b| {
+        n.saturating_mul(10).saturating_add(i64::from(b - b'0'))
+    })
 }
 
 /// Positional/sequential argument cursor for one pass over a `printf` format string.
@@ -112,21 +129,18 @@ pub(super) fn parse_spec(
             cursor.take_seq()
         };
         let (w, _) = eval_int_arg(raw, state);
-        if w < 0 {
-            spec.left = true;
-            spec.width = Some(w.unsigned_abs() as usize);
-        } else {
-            spec.width = Some(w as usize);
-        }
+        let w = to_c_int(w, state)?;
+        spec.left |= w < 0;
+        spec.width = Some(w.unsigned_abs() as usize);
     } else {
         let start = i;
         while i < fmt.len() && fmt[i].is_ascii_digit() {
             i += 1;
         }
         if i > start {
-            spec.width = std::str::from_utf8(&fmt[start..i])
-                .ok()
-                .and_then(|s| s.parse().ok());
+            let w = to_c_int(parse_digits(&fmt[start..i]), state)?;
+            spec.left |= w < 0;
+            spec.width = Some(w.unsigned_abs() as usize);
         }
     }
 
@@ -141,21 +155,14 @@ pub(super) fn parse_spec(
                 cursor.take_seq()
             };
             let (p, _) = eval_int_arg(raw, state);
-            spec.precision = (p >= 0).then_some(p as usize);
+            spec.precision = usize::try_from(to_c_int(p, state)?).ok();
         } else {
             let start = i;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
                 i += 1;
             }
-            let val = if i > start {
-                std::str::from_utf8(&fmt[start..i])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            spec.precision = Some(val);
+            let p = to_c_int(parse_digits(&fmt[start..i]), state)?;
+            spec.precision = usize::try_from(p).ok();
         }
     }
 

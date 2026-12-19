@@ -12,9 +12,9 @@ pub mod parser;
 pub mod scan;
 pub mod word;
 
-use osh_core::{DialectId, Interner, SmallBytes, SourceId, SyntaxOptions};
+use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
 use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{ArithId, HirUnit};
+use osh_hir::{ArithId, HirUnit, RuntimeParser, VarRef};
 
 use crate::parser::BashParser;
 
@@ -106,6 +106,39 @@ pub fn parse_arith_str(
     input: &[u8],
 ) -> Result<(HirUnit, ArithId), String> {
     osh_parse_zsh::parse_arith_str(interner, opts, input)
+}
+
+/// Runtime parsing in the Bash dialect.
+pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
+    arith: parse_arith_str,
+    var_ref: parse_var_ref,
+};
+
+/// Parses `text` as one parameter reference, or returns `None` if it is anything else.
+///
+/// # Errors
+///
+/// Returns an error message if the subscript is malformed.
+pub fn parse_var_ref(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    text: &[u8],
+) -> Result<Option<VarRef>, String> {
+    let view = SyntaxView::with_options(opts);
+    let mut unit = HirUnit::new(opts.dialect);
+    let mut wctx = word::WordCtx {
+        source_id: SourceId(0),
+        view: &view,
+        interner,
+        unit: &mut unit,
+    };
+    let span = Span::new(SourceId(0), 0, text.len() as u32);
+    let parsed = param::parse_var_ref(text, span, &mut wctx).map_err(|d| d.message)?;
+    Ok(parsed.map(|param| VarRef {
+        unit,
+        param,
+        len: text.len(),
+    }))
 }
 
 #[cfg(test)]

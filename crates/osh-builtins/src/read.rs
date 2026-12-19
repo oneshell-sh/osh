@@ -11,13 +11,14 @@ use crate::io_columns::{get_ifs, split_ifs_all, split_ifs_n, trim_ifs_ws};
 use crate::util::{
     is_utf8_locale, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
 };
+use crate::var_target::{assign_target, check_target};
 
 /// `read [-rpkqszeEA] [-d delim] [-u fd] [-t [timeout]] [names...]`
 pub(crate) fn builtin_read<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let mut raw = false;
     let mut read_chars: Option<usize> = None;
@@ -150,17 +151,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             let target = var_names.first().copied().unwrap_or(b"REPLY");
-            if !is_valid_ident(target) {
-                write_builtin_stderr(state, world, "read", "invalid identifier");
+            if !check_target("read", target, state, world) {
                 return Ok(ExitStatus::FAILURE);
             }
-            let sym = state.intern(target);
-            state.scopes.set_var(
-                sym,
-                Value::Scalar(SmallBytes::from_slice(answer)),
-                AssignScope::Default,
-                &policy,
-            )?;
+            assign_target(target, SmallBytes::from_slice(answer), state, world, host)?;
         }
         return Ok(if hit_eof {
             ExitStatus(2)
@@ -245,8 +239,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
 
     if var_names.len() == 1 {
         let name = var_names[0];
-        if !no_assign && !is_valid_ident(name) {
-            write_builtin_stderr(state, world, "read", "invalid identifier");
+        if !no_assign && !check_target("read", name, state, world) {
             return Ok(ExitStatus::FAILURE);
         }
         let trimmed = trim_ifs_ws(&line, ifs.as_bytes());
@@ -256,13 +249,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
         if !no_assign {
-            let sym = state.intern(name);
-            state.scopes.set_var(
-                sym,
-                Value::Scalar(SmallBytes::from_slice(trimmed)),
-                AssignScope::Default,
-                &policy,
-            )?;
+            assign_target(name, SmallBytes::from_slice(trimmed), state, world, host)?;
         }
     } else {
         let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8);
@@ -276,15 +263,11 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             for (idx_v, &name) in var_names.iter().enumerate() {
-                if !is_valid_ident(name) {
-                    write_builtin_stderr(state, world, "read", "invalid identifier");
+                if !check_target("read", name, state, world) {
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
-                let sym = state.intern(name);
-                state
-                    .scopes
-                    .set_var(sym, Value::Scalar(val), AssignScope::Default, &policy)?;
+                assign_target(name, val, state, world, host)?;
             }
         }
     }

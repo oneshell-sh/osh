@@ -73,7 +73,7 @@ pub(crate) fn parse_braced_param(
         let is_lastbg_op = matches!(
             body[1],
             b'-' | b'+' | b'=' | b'?' | b':' | b'#' | b'%' | b'/'
-        );
+        ) && !(body.len() == 2 && matches!(body[1], b'#' | b'?'));
         if !is_lastbg_op {
             prefix_bang = true;
             pos = 1;
@@ -117,20 +117,10 @@ pub(crate) fn parse_braced_param(
                 ..ParamExpand::of(target)
             });
         }
-        if pos == body.len() {
-            return Ok(ParamExpand {
-                subscript,
-                op: ParamOp::Indirect,
-                ..ParamExpand::of(target)
-            });
-        }
-        // Indirect expansion followed by another operator (e.g. `${!ref:-fallback}`):
-        let inner = ParamExpand {
+        target = ParamTarget::Indirect(Box::new(ParamExpand {
             subscript: subscript.take(),
-            op: ParamOp::Indirect,
             ..ParamExpand::of(target)
-        };
-        target = ParamTarget::Nested(Box::new(inner));
+        }));
     }
 
     let mut op = ParamOp::None;
@@ -150,6 +140,32 @@ pub(crate) fn parse_braced_param(
         op,
         ..ParamExpand::of(target)
     })
+}
+
+/// Parses a parameter reference that is the value of another variable (`${!ref}`, `[[ -v ref ]]`).
+/// Returns `None` if `text` is not exactly one reference.
+pub(crate) fn parse_var_ref(
+    text: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<Option<ParamExpand>, Diagnostic> {
+    let mut pos = 0;
+    let Ok(target) = parse_param_target(text, &mut pos, span, ctx) else {
+        return Ok(None);
+    };
+    let mut param = ParamExpand::of(target);
+    if pos == text.len() {
+        return Ok(Some(param));
+    }
+    if text[pos] != b'['
+        || !matches!(param.target, ParamTarget::Named(_))
+        || find_matching_bracket(text, pos) != Some(text.len() - 1)
+        || pos + 2 == text.len()
+    {
+        return Ok(None);
+    }
+    param.subscript = Some(parse_subscript(&text[pos + 1..text.len() - 1], span, ctx)?);
+    Ok(Some(param))
 }
 
 fn parse_param_target(

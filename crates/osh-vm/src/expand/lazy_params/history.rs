@@ -35,7 +35,7 @@ pub(super) fn build_history_assoc(state: &ShellState) -> ParamVal {
 }
 
 /// Builds `$historywords`: whitespace-separated words of past events, newest word first.
-pub(super) fn build_historywords(state: &ShellState) -> ParamVal {
+pub(in crate::expand) fn build_historywords(state: &ShellState) -> ParamVal {
     let mut words = Vec::new();
     for entry in past_entries(state) {
         let line = entry.command.as_bytes();

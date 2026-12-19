@@ -255,7 +255,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 pf_args.push(arg);
             }
         }
-        return run_printf(&pf_args, state, world, out_fd);
+        return run_printf(&pf_args, state, world, host, out_fd);
     }
 
     let sep: u8 = if nul_sep {
@@ -389,9 +389,9 @@ pub(crate) fn builtin_printf<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
-    _host: &mut dyn EvalHost<W>,
+    host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    run_printf(args, state, world, Fd::STDOUT)
+    run_printf(args, state, world, host, Fd::STDOUT)
 }
 
 fn expand_print_prompt<W: OsWorld>(

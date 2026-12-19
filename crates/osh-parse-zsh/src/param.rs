@@ -54,11 +54,13 @@ pub(crate) fn parse_braced_param_with_quote(
 
     let mut pos = 0usize;
     let mut zsh_flags = None;
+    let mut indirect = false;
     if body.starts_with(b"(") {
         match parse_zsh_flags(body, span, ctx) {
-            Ok((flags, end)) => {
-                zsh_flags = Some(Box::new(flags));
-                pos = end;
+            Ok(parsed) => {
+                zsh_flags = Some(Box::new(parsed.flags));
+                indirect = parsed.indirect;
+                pos = parsed.end;
             }
             Err(msg) => return Ok(bad_subst_param(msg, ctx.interner)),
         }
@@ -148,14 +150,27 @@ pub(crate) fn parse_braced_param_with_quote(
         pos = end + 1;
     }
 
+    let keys = prefix_bang && matches!(subscript, Some(Subscript::At | Subscript::Star));
+    if indirect || (prefix_bang && !keys) {
+        let mut inner = ParamExpand {
+            subscript: subscript.take(),
+            ..ParamExpand::of(target)
+        };
+        if let Some(word) = embedded_value.take() {
+            inner.op = ParamOp::Default {
+                colon_null: true,
+                word,
+            };
+        }
+        target = ParamTarget::Indirect(Box::new(inner));
+    }
+
     let mut modifiers: SmallVec<[ZshModifier; 2]> = SmallVec::new();
     let mut op = if prefix_len {
         ParamOp::Length
-    } else if prefix_bang {
-        match subscript {
-            Some(Subscript::At) => ParamOp::Keys { splice: false },
-            Some(Subscript::Star) => ParamOp::Keys { splice: true },
-            _ => ParamOp::Indirect,
+    } else if keys {
+        ParamOp::Keys {
+            splice: matches!(subscript, Some(Subscript::Star)),
         }
     } else {
         ParamOp::None
@@ -217,6 +232,30 @@ pub(crate) fn parse_braced_param_with_quote(
         rc_expand_override,
         exists_test,
     })
+}
+
+/// Parses the parameter reference at the start of `text`: a name and at most one subscript.
+/// Returns it with its length, or `None` if `text` does not start with a name.
+pub(crate) fn parse_var_ref(
+    text: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<Option<(ParamExpand, usize)>, Diagnostic> {
+    let mut pos = 0;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let Ok(target) = parse_param_name(text, &mut pos, span, ctx) else {
+        return Ok(None);
+    };
+    let mut param = ParamExpand::of(target);
+    if text.get(pos) == Some(&b'[') {
+        let end = find_matching_bracket(text, pos)
+            .ok_or_else(|| Diagnostic::new(span, "invalid subscript"))?;
+        param.subscript = Some(parse_subscript(&text[pos + 1..end], false, span, ctx)?);
+        pos = end + 1;
+    }
+    Ok(Some((param, pos)))
 }
 
 fn parse_param_target(
@@ -314,11 +353,21 @@ fn parse_param_target(
         let empty = ctx.interner.intern(b"");
         return Ok((ParamTarget::Named(empty), None));
     }
+    parse_param_name(body, pos, span, ctx).map(|target| (target, None))
+}
+
+/// Parses a variable name, positional parameter, or special parameter.
+fn parse_param_name(
+    body: &[u8],
+    pos: &mut usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<ParamTarget, Diagnostic> {
     let end_id = crate::lexer::scan_ident_end(body, *pos, ctx.view.options.posix_identifiers);
     if end_id > *pos {
         let sym = ctx.interner.intern(&body[*pos..end_id]);
         *pos = end_id;
-        return Ok((ParamTarget::Named(sym), None));
+        return Ok(ParamTarget::Named(sym));
     }
     let b = body[*pos];
     if b.is_ascii_digit() {
@@ -331,9 +380,9 @@ fn parse_param_target(
             .parse()
             .map_err(|_| Diagnostic::new(span, "invalid positional parameter index"))?;
         if n == 0 {
-            return Ok((ParamTarget::Special(SpecialParam::Arg0), None));
+            return Ok(ParamTarget::Special(SpecialParam::Arg0));
         }
-        return Ok((ParamTarget::Positional(n), None));
+        return Ok(ParamTarget::Positional(n));
     }
     let special = match b {
         b'@' => SpecialParam::AllAt,
@@ -352,7 +401,7 @@ fn parse_param_target(
         }
     };
     *pos += 1;
-    Ok((ParamTarget::Special(special), None))
+    Ok(ParamTarget::Special(special))
 }
 
 fn parse_param_op(

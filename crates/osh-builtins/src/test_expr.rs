@@ -4,15 +4,16 @@ use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{VmError, eval_file_binary, eval_file_unary};
+use osh_vm::{EvalHost, VmError, eval_file_binary, eval_file_unary, is_nameref};
 
 use crate::util::write_builtin_stderr;
 
 /// Evaluates `test` (`bracket = false`) or `[` (`bracket = true`).
 pub(crate) fn run_test<W: OsWorld>(
     args: &[SmallBytes],
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
     bracket: bool,
 ) -> Result<ExitStatus, VmError> {
     let name = if bracket { "[" } else { "test" };
@@ -29,16 +30,23 @@ pub(crate) fn run_test<W: OsWorld>(
     };
     let words: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
     let result = parse_test(&words, TestToken::of)
-        .map_err(describe_parse_error)
-        .and_then(|expr| eval(&expr, state, world));
-    Ok(match result {
-        Ok(true) => ExitStatus::SUCCESS,
-        Ok(false) => ExitStatus::FAILURE,
-        Err(msg) => {
+        .map_err(|err| TestError::Usage(describe_parse_error(err)))
+        .and_then(|expr| eval(&expr, state, world, host));
+    match result {
+        Ok(true) => Ok(ExitStatus::SUCCESS),
+        Ok(false) => Ok(ExitStatus::FAILURE),
+        Err(TestError::Usage(msg)) => {
             write_builtin_stderr(state, world, name, &msg);
-            ExitStatus::MISUSE
+            Ok(ExitStatus::MISUSE)
         }
-    })
+        Err(TestError::Vm(err)) => Err(err),
+    }
+}
+
+enum TestError {
+    /// Reported by the builtin, which then returns status 2.
+    Usage(String),
+    Vm(VmError),
 }
 
 fn describe_parse_error(err: TestParseError<&[u8]>) -> String {
@@ -54,7 +62,12 @@ fn describe_parse_error(err: TestParseError<&[u8]>) -> String {
     }
 }
 
-fn eval<W: OsWorld>(expr: &TestExpr<&[u8]>, state: &ShellState, world: &W) -> Result<bool, String> {
+fn eval<W: OsWorld>(
+    expr: &TestExpr<&[u8]>,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<bool, TestError> {
     let dialect = state.policy.dialect;
     Ok(match expr {
         TestExpr::Missing => false,
@@ -62,18 +75,32 @@ fn eval<W: OsWorld>(expr: &TestExpr<&[u8]>, state: &ShellState, world: &W) -> Re
         TestExpr::Unary { op, arg } => match op {
             b'z' => arg.is_empty(),
             b'n' => !arg.is_empty(),
+            b'v' => host.is_set(state, world, arg).map_err(TestError::Vm)?,
+            b'R' | b'o' if dialect == DialectId::Zsh => {
+                return Err(TestError::Usage(format!(
+                    "unknown unary operator: -{}",
+                    char::from(*op)
+                )));
+            }
+            b'R' => is_nameref(state, arg),
+            b'o' => std::str::from_utf8(arg)
+                .ok()
+                .and_then(|name| state.get_zsh_option(name))
+                .unwrap_or(false),
             _ => eval_file_unary(*op, arg, state, world).unwrap_or(false),
         },
-        TestExpr::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, dialect, world)?,
-        TestExpr::Not(inner) => !eval(inner, state, world)?,
+        TestExpr::Binary { op, lhs, rhs } => {
+            eval_binary(*op, lhs, rhs, dialect, world).map_err(TestError::Usage)?
+        }
+        TestExpr::Not(inner) => !eval(inner, state, world, host)?,
         TestExpr::And(lhs, rhs) | TestExpr::Or(lhs, rhs) => {
             let is_and = matches!(expr, TestExpr::And(..));
-            let left = eval(lhs, state, world)?;
+            let left = eval(lhs, state, world, host)?;
             // Zsh skips the right side once the result is known; Bash still reports its errors.
             if dialect == DialectId::Zsh && left != is_and {
                 return Ok(left);
             }
-            let right = eval(rhs, state, world)?;
+            let right = eval(rhs, state, world, host)?;
             if is_and { left && right } else { left || right }
         }
     })

@@ -2,11 +2,11 @@
 
 pub(crate) mod spec;
 
-use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::VmError;
+use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::printf::spec::{
@@ -16,12 +16,14 @@ use crate::printf::spec::{
 use crate::util::{
     is_valid_ident, unescape_bytes, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
+use crate::var_target::{assign_target, check_target};
 
 /// Runs `printf [-v var] format [args...]`, writing output to `out_fd` unless `-v` is given.
 pub(crate) fn run_printf<W: OsWorld>(
     args: &[SmallBytes],
     state: &mut ShellState,
     world: &mut W,
+    host: &mut dyn EvalHost<W>,
     out_fd: Fd,
 ) -> Result<ExitStatus, VmError> {
     let mut target_var: Option<&[u8]> = None;
@@ -77,44 +79,16 @@ pub(crate) fn run_printf<W: OsWorld>(
         for p in &pass_outputs {
             combined.extend_from_slice(p);
         }
-        if let Some(lb) = var_name.iter().position(|&b| b == b'[')
-            && var_name.ends_with(b"]")
-            && is_valid_ident(&var_name[..lb])
-        {
-            let base = &var_name[..lb];
-            let sub = &var_name[lb + 1..var_name.len() - 1];
-            let sym = state.intern(base);
-            let policy = state.policy.clone();
-            let existing = state
-                .scopes
-                .get(sym, state.policy.scope_mode)
-                .map(|s| (s.value.clone(), s.flags));
-            let is_assoc = existing.as_ref().is_some_and(|(v, f)| {
-                matches!(v, Some(Value::AssocArray(_))) || f.contains(osh_state::VarFlags::ASSOC)
-            });
-            let mut container = existing.and_then(|(v, _)| v).unwrap_or_else(|| {
-                if is_assoc {
-                    Value::AssocArray(Box::default())
-                } else if state.policy.dialect == osh_core::DialectId::Bash {
-                    Value::SparseArray(Box::default())
-                } else {
-                    Value::DenseArray(Vec::new())
-                }
-            });
-            if is_assoc {
-                container.set_assoc(SmallBytes::from_slice(sub), SmallBytes::from(combined));
+        if !check_target("printf", var_name, state, world) {
+            return Ok(if state.policy.dialect == DialectId::Zsh {
+                ExitStatus::FAILURE
             } else {
-                let (idx, _) = eval_int_arg(sub, state);
-                container.set_indexed(idx, state.policy.array_base, SmallBytes::from(combined))?;
-            }
-            state
-                .scopes
-                .set_var(sym, container, AssignScope::Default, &policy)?;
-            return Ok(status);
+                ExitStatus::MISUSE
+            });
         }
-        if !is_valid_ident(var_name) {
-            write_builtin_stderr(state, world, "printf", "invalid variable name");
-            return Ok(ExitStatus::FAILURE);
+        if split_subscript(var_name).is_some() {
+            assign_target(var_name, SmallBytes::from(combined), state, world, host)?;
+            return Ok(status);
         }
         let sym = state.intern(var_name);
         let existing_is_array = state
@@ -176,6 +150,16 @@ fn format_once<W: OsWorld>(
                             world,
                             "printf",
                             &format!("{n}: argument specifier out of range"),
+                        );
+                        *status = ExitStatus::FAILURE;
+                        return Ok(true);
+                    }
+                    Err(SpecErr::TooLarge) => {
+                        write_builtin_stderr(
+                            state,
+                            world,
+                            "printf",
+                            "Value too large for defined data type",
                         );
                         *status = ExitStatus::FAILURE;
                         return Ok(true);
@@ -354,7 +338,7 @@ fn format_arg<W: OsWorld>(
             *status = ExitStatus::FAILURE;
             return Ok(true);
         }
-        Err(SpecErr::InvalidDirective(_)) => return Ok(true),
+        Err(SpecErr::InvalidDirective(_) | SpecErr::TooLarge) => return Ok(true),
     };
     match spec.conv {
         b's' => {
@@ -496,7 +480,7 @@ fn format_arg<W: OsWorld>(
             let prec = spec.precision.unwrap_or(6);
             let abs = f.abs();
             let body = match spec.conv {
-                b'f' | b'F' => format!("{abs:.prec$}"),
+                b'f' | b'F' => format_fixed(abs, prec),
                 b'e' => format_exp(abs, prec, 'e'),
                 b'E' => format_exp(abs, prec, 'E'),
                 b'g' | b'G' => format_general(abs, prec, spec.conv == b'G'),
@@ -643,19 +627,32 @@ fn pad_bytes(data: &[u8], width: Option<usize>, left: bool, pad: u8, out: &mut V
     }
 }
 
+/// No `f64` has more decimal digits than this; further ones are zeros, and Rust's formatter only
+/// accepts a limited precision.
+const MAX_F64_DIGITS: usize = 1100;
+
+fn format_fixed(val: f64, prec: usize) -> String {
+    let exact = prec.min(MAX_F64_DIGITS);
+    let mut out = format!("{val:.exact$}");
+    out.extend(std::iter::repeat_n('0', prec - exact));
+    out
+}
+
 fn format_exp(val: f64, prec: usize, marker: char) -> String {
-    let raw = format!("{val:.prec$e}");
+    let exact = prec.min(MAX_F64_DIGITS);
+    let raw = format!("{val:.exact$e}");
     let Some((mant, exp_str)) = raw.split_once('e') else {
         return raw;
     };
+    let zeros = "0".repeat(prec - exact);
     let exp_val: i32 = exp_str.parse().unwrap_or(0);
     let sign = if exp_val < 0 { '-' } else { '+' };
     let abs_exp = exp_val.unsigned_abs();
-    format!("{mant}{marker}{sign}{abs_exp:02}")
+    format!("{mant}{zeros}{marker}{sign}{abs_exp:02}")
 }
 
 fn format_general(val: f64, prec: usize, upper: bool) -> String {
-    let sig = prec.max(1);
+    let sig = prec.clamp(1, MAX_F64_DIGITS);
     if val == 0.0 {
         return "0".to_owned();
     }

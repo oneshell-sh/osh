@@ -6,26 +6,28 @@ pub(crate) mod ops;
 pub(crate) mod quote_ops;
 pub(crate) mod slice_ops;
 mod trim_ops;
+mod unbraced;
 
 use osh_core::{ArrayBase, ConcatMode, DialectId, SmallBytes, Symbol};
 use osh_hir::{
-    ArithExpr, ArrayOp, HirUnit, LengthUnit, ParamExpand, ParamOp, ParamTarget, QuoteFlag,
-    SpecialParam, Subscript,
+    ArrayOp, HirUnit, LengthUnit, ParamExpand, ParamOp, ParamTarget, QuoteFlag, SpecialParam,
+    Subscript,
 };
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::expand::bash_ops;
-pub(crate) use crate::expand::lazy_params::eval_lazy_exists;
-use crate::expand::lazy_params::{
-    eval_target_exists, resolve_named, resolve_target, try_resolve_lazy_subscript,
-};
+use crate::expand::exists::eval_target_exists;
+use crate::expand::lazy_params::{resolve_target, try_resolve_lazy_subscript};
 use crate::expand::modifiers::apply_zsh_modifiers;
 use crate::expand::param::slice_ops::{
     ParamTypeMeta, active_str_indexing, apply_colon_slice, apply_subscript, join_with_ifs,
-    resolve_indirect_p,
+};
+use crate::expand::param::unbraced::{
+    append_ksh_suffix, has_unbraced_subscript, split_unbraced_ksh_subscripts,
 };
 use crate::expand::subscript::{apply_array_filter, param_val_len};
+use crate::expand::var_ref;
 use crate::expand::zsh_flags::{
     ParamVal, ZshFlagContext, apply_zsh_flags, describe_param_type, eval_flag_text,
     extract_assoc_kv, join_before_op,
@@ -258,249 +260,282 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
     base_glob_eligible: bool,
     base_split_eligible: bool,
 ) -> Result<ParamEvalFull, VmError> {
-    if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
-        let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
-        let ev = eval_param_value_full(
-            ctx,
+    let eval = ParamEval {
+        unit,
+        place_unit: unit,
+        param,
+        known: None,
+        in_double_quotes,
+        base_glob_eligible,
+        base_split_eligible,
+    };
+    let ParamTarget::Indirect(inner) = &param.target else {
+        return eval.run(ctx);
+    };
+    let var_ref::Followed {
+        unit: place_unit,
+        param: followed,
+        value,
+    } = var_ref::follow(ctx, unit, param, inner)?;
+    let mut out = ParamEval {
+        place_unit: &place_unit,
+        param: &followed,
+        known: value,
+        ..eval
+    }
+    .run(ctx)?;
+    out.preserve_dquote_arr |= preserves_array_in_dquotes(unit, &followed);
+    Ok(out)
+}
+
+/// One parameter expansion with its target already known.
+struct ParamEval<'a> {
+    unit: &'a HirUnit,
+    /// Owns the subscript of `param`; differs from `unit` if the target came from a reference.
+    place_unit: &'a HirUnit,
+    param: &'a ParamExpand,
+    /// Replaces the value of the target.
+    known: Option<ParamVal>,
+    in_double_quotes: bool,
+    base_glob_eligible: bool,
+    base_split_eligible: bool,
+}
+
+impl ParamEval<'_> {
+    fn run<W: OsWorld, B: BuiltinDispatcher<W>>(
+        self,
+        ctx: &mut ExecCtx<'_, W, B>,
+    ) -> Result<ParamEvalFull, VmError> {
+        let Self {
             unit,
-            &base,
+            place_unit,
+            param,
+            known,
             in_double_quotes,
             base_glob_eligible,
             base_split_eligible,
-        )?;
-        let mut out = ev.val.to_scalar(b" ").as_bytes().to_vec();
-        out.extend_from_slice(suffix.as_bytes());
-        return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
-            out,
-        ))));
-    }
-    if let (ParamOp::NamesWithPrefix { .. }, ParamTarget::Named(prefix)) =
-        (&param.op, &param.target)
-    {
-        return Ok(ParamEvalFull::plain(bash_ops::names_with_prefix(
-            ctx, *prefix,
-        )));
-    }
-    if matches!(param.op, ParamOp::Indirect)
-        && param.subscript.is_none()
-        && let ParamTarget::Named(sym) = param.target
-        && let Some(nr_name) = bash_ops::try_eval_bash_nameref_name(ctx, sym)
-    {
-        return Ok(ParamEvalFull::plain(nr_name));
-    }
-    let flags = param.flags();
-    let has_indirect_p = flags.by_name;
-
-    if param.exists_test {
-        let exists = if has_indirect_p {
-            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
-            let name = resolved.val.to_scalar(b" ");
-            if name.is_empty() {
-                false
-            } else if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
-                eval_target_exists(
-                    ctx,
-                    unit,
-                    &ParamTarget::Named(sym),
-                    param.subscript.as_ref(),
-                )?
-            } else {
-                eval_lazy_exists(ctx, name.as_bytes(), None)
-            }
-        } else if let Some(Subscript::Key(kw)) = param.subscript.as_ref()
-            && matches!(
-                param.target,
-                ParamTarget::Named(sym)
-                    if matches!(
-                        ctx.state.scopes.get(sym, ctx.state.policy.scope_mode).and_then(|s| s.value.as_ref()),
-                        Some(osh_state::Value::DenseArray(_))
-                    )
-            )
+        } = self;
+        if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
+            let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
+            let ev = eval_param_value_full(
+                ctx,
+                unit,
+                &base,
+                in_double_quotes,
+                base_glob_eligible,
+                base_split_eligible,
+            )?;
+            let mut out = ev.val.to_scalar(b" ").as_bytes().to_vec();
+            out.extend_from_slice(suffix.as_bytes());
+            return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
+                out,
+            ))));
+        }
+        if let (ParamOp::NamesWithPrefix { .. }, ParamTarget::Named(prefix)) =
+            (&param.op, &param.target)
         {
-            let resolved = resolve_target(ctx, unit, &param.target, in_double_quotes, false)?;
-            match ops::pattern_subscript_exists(ctx, unit, &resolved.val, *kw)? {
-                Some(pat_exists) => pat_exists,
-                None => eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?,
-            }
+            return Ok(ParamEvalFull::plain(bash_ops::names_with_prefix(
+                ctx, *prefix,
+            )));
+        }
+        let flags = param.flags();
+
+        if param.exists_test {
+            let exists = if let Some(Subscript::Key(kw)) = param.subscript.as_ref()
+                && matches!(
+                    param.target,
+                    ParamTarget::Named(sym)
+                        if matches!(
+                            ctx.state.scopes.get(sym, ctx.state.policy.scope_mode).and_then(|s| s.value.as_ref()),
+                            Some(osh_state::Value::DenseArray(_))
+                        )
+                ) {
+                let resolved =
+                    resolve_target(ctx, place_unit, &param.target, in_double_quotes, false)?;
+                match ops::pattern_subscript_exists(ctx, place_unit, &resolved.val, *kw)? {
+                    Some(pat_exists) => pat_exists,
+                    None => eval_target_exists(
+                        ctx,
+                        place_unit,
+                        &param.target,
+                        param.subscript.as_ref(),
+                    )?,
+                }
+            } else {
+                eval_target_exists(ctx, place_unit, &param.target, param.subscript.as_ref())?
+            };
+            return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
+                if exists { "1" } else { "0" },
+            ))));
+        }
+
+        if known.is_none()
+            && !(ctx.state.policy.dialect == DialectId::Bash && matches!(param.op, ParamOp::Length))
+            && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
+        {
+            return Ok(ParamEvalFull::plain(fast_val));
+        }
+
+        let wants_keys_flag = flags.keys;
+        let wants_values_flag = flags.values;
+        let skip_sub_for_op_keys = matches!(param.op, ParamOp::Keys { .. });
+        let is_slice = matches!(param.op, ParamOp::Slice { .. } | ParamOp::SliceText(_));
+        // A slice and the flags see the elements; they are joined afterwards if the quotes demand it.
+        // Bash applies any operator to each element of `${a[*]}` before joining.
+        let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
+        let join_at_subscript = in_double_quotes
+            && !is_slice
+            && param.zsh_flags.is_none()
+            && (is_zsh || matches!(param.op, ParamOp::None));
+
+        // O(1) fast path for direct subscript reads on ScopeStack AssocArray/DenseArray values
+        // (`$_comps[$k]`, `$ZSH_HIGHLIGHT_STYLES[$k]`, `$arr[$i]`) and lazy Zsh special tables
+        // (`$commands[(e)ls]`, `$builtins[cd]`, `$functions[f]`, `$aliases[ll]`, `$options[x]`, ...).
+        let (mut val, target_sym) = if let Some(val) = known {
+            (val, None)
+        } else if !flags.type_name
+            && !skip_sub_for_op_keys
+            && !wants_keys_flag
+            && !wants_values_flag
+            && let (ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
+            && let Some(direct) =
+                match slice_ops::try_resolve_direct_scope_subscript(ctx, place_unit, *sym, sub)? {
+                    Some(v) => Some(v),
+                    None => try_resolve_lazy_subscript(ctx, place_unit, *sym, sub)?,
+                }
+        {
+            (direct, Some(*sym))
         } else {
-            eval_target_exists(ctx, unit, &param.target, param.subscript.as_ref())?
+            let resolved = resolve_target(
+                ctx,
+                place_unit,
+                &param.target,
+                in_double_quotes && !is_slice,
+                flags.type_name,
+            )?;
+            let mut val = resolved.val;
+            let target_sym = resolved.sym;
+            if matches!(val, ParamVal::Unset)
+                && let Some(sym) = target_sym
+                && let Some(sp) = bash_ops::try_resolve_bash_special(ctx, sym)
+            {
+                val = sp;
+            }
+
+            if flags.type_name {
+                val = describe_type(resolved.type_meta);
+            }
+            if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
+                val = apply_subscript(
+                    ctx,
+                    place_unit,
+                    val,
+                    sub,
+                    join_at_subscript,
+                    wants_keys_flag,
+                    wants_values_flag,
+                )?;
+            }
+
+            if !skip_sub_for_op_keys
+                && param.subscript.is_none()
+                && (!matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
+                    || (ctx.state.policy.dialect == DialectId::Bash
+                        && matches!(param.op, ParamOp::Length)))
+                && matches!(param.target, ParamTarget::Named(_))
+                && ctx.state.policy.array_base == ArrayBase::ZeroBased
+                && let ParamVal::Array(elems) = val
+            {
+                val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
+            }
+            (val, target_sym)
         };
-        return Ok(ParamEvalFull::plain(ParamVal::Scalar(SmallBytes::from(
-            if exists { "1" } else { "0" },
-        ))));
-    }
 
-    if !(ctx.state.policy.dialect == DialectId::Bash && matches!(param.op, ParamOp::Length))
-        && let Some(fast_val) = fast::try_eval_zero_clone_named(ctx, param)?
-    {
-        return Ok(ParamEvalFull::plain(fast_val));
-    }
+        // Operators and the other flags see the selected keys and values as a plain list.
+        if flags.keys || flags.values {
+            val = extract_assoc_kv(val, flags.keys, flags.values);
+        }
 
-    let wants_keys_flag = flags.keys;
-    let wants_values_flag = flags.values;
-    let skip_sub_for_op_keys = matches!(param.op, ParamOp::Keys { .. });
-    let is_slice = matches!(param.op, ParamOp::Slice { .. } | ParamOp::SliceText(_));
-    // A slice and the flags see the elements; they are joined afterwards if the quotes demand it.
-    let join_at_subscript = in_double_quotes && !is_slice && param.zsh_flags.is_none();
-    let need_meta = has_indirect_p || flags.type_name;
+        let join_first = in_double_quotes && !keeps_elements_in_dquotes(unit, param);
+        if join_first
+            && is_zsh
+            && matches!(
+                param.op,
+                ParamOp::Trim { .. }
+                    | ParamOp::Replace { .. }
+                    | ParamOp::Filter { count: false, .. }
+            )
+            && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
+        {
+            val = join_before_op(ctx, val, flags)?;
+        }
 
-    // O(1) fast path for direct subscript reads on ScopeStack AssocArray/DenseArray values
-    // (`$_comps[$k]`, `$ZSH_HIGHLIGHT_STYLES[$k]`, `$arr[$i]`) and lazy Zsh special tables
-    // (`$commands[(e)ls]`, `$builtins[cd]`, `$functions[f]`, `$aliases[ll]`, `$options[x]`, ...).
-    let (mut val, target_sym) = if !need_meta
-        && !has_indirect_p
-        && !skip_sub_for_op_keys
-        && !wants_keys_flag
-        && !wants_values_flag
-        && let (ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
-        && let Some(direct) =
-            match slice_ops::try_resolve_direct_scope_subscript(ctx, unit, *sym, sub)? {
-                Some(v) => Some(v),
-                None => try_resolve_lazy_subscript(ctx, unit, *sym, sub)?,
-            } {
-        (direct, Some(*sym))
-    } else {
-        let resolved = resolve_target(
+        let mut default_glob_token = false;
+        val = apply_param_op(
             ctx,
             unit,
-            &param.target,
-            in_double_quotes && !is_slice,
-            need_meta,
+            place_unit,
+            val,
+            param,
+            target_sym,
+            in_double_quotes,
+            &mut default_glob_token,
         )?;
-        let mut val = resolved.val;
-        let mut type_meta = resolved.type_meta;
-        let mut target_sym = resolved.sym;
+
         if matches!(val, ParamVal::Unset)
-            && let Some(sym) = target_sym
-            && let Some(sp) = bash_ops::try_resolve_bash_special(ctx, sym)
+            && ctx.state.policy.nounset
+            && matches!(
+                param.op,
+                ParamOp::None
+                    | ParamOp::Trim { .. }
+                    | ParamOp::Replace { .. }
+                    | ParamOp::Filter { .. }
+                    | ParamOp::Slice { .. }
+                    | ParamOp::SliceText(_)
+                    | ParamOp::Transform(_)
+            )
         {
-            val = sp;
+            let msg = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
+                Some(name) => format!("{name}: parameter not set"),
+                None => "parameter not set".to_owned(),
+            };
+            return Err(VmError::Runtime(msg));
         }
 
-        if flags.type_name && !has_indirect_p {
-            val = describe_type(type_meta.take());
-        }
-        // Zsh rule 3: `[sub]` applies to the parameter before `(P)` looks up the resulting name
-        // (`${(P)A[k]}`, `${${(P)foo[1,6]}[1,3]}`).
-        if !skip_sub_for_op_keys && let Some(ref sub) = param.subscript {
-            val = apply_subscript(
+        let mut mixed_glob_segments = None;
+        let mut force_glob = false;
+        if let Some(flags) = &param.zsh_flags {
+            force_glob = default_glob_token
+                && !in_double_quotes
+                && flags.quote == Some(QuoteFlag::Backslash);
+            let outcome = apply_zsh_flags(
                 ctx,
                 unit,
                 val,
-                sub,
-                join_at_subscript,
-                wants_keys_flag,
-                wants_values_flag,
+                flags,
+                ZshFlagContext {
+                    in_double_quotes,
+                    join_first,
+                    base_glob_eligible: base_glob_eligible || force_glob,
+                    split_on_ifs: base_split_eligible,
+                },
             )?;
-            type_meta = None;
+            val = outcome.val;
+            mixed_glob_segments = outcome.mixed_glob_segments;
         }
 
-        if has_indirect_p {
-            let (ind_val, ind_meta, ind_sym) =
-                resolve_indirect_p(ctx, &val, type_meta.as_ref(), need_meta)?;
-            val = if flags.type_name {
-                describe_type(ind_meta)
-            } else {
-                ind_val
-            };
-            target_sym = ind_sym;
+        if !param.modifiers.is_empty() {
+            val = apply_zsh_modifiers(ctx, unit, val, &param.modifiers)?;
+            mixed_glob_segments = None;
         }
 
-        if !skip_sub_for_op_keys
-            && param.subscript.is_none()
-            && (!matches!(param.op, ParamOp::Length | ParamOp::Keys { .. })
-                || (ctx.state.policy.dialect == DialectId::Bash
-                    && matches!(param.op, ParamOp::Length)))
-            && matches!(param.target, ParamTarget::Named(_))
-            && ctx.state.policy.array_base == ArrayBase::ZeroBased
-            && let ParamVal::Array(elems) = val
-        {
-            val = bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
-        }
-        (val, target_sym)
-    };
-
-    // Operators and the other flags see the selected keys and values as a plain list.
-    if flags.keys || flags.values {
-        val = extract_assoc_kv(val, flags.keys, flags.values);
-    }
-
-    let join_first = in_double_quotes && !keeps_elements_in_dquotes(unit, param);
-    if join_first
-        && matches!(
-            param.op,
-            ParamOp::Trim { .. } | ParamOp::Replace { .. } | ParamOp::Filter { count: false, .. }
-        )
-        && matches!(val, ParamVal::Array(_) | ParamVal::Assoc(_))
-    {
-        val = join_before_op(ctx, val, flags)?;
-    }
-
-    let mut preserve_dquote_arr = false;
-    let mut default_glob_token = false;
-    val = apply_param_op(
-        ctx,
-        unit,
-        val,
-        param,
-        target_sym,
-        in_double_quotes,
-        &mut preserve_dquote_arr,
-        &mut default_glob_token,
-    )?;
-
-    if matches!(val, ParamVal::Unset)
-        && ctx.state.policy.nounset
-        && matches!(
-            param.op,
-            ParamOp::None
-                | ParamOp::Trim { .. }
-                | ParamOp::Replace { .. }
-                | ParamOp::Filter { .. }
-                | ParamOp::Slice { .. }
-                | ParamOp::SliceText(_)
-                | ParamOp::Transform(_)
-        )
-    {
-        let msg = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
-            Some(name) => format!("{name}: parameter not set"),
-            None => "parameter not set".to_owned(),
-        };
-        return Err(VmError::Runtime(msg));
-    }
-
-    let mut mixed_glob_segments = None;
-    let mut force_glob = false;
-    if let Some(flags) = &param.zsh_flags {
-        force_glob =
-            default_glob_token && !in_double_quotes && flags.quote == Some(QuoteFlag::Backslash);
-        let outcome = apply_zsh_flags(
-            ctx,
-            unit,
+        Ok(ParamEvalFull {
             val,
-            flags,
-            ZshFlagContext {
-                in_double_quotes,
-                join_first,
-                base_glob_eligible: base_glob_eligible || force_glob,
-                split_on_ifs: base_split_eligible,
-            },
-        )?;
-        val = outcome.val;
-        mixed_glob_segments = outcome.mixed_glob_segments;
+            mixed_glob_segments,
+            preserve_dquote_arr: false,
+            force_glob,
+        })
     }
-
-    if !param.modifiers.is_empty() {
-        val = apply_zsh_modifiers(ctx, unit, val, &param.modifiers)?;
-        mixed_glob_segments = None;
-    }
-
-    Ok(ParamEvalFull {
-        val,
-        mixed_glob_segments,
-        preserve_dquote_arr,
-        force_glob,
-    })
 }
 
 /// `(t)`: the parameter's type, or nothing if it is unset.
@@ -517,11 +552,11 @@ fn describe_type(meta: Option<ParamTypeMeta>) -> ParamVal {
 fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    place_unit: &HirUnit,
     val: ParamVal,
     param: &ParamExpand,
     target_sym: Option<Symbol>,
     in_double_quotes: bool,
-    preserve_dquote_arr: &mut bool,
     default_glob_token: &mut bool,
 ) -> Result<ParamVal, VmError> {
     let flags = param.flags();
@@ -546,20 +581,6 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))
         }
         ParamOp::Keys { .. } => Ok(bash_ops::eval_param_keys(ctx, val, target_sym)),
-        ParamOp::Indirect => {
-            if ctx.state.policy.dialect == DialectId::Bash {
-                let (res, preserve) = bash_ops::eval_bash_indirect(ctx, &val, in_double_quotes)?;
-                *preserve_dquote_arr = preserve;
-                Ok(res)
-            } else {
-                let name = val.to_scalar(b" ");
-                if let Some(sym) = ctx.state.interner.lookup(name.as_bytes()) {
-                    Ok(resolve_named(ctx, sym)?.val)
-                } else {
-                    Ok(ParamVal::Unset)
-                }
-            }
-        }
         ParamOp::Default { colon_null, word } => {
             if !ops::is_missing(&val, *colon_null) {
                 return Ok(val);
@@ -578,17 +599,19 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Ok(ParamVal::Scalar(expand_word_scalar(ctx, unit, *word)?))
         }
-        ParamOp::AssignDefault { colon_null, word } => ops::apply_assign_default_op(
-            ctx,
-            unit,
-            val,
-            Some(*colon_null),
-            *word,
-            param,
-            target_sym,
-        ),
+        ParamOp::AssignDefault { colon_null, word } => {
+            let place = ops::Place {
+                unit: place_unit,
+                sym: target_sym,
+            };
+            ops::apply_assign_default_op(ctx, unit, place, val, Some(*colon_null), *word, param)
+        }
         ParamOp::AssignAlways { word } => {
-            ops::apply_assign_default_op(ctx, unit, val, None, *word, param, target_sym)
+            let place = ops::Place {
+                unit: place_unit,
+                sym: target_sym,
+            };
+            ops::apply_assign_default_op(ctx, unit, place, val, None, *word, param)
         }
         ParamOp::ErrorIfUnset { colon_null, msg } => {
             if !ops::is_missing(&val, *colon_null) {
@@ -665,84 +688,4 @@ fn bad_subst_error(msg: &SmallBytes) -> VmError {
     } else {
         String::from_utf8_lossy(msg.as_bytes()).into_owned()
     })
-}
-
-fn has_unbraced_subscript(param: &ParamExpand) -> bool {
-    param.subscript.is_some() && param.bare_subscript
-}
-
-fn split_unbraced_ksh_subscripts<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    param: &ParamExpand,
-) -> Result<(ParamExpand, SmallBytes), VmError> {
-    let mut subs = Vec::new();
-    let mut cur = param;
-    while let Some(ref sub) = cur.subscript
-        && cur.bare_subscript
-    {
-        subs.push(sub);
-        match &cur.target {
-            ParamTarget::Nested(inner) if has_unbraced_subscript(inner) => cur = inner,
-            _ => break,
-        }
-    }
-    subs.reverse();
-    let mut base = cur.clone();
-    base.subscript = None;
-    base.bare_subscript = false;
-    let mut out = Vec::new();
-    for sub in subs {
-        out.push(b'[');
-        match sub {
-            Subscript::At => out.push(b'@'),
-            Subscript::Star => out.push(b'*'),
-            Subscript::Index(aid) => match unit.arith(*aid).map(|(e, _)| e) {
-                Some(ArithExpr::Int(n)) => out.extend_from_slice(n.to_string().as_bytes()),
-                Some(ArithExpr::Var(sym)) => {
-                    out.extend_from_slice(ctx.state.interner.try_resolve(*sym).unwrap_or(b""));
-                }
-                Some(ArithExpr::LeadingZeroInt(r)) => out.extend_from_slice(r.as_bytes()),
-                _ => {}
-            },
-            Subscript::IndexOrKey { key, .. }
-            | Subscript::Key(key)
-            | Subscript::Slice {
-                raw_key: Some(key), ..
-            } => out.extend_from_slice(expand_word_scalar(ctx, unit, *key)?.as_bytes()),
-            Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => {}
-        }
-        out.push(b']');
-    }
-    Ok((base, SmallBytes::from(out)))
-}
-
-fn append_ksh_suffix(base: WordFragment, suf: Segment) -> WordFragment {
-    match base {
-        WordFragment::Single(mut segs) => {
-            segs.push(suf);
-            WordFragment::Single(segs)
-        }
-        WordFragment::Splice(mut items) => match items.last_mut() {
-            Some(last) => {
-                last.push(suf);
-                WordFragment::Splice(items)
-            }
-            None => WordFragment::Single(vec![suf]),
-        },
-        WordFragment::Cartesian {
-            items,
-            empty_annihilates,
-        } if items.is_empty() && !empty_annihilates => WordFragment::Single(vec![suf]),
-        WordFragment::Cartesian {
-            mut items,
-            empty_annihilates,
-        } => {
-            items.iter_mut().for_each(|item| item.push(suf.clone()));
-            WordFragment::Cartesian {
-                items,
-                empty_annihilates,
-            }
-        }
-    }
 }

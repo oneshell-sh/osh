@@ -51,6 +51,7 @@ pub mod registry;
 pub mod system;
 mod test_expr;
 mod util;
+mod var_target;
 pub mod vars;
 pub mod zle_comp;
 #[path = "modules/zmodload.rs"]

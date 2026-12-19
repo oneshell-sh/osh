@@ -1,12 +1,11 @@
 //! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId};
+use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, WordId};
 use osh_state::Value;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
 
-use crate::arith::{eval_arith, eval_assoc_key};
 use crate::error::VmError;
 use crate::expand::WordFragment;
 use crate::expand::bash_ops;
@@ -15,10 +14,19 @@ use crate::expand::lazy_params::{resolve_named, resolve_target, try_resolve_lazy
 use crate::expand::param::slice_ops::{
     apply_subscript, expand_assign_array_elems, expand_fallback_word_fragment, join_with_ifs,
 };
-use crate::expand::subscript::expand_assoc_key_word;
 use crate::expand::zsh_flags::ParamVal;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::assign::assign_element;
+
+/// The parameter that `${name:=word}` assigns to.
+#[derive(Copy, Clone)]
+pub(super) struct Place<'a> {
+    /// Owns the subscript.
+    pub(super) unit: &'a HirUnit,
+    /// `None` if the target is not a named parameter.
+    pub(super) sym: Option<Symbol>,
+}
 
 /// Handles `${var=w}`, `${var:=w}`, `${var::=w}`, and `${(A)var=...}` array assignment.
 ///
@@ -26,18 +34,18 @@ use crate::vm::ExecCtx;
 pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
+    place: Place<'_>,
     val: ParamVal,
     colon_null: Option<bool>,
     word: WordId,
     param: &ParamExpand,
-    target_sym: Option<Symbol>,
 ) -> Result<ParamVal, VmError> {
     if colon_null.is_some_and(|null| !is_missing(&val, null)) {
         return Ok(val);
     }
     if param.flags().assign_array {
         let elems = expand_assign_array_elems(ctx, unit, word, param.split_override)?;
-        if let Some(sym) = target_sym {
+        if let Some(sym) = place.sym {
             let policy = ctx.state.policy.clone();
             ctx.state.scopes.set_var(
                 sym,
@@ -49,49 +57,12 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ParamVal::Array(elems));
     }
     let fallback = expand_word_scalar(ctx, unit, word)?;
-    if let Some(sym) = target_sym {
+    if let Some(sym) = place.sym {
         let policy = ctx.state.policy.clone();
         if let Some(sub) = &param.subscript
-            && let Some(mut container) = ctx
-                .state
-                .scopes
-                .try_get(sym, policy.scope_mode)?
-                .and_then(|s| s.value.clone())
+            && assign_element(ctx, place.unit, sym, sub, fallback.clone())?
         {
-            match &mut container {
-                Value::AssocArray(_) => {
-                    let key = match sub {
-                        Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
-                        Subscript::IndexOrKey { key, .. } | Subscript::Key(key) => {
-                            expand_assoc_key_word(ctx, unit, *key)?
-                        }
-                        Subscript::Slice {
-                            raw_key: Some(key), ..
-                        } => expand_assoc_key_word(ctx, unit, *key)?,
-                        _ => SmallBytes::empty(),
-                    };
-                    container.set_assoc(key, fallback.clone());
-                    ctx.state
-                        .scopes
-                        .set_var(sym, container, AssignScope::Default, &policy)?;
-                    return Ok(ParamVal::Scalar(fallback));
-                }
-                Value::DenseArray(_) | Value::SparseArray(_) => {
-                    if let Some(idx) = match sub {
-                        Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
-                            Some(eval_arith(ctx, unit, *a)?.to_int())
-                        }
-                        _ => None,
-                    } {
-                        container.set_indexed(idx, policy.array_base, fallback.clone())?;
-                        ctx.state
-                            .scopes
-                            .set_var(sym, container, AssignScope::Default, &policy)?;
-                        return Ok(ParamVal::Scalar(fallback));
-                    }
-                }
-                _ => {}
-            }
+            return Ok(ParamVal::Scalar(fallback));
         }
         ctx.state.scopes.set_var(
             sym,
@@ -104,7 +75,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 /// Resolves a display name for a parameter target (`name` or positional index) for diagnostics.
-pub(super) fn resolve_param_label(
+pub(in crate::expand) fn resolve_param_label(
     state: &osh_state::ShellState,
     target_sym: Option<Symbol>,
     target: &osh_hir::ParamTarget,
@@ -254,24 +225,26 @@ fn part_has_all_at(part: &osh_hir::WordPart) -> bool {
 }
 
 /// Evaluates whether a pattern subscript (`(r)pat`, `(R)pat`, `(i)pat`, `(I)pat`) matches on `target`.
-pub(super) fn pattern_subscript_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(in crate::expand) fn pattern_subscript_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     val: &ParamVal,
     word_id: WordId,
 ) -> Result<Option<bool>, VmError> {
-    let Some(matched) = crate::expand::subscript::try_apply_pattern_subscript(
+    let matched = crate::expand::subscript::try_apply_pattern_subscript(
         ctx, unit, val, word_id, false, false,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(match matched {
+    )?;
+    Ok(matched.as_ref().map(found_something))
+}
+
+/// Whether a pattern subscript with the result `found` matched.
+pub(in crate::expand) fn found_something(found: &ParamVal) -> bool {
+    match found {
         ParamVal::Unset => false,
         ParamVal::Scalar(s) => !s.is_empty(),
-        ParamVal::Array(v) => !v.is_empty(),
-        ParamVal::Assoc(p) => !p.is_empty(),
-    }))
+        ParamVal::Array(elems) => !elems.is_empty(),
+        ParamVal::Assoc(pairs) => !pairs.is_empty(),
+    }
 }
 
 pub(super) fn try_literal_trim_pattern(

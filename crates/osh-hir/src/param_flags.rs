@@ -29,8 +29,6 @@ pub struct ZshFlags {
     pub values: bool,
     /// `(t)`: describe the parameter's type.
     pub type_name: bool,
-    /// `(P)`: the value names another parameter.
-    pub by_name: bool,
     /// `(X)`: report errors that are otherwise ignored.
     pub strict: bool,
     /// `(*)`: extended globbing for the operator's pattern.
@@ -84,7 +82,6 @@ pub(crate) static NO_FLAGS: ZshFlags = ZshFlags {
     keys: false,
     values: false,
     type_name: false,
-    by_name: false,
     strict: false,
     extended_glob: false,
     substring: false,
@@ -149,7 +146,6 @@ impl ZshFlags {
     #[must_use]
     pub const fn is_pure(&self) -> bool {
         !self.eval
-            && !self.by_name
             && self.prompt.is_none()
             && self.match_index.is_none()
             && self.pad_left.is_none()
