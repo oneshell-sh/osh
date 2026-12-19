@@ -349,7 +349,8 @@ fn visible_row_window(total_rows: usize, selected_row: Option<usize>) -> (usize,
 
 /// Extracts `(word_start_byte, word_slice)` immediately preceding `cursor`,
 /// respecting single/double quotes and backslash-escaped spaces.
-pub(crate) fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {
+#[must_use]
+pub fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {
     let head = &line[..cursor.min(line.len())];
     let mut start = 0usize;
     let mut in_single = false;
@@ -387,7 +388,9 @@ pub(crate) fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8
     (start, &head[start..])
 }
 
-fn is_command_position(line: &[u8], word_start: usize) -> bool {
+/// Returns `true` if the word at `word_start` is the name of a command.
+#[must_use]
+pub fn is_command_position(line: &[u8], word_start: usize) -> bool {
     let prefix = &line[..word_start];
     let trimmed = trim_ascii_end(prefix);
     trimmed.is_empty() || matches!(trimmed.last(), Some(b';' | b'|' | b'&' | b'(' | b'\n'))

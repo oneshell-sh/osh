@@ -10,6 +10,7 @@ pub mod signal;
 pub mod types;
 #[cfg(unix)]
 pub mod unix;
+mod util;
 
 pub use dir_trust::{TrustedDir, TrustedDirEntry};
 pub use locale::{CollateLocale, LocalCivilTime, local_civil_time};
@@ -19,8 +20,9 @@ pub use types::{
     CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
-#[cfg(unix)]
 pub use unix::{UnixWorld, os_environ_count, visit_os_environ};
+#[cfg(unix)]
+pub use util::{absolutize_path, write_all_fd};
 
 #[cfg(test)]
 mod tests_ext;

@@ -6,12 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, is_valid_ident};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::{Message, PrivateFdKind, Value};
 use osh_sys::{ForkOutcome, OsWorld};
 
-use crate::arith::parse::is_valid_ident;
 use crate::error::{ControlFlow, VmError};
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;

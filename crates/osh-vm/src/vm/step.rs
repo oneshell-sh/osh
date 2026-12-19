@@ -150,7 +150,7 @@ impl ShellVm {
                                         "{name_s}: maximum nested function level reached; increase FUNCNEST?\n"
                                     )
                                 };
-                                let _ = crate::redir::write_all_fd(
+                                let _ = osh_sys::write_all_fd(
                                     world,
                                     osh_core::Fd::STDERR,
                                     msg.as_bytes(),
@@ -679,7 +679,7 @@ impl ShellVm {
                 };
                 prefix.extend_from_slice(text.as_bytes());
                 prefix.push(b'\n');
-                let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
+                let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &prefix);
                 state.last_status = ExitStatus::FAILURE;
                 return if in_eval || state.interactive {
                     Ok(())

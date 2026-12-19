@@ -13,11 +13,10 @@ mod zsh_phase3_tests;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId, Span};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, StmtId, WordExpr, WordId};
 use osh_state::ShellState;
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, write_all_fd};
 use smallvec::smallvec;
 
 use crate::error::VmError;
-use crate::redir::write_all_fd;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 
 pub(super) fn span() -> Span {

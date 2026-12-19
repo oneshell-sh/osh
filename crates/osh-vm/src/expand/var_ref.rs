@@ -5,12 +5,11 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId};
+use osh_core::{ArrayBase, DialectId, is_valid_ident};
 use osh_hir::{HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript, VarRef};
 use osh_sys::OsWorld;
 
 use crate::arith::eval_arith;
-use crate::arith::parse::is_valid_ident;
 use crate::error::VmError;
 use crate::expand::bash_ops::try_eval_bash_nameref_name;
 use crate::expand::exists::eval_target_exists;

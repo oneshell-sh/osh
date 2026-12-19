@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, TimeFormat, format_zsh_stmt};
 use osh_state::ShellState;
-use osh_sys::{CpuTimes, OsWorld};
+use osh_sys::{CpuTimes, OsWorld, write_all_fd};
 
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::diag::write_diag_stderr;

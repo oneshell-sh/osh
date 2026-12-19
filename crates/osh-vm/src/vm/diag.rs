@@ -2,10 +2,9 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_state::{CommandSource, HotOptions, ScopeKind, ShellState};
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, write_all_fd};
 
 use crate::error::VmError;
-use crate::redir::write_all_fd;
 use crate::vm::unwind::format_vm_err;
 
 /// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.

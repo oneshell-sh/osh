@@ -20,14 +20,13 @@ use std::sync::Arc;
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{ArithId, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
 use osh_state::{HotOptions, ScopeKind, ShellState, TraceSink};
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, write_all_fd};
 
 use crate::bytecode::{BytecodeChunk, Op, compile_hir_subroot};
 use crate::error::VmError;
 use crate::vm::{CallFrame, ShellVm};
 
 use crate::expand::expand_prompt;
-use crate::redir::write_all_fd;
 use crate::traits::EvalHost;
 use crate::vm::exec::is_zsh_decl_builtin;
 

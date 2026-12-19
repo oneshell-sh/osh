@@ -2,12 +2,12 @@
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, OpenMode, RedirKind, Stmt};
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, write_all_fd};
 
 use crate::arith::pure_builtin_head;
 use crate::error::VmError;
 use crate::expand::expand_word_fields;
-use crate::redir::{apply_redirs, write_all_fd};
+use crate::redir::apply_redirs;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};

@@ -1,8 +1,8 @@
 //! Arithmetic literal parsing, variable/subscript lookup, and target writes.
 
+use osh_core::{DialectId, SmallBytes, Symbol, is_valid_ident};
 use std::borrow::Cow;
 
-use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -30,7 +30,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.dialect != DialectId::Zsh {
         return crate::arith::str_eval::eval_sh_value(ctx, raw);
     }
-    let trimmed = trim_ascii_whitespace(raw);
+    let trimmed = raw.trim_ascii();
     if trimmed.is_empty() {
         return Ok(ArithVal::Int(0));
     }
@@ -59,7 +59,7 @@ pub(crate) fn coerce_scalar_to_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         let mut evaluated_args = Vec::new();
         for arg_raw in split_top_level_commas(arg_slice) {
-            let trimmed_arg = trim_ascii_whitespace(arg_raw);
+            let trimmed_arg = arg_raw.trim_ascii();
             if !trimmed_arg.is_empty() {
                 evaluated_args.push(coerce_scalar_to_arith(ctx, trimmed_arg, depth + 1)?);
             }
@@ -123,7 +123,7 @@ pub(crate) fn parse_zsh_number(raw: &[u8]) -> Option<ArithVal> {
 }
 
 fn parse_zsh_number_opts(raw: &[u8], allow_inf_nan: bool) -> Option<ArithVal> {
-    let text = std::str::from_utf8(trim_ascii_whitespace(raw)).ok()?;
+    let text = std::str::from_utf8(raw.trim_ascii()).ok()?;
     if text.is_empty() {
         return None;
     }
@@ -482,42 +482,12 @@ fn strip_underscores(s: &str) -> Cow<'_, str> {
     }
 }
 
-pub(super) fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&first) = bytes.first() {
-        if first.is_ascii_whitespace() {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = bytes.last() {
-        if last.is_ascii_whitespace() {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-pub(crate) fn is_valid_ident(bytes: &[u8]) -> bool {
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 fn split_math_call(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if !bytes.ends_with(b")") {
         return None;
     }
     let open = bytes.iter().position(|&b| b == b'(')?;
-    let name = trim_ascii_whitespace(&bytes[..open]);
+    let name = &bytes[..open].trim_ascii();
     if !is_valid_ident(name) {
         return None;
     }

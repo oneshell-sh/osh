@@ -1,30 +1,15 @@
 //! Shared byte, I/O, signal, escaping, and PATH helpers for `osh-builtins`.
 
+pub(crate) use osh_core::is_valid_ident;
 use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
 use osh_state::{CommandSource, ShellState};
-use osh_sys::{OsWorld, SysError};
+use osh_sys::OsWorld;
+pub(crate) use osh_sys::write_all_fd;
 
 /// POSIX `EBADF` errno value (Bad file descriptor).
 pub(crate) const ERRNO_EBADF: i32 = 9;
 /// POSIX `EPIPE` errno value (Broken pipe).
 pub(crate) const ERRNO_EPIPE: i32 = 32;
-
-/// Writes every byte in `buf` to `fd`, retrying on `EINTR`.
-pub(crate) fn write_all_fd<W: OsWorld>(
-    world: &mut W,
-    fd: Fd,
-    mut buf: &[u8],
-) -> Result<(), SysError> {
-    while !buf.is_empty() {
-        match world.write_fd(fd, buf) {
-            Ok(0) => return Err(SysError::new(32, "write_fd")),
-            Ok(n) => buf = &buf[n..],
-            Err(err) if err.is_interrupted() => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
 
 fn builtin_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
     if state.policy.dialect == DialectId::Zsh {
@@ -125,20 +110,6 @@ pub(crate) fn is_utf8_locale(state: &ShellState) -> bool {
         }
     }
     true
-}
-
-/// Returns `true` when `bytes` is a valid ASCII shell identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-#[must_use]
-pub(crate) fn is_valid_ident(bytes: &[u8]) -> bool {
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Parses a signed decimal or prefixed (`0x`, `0`, `base#num`) integer from bytes.

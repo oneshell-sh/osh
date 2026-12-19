@@ -1,7 +1,7 @@
+use osh_core::{ArrayBase, SmallBytes, strip_nul_bytes};
 use std::collections::BTreeMap;
 
 use bitflags::bitflags;
-use osh_core::{ArrayBase, SmallBytes};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::scope::StateError;
@@ -506,17 +506,6 @@ fn resolve_dense_write_index(idx: i64, len: usize, base: ArrayBase) -> Option<us
             }
         }
     }
-}
-
-/// Strips embedded NUL bytes from a scalar byte string, returning `input` unchanged if none exist.
-#[must_use]
-pub fn strip_nul_bytes(input: SmallBytes) -> SmallBytes {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&0) {
-        return input;
-    }
-    let filtered: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
-    SmallBytes::from(filtered)
 }
 
 fn parse_shell_int(raw: &[u8]) -> i64 {

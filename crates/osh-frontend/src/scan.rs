@@ -7,28 +7,7 @@ mod case_paren;
 mod heredoc;
 
 pub use case_paren::CaseParenTracker;
-
-/// Returns `true` if `b` can start a portable name (`[A-Za-z_]`).
-#[inline]
-#[must_use]
-pub const fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-/// Returns `true` if `b` can continue a portable name (`[A-Za-z0-9_]`).
-#[inline]
-#[must_use]
-pub const fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Returns `true` if `name` is a portable name.
-#[inline]
-#[must_use]
-pub fn is_valid_ident(name: &[u8]) -> bool {
-    matches!(name, [first, rest @ ..]
-        if is_ident_start(*first) && rest.iter().all(|&b| is_ident_cont(b)))
-}
+pub use osh_core::{is_ident_cont, is_ident_start, is_valid_ident};
 
 /// Returns `true` if `b` ends a word when it is not quoted.
 #[inline]

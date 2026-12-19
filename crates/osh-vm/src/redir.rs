@@ -3,12 +3,12 @@
 mod frame;
 mod multios;
 
+use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError, write_all_fd};
 use std::io;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{Message, Value, VarFlags};
-use osh_sys::{ForkOutcome, OpenFlags, OsWorld, SysError};
 
 pub use self::frame::SavedFdFrame;
 use self::frame::install_opened_fd;
@@ -581,27 +581,6 @@ fn open_pipe_with_payload<W: OsWorld>(
             Err(VmError::Sys(err))
         }
     }
-}
-
-pub(crate) fn write_all_fd<W: OsWorld>(
-    world: &mut W,
-    fd: Fd,
-    mut buf: &[u8],
-) -> Result<(), SysError> {
-    while !buf.is_empty() {
-        match world.write_fd(fd, buf) {
-            Ok(0) => {
-                return Err(SysError::from_io(
-                    io::Error::from(io::ErrorKind::WriteZero),
-                    "write",
-                ));
-            }
-            Ok(n) => buf = &buf[n..],
-            Err(err) if err.is_interrupted() => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 fn strip_leading_tabs(input: &[u8]) -> Vec<u8> {

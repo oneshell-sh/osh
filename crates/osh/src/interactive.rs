@@ -75,7 +75,7 @@ impl<W: OsWorld> ShellSession<W> {
 
             match read_result {
                 ReadLineResult::Line(line) => {
-                    let trimmed = trim_ascii_whitespace(line.as_bytes());
+                    let trimmed = line.as_bytes().trim_ascii();
                     if !trimmed.is_empty() {
                         let preexec_args = [line.clone(), line.clone(), line.clone()];
                         let mut zle_host =
@@ -249,24 +249,6 @@ fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, defaul
             .scopes
             .set_var(row_sym, Value::Integer(24), AssignScope::Global, &policy);
     }
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&first) = bytes.first() {
-        if first.is_ascii_whitespace() {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = bytes.last() {
-        if last.is_ascii_whitespace() {
-            bytes = &bytes[..bytes.len() - 1];
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 #[cfg(test)]

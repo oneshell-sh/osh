@@ -1,8 +1,8 @@
 //! Dynamic Zsh arithmetic string evaluation, diagnostic formatting, and module math-function helpers.
 
+use osh_core::{DialectId, Fd, int_constant_len, is_valid_ident, parse_int_constant};
 use std::sync::Arc;
 
-use osh_core::{DialectId, Fd, int_constant_len, parse_int_constant};
 use osh_hir::ArithText;
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{ShellState, Value};
@@ -11,9 +11,7 @@ use osh_sys::OsWorld;
 use crate::arith::mathfunc::{
     decode_rand48_seed, encode_rand48_seed, format_wrong_arity, step_rand48,
 };
-use crate::arith::parse::{
-    is_valid_ident, parse_zsh_number, read_var_arith, trim_ascii_whitespace,
-};
+use crate::arith::parse::{parse_zsh_number, read_var_arith};
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
 use crate::traits::{BuiltinDispatcher, EvalHost};
@@ -41,7 +39,7 @@ pub(super) fn eval_sh_value<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw: &[u8],
 ) -> Result<ArithVal, VmError> {
-    let text = trim_ascii_whitespace(raw);
+    let text = raw.trim_ascii();
     if text.is_empty() {
         return Ok(ArithVal::Int(0));
     }
@@ -84,7 +82,7 @@ pub(crate) fn stored_int(state: &ShellState, text: &[u8]) -> Option<i64> {
             _ => None,
         }
     } else {
-        signed_int_constant(trim_ascii_whitespace(text))
+        signed_int_constant(text.trim_ascii())
     }
 }
 
@@ -272,7 +270,7 @@ pub(crate) fn eval_rand48<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw_arg: &[u8],
 ) -> Result<ArithVal, VmError> {
-    let trimmed = trim_ascii_whitespace(raw_arg);
+    let trimmed = raw_arg.trim_ascii();
     if trimmed.is_empty() {
         let (next, val) = step_rand48(ctx.state.rand48_seed);
         ctx.state.rand48_seed = next;

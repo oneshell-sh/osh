@@ -4,11 +4,11 @@
 use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{HotOptions, JobEntry, JobState, ShellState};
-use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp};
+use osh_sys::{ForkOutcome, KillTarget, OsWorld, SigDisp, write_all_fd};
 
 use super::{close_all_pipes, finish_child_and_exit, wait_pid_blocking};
 use crate::error::VmError;
-use crate::redir::{is_enosys, write_all_fd};
+use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{child_reset_signals, pipe_above_stdio};

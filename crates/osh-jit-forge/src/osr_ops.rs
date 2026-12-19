@@ -1,6 +1,6 @@
 //! Pure-Rust pattern matching, trim range, and array indexing helpers for `osh-jit-forge`.
 
-use osh_core::SmallBytes;
+pub(crate) use osh_core::strip_nul_bytes;
 use osh_mir::CompiledPattern;
 
 /// Resolves a signed shell array index against `len` under 1-based (Zsh) or 0-based (POSIX/Bash)
@@ -24,17 +24,6 @@ pub(crate) fn resolve_dense_read_index(idx: i64, len: usize, one_based: bool) ->
         let pos = usize::try_from(idx).ok()?;
         (pos < len).then_some(pos)
     }
-}
-
-/// Strips embedded NUL bytes when `NulPolicy::StripSilent` is active.
-#[must_use]
-pub(crate) fn strip_nul_bytes(input: SmallBytes) -> SmallBytes {
-    let bytes = input.as_bytes();
-    if !bytes.contains(&0) {
-        return input;
-    }
-    let filtered: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
-    SmallBytes::from(filtered)
 }
 
 /// Evaluates whether `bytes` matches `pat` (fast-path specialized patterns plus iterative glob).

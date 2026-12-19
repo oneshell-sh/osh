@@ -1,6 +1,7 @@
 //! [`osh_zle::ZleHost`] bridge connecting `osh-zle` to `ShellVm`, `BuiltinRegistry`,
 //! `ZshFrontend`, and [`SessionHost`].
 
+use osh_zle::completion::{extract_word_at_cursor, is_command_position};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -359,55 +360,6 @@ fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes>
         }
     }
     targets
-}
-
-fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {
-    let head = &line[..cursor.min(line.len())];
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < head.len() {
-        let b = head[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            i = (i + 2).min(head.len());
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_double && matches!(b, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')') {
-            start = i + 1;
-        }
-        i += 1;
-    }
-    (start, &head[start..])
-}
-
-fn is_command_position(line: &[u8], word_start: usize) -> bool {
-    let mut prefix = &line[..word_start];
-    while let Some(&last) = prefix.last() {
-        if last.is_ascii_whitespace() {
-            prefix = &prefix[..prefix.len() - 1];
-        } else {
-            break;
-        }
-    }
-    prefix.is_empty() || matches!(prefix.last(), Some(b';' | b'|' | b'&' | b'(' | b'\n'))
 }
 
 /// Returns `false` when `line` ends with an incomplete multiline shell construct

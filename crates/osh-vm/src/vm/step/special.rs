@@ -1,18 +1,18 @@
 //! Special simple-command handling (`exec` permanent redirs/`-a`/`-c`/`-l`, Zsh `NULLCMD`/`READNULLCMD`, and `XTRACE`).
 
+use osh_sys::{OsWorld, write_all_fd};
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::{ScopeFrame, ScopeKind, ShellState};
-use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
 use crate::bytecode::{BytecodeChunk, compile_hir_subroot};
 use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
-use crate::redir::{SavedFdFrame, apply_redirs, write_all_fd};
+use crate::redir::{SavedFdFrame, apply_redirs};
 use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;

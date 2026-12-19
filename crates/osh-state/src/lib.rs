@@ -73,6 +73,7 @@ mod tests_zsh;
 pub use diag::Message;
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
+pub use osh_core::strip_nul_bytes;
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
     FuncExitTrap, MAX_NAMEREF_HOPS, ScopeCell, ScopeFrame, ScopeKind, ScopeStack, StateError,
@@ -87,7 +88,7 @@ pub use tables::{
     JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
     ZshHookKind, ZshHookTable,
 };
-pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index, strip_nul_bytes};
+pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
 pub use var_attrs::{CaseMap, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zpty::ZptyEntry;

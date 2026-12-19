@@ -415,6 +415,17 @@ where
     }
 }
 
+/// Strips embedded NUL bytes from a scalar byte string, returning `input` unchanged if none exist.
+#[must_use]
+pub fn strip_nul_bytes(input: SmallBytes) -> SmallBytes {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0) {
+        return input;
+    }
+    let filtered: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+    SmallBytes::from(filtered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

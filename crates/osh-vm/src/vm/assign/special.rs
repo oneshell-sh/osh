@@ -5,11 +5,10 @@ use std::sync::Arc;
 use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, WordId, WordPart};
 use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript};
-use osh_sys::OsWorld;
+use osh_sys::{OsWorld, write_all_fd};
 use rustc_hash::FxHashMap;
 
 use crate::error::VmError;
-use crate::redir::write_all_fd;
 use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::ExecCtx;

@@ -10,7 +10,7 @@ mod nul_free;
 pub mod policy;
 mod var_name;
 
-pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes};
+pub use bytes::{SMALL_BYTES_INLINE_CAP, SmallBytes, strip_nul_bytes};
 pub use ids::{
     ExitStatus, Fd, Interner, InvalidFdError, JobId, Pgid, Pid, Signal, SourceId, Span, Symbol,
 };
@@ -20,7 +20,7 @@ pub use policy::{
     AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, NulPolicy, ScopeLookupMode,
     SemanticsPolicy, SyntaxOptions,
 };
-pub use var_name::split_subscript;
+pub use var_name::{is_ident_cont, is_ident_start, is_valid_ident, split_subscript};
 
 #[cfg(test)]
 mod tests {

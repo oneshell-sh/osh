@@ -98,7 +98,7 @@ impl ShellVm {
                     )
                 {
                     let msg = format_vm_err(state, err);
-                    let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
+                    let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                     pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
                     set_last_err_aborted(true);
                 }
@@ -308,7 +308,7 @@ impl ShellVm {
                         )
                     {
                         let msg = format_vm_err(state, err);
-                        let _ = crate::redir::write_all_fd(world, osh_core::Fd::STDERR, &msg);
+                        let _ = osh_sys::write_all_fd(world, osh_core::Fd::STDERR, &msg);
                         pending_err = Some(VmError::Aborted(ExitStatus::FAILURE));
                         set_last_err_aborted(true);
                     }

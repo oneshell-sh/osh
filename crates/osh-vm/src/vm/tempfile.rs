@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use osh_core::{NulFreeBytes, SmallBytes};
 use osh_state::{PrivateFdHandle, PrivateFdKind, ShellState};
-use osh_sys::{OpenFlags, OsWorld};
+use osh_sys::{OpenFlags, OsWorld, write_all_fd};
 
 use crate::error::VmError;
-use crate::redir::write_all_fd;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::fd_ops::{ForkChildPolicy, promote_private_fd};

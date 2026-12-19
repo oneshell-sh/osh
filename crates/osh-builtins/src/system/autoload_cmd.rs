@@ -1,10 +1,10 @@
 //! Zsh `autoload` (with explicit paths, `-r`/`-R`/`-d`/`-X`/`+X`) and `functions -M` math functions.
 
+use osh_sys::{OpenFlags, OsWorld, absolutize_path};
 use std::io;
 
 use osh_core::{AliasMode, DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, MathFuncSpec, ScopeKind, ShellState};
-use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
 
@@ -480,42 +480,6 @@ fn find_fpath_file_with_path<W: OsWorld>(
         }
     }
     None
-}
-
-fn absolutize_path<W: OsWorld>(world: &W, raw: &[u8]) -> SmallBytes {
-    let full = if raw.starts_with(b"/") {
-        raw.to_vec()
-    } else {
-        let mut cwd = world
-            .getcwd()
-            .map(|c| c.as_bytes().to_vec())
-            .unwrap_or_else(|_| b"/".to_vec());
-        if !cwd.ends_with(b"/") {
-            cwd.push(b'/');
-        }
-        cwd.extend_from_slice(raw);
-        cwd
-    };
-    let mut comps: Vec<&[u8]> = Vec::new();
-    for seg in full.split(|&b| b == b'/') {
-        match seg {
-            b"" | b"." => {}
-            b".." => {
-                comps.pop();
-            }
-            other => comps.push(other),
-        }
-    }
-    let mut out = Vec::new();
-    if comps.is_empty() {
-        out.push(b'/');
-    } else {
-        for c in comps {
-            out.push(b'/');
-            out.extend_from_slice(c);
-        }
-    }
-    SmallBytes::from(out)
 }
 
 #[cfg(test)]

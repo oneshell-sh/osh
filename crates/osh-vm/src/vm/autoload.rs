@@ -1,10 +1,10 @@
 //! Lazy `$fpath` search and `autoload -Uz` function materialization.
 
+use osh_sys::{FileMeta, OpenFlags, OsWorld, absolutize_path};
 use std::sync::Arc;
 
 use osh_core::{AliasMode, ExitStatus, NulFreeBytes, SmallBytes, Symbol};
 use osh_state::{AutoloadSpec, FunctionEntry};
-use osh_sys::{FileMeta, OpenFlags, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
 use crate::traits::BuiltinDispatcher;
@@ -354,42 +354,6 @@ fn read_single_autoload_file<W: OsWorld>(
         meta,
         content,
     )))
-}
-
-fn absolutize_path<W: OsWorld>(world: &W, raw: &[u8]) -> SmallBytes {
-    let full = if raw.starts_with(b"/") {
-        raw.to_vec()
-    } else {
-        let mut cwd = world
-            .getcwd()
-            .map(|c| c.as_bytes().to_vec())
-            .unwrap_or_else(|_| b"/".to_vec());
-        if !cwd.ends_with(b"/") {
-            cwd.push(b'/');
-        }
-        cwd.extend_from_slice(raw);
-        cwd
-    };
-    let mut comps: Vec<&[u8]> = Vec::new();
-    for seg in full.split(|&b| b == b'/') {
-        match seg {
-            b"" | b"." => {}
-            b".." => {
-                comps.pop();
-            }
-            other => comps.push(other),
-        }
-    }
-    let mut out = Vec::new();
-    if comps.is_empty() {
-        out.push(b'/');
-    } else {
-        for c in comps {
-            out.push(b'/');
-            out.extend_from_slice(c);
-        }
-    }
-    SmallBytes::from(out)
 }
 
 fn looks_like_sole_fn_def(cmd_name: &[u8], body: &[u8]) -> bool {
