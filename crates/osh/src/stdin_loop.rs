@@ -1,8 +1,8 @@
 //! Line-buffered stdin reader, non-ZLE interactive loop, `PRINT_EXIT_VALUE`, and `RM_STAR_SILENT`.
 
 use osh_core::{ExitStatus, Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
-use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{HereDocBody, HirUnit, RedirKind, Stmt, StmtId};
+use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
+use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_zle::ZleHost;
@@ -108,7 +108,7 @@ impl<W: OsWorld> ShellSession<W> {
                 osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             }
 
-            if self.should_exit() {
+            if self.should_exit() || (self.host.stdin_rejected && !self.state.interactive) {
                 break;
             }
             if !self.state.interactive && status != ExitStatus::SUCCESS && self.state.policy.errexit
@@ -441,81 +441,10 @@ fn is_stdin_unit_complete(buf: &[u8], state: &ShellState, host: &mut SessionHost
             .frontend
             .parse_next_unit(&mut cursor, &view, &mut interner)
         {
-            Ok(Some(unit)) => {
-                if has_unclosed_heredoc(&unit, buf) {
-                    return false;
-                }
-            }
+            Ok(Some(_)) if cursor.take_open_heredoc().is_some() => return false,
+            Ok(Some(_)) => {}
             Ok(None) => return true,
-            Err(diag) => return !is_incomplete_stdin_diag(buf, &diag),
+            Err(diag) => return !diag.needs_more_input(),
         }
     }
-}
-
-fn is_incomplete_stdin_diag(buf: &[u8], diag: &Diagnostic) -> bool {
-    let msg = diag.message.as_str();
-    if msg.starts_with("unterminated ") || msg == "parse error near `$('" {
-        return true;
-    }
-    let at_eof = (diag.span.start as usize) >= buf.len();
-    at_eof
-        && (msg.starts_with("expected keyword '")
-            || msg.starts_with("expected '")
-            || msg == "expected command"
-            || msg.contains("unexpected end"))
-}
-
-fn has_unclosed_heredoc(unit: &HirUnit, buf: &[u8]) -> bool {
-    for (redir, rspan) in &unit.redirs {
-        let RedirKind::HereDoc {
-            strip_tabs,
-            delimiter,
-            body,
-        } = &redir.kind
-        else {
-            continue;
-        };
-        let quoted = matches!(body, HereDocBody::Literal(_));
-        let start = (rspan.end as usize).min(buf.len());
-        let Some(nl_rel) = buf[start..].iter().position(|&b| b == b'\n') else {
-            return true;
-        };
-        let rest = &buf[start + nl_rel + 1..];
-        let mut found = false;
-        let mut continued = false;
-        let mut pos = 0usize;
-        while pos < rest.len() {
-            let nl = rest[pos..].iter().position(|&b| b == b'\n');
-            let (line, had_nl, next_pos) = match nl {
-                Some(rel) => (&rest[pos..pos + rel], true, pos + rel + 1),
-                None => (&rest[pos..], false, rest.len()),
-            };
-            pos = next_pos;
-            let effective = if !continued {
-                let stripped = if *strip_tabs {
-                    let i = line.iter().take_while(|&&b| b == b'\t').count();
-                    &line[i..]
-                } else {
-                    line
-                };
-                if stripped == delimiter.as_bytes() {
-                    found = true;
-                    break;
-                }
-                stripped
-            } else {
-                line
-            };
-            if !quoted && had_nl {
-                let bs = effective.iter().rev().take_while(|&&b| b == b'\\').count();
-                continued = bs % 2 == 1;
-            } else {
-                continued = false;
-            }
-        }
-        if !found {
-            return true;
-        }
-    }
-    false
 }

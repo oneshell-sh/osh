@@ -21,7 +21,7 @@ use crate::bc_cache::{
 };
 use crate::dialect_dispatch::AnyFrontend;
 use crate::histfile::HistFileTracker;
-use crate::parse_diag::{format_parse_diag, format_sh_syntax_error};
+use crate::parse_diag::{format_open_heredoc_warning, format_parse_diag, format_sh_syntax_error};
 use crate::stdin_loop::confirm_rm_star_if_needed;
 
 /// Parse origin controlling Zsh diagnostic prefixing (`-c`, stdin, or `eval`).
@@ -48,6 +48,8 @@ pub(crate) struct SessionHost {
     pub(crate) hist_tracker: HistFileTracker,
     pub(crate) interactive_hist_enabled: bool,
     pub(crate) eval_depth: u32,
+    /// A syntax error ended a script that Bash reads from its standard input.
+    pub(crate) stdin_rejected: bool,
 }
 
 impl SessionHost {
@@ -330,6 +332,12 @@ impl SessionHost {
                     )
                 };
 
+            if let Some(open) = cursor.take_open_heredoc()
+                && state.policy.dialect != DialectId::Zsh
+            {
+                let msg = format_open_heredoc_warning(state, source, &open);
+                write_stderr_all(world, &msg);
+            }
             let unit = match parsed {
                 Ok(Some(mut u)) => {
                     if u.source_line_base > 0 {
@@ -346,6 +354,7 @@ impl SessionHost {
                         state.last_status = last_status;
                         continue;
                     }
+                    self.stdin_rejected |= origin == ParseOrigin::Stdin;
                     vm.tail_exit_eligible = allow_tail;
                     return Ok(ExitStatus::MISUSE);
                 }

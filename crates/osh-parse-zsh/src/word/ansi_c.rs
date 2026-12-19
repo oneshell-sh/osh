@@ -88,7 +88,11 @@ pub(super) fn parse_ansi_c_quoted(
             continue;
         }
         let Some(&esc) = raw.get(i) else {
-            return Err(Diagnostic::new(span, "unterminated ANSI-C escape"));
+            return Err(Diagnostic::unclosed(
+                span,
+                b'\'',
+                "unterminated ANSI-C escape",
+            ));
         };
         i += 1;
         match esc {
@@ -179,7 +183,11 @@ pub(super) fn parse_ansi_c_quoted(
             }
         }
     }
-    Err(Diagnostic::new(span, "unterminated ANSI-C quoted string"))
+    Err(Diagnostic::unclosed(
+        span,
+        b'\'',
+        "unterminated ANSI-C quoted string",
+    ))
 }
 
 fn decode_meta_escaped_byte(raw: &[u8], i: &mut usize) -> Result<u8, Diagnostic> {

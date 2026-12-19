@@ -59,7 +59,7 @@ pub use param_flags::{
 };
 pub use print::format_hir;
 pub use runtime_parse::{RuntimeParser, VarRef};
-pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, literal_text};
+pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, is_zsh_decl_builtin, literal_text};
 pub use stmt::{
     ArithText, ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind,
     CaseArm, CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit,

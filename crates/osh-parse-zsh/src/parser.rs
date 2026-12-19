@@ -521,11 +521,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
                         } else {
                             decl_builtin_base_scope(raw.as_bytes())
                         };
-                        decl_is_local = !resword_disabled
-                            && matches!(
-                                raw.as_bytes(),
-                                b"local" | b"private" | b"typeset" | b"declare"
-                            );
+                        decl_is_local = decl_scope == Some(AssignScope::Local);
                         decl_is_readonly = !resword_disabled && raw.as_bytes() == b"readonly";
                         if !resword_disabled && matches!(raw.as_bytes(), b"readonly" | b"export") {
                             decl_needs_predeclare = true;

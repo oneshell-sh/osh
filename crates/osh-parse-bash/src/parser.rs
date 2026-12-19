@@ -120,7 +120,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         while let Some(pending) = self.heredocs.pop_front() {
             let raw = self
                 .lexer
-                .read_heredoc_body(pending.delimiter.as_bytes(), pending.strip_tabs)?;
+                .read_heredoc_body(pending.delimiter.as_bytes(), pending.strip_tabs);
             let span = self.lexer.current_span();
             let body = if pending.quoted {
                 HereDocBody::Literal(raw)
@@ -229,18 +229,25 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         Ok(Some(lhs))
     }
 
+    /// Parses the commands of a compound command, of which there must be at least one.
     pub(crate) fn parse_compound_list(
         &mut self,
         stop: impl Fn(&Token) -> bool,
     ) -> Result<StmtId, Diagnostic> {
-        loop {
-            self.skip_newlines()?;
-            if self.peek(true)?.kind == TokenKind::Semi {
-                let _ = self.next_tok(true)?;
-                continue;
-            }
-            break;
+        self.skip_newlines()?;
+        let next = self.peek(true)?;
+        if stop(next) || next.kind == TokenKind::Eof {
+            return Err(Diagnostic::new(next.span, "expected command"));
         }
+        self.parse_optional_list(stop)
+    }
+
+    /// Parses the commands of a `case` clause or a substitution, of which there may be none.
+    pub(crate) fn parse_optional_list(
+        &mut self,
+        stop: impl Fn(&Token) -> bool,
+    ) -> Result<StmtId, Diagnostic> {
+        self.skip_newlines()?;
         if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
             let span = self.lexer.current_span();
             return Ok(self.unit.alloc_stmt(Stmt::Empty, span));
@@ -367,7 +374,18 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             }
             break;
         }
-        let first = self.parse_command()?;
+        // `!` and `time` may stand alone.
+        let ends_here = (timed || negated)
+            && matches!(
+                self.peek(true)?.kind,
+                TokenKind::Newline | TokenKind::Semi | TokenKind::Amp | TokenKind::Eof
+            );
+        let first = if ends_here {
+            self.unit
+                .alloc_stmt(Stmt::Simple(SimpleCmd::default()), start_span)
+        } else {
+            self.parse_command()?
+        };
         let mut stages: SmallVec<[StmtId; 4]> = SmallVec::new();
         let mut pipe_stderr: SmallVec<[bool; 4]> = SmallVec::new();
         stages.push(first);
@@ -412,6 +430,12 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 b"function" if is_bash => return self.parse_function_kw(),
                 b"coproc" if is_bash => return self.parse_coproc(),
                 b"[[" if is_bash => return self.parse_cond_cmd(),
+                b"then" | b"elif" | b"else" | b"fi" | b"do" | b"done" | b"esac" | b"in" | b"}" => {
+                    return Err(Diagnostic::new(
+                        tok.span,
+                        "reserved word where a command starts",
+                    ));
+                }
                 _ => {}
             }
         }
@@ -671,5 +695,5 @@ pub(crate) fn parse_nested_stmt(
     };
     let mut cursor = SourceCursor::new(source_id, source);
     let mut parser = BashParser::new(&mut cursor, *view, interner, unit, dialect);
-    parser.parse_compound_list(|t| t.kind == TokenKind::Eof)
+    parser.parse_optional_list(|t| t.kind == TokenKind::Eof)
 }

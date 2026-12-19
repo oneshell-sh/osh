@@ -148,13 +148,18 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         }
     }
 
-    /// Reads one physical line directly from the underlying source buffer for here-doc bodies.
     /// Reads one physical line for a pending here-document body along with whether it ended in `\n`.
     pub fn read_heredoc_line_with_nl(&mut self) -> Option<(&'src [u8], bool)> {
         let before = self.cursor.pos();
         let line = self.cursor.read_line()?;
         let had_nl = self.cursor.pos() > before + line.len();
         Some((line, had_nl))
+    }
+
+    /// Records that the text ended before the here-document did.
+    pub fn set_open_heredoc(&mut self, delimiter: SmallBytes) {
+        let end = self.cursor.pos();
+        self.cursor.set_open_heredoc(end, delimiter);
     }
 
     /// Returns the current byte span anchor (the alias origin when inside an expansion).

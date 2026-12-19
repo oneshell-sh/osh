@@ -142,7 +142,7 @@ fn parse_word_expr_mode(
             _ => (ProcSubstDir::TempFile, "unterminated `=(...)'"),
         };
         let end = find_matching_paren_shell(raw, 1)
-            .ok_or_else(|| Diagnostic::new(span, unterminated_msg))?;
+            .ok_or_else(|| Diagnostic::unclosed(span, b')', unterminated_msg))?;
         let body = parse_nested_stmt(
             &raw[2..end],
             ctx.source_id,
@@ -179,7 +179,7 @@ fn parse_word_expr_mode(
                     (ProcSubstDir::WriteTo, "unterminated `>(...)'")
                 };
                 let end = find_matching_paren_shell(raw, pos + 1)
-                    .ok_or_else(|| Diagnostic::new(span, unterminated_msg))?;
+                    .ok_or_else(|| Diagnostic::unclosed(span, b')', unterminated_msg))?;
                 let body = parse_nested_stmt(
                     &raw[pos + 2..end],
                     ctx.source_id,
@@ -500,7 +500,11 @@ fn parse_single_quoted(
         out.push(raw[i]);
         i += 1;
     }
-    Err(Diagnostic::new(span, "unterminated single-quoted string"))
+    Err(Diagnostic::unclosed(
+        span,
+        b'\'',
+        "unterminated single-quoted string",
+    ))
 }
 
 fn parse_double_quoted(
@@ -552,7 +556,11 @@ fn parse_double_quoted(
             }
         }
     }
-    Err(Diagnostic::new(span, "unterminated double-quoted string"))
+    Err(Diagnostic::unclosed(
+        span,
+        b'"',
+        "unterminated double-quoted string",
+    ))
 }
 
 pub(crate) fn parse_dollar_part(
@@ -569,13 +577,13 @@ pub(crate) fn parse_dollar_part(
         }
         Some(b'{') => {
             let end = find_matching_param_brace(raw, pos + 1, in_double)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '${...}'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b'}', "unterminated '${...}'"))?;
             let param = parse_braced_param_with_quote(&raw[pos + 2..end], in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), end + 1))
         }
         Some(b'[') => {
             let end = find_bracket_arith_end(raw, pos + 2).ok_or_else(|| {
-                Diagnostic::new(span, "unterminated '$[...]' arithmetic expansion")
+                Diagnostic::unclosed(span, b']', "unterminated '$[...]' arithmetic expansion")
             })?;
             let arith_id = parse_arith_expr_deferred(&raw[pos + 2..end], span, ctx);
             Ok((WordPart::Arith(arith_id), end + 1))
@@ -586,7 +594,7 @@ pub(crate) fn parse_dollar_part(
                 return Ok((WordPart::Arith(arith_id), end + 2));
             }
             let end = find_matching_paren_shell(raw, pos + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b')', "unterminated '$(...)'"))?;
             let body = parse_nested_stmt(
                 &raw[pos + 2..end],
                 ctx.source_id,
@@ -604,7 +612,7 @@ pub(crate) fn parse_dollar_part(
         }
         Some(b'(') => {
             let end = find_matching_paren_shell(raw, pos + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b')', "unterminated '$(...)'"))?;
             let body = parse_nested_stmt(
                 &raw[pos + 2..end],
                 ctx.source_id,
@@ -711,8 +719,9 @@ pub(crate) fn parse_backtick_part(
             i += 1;
         }
     }
-    Err(Diagnostic::new(
+    Err(Diagnostic::unclosed(
         span,
+        b'`',
         "unterminated backtick command substitution",
     ))
 }

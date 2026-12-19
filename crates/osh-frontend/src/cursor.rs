@@ -1,6 +1,14 @@
 use std::ops::Range;
 
-use osh_core::{SourceId, Span};
+use osh_core::{SmallBytes, SourceId, Span};
+
+/// A here-document whose end was not found in the text.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct OpenHereDoc {
+    /// Where the body begins.
+    pub start: usize,
+    pub delimiter: SmallBytes,
+}
 
 /// Zero-copy byte cursor over a shell source buffer with half-open span tracking.
 #[derive(Clone, Debug)]
@@ -10,6 +18,7 @@ pub struct SourceCursor<'a> {
     pos: usize,
     scanned_line_pos: usize,
     scanned_line_num: u32,
+    open_heredoc: Option<OpenHereDoc>,
 }
 
 impl<'a> SourceCursor<'a> {
@@ -23,7 +32,18 @@ impl<'a> SourceCursor<'a> {
             pos: 0,
             scanned_line_pos: 0,
             scanned_line_num: 1,
+            open_heredoc: None,
         }
+    }
+
+    /// Records that the here-document ended by `delimiter` goes on past the end of the buffer.
+    pub fn set_open_heredoc(&mut self, start: usize, delimiter: SmallBytes) {
+        self.open_heredoc = Some(OpenHereDoc { start, delimiter });
+    }
+
+    /// Returns the here-document that the buffer does not end, and forgets it.
+    pub fn take_open_heredoc(&mut self) -> Option<OpenHereDoc> {
+        self.open_heredoc.take()
     }
 
     /// Returns the 1-based line number at `target_pos` in amortized O(1) time for

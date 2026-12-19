@@ -18,8 +18,9 @@ impl Lexer<'_, '_, '_> {
                 return Ok(());
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'\'',
             "unterminated single-quoted string",
         ))
     }
@@ -42,8 +43,9 @@ impl Lexer<'_, '_, '_> {
                 return Ok(());
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'\'',
             "unterminated ANSI-C string",
         ))
     }
@@ -79,8 +81,9 @@ impl Lexer<'_, '_, '_> {
                 _ => out.push(self.bump_byte().expect("dq byte")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'"',
             "unterminated double-quoted string",
         ))
     }
@@ -103,8 +106,9 @@ impl Lexer<'_, '_, '_> {
                 return Ok(());
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'`',
             "unterminated backtick substitution",
         ))
     }
@@ -162,8 +166,9 @@ impl Lexer<'_, '_, '_> {
                         _ => out.push(self.bump_byte().expect("param byte")),
                     }
                 }
-                return Err(Diagnostic::new(
+                return Err(Diagnostic::unclosed(
                     self.finish_span(mark),
+                    b'}',
                     "unterminated '${...}' expansion",
                 ));
             }
@@ -217,8 +222,9 @@ impl Lexer<'_, '_, '_> {
                 _ => out.push(self.bump_byte().expect("arith byte")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated '$((...))'",
         ))
     }
@@ -313,8 +319,9 @@ impl Lexer<'_, '_, '_> {
                 }
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated parenthesized substitution",
         ))
     }
@@ -349,8 +356,9 @@ impl Lexer<'_, '_, '_> {
                 _ => out.push(self.bump_byte().expect("extglob byte")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated extglob group",
         ))
     }
@@ -385,8 +393,9 @@ impl Lexer<'_, '_, '_> {
                 _ => out.push(self.bump_byte().expect("bracket byte")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b']',
             "unterminated subscript '['",
         ))
     }

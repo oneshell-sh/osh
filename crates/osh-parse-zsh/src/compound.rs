@@ -535,7 +535,11 @@ impl ZshParser<'_, '_, '_, '_> {
     fn parse_c_for(&mut self, span: Span) -> Result<StmtId, Diagnostic> {
         let hdr = self.next_tok(true)?;
         let TokenKind::ArithCmd(raw) = hdr.kind else {
-            unreachable!("checked ArithCmd");
+            return Err(Diagnostic::unclosed(
+                hdr.span,
+                b')',
+                "unterminated '((' loop header",
+            ));
         };
         let clauses = split_cfor_clauses(raw.as_bytes(), hdr.span)?;
         let mut parsed = [None, None, None];

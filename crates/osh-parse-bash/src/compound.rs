@@ -259,7 +259,7 @@ impl BashParser<'_, '_, '_, '_> {
                     break;
                 }
                 if self.peek(true)?.kind == TokenKind::Eof {
-                    return Err(Diagnostic::new(kw.span, "unterminated 'case' statement"));
+                    return Err(Diagnostic::at_end(kw.span, "unterminated 'case' statement"));
                 }
             } else {
                 if self.lexer.is_keyword_ahead(b"esac") {
@@ -267,7 +267,7 @@ impl BashParser<'_, '_, '_, '_> {
                     break;
                 }
                 if self.lexer.peek_byte().is_none() {
-                    return Err(Diagnostic::new(kw.span, "unterminated 'case' statement"));
+                    return Err(Diagnostic::at_end(kw.span, "unterminated 'case' statement"));
                 }
                 if self.lexer.starts_case_arm_open_paren() {
                     let _ = self.lexer.bump_byte();
@@ -308,7 +308,7 @@ impl BashParser<'_, '_, '_, '_> {
                 }
             }
 
-            let body = self.parse_compound_list(|t| {
+            let body = self.parse_optional_list(|t| {
                 matches!(
                     t.kind,
                     TokenKind::DoubleSemi | TokenKind::SemiAmp | TokenKind::DoubleSemiAmp
@@ -450,7 +450,6 @@ impl BashParser<'_, '_, '_, '_> {
         let mut name = None;
         if let TokenKind::Word(first) = self.peek(false)?.kind.clone()
             && !self.peek(false)?.quoted
-            && is_valid_ident(first.as_bytes())
             && !is_compound_start_word(first.as_bytes())
         {
             let first_tok = self.next_tok(false)?;

@@ -22,10 +22,10 @@ pub mod context;
 pub mod cursor;
 
 pub use context::{
-    AliasLookup, Diagnostic, DialectFrontend, EmptyAliases, HereDocQueue, PendingHereDoc,
-    SyntaxView,
+    AliasLookup, Diagnostic, DiagnosticKind, DialectFrontend, EmptyAliases, HereDocQueue,
+    PendingHereDoc, SyntaxView,
 };
-pub use cursor::SourceCursor;
+pub use cursor::{OpenHereDoc, SourceCursor};
 
 #[cfg(test)]
 mod tests {

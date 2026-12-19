@@ -692,8 +692,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => out.push(self.bump_byte().expect("byte")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated '(( ... ))'",
         ))
     }

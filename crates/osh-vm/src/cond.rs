@@ -18,6 +18,7 @@ use osh_sys::OsWorld;
 use crate::arith::{coerce_scalar_to_arith, pure_builtin_head};
 use crate::cond_regex::{eval_regex_match, try_match_glob_backrefs};
 use crate::error::VmError;
+use crate::expand::param::backref::has_backref_or_match_flag;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -432,7 +433,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(CondOutcome::BadPattern);
             }
             if ctx.state.syntax.extended_glob
-                && pb.windows(4).any(|w| w == b"(#b)")
+                && has_backref_or_match_flag(pb).0
                 && let Some(matched) = try_match_glob_backrefs(ctx, lhs.as_bytes(), pb)?
             {
                 return Ok(to_outcome(if op == b"!=" { !matched } else { matched }));

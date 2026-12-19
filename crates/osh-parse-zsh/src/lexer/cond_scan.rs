@@ -514,8 +514,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 }
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated parenthesized substitution",
         ))
     }
@@ -546,8 +547,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 return Ok(());
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'\'',
             "unterminated single-quoted string",
         ))
     }
@@ -589,8 +591,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => out.push(self.bump_raw().expect("checked")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b'"',
             "unterminated double-quoted string",
         ))
     }

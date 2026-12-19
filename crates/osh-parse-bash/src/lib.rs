@@ -51,6 +51,7 @@ impl DialectFrontend for BashFrontend {
             let mut parser = BashParser::new(cursor, *view, interner, &mut unit, dialect);
             parser.parse_top_unit()
         };
+        let root = root.map_err(|diag| diag.located_in(cursor.bytes()));
         let root = root.inspect_err(|diag| {
             if diag.discards_line {
                 cursor.set_pos(diag.span.start as usize);

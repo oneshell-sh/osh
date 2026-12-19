@@ -19,20 +19,6 @@ pub(crate) fn append_shell_quoted(out: &mut Vec<u8>, raw: &[u8]) {
     out.push(b'\'');
 }
 
-pub(crate) fn is_zsh_decl_builtin(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"export"
-            | b"typeset"
-            | b"local"
-            | b"declare"
-            | b"readonly"
-            | b"integer"
-            | b"float"
-            | b"private"
-    )
-}
-
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
 pub(crate) fn current_caller_label(state: &ShellState) -> SmallBytes {
     if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {

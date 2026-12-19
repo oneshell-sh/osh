@@ -163,7 +163,7 @@ impl CondParser<'_, '_, '_, '_> {
                 }
                 Ok(ctx.unit.alloc_cond(CondExpr::WordNonEmpty(lhs), tok.span))
             }
-            TokenKind::Eof => Err(Diagnostic::new(
+            TokenKind::Eof => Err(Diagnostic::at_end(
                 self.start_span,
                 "unterminated '[[' conditional expression",
             )),

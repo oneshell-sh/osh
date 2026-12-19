@@ -65,8 +65,9 @@ impl DialectFrontend for ZshFrontend {
         let mut unit = HirUnit::new(DialectId::Zsh);
         let root = {
             let mut parser = ZshParser::new(cursor, *view, interner, &mut unit);
-            parser.parse_top_unit()?
+            parser.parse_top_unit()
         };
+        let root = root.map_err(|diag| diag.located_in(cursor.bytes()))?;
         let Some(root_id) = root else {
             return Ok(None);
         };

@@ -9,6 +9,7 @@ use osh_hir::{
 use osh_mir::CompiledPattern;
 use osh_state::Value;
 
+use crate::expand::param::backref::has_backref_or_match_flag;
 use crate::osr::analyze_helpers::{
     extract_constant_pattern, has_no_param_mods, is_flow_count_one, unwrap_single_part,
 };
@@ -274,8 +275,7 @@ impl FuncAnalyzer<'_> {
             _ => return None,
         };
         if self.state.syntax.extended_glob
-            && (raw.as_bytes().windows(4).any(|w| w == b"(#b)")
-                || raw.as_bytes().windows(4).any(|w| w == b"(#m)"))
+            && has_backref_or_match_flag(raw.as_bytes()) != (false, false)
         {
             return None;
         }

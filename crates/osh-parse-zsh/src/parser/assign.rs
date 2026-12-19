@@ -613,6 +613,7 @@ impl ZshParser<'_, '_, '_, '_> {
         while let Some(pending) = self.heredocs.pop_front() {
             let mut body_buf = Vec::new();
             let mut continued = false;
+            let mut closed = false;
             while let Some((line, had_nl)) = self.lexer.read_heredoc_line_with_nl() {
                 let effective = if !continued {
                     let stripped = if pending.strip_tabs {
@@ -622,6 +623,7 @@ impl ZshParser<'_, '_, '_, '_> {
                         line
                     };
                     if stripped == pending.delimiter.as_bytes() {
+                        closed = true;
                         break;
                     }
                     stripped
@@ -641,6 +643,9 @@ impl ZshParser<'_, '_, '_, '_> {
                     body_buf.push(b'\n');
                 }
                 continued = false;
+            }
+            if !closed {
+                self.lexer.set_open_heredoc(pending.delimiter.clone());
             }
             let span = self
                 .unit

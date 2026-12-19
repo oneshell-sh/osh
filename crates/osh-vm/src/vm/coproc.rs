@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
-use osh_state::{PrivateFdKind, Value};
+use osh_state::{Message, PrivateFdKind, Value};
 use osh_sys::{ForkOutcome, OsWorld};
 
+use crate::arith::parse::is_valid_ident;
 use crate::error::{ControlFlow, VmError};
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
+use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::pipe_above_stdio;
 use crate::vm::fd_ops::{ForkChildPolicy, close_private_handle, lift_to_protected_slot};
 use crate::vm::pipeline::exec_async;
@@ -34,6 +36,15 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(ctx.state.last_status);
     };
     let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let text = name
+        .and_then(|name| ctx.state.interner.try_resolve(name))
+        .map(String::from_utf8_lossy);
+    if let Some(text) = text.filter(|text| !is_valid_ident(text.as_bytes())) {
+        let msg = ctx.state.message(Message::NotIdentifier { text: &text });
+        write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+        ctx.state.last_status = ExitStatus::FAILURE;
+        return Ok(ExitStatus::FAILURE);
+    }
     let (to_child_r, raw_to_child_w) = pipe_above_stdio(ctx.world)?;
     let (raw_from_child_r, from_child_w) = match pipe_above_stdio(ctx.world) {
         Ok(pair) => pair,

@@ -157,11 +157,23 @@ impl HereDocQueue {
     }
 }
 
+/// Why the parser gave up.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum DiagnosticKind {
+    /// The text cannot be right, whatever follows it.
+    Invalid,
+    /// The text ended before the command did.
+    AtEnd,
+    /// The text ended before this closing delimiter was found.
+    Unclosed(u8),
+}
+
 /// Syntax diagnostic produced by a shell frontend parser.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Diagnostic {
     pub span: Span,
     pub message: String,
+    pub kind: DiagnosticKind,
     /// Bash only gives up the line with this error and goes on after it.
     pub discards_line: bool,
 }
@@ -174,8 +186,42 @@ impl Diagnostic {
         Self {
             span,
             message: message.into(),
+            kind: DiagnosticKind::Invalid,
             discards_line: false,
         }
+    }
+
+    /// Creates a diagnostic for text that ended before the delimiter `close` was found.
+    #[must_use]
+    pub fn unclosed(span: Span, close: u8, message: impl Into<String>) -> Self {
+        Self {
+            kind: DiagnosticKind::Unclosed(close),
+            ..Self::new(span, message)
+        }
+    }
+
+    /// Creates a diagnostic for text that ended before the command did.
+    #[must_use]
+    pub fn at_end(span: Span, message: impl Into<String>) -> Self {
+        Self {
+            kind: DiagnosticKind::AtEnd,
+            ..Self::new(span, message)
+        }
+    }
+
+    /// Tells an error at the end of `source` from one that more text cannot mend.
+    #[must_use]
+    pub fn located_in(mut self, source: &[u8]) -> Self {
+        if self.kind == DiagnosticKind::Invalid && self.span.start as usize >= source.len() {
+            self.kind = DiagnosticKind::AtEnd;
+        }
+        self
+    }
+
+    /// Returns `true` if the command may go on in text that has yet to be read.
+    #[must_use]
+    pub fn needs_more_input(&self) -> bool {
+        self.kind != DiagnosticKind::Invalid
     }
 }
 

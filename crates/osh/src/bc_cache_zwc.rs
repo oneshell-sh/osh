@@ -1,5 +1,6 @@
 //! `.zwc` compiled dump validation, file-backed parse-error formatting, and `OsWorld` file I/O.
 
+use crate::parse_diag::zsh_unclosed_message;
 use osh_core::{Fd, Interner, NulFreeBytes, SmallBytes, SourceId};
 use osh_sys::{FileMeta, OpenFlags, OsWorld};
 use osh_vm::{CachedChunk, VmError, decode_bytecode_bundle, fast_hash64};
@@ -90,12 +91,7 @@ pub(crate) fn format_file_syntax_error(
     } else {
         path
     };
-    let eof_msg = match diag.message.as_str() {
-        "unterminated single-quoted string" => Some("unmatched '"),
-        "unterminated double-quoted string" => Some("unmatched \""),
-        "parse error near `$('" => Some("parse error near `$('"),
-        _ => None,
-    };
+    let eof_msg = zsh_unclosed_message(diag);
     let raw_pos = if eof_msg.is_some() {
         diag.span.end
     } else {

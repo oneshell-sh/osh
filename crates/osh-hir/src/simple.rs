@@ -244,6 +244,22 @@ fn declare_form<'a>(
     })
 }
 
+/// Returns `true` for the Zsh commands whose arguments may be assignments.
+#[must_use]
+pub fn is_zsh_decl_builtin(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"export"
+            | b"typeset"
+            | b"local"
+            | b"declare"
+            | b"readonly"
+            | b"integer"
+            | b"float"
+            | b"private"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use osh_core::{SourceId, Span};

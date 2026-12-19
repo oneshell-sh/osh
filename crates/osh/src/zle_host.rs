@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
-use osh_frontend::{Diagnostic, DialectFrontend, SourceCursor, SyntaxView};
+use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{HirUnit, SimpleCmd, Stmt, WordExpr};
 use osh_parse_zsh::ZshFrontend;
 use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, WidgetKind};
@@ -499,7 +499,7 @@ pub(crate) fn is_zsh_line_complete(line: &[u8]) -> bool {
         match frontend.parse_next_unit(&mut cursor, &view, &mut interner) {
             Ok(Some(_)) => continue,
             Ok(None) => return true,
-            Err(diag) => return !is_incomplete_diagnostic(line, &diag),
+            Err(diag) => return !diag.needs_more_input(),
         }
     }
 }
@@ -525,17 +525,4 @@ fn ends_with_unescaped_backslash(bytes: &[u8]) -> bool {
         }
     }
     count % 2 == 1
-}
-
-fn is_incomplete_diagnostic(line: &[u8], diag: &Diagnostic) -> bool {
-    let msg = diag.message.as_str();
-    if msg.starts_with("unterminated ") {
-        return true;
-    }
-    let at_eof = (diag.span.start as usize) >= line.len();
-    at_eof
-        && (msg.starts_with("expected keyword '")
-            || msg.starts_with("expected '")
-            || msg == "expected command"
-            || msg.contains("unexpected end"))
 }

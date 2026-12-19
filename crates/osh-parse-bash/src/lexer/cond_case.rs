@@ -238,13 +238,10 @@ impl Lexer<'_, '_, '_> {
         Ok((SmallBytes::from(out), self.finish_span(mark)))
     }
 
-    /// Reads lines for a pending here-document until a line matching `delimiter`.
-    pub(crate) fn read_heredoc_body(
-        &mut self,
-        delimiter: &[u8],
-        strip_tabs: bool,
-    ) -> Result<SmallBytes, Diagnostic> {
-        let mark = self.mark_start();
+    /// Reads lines for a pending here-document until a line matching `delimiter`, or the end of
+    /// the text, which the cursor records.
+    pub(crate) fn read_heredoc_body(&mut self, delimiter: &[u8], strip_tabs: bool) -> SmallBytes {
+        let start = self.cursor.pos();
         let mut body = Vec::new();
         while let Some(raw_line) = self.cursor.read_line() {
             let line = if strip_tabs {
@@ -257,15 +254,14 @@ impl Lexer<'_, '_, '_> {
                 raw_line
             };
             if line == delimiter {
-                return Ok(SmallBytes::from(body));
+                return SmallBytes::from(body);
             }
             body.extend_from_slice(line);
             body.push(b'\n');
         }
-        Err(Diagnostic::new(
-            self.finish_span(mark),
-            "unterminated here-document",
-        ))
+        self.cursor
+            .set_open_heredoc(start, SmallBytes::from_slice(delimiter));
+        SmallBytes::from(body)
     }
 }
 

@@ -15,20 +15,6 @@ pub(crate) fn special_param_byte(sp: SpecialParam) -> u8 {
     }
 }
 
-pub(crate) fn is_decl_kw(s: &[u8]) -> bool {
-    matches!(
-        s,
-        b"typeset"
-            | b"local"
-            | b"private"
-            | b"declare"
-            | b"export"
-            | b"readonly"
-            | b"integer"
-            | b"float"
-    )
-}
-
 pub(crate) fn assign_source_start(unit: &HirUnit, assign: &Assignment) -> u32 {
     match &assign.rhs {
         AssignRhs::Scalar(w) => unit.word(*w).map_or(u32::MAX, |(_, s)| s.start),

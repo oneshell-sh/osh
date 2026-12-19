@@ -74,7 +74,8 @@ pub(crate) fn build_external_spawn_spec(
 }
 
 pub(crate) use crate::vm::fd_ops::pipe_above_stdio;
-pub(crate) use crate::vm::sticky::{append_shell_quoted, is_zsh_decl_builtin};
+pub(crate) use crate::vm::sticky::append_shell_quoted;
+pub(crate) use osh_hir::is_zsh_decl_builtin;
 
 /// Returns `true` when `print` arguments use only pure, non-expanding flags.
 pub(crate) fn is_safe_print_inproc(args: &[SmallBytes]) -> bool {

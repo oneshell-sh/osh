@@ -103,7 +103,7 @@ fn parse_word_expr_mode(
             ProcSubstDir::WriteTo
         };
         let end = find_matching_paren_shell(raw, 1)
-            .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+            .ok_or_else(|| Diagnostic::unclosed(span, b')', "unterminated process substitution"))?;
         let body = parse_nested_stmt(
             &raw[2..end],
             ctx.source_id,
@@ -131,8 +131,9 @@ fn parse_word_expr_mode(
                 } else {
                     ProcSubstDir::WriteTo
                 };
-                let end = find_matching_paren_shell(raw, pos + 1)
-                    .ok_or_else(|| Diagnostic::new(span, "unterminated process substitution"))?;
+                let end = find_matching_paren_shell(raw, pos + 1).ok_or_else(|| {
+                    Diagnostic::unclosed(span, b')', "unterminated process substitution")
+                })?;
                 let body = parse_nested_stmt(
                     &raw[pos + 2..end],
                     ctx.source_id,
@@ -448,7 +449,11 @@ fn parse_single_quoted(
     span: Span,
 ) -> Result<(SmallBytes, usize), Diagnostic> {
     let Some(end) = skip_single_quoted(raw, start) else {
-        return Err(Diagnostic::new(span, "unterminated single-quoted string"));
+        return Err(Diagnostic::unclosed(
+            span,
+            b'\'',
+            "unterminated single-quoted string",
+        ));
     };
     Ok((SmallBytes::from_slice(&raw[start + 1..end - 1]), end))
 }
@@ -502,7 +507,11 @@ fn parse_double_quoted(
             }
         }
     }
-    Err(Diagnostic::new(span, "unterminated double-quoted string"))
+    Err(Diagnostic::unclosed(
+        span,
+        b'"',
+        "unterminated double-quoted string",
+    ))
 }
 
 fn parse_dollar_part(
@@ -531,7 +540,7 @@ fn parse_dollar_part(
         }
         Some(b'{') => {
             let end = find_matching_param_brace(raw, pos + 1, in_double)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '${...}'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b'}', "unterminated '${...}'"))?;
             let inner = &raw[pos + 2..end];
             // Bash 5.3 no-fork command substitution: `${ cmd; }`, `${\ncmd\n}`, `${| cmd; }`
             if is_bash && matches!(inner.first(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
@@ -554,7 +563,7 @@ fn parse_dollar_part(
                 return Ok((WordPart::Arith(arith_id), end + 2));
             }
             let end = find_matching_paren_shell(raw, pos + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b')', "unterminated '$(...)'"))?;
             let body = parse_nested_stmt(
                 &raw[pos + 2..end],
                 ctx.source_id,
@@ -572,7 +581,7 @@ fn parse_dollar_part(
         }
         Some(b'(') => {
             let end = find_matching_paren_shell(raw, pos + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)'"))?;
+                .ok_or_else(|| Diagnostic::unclosed(span, b')', "unterminated '$(...)'"))?;
             let body = parse_nested_stmt(
                 &raw[pos + 2..end],
                 ctx.source_id,
@@ -637,8 +646,9 @@ fn parse_backtick_part(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<(WordPart, usize), Diagnostic> {
-    let end = skip_backtick(raw, pos)
-        .ok_or_else(|| Diagnostic::new(span, "unterminated backtick command substitution"))?;
+    let end = skip_backtick(raw, pos).ok_or_else(|| {
+        Diagnostic::unclosed(span, b'`', "unterminated backtick command substitution")
+    })?;
     let inner_raw = &raw[pos + 1..end - 1];
     let mut unescaped = Vec::with_capacity(inner_raw.len());
     let mut i = 0usize;

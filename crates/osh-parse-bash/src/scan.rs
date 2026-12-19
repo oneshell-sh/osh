@@ -448,7 +448,11 @@ pub(crate) fn parse_ansi_c_quoted(
             b'\\' => {
                 i += 1;
                 let Some(&esc) = raw.get(i) else {
-                    return Err(Diagnostic::new(span, "unterminated ANSI-C string"));
+                    return Err(Diagnostic::unclosed(
+                        span,
+                        b'\'',
+                        "unterminated ANSI-C string",
+                    ));
                 };
                 match esc {
                     b'a' => {
@@ -555,7 +559,11 @@ pub(crate) fn parse_ansi_c_quoted(
             }
         }
     }
-    Err(Diagnostic::new(span, "unterminated ANSI-C string"))
+    Err(Diagnostic::unclosed(
+        span,
+        b'\'',
+        "unterminated ANSI-C string",
+    ))
 }
 
 fn read_hex(slice: &[u8], max_digits: usize) -> (u32, usize) {

@@ -114,8 +114,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => body.push(b),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated '((' arithmetic command",
         ))
     }
@@ -327,7 +328,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                     self.scan_arith_subst(out, mark)
                 } else {
                     self.scan_balanced_parens_shell(out, mark)
-                        .map_err(|d| Diagnostic::new(d.span, "parse error near `$('"))
+                        .map_err(|d| Diagnostic::unclosed(d.span, b')', "parse error near `$('"))
                 }
             }
             _ => {
@@ -466,7 +467,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 return Ok(());
             }
         }
-        Err(Diagnostic::new(self.finish_span(mark), err_msg))
+        Err(Diagnostic::unclosed(self.finish_span(mark), delim, err_msg))
     }
 
     pub(super) fn scan_backtick(
@@ -520,7 +521,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             }
         }
         match unterminated_err {
-            Some(msg) => Err(Diagnostic::new(self.finish_span(mark), msg)),
+            Some(msg) => Err(Diagnostic::unclosed(self.finish_span(mark), close, msg)),
             None => Ok(()),
         }
     }
@@ -565,8 +566,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => out.push(self.bump_raw().expect("checked")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated parenthesized substitution",
         ))
     }
@@ -600,8 +602,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => out.push(self.bump_raw().expect("checked")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b')',
             "unterminated '$((...))' arithmetic expansion",
         ))
     }
@@ -641,8 +644,9 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
                 _ => out.push(self.bump_raw().expect("checked")),
             }
         }
-        Err(Diagnostic::new(
+        Err(Diagnostic::unclosed(
             self.finish_span(mark),
+            b']',
             "unterminated '$[...]' arithmetic expansion",
         ))
     }

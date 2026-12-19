@@ -133,8 +133,9 @@ pub(crate) fn parse_braced_param_with_quote(
     let mut subscript = None;
     while pos < body.len() && body[pos] == b'[' {
         let end = find_matching_bracket(body, pos).ok_or_else(|| {
-            Diagnostic::new(
+            Diagnostic::unclosed(
                 span,
+                b']',
                 "unterminated subscript '[...]' in parameter expansion",
             )
         })?;
@@ -279,15 +280,20 @@ fn parse_param_target(
     let rest = &body[*pos..];
     if rest.starts_with(b"${") {
         let end = find_matching_param_brace(body, *pos + 1, in_double).ok_or_else(|| {
-            Diagnostic::new(span, "unterminated nested '${...}' parameter expansion")
+            Diagnostic::unclosed(
+                span,
+                b'}',
+                "unterminated nested '${...}' parameter expansion",
+            )
         })?;
         let inner = parse_braced_param_with_quote(&body[*pos + 2..end], in_double, span, ctx)?;
         *pos = end + 1;
         return Ok((ParamTarget::Nested(Box::new(inner)), None));
     }
     if rest.starts_with(b"$[") {
-        let end = find_bracket_arith_end(body, *pos + 2)
-            .ok_or_else(|| Diagnostic::new(span, "unterminated '$[...]' inside '${...}'"))?;
+        let end = find_bracket_arith_end(body, *pos + 2).ok_or_else(|| {
+            Diagnostic::unclosed(span, b']', "unterminated '$[...]' inside '${...}'")
+        })?;
         let slice = &body[*pos..=end];
         let word = parse_word_expr(slice, span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
@@ -299,10 +305,13 @@ fn parse_param_target(
         let end = if rest.starts_with(b"$((") {
             find_arith_end(body, *pos + 3)
                 .map(|i| i + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$((...))' inside '${...}'"))?
+                .ok_or_else(|| {
+                    Diagnostic::unclosed(span, b')', "unterminated '$((...))' inside '${...}'")
+                })?
         } else {
-            find_matching_paren_shell(body, *pos + 1)
-                .ok_or_else(|| Diagnostic::new(span, "unterminated '$(...)' inside '${...}'"))?
+            find_matching_paren_shell(body, *pos + 1).ok_or_else(|| {
+                Diagnostic::unclosed(span, b')', "unterminated '$(...)' inside '${...}'")
+            })?
         };
         let slice = &body[*pos..=end];
         let word = parse_word_expr(slice, span, ctx)?;
@@ -312,8 +321,9 @@ fn parse_param_target(
         return Ok((ParamTarget::Named(empty), Some(word_id)));
     }
     if rest.starts_with(b"$'") {
-        let next = skip_ansi_c_quoted(body, *pos)
-            .ok_or_else(|| Diagnostic::new(span, "unterminated ANSI-C string inside '${...}'"))?;
+        let next = skip_ansi_c_quoted(body, *pos).ok_or_else(|| {
+            Diagnostic::unclosed(span, b'\'', "unterminated ANSI-C string inside '${...}'")
+        })?;
         let word = parse_word_expr(&body[*pos..next], span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         *pos = next;
@@ -322,7 +332,7 @@ fn parse_param_target(
     }
     if rest.starts_with(b"\"") {
         let next = skip_double_quoted(body, *pos).ok_or_else(|| {
-            Diagnostic::new(span, "unterminated double-quoted string in '${...}'")
+            Diagnostic::unclosed(span, b'"', "unterminated double-quoted string in '${...}'")
         })?;
         let word = parse_word_expr(&body[*pos..next], span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
@@ -332,7 +342,7 @@ fn parse_param_target(
     }
     if rest.starts_with(b"'") {
         let next = skip_single_quoted(body, *pos).ok_or_else(|| {
-            Diagnostic::new(span, "unterminated single-quoted string in '${...}'")
+            Diagnostic::unclosed(span, b'\'', "unterminated single-quoted string in '${...}'")
         })?;
         let word = parse_word_expr(&body[*pos..next], span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
@@ -341,8 +351,9 @@ fn parse_param_target(
         return Ok((ParamTarget::Named(empty), Some(word_id)));
     }
     if rest.starts_with(b"`") {
-        let next = skip_backtick(body, *pos)
-            .ok_or_else(|| Diagnostic::new(span, "unterminated backtick inside '${...}'"))?;
+        let next = skip_backtick(body, *pos).ok_or_else(|| {
+            Diagnostic::unclosed(span, b'`', "unterminated backtick inside '${...}'")
+        })?;
         let word = parse_word_expr(&body[*pos..next], span, ctx)?;
         let word_id = ctx.unit.alloc_word(word, span);
         *pos = next;

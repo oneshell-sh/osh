@@ -1,7 +1,7 @@
 //! Messages for syntax errors.
 
 use osh_core::DialectId;
-use osh_frontend::Diagnostic;
+use osh_frontend::{Diagnostic, DiagnosticKind, OpenHereDoc};
 use osh_state::ShellState;
 
 use crate::session_host::ParseOrigin;
@@ -14,15 +14,12 @@ pub(crate) fn format_parse_diag(
     origin: ParseOrigin,
 ) -> String {
     let raw = format_diag_for_dialect(state.policy.dialect, diag);
-    if state.policy.dialect != DialectId::Zsh || source.starts_with(b"__osh_e_") {
+    if state.policy.dialect != DialectId::Zsh {
         return raw;
     }
     let use_end = origin != ParseOrigin::Eval
         && (diag.span.end as usize) == source.len()
-        && matches!(
-            raw.as_str(),
-            "unmatched '" | "unmatched \"" | "parse error near `$('"
-        );
+        && matches!(diag.kind, DiagnosticKind::Unclosed(_));
     let offset = (if use_end {
         diag.span.end
     } else {
@@ -79,10 +76,17 @@ fn format_diag_for_dialect(dialect: DialectId, diag: &Diagnostic) -> String {
     if dialect != DialectId::Zsh {
         return diag.to_string();
     }
-    match diag.message.as_str() {
-        "unterminated single-quoted string" => "unmatched '".to_owned(),
-        "unterminated double-quoted string" => "unmatched \"".to_owned(),
-        other => other.to_owned(),
+    zsh_unclosed_message(diag).unwrap_or_else(|| diag.message.clone())
+}
+
+/// Zsh's message for a quote or a command substitution that the text does not close.
+pub(crate) fn zsh_unclosed_message(diag: &Diagnostic) -> Option<String> {
+    match diag.kind {
+        DiagnosticKind::Unclosed(quote @ (b'\'' | b'"' | b'`')) => {
+            Some(format!("unmatched {}", char::from(quote)))
+        }
+        DiagnosticKind::Unclosed(_) => Some(diag.message.clone()),
+        _ => None,
     }
 }
 
@@ -123,10 +127,10 @@ pub(crate) fn format_sh_syntax_error(
         }
         out.push(b'\n');
     };
-    if let Some(close) = unclosed_delimiter(&diag.message) {
+    if let DiagnosticKind::Unclosed(close) = diag.kind {
         let line = first_line + newlines(&source[..start]);
         let what = b"unexpected EOF while looking for matching `";
-        report(line, &[what, close.as_bytes(), b"'"]);
+        report(line, &[what, &[close], b"'"]);
         return out;
     }
     if source[start..].iter().all(u8::is_ascii_whitespace) && !source[start..].starts_with(b"\n") {
@@ -156,22 +160,29 @@ pub(crate) fn format_sh_syntax_error(
     out
 }
 
-/// What an "unterminated" diagnostic of the Bash parser was looking for.
-fn unclosed_delimiter(message: &str) -> Option<&'static str> {
-    let what = message.strip_prefix("unterminated ")?;
-    Some(match what {
-        "single-quoted string" | "ANSI-C string" => "'",
-        "double-quoted string" => "\"",
-        "backtick substitution" | "backtick command substitution" => "`",
-        "'${...}' expansion" | "'${...}'" => "}",
-        "subscript '['" => "]",
-        _ if what.contains("((")
-            || what.contains("$(")
-            || what.contains("substitution")
-            || what.contains("extglob") =>
-        {
-            ")"
-        }
-        _ => return None,
-    })
+/// Bash's warning about a here-document that only ends with the text.
+pub(crate) fn format_open_heredoc_warning(
+    state: &ShellState,
+    source: &[u8],
+    open: &OpenHereDoc,
+) -> Vec<u8> {
+    let line_of = |end: usize| {
+        let text = &source[..end];
+        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        1 + state.text_line_base + text.iter().filter(|&&b| b == b'\n').count() as u32
+    };
+    let mut out = state.sh_diag_label().to_vec();
+    if !state.interactive {
+        out.extend_from_slice(format!(": line {}", line_of(source.len())).as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            ": warning: here-document at line {} delimited by end-of-file (wanted `",
+            line_of(open.start)
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(open.delimiter.as_bytes());
+    out.extend_from_slice(b"')\n");
+    out
 }

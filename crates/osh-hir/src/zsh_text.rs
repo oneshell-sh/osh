@@ -11,9 +11,7 @@ use crate::stmt::{
     RedirKind, SimpleCmd, Stmt,
 };
 use crate::word::{ArithExpr, CmdSubstMode, CondExpr, ParamTarget, WordPart};
-use crate::zsh_text_helpers::{
-    assign_source_start, is_decl_kw, special_param_byte, strip_simple_quotes,
-};
+use crate::zsh_text_helpers::{assign_source_start, special_param_byte, strip_simple_quotes};
 
 /// Formats a HIR statement into canonical Zsh command text using tab indentation starting at depth 0.
 #[must_use]
@@ -321,7 +319,10 @@ impl<'a> ZshFormatter<'a> {
                 .assigns
                 .first()
                 .is_some_and(|a| a.scope != AssignScope::Default)
-            && let Some(kw) = self.unit.source_slice(span).filter(|sl| is_decl_kw(sl))
+            && let Some(kw) = self
+                .unit
+                .source_slice(span)
+                .filter(|sl| crate::is_zsh_decl_builtin(sl))
         {
             self.put(kw);
             self.out.push(b' ');
@@ -340,7 +341,7 @@ impl<'a> ZshFormatter<'a> {
             .args
             .first()
             .and_then(|&w| self.word_slice(w))
-            .is_some_and(is_decl_kw)
+            .is_some_and(crate::is_zsh_decl_builtin)
             && sc.args[1..]
                 .iter()
                 .any(|&w| self.word_slice(w).is_some_and(|s| s.contains(&b'=')));
@@ -364,7 +365,7 @@ impl<'a> ZshFormatter<'a> {
             .args
             .first()
             .and_then(|&w| self.word_slice(w))
-            .filter(|s| is_decl_kw(s))
+            .filter(|s| crate::is_zsh_decl_builtin(s))
         else {
             return false;
         };
