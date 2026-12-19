@@ -696,6 +696,8 @@ pub(super) fn is_lazy_special_name(name: &[u8]) -> bool {
             | b"mend"
             | b"signals"
             | b"histwords"
+            | b"historywords"
+            | b"HISTCMD"
             | b"history"
     )
 }

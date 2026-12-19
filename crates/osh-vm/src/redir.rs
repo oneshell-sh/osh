@@ -275,61 +275,55 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let is_close = matches!(kind, RedirKind::Close)
         || dup_expanded.as_ref().is_some_and(|s| s.as_bytes() == b"-");
+    let (param_readonly, param_value) = fd_param_value(ctx.state, sym);
     if is_close {
-        if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) {
-            if slot.flags.contains(VarFlags::READONLY) {
+        if param_readonly {
+            return Err(VmError::Runtime(format!(
+                "can't close file descriptor from readonly parameter {var_name}"
+            )));
+        }
+        if let Some(fd) = param_value
+            .as_ref()
+            .and_then(|v| parse_fd_bytes(v.as_bytes()))
+        {
+            if !check_user_fd(ctx.state, fd) {
                 return Err(VmError::Runtime(format!(
-                    "can't close file descriptor from readonly parameter {var_name}"
+                    "failed to close file descriptor {}: bad file descriptor",
+                    fd.as_raw()
                 )));
             }
-            if let Some(ref val) = slot.value {
-                let scalar = val.to_scalar_bytes(b' ');
-                if let Some(fd) = parse_fd_bytes(scalar.as_bytes()) {
-                    if !check_user_fd(ctx.state, fd) {
-                        return Err(VmError::Runtime(format!(
-                            "failed to close file descriptor {}: bad file descriptor",
-                            fd.as_raw()
-                        )));
-                    }
-                    if let Err(err) = ctx.world.close_fd(fd) {
-                        if is_ebadf(err) {
-                            return Err(VmError::Runtime(format!(
-                                "failed to close file descriptor {}: bad file descriptor",
-                                fd.as_raw()
-                            )));
-                        }
-                        return Err(VmError::Sys(err));
-                    }
-                    let _ = ctx.state.private_fds.take_proc_sub_by_fd(fd);
-                    return Ok(());
+            if let Err(err) = ctx.world.close_fd(fd) {
+                if is_ebadf(err) {
+                    return Err(VmError::Runtime(format!(
+                        "failed to close file descriptor {}: bad file descriptor",
+                        fd.as_raw()
+                    )));
                 }
+                return Err(VmError::Sys(err));
             }
+            let _ = ctx.state.private_fds.take_proc_sub_by_fd(fd);
+            return Ok(());
         }
         return Err(VmError::Runtime(format!(
             "cannot close file descriptor from parameter {var_name}"
         )));
     }
-    if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-        && slot.flags.contains(VarFlags::READONLY)
-    {
+    if param_readonly {
         return Err(VmError::Runtime(format!(
             "can't allocate file descriptor to readonly parameter {var_name}"
         )));
     }
     if ctx.state.policy.noclobber
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
-        && let Some(ref val) = slot.value
+        && let Some(existing_fd) = param_value
+            .as_ref()
+            .and_then(|v| parse_fd_bytes(v.as_bytes()))
+        && check_user_fd(ctx.state, existing_fd)
+        && ctx.world.fstat_fd(existing_fd).is_ok()
     {
-        let scalar = val.to_scalar_bytes(b' ');
-        if let Some(existing_fd) = parse_fd_bytes(scalar.as_bytes())
-            && check_user_fd(ctx.state, existing_fd)
-            && ctx.world.fstat_fd(existing_fd).is_ok()
-        {
-            return Err(VmError::Runtime(format!(
-                "can't clobber parameter {var_name} containing file descriptor {}",
-                existing_fd.as_raw()
-            )));
-        }
+        return Err(VmError::Runtime(format!(
+            "can't clobber parameter {var_name} containing file descriptor {}",
+            existing_fd.as_raw()
+        )));
     }
     let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
     let mut close_move_src: Option<Fd> = None;
@@ -391,21 +385,63 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(VmError::Sys(err));
     }
     let policy = ctx.state.policy.clone();
-    if let Err(e) = ctx.state.scopes.set_var(
-        sym,
-        Value::Integer(i64::from(hi_fd.as_raw())),
-        AssignScope::Default,
-        &policy,
-    ) {
+    let assigned = if is_positional_name(ctx.state, sym) {
+        let text = osh_core::SmallBytes::from(hi_fd.as_raw().to_string());
+        crate::vm::assign::special::assign_for_var(ctx.state, sym, text, &policy)
+    } else {
+        ctx.state
+            .scopes
+            .set_var(
+                sym,
+                Value::Integer(i64::from(hi_fd.as_raw())),
+                AssignScope::Default,
+                &policy,
+            )
+            .map_err(|e| VmError::Runtime(e.format_with_interner(&ctx.state.interner)))
+    };
+    if let Err(e) = assigned {
         let _ = ctx.world.close_fd(hi_fd);
-        return Err(VmError::Runtime(
-            e.format_with_interner(&ctx.state.interner),
-        ));
+        return Err(e);
     }
     if let Some(src_fd) = close_move_src {
         let _ = ctx.world.close_fd(src_fd);
     }
     Ok(())
+}
+
+/// Returns `true` for Zsh positional `{param}` names (`{1}`, `{12}`), which address `$1`.
+fn is_positional_name(state: &osh_state::ShellState, sym: osh_core::Symbol) -> bool {
+    state
+        .interner
+        .try_resolve(sym)
+        .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+}
+
+/// Returns `(readonly, scalar text)` of a `{param}` redirection target; positional names read
+/// `$0` / `$N` (Zsh `{1}<&-` closes the descriptor number stored in `$1`).
+fn fd_param_value(
+    state: &osh_state::ShellState,
+    sym: osh_core::Symbol,
+) -> (bool, Option<osh_core::SmallBytes>) {
+    if is_positional_name(state, sym) {
+        let idx = state
+            .interner
+            .try_resolve(sym)
+            .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok());
+        let value = match idx {
+            Some(0) => Some(state.arg0.clone()),
+            Some(n) => state.scopes.positional_params().get(n - 1).cloned(),
+            None => None,
+        };
+        return (false, value);
+    }
+    match state.scopes.get(sym, state.policy.scope_mode) {
+        Some(slot) => (
+            slot.flags.contains(VarFlags::READONLY),
+            slot.value.as_ref().map(|v| v.to_scalar_bytes(b' ')),
+        ),
+        None => (false, None),
+    }
 }
 
 pub(super) fn open_redir_source_fd<W: OsWorld, B: BuiltinDispatcher<W>>(

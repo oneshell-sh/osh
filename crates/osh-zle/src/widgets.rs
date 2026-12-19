@@ -10,6 +10,17 @@ use crate::history_search::{ISearchState, SearchDirection};
 use crate::input::{KeyEvent, KeyKind};
 use crate::sync::read_wordchars;
 
+/// Widgets that call back into the host for completion, history expansion, or prompt expansion.
+pub(crate) const HOST_WIDGETS: &[&[u8]] = &[
+    b"complete-word",
+    b"expand-or-complete",
+    b"list-choices",
+    b"magic-space",
+    b"menu-complete",
+    b"reset-prompt",
+    b"reverse-menu-complete",
+];
+
 impl ZleEditor {
     /// Implements Zsh `iremovesuffix`: removes an auto-inserted trailing completion suffix
     /// (space or `-qS<c>` such as `=` / `/`) when the user types a separator or moves away.
@@ -74,32 +85,11 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> LoopAction {
-        if let Some(act) = self.try_run_vi_widget(name, event, state, world, host) {
-            return act;
+        if let Some(action) = self.run_line_widget(name, event, state) {
+            self.run_keymap_hook(state, world, host);
+            return action;
         }
-        if name == b"digit-argument" && self.active_keymap.as_bytes() != b"vicmd" {
-            let digit = match event.kind {
-                KeyKind::Alt(c) | KeyKind::Char(c) => c.to_digit(10),
-                _ => None,
-            };
-            if let Some(d) = digit {
-                self.vi.push_digit(d as u8);
-            }
-            return LoopAction::Continue;
-        }
-        let repeat_count = self.vi.take_numeric().unwrap_or(1);
-        let wordchars = read_wordchars(state);
         match name {
-            b"self-insert" | b"self-insert-unmeta" => {
-                if let KeyKind::Char(ch) = event.kind {
-                    if self.active_keymap.as_bytes() == b"viins" {
-                        self.vi_insert_char_raw(ch, self.vi.replace_mode);
-                    } else {
-                        self.buffer.insert_char(ch);
-                        self.history_nav.reset();
-                    }
-                }
-            }
             b"magic-space" => {
                 if state.get_zsh_option("bang_hist").unwrap_or(true)
                     && self.buffer.lbuffer().contains('!')
@@ -129,6 +119,68 @@ impl ZleEditor {
                 self.buffer.insert_char(' ');
                 self.history_nav.reset();
             }
+            b"expand-or-complete" | b"complete-word" | b"menu-complete" | b"list-choices" => {
+                if self.completion.is_active() {
+                    self.completion.cycle(&mut self.buffer, 1);
+                } else {
+                    let candidates = host.complete_word(
+                        state,
+                        world,
+                        self.buffer.text().as_bytes(),
+                        self.buffer.cursor_byte(),
+                    );
+                    self.completion.trigger(&mut self.buffer, candidates);
+                }
+            }
+            b"reverse-menu-complete" => {
+                if self.completion.is_active() {
+                    self.completion.cycle(&mut self.buffer, -1);
+                }
+            }
+            b"reset-prompt" => {
+                self.expand_primary_prompts(state, world, host);
+            }
+            _ => {}
+        }
+        LoopAction::Continue
+    }
+
+    /// Runs a widget that needs only the editor and shell state; returns `None` for any other.
+    pub(crate) fn run_line_widget(
+        &mut self,
+        name: &[u8],
+        event: &KeyEvent,
+        state: &mut ShellState,
+    ) -> Option<LoopAction> {
+        if let Some(action) = self.try_run_vi_widget(name, event, state) {
+            return Some(action);
+        }
+        if name == b"digit-argument" && self.active_keymap.as_bytes() != b"vicmd" {
+            let digit = match event.kind {
+                KeyKind::Alt(c) | KeyKind::Char(c) => c.to_digit(10),
+                _ => None,
+            };
+            if let Some(d) = digit {
+                self.vi.push_digit(d as u8);
+            }
+            return Some(LoopAction::Continue);
+        }
+        if HOST_WIDGETS.contains(&name) {
+            return None;
+        }
+        let repeat_count = self.vi.take_numeric().unwrap_or(1);
+        let wordchars = read_wordchars(state);
+        match name {
+            b"self-insert" | b"self-insert-unmeta" => {
+                if let KeyKind::Char(ch) = event.kind {
+                    if self.active_keymap.as_bytes() == b"viins" {
+                        self.vi_insert_char_raw(ch, self.vi.replace_mode);
+                    } else {
+                        self.buffer.insert_char(ch);
+                        self.history_nav.reset();
+                    }
+                }
+            }
             b"bracketed-paste" => {
                 if let KeyKind::Paste(ref text) = event.kind {
                     self.buffer.insert_str(text);
@@ -138,8 +190,8 @@ impl ZleEditor {
             b"quoted-insert" => {
                 self.quote_next = true;
             }
-            b"accept-line" => return LoopAction::Accept,
-            b"send-break" => return LoopAction::Interrupt,
+            b"accept-line" => return Some(LoopAction::Accept),
+            b"send-break" => return Some(LoopAction::Interrupt),
             b"delete-char-or-list" => {
                 if self.buffer.is_completely_empty() {
                     if state.get_zsh_option("ignore_eof").unwrap_or(false) {
@@ -149,9 +201,9 @@ impl ZleEditor {
                             "zsh: use 'exit' to exit."
                         };
                         state.zle_status_msg = Some(osh_core::SmallBytes::from(msg));
-                        return LoopAction::Continue;
+                        return Some(LoopAction::Continue);
                     }
-                    return LoopAction::Eof;
+                    return Some(LoopAction::Eof);
                 }
                 self.buffer.delete_char();
             }
@@ -167,8 +219,12 @@ impl ZleEditor {
                     self.buffer.move_left();
                 }
             }
-            b"forward-word" => self.buffer.move_forward_word(&wordchars),
-            b"backward-word" => self.buffer.move_backward_word(&wordchars),
+            // Zsh stops at the start of the next word, Bash at the end of the current one.
+            b"forward-word" if state.policy.dialect != osh_core::DialectId::Bash => {
+                self.buffer.move_to_next_word(&wordchars);
+            }
+            b"forward-word" | b"emacs-forward-word" => self.buffer.move_forward_word(&wordchars),
+            b"backward-word" | b"emacs-backward-word" => self.buffer.move_backward_word(&wordchars),
             b"vi-forward-word" => self.buffer.move_vi_forward_word(),
             b"vi-backward-word" => self.buffer.move_vi_backward_word(),
             b"backward-delete-char" => {
@@ -238,30 +294,9 @@ impl ZleEditor {
             b"history-incremental-search-forward" => {
                 self.isearch = Some(ISearchState::start(SearchDirection::Forward, &self.buffer));
             }
-            b"expand-or-complete" | b"complete-word" | b"menu-complete" | b"list-choices" => {
-                if self.completion.is_active() {
-                    self.completion.cycle(&mut self.buffer, 1);
-                } else {
-                    let candidates = host.complete_word(
-                        state,
-                        world,
-                        self.buffer.text().as_bytes(),
-                        self.buffer.cursor_byte(),
-                    );
-                    self.completion.trigger(&mut self.buffer, candidates);
-                }
-            }
-            b"reverse-menu-complete" => {
-                if self.completion.is_active() {
-                    self.completion.cycle(&mut self.buffer, -1);
-                }
-            }
-            b"reset-prompt" => {
-                self.expand_primary_prompts(state, world, host);
-            }
-            _ => {}
+            _ => return None,
         }
-        LoopAction::Continue
+        Some(LoopAction::Continue)
     }
 
     pub(crate) fn handle_completion_menu_key(

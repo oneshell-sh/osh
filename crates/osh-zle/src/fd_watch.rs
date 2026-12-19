@@ -9,7 +9,6 @@ use crate::ZleHost;
 use crate::editor::{RawModeGuard, ZleEditor};
 use crate::input::{SIGINT, SIGWINCH, ZLE_SIGNAL_MASK};
 use crate::sync::sync_term_dimensions;
-use crate::sync::{WidgetContext, pull_from_state, push_to_state};
 
 /// Maximum consecutive polls a watched fd may stay immediately readable while its
 /// handler returns a non-zero status before being auto-unregistered.
@@ -240,20 +239,8 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> ExitStatus {
-        let ctx = WidgetContext {
-            widget: handler,
-            last_widget: self.last_widget.as_bytes(),
-            keys: b"",
-            keymap: self.active_keymap.as_bytes(),
-            pending: self.decoder.pending_len(),
-            keys_queued: state.zle_unread_keys.len(),
-        };
-        let snap = push_to_state(&self.buffer, &ctx, state);
-        let prev_active = state.zle_active;
-        state.zle_active = true;
-        let status = host.invoke_fd_handler(state, world, handler, fd, is_hup);
-        state.zle_active = prev_active;
-        pull_from_state(&mut self.buffer, &snap, state);
-        status
+        self.run_with_line_vars(handler, b"", state, |state| {
+            host.invoke_fd_handler(state, world, handler, fd, is_hup)
+        })
     }
 }

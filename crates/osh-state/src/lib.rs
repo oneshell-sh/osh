@@ -55,6 +55,7 @@ pub mod shell_state;
 mod special_vars;
 pub mod tables;
 pub mod value;
+mod zle_engine;
 pub mod zpty;
 pub mod zsh_ext;
 pub mod zsh_options;
@@ -82,6 +83,7 @@ pub use tables::{
     ZshHookKind, ZshHookTable,
 };
 pub use value::{Value, VarFlags, resolve_sparse_index, strip_nul_bytes};
+pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryEntry, HistoryStore, KeyBinding, KeymapTable,

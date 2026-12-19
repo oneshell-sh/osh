@@ -21,11 +21,9 @@ use crate::keymap::{
     read_keytimeout_ms, resolve_widget_kind, resolve_widget_name_with_overlay,
 };
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
-use crate::sync::{
-    WidgetContext, pull_from_state, push_to_state, read_scalar_bytes, record_history,
-    select_output_fd, sync_term_dimensions,
-};
+use crate::sync::{read_scalar_bytes, record_history, select_output_fd, sync_term_dimensions};
 use crate::vi::ViState;
+use crate::vi::ops::is_vi_range_widget;
 
 /// Default fallback prompt when neither `$PROMPT` nor `$PS1` is set.
 const DEFAULT_PROMPT_SPEC: &[u8] = b"%m%# ";
@@ -118,6 +116,12 @@ pub struct ZleEditor {
     pub(crate) fd_burst_cycles: BTreeMap<i32, u8>,
     pub(crate) fd_injected_unread: bool,
     pub(crate) macro_depth: u8,
+    /// Set by [`Self::switch_keymap`] until `zle-keymap-select` has run.
+    pub(crate) keymap_changed: bool,
+    /// Key event that triggered the running user widget.
+    pub(crate) widget_event: KeyEvent,
+    /// Host-dependent widgets requested by the running user widget.
+    pub(crate) deferred_widgets: Vec<SmallBytes>,
 }
 
 impl ZleEditor {
@@ -323,7 +327,9 @@ impl ZleEditor {
                     self.last_widget = SmallBytes::from("quoted-insert");
                     LoopAction::Continue
                 } else if let Some(arg) = pending_arg {
-                    self.handle_vi_char_arg(arg, &event, state, raw_guard.world_mut(), host)
+                    let action = self.handle_vi_char_arg(arg, &event, state);
+                    self.run_keymap_hook(state, raw_guard.world_mut(), host);
+                    action
                 } else if self.isearch.is_some() {
                     self.handle_isearch_key(&event, state)
                 } else if self.completion.is_active() {
@@ -564,13 +570,19 @@ impl ZleEditor {
             self.completion.clear();
         }
 
-        let kind = resolve_widget_kind(state, widget_name.as_bytes());
+        // A pending vi operator takes its range from the built-in motion: a plugin wrapper around
+        // that motion would see the operator's edit as its own and undo it.
+        let kind = if self.vi.pending_op.is_some() && is_vi_range_widget(widget_name.as_bytes()) {
+            WidgetKind::Builtin(widget_name.clone())
+        } else {
+            resolve_widget_kind(state, widget_name.as_bytes())
+        };
         let action = match kind {
             WidgetKind::User(func_name) => {
                 self.invoke_user_widget(
                     widget_name.as_bytes(),
                     func_name.as_bytes(),
-                    event.raw.as_bytes(),
+                    event,
                     state,
                     world,
                     host,
@@ -587,7 +599,7 @@ impl ZleEditor {
                 self.invoke_user_widget(
                     widget_name.as_bytes(),
                     name.as_bytes(),
-                    event.raw.as_bytes(),
+                    event,
                     state,
                     world,
                     host,
@@ -610,18 +622,23 @@ impl ZleEditor {
         action
     }
 
-    pub(crate) fn switch_keymap<W: OsWorld, H: ZleHost<W>>(
+    /// Activates keymap `target`; [`Self::run_keymap_hook`] fires `zle-keymap-select` afterwards.
+    pub(crate) fn switch_keymap(&mut self, target: &[u8]) {
+        if self.active_keymap.as_bytes() != target {
+            self.active_keymap = SmallBytes::from_slice(target);
+            self.keymap_changed = true;
+        }
+    }
+
+    pub(crate) fn run_keymap_hook<W: OsWorld, H: ZleHost<W>>(
         &mut self,
-        target: &[u8],
         state: &mut ShellState,
         world: &mut W,
         host: &mut H,
     ) {
-        if self.active_keymap.as_bytes() == target {
-            return;
+        if std::mem::take(&mut self.keymap_changed) {
+            self.invoke_lifecycle_widget(b"zle-keymap-select", state, world, host);
         }
-        self.active_keymap = SmallBytes::from_slice(target);
-        self.invoke_lifecycle_widget(b"zle-keymap-select", state, world, host);
     }
 
     pub(crate) fn invoke_lifecycle_widget<W: OsWorld, H: ZleHost<W>>(
@@ -634,36 +651,15 @@ impl ZleEditor {
         let Some(WidgetKind::User(func_name)) = state.widgets.get(widget_name).cloned() else {
             return;
         };
-        self.invoke_user_widget(widget_name, func_name.as_bytes(), b"", state, world, host);
-    }
-
-    fn invoke_user_widget<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        widget_name: &[u8],
-        func_name: &[u8],
-        keys: &[u8],
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
-        let ctx = WidgetContext {
-            widget: widget_name,
-            last_widget: self.last_widget.as_bytes(),
-            keys,
-            keymap: self.active_keymap.as_bytes(),
-            pending: self.decoder.pending_len(),
-            keys_queued: state.zle_unread_keys.len(),
-        };
-        let snap = push_to_state(&self.buffer, &ctx, state);
-        let prev_active = state.zle_active;
-        let prev_unread_len = state.zle_unread_keys.len();
-        state.zle_active = true;
-        let _ = host.invoke_widget_fn(state, world, func_name, &[]);
-        state.zle_active = prev_active;
-        if state.zle_unread_keys.len() > prev_unread_len {
-            self.fd_injected_unread = false;
-        }
-        pull_from_state(&mut self.buffer, &snap, state);
+        let event = KeyEvent::default();
+        self.invoke_user_widget(
+            widget_name,
+            func_name.as_bytes(),
+            &event,
+            state,
+            world,
+            host,
+        );
     }
 
     pub(crate) fn expand_primary_prompts<W: OsWorld, H: ZleHost<W>>(

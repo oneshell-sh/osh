@@ -175,113 +175,26 @@ fn zle_invoke_widget<W: OsWorld>(
     }
 }
 
+/// Runs built-in widget `name` on the editor that is executing the current user widget.
 fn run_builtin_zle_widget(name: &[u8], state: &mut ShellState) -> ExitStatus {
-    let mut lbuf = read_zle_str(state, b"LBUFFER");
-    let mut rbuf = read_zle_str(state, b"RBUFFER");
+    if name == b"kill-whole-line"
+        && let Some(comp) = state.comp.as_deref_mut()
+    {
+        comp.reset_menu();
+    }
+    if let Some(engine) = state.zle_engine.clone()
+        && let Ok(mut engine) = engine.try_lock()
+        && let Some(status) = engine.run_widget(name, state)
+    {
+        return status;
+    }
     match name {
-        b"self-insert" => {
-            let keys = read_zle_str(state, b"KEYS");
-            lbuf.push_str(&keys);
-            write_zle_lr(state, &lbuf, &rbuf);
-            ExitStatus::SUCCESS
-        }
-        b"magic-space" => {
-            lbuf.push(' ');
-            write_zle_lr(state, &lbuf, &rbuf);
-            ExitStatus::SUCCESS
-        }
-        b"backward-delete-char" => {
-            lbuf.pop();
-            write_zle_lr(state, &lbuf, &rbuf);
-            ExitStatus::SUCCESS
-        }
-        b"delete-char" | b"delete-char-or-list" => {
-            if let Some(ch) = rbuf.chars().next() {
-                rbuf.drain(..ch.len_utf8());
-                write_zle_lr(state, &lbuf, &rbuf);
-            }
-            ExitStatus::SUCCESS
-        }
-        b"backward-char" | b"vi-backward-char" => {
-            if let Some(ch) = lbuf.pop() {
-                rbuf.insert(0, ch);
-                write_zle_lr(state, &lbuf, &rbuf);
-            }
-            ExitStatus::SUCCESS
-        }
-        b"forward-char" | b"vi-forward-char" => {
-            if let Some(ch) = rbuf.chars().next() {
-                rbuf.drain(..ch.len_utf8());
-                lbuf.push(ch);
-                write_zle_lr(state, &lbuf, &rbuf);
-            }
-            ExitStatus::SUCCESS
-        }
-        b"beginning-of-line" => {
-            let mut full = lbuf;
-            full.push_str(&rbuf);
-            write_zle_lr(state, "", &full);
-            ExitStatus::SUCCESS
-        }
-        b"end-of-line" => {
-            lbuf.push_str(&rbuf);
-            write_zle_lr(state, &lbuf, "");
-            ExitStatus::SUCCESS
-        }
-        b"kill-line" => {
-            write_zle_lr(state, &lbuf, "");
-            ExitStatus::SUCCESS
-        }
-        b"backward-kill-line" => {
-            write_zle_lr(state, "", &rbuf);
-            ExitStatus::SUCCESS
-        }
-        b"kill-whole-line" => {
-            if let Some(comp) = state.comp.as_deref_mut() {
-                comp.reset_menu();
-            }
-            write_zle_lr(state, "", "");
-            ExitStatus::SUCCESS
-        }
-        b"accept-line" | b"accept-and-hold" => {
+        b"accept-and-hold" => {
             state.zle_accept_line = true;
             ExitStatus::SUCCESS
         }
-        b"send-break" => {
-            state.zle_send_break = true;
-            ExitStatus::SUCCESS
-        }
-        b"reset-prompt" | b"redisplay" | b"clear-screen" | b"undefined-key" => ExitStatus::SUCCESS,
+        b"undefined-key" => ExitStatus::SUCCESS,
         _ => ExitStatus::FAILURE,
-    }
-}
-
-fn read_zle_str(state: &ShellState, name: &[u8]) -> String {
-    state
-        .interner
-        .lookup(name)
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map(|val| String::from_utf8_lossy(val.to_scalar_bytes(b' ').as_bytes()).into_owned())
-        .unwrap_or_default()
-}
-
-fn write_zle_lr(state: &mut ShellState, lbuf: &str, rbuf: &str) {
-    let mut full = String::with_capacity(lbuf.len() + rbuf.len());
-    full.push_str(lbuf);
-    full.push_str(rbuf);
-    let cursor = lbuf.chars().count() as i64;
-    let policy = std::sync::Arc::clone(&state.policy);
-    for (name, val) in [
-        (b"LBUFFER".as_slice(), Value::Scalar(SmallBytes::from(lbuf))),
-        (b"RBUFFER".as_slice(), Value::Scalar(SmallBytes::from(rbuf))),
-        (b"BUFFER".as_slice(), Value::Scalar(SmallBytes::from(full))),
-        (b"CURSOR".as_slice(), Value::Integer(cursor)),
-    ] {
-        let sym = state.intern(name);
-        let _ = state
-            .scopes
-            .set_var(sym, val, AssignScope::Default, &policy);
     }
 }
 

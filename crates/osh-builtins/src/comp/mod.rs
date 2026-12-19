@@ -18,7 +18,7 @@ use std::sync::Arc;
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::comp_state::{CompMatch, CompMenuState, CompletionSession};
-use osh_state::{ShellState, Value, VarFlags};
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use rustc_hash::FxHashMap;
@@ -661,27 +661,8 @@ pub(crate) fn set_comp_array(state: &mut ShellState, name: &[u8], elems: Vec<Sma
 }
 
 fn write_zle_lr(state: &mut ShellState, lbuf: &[u8], rbuf: &[u8]) {
-    let mut full = Vec::with_capacity(lbuf.len() + rbuf.len());
-    full.extend_from_slice(lbuf);
-    full.extend_from_slice(rbuf);
-    let cursor = String::from_utf8_lossy(lbuf).chars().count() as i64;
-    let policy = Arc::clone(&state.policy);
-    for (name, val) in [
-        (
-            b"LBUFFER".as_slice(),
-            Value::Scalar(SmallBytes::from_slice(lbuf)),
-        ),
-        (
-            b"RBUFFER".as_slice(),
-            Value::Scalar(SmallBytes::from_slice(rbuf)),
-        ),
-        (b"BUFFER".as_slice(), Value::Scalar(SmallBytes::from(full))),
-        (b"CURSOR".as_slice(), Value::Integer(cursor)),
-    ] {
-        let sym = state.intern(name);
-        let _ = state
-            .scopes
-            .set_var(sym, val, AssignScope::Default, &policy);
-    }
-    let _ = VarFlags::empty();
+    state.publish_zle_line(
+        &String::from_utf8_lossy(lbuf),
+        &String::from_utf8_lossy(rbuf),
+    );
 }

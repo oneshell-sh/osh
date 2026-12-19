@@ -68,6 +68,9 @@ pub struct ShellState {
     pub zle_invalidate_requested: bool,
     pub zle_redraw_requested: bool,
     pub zle_clear_list_requested: bool,
+    /// Editor lent by `osh-zle` while a user widget runs.
+    pub zle_engine: Option<crate::SharedZleEngine>,
+    pub zle_line: Option<crate::ZleLineVars>,
     pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
     pub arg0_explicit: bool,
@@ -153,6 +156,8 @@ impl ShellState {
             zle_invalidate_requested: false,
             zle_redraw_requested: false,
             zle_clear_list_requested: false,
+            zle_engine: None,
+            zle_line: None,
             cmd_closed_stdout: false,
             arg0: SmallBytes::empty(),
             arg0_explicit: false,

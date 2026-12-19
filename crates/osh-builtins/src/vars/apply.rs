@@ -670,7 +670,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         } else {
             let mode = state.policy.scope_mode;
             let already_exists = state.scopes.get(sym, mode).is_some();
-            let is_global_explicit = opts.global_flag == Some(true);
+            // Bash `-g` targets the global frame; Zsh `-g` only suppresses `local`, so it still
+            // writes an enclosing function's local.
+            let is_global_explicit =
+                opts.global_flag == Some(true) && state.policy.dialect == osh_core::DialectId::Bash;
             if let Some(val) = initial_val {
                 let policy = state.policy.clone();
                 let scope = if is_global_explicit {

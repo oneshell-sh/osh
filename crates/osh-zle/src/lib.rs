@@ -42,6 +42,7 @@
 pub mod buffer;
 pub mod completion;
 pub mod editor;
+mod engine;
 mod fd_watch;
 pub mod history_expand;
 mod history_mods;

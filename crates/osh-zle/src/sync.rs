@@ -2,7 +2,7 @@
 //! variables in [`osh_state::ShellState`].
 
 use osh_core::{Fd, SmallBytes};
-use osh_state::{ShellState, Value, VarFlags};
+use osh_state::{ShellState, Value, VarFlags, ZleLineVars};
 use osh_sys::OsWorld;
 
 use crate::buffer::EditBuffer;
@@ -18,14 +18,11 @@ pub(crate) struct WidgetContext<'a> {
     pub keys_queued: usize,
 }
 
-/// Pre-invocation snapshot used to reconcile mutually dependent ZLE variables
-/// (`BUFFER` vs `LBUFFER`/`RBUFFER` vs `CURSOR`, and `PREDISPLAY` vs `PREDOT`).
-#[derive(Clone, Debug)]
+/// Pre-invocation values needed to read the line back after a widget function.
+#[derive(Debug)]
 pub(crate) struct SyncSnapshot {
-    text: String,
-    lbuffer: String,
-    rbuffer: String,
-    cursor_char: usize,
+    /// Line published by an enclosing widget, restored once this one finishes.
+    outer_line: Option<ZleLineVars>,
     predisplay: String,
 }
 
@@ -36,19 +33,17 @@ pub(crate) fn push_to_state(
     ctx: &WidgetContext<'_>,
     state: &mut ShellState,
 ) -> SyncSnapshot {
-    let cursor_char = buf.cursor_char();
     let snap = SyncSnapshot {
-        text: buf.text().to_owned(),
-        lbuffer: buf.lbuffer().to_owned(),
-        rbuffer: buf.rbuffer().to_owned(),
-        cursor_char,
+        outer_line: state
+            .zle_line
+            .replace(ZleLineVars::new(buf.lbuffer(), buf.rbuffer())),
         predisplay: buf.predisplay().to_owned(),
     };
 
     set_scalar(state, "BUFFER", buf.text().as_bytes());
     set_scalar(state, "LBUFFER", buf.lbuffer().as_bytes());
     set_scalar(state, "RBUFFER", buf.rbuffer().as_bytes());
-    set_int(state, "CURSOR", cursor_char as i64);
+    set_int(state, "CURSOR", buf.cursor_char() as i64);
     set_scalar(state, "PREBUFFER", buf.prebuffer().as_bytes());
     set_scalar(state, "POSTDISPLAY", buf.postdisplay().as_bytes());
     set_scalar(state, "PREDISPLAY", buf.predisplay().as_bytes());
@@ -73,37 +68,10 @@ pub(crate) fn push_to_state(
 
 /// Reads ZLE special variables back from `state` into `buf` after a user-defined
 /// widget finishes executing.
-pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: &SyncSnapshot, state: &ShellState) {
-    let new_buf = read_string(state, "BUFFER").unwrap_or_else(|| snap.text.clone());
-    let new_lbuf = read_string(state, "LBUFFER").unwrap_or_else(|| snap.lbuffer.clone());
-    let new_rbuf = read_string(state, "RBUFFER").unwrap_or_else(|| snap.rbuffer.clone());
-    let new_cursor = read_int(state, "CURSOR")
-        .map(|n| usize::try_from(n).unwrap_or(0))
-        .unwrap_or(snap.cursor_char);
-
-    let lr_changed = new_lbuf != snap.lbuffer || new_rbuf != snap.rbuffer;
-    let buf_changed = new_buf != snap.text;
-    let cursor_changed = new_cursor != snap.cursor_char;
-
-    if lr_changed && !buf_changed {
-        let mut combined = String::with_capacity(new_lbuf.len() + new_rbuf.len());
-        combined.push_str(&new_lbuf);
-        combined.push_str(&new_rbuf);
-        if cursor_changed {
-            buf.set_text_and_cursor_char(combined, new_cursor);
-        } else {
-            buf.set_text_and_cursor_byte(combined, new_lbuf.len());
-        }
-    } else if buf_changed {
-        let target_cursor = if cursor_changed {
-            new_cursor
-        } else {
-            snap.cursor_char
-        };
-        buf.set_text_and_cursor_char(new_buf, target_cursor);
-    } else if cursor_changed {
-        buf.set_cursor_char(new_cursor);
-    }
+pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &mut ShellState) {
+    let (text, cursor) = state.resolve_zle_line();
+    buf.set_text_and_cursor_char(text, cursor);
+    state.zle_line = snap.outer_line;
 
     if let Some(prebuf) = read_string(state, "PREBUFFER") {
         buf.set_prebuffer(prebuf);

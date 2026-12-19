@@ -24,7 +24,7 @@ const MAX_PASTE_BYTES: usize = 1024 * 1024;
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
 /// Decoded terminal key classification.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Default, Eq, PartialEq, Debug)]
 pub enum KeyKind {
     Char(char),
     Ctrl(u8),
@@ -43,12 +43,13 @@ pub enum KeyKind {
     Delete,
     Backtab,
     Paste(String),
+    #[default]
     Sequence,
 }
 
 /// One decoded key event preserving the exact raw byte sequence for `$KEYS` and
 /// keymap lookup.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Default, Eq, PartialEq, Debug)]
 pub struct KeyEvent {
     pub raw: SmallBytes,
     pub kind: KeyKind,

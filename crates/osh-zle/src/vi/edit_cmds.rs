@@ -1,9 +1,7 @@
 //! ZLE Vi motion/operator execution, visual selection operations, and direct edit commands.
 
 use osh_state::ShellState;
-use osh_sys::OsWorld;
 
-use crate::ZleHost;
 use crate::editor::ZleEditor;
 use crate::vi::lines::{
     chars_remaining_on_line, clamp_boundary, clamp_vicmd_cursor, delete_lines_geometry,
@@ -19,13 +17,7 @@ use crate::vi::text_objects::{TextObjectKind, select_text_object};
 use crate::vi::{MotionForce, RecordedMotion, ViChange, ViInsertEntry, ViOpKind};
 
 impl ZleEditor {
-    pub(crate) fn execute_vi_motion<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        motion: RecordedMotion,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn execute_vi_motion(&mut self, motion: RecordedMotion, state: &mut ShellState) {
         if let Some(pending) = self.vi.pending_op.take() {
             let m_count = self.vi.take_numeric();
             let total_count = match (pending.op_count, m_count) {
@@ -51,9 +43,6 @@ impl ZleEditor {
                     pending.force,
                     total_count,
                     pending.register,
-                    state,
-                    world,
-                    host,
                 );
             }
             return;
@@ -90,13 +79,7 @@ impl ZleEditor {
         }
     }
 
-    pub(crate) fn execute_text_object<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        obj: TextObjectKind,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn execute_text_object(&mut self, obj: TextObjectKind) {
         if let Some(pending) = self.vi.pending_op.take() {
             let m_count = self.vi.take_numeric();
             let total_count = match (pending.op_count, m_count) {
@@ -111,9 +94,6 @@ impl ZleEditor {
                 pending.force,
                 total_count,
                 pending.register,
-                state,
-                world,
-                host,
             );
             return;
         }
@@ -141,7 +121,7 @@ impl ZleEditor {
         clippy::too_many_arguments,
         reason = "Vi operator dispatch passes explicit operator metadata alongside ZLE host context"
     )]
-    pub(crate) fn apply_vi_motion_op<W: OsWorld, H: ZleHost<W>>(
+    pub(crate) fn apply_vi_motion_op(
         &mut self,
         op: ViOpKind,
         motion: RecordedMotion,
@@ -149,9 +129,6 @@ impl ZleEditor {
         force: Option<MotionForce>,
         count: usize,
         reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) -> bool {
         let start = self.buffer.cursor_byte();
         let Some(range) = compute_operator_range(
@@ -176,7 +153,7 @@ impl ZleEditor {
         }
 
         let entry = ViInsertEntry::ChangeMotion { motion, force };
-        self.apply_op_range(op, range, reg, entry, count, state, world, host);
+        self.apply_op_range(op, range, reg, entry, count);
         if !self.vi.replaying_repeat && op.is_change() && op != ViOpKind::Change {
             self.vi.last_change = Some(ViChange::OperatorMotion {
                 op,
@@ -193,16 +170,13 @@ impl ZleEditor {
         clippy::too_many_arguments,
         reason = "Vi operator dispatch passes explicit operator metadata alongside ZLE host context"
     )]
-    pub(crate) fn apply_vi_text_object_op<W: OsWorld, H: ZleHost<W>>(
+    pub(crate) fn apply_vi_text_object_op(
         &mut self,
         op: ViOpKind,
         obj: TextObjectKind,
         force: Option<MotionForce>,
         count: usize,
         reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) -> bool {
         let Some(span) = select_text_object(
             self.buffer.text(),
@@ -243,7 +217,7 @@ impl ZleEditor {
         }
 
         let entry = ViInsertEntry::ChangeTextObject { obj, force };
-        self.apply_op_range(op, range, reg, entry, count, state, world, host);
+        self.apply_op_range(op, range, reg, entry, count);
         if !self.vi.replaying_repeat && op.is_change() && op != ViOpKind::Change {
             self.vi.last_change = Some(ViChange::OperatorTextObject {
                 op,
@@ -295,14 +269,11 @@ impl ZleEditor {
         }
     }
 
-    pub(crate) fn apply_visual_op<W: OsWorld, H: ZleHost<W>>(
+    pub(crate) fn apply_visual_op(
         &mut self,
         op: ViOpKind,
         force_linewise: bool,
         reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) {
         let range = self.visual_range(force_linewise || op.always_linewise());
         self.buffer.set_region_active_mode(0);
@@ -317,23 +288,20 @@ impl ZleEditor {
             self.vi.lastcol = None;
             return;
         }
-        self.apply_op_range(op, range, reg, ViInsertEntry::Insert, 1, state, world, host);
+        self.apply_op_range(op, range, reg, ViInsertEntry::Insert, 1);
     }
 
     #[allow(
         clippy::too_many_arguments,
         reason = "Vi operator dispatch passes explicit operator metadata alongside ZLE host context"
     )]
-    fn apply_op_range<W: OsWorld, H: ZleHost<W>>(
+    fn apply_op_range(
         &mut self,
         op: ViOpKind,
         range: OpRange,
         reg: Option<RegisterSpec>,
         change_entry: ViInsertEntry,
         count: usize,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) {
         self.vi.lastcol = None;
         match op {
@@ -365,7 +333,7 @@ impl ZleEditor {
                 self.vi
                     .undo
                     .record_state(self.buffer.text(), self.buffer.cursor_byte());
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
             }
             ViOpKind::Indent | ViOpKind::Unindent => {
                 let (new_text, new_cur) = apply_indent_lines(
@@ -385,12 +353,7 @@ impl ZleEditor {
         }
     }
 
-    pub(crate) fn vi_open_line_below_now<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn vi_open_line_below_now(&mut self) {
         self.vi.lastcol = None;
         let (_, le) = line_bounds(self.buffer.text(), self.buffer.cursor_byte());
         self.vi
@@ -399,15 +362,10 @@ impl ZleEditor {
         self.vi
             .undo
             .record_state(self.buffer.text(), self.buffer.cursor_byte());
-        self.switch_keymap(b"viins", state, world, host);
+        self.switch_keymap(b"viins");
     }
 
-    pub(crate) fn vi_open_line_above_now<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn vi_open_line_above_now(&mut self) {
         self.vi.lastcol = None;
         let (ls, _) = line_bounds(self.buffer.text(), self.buffer.cursor_byte());
         self.vi
@@ -416,7 +374,7 @@ impl ZleEditor {
         self.vi
             .undo
             .record_state(self.buffer.text(), self.buffer.cursor_byte());
-        self.switch_keymap(b"viins", state, world, host);
+        self.switch_keymap(b"viins");
     }
 
     pub(crate) fn vi_replace_chars_now(&mut self, ch: char, count: usize) {
@@ -547,14 +505,7 @@ impl ZleEditor {
         }
     }
 
-    pub(crate) fn vi_substitute_now<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        count: usize,
-        reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn vi_substitute_now(&mut self, count: usize, reg: Option<RegisterSpec>) {
         let cur = self.buffer.cursor_byte();
         let (_, le) = line_bounds(self.buffer.text(), cur);
         let mut end = cur;
@@ -577,17 +528,10 @@ impl ZleEditor {
                 .record_state(self.buffer.text(), self.buffer.cursor_byte());
         }
         self.vi.lastcol = None;
-        self.switch_keymap(b"viins", state, world, host);
+        self.switch_keymap(b"viins");
     }
 
-    pub(crate) fn vi_change_whole_line_now<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        count: usize,
-        reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn vi_change_whole_line_now(&mut self, count: usize, reg: Option<RegisterSpec>) {
         let cur = self.buffer.cursor_byte();
         if let Some(outcome) = eval_recorded_motion(
             self.buffer.text(),
@@ -606,21 +550,11 @@ impl ZleEditor {
                 reg,
                 ViInsertEntry::ChangeWholeLine,
                 count.max(1),
-                state,
-                world,
-                host,
             );
         }
     }
 
-    pub(crate) fn vi_change_eol_now<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        count: usize,
-        reg: Option<RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn vi_change_eol_now(&mut self, count: usize, reg: Option<RegisterSpec>) {
         let cur = self.buffer.cursor_byte();
         let (_, le) = line_bounds(self.buffer.text(), cur);
         let deleted = self.buffer.text()[cur..le].to_owned();
@@ -636,7 +570,7 @@ impl ZleEditor {
                 .record_state(self.buffer.text(), self.buffer.cursor_byte());
         }
         self.vi.lastcol = None;
-        self.switch_keymap(b"viins", state, world, host);
+        self.switch_keymap(b"viins");
     }
 
     pub(crate) fn vi_swap_case_now(&mut self, count: usize) {

@@ -372,6 +372,17 @@ impl EditBuffer {
         self.cursor_byte += advance;
     }
 
+    /// Moves the cursor to the start of the next word (Zsh `forward-word`).
+    pub fn move_to_next_word(&mut self, wordchars: &str) {
+        let tail = &self.text[self.cursor_byte..];
+        let advance = tail
+            .char_indices()
+            .skip_while(|&(_, ch)| is_zsh_word_char(ch, wordchars))
+            .find(|&(_, ch)| is_zsh_word_char(ch, wordchars))
+            .map_or(tail.len(), |(idx, _)| idx);
+        self.cursor_byte += advance;
+    }
+
     /// Moves the cursor backward to the start of the previous word (`M-b` / `C-Left`).
     pub fn move_backward_word(&mut self, wordchars: &str) {
         let head = &self.text[..self.cursor_byte];

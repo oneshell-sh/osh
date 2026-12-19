@@ -612,7 +612,11 @@ fn concat_small_bytes(a: &[u8], b: &[u8]) -> SmallBytes {
 
 fn array_target_scope(state: &ShellState, cmd_name: &[u8], is_global: bool) -> AssignScope {
     if is_global {
-        AssignScope::Global
+        // Zsh `-g` resolves to the innermost visible parameter; Bash `-g` to the global frame.
+        match state.policy.dialect {
+            osh_core::DialectId::Bash => AssignScope::Global,
+            _ => AssignScope::Default,
+        }
     } else if matches!(cmd_name, b"declare" | b"typeset" | b"local") {
         if state.in_function() {
             AssignScope::Local

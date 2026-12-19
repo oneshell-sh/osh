@@ -1,0 +1,182 @@
+//! Runs user widgets with the editor lent to [`ShellState`], so `zle <builtin-widget>` inside a
+//! widget function drives this editor instead of a detached copy of the line.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use osh_core::{ExitStatus, SmallBytes};
+use osh_state::{SharedZleEngine, ShellState, ZleEngine};
+use osh_sys::OsWorld;
+
+use crate::ZleHost;
+use crate::editor::{LoopAction, ZleEditor};
+use crate::input::KeyEvent;
+use crate::sync::{WidgetContext, pull_from_state, push_to_state};
+use crate::widgets::HOST_WIDGETS;
+
+impl ZleEngine for ZleEditor {
+    fn run_widget(&mut self, name: &[u8], state: &mut ShellState) -> Option<ExitStatus> {
+        let name = name.strip_prefix(b".").unwrap_or(name);
+        let (text, cursor) = state.resolve_zle_line();
+        if text != self.buffer.text() {
+            self.buffer.set_text_and_cursor_char(text, cursor);
+        } else {
+            self.buffer.set_cursor_char(cursor);
+        }
+
+        let event = self.widget_event.clone();
+        match self.run_line_widget(name, &event, state) {
+            Some(LoopAction::Accept) => state.zle_accept_line = true,
+            Some(LoopAction::Interrupt) => state.zle_send_break = true,
+            Some(LoopAction::Continue | LoopAction::Eof) => {
+                state.publish_zle_line(self.buffer.lbuffer(), self.buffer.rbuffer());
+            }
+            // The host is busy executing the widget function, so these run right after it.
+            None if HOST_WIDGETS.contains(&name) => {
+                self.deferred_widgets.push(SmallBytes::from_slice(name));
+            }
+            None => return None,
+        }
+        Some(ExitStatus::SUCCESS)
+    }
+}
+
+impl ZleEditor {
+    /// Publishes the line to `$BUFFER` and friends, lends the editor to `state` while `run`
+    /// executes, then reads the line back.
+    pub(crate) fn run_with_line_vars<R>(
+        &mut self,
+        widget: &[u8],
+        keys: &[u8],
+        state: &mut ShellState,
+        run: impl FnOnce(&mut ShellState) -> R,
+    ) -> R {
+        let ctx = WidgetContext {
+            widget,
+            last_widget: self.last_widget.as_bytes(),
+            keys,
+            keymap: self.active_keymap.as_bytes(),
+            pending: self.decoder.pending_len(),
+            keys_queued: state.zle_unread_keys.len(),
+        };
+        let snap = push_to_state(&self.buffer, &ctx, state);
+        let prev_active = std::mem::replace(&mut state.zle_active, true);
+        let lent = Arc::new(Mutex::new(std::mem::take(self)));
+        let prev_engine = state
+            .zle_engine
+            .replace(Arc::clone(&lent) as SharedZleEngine);
+
+        let out = run(state);
+
+        state.zle_engine = prev_engine;
+        *self = std::mem::take(&mut *lent.lock().unwrap_or_else(PoisonError::into_inner));
+        state.zle_active = prev_active;
+        pull_from_state(&mut self.buffer, snap, state);
+        out
+    }
+
+    pub(crate) fn invoke_user_widget<W: OsWorld, H: ZleHost<W>>(
+        &mut self,
+        widget_name: &[u8],
+        func_name: &[u8],
+        event: &KeyEvent,
+        state: &mut ShellState,
+        world: &mut W,
+        host: &mut H,
+    ) {
+        let prev_unread_len = state.zle_unread_keys.len();
+        let prev_event = std::mem::replace(&mut self.widget_event, event.clone());
+        self.run_with_line_vars(widget_name, event.raw.as_bytes(), state, |state| {
+            host.invoke_widget_fn(state, world, func_name, &[])
+        });
+        self.widget_event = prev_event;
+        if state.zle_unread_keys.len() > prev_unread_len {
+            self.fd_injected_unread = false;
+        }
+        self.run_keymap_hook(state, world, host);
+        for name in std::mem::take(&mut self.deferred_widgets) {
+            match self.run_builtin_widget(name.as_bytes(), event, state, world, host) {
+                LoopAction::Accept => state.zle_accept_line = true,
+                LoopAction::Interrupt => state.zle_send_break = true,
+                LoopAction::Continue | LoopAction::Eof => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use osh_core::{DialectId, ExitStatus};
+    use osh_state::{ShellState, Value, VarFlags, ZleEngine};
+
+    use crate::ZleEditor;
+
+    fn assign(state: &mut ShellState, name: &str, val: Value) {
+        let sym = state.intern_str(name);
+        state
+            .scopes
+            .declare_local(sym, Some(val), VarFlags::empty())
+            .expect("ZLE parameters are writable");
+    }
+
+    fn line_after(widgets: &[&str], state: &mut ShellState, ed: &mut ZleEditor) -> (String, usize) {
+        for w in widgets {
+            let status = ed.run_widget(w.as_bytes(), state);
+            assert_eq!(status, Some(ExitStatus::SUCCESS), "{w}");
+        }
+        state.resolve_zle_line()
+    }
+
+    #[test]
+    fn builtin_widgets_act_on_parameters_the_widget_function_changed() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        let mut ed = ZleEditor::new();
+        state.publish_zle_line("echo hel", "");
+
+        // `zsh-autosuggestions` accept: append the suggestion to `$BUFFER`, then move to the end.
+        assign(
+            &mut state,
+            "BUFFER",
+            Value::Scalar("echo hello big world".into()),
+        );
+        let moved = line_after(&["forward-word"], &mut state, &mut ed);
+        assert_eq!(moved, ("echo hello big world".to_owned(), 11));
+        let moved = line_after(&["end-of-line"], &mut state, &mut ed);
+        assert_eq!(moved, ("echo hello big world".to_owned(), 20));
+
+        // The kill ring survives between widget calls.
+        let yanked = line_after(
+            &["backward-kill-word", "beginning-of-line", "yank"],
+            &mut state,
+            &mut ed,
+        );
+        assert_eq!(yanked, ("worldecho hello big ".to_owned(), 5));
+
+        // `$LBUFFER` assigned after a built-in widget is not shadowed by the older `$BUFFER`.
+        assign(&mut state, "LBUFFER", Value::Scalar("print ".into()));
+        assert_eq!(
+            state.resolve_zle_line(),
+            ("print echo hello big ".to_owned(), 6)
+        );
+        assert_eq!(ed.run_widget(b"no-such-widget", &mut state), None);
+    }
+
+    #[test]
+    fn history_and_cursor_bounds_work_from_inside_a_widget() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        state.history.push(0, "first");
+        state.history.push(0, "second");
+        let mut ed = ZleEditor::new();
+        state.publish_zle_line("", "");
+        let up = line_after(&["up-line-or-history"], &mut state, &mut ed);
+        assert_eq!(up.0, "second");
+        let up = line_after(&["up-line-or-history"], &mut state, &mut ed);
+        assert_eq!(up.0, "first");
+        let down = line_after(&["down-line-or-history"], &mut state, &mut ed);
+        assert_eq!(down.0, "second");
+
+        assign(&mut state, "CURSOR", Value::Integer(99));
+        assert_eq!(state.resolve_zle_line().1, 6);
+        assign(&mut state, "CURSOR", Value::Integer(-3));
+        assert_eq!(state.resolve_zle_line().1, 0);
+    }
+}

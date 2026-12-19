@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+mod history;
+
 use osh_core::{ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::{HirUnit, ParamTarget, Subscript};
 use osh_state::zsh_ext::ModuleFeatureKind;
@@ -116,6 +118,10 @@ fn lazy_array_len<W: OsWorld, B: BuiltinDispatcher<W>>(
             _ => 0,
         },
         b"zsh_eval_context" => ctx.state.eval_context.len(),
+        b"historywords" => match history::build_historywords(ctx.state) {
+            ParamVal::Array(v) => v.len(),
+            _ => 0,
+        },
         b"epochtime" => 2,
         _ => return None,
     })
@@ -394,6 +400,9 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"MACHTYPE" | b"CPUTYPE" => ParamVal::Scalar(SmallBytes::from(std::env::consts::ARCH)),
         b"VENDOR" => ParamVal::Scalar(SmallBytes::from(default_vendor())),
         b"HOST" => ParamVal::Scalar(ctx.world.hostname()),
+        b"HISTCMD" => ParamVal::Scalar(SmallBytes::from(
+            history::current_event(ctx.state).to_string(),
+        )),
         b"USERNAME" => ParamVal::Scalar(
             lookup_scope_scalar(ctx, b"USER")
                 .filter(|s| !s.is_empty())
@@ -505,6 +514,8 @@ fn resolve_lazy_value<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"fpath" => build_fpath_array(ctx),
         b"FPATH" => build_fpath_scalar(ctx),
         b"commands" => build_commands_assoc(ctx),
+        b"history" => history::build_history_assoc(ctx.state),
+        b"historywords" => history::build_historywords(ctx.state),
         _ => ParamVal::Unset,
     })
 }
@@ -680,6 +691,7 @@ fn lookup_lazy_assoc_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
             lookup_job_assoc_entry(&ctx.state.jobs, table, k)
         }
         b"langinfo" => lookup_langinfo_entry(ctx, k).map_or(ParamVal::Unset, ParamVal::Scalar),
+        b"history" => history::lookup_history_entry(ctx.state, k),
         _ => return Ok(None),
     };
     Ok(Some(val))

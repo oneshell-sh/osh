@@ -1,10 +1,6 @@
 //! Pure Vi operator range resolution, linewise indent/unindent, `vi-join`, case transforms,
 //! and `.` (`vi-repeat-change`) replay helpers.
 
-use osh_state::ShellState;
-use osh_sys::OsWorld;
-
-use crate::ZleHost;
 use crate::editor::ZleEditor;
 use crate::vi::lines::{
     chars_remaining_on_line, clamp_boundary, clamp_vicmd_cursor, first_non_blank, line_bounds,
@@ -285,13 +281,7 @@ pub(crate) fn swap_char_case(ch: char) -> char {
 
 impl ZleEditor {
     /// Replays `self.vi.last_change` (`vi-repeat-change`, `.`).
-    pub(crate) fn replay_vi_repeat<W: OsWorld, H: ZleHost<W>>(
-        &mut self,
-        override_count: Option<usize>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
-    ) {
+    pub(crate) fn replay_vi_repeat(&mut self, override_count: Option<usize>) {
         let Some(mut change) = self.vi.last_change.clone() else {
             return;
         };
@@ -360,9 +350,7 @@ impl ZleEditor {
                     true,
                     op == ViOpKind::Change,
                 ) {
-                    let _ = self.apply_vi_motion_op(
-                        op, motion, outcome, force, count, register, state, world, host,
-                    );
+                    let _ = self.apply_vi_motion_op(op, motion, outcome, force, count, register);
                 }
             }
             ViChange::OperatorTextObject {
@@ -372,7 +360,7 @@ impl ZleEditor {
                 count,
                 register,
             } => {
-                self.apply_vi_text_object_op(op, obj, force, count, register, state, world, host);
+                self.apply_vi_text_object_op(op, obj, force, count, register);
             }
             ViChange::Put {
                 before,
@@ -387,7 +375,7 @@ impl ZleEditor {
                 count,
                 register,
             } => {
-                self.replay_insert_edit(entry, &actions, count, register, state, world, host);
+                self.replay_insert_edit(entry, &actions, count, register);
             }
         }
         self.vi.replaying_repeat = false;
@@ -397,15 +385,12 @@ impl ZleEditor {
         clippy::too_many_arguments,
         reason = "Insert replay threads entry metadata, actions, and ZLE host context explicitly"
     )]
-    fn replay_insert_edit<W: OsWorld, H: ZleHost<W>>(
+    fn replay_insert_edit(
         &mut self,
         entry: ViInsertEntry,
         actions: &[InsertAction],
         count: usize,
         register: Option<crate::vi::registers::RegisterSpec>,
-        state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) {
         let entered = match entry {
             ViInsertEntry::Insert => {
@@ -436,11 +421,11 @@ impl ZleEditor {
                 true
             }
             ViInsertEntry::OpenBelow => {
-                self.vi_open_line_below_now(state, world, host);
+                self.vi_open_line_below_now();
                 true
             }
             ViInsertEntry::OpenAbove => {
-                self.vi_open_line_above_now(state, world, host);
+                self.vi_open_line_above_now();
                 true
             }
             ViInsertEntry::Replace => {
@@ -448,15 +433,15 @@ impl ZleEditor {
                 true
             }
             ViInsertEntry::Substitute => {
-                self.vi_substitute_now(count, register, state, world, host);
+                self.vi_substitute_now(count, register);
                 true
             }
             ViInsertEntry::ChangeWholeLine => {
-                self.vi_change_whole_line_now(count, register, state, world, host);
+                self.vi_change_whole_line_now(count, register);
                 true
             }
             ViInsertEntry::ChangeEol => {
-                self.vi_change_eol_now(count, register, state, world, host);
+                self.vi_change_eol_now(count, register);
                 true
             }
             ViInsertEntry::ChangeMotion { motion, force } => {
@@ -476,24 +461,14 @@ impl ZleEditor {
                         force,
                         count,
                         register,
-                        state,
-                        world,
-                        host,
                     )
                 } else {
                     false
                 }
             }
-            ViInsertEntry::ChangeTextObject { obj, force } => self.apply_vi_text_object_op(
-                ViOpKind::Change,
-                obj,
-                force,
-                count,
-                register,
-                state,
-                world,
-                host,
-            ),
+            ViInsertEntry::ChangeTextObject { obj, force } => {
+                self.apply_vi_text_object_op(ViOpKind::Change, obj, force, count, register)
+            }
         };
         if !entered {
             return;
@@ -529,6 +504,6 @@ impl ZleEditor {
             self.buffer.set_cursor_byte(prev);
         }
         self.vi.finish_insert_session(self.buffer.cursor_byte());
-        self.switch_keymap(b"vicmd", state, world, host);
+        self.switch_keymap(b"vicmd");
     }
 }

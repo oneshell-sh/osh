@@ -661,7 +661,8 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             return None;
         }
         let inner = &bytes[1..bytes.len() - 1];
-        if is_valid_ident(inner) {
+        // Zsh accepts identifiers and positional names (`{1}<&-` closes the fd held in `$1`).
+        if is_valid_ident(inner) || inner.iter().all(u8::is_ascii_digit) {
             Some(SmallBytes::from_slice(inner))
         } else {
             None

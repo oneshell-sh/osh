@@ -2,9 +2,7 @@
 //! registers, direct edits, undo/redo, and single-char argument dispatch.
 
 use osh_state::ShellState;
-use osh_sys::OsWorld;
 
-use crate::ZleHost;
 use crate::editor::{LoopAction, ZleEditor};
 use crate::input::{KeyEvent, KeyKind};
 use crate::vi::lines::{
@@ -89,13 +87,11 @@ impl ZleEditor {
     }
 
     /// Handles a single raw character argument for `r`, `f`/`F`/`t`/`T`, `m`, `` ` ``, `'`, `"`.
-    pub(crate) fn handle_vi_char_arg<W: OsWorld, H: ZleHost<W>>(
+    pub(crate) fn handle_vi_char_arg(
         &mut self,
         arg: PendingCharArg,
         event: &KeyEvent,
         state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) -> LoopAction {
         let ch = match event.kind {
             KeyKind::Char(c) if c != '\x1b' => c,
@@ -130,7 +126,7 @@ impl ZleEditor {
             }
             PendingCharArg::FindChar(dir) => {
                 self.vi.last_find = Some((dir, ch));
-                self.execute_vi_motion(RecordedMotion::FindChar { dir, ch }, state, world, host);
+                self.execute_vi_motion(RecordedMotion::FindChar { dir, ch }, state);
             }
             PendingCharArg::SetMark => {
                 self.vi.set_mark(ch, self.buffer.cursor_byte());
@@ -138,12 +134,7 @@ impl ZleEditor {
             PendingCharArg::GotoMark { linewise } => {
                 let prev_pos = self.buffer.cursor_byte();
                 if self.vi.get_mark(ch).is_some() {
-                    self.execute_vi_motion(
-                        RecordedMotion::GotoMark { ch, linewise },
-                        state,
-                        world,
-                        host,
-                    );
+                    self.execute_vi_motion(RecordedMotion::GotoMark { ch, linewise }, state);
                     if self.vi.pending_op.is_none() {
                         self.vi.set_mark('`', prev_pos);
                     }
@@ -158,13 +149,11 @@ impl ZleEditor {
 
     /// Dispatches a Vi built-in widget. Returns `Some(action)` if handled by the Vi engine,
     /// or `None` to fall back to general built-in widget dispatch.
-    pub(crate) fn try_run_vi_widget<W: OsWorld, H: ZleHost<W>>(
+    pub(crate) fn try_run_vi_widget(
         &mut self,
         name: &[u8],
         event: &KeyEvent,
         state: &mut ShellState,
-        world: &mut W,
-        host: &mut H,
     ) -> Option<LoopAction> {
         // Numeric prefix accumulation in vicmd/viopp/visual.
         if self.active_keymap.as_bytes() == b"vicmd" {
@@ -180,7 +169,7 @@ impl ZleEditor {
                     self.vi.push_digit(0);
                     return Some(LoopAction::Continue);
                 }
-                self.execute_vi_motion(RecordedMotion::LineStart, state, world, host);
+                self.execute_vi_motion(RecordedMotion::LineStart, state);
                 return Some(LoopAction::Continue);
             }
         }
@@ -213,7 +202,7 @@ impl ZleEditor {
                 _ => {
                     if let Some(op_kind) = widget_to_op_kind(name) {
                         if op_kind == pending.kind {
-                            self.execute_vi_motion(RecordedMotion::SameLine, state, world, host);
+                            self.execute_vi_motion(RecordedMotion::SameLine, state);
                         } else {
                             self.vi.pending_op = None;
                             self.vi.numeric = None;
@@ -239,7 +228,7 @@ impl ZleEditor {
                 self.vi.pending_register = None;
                 self.vi.numeric = None;
                 self.buffer.set_region_active_mode(0);
-                self.switch_keymap(b"vicmd", state, world, host);
+                self.switch_keymap(b"vicmd");
                 return Some(LoopAction::Continue);
             }
             b"deactivate-region" => {
@@ -313,12 +302,7 @@ impl ZleEditor {
             }
             b"vi-repeat-find" => {
                 if let Some((dir, ch)) = self.vi.last_find {
-                    self.execute_vi_motion(
-                        RecordedMotion::FindChar { dir, ch },
-                        state,
-                        world,
-                        host,
-                    );
+                    self.execute_vi_motion(RecordedMotion::FindChar { dir, ch }, state);
                 }
                 return Some(LoopAction::Continue);
             }
@@ -330,8 +314,6 @@ impl ZleEditor {
                             ch,
                         },
                         state,
-                        world,
-                        host,
                     );
                 }
                 return Some(LoopAction::Continue);
@@ -341,7 +323,7 @@ impl ZleEditor {
                 self.vi.lastcol = None;
                 self.vi
                     .begin_insert_session(ViInsertEntry::Insert, count, None, false);
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
                 return Some(LoopAction::Continue);
             }
             b"vi-add-next" => {
@@ -355,7 +337,7 @@ impl ZleEditor {
                 }
                 self.vi
                     .begin_insert_session(ViInsertEntry::AddNext, count, None, false);
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
                 return Some(LoopAction::Continue);
             }
             b"vi-insert-bol" => {
@@ -366,7 +348,7 @@ impl ZleEditor {
                     .set_cursor_byte(first_non_blank(self.buffer.text(), ls, le));
                 self.vi
                     .begin_insert_session(ViInsertEntry::InsertBol, count, None, false);
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
                 return Some(LoopAction::Continue);
             }
             b"vi-add-eol" => {
@@ -376,17 +358,17 @@ impl ZleEditor {
                 self.buffer.set_cursor_byte(le);
                 self.vi
                     .begin_insert_session(ViInsertEntry::AddEol, count, None, false);
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
                 return Some(LoopAction::Continue);
             }
             b"vi-open-line-below" => {
                 self.vi.take_numeric();
-                self.vi_open_line_below_now(state, world, host);
+                self.vi_open_line_below_now();
                 return Some(LoopAction::Continue);
             }
             b"vi-open-line-above" => {
                 self.vi.take_numeric();
-                self.vi_open_line_above_now(state, world, host);
+                self.vi_open_line_above_now();
                 return Some(LoopAction::Continue);
             }
             b"vi-replace" => {
@@ -394,7 +376,7 @@ impl ZleEditor {
                 self.vi.lastcol = None;
                 self.vi
                     .begin_insert_session(ViInsertEntry::Replace, count, None, true);
-                self.switch_keymap(b"viins", state, world, host);
+                self.switch_keymap(b"viins");
                 return Some(LoopAction::Continue);
             }
             b"vi-replace-chars" => {
@@ -415,13 +397,13 @@ impl ZleEditor {
             b"vi-substitute" => {
                 let count = self.vi.take_numeric().unwrap_or(1);
                 let reg = self.vi.pending_register.take();
-                self.vi_substitute_now(count, reg, state, world, host);
+                self.vi_substitute_now(count, reg);
                 return Some(LoopAction::Continue);
             }
             b"vi-change-whole-line" => {
                 let count = self.vi.take_numeric().unwrap_or(1);
                 let reg = self.vi.pending_register.take();
-                self.vi_change_whole_line_now(count, reg, state, world, host);
+                self.vi_change_whole_line_now(count, reg);
                 return Some(LoopAction::Continue);
             }
             b"vi-change-eol" => {
@@ -429,9 +411,9 @@ impl ZleEditor {
                 let reg = self.vi.pending_register.take();
                 if self.buffer.region_active_mode() != 0 {
                     // Test 55: `C` in char-visual acts linewise!
-                    self.apply_visual_op(ViOpKind::Change, true, reg, state, world, host);
+                    self.apply_visual_op(ViOpKind::Change, true, reg);
                 } else {
-                    self.vi_change_eol_now(count, reg, state, world, host);
+                    self.vi_change_eol_now(count, reg);
                 }
                 return Some(LoopAction::Continue);
             }
@@ -506,9 +488,6 @@ impl ZleEditor {
                         None,
                         count,
                         reg,
-                        state,
-                        world,
-                        host,
                     );
                 }
                 return Some(LoopAction::Continue);
@@ -581,7 +560,7 @@ impl ZleEditor {
             }
             b"vi-repeat-change" => {
                 let count = self.vi.take_numeric();
-                self.replay_vi_repeat(count, state, world, host);
+                self.replay_vi_repeat(count);
                 return Some(LoopAction::Continue);
             }
             // Operators (`d`, `c`, `y`, `>`, `<`, `g~`, `gu`, `gU`).
@@ -590,7 +569,7 @@ impl ZleEditor {
                 let reg = self.vi.pending_register.take();
                 if self.buffer.region_active_mode() != 0 {
                     self.vi.take_numeric();
-                    self.apply_visual_op(op, false, reg, state, world, host);
+                    self.apply_visual_op(op, false, reg);
                 } else {
                     let op_count = self.vi.take_numeric();
                     self.vi.pending_op = Some(PendingViOp {
@@ -605,7 +584,7 @@ impl ZleEditor {
             // Text objects (`aw`, `iw`, `aW`, `iW`, `aa`, `ia`).
             _ if widget_to_text_object(name).is_some() => {
                 let obj = widget_to_text_object(name).unwrap_or(TextObjectKind::Around);
-                self.execute_text_object(obj, state, world, host);
+                self.execute_text_object(obj);
                 return Some(LoopAction::Continue);
             }
             // Pure Vi motions.
@@ -613,13 +592,21 @@ impl ZleEditor {
                 if self.active_keymap.as_bytes() == b"vicmd"
                     && let Some(motion) = widget_to_motion(name, true)
                 {
-                    self.execute_vi_motion(motion, state, world, host);
+                    self.execute_vi_motion(motion, state);
                     return Some(LoopAction::Continue);
                 }
             }
         }
         None
     }
+}
+
+/// Returns `true` when `name` supplies the range for a pending operator.
+#[must_use]
+pub(crate) fn is_vi_range_widget(name: &[u8]) -> bool {
+    widget_to_op_kind(name).is_some()
+        || widget_to_text_object(name).is_some()
+        || widget_to_motion(name, true).is_some()
 }
 
 #[must_use]
