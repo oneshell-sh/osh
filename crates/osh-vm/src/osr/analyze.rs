@@ -13,7 +13,6 @@ use smallvec::SmallVec;
 use crate::osr::analyze_helpers::{
     compute_definitely_written, extract_pure_literal, flatten_seq, has_no_param_mods,
     is_flow_count_one, is_plain_named_param, prescan_var_hints, unwrap_single_part,
-    word_has_subscript_flags,
 };
 use crate::osr::inline_call::try_analyze_inline_call;
 use crate::osr::int_text::parse_canonical_decimal;
@@ -215,7 +214,7 @@ impl<'a> Analyzer<'a> {
         idx
     }
 
-    pub(super) fn use_array_var(&mut self, sym: Symbol) -> Option<u16> {
+    pub(super) fn use_array_var(&mut self, sym: Symbol, is_write: bool) -> Option<u16> {
         if self.is_forbidden_sym(sym)
             || self.int_index.contains_key(&sym)
             || self.bytes_index.contains_key(&sym)
@@ -224,6 +223,7 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         if let Some(&slot) = self.array_index.get(&sym) {
+            self.array_vars[slot as usize].written |= is_write;
             return Some(slot);
         }
         let slot = u16::try_from(self.array_vars.len()).ok()?;
@@ -231,6 +231,7 @@ impl<'a> Analyzer<'a> {
         self.array_vars.push(OsrArrayVar {
             sym,
             arr_slot: slot,
+            written: is_write,
         });
         Some(slot)
     }
@@ -381,6 +382,9 @@ impl<'a> Analyzer<'a> {
                         OsrStmt::Continue
                     });
                 }
+                if let Some(cond) = self.analyze_const_command(cmd) {
+                    return Some(OsrStmt::Cond(cond));
+                }
                 try_analyze_inline_call(self, cmd)
             }
             Stmt::Simple(cmd) if cmd.args.is_empty() && cmd.redirs.is_empty() => {
@@ -397,22 +401,7 @@ impl<'a> Analyzer<'a> {
                             seq.push(self.analyze_var_assign(dst_sym, rhs_word)?);
                         }
                         AssignTarget::Subscript { var, index } => {
-                            if !matches!(self.runtime_value_kind(var), Some(Value::AssocArray(_))) {
-                                return None;
-                            }
-                            if word_has_subscript_flags(self.unit, index) {
-                                return None;
-                            }
-                            let key = self.analyze_assign_bytes_word(index)?;
-                            let val = self.analyze_assign_bytes_word(rhs_word)?;
-                            let assoc_slot = self.use_assoc_var(var, true)?;
-                            self.has_assoc_set = true;
-                            seq.push(OsrStmt::AssocSet {
-                                assoc_slot,
-                                var_sym: var,
-                                key,
-                                val,
-                            });
+                            seq.push(self.analyze_subscript_assign(var, index, rhs_word)?);
                         }
                     }
                 }

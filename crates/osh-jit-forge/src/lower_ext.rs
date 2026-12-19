@@ -229,6 +229,7 @@ mod tests {
                 nocase: false,
                 strip_nuls: false,
                 arrays: &[],
+                owned_arrays: &mut [],
                 assoc_maps: &mut assocs,
                 pending_signals: &pending,
                 scope_epoch: &epoch,

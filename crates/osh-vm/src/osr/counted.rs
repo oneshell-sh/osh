@@ -194,6 +194,9 @@ fn stmt_writes_int_var(unit: &HirUnit, stmt: &OsrStmt, iv: usize, iv_sym: Symbol
         OsrStmt::AssocSet { key, val, .. } => {
             bytes_expr_writes_sym(unit, key, iv_sym) || bytes_expr_writes_sym(unit, val, iv_sym)
         }
+        OsrStmt::ArraySet { index, val, .. } => {
+            int_expr_writes_sym(unit, index, iv_sym) || bytes_expr_writes_sym(unit, val, iv_sym)
+        }
         OsrStmt::If {
             branches,
             else_body,
@@ -270,6 +273,7 @@ fn arith_writes_sym(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
             | ArithExpr::PostInc { var, index }
             | ArithExpr::PostDec { var, index },
         ) => *var == sym || index.is_some_and(|i| arith_writes_sym(unit, i, sym)),
+        Some(ArithExpr::Subscript { index, .. }) => arith_writes_sym(unit, *index, sym),
         Some(ArithExpr::Unary { expr, .. } | ArithExpr::Format { expr, .. }) => {
             arith_writes_sym(unit, *expr, sym)
         }

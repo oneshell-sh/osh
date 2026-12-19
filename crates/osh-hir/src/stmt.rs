@@ -19,6 +19,9 @@ pub struct HirUnit {
     pub for_extra_vars: Vec<(StmtId, SmallVec<[Symbol; 2]>)>,
     /// Optional C-precedence alternate arithmetic roots for Zsh `C_PRECEDENCES` runtime option.
     pub arith_c_prec: Vec<(ArithId, ArithId)>,
+    /// Arithmetic form of array assignment subscripts such as `a[i % 8 + 1]=x`, keyed by the
+    /// subscript word. Only Tier-2 uses it; Tier-1 expands the word and evaluates its text.
+    pub subscript_ariths: Vec<(WordId, ArithId)>,
     /// Byte offset in the original source where `source` begins.
     pub source_byte_base: u32,
     /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
@@ -46,6 +49,7 @@ impl HirUnit {
             conds: Vec::new(),
             for_extra_vars: Vec::new(),
             arith_c_prec: Vec::new(),
+            subscript_ariths: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,
             func_line_base: None,
@@ -63,6 +67,26 @@ impl HirUnit {
             }
         }
         None
+    }
+
+    /// Returns the arithmetic form recorded for an assignment subscript word, if any.
+    #[must_use]
+    pub fn subscript_arith_for(&self, index: WordId) -> Option<ArithId> {
+        self.subscript_ariths
+            .iter()
+            .find_map(|&(word, arith)| (word == index).then_some(arith))
+    }
+
+    /// Returns `true` when subscript text is worth recording in [`Self::subscript_ariths`]:
+    /// an operator expression free of quoting, command substitution, flags, and slices.
+    #[must_use]
+    pub fn subscript_is_operator_expr(raw: &[u8]) -> bool {
+        !raw.starts_with(b"(")
+            && !raw.windows(2).any(|w| w == b"$(")
+            && raw.iter().any(|b| b"+-*/%".contains(b))
+            && raw
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b"_$(){}[] \t+-*/%<>=!&|?:".contains(&b))
     }
 
     /// Computes the 1-based original file line number for a byte offset inside `self.source`.

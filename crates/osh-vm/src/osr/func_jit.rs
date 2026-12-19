@@ -228,6 +228,7 @@ impl ShellVm {
                 nocase: compiled.pattern_opts.nocase,
                 strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
                 arrays: &arrays,
+                owned_arrays: &mut [],
                 assoc_maps: &mut assoc_maps,
                 pending_signals: world.pending_signals_atomic(),
                 scope_epoch: &scope_epoch,

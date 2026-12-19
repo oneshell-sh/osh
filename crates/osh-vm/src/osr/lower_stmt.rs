@@ -1,15 +1,15 @@
 //! Structured statement, condition, and expression SSA MIR lowering for Forge OSR loops.
 
 use osh_core::{ArrayBase, SmallBytes, Span, Symbol};
-use osh_hir::{
-    ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamOp, WordPart,
-};
+use osh_hir::{ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, ParamOp, WordPart};
 use osh_mir::{
     CmpOp, CompiledPattern, DeoptPointId, LocalSlot, MirBlockId, MirBuilder, MirTy, MirVal,
 };
 use rustc_hash::FxHashMap;
 
-use crate::osr::plan::{OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar, OsrStmt};
+use crate::osr::plan::{
+    OsrArrayVar, OsrBytesExpr, OsrBytesVar, OsrCond, OsrIntExpr, OsrIntVar, OsrStmt,
+};
 
 /// SSA values live across control-flow merges inside a lowered OSR loop body.
 #[derive(Clone)]
@@ -62,6 +62,7 @@ pub(super) struct MirLowerCtx<'a> {
     pub(super) bytes_dirty_idx: &'a [Option<usize>],
     pub(super) dirty_slots: &'a [LocalSlot],
     pub(super) array_base: ArrayBase,
+    pub(super) array_vars: &'a [OsrArrayVar],
     pub(super) has_fallible: bool,
     /// Unquoted inlined-call arguments undergo field splitting or globbing.
     pub(super) args_split: bool,
@@ -198,6 +199,11 @@ impl MirLowerCtx<'_> {
                 live2.status = self.b.const_int(0, self.span);
                 Some(live2)
             }
+            OsrStmt::ArraySet {
+                arr_slot,
+                index,
+                val,
+            } => self.lower_array_set(*arr_slot, index, val, live),
             OsrStmt::If {
                 branches,
                 else_body,
@@ -649,19 +655,7 @@ impl MirLowerCtx<'_> {
                 let rhs = self.lower_arith_val(value, cur_ints, cur_bytes, cur_dirty)?;
                 let idx = *self.int_index.get(&target)?;
                 let lhs = cur_ints[idx];
-                let res = match op {
-                    ArithAssignOp::Assign => rhs,
-                    ArithAssignOp::AddAssign => self.b.iadd(lhs, rhs, self.span),
-                    ArithAssignOp::SubAssign => self.b.isub(lhs, rhs, self.span),
-                    ArithAssignOp::MulAssign => self.b.imul(lhs, rhs, self.span),
-                    ArithAssignOp::DivAssign => self.b.idiv(lhs, rhs, self.span),
-                    ArithAssignOp::RemAssign => {
-                        let q = self.b.idiv(lhs, rhs, self.span);
-                        let prod = self.b.imul(q, rhs, self.span);
-                        self.b.isub(lhs, prod, self.span)
-                    }
-                    _ => return None,
-                };
+                let res = self.apply_assign_op(op, lhs, rhs)?;
                 cur_ints[idx] = res;
                 self.mark_int_dirty(idx, cur_dirty);
                 Some(res)
@@ -702,7 +696,7 @@ impl MirLowerCtx<'_> {
                 let _ = self.lower_arith_val(lhs, cur_ints, cur_bytes, cur_dirty)?;
                 self.lower_arith_val(rhs, cur_ints, cur_bytes, cur_dirty)
             }
-            _ => None,
+            _ => self.lower_arith_element(id, cur_ints, cur_bytes, cur_dirty),
         }
     }
 

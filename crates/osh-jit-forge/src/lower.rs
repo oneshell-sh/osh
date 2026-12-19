@@ -8,14 +8,15 @@ use osh_mir::{
 };
 
 use crate::abi::{
-    JitCompileError, JitExecCtx, JitExitCode, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL,
-    RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL,
-    RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL,
+    JitCompileError, JitExecCtx, JitExitCode, RT_ARRAY_COMMIT_SYMBOL, RT_ARRAY_GET_INT_SYMBOL,
+    RT_ARRAY_GET_SYMBOL, RT_ARRAY_SET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL,
+    RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
+    RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL,
     RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 use crate::lower_ext::compute_rpo;
 use crate::osr_rt::{
-    FAST_SLICE_LEN_OFFSET, FAST_SLICE_SHIFT, OSR_BRIDGE_FAST_PATS_PTR_OFFSET,
+    FAST_SLICE_LEN_OFFSET, FAST_SLICE_SHIFT, NOT_CANONICAL_INT, OSR_BRIDGE_FAST_PATS_PTR_OFFSET,
     OSR_BRIDGE_SLICES_PTR_OFFSET,
 };
 
@@ -83,7 +84,10 @@ const H_ASSOC_SET: usize = 8;
 const H_ASSOC_EXISTS: usize = 9;
 const H_INT_TO_BYTES: usize = 10;
 const H_BYTES_CONCAT: usize = 11;
-const H_COUNT: usize = 12;
+const H_ARR_GET_INT: usize = 12;
+const H_ARR_SET: usize = 13;
+const H_ARR_COMMIT: usize = 14;
+const H_COUNT: usize = 15;
 
 pub(crate) struct Lowerer<'a, 'b> {
     mir: &'a MirFunction,
@@ -389,6 +393,38 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     &[self.ctx_ptr, a, idx, base],
                 )?;
                 self.def(dst, res);
+            }
+            MirInst::ArrayGetInt {
+                dst,
+                arr_slot,
+                index,
+                one_based,
+            } => {
+                let a = self.c64(i64::from(arr_slot));
+                let base = self.c64(i64::from(one_based));
+                let args = [self.ctx_ptr, a, self.val(index), base];
+                let res = self.call_helper_i64(H_ARR_GET_INT, RT_ARRAY_GET_INT_SYMBOL, &args)?;
+                let failed = self.builder.icmp_imm(IntCC::Eq, res, NOT_CANONICAL_INT);
+                self.emit_cold_guard(failed, 0, JitExitCode::DeoptRuntimeError);
+                self.def(dst, res);
+            }
+            MirInst::ArraySet {
+                arr_slot,
+                index,
+                val,
+                one_based,
+            } => {
+                let a = self.c64(i64::from(arr_slot));
+                let base = self.c64(i64::from(one_based));
+                let args = [self.ctx_ptr, a, self.val(index), self.val(val), base];
+                let ok = self.call_helper_i64(H_ARR_SET, RT_ARRAY_SET_SYMBOL, &args)?;
+                let failed = self.builder.icmp_imm(IntCC::Eq, ok, 0);
+                self.emit_cold_guard(failed, 0, JitExitCode::DeoptRuntimeError);
+            }
+            MirInst::ArrayCommit => {
+                let callee =
+                    self.ensure_helper(H_ARR_COMMIT, RT_ARRAY_COMMIT_SYMBOL, &[Type::I64], &[])?;
+                let _ = self.builder.call(callee, &[self.ctx_ptr], &[]);
             }
             MirInst::AssocGet {
                 dst,

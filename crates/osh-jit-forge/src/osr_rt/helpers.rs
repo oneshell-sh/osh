@@ -1,15 +1,17 @@
 //! `extern "C"` leaf runtime helper trampolines invoked by Forge-compiled OSR machine code.
 
 use crate::abi::{
-    JitExecCtx, RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL,
-    RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL,
-    RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL,
-    RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    JitExecCtx, RT_ARRAY_COMMIT_SYMBOL, RT_ARRAY_GET_INT_SYMBOL, RT_ARRAY_GET_SYMBOL,
+    RT_ARRAY_SET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL,
+    RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL,
+    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
+    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 use crate::osr_ops::{
     match_compiled_pattern, resolve_dense_read_index, strip_nul_bytes, trim_prefix_range,
     trim_suffix_range,
 };
+use crate::osr_rt::arrays::parse_element_int;
 use crate::osr_rt::{FastSlice, OsrBridge, SliceOrigin, VAR_POOL_WIDTH};
 use osh_core::SmallBytes;
 use osh_mir::CompiledPattern;
@@ -34,6 +36,9 @@ pub fn default_runtime_helpers() -> RuntimeHelpers {
             .register(RT_PATTERN_MATCH_SYMBOL, osh_rt_pattern_match as *const ())
             .register(RT_BYTES_COPY_SYMBOL, osh_rt_bytes_copy as *const ())
             .register(RT_ARRAY_GET_SYMBOL, osh_rt_array_get as *const ())
+            .register(RT_ARRAY_GET_INT_SYMBOL, osh_rt_array_get_int as *const ())
+            .register(RT_ARRAY_SET_SYMBOL, osh_rt_array_set as *const ())
+            .register(RT_ARRAY_COMMIT_SYMBOL, osh_rt_array_commit as *const ())
             .register(RT_ASSOC_GET_SYMBOL, osh_rt_assoc_get as *const ())
             .register(RT_ASSOC_SET_SYMBOL, osh_rt_assoc_set as *const ())
             .register(RT_ASSOC_EXISTS_SYMBOL, osh_rt_assoc_exists as *const ())
@@ -370,6 +375,17 @@ pub(super) extern "C" fn osh_rt_array_get(
     // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
     let aidx = arr_slot as usize;
+    if let Some(Some(array)) = bridge.owned_arrays.get(aidx) {
+        // The element may be overwritten while the result is live, so hand out a copy.
+        let Some(val) = array.get(index, one_based != 0).cloned() else {
+            return bridge.empty_slot_idx as i64;
+        };
+        let dst_idx = bridge.alloc_scratch_slot();
+        if !bridge.write_owned(dst_idx, val) {
+            return bridge.empty_slot_idx as i64;
+        }
+        return dst_idx as i64;
+    }
     let Some(&elems) = bridge.arrays.get(aidx) else {
         return bridge.empty_slot_idx as i64;
     };
@@ -395,6 +411,47 @@ pub(super) extern "C" fn osh_rt_array_get(
     }
     bridge.origins[dst_idx] = SliceOrigin::Array { arr_idx, elem_idx };
     dst_idx as i64
+}
+
+pub(super) extern "C" fn osh_rt_array_get_int(
+    ctx_ptr: *mut JitExecCtx,
+    arr_slot: i64,
+    index: i64,
+    one_based: i64,
+) -> i64 {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    let aidx = arr_slot as usize;
+    let one_based = one_based != 0;
+    let elem = match bridge.owned_arrays.get(aidx) {
+        Some(Some(array)) => array.get(index, one_based),
+        _ => bridge.arrays.get(aidx).and_then(|elems| {
+            resolve_dense_read_index(index, elems.len(), one_based).map(|pos| &elems[pos])
+        }),
+    };
+    elem.map_or(0, |e| parse_element_int(e.as_bytes()))
+}
+
+pub(super) extern "C" fn osh_rt_array_set(
+    ctx_ptr: *mut JitExecCtx,
+    arr_slot: i64,
+    index: i64,
+    val: i64,
+    one_based: i64,
+) -> i64 {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    let mut val = bridge.materialize_slice(val as usize);
+    if bridge.strip_nuls {
+        val = strip_nul_bytes(val);
+    }
+    i64::from(bridge.set_array_element(arr_slot as usize, index, val, one_based != 0))
+}
+
+pub(super) extern "C" fn osh_rt_array_commit(ctx_ptr: *mut JitExecCtx) {
+    // SAFETY: `invoke_osr*` supplies a valid `JitExecCtx` owning `OsrBridge`.
+    let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
+    bridge.array_undo.clear();
 }
 
 pub(super) extern "C" fn osh_rt_assoc_get(

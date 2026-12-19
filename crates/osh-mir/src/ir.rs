@@ -165,6 +165,25 @@ pub enum MirInst {
         index: MirVal,
         one_based: bool,
     },
+    /// Reads an array element as an integer. Deoptimizes unless its text is empty (`0`) or
+    /// canonical decimal.
+    ArrayGetInt {
+        dst: MirVal,
+        arr_slot: u16,
+        index: MirVal,
+        one_based: bool,
+    },
+    /// Writes an array element in place. Deoptimizes, without writing, when `index` needs Tier-1
+    /// semantics (invalid, before the start, or far past the end).
+    ArraySet {
+        arr_slot: u16,
+        index: MirVal,
+        val: MirVal,
+        one_based: bool,
+    },
+    /// Makes earlier `ArraySet` writes permanent. Any later deoptimization rolls back only the
+    /// writes that follow.
+    ArrayCommit,
     TrimFast {
         dst: MirVal,
         src: MirVal,
@@ -281,6 +300,7 @@ impl MirInst {
             | Self::PatternMatch { dst, .. }
             | Self::BytesCopy { dst, .. }
             | Self::ArrayGet { dst, .. }
+            | Self::ArrayGetInt { dst, .. }
             | Self::TrimFast { dst, .. }
             | Self::ReplaceFast { dst, .. }
             | Self::AssocGet { dst, .. }
@@ -298,6 +318,8 @@ impl MirInst {
             | Self::StoreLocalBytes { .. }
             | Self::StoreDynVar { .. }
             | Self::AssocSet { .. }
+            | Self::ArraySet { .. }
+            | Self::ArrayCommit
             | Self::GuardEpoch { .. }
             | Self::Safepoint { .. }
             | Self::LoopBackedgeTick { .. } => None,
@@ -316,6 +338,7 @@ impl MirInst {
             | Self::ParamExpandGeneral { .. }
             | Self::WordBuild { .. }
             | Self::ExecPipeline { .. }
+            | Self::ArrayCommit
             | Self::Safepoint { .. }
             | Self::LoopBackedgeTick { .. } => {}
             Self::IAdd { lhs, rhs, .. }
@@ -343,11 +366,16 @@ impl MirInst {
             | Self::PatternMatch { src: v, .. }
             | Self::BytesCopy { src: v, .. }
             | Self::ArrayGet { index: v, .. }
+            | Self::ArrayGetInt { index: v, .. }
             | Self::TrimFast { src: v, .. }
             | Self::AssocGet { key: v, .. }
             | Self::AssocExists { key: v, .. }
             | Self::ExecBuiltinFast { argv: v, .. }
             | Self::CallShellFunc { argv: v, .. } => f(v),
+            Self::ArraySet { index, val, .. } => {
+                f(index);
+                f(val);
+            }
             Self::AssocSet { key, val, .. } => {
                 f(key);
                 f(val);
@@ -390,6 +418,7 @@ impl MirInst {
             | Self::ParamExpandGeneral { .. }
             | Self::WordBuild { .. }
             | Self::ExecPipeline { .. }
+            | Self::ArrayCommit
             | Self::Safepoint { .. }
             | Self::LoopBackedgeTick { .. } => {}
             Self::IAdd { lhs, rhs, .. }
@@ -417,11 +446,16 @@ impl MirInst {
             | Self::PatternMatch { src: v, .. }
             | Self::BytesCopy { src: v, .. }
             | Self::ArrayGet { index: v, .. }
+            | Self::ArrayGetInt { index: v, .. }
             | Self::TrimFast { src: v, .. }
             | Self::AssocGet { key: v, .. }
             | Self::AssocExists { key: v, .. }
             | Self::ExecBuiltinFast { argv: v, .. }
             | Self::CallShellFunc { argv: v, .. } => f(v),
+            Self::ArraySet { index, val, .. } => {
+                f(index);
+                f(val);
+            }
             Self::AssocSet { key, val, .. } => {
                 f(key);
                 f(val);

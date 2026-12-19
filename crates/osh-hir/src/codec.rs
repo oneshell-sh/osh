@@ -141,6 +141,7 @@ pub fn remap_hir_unit_for_archive(
         conds: unit.conds.clone(),
         for_extra_vars: unit.for_extra_vars.clone(),
         arith_c_prec: unit.arith_c_prec.clone(),
+        subscript_ariths: unit.subscript_ariths.clone(),
         source_byte_base: unit.source_byte_base,
         source_line_base: unit.source_line_base,
         func_line_base: unit.func_line_base,

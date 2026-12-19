@@ -142,15 +142,17 @@ impl ZshParser<'_, '_, '_, '_> {
                 return Ok(None);
             }
             let var = self.interner.intern(&lhs[..lb]);
+            let raw = &lhs[lb + 1..lhs.len() - 1];
             let index = {
                 let mut ctx = self.word_ctx();
-                let word = crate::param::parse_subscript_word(
-                    &lhs[lb + 1..lhs.len() - 1],
-                    false,
-                    span,
-                    &mut ctx,
-                )?;
-                ctx.unit.alloc_word(word, span)
+                let word = crate::param::parse_subscript_word(raw, false, span, &mut ctx)?;
+                let word_id = ctx.unit.alloc_word(word, span);
+                if osh_hir::HirUnit::subscript_is_operator_expr(raw)
+                    && let Ok(arith) = crate::arith::parse_arith_expr(raw, span, &mut ctx)
+                {
+                    ctx.unit.subscript_ariths.push((word_id, arith));
+                }
+                word_id
             };
             Ok(Some(AssignTarget::Subscript { var, index }))
         } else if is_valid_assign_var(lhs, posix_id) {

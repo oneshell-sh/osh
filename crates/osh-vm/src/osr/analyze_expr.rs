@@ -3,7 +3,8 @@
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, BlockScopeKind, CondExpr, CondId,
-    ListOp, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId, WordPart,
+    ListOp, ParamExpand, ParamOp, ParamTarget, SimpleCmd, Stmt, StmtId, Subscript, WordId,
+    WordPart,
 };
 use osh_mir::{CmpOp, CompiledPattern};
 use osh_state::Value;
@@ -131,7 +132,7 @@ impl Analyzer<'_> {
                 self.check_arith(*lhs)?;
                 self.check_arith(*rhs)
             }
-            _ => None,
+            _ => self.check_arith_element(id),
         }
     }
 
@@ -317,7 +318,7 @@ impl Analyzer<'_> {
                     key: Box::new(key),
                 })
             }
-            Value::DenseArray(_) => {
+            Value::DenseArray(_) | Value::SparseArray(_) => {
                 let index = match sub {
                     Subscript::Index(aid) | Subscript::IndexOrKey { arith: aid, .. } => {
                         self.check_arith(*aid)?;
@@ -331,7 +332,7 @@ impl Analyzer<'_> {
                     }
                     _ => return None,
                 };
-                let arr_slot = self.use_array_var(sym)?;
+                let arr_slot = self.use_array_var(sym, false)?;
                 self.has_array_index_get = true;
                 Some(OsrBytesExpr::ArrayGet {
                     arr_slot,
@@ -342,6 +343,28 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Analyzes a bare `:`, `true`, or `false` as a constant condition.
+    pub(super) fn analyze_const_command(&mut self, cmd: &SimpleCmd) -> Option<OsrCond> {
+        if cmd.args.len() != 1 || !cmd.assigns.is_empty() || !cmd.redirs.is_empty() {
+            return None;
+        }
+        let name = extract_pure_literal(&self.unit.word(cmd.args[0])?.0.parts)?;
+        let (builtin, op): (&'static [u8], _) = match name.as_bytes() {
+            b":" => (b":", CmpOp::Eq),
+            b"true" => (b"true", CmpOp::Eq),
+            b"false" => (b"false", CmpOp::Ne),
+            _ => return None,
+        };
+        if !self.checked_builtins.contains(&builtin) {
+            self.checked_builtins.push(builtin);
+        }
+        Some(OsrCond::IntCmp {
+            op,
+            lhs: OsrIntExpr::Const(0),
+            rhs: OsrIntExpr::Const(0),
+        })
+    }
+
     pub(super) fn analyze_cond_stmt(&mut self, stmt_id: StmtId) -> Option<OsrCond> {
         let stmt = &self.unit.stmt(stmt_id)?.0;
         match stmt {
@@ -350,6 +373,7 @@ impl Analyzer<'_> {
                 Some(OsrCond::Arith(*expr))
             }
             Stmt::CondCmd { expr, redirs } if redirs.is_empty() => self.analyze_cond_expr(*expr),
+            Stmt::Simple(cmd) => self.analyze_const_command(cmd),
             Stmt::Block {
                 body,
                 scope: BlockScopeKind::Shared,

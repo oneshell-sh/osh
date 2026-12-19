@@ -40,11 +40,12 @@ pub(super) struct OsrBytesVar {
     pub(super) is_local: bool,
 }
 
-/// Read-only `DenseArray` variable referenced via `$arr[$i]` inside an OSR loop.
+/// Indexed array variable referenced via `$arr[$i]` or `arr[$i]=$v` inside an OSR loop.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(super) struct OsrArrayVar {
     pub(super) sym: Symbol,
     pub(super) arr_slot: u16,
+    pub(super) written: bool,
 }
 
 /// Associative array variable referenced via `$assoc[$k]` or `assoc[$k]=$v` inside an OSR loop.
@@ -185,6 +186,11 @@ pub(super) enum OsrStmt {
         assoc_slot: u16,
         var_sym: Symbol,
         key: OsrBytesExpr,
+        val: OsrBytesExpr,
+    },
+    ArraySet {
+        arr_slot: u16,
+        index: OsrIntExpr,
         val: OsrBytesExpr,
     },
     If {

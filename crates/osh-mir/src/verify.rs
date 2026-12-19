@@ -345,6 +345,15 @@ impl VerifyCtx<'_> {
                 self.use_ty(bb, pos, index, MirTy::Int64)?;
                 self.def_ty(bb, dst, MirTy::Bytes)?;
             }
+            MirInst::ArrayGetInt { dst, index, .. } => {
+                self.use_ty(bb, pos, index, MirTy::Int64)?;
+                self.def_ty(bb, dst, MirTy::Int64)?;
+            }
+            MirInst::ArraySet { index, val, .. } => {
+                self.use_ty(bb, pos, index, MirTy::Int64)?;
+                self.use_ty(bb, pos, val, MirTy::Bytes)?;
+            }
+            MirInst::ArrayCommit => {}
             MirInst::TrimFast { dst, src, pat, .. } => {
                 self.check_pat(bb, pat)?;
                 self.use_ty(bb, pos, src, MirTy::Bytes)?;

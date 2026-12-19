@@ -329,16 +329,30 @@ pub(super) fn prescan_arith(
             prescan_arith(unit, *lhs, forced_int, forced_bytes);
             prescan_arith(unit, *rhs, forced_int, forced_bytes);
         }
-        ArithExpr::Assign { target, value, .. } => {
-            forced_int.insert(*target);
+        ArithExpr::Subscript { index, .. } => prescan_arith(unit, *index, forced_int, forced_bytes),
+        ArithExpr::Assign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            match index {
+                Some(index) => prescan_arith(unit, *index, forced_int, forced_bytes),
+                None => {
+                    forced_int.insert(*target);
+                }
+            }
             prescan_arith(unit, *value, forced_int, forced_bytes);
         }
-        ArithExpr::PreInc { var, .. }
-        | ArithExpr::PreDec { var, .. }
-        | ArithExpr::PostInc { var, .. }
-        | ArithExpr::PostDec { var, .. } => {
-            forced_int.insert(*var);
-        }
+        ArithExpr::PreInc { var, index }
+        | ArithExpr::PreDec { var, index }
+        | ArithExpr::PostInc { var, index }
+        | ArithExpr::PostDec { var, index } => match index {
+            Some(index) => prescan_arith(unit, *index, forced_int, forced_bytes),
+            None => {
+                forced_int.insert(*var);
+            }
+        },
         _ => {}
     }
 }
@@ -621,6 +635,11 @@ fn def_stmt(
         OsrStmt::AssocSet { key, val, .. } => {
             def_bytes_expr(unit, key, int_index, &mut out.ints);
             def_bytes_expr(unit, val, int_index, &mut out.ints);
+            out
+        }
+        OsrStmt::ArraySet { index, val, .. } => {
+            def_bytes_expr(unit, val, int_index, &mut out.ints);
+            def_int_expr(unit, index, int_index, &mut out.ints);
             out
         }
         OsrStmt::Not(inner) => def_stmt(unit, inner, int_index, n_ints, n_bytes),

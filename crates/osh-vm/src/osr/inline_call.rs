@@ -108,7 +108,7 @@ pub(super) fn try_analyze_inline_call(
 
     let mut array_slot_map = Vec::with_capacity(callee_plan.array_vars.len());
     for arr in &callee_plan.array_vars {
-        array_slot_map.push(analyzer.use_array_var(arr.sym)?);
+        array_slot_map.push(analyzer.use_array_var(arr.sym, false)?);
     }
 
     let mut assoc_slot_map = Vec::with_capacity(callee_plan.assoc_vars.len());

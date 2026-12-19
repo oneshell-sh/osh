@@ -40,6 +40,7 @@
 //!     nocase: false,
 //!     strip_nuls: false,
 //!     arrays: &[],
+//!     owned_arrays: &mut [],
 //!     assoc_maps: &mut [],
 //!     pending_signals: &pending,
 //!     scope_epoch: &epoch,
@@ -60,16 +61,16 @@ pub mod slab;
 
 pub use abi::{
     CompiledJitEntry, JitBackend, JitCompileError, JitExecCtx, JitExitCode, JitOptTier,
-    RT_ARRAY_GET_SYMBOL, RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL,
-    RT_BYTES_CONCAT_SYMBOL, RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL,
-    RT_PATTERN_MATCH_SYMBOL, RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL,
-    RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
+    RT_ARRAY_COMMIT_SYMBOL, RT_ARRAY_GET_INT_SYMBOL, RT_ARRAY_GET_SYMBOL, RT_ARRAY_SET_SYMBOL,
+    RT_ASSOC_EXISTS_SYMBOL, RT_ASSOC_GET_SYMBOL, RT_ASSOC_SET_SYMBOL, RT_BYTES_CONCAT_SYMBOL,
+    RT_BYTES_COPY_SYMBOL, RT_BYTES_EQ_SYMBOL, RT_INT_TO_BYTES_SYMBOL, RT_PATTERN_MATCH_SYMBOL,
+    RT_TRIM_FAST_SYMBOL, RT_TRIM_LIT_PREFIX_SYMBOL, RT_TRIM_LIT_SUFFIX_SYMBOL, RuntimeHelpers,
 };
 pub use backend::ForgeJitBackend;
 pub use lower::lower_mir_to_forge;
 pub use osr_rt::{
-    OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv, default_runtime_helpers, invoke_osr,
-    invoke_osr_ext, is_fast_trim_pattern,
+    OsrArray, OsrGlobMatcher, OsrOutcome, OsrPatternSlot, OsrRuntimeEnv, default_runtime_helpers,
+    invoke_osr, invoke_osr_ext, is_fast_trim_pattern,
 };
 pub use slab::JitSlab;
 

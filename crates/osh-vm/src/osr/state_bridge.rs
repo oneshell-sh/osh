@@ -1,6 +1,6 @@
 //! Entry validation, scope slot location, and writeback bridge between `ShellState` and OSR.
 
-use osh_core::{ExitStatus, ScopeLookupMode, SmallBytes, Symbol};
+use osh_core::{ExitStatus, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_state::{
     HotOptions, ScopeCell, ScopeKind, ScopeStack, ShellState, TrapTrigger, Value, VarFlags,
@@ -11,10 +11,12 @@ use crate::arith::ArithVal;
 use crate::arith::parse::parse_zsh_number;
 use crate::error::VmError;
 use crate::osr::CompiledOsrLoop;
+use crate::osr::array_access::array_slot_allows_osr;
 use crate::osr::inline_args::unquoted_args_allow_osr;
 use crate::osr::inline_call::inlined_funcs_allow_osr;
 use crate::osr::int_text::int_text_is_exact;
 use crate::osr::lower::OsrSlotLayout;
+use crate::osr::plan::OsrIntVar;
 use crate::vm::{ActiveLoop, IterState};
 
 const OSR_FORMAT_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
@@ -98,7 +100,9 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     if layout.has_assoc_set && state.scopes.allexport {
         return false;
     }
-    if layout.has_local_decl && state.scopes.allexport {
+    if state.scopes.allexport
+        && (layout.has_local_decl || layout.array_vars.iter().any(|a| a.written))
+    {
         return false;
     }
     if !layout.inlined_funcs.is_empty()
@@ -272,10 +276,8 @@ pub(super) fn populate_and_validate_osr_inputs(
         if slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
             return Ok(false);
         }
-        let Some(Value::DenseArray(ref elems)) = slot.value else {
-            return Ok(false);
-        };
-        if check_ascii && elems.iter().any(|e| !e.as_bytes().is_ascii()) {
+        if !array_slot_allows_osr(slot, arr.written, check_ascii) || array_locs.contains(&(fi, si))
+        {
             return Ok(false);
         }
         array_locs.push((fi, si));
@@ -391,6 +393,49 @@ pub(super) fn locate_plain_slot(
     None
 }
 
+fn writeback_int(
+    var: &OsrIntVar,
+    local_slots: &[u64],
+    state: &mut ShellState,
+    policy: &SemanticsPolicy,
+) -> Result<(), VmError> {
+    let val = local_slots[var.slot.index()] as i64;
+    let keep_scalar = state
+        .scopes
+        .get(var.sym, policy.scope_mode)
+        .is_some_and(|s| {
+            !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
+                && matches!(s.value, Some(Value::Scalar(_)))
+        });
+    let value = if (var.written_as_scalar && !var.written_as_arith) || keep_scalar {
+        Value::Scalar(SmallBytes::from(val.to_string()))
+    } else {
+        Value::Integer(val)
+    };
+    state
+        .scopes
+        .set_var(var.sym, value, AssignScope::Default, policy)?;
+    Ok(())
+}
+
+/// Writes back integers changed by a loop condition (`while (( i++ < n ))`) that ended the loop
+/// before native code ran the body. Body-only variables keep their values.
+pub(super) fn writeback_condition_effects(
+    layout: &OsrSlotLayout,
+    state: &mut ShellState,
+    entry_slots: &[u64],
+    local_slots: &[u64],
+) -> Result<(), VmError> {
+    let policy = state.policy.clone();
+    for var in &layout.int_vars {
+        let slot = var.slot.index();
+        if !var.is_local && var.written && entry_slots[slot] != local_slots[slot] {
+            writeback_int(var, local_slots, state, &policy)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn writeback_osr_outputs(
     layout: &OsrSlotLayout,
     lp: &mut ActiveLoop,
@@ -406,22 +451,7 @@ pub(super) fn writeback_osr_outputs(
             && var.written
             && var.dirty_slot.is_none_or(|ds| local_slots[ds.index()] != 0)
         {
-            let val = local_slots[var.slot.index()] as i64;
-            let keep_scalar = state
-                .scopes
-                .get(var.sym, policy.scope_mode)
-                .is_some_and(|s| {
-                    !s.flags.intersects(VarFlags::INTEGER | VarFlags::FLOAT)
-                        && matches!(s.value, Some(Value::Scalar(_)))
-                });
-            let value = if (var.written_as_scalar && !var.written_as_arith) || keep_scalar {
-                Value::Scalar(SmallBytes::from(val.to_string()))
-            } else {
-                Value::Integer(val)
-            };
-            state
-                .scopes
-                .set_var(var.sym, value, AssignScope::Default, &policy)?;
+            writeback_int(var, local_slots, state, &policy)?;
         }
     }
 

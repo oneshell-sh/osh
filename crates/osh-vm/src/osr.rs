@@ -3,6 +3,7 @@
 mod analyze;
 mod analyze_expr;
 mod analyze_helpers;
+mod array_access;
 mod counted;
 mod func_analyze;
 mod func_analyze_expr;
@@ -23,6 +24,7 @@ mod state_bridge;
 pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use osh_core::{ArrayBase, ExitStatus, NulPolicy, SmallBytes};
 use osh_jit_forge::{
@@ -41,9 +43,11 @@ use smallvec::SmallVec;
 use crate::bytecode::BytecodeChunk;
 use crate::error::VmError;
 use crate::osr::analyze::analyze_osr_loop;
+use crate::osr::array_access::{restore_owned_arrays, take_owned_arrays};
 use crate::osr::lower::{OsrSlotLayout, build_osr_mir};
 use crate::osr::state_bridge::{
-    populate_and_validate_osr_inputs, state_allows_osr, writeback_osr_outputs,
+    populate_and_validate_osr_inputs, state_allows_osr, writeback_condition_effects,
+    writeback_osr_outputs,
 };
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
@@ -51,6 +55,10 @@ use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
 pub const OSR_THRESHOLD: u32 = 32;
+
+/// Consecutive entries that may deoptimize without finishing an iteration before the loop stays
+/// in Tier-1, e.g. `(( s += a[i] ))` over an array of floats.
+const MAX_FRUITLESS_ENTRIES: u32 = 16;
 
 /// Sentinel loop ID used to key Whole-Function JIT entries inside `ShellVm::osr_cache`.
 pub(crate) const FUNC_CACHE_LOOP_ID: u32 = u32::MAX;
@@ -76,6 +84,8 @@ pub(crate) struct CompiledOsrLoop {
     glob_subst: bool,
     array_base: ArrayBase,
     exit_pc: u32,
+    /// Entries that deoptimized before finishing one iteration since the last that did.
+    fruitless_entries: AtomicU32,
 }
 
 /// Outcome of attempting an OSR execution at `Op::LoopBackedge`.
@@ -258,6 +268,10 @@ impl ShellVm {
             assoc_maps.push(map);
         }
 
+        let entry_slots = local_slots.clone();
+        let mut owned_arrays =
+            take_owned_arrays(&compiled.layout.array_vars, &array_locs, &mut state.scopes);
+
         let outcome = {
             let mut arrays: SmallVec<[&[SmallBytes]; 4]> = SmallVec::with_capacity(
                 array_locs.len() + usize::from(compiled.layout.for_in_var.is_some()),
@@ -267,10 +281,10 @@ impl ShellVm {
                 else {
                     unreachable!("validated array slot must be ScopeCell::Slot");
                 };
-                let Some(Value::DenseArray(ref elems)) = slot.value else {
-                    unreachable!("validated array slot must hold Value::DenseArray");
-                };
-                arrays.push(elems.as_slice());
+                arrays.push(match &slot.value {
+                    Some(Value::DenseArray(elems)) => elems.as_slice(),
+                    _ => &[],
+                });
             }
             if compiled.layout.for_in_var.is_some() {
                 let Some(IterState::ForIn { items, .. }) = iter_state.as_deref() else {
@@ -307,6 +321,7 @@ impl ShellVm {
                 nocase: compiled.pattern_opts.nocase,
                 strip_nuls: state.policy.nul_in_scalar == NulPolicy::StripSilent,
                 arrays: &arrays,
+                owned_arrays: &mut owned_arrays,
                 assoc_maps: &mut assoc_maps,
                 pending_signals: world.pending_signals_atomic(),
                 scope_epoch: &scope_epoch,
@@ -314,6 +329,8 @@ impl ShellVm {
 
             invoke_osr_ext(&*compiled.entry, &mut env)
         };
+
+        restore_owned_arrays(owned_arrays, &array_locs, &mut state.scopes);
 
         for (&(frame_idx, slot_idx), map) in assoc_locs.iter().zip(assoc_maps) {
             let ScopeCell::Slot(ref mut slot) = state.scopes.frames[frame_idx].slots[slot_idx]
@@ -324,7 +341,11 @@ impl ShellVm {
         }
 
         let body_ran = local_slots[compiled.layout.body_ran_slot.index()] != 0;
+        if !body_ran && outcome.exit == JitExitCode::Completed {
+            writeback_condition_effects(&compiled.layout, state, &entry_slots, &local_slots)?;
+        }
         if body_ran {
+            compiled.fruitless_entries.store(0, Ordering::Relaxed);
             writeback_osr_outputs(
                 &compiled.layout,
                 lp,
@@ -354,10 +375,17 @@ impl ShellVm {
                 })
             }
             JitExitCode::DeoptSignalPending => Ok(OsrBackedgeOutcome::DeoptSignal),
+            _ if body_ran => Ok(OsrBackedgeOutcome::DeoptResumeTier1),
             JitExitCode::DeoptScopeEpochChanged
             | JitExitCode::DeoptTypeMismatch
             | JitExitCode::DeoptIntOverflow
-            | JitExitCode::DeoptRuntimeError => Ok(OsrBackedgeOutcome::DeoptResumeTier1),
+            | JitExitCode::DeoptRuntimeError => {
+                let fruitless = compiled.fruitless_entries.fetch_add(1, Ordering::Relaxed) + 1;
+                if fruitless >= MAX_FRUITLESS_ENTRIES {
+                    self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                }
+                Ok(OsrBackedgeOutcome::DeoptResumeTier1)
+            }
         }
     }
 
@@ -437,6 +465,7 @@ impl ShellVm {
             glob_subst,
             array_base,
             exit_pc: meta.exit_pc,
+            fruitless_entries: AtomicU32::new(0),
         })
     }
 }

@@ -3,6 +3,7 @@
 //! Keeps all raw-pointer dereferences inside this audited crate so `osh-vm` remains
 //! `#![forbid(unsafe_code)]`.
 
+mod arrays;
 mod buf;
 mod helpers;
 #[cfg(test)]
@@ -17,6 +18,9 @@ use osh_mir::CompiledPattern;
 use rustc_hash::FxHashMap;
 
 use crate::abi::{CompiledJitEntry, JitExecCtx, JitExitCode};
+use crate::osr_rt::arrays::ArrayUndo;
+pub(crate) use crate::osr_rt::arrays::NOT_CANONICAL_INT;
+pub use crate::osr_rt::arrays::OsrArray;
 use crate::osr_rt::buf::{SmallBytesBuf, StackOrVec};
 pub use crate::osr_rt::helpers::default_runtime_helpers;
 
@@ -110,6 +114,8 @@ pub struct OsrRuntimeEnv<'a> {
     pub nocase: bool,
     pub strip_nuls: bool,
     pub arrays: &'a [&'a [SmallBytes]],
+    /// Arrays moved out of the shell state, by array slot. `Some` overrides `arrays[slot]`.
+    pub owned_arrays: &'a mut [Option<OsrArray>],
     pub assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
     /// Borrowed async-signal-safe pending-signal bitmask for Forge JIT safepoint loads.
     pub pending_signals: &'a std::sync::atomic::AtomicU64,
@@ -237,6 +243,9 @@ pub(super) struct OsrBridge<'a> {
     pub(super) literals: &'a [SmallBytes],
     pub(super) init_bytes: &'a [SmallBytes],
     pub(super) arrays: &'a [&'a [SmallBytes]],
+    pub(super) owned_arrays: &'a mut [Option<OsrArray>],
+    /// Element writes since the last `ArrayCommit`, oldest first.
+    pub(super) array_undo: Vec<ArrayUndo>,
     pub(super) assoc_maps: &'a mut [Box<FxHashMap<SmallBytes, SmallBytes>>],
     pub(super) origins: &'a mut [SliceOrigin],
     pub(super) owned_slots: &'a mut [SmallBytes],
@@ -470,7 +479,10 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         StackOrVec::<FastSlice, STACK_SLICES>::filled(FastSlice::EMPTY, total_slices);
     let mut origins =
         StackOrVec::<SliceOrigin, STACK_SLICES>::filled(SliceOrigin::Empty, total_slices);
-    let mut owned_slots = if env.assoc_maps.is_empty() && !entry.produces_owned_bytes() {
+    let mut owned_slots = if env.assoc_maps.is_empty()
+        && env.owned_arrays.is_empty()
+        && !entry.produces_owned_bytes()
+    {
         SmallBytesBuf::<STACK_SLICES>::empty()
     } else {
         SmallBytesBuf::<STACK_SLICES>::filled_empty(total_slices)
@@ -535,6 +547,8 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
             literals: env.literals,
             init_bytes,
             arrays: env.arrays,
+            owned_arrays: env.owned_arrays,
+            array_undo: Vec::new(),
             assoc_maps: env.assoc_maps,
             origins: &mut origins,
             owned_slots: owned_slots.as_mut_slice(),
@@ -562,6 +576,9 @@ pub fn invoke_osr_ext(entry: &dyn CompiledJitEntry, env: &mut OsrRuntimeEnv<'_>)
         exit = unsafe { entry.invoke(&mut ctx) };
         deopt_id = ctx.deopt_id;
         last_status = ctx.last_status;
+        if exit != JitExitCode::Completed {
+            bridge.roll_back_array_writes();
+        }
 
         let mat_slice = materialized.as_mut_slice();
         for (v, dst) in mat_slice.iter_mut().enumerate() {
@@ -660,6 +677,8 @@ pub fn invoke_osr(
             literals: &[],
             init_bytes,
             arrays: &[],
+            owned_arrays: &mut [],
+            array_undo: Vec::new(),
             assoc_maps: &mut empty_assocs,
             origins: &mut origins,
             owned_slots: &mut owned_slots,

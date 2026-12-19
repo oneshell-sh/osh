@@ -316,6 +316,7 @@ impl<'a> FuncAnalyzer<'a> {
         self.array_vars.push(OsrArrayVar {
             sym,
             arr_slot: slot,
+            written: false,
         });
         Some(slot)
     }

@@ -27,6 +27,15 @@ pub const RT_BYTES_COPY_SYMBOL: &str = "osh_rt_bytes_copy";
 /// Imported symbol name emitted for [`osh_mir::MirInst::ArrayGet`].
 pub const RT_ARRAY_GET_SYMBOL: &str = "osh_rt_array_get";
 
+/// Imported symbol name emitted for [`osh_mir::MirInst::ArrayGetInt`].
+pub const RT_ARRAY_GET_INT_SYMBOL: &str = "osh_rt_array_get_int";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::ArraySet`].
+pub const RT_ARRAY_SET_SYMBOL: &str = "osh_rt_array_set";
+
+/// Imported symbol name emitted for [`osh_mir::MirInst::ArrayCommit`].
+pub const RT_ARRAY_COMMIT_SYMBOL: &str = "osh_rt_array_commit";
+
 /// Imported symbol name emitted for [`osh_mir::MirInst::AssocGet`].
 pub const RT_ASSOC_GET_SYMBOL: &str = "osh_rt_assoc_get";
 

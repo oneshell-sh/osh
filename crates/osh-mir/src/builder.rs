@@ -212,6 +212,7 @@ impl MirBuilder {
         pub fn pattern_match(&mut self, src: MirVal, pat: u32) -> MirTy::Bool => PatternMatch { src, pat };
         pub fn bytes_copy(&mut self, src: MirVal, slot: LocalSlot) -> MirTy::Bytes => BytesCopy { src, slot };
         pub fn array_get(&mut self, arr_slot: u16, index: MirVal, one_based: bool) -> MirTy::Bytes => ArrayGet { arr_slot, index, one_based };
+        pub fn array_get_int(&mut self, arr_slot: u16, index: MirVal, one_based: bool) -> MirTy::Int64 => ArrayGetInt { arr_slot, index, one_based };
         pub fn trim_fast(&mut self, src: MirVal, pat: u32, side: TrimSide, longest: bool) -> MirTy::Bytes => TrimFast { src, pat, side, longest };
         pub fn replace_fast(&mut self, src: MirVal, pat: u32, rep: MirVal, all: bool) -> MirTy::Bytes => ReplaceFast { src, pat, rep, all };
         pub fn assoc_get(&mut self, var: Symbol, key: MirVal, cache_slot: u16) -> MirTy::Bytes => AssocGet { var, key, cache_slot };
@@ -233,6 +234,8 @@ impl MirBuilder {
         pub fn store_dyn_var(&mut self, name: Symbol, val: MirVal, cache_slot: u16) => StoreDynVar { name, val, cache_slot };
         pub fn guard_epoch(&mut self, expected_epoch_val: MirVal, deopt: DeoptPointId) => GuardEpoch { expected_epoch_val, deopt };
         pub fn assoc_set(&mut self, var: Symbol, key: MirVal, val: MirVal, cache_slot: u16) => AssocSet { var, key, val, cache_slot };
+        pub fn array_set(&mut self, arr_slot: u16, index: MirVal, val: MirVal, one_based: bool) => ArraySet { arr_slot, index, val, one_based };
+        pub fn array_commit(&mut self) => ArrayCommit {};
         pub fn safepoint(&mut self, deopt: DeoptPointId) => Safepoint { deopt };
         pub fn loop_backedge_tick(&mut self, loop_id: u16, deopt: DeoptPointId) => LoopBackedgeTick { loop_id, deopt };
     }

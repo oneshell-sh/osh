@@ -159,6 +159,7 @@ pub(super) fn build_osr_mir(
         bytes_dirty_idx: &bytes_dirty_idx,
         dirty_slots: &dirty_slots,
         array_base,
+        array_vars: &plan.array_vars,
         has_fallible,
         args_split: plan.unquoted_args == Some(true),
         has_iter,
@@ -456,6 +457,9 @@ pub(super) fn build_osr_mir(
     } else {
         ctx.b.store_local_int(body_ran_slot, one_const, span);
         emit_slot_stores(&mut ctx, &post_latch, iter_slot, status_slot);
+        if plan.array_vars.iter().any(|a| a.written) {
+            ctx.b.array_commit(span);
+        }
         ctx.b.jump(header, post_latch.to_args(false));
     }
 

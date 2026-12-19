@@ -383,6 +383,9 @@ fn is_pure_for_dce(inst: &MirInst, const_int: &[Option<i64>]) -> bool {
         | MirInst::GuardInt { .. }
         | MirInst::AssocGet { .. }
         | MirInst::AssocSet { .. }
+        | MirInst::ArrayGetInt { .. }
+        | MirInst::ArraySet { .. }
+        | MirInst::ArrayCommit
         | MirInst::AssocExists { .. }
         | MirInst::ParamExpandGeneral { .. }
         | MirInst::WordBuild { .. }
