@@ -294,7 +294,7 @@ pub(super) fn prescan_var_hints(
     }
 }
 
-fn prescan_arith(
+pub(super) fn prescan_arith(
     unit: &HirUnit,
     id: ArithId,
     forced_int: &mut FxHashSet<Symbol>,

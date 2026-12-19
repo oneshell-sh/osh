@@ -24,6 +24,7 @@ use crate::error::VmError;
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{DEOPT_FALLBACK_ID, FuncSlotLayout, build_func_mir};
 use crate::osr::func_plan::{FuncBytesOrigin, FuncIntOrigin};
+use crate::osr::int_text::{int_text_is_exact, parse_canonical_decimal};
 use crate::osr::state_bridge::{funcnest_allows_call, locate_plain_slot};
 use crate::osr::{FUNC_CACHE_LOOP_ID, OsrCacheEntry};
 use crate::traits::BuiltinDispatcher;
@@ -412,9 +413,13 @@ fn populate_and_validate_func_inputs(
             FuncIntOrigin::Local(_) => 0i64,
             FuncIntOrigin::ArgCount => i64::try_from(args.len()).unwrap_or(i64::MAX),
             FuncIntOrigin::Positional(pos) => match args.get((pos - 1) as usize) {
+                None if var.str_entry => return Ok(false),
                 None => 0i64,
                 Some(s) => {
                     let bytes = s.as_bytes();
+                    if var.str_entry && parse_canonical_decimal(bytes).is_none() {
+                        return Ok(false);
+                    }
                     if bytes.iter().all(u8::is_ascii_whitespace) {
                         0i64
                     } else if let Some(ArithVal::Int(n)) = parse_zsh_number(bytes) {
@@ -428,6 +433,9 @@ fn populate_and_validate_func_inputs(
                 let Ok(slot_opt) = state.scopes.try_get(sym, mode) else {
                     return Ok(false);
                 };
+                if var.str_read && !int_text_is_exact(slot_opt, var.str_entry) {
+                    return Ok(false);
+                }
                 match slot_opt {
                     None => {
                         if state.policy.nounset && var.read_before_write {

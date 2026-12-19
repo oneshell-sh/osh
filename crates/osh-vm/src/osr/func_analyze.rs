@@ -10,7 +10,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::{
-    def_arith, extract_pure_literal, is_plain_named_param, prescan_var_hints, unwrap_single_part,
+    def_arith, extract_pure_literal, is_plain_named_param, prescan_arith, prescan_var_hints,
+    unwrap_single_part,
 };
 use crate::osr::func_plan::{
     FuncBytesExpr, FuncBytesOrigin, FuncBytesVar, FuncIntOrigin, FuncIntVar, FuncPlan, FuncStmt,
@@ -27,6 +28,10 @@ pub(super) struct FuncAnalyzer<'a> {
     pos_int_index: FxHashMap<u32, usize>,
     arg_count_idx: Option<usize>,
     pub(super) int_vars: Vec<FuncIntVar>,
+    /// Integer slots given a value on every path from function entry to this point.
+    pub(super) int_assigned: FxHashSet<usize>,
+    /// `(dst, src, src_at_entry)` for `dst=$src` copies into local integer slots.
+    pub(super) int_copies: Vec<(usize, usize, bool)>,
     pub(super) bytes_index: FxHashMap<Symbol, usize>,
     pos_bytes_index: FxHashMap<u32, usize>,
     pub(super) bytes_vars: Vec<FuncBytesVar>,
@@ -67,6 +72,8 @@ impl<'a> FuncAnalyzer<'a> {
             pos_int_index: FxHashMap::default(),
             arg_count_idx: None,
             int_vars: Vec::new(),
+            int_assigned: FxHashSet::default(),
+            int_copies: Vec::new(),
             bytes_index: FxHashMap::default(),
             pos_bytes_index: FxHashMap::default(),
             bytes_vars: Vec::new(),
@@ -120,16 +127,7 @@ impl<'a> FuncAnalyzer<'a> {
         }
         let idx = self.int_vars.len();
         self.arg_count_idx = Some(idx);
-        self.int_vars.push(FuncIntVar {
-            origin: FuncIntOrigin::ArgCount,
-            slot: LocalSlot(0),
-            written: false,
-            conditionally_written: false,
-            dirty_slot: None,
-            written_as_arith: false,
-            written_as_scalar: false,
-            read_before_write: false,
-        });
+        self.int_vars.push(FuncIntVar::new(FuncIntOrigin::ArgCount));
         idx
     }
 
@@ -144,16 +142,8 @@ impl<'a> FuncAnalyzer<'a> {
         }
         let idx = self.int_vars.len();
         self.pos_int_index.insert(pos, idx);
-        self.int_vars.push(FuncIntVar {
-            origin: FuncIntOrigin::Positional(pos),
-            slot: LocalSlot(0),
-            written: false,
-            conditionally_written: false,
-            dirty_slot: None,
-            written_as_arith: false,
-            written_as_scalar: false,
-            read_before_write: false,
-        });
+        self.int_vars
+            .push(FuncIntVar::new(FuncIntOrigin::Positional(pos)));
         Some(idx)
     }
 
@@ -196,14 +186,9 @@ impl<'a> FuncAnalyzer<'a> {
         let idx = self.int_vars.len();
         self.int_index.insert(sym, idx);
         self.int_vars.push(FuncIntVar {
-            origin: FuncIntOrigin::Local(sym),
-            slot: LocalSlot(0),
             written: true,
-            conditionally_written: false,
-            dirty_slot: None,
             written_as_arith: true,
-            written_as_scalar: false,
-            read_before_write: false,
+            ..FuncIntVar::new(FuncIntOrigin::Local(sym))
         });
         Some(idx)
     }
@@ -269,14 +254,11 @@ impl<'a> FuncAnalyzer<'a> {
         let idx = self.int_vars.len();
         self.int_index.insert(sym, idx);
         self.int_vars.push(FuncIntVar {
-            origin: FuncIntOrigin::Global(sym),
-            slot: LocalSlot(0),
             written: is_write,
-            conditionally_written: false,
-            dirty_slot: None,
             written_as_arith: write_arith,
             written_as_scalar: write_scalar,
             read_before_write: is_read,
+            ..FuncIntVar::new(FuncIntOrigin::Global(sym))
         });
         Some(idx)
     }
@@ -384,12 +366,12 @@ pub(super) fn analyze_jit_function(
     let mut forced_bytes = FxHashSet::default();
     prescan_var_hints(unit, root, &mut forced_int, &mut forced_bytes);
     prescan_func_extra_hints(unit, root, state, &mut forced_int, &mut forced_bytes);
-    if forced_int.iter().any(|s| forced_bytes.contains(s)) {
-        return None;
-    }
+    // Variables used both ways stay integers; their text is derived with `IntToStr`.
+    forced_bytes.retain(|s| !forced_int.contains(s));
 
     let mut analyzer = FuncAnalyzer::new(unit, state, forced_int, forced_bytes);
     let body = analyzer.analyze_stmt(root)?;
+    analyzer.resolve_text_reads()?;
 
     if !stmt_has_completing_path(&body) {
         return None;
@@ -602,6 +584,18 @@ fn prescan_func_extra_hints(
             else {
                 return;
             };
+            // `local b=$((a + 1))` reads `a` as an integer.
+            for &w in &cmd.args[1..] {
+                if let Some((word, _)) = unit.word(w)
+                    && let [WordPart::DoubleQuoted(inner)] = word.parts.as_slice()
+                {
+                    for part in inner {
+                        if let WordPart::Arith(aid) = part {
+                            prescan_arith(unit, *aid, forced_int, forced_bytes);
+                        }
+                    }
+                }
+            }
             let is_integer = first.as_bytes() == b"integer"
                 || (matches!(first.as_bytes(), b"local" | b"typeset")
                     && cmd.args[1..].iter().any(|&w| {

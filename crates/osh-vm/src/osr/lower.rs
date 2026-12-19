@@ -35,6 +35,7 @@ pub(super) struct OsrSlotLayout {
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) unquoted_args: Option<bool>,
     pub(super) trim_pat_indices: Vec<usize>,
     pub(super) match_pat_raws: Vec<(usize, SmallBytes)>,
 }
@@ -116,7 +117,7 @@ pub(super) fn build_osr_mir(
         + usize::from(iter_len_slot.is_some())
         + 3;
 
-    let has_fallible = plan.has_fallible_arith;
+    let has_fallible = plan.has_fallible_arith || plan.has_arg_guard;
     let counted = (!has_fallible)
         .then(|| detect_counted_loop(unit, plan, &int_index))
         .flatten();
@@ -159,6 +160,7 @@ pub(super) fn build_osr_mir(
         dirty_slots: &dirty_slots,
         array_base,
         has_fallible,
+        args_split: plan.unquoted_args == Some(true),
         has_iter,
         has_inner_rem,
         latch_bb,
@@ -509,6 +511,7 @@ pub(super) fn build_osr_mir(
         has_local_decl: plan.has_local_decl,
         checked_builtins: plan.checked_builtins.clone(),
         inlined_funcs: plan.inlined_funcs.clone(),
+        unquoted_args: plan.unquoted_args,
         trim_pat_indices,
         match_pat_raws,
     };

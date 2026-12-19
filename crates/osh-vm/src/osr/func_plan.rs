@@ -43,9 +43,28 @@ pub(super) struct FuncIntVar {
     pub(super) written_as_arith: bool,
     pub(super) written_as_scalar: bool,
     pub(super) read_before_write: bool,
+    /// Read as text (`r=$x`); the variable must not carry a display format.
+    pub(super) str_read: bool,
+    /// The text read may see the value at function entry, which must be canonical decimal text.
+    pub(super) str_entry: bool,
 }
 
 impl FuncIntVar {
+    pub(super) const fn new(origin: FuncIntOrigin) -> Self {
+        Self {
+            origin,
+            slot: LocalSlot(0),
+            written: false,
+            conditionally_written: false,
+            dirty_slot: None,
+            written_as_arith: false,
+            written_as_scalar: false,
+            read_before_write: false,
+            str_read: false,
+            str_entry: false,
+        }
+    }
+
     #[inline]
     pub(super) const fn is_global(&self) -> bool {
         matches!(self.origin, FuncIntOrigin::Global(_))
@@ -122,6 +141,8 @@ pub(super) enum FuncBytesExpr {
         var_sym: Symbol,
         key: Box<FuncBytesExpr>,
     },
+    /// Canonical decimal string of an integer expression (`$((e))` or integer `$x`).
+    IntToStr(Box<FuncIntExpr>),
 }
 
 /// Boolean condition lowered inside a Whole-Function JIT body.

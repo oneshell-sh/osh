@@ -12,10 +12,11 @@ use smallvec::SmallVec;
 
 use crate::osr::analyze_helpers::{
     compute_definitely_written, extract_pure_literal, flatten_seq, has_no_param_mods,
-    is_flow_count_one, is_plain_named_param, parse_decimal_i64, prescan_var_hints,
-    unwrap_single_part, word_has_subscript_flags,
+    is_flow_count_one, is_plain_named_param, prescan_var_hints, unwrap_single_part,
+    word_has_subscript_flags,
 };
 use crate::osr::inline_call::try_analyze_inline_call;
+use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::plan::{
     OsrArrayVar, OsrAssocVar, OsrBytesExpr, OsrBytesVar, OsrIntExpr, OsrIntVar, OsrLoopKind,
     OsrLoopPlan, OsrStmt,
@@ -24,10 +25,12 @@ use crate::osr::plan::{
 pub(super) struct Analyzer<'a> {
     pub(super) unit: &'a HirUnit,
     pub(super) state: &'a ShellState,
-    forced_int: FxHashSet<Symbol>,
+    pub(super) forced_int: FxHashSet<Symbol>,
     forced_bytes: FxHashSet<Symbol>,
-    int_index: FxHashMap<Symbol, usize>,
-    int_vars: Vec<OsrIntVar>,
+    pub(super) int_index: FxHashMap<Symbol, usize>,
+    pub(super) int_vars: Vec<OsrIntVar>,
+    /// Integer slots assigned on every path from the start of the iteration to this point.
+    pub(super) int_assigned: FxHashSet<usize>,
     int_read: Vec<bool>,
     bytes_index: FxHashMap<Symbol, usize>,
     bytes_vars: Vec<OsrBytesVar>,
@@ -45,6 +48,8 @@ pub(super) struct Analyzer<'a> {
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    pub(super) has_arg_guard: bool,
+    pub(super) unquoted_args: Option<bool>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -61,6 +66,7 @@ impl<'a> Analyzer<'a> {
             forced_bytes,
             int_index: FxHashMap::default(),
             int_vars: Vec::new(),
+            int_assigned: FxHashSet::default(),
             int_read: Vec::new(),
             bytes_index: FxHashMap::default(),
             bytes_vars: Vec::new(),
@@ -78,6 +84,8 @@ impl<'a> Analyzer<'a> {
             has_local_decl: false,
             checked_builtins: SmallVec::new(),
             inlined_funcs: Vec::new(),
+            has_arg_guard: false,
+            unquoted_args: None,
         }
     }
 
@@ -142,12 +150,9 @@ impl<'a> Analyzer<'a> {
             read_before_write: is_read,
             is_local: false,
             str_read: false,
+            str_entry: false,
         });
         Some(idx)
-    }
-
-    pub(super) fn mark_int_str_read(&mut self, idx: usize) {
-        self.int_vars[idx].str_read = true;
     }
 
     pub(super) fn use_bytes_var(
@@ -263,6 +268,14 @@ impl<'a> Analyzer<'a> {
             .and_then(|slot| slot.value.as_ref())
     }
 
+    /// Analyzes a statement that may not run, so its assignments do not count afterwards.
+    fn analyze_conditional(&mut self, stmt_id: StmtId) -> Option<OsrStmt> {
+        let assigned = self.int_assigned.clone();
+        let stmt = self.analyze_stmt(stmt_id);
+        self.int_assigned = assigned;
+        stmt
+    }
+
     fn analyze_stmt(&mut self, stmt_id: StmtId) -> Option<OsrStmt> {
         let stmt = &self.unit.stmt(stmt_id)?.0;
         match stmt {
@@ -280,7 +293,7 @@ impl<'a> Analyzer<'a> {
                 }
                 ListOp::And => {
                     let a = self.analyze_stmt(*first)?;
-                    let b = self.analyze_stmt(*second)?;
+                    let b = self.analyze_conditional(*second)?;
                     Some(OsrStmt::And {
                         first: Box::new(a),
                         second: Box::new(b),
@@ -288,7 +301,7 @@ impl<'a> Analyzer<'a> {
                 }
                 ListOp::Or => {
                     let a = self.analyze_stmt(*first)?;
-                    let b = self.analyze_stmt(*second)?;
+                    let b = self.analyze_conditional(*second)?;
                     Some(OsrStmt::Or {
                         first: Box::new(a),
                         second: Box::new(b),
@@ -316,6 +329,7 @@ impl<'a> Analyzer<'a> {
             }
             Stmt::ArithCmd { expr, redirs } if redirs.is_empty() => {
                 self.check_arith(*expr)?;
+                self.mark_arith_stmt_assigned(*expr);
                 Some(OsrStmt::Arith(*expr))
             }
             Stmt::CondCmd { expr, redirs } if redirs.is_empty() => {
@@ -329,11 +343,11 @@ impl<'a> Analyzer<'a> {
                 let mut out_branches = Vec::with_capacity(branches.len());
                 for &(cond_stmt, body_stmt) in branches {
                     let c = self.analyze_cond_stmt(cond_stmt)?;
-                    let b = self.analyze_stmt(body_stmt)?;
+                    let b = self.analyze_conditional(body_stmt)?;
                     out_branches.push((c, b));
                 }
                 let else_s = match else_body {
-                    Some(eb) => Some(Box::new(self.analyze_stmt(*eb)?)),
+                    Some(eb) => Some(Box::new(self.analyze_conditional(*eb)?)),
                     None => None,
                 };
                 Some(OsrStmt::If {
@@ -413,6 +427,14 @@ impl<'a> Analyzer<'a> {
     }
 
     fn analyze_var_assign(&mut self, dst_sym: Symbol, rhs_word: WordId) -> Option<OsrStmt> {
+        let stmt = self.analyze_var_assign_inner(dst_sym, rhs_word)?;
+        if let OsrStmt::IntAssign { dst, .. } = &stmt {
+            self.int_assigned.insert(*dst);
+        }
+        Some(stmt)
+    }
+
+    fn analyze_var_assign_inner(&mut self, dst_sym: Symbol, rhs_word: WordId) -> Option<OsrStmt> {
         let word = &self.unit.word(rhs_word)?.0;
 
         if let Some(part) = unwrap_single_part(&word.parts) {
@@ -445,8 +467,8 @@ impl<'a> Analyzer<'a> {
                     let ParamTarget::Named(src_sym) = p.target else {
                         return None;
                     };
-                    if self.forced_int.contains(&dst_sym) || self.forced_int.contains(&src_sym) {
-                        let src = self.use_int_var(src_sym, true, false, false)?;
+                    if self.forced_int.contains(&dst_sym) || self.is_int_sym(src_sym) {
+                        let src = self.read_int_text(src_sym)?;
                         let dst = self.use_int_var(dst_sym, false, false, true)?;
                         return Some(OsrStmt::IntAssign {
                             dst,
@@ -460,7 +482,7 @@ impl<'a> Analyzer<'a> {
 
         if self.forced_int.contains(&dst_sym)
             && let Some(lit) = extract_pure_literal(&word.parts)
-            && let Some(n) = parse_decimal_i64(lit.as_bytes())
+            && let Some(n) = parse_canonical_decimal(lit.as_bytes())
         {
             let dst = self.use_int_var(dst_sym, false, false, true)?;
             return Some(OsrStmt::IntAssign {
@@ -546,15 +568,6 @@ pub(super) fn analyze_osr_loop(
     if matches!(body, OsrStmt::Empty) && matches!(kind, OsrLoopKind::CFor { step: None, .. }) {
         return None;
     }
-    // A scalar write (`i=007`) can leave non-canonical text that `$i` must reproduce verbatim.
-    if analyzer
-        .int_vars
-        .iter()
-        .any(|v| v.str_read && v.written_as_scalar)
-    {
-        return None;
-    }
-
     if analyzer.has_fallible_arith && analyzer.has_assoc_set {
         return None;
     }
@@ -604,6 +617,8 @@ pub(super) fn analyze_osr_loop(
         has_local_decl: analyzer.has_local_decl,
         checked_builtins: analyzer.checked_builtins,
         inlined_funcs: analyzer.inlined_funcs,
+        has_arg_guard: analyzer.has_arg_guard,
+        unquoted_args: analyzer.unquoted_args,
         span: *span,
     })
 }

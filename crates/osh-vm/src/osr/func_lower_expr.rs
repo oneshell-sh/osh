@@ -180,6 +180,10 @@ impl FuncLowerCtx<'_> {
                 let val = self.b.assoc_get(*var_sym, k, *assoc_slot, self.span);
                 Some((val, after))
             }
+            FuncBytesExpr::IntToStr(inner) => {
+                let (n, after) = self.lower_int_expr(inner, live)?;
+                Some((self.b.int_to_bytes(n, self.span), after))
+            }
         }
     }
 
@@ -425,7 +429,7 @@ impl FuncLowerCtx<'_> {
 pub(super) fn count_scratch_uses(stmt: &FuncStmt) -> usize {
     fn count_bytes(e: &FuncBytesExpr) -> usize {
         match e {
-            FuncBytesExpr::ArrayGet { .. } => 1,
+            FuncBytesExpr::ArrayGet { .. } | FuncBytesExpr::IntToStr(_) => 1,
             FuncBytesExpr::AssocGet { key, .. } => 1 + count_bytes(key),
             FuncBytesExpr::Literal(_) | FuncBytesExpr::Var(_) | FuncBytesExpr::Trim { .. } => 0,
         }

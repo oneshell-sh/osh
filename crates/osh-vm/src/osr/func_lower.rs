@@ -535,7 +535,9 @@ impl FuncLowerCtx<'_> {
             FuncBytesExpr::Literal(_) => false,
             FuncBytesExpr::Var(idx) => self.bytes_vars[*idx].written,
             FuncBytesExpr::Trim { .. } => self.has_fallible,
-            FuncBytesExpr::ArrayGet { .. } | FuncBytesExpr::AssocGet { .. } => true,
+            FuncBytesExpr::ArrayGet { .. }
+            | FuncBytesExpr::AssocGet { .. }
+            | FuncBytesExpr::IntToStr(_) => true,
         }
     }
 

@@ -21,8 +21,10 @@ pub(super) struct OsrIntVar {
     pub(super) written_as_scalar: bool,
     pub(super) read_before_write: bool,
     pub(super) is_local: bool,
-    /// Read as a decimal string (`$i` in a word); entry requires canonical decimal text.
+    /// Read as text (`r=$i`, `"x$i"`); the variable must not carry a display format.
     pub(super) str_read: bool,
+    /// The text read may see the value at OSR entry, which must be canonical decimal text.
+    pub(super) str_entry: bool,
 }
 
 /// Scalar byte-string variable slot tracked across an OSR-compiled loop.
@@ -139,7 +141,12 @@ pub(super) enum OsrInlineArg {
     /// Unused pure argument proven free of arithmetic side effects and fallible ops.
     PureUnused,
     /// Byte-string argument (bound to `$k` when `bind`, or evaluated for subscript side effects).
-    Bytes { expr: OsrBytesExpr, bind: bool },
+    /// `guard` deoptimizes when an unquoted expansion would be dropped, split, or globbed.
+    Bytes {
+        expr: OsrBytesExpr,
+        bind: bool,
+        guard: bool,
+    },
     /// Integer argument (bound to `$k` when `bind`, or evaluated for arithmetic side effects/traps).
     Int { expr: OsrIntExpr, bind: bool },
     /// Pure argument bound to both `$k` (byte string) and `$k` (integer).
@@ -212,9 +219,13 @@ pub(super) struct OsrLoopPlan {
     pub(super) has_assoc_get: bool,
     pub(super) has_assoc_set: bool,
     pub(super) has_fallible_arith: bool,
+    pub(super) has_arg_guard: bool,
     pub(super) uses_flow_builtins: bool,
     pub(super) has_local_decl: bool,
     pub(super) checked_builtins: SmallVec<[&'static [u8]; 6]>,
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
+    /// `Some(splits)` when an inlined call takes unquoted expansions; `splits` records whether
+    /// those undergo field splitting or globbing (`sh_word_split` / `glob_subst`).
+    pub(super) unquoted_args: Option<bool>,
     pub(super) span: Span,
 }

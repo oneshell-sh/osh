@@ -284,6 +284,10 @@ impl FuncAnalyzer<'_> {
         }
         match unwrap_single_part(parts)? {
             WordPart::Param(p) => self.analyze_bytes_param(p),
+            WordPart::Arith(aid) => {
+                self.check_arith(*aid)?;
+                Some(FuncBytesExpr::IntToStr(Box::new(FuncIntExpr::Arith(*aid))))
+            }
             _ => None,
         }
     }
@@ -293,6 +297,10 @@ impl FuncAnalyzer<'_> {
             return None;
         }
         match (&p.target, &p.subscript, &p.op) {
+            (ParamTarget::Named(sym), None, ParamOp::None) if self.is_int_sym(*sym) => {
+                let idx = self.read_int_text(*sym)?;
+                Some(FuncBytesExpr::IntToStr(Box::new(FuncIntExpr::Var(idx))))
+            }
             (ParamTarget::Named(sym), None, ParamOp::None) => {
                 let idx = self.use_bytes_var(*sym, true, false)?;
                 Some(FuncBytesExpr::Var(idx))

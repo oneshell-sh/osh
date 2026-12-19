@@ -11,12 +11,17 @@ use crate::osr::analyze_helpers::extract_pure_literal;
 use crate::osr::counted::{bytes_expr_writes_sym, int_expr_writes_sym};
 use crate::osr::func_analyze::analyze_jit_function;
 use crate::osr::func_lower::{FuncLiveState, FuncLowerCtx};
+use crate::osr::func_lower_expr::count_scratch_uses;
 use crate::osr::func_plan::{
     FuncBytesExpr, FuncBytesOrigin, FuncCond, FuncIntExpr, FuncIntOrigin, FuncLoopKind, FuncPlan,
     FuncStmt,
 };
+use crate::osr::inline_args::{analyze_call_args, lower_arg_guard};
 use crate::osr::lower_stmt::{LiveState, MirLowerCtx};
 use crate::osr::plan::{OsrBytesExpr, OsrInlineArg, OsrInlineCall, OsrIntExpr, OsrStmt};
+
+/// Scratch results an inlined call may hold at once, kept below the 32-entry OSR scratch ring.
+const MAX_INLINE_SCRATCH: usize = 24;
 
 /// Attempts to analyze a simple command `f arg1 ...` inside an OSR loop body as a monomorphic
 /// inlineable shell function call guarded by `(func_sym, entry.id)`.
@@ -52,73 +57,14 @@ pub(super) fn try_analyze_inline_call(
         return None;
     }
 
-    let needs_pos_int = |pos: u32| {
-        callee_plan
-            .int_vars
-            .iter()
-            .any(|v| v.origin == FuncIntOrigin::Positional(pos))
-    };
-    let needs_pos_bytes = |pos: u32| {
-        callee_plan
-            .bytes_vars
-            .iter()
-            .any(|v| v.origin == FuncBytesOrigin::Positional(pos))
-    };
-
-    let mut args = Vec::with_capacity(call_args.len());
-    for (i, &wid) in call_args.iter().enumerate() {
-        let pos = u32::try_from(i + 1).ok()?;
-        let want_int = needs_pos_int(pos);
-        let want_bytes = needs_pos_bytes(pos);
-        let arg = match (want_int, want_bytes) {
-            (true, true) => {
-                let int_expr = analyzer.analyze_int_word(wid)?;
-                let bytes_expr = analyzer.analyze_bytes_word(wid)?;
-                if int_expr_may_have_effect(analyzer.unit, &int_expr)
-                    || bytes_expr_may_have_effect(analyzer.unit, &bytes_expr)
-                {
-                    return None;
-                }
-                OsrInlineArg::Both {
-                    bytes: bytes_expr,
-                    int: int_expr,
-                }
-            }
-            (true, false) => OsrInlineArg::Int {
-                expr: analyzer.analyze_int_word(wid)?,
-                bind: true,
-            },
-            (false, true) => OsrInlineArg::Bytes {
-                expr: analyzer.analyze_bytes_word(wid)?,
-                bind: true,
-            },
-            (false, false) => {
-                if let Some(bytes_expr) = analyzer.analyze_bytes_word(wid) {
-                    if bytes_expr_may_have_effect(analyzer.unit, &bytes_expr) {
-                        OsrInlineArg::Bytes {
-                            expr: bytes_expr,
-                            bind: false,
-                        }
-                    } else {
-                        OsrInlineArg::PureUnused
-                    }
-                } else {
-                    let int_expr = analyzer.analyze_int_word(wid)?;
-                    if int_expr_may_have_effect(analyzer.unit, &int_expr) {
-                        OsrInlineArg::Int {
-                            expr: int_expr,
-                            bind: false,
-                        }
-                    } else {
-                        OsrInlineArg::PureUnused
-                    }
-                }
-            }
-        };
-        args.push(arg);
+    let args = analyze_call_args(analyzer, &callee_plan, call_args)?;
+    let transient_args = args.iter().filter(|a| !arg_is_stable(a)).count();
+    if transient_args + count_scratch_uses(&callee_plan.body) > MAX_INLINE_SCRATCH {
+        return None;
     }
 
     let mut global_int_map = Vec::with_capacity(callee_plan.int_vars.len());
+    let mut assigned = Vec::new();
     for var in &callee_plan.int_vars {
         match var.origin {
             FuncIntOrigin::Global(sym) => {
@@ -128,6 +74,13 @@ pub(super) fn try_analyze_inline_call(
                     var.written_as_arith,
                     var.written_as_scalar,
                 )?;
+                if var.str_read {
+                    let at_entry = var.str_entry && !analyzer.int_assigned.contains(&outer_idx);
+                    analyzer.require_int_text(outer_idx, at_entry)?;
+                }
+                if var.written && !var.conditionally_written {
+                    assigned.push(outer_idx);
+                }
                 global_int_map.push(Some(outer_idx));
             }
             FuncIntOrigin::Local(_) | FuncIntOrigin::ArgCount | FuncIntOrigin::Positional(_) => {
@@ -135,6 +88,8 @@ pub(super) fn try_analyze_inline_call(
             }
         }
     }
+
+    analyzer.int_assigned.extend(assigned);
 
     let mut bytes_map = Vec::with_capacity(callee_plan.bytes_vars.len());
     for var in &callee_plan.bytes_vars {
@@ -208,9 +163,12 @@ pub(super) fn lower_inline_call(
                 eval_bytes.push(None);
                 eval_ints.push(None);
             }
-            OsrInlineArg::Bytes { expr, bind } => {
+            OsrInlineArg::Bytes { expr, bind, guard } => {
                 let (v, next) = outer.lower_bytes_expr(expr, live)?;
                 live = next;
+                if *guard {
+                    lower_arg_guard(outer, v, outer.args_split);
+                }
                 eval_bytes.push(bind.then_some(v));
                 eval_ints.push(None);
             }
@@ -293,6 +251,15 @@ pub(super) fn lower_inline_call(
             FuncBytesOrigin::Positional(pos) => {
                 pos_bytes_index.insert(pos, ci);
                 callee_bytes_dirty_idx.push(None);
+                // Marks the slot unstable so `r=$1` copies bytes a later iteration recycles.
+                var.written = match call.args.get((pos - 1) as usize) {
+                    Some(OsrInlineArg::Bytes {
+                        expr: OsrBytesExpr::Var(oi),
+                        ..
+                    }) => outer.bytes_vars[*oi].written,
+                    Some(arg) => !arg_is_stable(arg),
+                    None => false,
+                };
                 let val = eval_bytes
                     .get((pos - 1) as usize)
                     .and_then(|o| *o)
@@ -396,7 +363,7 @@ pub(super) fn inline_call_writes_sym(unit: &HirUnit, call: &OsrInlineCall, sym: 
         })
 }
 
-fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> bool {
+pub(super) fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> bool {
     match expr {
         OsrIntExpr::Const(_) | OsrIntExpr::Var(_) => false,
         OsrIntExpr::Arith(aid) => arith_may_have_effect(unit, *aid),
@@ -404,7 +371,17 @@ fn int_expr_may_have_effect(unit: &HirUnit, expr: &OsrIntExpr) -> bool {
     }
 }
 
-fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) -> bool {
+/// Returns `true` when the argument bytes are not held in a recycled scratch slot.
+fn arg_is_stable(arg: &OsrInlineArg) -> bool {
+    match arg {
+        OsrInlineArg::PureUnused | OsrInlineArg::Int { .. } => true,
+        OsrInlineArg::Bytes { expr, .. } | OsrInlineArg::Both { bytes: expr, .. } => {
+            matches!(expr, OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_))
+        }
+    }
+}
+
+pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &OsrBytesExpr) -> bool {
     match expr {
         OsrBytesExpr::Literal(_) | OsrBytesExpr::Var(_) | OsrBytesExpr::Trim { .. } => false,
         OsrBytesExpr::ArrayGet { index, .. } => int_expr_may_have_effect(unit, index),
@@ -550,6 +527,7 @@ fn remap_bytes(expr: &mut FuncBytesExpr, arr_map: &[u16], assoc_map: &[u16]) {
             *assoc_slot = assoc_map[*assoc_slot as usize];
             remap_bytes(key, arr_map, assoc_map);
         }
+        FuncBytesExpr::IntToStr(e) => remap_int(e, arr_map, assoc_map),
         FuncBytesExpr::Literal(_) | FuncBytesExpr::Var(_) | FuncBytesExpr::Trim { .. } => {}
     }
 }

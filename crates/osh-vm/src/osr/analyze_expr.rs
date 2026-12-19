@@ -6,7 +6,7 @@ use osh_hir::{
     ListOp, ParamExpand, ParamOp, ParamTarget, Stmt, StmtId, Subscript, WordId, WordPart,
 };
 use osh_mir::{CmpOp, CompiledPattern};
-use osh_state::{Value, VarFlags};
+use osh_state::Value;
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
@@ -18,24 +18,6 @@ use crate::osr::plan::{OsrBytesExpr, OsrCond, OsrIntExpr};
 /// Upper bound on concatenated word parts so transient results never outlive the
 /// 32-entry OSR scratch ring within one expression.
 const MAX_CONCAT_PARTS: usize = 8;
-
-/// Variable attributes whose `$var` text is not the plain decimal form of its integer value.
-pub(super) const INT_STR_REJECT_FLAGS: VarFlags = VarFlags::INTEGER
-    .union(VarFlags::FLOAT)
-    .union(VarFlags::SPECIAL)
-    .union(VarFlags::LEFT_JUSTIFY)
-    .union(VarFlags::RIGHT_JUSTIFY)
-    .union(VarFlags::ZERO_FILL)
-    .union(VarFlags::LOWERCASE)
-    .union(VarFlags::UPPERCASE);
-
-/// Returns `true` when `b` is exactly the shell's decimal rendering of an `i64` (`0`, `-5`, `42`).
-pub(super) fn is_canonical_decimal(b: &[u8]) -> bool {
-    std::str::from_utf8(b)
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|n| n.to_string().as_bytes() == b)
-}
 
 impl Analyzer<'_> {
     pub(super) fn check_arith(&mut self, id: ArithId) -> Option<()> {
@@ -261,8 +243,7 @@ impl Analyzer<'_> {
         Some(())
     }
 
-    /// Reads a plain integer-tracked `$i` as its decimal string; OSR entry re-verifies that the
-    /// shell value is canonical decimal text (`str_read`) so `"007"` never becomes `"7"`.
+    /// Reads a plain integer-tracked `$i` as its decimal string.
     fn analyze_int_str_param(&mut self, p: &ParamExpand) -> Option<OsrBytesExpr> {
         if !is_plain_named_param(p) {
             return None;
@@ -270,18 +251,7 @@ impl Analyzer<'_> {
         let ParamTarget::Named(sym) = p.target else {
             return None;
         };
-        let slot = self
-            .state
-            .scopes
-            .try_get(sym, self.state.policy.scope_mode)
-            .ok()??;
-        if slot.flags.intersects(INT_STR_REJECT_FLAGS)
-            || !matches!(&slot.value, Some(Value::Scalar(s)) if is_canonical_decimal(s.as_bytes()))
-        {
-            return None;
-        }
-        let idx = self.use_int_var(sym, true, false, false)?;
-        self.mark_int_str_read(idx);
+        let idx = self.read_int_text(sym)?;
         Some(OsrBytesExpr::IntToStr(Box::new(OsrIntExpr::Var(idx))))
     }
 

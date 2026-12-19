@@ -11,8 +11,9 @@ use crate::arith::ArithVal;
 use crate::arith::parse::parse_zsh_number;
 use crate::error::VmError;
 use crate::osr::CompiledOsrLoop;
-use crate::osr::analyze_expr::{INT_STR_REJECT_FLAGS, is_canonical_decimal};
+use crate::osr::inline_args::unquoted_args_allow_osr;
 use crate::osr::inline_call::inlined_funcs_allow_osr;
+use crate::osr::int_text::int_text_is_exact;
 use crate::osr::lower::OsrSlotLayout;
 use crate::vm::{ActiveLoop, IterState};
 
@@ -108,6 +109,9 @@ pub(super) fn state_allows_osr(state: &ShellState, layout: &OsrSlotLayout) -> bo
     {
         return false;
     }
+    if !unquoted_args_allow_osr(layout.unquoted_args, state) {
+        return false;
+    }
     if layout.uses_flow_builtins {
         for name in [b"break".as_slice(), b"continue".as_slice()] {
             if state.disabled_builtins.contains(name) {
@@ -163,8 +167,10 @@ pub(super) fn populate_and_validate_osr_inputs(
         let Ok(slot_opt) = state.scopes.try_get(var.sym, mode) else {
             return Ok(false);
         };
+        if var.str_read && !int_text_is_exact(slot_opt, var.str_entry) {
+            return Ok(false);
+        }
         let init_val = match slot_opt {
-            None if var.str_read => return Ok(false),
             None => {
                 if state.policy.nounset && var.read_before_write {
                     return Ok(false);
@@ -173,12 +179,6 @@ pub(super) fn populate_and_validate_osr_inputs(
             }
             Some(slot) => {
                 if slot.flags.intersects(VarFlags::SPECIAL | OSR_FORMAT_FLAGS) {
-                    return Ok(false);
-                }
-                if var.str_read
-                    && (slot.flags.intersects(INT_STR_REJECT_FLAGS)
-                        || !matches!(&slot.value, Some(Value::Scalar(s)) if is_canonical_decimal(s.as_bytes())))
-                {
                     return Ok(false);
                 }
                 if var.written

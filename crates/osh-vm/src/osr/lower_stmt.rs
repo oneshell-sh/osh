@@ -63,6 +63,8 @@ pub(super) struct MirLowerCtx<'a> {
     pub(super) dirty_slots: &'a [LocalSlot],
     pub(super) array_base: ArrayBase,
     pub(super) has_fallible: bool,
+    /// Unquoted inlined-call arguments undergo field splitting or globbing.
+    pub(super) args_split: bool,
     pub(super) has_iter: bool,
     pub(super) has_inner_rem: bool,
     pub(super) latch_bb: MirBlockId,
@@ -129,7 +131,11 @@ impl MirLowerCtx<'_> {
         idx
     }
 
-    fn register_match_pattern(&mut self, pat: &CompiledPattern, raw: &SmallBytes) -> u32 {
+    pub(super) fn register_match_pattern(
+        &mut self,
+        pat: &CompiledPattern,
+        raw: &SmallBytes,
+    ) -> u32 {
         let idx = self.b.add_pattern(pat.clone());
         self.match_pat_raws.push((idx as usize, raw.clone()));
         idx
