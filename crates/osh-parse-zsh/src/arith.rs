@@ -9,7 +9,7 @@ use crate::arith::helpers::{
     ArithFormatSpec, decode_hash_hash_expr, encode_leading_zero_int, has_c_prec_sensitive_ops,
     has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
     peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
-    unexpected_primary_diagnostic,
+    unexpected_primary_diagnostic, wrapping_decimal,
 };
 use crate::param::{find_matching_bracket, parse_braced_param};
 use crate::word::{WordCtx, parse_word_expr, parse_word_no_glob};
@@ -705,9 +705,18 @@ impl<'a> ArithParser<'a> {
                 self.span,
             ));
         }
-        let val: i64 = cleaned
-            .parse()
-            .map_err(|_| Diagnostic::new(self.span, "invalid decimal integer literal"))?;
+        let val = match cleaned.parse::<i64>() {
+            Ok(val) => val,
+            Err(_) if ctx.view.options.dialect == osh_core::DialectId::Bash => {
+                wrapping_decimal(&cleaned)
+            }
+            Err(_) => {
+                return Err(Diagnostic::new(
+                    self.span,
+                    "invalid decimal integer literal",
+                ));
+            }
+        };
         Ok(ctx.unit.alloc_arith(ArithExpr::Int(val), self.span))
     }
 
