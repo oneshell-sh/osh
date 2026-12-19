@@ -40,9 +40,14 @@ pub(super) fn unwrap_single_part(parts: &[WordPart]) -> Option<&WordPart> {
 }
 
 pub(super) fn has_no_param_mods(p: &ParamExpand) -> bool {
-    p.zsh_flags.is_empty()
+    !p.exists_test && has_no_value_mods(p)
+}
+
+/// Like [`has_no_param_mods`], but allows the `${+name}` test.
+pub(super) fn has_no_value_mods(p: &ParamExpand) -> bool {
+    p.zsh_flags.is_none()
+        && !p.bare_subscript
         && p.modifiers.is_empty()
-        && !p.exists_test
         && p.split_override.is_none()
         && p.glob_override.is_none()
         && p.rc_expand_override.is_none()

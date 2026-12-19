@@ -24,6 +24,12 @@ pub(super) fn span() -> Span {
     Span::new(SourceId(0), 0, 1)
 }
 
+pub(super) fn flags(set: impl FnOnce(&mut osh_hir::ZshFlags)) -> Option<Box<osh_hir::ZshFlags>> {
+    let mut flags = osh_hir::ZshFlags::default();
+    set(&mut flags);
+    Some(Box::new(flags))
+}
+
 pub(super) fn lit_word(unit: &mut HirUnit, s: &str) -> WordId {
     unit.alloc_word(WordExpr::literal(s, false), span())
 }

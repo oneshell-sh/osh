@@ -2,53 +2,23 @@
 //! including `(S)`, `(I:expr:)`, `(M)`, `(B)`, `(E)`, `(N)`, `(#b)`, and `(#m)` handling.
 
 use osh_core::SmallBytes;
-use osh_hir::{HirUnit, ReplaceMode, TrimSide, WordId, ZshParamFlag};
+use osh_hir::{HirUnit, ReplaceMode, TrimSide, WordId, ZshFlags};
 use osh_pattern::{CompiledPattern, PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
-use crate::arith::coerce_scalar_to_arith;
+use crate::arith::eval_arith;
 use crate::error::VmError;
 use crate::expand::param::backref::{
     has_backref_or_match_flag, record_trim_captures, replace_with_backrefs,
 };
-use crate::expand::param::ops::{has_raw_flag, try_literal_trim_pattern};
+use crate::expand::param::ops::try_literal_trim_pattern;
 use crate::expand::param::slice_ops::{active_str_indexing, normalize_replace_anchors};
-use crate::expand::subscript::apply_array_filter;
-use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal, join_with_bytes};
+use crate::expand::zsh_flags::{ParamVal, join_with_bytes};
 use crate::expand::{expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
-/// Extracts the inner arithmetic expression from a Zsh `(I:expr:)` flag, if present.
-pub(crate) fn extract_index_flag_expr(flags: &[ZshParamFlag]) -> Option<&[u8]> {
-    flags.iter().find_map(|f| match f {
-        ZshParamFlag::Raw(r) => {
-            let b = r.as_bytes();
-            if b.first() != Some(&b'I') || b.len() < 3 {
-                return None;
-            }
-            let close = match b[1] {
-                b'(' => b')',
-                b'[' => b']',
-                b'{' => b'}',
-                b'<' => b'>',
-                c => c,
-            };
-            if b.last() == Some(&close) {
-                Some(&b[2..b.len() - 1])
-            } else {
-                None
-            }
-        }
-        _ => None,
-    })
-}
-
-/// Evaluates `${var#pat}`, `${var##pat}`, `${var%pat}`, `${var%%pat}`, and `${arr:#pat}`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "trim operator threads unit, value, direction, longest, pattern, flags, and consumed state"
-)]
+/// Evaluates `${var#pat}`, `${var##pat}`, `${var%pat}` and `${var%%pat}`.
 pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -56,23 +26,18 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     side: TrimSide,
     longest: bool,
     pattern: WordId,
-    zsh_flags: &[ZshParamFlag],
-    consumed: &mut ConsumedZshFlags,
+    flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
-    let is_array_filter = matches!(side, TrimSide::Prefix)
-        && zsh_flags
-            .iter()
-            .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b":#"));
-    if is_array_filter {
-        return apply_array_filter(ctx, unit, val, pattern, zsh_flags, consumed);
-    }
-    let keep_matching = has_raw_flag(zsh_flags, b"M");
-    let special_trim = has_raw_flag(zsh_flags, b"S")
-        || has_raw_flag(zsh_flags, b"B")
-        || has_raw_flag(zsh_flags, b"E")
-        || has_raw_flag(zsh_flags, b"N")
-        || extract_index_flag_expr(zsh_flags).is_some();
-    let ext_glob = ctx.state.syntax.extended_glob || has_raw_flag(zsh_flags, b"*");
+    let report = flags.report;
+    let keep_matching = report.matched;
+    let nth = eval_match_index(ctx, unit, flags)?;
+    let special_trim = flags.substring
+        || report.rest
+        || report.begin
+        || report.end
+        || report.length
+        || nth.is_some();
+    let ext_glob = ctx.state.syntax.extended_glob || flags.extended_glob;
     if !special_trim
         && !ctx.state.policy.glob_nocase
         && let Some(lit) =
@@ -118,7 +83,8 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             pat_bytes.as_bytes(),
             side,
             longest,
-            zsh_flags,
+            flags,
+            nth.unwrap_or(1),
             indexing,
             ctx.state.policy.glob_nocase,
             set_b,
@@ -141,6 +107,19 @@ pub(super) fn apply_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     }))
 }
 
+/// `(I:expr:)`: which match to use, counting from one.
+fn eval_match_index<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    flags: &ZshFlags,
+) -> Result<Option<usize>, VmError> {
+    let Some(expr) = flags.match_index else {
+        return Ok(None);
+    };
+    let index = eval_arith(ctx, unit, expr)?.to_int();
+    Ok(Some(usize::try_from(index).unwrap_or(1).max(1)))
+}
+
 /// Evaluates `${var/pat/rep}`, `${var//pat/rep}`, `${var/#pat/rep}`, and `${var/%pat/rep}`.
 pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -149,9 +128,9 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     mode: ReplaceMode,
     pattern: WordId,
     replacement: WordId,
-    zsh_flags: &[ZshParamFlag],
+    flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
-    let ext_glob = ctx.state.syntax.extended_glob || has_raw_flag(zsh_flags, b"*");
+    let ext_glob = ctx.state.syntax.extended_glob || flags.extended_glob;
     let raw_pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
     let (eff_mode, pat_slice) = normalize_replace_anchors(mode, raw_pat_bytes.as_bytes());
     let (has_b, has_m) = if ext_glob {
@@ -212,7 +191,24 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .collect(),
         ));
     }
-    if has_raw_flag(zsh_flags, b"S") {
+    if eff_mode == ReplaceMode::First
+        && let Some(nth) = eval_match_index(ctx, unit, flags)?
+        && nth > 1
+    {
+        let mut seen = 0;
+        return Ok(val.map_strings(|s| {
+            seen = 0;
+            pat.replace_with(s.as_bytes(), ReplaceMode::All, |matched, out| {
+                seen += 1;
+                out.extend_from_slice(if seen == nth {
+                    rep_bytes.as_bytes()
+                } else {
+                    matched
+                });
+            })
+        }));
+    }
+    if flags.substring {
         return Ok(val.map_strings(|s| {
             replace_shortest(s.as_bytes(), &pat, rep_bytes.as_bytes(), eff_mode)
         }));
@@ -308,29 +304,18 @@ fn apply_substring_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     pat_bytes: &[u8],
     side: TrimSide,
     longest: bool,
-    zsh_flags: &[ZshParamFlag],
+    flags: &ZshFlags,
+    nth: usize,
     indexing: crate::expand::locale::StrIndexing,
     nocase: bool,
     set_b: bool,
     set_m: bool,
 ) -> Result<ParamVal, VmError> {
-    let (flag_b, flag_e, flag_n) = (
-        has_raw_flag(zsh_flags, b"B"),
-        has_raw_flag(zsh_flags, b"E"),
-        has_raw_flag(zsh_flags, b"N"),
-    );
-    let (flag_m, flag_s) = (has_raw_flag(zsh_flags, b"M"), has_raw_flag(zsh_flags, b"S"));
-    let nth = match extract_index_flag_expr(zsh_flags) {
-        Some(expr) => {
-            let v = coerce_scalar_to_arith(ctx, expr, 0)?.to_int();
-            if v <= 1 { 1 } else { v as usize }
-        }
-        None => 1,
-    };
-    let is_meta_report = flag_b || flag_e || flag_n;
+    let report = flags.report;
+    let reports_position = report.begin || report.end || report.length;
     let utf8 = indexing.is_utf8();
 
-    let effective = if is_meta_report && matches!(val, ParamVal::Unset) {
+    let effective = if reports_position && matches!(val, ParamVal::Unset) {
         ParamVal::Scalar(SmallBytes::empty())
     } else {
         val
@@ -338,86 +323,62 @@ fn apply_substring_trim_op<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut trim_one = |s: SmallBytes| -> Result<SmallBytes, VmError> {
         let bytes = s.as_bytes();
-        let found = find_trim_span(bytes, pat, side, longest, flag_s, nth, utf8);
+        let found = find_trim_span(bytes, pat, side, longest, flags.substring, nth, utf8);
         if let Some((a, b)) = found
             && (set_b || set_m)
         {
             record_trim_captures(ctx, bytes, a, b, pat_bytes, nocase, set_b, set_m)?;
         }
-        if is_meta_report {
-            let Some((start_b, end_b)) = found else {
-                let mut parts = Vec::new();
-                let miss_len = if utf8 {
-                    crate::expand::locale::utf8_char_count(bytes)
-                } else {
-                    bytes.len()
-                };
-                let miss_pos = if matches!(side, TrimSide::Prefix) {
-                    (miss_len + 1).to_string()
-                } else {
-                    "0".to_owned()
-                };
-                if flag_b {
-                    parts.push(SmallBytes::from(miss_pos.clone()));
-                }
-                if flag_e {
-                    parts.push(SmallBytes::from(miss_pos));
-                }
-                if flag_n {
-                    parts.push(SmallBytes::from("0"));
-                }
-                return Ok(join_with_bytes(&parts, b" "));
-            };
-            let (sc, ec) = if utf8 {
-                let s_c = crate::expand::locale::utf8_char_count(&bytes[..start_b]);
-                let m_c = crate::expand::locale::utf8_char_count(&bytes[start_b..end_b]);
-                (s_c, s_c + m_c)
+        let (start, end) = match found {
+            Some(span) => span,
+            None if matches!(side, TrimSide::Prefix) => (0, 0),
+            None => (bytes.len(), bytes.len()),
+        };
+        let rest = || {
+            let mut out = bytes[..start].to_vec();
+            out.extend_from_slice(&bytes[end..]);
+            SmallBytes::from(out)
+        };
+        let count = |slice: &[u8]| {
+            if utf8 {
+                crate::expand::locale::utf8_char_count(slice)
             } else {
-                (start_b, end_b)
-            };
-            let mut parts = Vec::new();
-            if flag_b {
-                parts.push(SmallBytes::from((sc + 1).to_string()));
+                slice.len()
             }
-            if flag_e {
-                parts.push(SmallBytes::from((ec + 1).to_string()));
-            }
-            if flag_n {
-                parts.push(SmallBytes::from((ec - sc).to_string()));
-            }
-            return Ok(join_with_bytes(&parts, b" "));
+        };
+        let mut parts = Vec::new();
+        if report.matched {
+            parts.push(SmallBytes::from_slice(&bytes[start..end]));
         }
-        Ok(match found {
-            Some((a, b)) if flag_m => SmallBytes::from_slice(&bytes[a..b]),
-            Some((a, b)) => {
-                let mut out = Vec::with_capacity(bytes.len() - (b - a));
-                out.extend_from_slice(&bytes[..a]);
-                out.extend_from_slice(&bytes[b..]);
-                SmallBytes::from(out)
-            }
-            None if flag_m => SmallBytes::empty(),
-            None => s,
+        if report.rest {
+            parts.push(rest());
+        }
+        if reports_position {
+            let (begin, length) = match found {
+                Some(_) => (count(&bytes[..start]) + 1, count(&bytes[start..end])),
+                None if matches!(side, TrimSide::Prefix) => (count(bytes) + 1, 0),
+                None => (0, 0),
+            };
+            let reported = [
+                (report.begin, begin),
+                (report.end, begin + length),
+                (report.length, length),
+            ];
+            parts.extend(
+                reported
+                    .into_iter()
+                    .filter(|(wanted, _)| *wanted)
+                    .map(|(_, n)| SmallBytes::from(n.to_string())),
+            );
+        }
+        Ok(if parts.is_empty() {
+            rest()
+        } else {
+            join_with_bytes(&parts, b" ")
         })
     };
 
-    match effective {
-        ParamVal::Unset => Ok(ParamVal::Unset),
-        ParamVal::Scalar(s) => Ok(ParamVal::Scalar(trim_one(s)?)),
-        ParamVal::Array(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(trim_one(e)?);
-            }
-            Ok(ParamVal::Array(out))
-        }
-        ParamVal::Assoc(pairs) => {
-            let mut out = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                out.push((k, trim_one(v)?));
-            }
-            Ok(ParamVal::Assoc(out))
-        }
-    }
+    effective.try_map_strings(&mut trim_one)
 }
 
 fn find_trim_span(

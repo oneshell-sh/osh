@@ -1,6 +1,7 @@
 //! Locale-aware Zsh flag sorting (`(o)`/`(O)`/`(i)`/`(n)`/`(-)`), case transforms, and `(t)` type labels.
 
 use osh_core::SmallBytes;
+use osh_hir::SortFlag;
 use osh_state::{Value, VarFlags};
 use osh_sys::{CollateLocale, OsWorld};
 
@@ -12,12 +13,16 @@ use crate::vm::ExecCtx;
 pub(super) fn sort_zsh_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     elems: &mut [SmallBytes],
-    desc: bool,
-    ci: bool,
-    num: bool,
-    signed: bool,
+    sort: SortFlag,
     indexing: StrIndexing,
 ) {
+    if sort.by_index {
+        if sort.descending {
+            elems.reverse();
+        }
+        return;
+    }
+    let (ci, num, signed) = (sort.ignore_case, sort.numeric, sort.signed);
     let collate = (!num && !signed).then(|| {
         let lc = effective_lc_collate(ctx.state);
         CollateLocale::new(lc.as_ref().map(SmallBytes::as_bytes))
@@ -43,7 +48,7 @@ pub(super) fn sort_zsh_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .as_ref()
                 .map_or_else(|| a.cmp(b), |c| c.cmp_bytes(a.as_bytes(), b.as_bytes()))
         };
-        if desc { ord.reverse() } else { ord }
+        if sort.descending { ord.reverse() } else { ord }
     });
 }
 
@@ -112,10 +117,7 @@ pub(super) fn capitalize_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallByt
     SmallBytes::from(out)
 }
 
-pub(crate) fn describe_param_type(info: Option<(&Value, VarFlags, bool)>) -> SmallBytes {
-    let Some((val, flags, is_tied)) = info else {
-        return SmallBytes::empty();
-    };
+pub(crate) fn describe_param_type(val: &Value, flags: VarFlags, is_tied: bool) -> SmallBytes {
     let mut parts: Vec<&str> = Vec::new();
     parts.push(match val {
         Value::Integer(_) => "integer",

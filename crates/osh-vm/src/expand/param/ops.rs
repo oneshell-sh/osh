@@ -1,7 +1,7 @@
-//! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(S)(B)(E)(N)`, `(w)/(W)`).
+//! Extended Zsh parameter expansion operators (`::=`, `(A)`, `:|`, `:*`, `:^`, `(w)`/`(W)`).
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId, ZshParamFlag};
+use osh_hir::{ArrayOp, AssignScope, HirUnit, ParamExpand, ParamOp, Subscript, WordId};
 use osh_state::Value;
 use osh_sys::OsWorld;
 use rustc_hash::FxHashSet;
@@ -21,33 +21,22 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 
 /// Handles `${var=w}`, `${var:=w}`, `${var::=w}`, and `${(A)var=...}` array assignment.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "assignment operator needs quoting, split override, flags, and target symbol"
-)]
+///
+/// `colon_null` is `None` for `::=`, which assigns whatever the current value is.
 pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     val: ParamVal,
-    colon_null: bool,
+    colon_null: Option<bool>,
     word: WordId,
-    zsh_flags: &[ZshParamFlag],
-    split_override: Option<bool>,
+    param: &ParamExpand,
     target_sym: Option<Symbol>,
-    subscript: Option<&Subscript>,
 ) -> Result<ParamVal, VmError> {
-    let always = has_raw_flag(zsh_flags, b"::=");
-    let missing = match &val {
-        ParamVal::Unset => true,
-        ParamVal::Scalar(s) => colon_null && s.is_empty(),
-        ParamVal::Array(v) => colon_null && v.is_empty(),
-        ParamVal::Assoc(p) => colon_null && p.is_empty(),
-    };
-    if !always && !missing {
+    if colon_null.is_some_and(|null| !is_missing(&val, null)) {
         return Ok(val);
     }
-    if has_raw_flag(zsh_flags, b"A") {
-        let elems = expand_assign_array_elems(ctx, unit, word, split_override)?;
+    if param.flags().assign_array {
+        let elems = expand_assign_array_elems(ctx, unit, word, param.split_override)?;
         if let Some(sym) = target_sym {
             let policy = ctx.state.policy.clone();
             ctx.state.scopes.set_var(
@@ -62,7 +51,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     let fallback = expand_word_scalar(ctx, unit, word)?;
     if let Some(sym) = target_sym {
         let policy = ctx.state.policy.clone();
-        if let Some(sub) = subscript
+        if let Some(sub) = &param.subscript
             && let Some(mut container) = ctx
                 .state
                 .scopes
@@ -130,115 +119,66 @@ pub(super) fn resolve_param_label(
     }
 }
 
-/// Handles Zsh `${arr:|excl}`, `${arr:*inter}`, `${arr:^other}`, `${arr:^^other}`.
-pub(super) fn try_apply_array_set_op<W: OsWorld, B: BuiltinDispatcher<W>>(
+/// Evaluates `${arr:|excl}`, `${arr:*inter}`, `${arr:^other}`, `${arr:^^other}`.
+pub(super) fn combine_arrays<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     val: &ParamVal,
+    op: ArrayOp,
     word: WordId,
-    zsh_flags: &[ZshParamFlag],
-    in_double_quotes: bool,
+    join_lhs: bool,
     lhs_label: Option<&str>,
-) -> Result<Option<ParamVal>, VmError> {
-    let op_kind = zsh_flags.iter().find_map(|f| match f {
-        ZshParamFlag::Raw(r) if matches!(r.as_bytes(), b":|" | b":*" | b":^" | b":^^") => {
-            Some(r.as_bytes())
-        }
-        _ => None,
-    });
-    let Some(op_bytes) = op_kind else {
-        return Ok(None);
-    };
+) -> Result<ParamVal, VmError> {
     let other_name = expand_word_scalar(ctx, unit, word)?;
-    if matches!(op_bytes, b":^" | b":^^") && !is_valid_zsh_ident(other_name.as_bytes()) {
+    let zips = matches!(op, ArrayOp::Zip | ArrayOp::ZipLongest);
+    let other_label = String::from_utf8_lossy(other_name.as_bytes());
+    if zips && !is_valid_zsh_ident(other_name.as_bytes()) {
         return Err(VmError::Runtime(format!(
-            "not an identifier: {}",
-            String::from_utf8_lossy(other_name.as_bytes())
+            "not an identifier: {other_label}"
         )));
     }
-    if matches!(op_bytes, b":^" | b":^^")
-        && ctx.state.policy.nounset
-        && matches!(val, ParamVal::Unset)
-    {
-        let msg = match lhs_label {
-            Some(name) => format!("{name}: parameter not set"),
-            None => "parameter not set".to_owned(),
-        };
-        return Err(VmError::Runtime(msg));
-    }
-    let other_val = if let Some(sym) = ctx.state.interner.lookup(other_name.as_bytes()) {
-        resolve_named(ctx, sym)?.val
-    } else {
-        ParamVal::Unset
+    let check_set = |val: &ParamVal, label: Option<&str>, nounset: bool| {
+        if zips && nounset && matches!(val, ParamVal::Unset) {
+            let prefix = label.map(|l| format!("{l}: ")).unwrap_or_default();
+            return Err(VmError::Runtime(format!("{prefix}parameter not set")));
+        }
+        Ok(())
     };
-    if matches!(op_bytes, b":^" | b":^^")
-        && ctx.state.policy.nounset
-        && matches!(other_val, ParamVal::Unset)
-    {
-        return Err(VmError::Runtime(format!(
-            "{}: parameter not set",
-            String::from_utf8_lossy(other_name.as_bytes())
-        )));
-    }
-    let other_elems: Vec<SmallBytes> = other_val.into_elements();
-    let join_lhs_scalar = in_double_quotes && !has_raw_flag(zsh_flags, b"@");
-    let lhs_elems: Vec<SmallBytes> = if join_lhs_scalar {
-        match val {
-            ParamVal::Unset => Vec::new(),
-            _ => vec![join_with_ifs(ctx, val)],
-        }
-    } else {
-        match val {
-            ParamVal::Unset => Vec::new(),
-            ParamVal::Scalar(s) => vec![s.clone()],
-            ParamVal::Array(v) => v.clone(),
-            ParamVal::Assoc(p) => p.iter().map(|(_, v)| v.clone()).collect(),
-        }
+    check_set(val, lhs_label, ctx.state.policy.nounset)?;
+    let other_val = match ctx.state.interner.lookup(other_name.as_bytes()) {
+        Some(sym) => resolve_named(ctx, sym)?.val,
+        None => ParamVal::Unset,
     };
-    let res = match op_bytes {
-        b":|" => {
-            let excl: FxHashSet<&[u8]> = other_elems.iter().map(SmallBytes::as_bytes).collect();
-            let kept: Vec<SmallBytes> = lhs_elems
-                .into_iter()
-                .filter(|e| !excl.contains(e.as_bytes()))
-                .collect();
-            ParamVal::Array(kept)
+    check_set(&other_val, Some(&other_label), ctx.state.policy.nounset)?;
+    let other: Vec<SmallBytes> = other_val.into_elements();
+    let mut lhs = match val {
+        ParamVal::Unset => Vec::new(),
+        _ if join_lhs => vec![join_with_ifs(ctx, val)],
+        _ => val.clone().into_elements(),
+    };
+    Ok(ParamVal::Array(match op {
+        ArrayOp::Exclude | ArrayOp::Intersect => {
+            let listed: FxHashSet<&[u8]> = other.iter().map(SmallBytes::as_bytes).collect();
+            let keep_listed = op == ArrayOp::Intersect;
+            lhs.retain(|e| listed.contains(e.as_bytes()) == keep_listed);
+            lhs
         }
-        b":*" => {
-            let inter: FxHashSet<&[u8]> = other_elems.iter().map(SmallBytes::as_bytes).collect();
-            let kept: Vec<SmallBytes> = lhs_elems
-                .into_iter()
-                .filter(|e| inter.contains(e.as_bytes()))
-                .collect();
-            ParamVal::Array(kept)
-        }
-        b":^" => {
-            let n = lhs_elems.len().min(other_elems.len());
-            let mut out = Vec::with_capacity(n * 2);
-            for i in 0..n {
-                out.push(lhs_elems[i].clone());
-                out.push(other_elems[i].clone());
-            }
-            ParamVal::Array(out)
-        }
-        b":^^" => {
-            if lhs_elems.is_empty() {
-                ParamVal::Array(other_elems)
-            } else if other_elems.is_empty() {
-                ParamVal::Array(lhs_elems)
+        ArrayOp::ZipLongest if lhs.is_empty() => other,
+        ArrayOp::ZipLongest if other.is_empty() => lhs,
+        ArrayOp::Zip | ArrayOp::ZipLongest => {
+            let pairs = if op == ArrayOp::Zip {
+                lhs.len().min(other.len())
             } else {
-                let n = lhs_elems.len().max(other_elems.len());
-                let mut out = Vec::with_capacity(n * 2);
-                for i in 0..n {
-                    out.push(lhs_elems[i % lhs_elems.len()].clone());
-                    out.push(other_elems[i % other_elems.len()].clone());
-                }
-                ParamVal::Array(out)
-            }
+                lhs.len().max(other.len())
+            };
+            lhs.iter()
+                .cycle()
+                .zip(other.iter().cycle())
+                .take(pairs)
+                .flat_map(|(a, b)| [a.clone(), b.clone()])
+                .collect()
         }
-        _ => unreachable!(),
-    };
-    Ok(Some(res))
+    }))
 }
 
 fn is_valid_zsh_ident(name: &[u8]) -> bool {
@@ -290,12 +230,6 @@ pub(super) fn count_words_zsh(val: &ParamVal, sep: Option<&[u8]>, keep_empty: bo
     }
 }
 
-pub(crate) fn has_raw_flag(flags: &[ZshParamFlag], needle: &[u8]) -> bool {
-    flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == needle))
-}
-
 /// Returns `true` when `word_id` directly contains a `"$@"` or `$@` expansion that must preserve
 /// array element boundaries inside `${1+"$@"}` / `${x:-"$@"}`.
 pub(super) fn word_preserves_array_fields(unit: &HirUnit, word_id: WordId) -> bool {
@@ -312,7 +246,7 @@ fn part_has_all_at(part: &osh_hir::WordPart) -> bool {
                 p.target,
                 osh_hir::ParamTarget::Special(osh_hir::SpecialParam::AllAt)
             ) || matches!(p.subscript, Some(osh_hir::Subscript::At))
-                || has_raw_flag(&p.zsh_flags, b"@")
+                || p.flags().keep_array
         }
         osh_hir::WordPart::DoubleQuoted(inner) => inner.iter().any(part_has_all_at),
         _ => false,

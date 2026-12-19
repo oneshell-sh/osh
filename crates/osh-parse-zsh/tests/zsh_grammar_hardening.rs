@@ -2,8 +2,8 @@ use osh_core::{Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::SyntaxView;
 use osh_hir::{
     AssignRhs, AssignScope, AssignTarget, BlockScopeKind, BraceExpr, CmdSubstMode, CondExpr,
-    HirUnit, ListOp, LoopStmt, OpenMode, ParamOp, ParamTarget, ProcSubstDir, RedirKind,
-    SpecialParam, Stmt, Subscript, TildePrefix, TrimSide, WordPart, ZshParamFlag, verify_hir,
+    HirUnit, ListOp, LoopStmt, OpenMode, ParamOp, ParamTarget, ProcSubstDir, PromptFlag, RedirKind,
+    SpecialParam, Stmt, Subscript, TildePrefix, WordPart, verify_hir,
 };
 use osh_parse_zsh::parse_zsh_all;
 
@@ -162,16 +162,16 @@ fn parses_zsh_param_flags_subscripts_slices_and_quoted_nested_expansions() {
     let WordPart::Param(p_eval) = &u_eval.word(cmd.args[1]).unwrap().0.parts[0] else {
         panic!("expected Param");
     };
-    assert_eq!(
-        p_eval.zsh_flags.as_slice(),
-        &[ZshParamFlag::Raw(SmallBytes::from("e"))]
-    );
+    assert!(p_eval.flags().eval);
     let WordPart::Param(p_slice) = &u_eval.word(cmd.args[2]).unwrap().0.parts[0] else {
         panic!("expected Param slice");
     };
     assert!(matches!(
-        p_slice.subscript,
-        Some(Subscript::Slice { end: Some(_), .. })
+        p_slice.op,
+        ParamOp::Slice {
+            length: Some(_),
+            ..
+        }
     ));
 
     // Chained subscripts `${argv[opti][2]}` lower to nested ParamExpand.
@@ -398,19 +398,7 @@ fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
         panic!("expected nested ${{0:#...}}");
     };
     assert_eq!(arg0_trim.target, ParamTarget::Special(SpecialParam::Arg0));
-    assert!(
-        arg0_trim
-            .zsh_flags
-            .contains(&ZshParamFlag::Raw(SmallBytes::from(":#")))
-    );
-    assert!(matches!(
-        arg0_trim.op,
-        ParamOp::Trim {
-            side: TrimSide::Prefix,
-            longest: false,
-            ..
-        }
-    ));
+    assert!(matches!(arg0_trim.op, ParamOp::Filter { count: false, .. }));
 
     let ParamOp::Default {
         colon_null: true,
@@ -422,10 +410,7 @@ fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
     let WordPart::Param(pct_param) = &u_idiom.word(fallback_wid).unwrap().0.parts[0] else {
         panic!("expected ${{(%):-%N}}");
     };
-    assert_eq!(
-        pct_param.zsh_flags.as_slice(),
-        &[ZshParamFlag::Raw(SmallBytes::from("%"))]
-    );
+    assert_eq!(pct_param.flags().prompt, Some(PromptFlag::Percent));
     let ParamOp::Default {
         colon_null: true,
         word: pct_n_wid,
@@ -452,10 +437,7 @@ fn parses_zero_assignment_idiom_prompt_flag_and_anon_func() {
     let WordPart::Param(dq_param) = &dq_parts[0] else {
         panic!("expected Param inside DoubleQuoted");
     };
-    assert_eq!(
-        dq_param.zsh_flags.as_slice(),
-        &[ZshParamFlag::Raw(SmallBytes::from("%"))]
-    );
+    assert_eq!(dq_param.flags().prompt, Some(PromptFlag::Percent));
 
     // Anonymous functions with `0=...` inside.
     let (u_anon, interner_an) =
@@ -725,22 +707,15 @@ fn parses_empty_brace_fn_numeric_pos_assigns_and_len_filter() {
     let Stmt::Simple(fcmd) = &u_f.stmt(u_f.root).unwrap().0 else {
         panic!("expected Simple");
     };
-    for (idx, var, flags) in [
-        (1, b"arr".as_slice(), &["#", ":#"][..]),
-        (2, b"functions".as_slice(), &["M", "#", ":#"][..]),
-    ] {
+    for (idx, var, keep_matching) in [(1, b"arr".as_slice(), false), (2, b"functions", true)] {
         let WordPart::Param(p) = &u_f.word(fcmd.args[idx]).unwrap().0.parts[0] else {
             panic!("expected Param");
         };
         assert_eq!(p.target, ParamTarget::Named(int_f.lookup(var).unwrap()));
-        let want: Vec<_> = flags
-            .iter()
-            .map(|s| ZshParamFlag::Raw(SmallBytes::from(*s)))
-            .collect();
-        assert_eq!(p.zsh_flags.as_slice(), want.as_slice());
+        assert_eq!(p.flags().report.matched, keep_matching);
         assert!(matches!(
             p.op,
-            ParamOp::Trim { side: TrimSide::Prefix, longest: false, pattern }
+            ParamOp::Filter { count: true, pattern }
                 if !u_f.word(pattern).unwrap().0.parts.is_empty()
         ));
     }

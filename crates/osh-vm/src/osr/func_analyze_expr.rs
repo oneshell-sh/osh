@@ -10,8 +10,8 @@ use osh_mir::{CmpOp, CompiledPattern};
 use osh_state::Value;
 
 use crate::osr::analyze_helpers::{
-    extract_constant_pattern, has_no_param_mods, parse_decimal_i64, unwrap_single_part,
-    word_has_subscript_flags,
+    extract_constant_pattern, has_no_param_mods, has_no_value_mods, parse_decimal_i64,
+    unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::func_analyze::FuncAnalyzer;
 use crate::osr::func_plan::{FuncBytesExpr, FuncCond, FuncIntExpr};
@@ -122,12 +122,7 @@ impl FuncAnalyzer<'_> {
     }
 
     fn check_arith_param(&mut self, wid: WordId, p: &ParamExpand) -> Option<()> {
-        if !p.zsh_flags.is_empty()
-            || !p.modifiers.is_empty()
-            || p.split_override.is_some()
-            || p.glob_override.is_some()
-            || p.rc_expand_override.is_some()
-        {
+        if !has_no_value_mods(p) {
             return None;
         }
         if p.exists_test {
@@ -210,12 +205,7 @@ impl FuncAnalyzer<'_> {
     }
 
     fn analyze_int_param(&mut self, p: &ParamExpand) -> Option<FuncIntExpr> {
-        if !p.zsh_flags.is_empty()
-            || !p.modifiers.is_empty()
-            || p.split_override.is_some()
-            || p.glob_override.is_some()
-            || p.rc_expand_override.is_some()
-        {
+        if !has_no_value_mods(p) {
             return None;
         }
         if p.exists_test {

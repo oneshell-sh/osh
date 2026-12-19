@@ -1,11 +1,12 @@
 mod flags;
 mod unbraced;
+mod zsh_flags;
 
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
 use osh_hir::{
-    CaseMode, ParamExpand, ParamOp, ParamTarget, ReplaceMode, SpecialParam, Subscript, TrimSide,
-    WordId, ZshModifier, ZshParamFlag,
+    ArrayOp, CaseMode, ParamExpand, ParamOp, ParamTarget, ReplaceMode, SpecialParam, Subscript,
+    TrimSide, WordId, ZshModifier,
 };
 use smallvec::SmallVec;
 
@@ -13,16 +14,17 @@ pub(crate) use flags::{
     find_matching_bracket, parse_subscript, parse_subscript_word, parse_unbraced_modifiers,
 };
 pub(crate) use unbraced::{
-    ColonSlice, attach_unbraced_subscripts, bad_subst_param, has_unbraced_zsh_prefixed_param,
+    attach_unbraced_subscripts, bad_subst_param, has_unbraced_zsh_prefixed_param,
     parse_unbraced_zsh_prefixed_param, try_parse_colon_slice,
 };
 
 use crate::word::{
     WordCtx, find_arith_end, find_bracket_arith_end, find_matching_param_brace,
-    find_matching_paren, find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr,
-    parse_word_pattern, skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
+    find_matching_paren_shell, parse_dquoted_param_subword, parse_word_expr, parse_word_pattern,
+    skip_ansi_c_quoted, skip_backtick, skip_double_quoted, skip_single_quoted,
 };
-use flags::{find_zsh_flag_end, is_history_modifier_start, parse_modifiers, parse_zsh_flags};
+use flags::{is_history_modifier_start, parse_modifiers};
+use zsh_flags::parse_zsh_flags;
 
 /// Parses the body inside `${ ... }` (without the outer `${` and `}`) into [`ParamExpand`].
 ///
@@ -51,17 +53,21 @@ pub(crate) fn parse_braced_param_with_quote(
     }
 
     let mut pos = 0usize;
-    let mut zsh_flags: SmallVec<[ZshParamFlag; 2]> = SmallVec::new();
-    while pos < body.len() && body[pos] == b'(' {
-        let end = find_zsh_flag_end(body, pos)
-            .or_else(|| find_matching_paren(body, pos))
-            .ok_or_else(|| {
-                Diagnostic::new(span, "unterminated Zsh parameter flags '(...)' in '${...}'")
-            })?;
-        if let Err(msg) = parse_zsh_flags(&body[pos + 1..end], body, pos + 1, &mut zsh_flags) {
-            return Ok(bad_subst_param(msg, ctx.interner));
+    let mut zsh_flags = None;
+    if body.starts_with(b"(") {
+        match parse_zsh_flags(body, span, ctx) {
+            Ok((flags, end)) => {
+                zsh_flags = Some(Box::new(flags));
+                pos = end;
+            }
+            Err(msg) => return Ok(bad_subst_param(msg, ctx.interner)),
         }
-        pos = end + 1;
+        if body.get(pos) == Some(&b'(') {
+            return Ok(bad_subst_param(
+                SmallBytes::from_slice(b"bad substitution"),
+                ctx.interner,
+            ));
+        }
     }
 
     let mut exists_test = false;
@@ -120,7 +126,7 @@ pub(crate) fn parse_braced_param_with_quote(
     }
 
     let (mut target, mut embedded_value) =
-        parse_param_target(body, &mut pos, !zsh_flags.is_empty(), in_double, span, ctx)?;
+        parse_param_target(body, &mut pos, zsh_flags.is_some(), in_double, span, ctx)?;
 
     let mut subscript = None;
     while pos < body.len() && body[pos] == b'[' {
@@ -133,15 +139,8 @@ pub(crate) fn parse_braced_param_with_quote(
         let next_sub = parse_subscript(&body[pos + 1..end], in_double, span, ctx)?;
         if let Some(prev_sub) = subscript.take() {
             let inner = ParamExpand {
-                target,
                 subscript: Some(prev_sub),
-                op: ParamOp::None,
-                zsh_flags: SmallVec::new(),
-                modifiers: SmallVec::new(),
-                split_override: None,
-                glob_override: None,
-                rc_expand_override: None,
-                exists_test: false,
+                ..ParamExpand::of(target)
             };
             target = ParamTarget::Nested(Box::new(inner));
         }
@@ -165,41 +164,21 @@ pub(crate) fn parse_braced_param_with_quote(
     if pos < body.len() {
         let rest = &body[pos..];
         if prefix_len {
-            if rest.starts_with(b":#") {
-                zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from("#")));
-                op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
+            if let Some(pattern) = rest.strip_prefix(b":#") {
+                op = ParamOp::Filter {
+                    pattern: alloc_pattern_subword(pattern, in_double, span, ctx)?,
+                    count: true,
+                };
             }
         } else if is_history_modifier_start(rest) {
             if let Err(diag) = parse_modifiers(rest, span, ctx, &mut modifiers) {
                 op = ParamOp::BadSubst(SmallBytes::from(diag.message));
             }
         } else {
-            match try_parse_colon_slice(rest, span, ctx)? {
-                ColonSlice::Slice(slice_sub) => {
-                    if let Some(prev_sub) = subscript.take() {
-                        let inner = ParamExpand {
-                            target,
-                            subscript: Some(prev_sub),
-                            op: ParamOp::None,
-                            zsh_flags: SmallVec::new(),
-                            modifiers: SmallVec::new(),
-                            split_override: None,
-                            glob_override: None,
-                            rc_expand_override: None,
-                            exists_test: false,
-                        };
-                        target = ParamTarget::Nested(Box::new(inner));
-                    }
-                    subscript = Some(slice_sub);
-                    zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":slice")));
-                }
-                ColonSlice::BadSubst(msg) => {
-                    op = ParamOp::BadSubst(msg);
-                }
-                ColonSlice::NotSlice => {
-                    op = parse_param_op(rest, in_double, span, ctx, &mut zsh_flags)?;
-                }
-            }
+            op = match try_parse_colon_slice(rest, span, ctx)? {
+                Some(slice) => slice,
+                None => parse_param_op(rest, in_double, span, ctx)?,
+            };
         }
     }
 
@@ -214,18 +193,11 @@ pub(crate) fn parse_braced_param_with_quote(
             )
         } else {
             let inner = ParamExpand {
-                target,
-                subscript: None,
                 op: ParamOp::Default {
                     colon_null: true,
                     word: word_id,
                 },
-                zsh_flags: SmallVec::new(),
-                modifiers: SmallVec::new(),
-                split_override: None,
-                glob_override: None,
-                rc_expand_override: None,
-                exists_test: false,
+                ..ParamExpand::of(target)
             };
             (ParamTarget::Nested(Box::new(inner)), op)
         }
@@ -236,6 +208,7 @@ pub(crate) fn parse_braced_param_with_quote(
     Ok(ParamExpand {
         target: final_target,
         subscript,
+        bare_subscript: false,
         op: final_op,
         zsh_flags,
         modifiers,
@@ -387,15 +360,10 @@ fn parse_param_op(
     in_double: bool,
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-    zsh_flags: &mut SmallVec<[ZshParamFlag; 2]>,
 ) -> Result<ParamOp, Diagnostic> {
     if let Some(after) = rest.strip_prefix(b"::=") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from("::=")));
-        let w = alloc_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::AssignDefault {
-            colon_null: false,
-            word: w,
-        });
+        let word = alloc_subword(after, in_double, span, ctx)?;
+        return Ok(ParamOp::AssignAlways { word });
     }
     if let Some(after) = rest.strip_prefix(b":-") {
         let w = alloc_subword(after, in_double, span, ctx)?;
@@ -462,16 +430,12 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b":#") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":#")));
-        let p = alloc_pattern_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::Trim {
-            side: TrimSide::Prefix,
-            longest: false,
-            pattern: p,
+        return Ok(ParamOp::Filter {
+            pattern: alloc_pattern_subword(after, in_double, span, ctx)?,
+            count: false,
         });
     }
     if let Some(after) = rest.strip_prefix(b":%") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":%")));
         let p = alloc_pattern_subword(after, in_double, span, ctx)?;
         return Ok(ParamOp::Trim {
             side: TrimSide::Suffix,
@@ -480,44 +444,21 @@ fn parse_param_op(
         });
     }
     if let Some(after) = rest.strip_prefix(b"://") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from("://")));
         return parse_replace_op(ReplaceMode::Whole, after, in_double, span, ctx);
     }
     if let Some(after) = rest.strip_prefix(b":/") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":/")));
         return parse_replace_op(ReplaceMode::Whole, after, in_double, span, ctx);
     }
-    if let Some(after) = rest.strip_prefix(b":|") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":|")));
-        let w = alloc_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::Alternate {
-            colon_null: false,
-            word: w,
-        });
-    }
-    if let Some(after) = rest.strip_prefix(b":*") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":*")));
-        let w = alloc_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::Alternate {
-            colon_null: false,
-            word: w,
-        });
-    }
-    if let Some(after) = rest.strip_prefix(b":^^") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":^^")));
-        let w = alloc_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::Alternate {
-            colon_null: false,
-            word: w,
-        });
-    }
-    if let Some(after) = rest.strip_prefix(b":^") {
-        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from(":^")));
-        let w = alloc_subword(after, in_double, span, ctx)?;
-        return Ok(ParamOp::Alternate {
-            colon_null: false,
-            word: w,
-        });
+    for (prefix, op) in [
+        (b":|".as_slice(), ArrayOp::Exclude),
+        (b":*", ArrayOp::Intersect),
+        (b":^^", ArrayOp::ZipLongest),
+        (b":^", ArrayOp::Zip),
+    ] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            let word = alloc_subword(after, in_double, span, ctx)?;
+            return Ok(ParamOp::Combine { op, word });
+        }
     }
     if let Some(after) = rest.strip_prefix(b"##") {
         let p = alloc_pattern_subword(after, in_double, span, ctx)?;

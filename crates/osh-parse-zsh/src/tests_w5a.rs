@@ -1,10 +1,10 @@
-use osh_core::{AliasMode, Interner, SmallBytes, SourceId, SyntaxOptions};
+use osh_core::{AliasMode, Interner, SourceId, SyntaxOptions};
 use osh_frontend::{AliasLookup, SyntaxView};
 use osh_hir::zsh_text::{format_zsh_func_body, format_zsh_stmt_with_indent};
 use osh_hir::{
-    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, BraceExpr, CmdSubstMode, CondExpr,
-    HereDocBody, HirUnit, ListOp, ParamOp, RedirKind, SimpleCmd, Stmt, Subscript, TildePrefix,
-    WordId, WordPart, ZshModifier, ZshParamFlag, verify_hir,
+    ArrayInitItem, AssignRhs, AssignScope, AssignTarget, BraceExpr, CmdSubstMode, CommentWords,
+    CondExpr, HereDocBody, HirUnit, ListOp, ParamOp, RedirKind, SimpleCmd, Stmt, TildePrefix,
+    WordId, WordPart, WordSplitFlag, ZshModifier, verify_hir,
 };
 
 use crate::parse_zsh_all;
@@ -105,8 +105,11 @@ fn parses_bad_subst_and_z_flag_and_double_eq_and_colon_slices() {
         panic!("expected Param");
     };
     assert_eq!(
-        p2.zsh_flags.as_slice(),
-        &[ZshParamFlag::SplitWordsZ(SmallBytes::from("nc"))]
+        p2.flags().words,
+        Some(WordSplitFlag {
+            comments: CommentWords::Keep,
+            newlines_as_space: true,
+        })
     );
 
     let (u3, _) = parse_with_opts(b": ${(zZ+x+):-}", &opts);
@@ -141,8 +144,11 @@ fn parses_bad_subst_and_z_flag_and_double_eq_and_colon_slices() {
         panic!("expected Param");
     };
     assert!(matches!(
-        p5a.subscript,
-        Some(Subscript::Slice { end: Some(_), .. })
+        p5a.op,
+        ParamOp::Slice {
+            length: Some(_),
+            ..
+        }
     ));
     let (w5b, _) = u5.word(sc5.args[2]).expect("arg2");
     let WordPart::Param(p5b) = &w5b.parts[0] else {

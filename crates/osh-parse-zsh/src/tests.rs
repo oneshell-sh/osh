@@ -4,9 +4,10 @@ use osh_core::{Fd, Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::{AliasLookup, DialectFrontend, SourceCursor, SyntaxView};
 use osh_hir::{
     ArithAssignOp, ArithExpr, AssignRhs, AssignScope, AssignTarget, BraceExpr, CaseTerminator,
-    CmdSubstMode, CondExpr, GlobPart, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode, ParamOp,
-    ParamTarget, ProcSubstDir, RedirFd, RedirKind, SpecialParam, Stmt, Subscript, TildePrefix,
-    WordPart, ZshGlobQualifier, ZshModifier, ZshParamFlag, format_hir, verify_hir,
+    CmdSubstMode, CondExpr, FlagText, GlobPart, HereDocBody, HirUnit, ListOp, LoopStmt, OpenMode,
+    ParamOp, ParamTarget, ProcSubstDir, RedirFd, RedirKind, SortFlag, SpecialParam, Stmt,
+    Subscript, TildePrefix, WordPart, ZshFlags, ZshGlobQualifier, ZshModifier, format_hir,
+    verify_hir,
 };
 
 use crate::{ZshFrontend, parse_zsh_all};
@@ -97,7 +98,7 @@ fn parses_parameter_expansions_trim_flags_nested_and_modifiers() {
     let WordPart::Param(param) = &u2.word(wid).unwrap().0.parts[0] else {
         panic!("expected Param");
     };
-    assert_eq!(param.zsh_flags.as_slice(), &[ZshParamFlag::SplitLines]);
+    assert_eq!(param.flags().split, Some(FlagText::literal("\n")));
     let ParamOp::Default { word: inner_w, .. } = param.op else {
         panic!("expected embedded cmd subst in Default");
     };
@@ -118,7 +119,7 @@ fn parses_parameter_expansions_trim_flags_nested_and_modifiers() {
     ));
 
     let (u3, _) = parse_one(
-        b"echo ${(s:,:)(u)(o)arr[1,3]} ${+foo} ${#bar} ${=baz} ${~pat} ${^rc} ${${(L)p}:h:t}",
+        b"echo ${(s:,:uo)arr[1,3]} ${+foo} ${#bar} ${=baz} ${~pat} ${^rc} ${${(L)p}:h:t}",
     );
     let Stmt::Simple(cmd3) = &u3.stmt(u3.root).unwrap().0 else {
         panic!("expected Simple");
@@ -127,12 +128,13 @@ fn parses_parameter_expansions_trim_flags_nested_and_modifiers() {
         panic!("expected Param");
     };
     assert_eq!(
-        p0.zsh_flags.as_slice(),
-        &[
-            ZshParamFlag::SplitOn(SmallBytes::from(",")),
-            ZshParamFlag::Unique,
-            ZshParamFlag::SortAsc,
-        ]
+        *p0.flags(),
+        ZshFlags {
+            split: Some(FlagText::literal(",")),
+            unique: true,
+            sort: Some(SortFlag::default()),
+            ..ZshFlags::default()
+        }
     );
     assert!(matches!(p0.subscript, Some(Subscript::Slice { .. })));
 

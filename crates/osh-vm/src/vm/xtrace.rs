@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{DialectId, Fd, SmallBytes};
-use osh_hir::{ArithId, CondExpr, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart, ZshParamFlag};
+use osh_hir::{ArithId, CondExpr, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
 use osh_state::{HotOptions, ScopeKind, ShellState};
 use osh_sys::OsWorld;
 
@@ -397,10 +397,7 @@ pub(crate) fn stmt_might_expand_prompt(unit: &HirUnit, stmt_id: StmtId) -> bool 
                 matches!(
                     p,
                     WordPart::Param(pe)
-                        if pe.zsh_flags.iter().any(|f| matches!(
-                            f,
-                            ZshParamFlag::Raw(r) if r.as_bytes() == b"%" || r.as_bytes() == b"%%"
-                        ))
+                        if pe.flags().prompt.is_some()
                 )
             })
         })

@@ -20,13 +20,11 @@ pub(crate) fn parse_arith_expr_deferred(
     input: &[u8],
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-) -> Result<ArithId, Diagnostic> {
-    match parse_arith_expr(input, span, ctx) {
-        Ok(id) => Ok(id),
-        Err(diag) => Ok(ctx
-            .unit
-            .alloc_arith(ArithExpr::Error(SmallBytes::from(diag.message)), span)),
-    }
+) -> ArithId {
+    parse_arith_expr(input, span, ctx).unwrap_or_else(|diag| {
+        ctx.unit
+            .alloc_arith(ArithExpr::Error(SmallBytes::from(diag.message)), span)
+    })
 }
 
 pub(crate) fn parse_arith_expr(

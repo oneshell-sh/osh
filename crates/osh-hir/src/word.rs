@@ -4,6 +4,7 @@ use osh_core::{ConcatMode, SmallBytes, Symbol};
 use smallvec::SmallVec;
 
 use crate::ids::{ArithId, CondId, StmtId, WordId};
+use crate::param_flags::{NO_FLAGS, ZshFlags};
 
 /// Structured shell word expression with zero private-use sentinel bytes.
 #[derive(
@@ -57,6 +58,8 @@ pub enum WordPart {
     Tilde(TildePrefix),
     Brace(BraceExpr),
     Param(Box<ParamExpand>),
+    /// `$'\uXXXX'` whose encoding depends on the locale in effect when it is expanded.
+    UnicodeEscape(char),
     CmdSubst {
         body: StmtId,
         mode: CmdSubstMode,
@@ -210,8 +213,11 @@ pub enum ZshGlobQualifier {
 pub struct ParamExpand {
     pub target: ParamTarget,
     pub subscript: Option<Subscript>,
+    /// Written as `$name[sub]` without braces, which `KSH_ARRAYS` reads as literal text.
+    pub bare_subscript: bool,
     pub op: ParamOp,
-    pub zsh_flags: SmallVec<[ZshParamFlag; 2]>,
+    /// `${(...)name}`; `None` when no flags were written. See [`ParamExpand::flags`].
+    pub zsh_flags: Option<Box<ZshFlags>>,
     pub modifiers: SmallVec<[ZshModifier; 2]>,
     /// `${=var}` word-splitting override.
     pub split_override: Option<bool>,
@@ -227,17 +233,30 @@ impl ParamExpand {
     /// Constructs a plain named parameter expansion (`$name`) with default flags.
     #[must_use]
     pub fn named(name: Symbol) -> Self {
+        Self::of(ParamTarget::Named(name))
+    }
+
+    /// Constructs a plain expansion of `target`.
+    #[must_use]
+    pub fn of(target: ParamTarget) -> Self {
         Self {
-            target: ParamTarget::Named(name),
+            target,
             subscript: None,
+            bare_subscript: false,
             op: ParamOp::None,
-            zsh_flags: SmallVec::new(),
+            zsh_flags: None,
             modifiers: SmallVec::new(),
             split_override: None,
             glob_override: None,
             rc_expand_override: None,
             exists_test: false,
         }
+    }
+
+    /// The expansion's flags, all off when none were written.
+    #[must_use]
+    pub fn flags(&self) -> &ZshFlags {
+        self.zsh_flags.as_deref().unwrap_or(&NO_FLAGS)
     }
 }
 
@@ -339,6 +358,10 @@ pub enum ParamOp {
         colon_null: bool,
         word: WordId,
     },
+    /// Zsh `${name::=word}`.
+    AssignAlways {
+        word: WordId,
+    },
     ErrorIfUnset {
         colon_null: bool,
         msg: Option<WordId>,
@@ -352,6 +375,11 @@ pub enum ParamOp {
         longest: bool,
         pattern: WordId,
     },
+    /// Zsh `${name:#pattern}`; `${#name:#pattern}` counts what is left.
+    Filter {
+        pattern: WordId,
+        count: bool,
+    },
     Replace {
         mode: ReplaceMode,
         pattern: WordId,
@@ -361,8 +389,71 @@ pub enum ParamOp {
         mode: CaseMode,
         pattern: Option<WordId>,
     },
+    /// Zsh `${name:|array}`, `${name:*array}`, `${name:^array}`, `${name:^^array}`.
+    Combine {
+        op: ArrayOp,
+        word: WordId,
+    },
+    /// `${name:offset}`, `${name:offset:length}`.
+    Slice {
+        offset: ArithId,
+        length: Option<ArithId>,
+    },
+    /// `${name:text}` where `text` only becomes `offset:length` after expansion.
+    SliceText(WordId),
+    /// Bash `${!prefix*}`, `${!prefix@}`; the target is the prefix.
+    NamesWithPrefix {
+        /// `@`: one field per name inside double quotes.
+        separate: bool,
+    },
+    /// Bash `${name@op}`.
+    Transform(BashTransform),
     /// Deferred invalid parameter substitution (e.g. `${...}`) reported at runtime.
     BadSubst(SmallBytes),
+}
+
+/// How [`ParamOp::Combine`] joins two arrays.
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+pub enum ArrayOp {
+    /// `:|`: elements not in the other array.
+    Exclude,
+    /// `:*`: elements also in the other array.
+    Intersect,
+    /// `:^`: alternate elements, stopping at the shorter array.
+    Zip,
+    /// `:^^`: alternate elements, repeating the shorter array.
+    ZipLongest,
+}
+
+/// Bash `${name@op}` transformations.
+#[derive(
+    Copy, Clone, Eq, PartialEq, Hash, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+#[rkyv(derive(Copy, Clone, Eq, PartialEq, Debug))]
+pub enum BashTransform {
+    /// `@Q`
+    Quote,
+    /// `@E`
+    Escapes,
+    /// `@P`
+    Prompt,
+    /// `@U`
+    Upper,
+    /// `@u`
+    UpperFirst,
+    /// `@L`
+    Lower,
+    /// `@a`
+    Attributes,
+    /// `@A`
+    Assignment,
+    /// `@K`
+    QuotedPairs,
+    /// `@k`
+    Pairs,
 }
 
 /// Which end of a string a trim operation strips (`#`/`##` vs `%`/`%%`).
@@ -409,29 +500,6 @@ pub enum CaseMode {
     LowerAll,
     ToggleFirst,
     ToggleAll,
-}
-
-/// Zsh parameter expansion flags inside `${(...)var}`.
-#[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub enum ZshParamFlag {
-    SplitLines,
-    SplitOn(SmallBytes),
-    JoinWith(SmallBytes),
-    Upper,
-    Lower,
-    Capitalize,
-    Keys,
-    Values,
-    Unique,
-    SortAsc,
-    SortDesc,
-    Quote,
-    SplitWords,
-    /// Zsh `(Z:opts:)` shell-word splitting with explicit option letters (`c`, `C`, `n`).
-    SplitWordsZ(SmallBytes),
-    EvalParam,
-    Raw(SmallBytes),
 }
 
 /// Zsh history-style trailing modifiers (`:h`, `:t`, `:r`, `:e`, `:s/.../.../`).

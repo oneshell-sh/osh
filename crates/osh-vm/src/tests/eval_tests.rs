@@ -2,15 +2,15 @@
 
 use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{
-    ArithAssignOp, ArithBinOp, ArithExpr, AssignScope, BraceExpr, CmdSubstMode, CondExpr, HirUnit,
-    ListOp, ParamExpand, ParamOp, ReplaceMode, SimpleCmd, Stmt, TildePrefix, TrimSide, WordExpr,
-    WordPart, ZshModifier, ZshParamFlag,
+    ArithAssignOp, ArithBinOp, ArithExpr, AssignScope, BraceExpr, CaseFlag, CmdSubstMode, CondExpr,
+    FlagText, HirUnit, ListOp, ParamExpand, ParamOp, ReplaceMode, SimpleCmd, SortFlag, Stmt,
+    TildePrefix, TrimSide, WordExpr, WordPart, ZshModifier,
 };
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{MockWorld, OpenFlags, OsWorld};
 use smallvec::smallvec;
 
-use crate::tests::{TestBuiltins, lit_word, simple_words, span};
+use crate::tests::{TestBuiltins, flags, lit_word, simple_words, span};
 use crate::traits::{NoopBuiltins, NoopEvalHost};
 use crate::vm::ShellVm;
 
@@ -402,12 +402,12 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
     let w_flags = unit.alloc_word(
         WordExpr {
             parts: smallvec![WordPart::Param(Box::new(ParamExpand {
-                zsh_flags: smallvec![
-                    ZshParamFlag::SplitLines,
-                    ZshParamFlag::Unique,
-                    ZshParamFlag::SortAsc,
-                    ZshParamFlag::Upper,
-                ],
+                zsh_flags: flags(|f| {
+                    f.split = Some(FlagText::literal("\n"));
+                    f.unique = true;
+                    f.sort = Some(SortFlag::default());
+                    f.case = Some(CaseFlag::Upper);
+                }),
                 ..ParamExpand::named(sym_lines)
             }))],
             concat_override: None,

@@ -4,15 +4,15 @@
 
 use osh_core::{DialectId, Fd, Pid, SmallBytes};
 use osh_hir::{
-    AssignScope, HirUnit, ParamExpand, ParamOp, SimpleCmd, Stmt, Subscript, TrimSide, WordExpr,
-    WordId, WordPart, ZshParamFlag,
+    AssignScope, HirUnit, LengthUnit, ParamExpand, ParamOp, SimpleCmd, Stmt, Subscript, WordExpr,
+    WordId, WordPart,
 };
 use osh_state::{ShellState, Value};
 use osh_sys::{MockWorld, OsWorld};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
-use crate::tests::{TestBuiltins, lit_word, span};
+use crate::tests::{TestBuiltins, flags, lit_word, span};
 use crate::traits::NoopEvalHost;
 use crate::vm::ShellVm;
 
@@ -274,7 +274,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
             &mut unit,
             ParamExpand {
                 subscript: Some(Subscript::Key(sub_r_loaded)),
-                zsh_flags: smallvec![ZshParamFlag::Keys],
+                zsh_flags: flags(|f| f.keys = true),
                 ..ParamExpand::named(sym_modules)
             },
         ),
@@ -283,7 +283,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
             &mut unit,
             ParamExpand {
                 subscript: Some(Subscript::Key(sub_i_zle)),
-                zsh_flags: smallvec![ZshParamFlag::Keys],
+                zsh_flags: flags(|f| f.keys = true),
                 ..ParamExpand::named(sym_widgets)
             },
         ),
@@ -314,7 +314,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
             &mut unit,
             ParamExpand {
                 subscript: Some(Subscript::Key(sub_big_k_abc)),
-                zsh_flags: smallvec![ZshParamFlag::Keys],
+                zsh_flags: flags(|f| f.keys = true),
                 ..ParamExpand::named(sym_pats)
             },
         ),
@@ -322,12 +322,10 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
         param_word(
             &mut unit,
             ParamExpand {
-                op: ParamOp::Trim {
-                    side: TrimSide::Prefix,
-                    longest: false,
+                op: ParamOp::Filter {
                     pattern: w_pat_foo,
+                    count: false,
                 },
-                zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from(":#"))],
                 ..ParamExpand::named(sym_arr)
             },
         ),
@@ -335,16 +333,11 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
         param_word(
             &mut unit,
             ParamExpand {
-                op: ParamOp::Trim {
-                    side: TrimSide::Prefix,
-                    longest: false,
+                op: ParamOp::Filter {
                     pattern: w_pat_foo,
+                    count: true,
                 },
-                zsh_flags: smallvec![
-                    ZshParamFlag::Raw(SmallBytes::from("M")),
-                    ZshParamFlag::Raw(SmallBytes::from("#")),
-                    ZshParamFlag::Raw(SmallBytes::from(":#")),
-                ],
+                zsh_flags: flags(|f| f.report.matched = true),
                 ..ParamExpand::named(sym_arr)
             },
         ),
@@ -352,7 +345,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
         param_word(
             &mut unit,
             ParamExpand {
-                zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from("e"))],
+                zsh_flags: flags(|f| f.eval = true),
                 ..ParamExpand::named(sym_tpl)
             },
         ),
@@ -361,7 +354,7 @@ fn subscript_pattern_flags_filtering_eval_e_and_word_count() {
             &mut unit,
             ParamExpand {
                 op: ParamOp::Length,
-                zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from("w"))],
+                zsh_flags: flags(|f| f.length_unit = Some(LengthUnit::Words)),
                 ..ParamExpand::named(sym_words)
             },
         ),
@@ -656,7 +649,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
     let w_nul = param_word(
         &mut unit,
         ParamExpand {
-            zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from("#"))],
+            zsh_flags: flags(|f| f.char_codes = true),
             ..ParamExpand::named(sym_unset)
         },
     );
@@ -669,10 +662,10 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
                 colon_null: true,
                 word: w_at,
             },
-            zsh_flags: smallvec![
-                ZshParamFlag::Raw(SmallBytes::from("#")),
-                ZshParamFlag::Raw(SmallBytes::from("X")),
-            ],
+            zsh_flags: flags(|f| {
+                f.char_codes = true;
+                f.strict = true;
+            }),
             ..ParamExpand::named(sym_unset)
         },
     );
@@ -684,10 +677,10 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
                 colon_null: true,
                 word: w_80,
             },
-            zsh_flags: smallvec![
-                ZshParamFlag::Raw(SmallBytes::from("#")),
-                ZshParamFlag::Raw(SmallBytes::from("X")),
-            ],
+            zsh_flags: flags(|f| {
+                f.char_codes = true;
+                f.strict = true;
+            }),
             ..ParamExpand::named(sym_unset)
         },
     );

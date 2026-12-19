@@ -1,9 +1,6 @@
 use osh_core::{Interner, SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{
-    ArithExpr, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript, WordPart, ZshParamFlag,
-};
-use smallvec::SmallVec;
+use osh_hir::{ParamExpand, ParamOp, ParamTarget, SpecialParam, WordPart};
 
 use super::{find_matching_bracket, parse_subscript, parse_unbraced_modifiers};
 use crate::arith::parse_arith_expr;
@@ -128,19 +125,16 @@ pub(crate) fn parse_unbraced_zsh_prefixed_param(
     };
 
     let param = ParamExpand {
-        target,
-        subscript: None,
         op: if prefix_len {
             ParamOp::Length
         } else {
             ParamOp::None
         },
-        zsh_flags: SmallVec::new(),
-        modifiers: SmallVec::new(),
         split_override,
         glob_override,
         rc_expand_override,
         exists_test,
+        ..ParamExpand::of(target)
     };
     let (param, next) = attach_unbraced_subscripts(param, raw, end, in_double, span, ctx)?;
     Ok((WordPart::Param(Box::new(param)), next))
@@ -160,112 +154,64 @@ pub(crate) fn attach_unbraced_subscripts(
         };
         let next_sub = parse_subscript(&raw[pos + 1..end], in_double, span, ctx)?;
         if param.subscript.is_some() {
-            let prev = std::mem::replace(&mut param, empty_param());
-            param.target = ParamTarget::Nested(Box::new(prev));
+            param = ParamExpand::of(ParamTarget::Nested(Box::new(param)));
         }
         param.subscript = Some(next_sub);
-        param
-            .zsh_flags
-            .push(ZshParamFlag::Raw(SmallBytes::from_slice(b":unbraced")));
+        param.bare_subscript = true;
         pos = end + 1;
     }
     pos = parse_unbraced_modifiers(raw, pos, in_double, span, ctx, &mut param)?;
     Ok((param, pos))
 }
 
-fn empty_param() -> ParamExpand {
-    ParamExpand {
-        target: ParamTarget::Special(SpecialParam::Status),
-        subscript: None,
-        op: ParamOp::None,
-        zsh_flags: SmallVec::new(),
-        modifiers: SmallVec::new(),
-        split_override: None,
-        glob_override: None,
-        rc_expand_override: None,
-        exists_test: false,
-    }
-}
-
 pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut Interner) -> ParamExpand {
     ParamExpand {
-        target: ParamTarget::Named(interner.intern(b"")),
-        subscript: None,
         op: ParamOp::BadSubst(msg),
-        zsh_flags: SmallVec::new(),
-        modifiers: SmallVec::new(),
-        split_override: None,
-        glob_override: None,
-        rc_expand_override: None,
-        exists_test: false,
+        ..ParamExpand::named(interner.intern(b""))
     }
 }
 
-pub(crate) enum ColonSlice {
-    NotSlice,
-    Slice(Subscript),
-    BadSubst(SmallBytes),
-}
-
+/// Parses `:offset` / `:offset:length`; `None` if `rest` is some other operator.
 pub(crate) fn try_parse_colon_slice(
     rest: &[u8],
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-) -> Result<ColonSlice, Diagnostic> {
+) -> Result<Option<ParamOp>, Diagnostic> {
     if rest.starts_with(b"::=") {
-        return Ok(ColonSlice::NotSlice);
+        return Ok(None);
     }
     let Some(after) = rest.strip_prefix(b":") else {
-        return Ok(ColonSlice::NotSlice);
+        return Ok(None);
     };
-    let Some(&first) = after.first() else {
-        return Ok(ColonSlice::NotSlice);
-    };
-    if !(first.is_ascii_digit() || matches!(first, b' ' | b'\t' | b'$' | b'(' | b':')) {
-        return Ok(ColonSlice::NotSlice);
+    if !matches!(
+        after.first(),
+        Some(b'0'..=b'9' | b' ' | b'\t' | b'$' | b'(' | b':')
+    ) {
+        return Ok(None);
     }
-    let (off_raw, len_raw) = split_top_level_colon(after);
-    let start_res = if off_raw.iter().all(u8::is_ascii_whitespace) {
-        Ok(ctx.unit.alloc_arith(ArithExpr::Int(0), span))
-    } else {
-        parse_arith_expr(off_raw, span, ctx)
+    let (offset, length) = split_top_level_colon(after);
+    let Ok(offset) = parse_arith_expr(offset, span, ctx) else {
+        let word = parse_word_expr(after, span, ctx)?;
+        return Ok(Some(ParamOp::SliceText(ctx.unit.alloc_word(word, span))));
     };
-    if let Ok(start) = start_res {
-        if let Some(len_bytes) = len_raw {
-            if len_bytes.is_empty() {
-                return Ok(ColonSlice::BadSubst(SmallBytes::from_slice(
-                    b"unrecognized modifier",
-                )));
-            }
-            if len_bytes.iter().all(u8::is_ascii_whitespace) {
-                let zero = ctx.unit.alloc_arith(ArithExpr::Int(0), span);
-                return Ok(ColonSlice::Slice(Subscript::Slice {
-                    start,
-                    end: Some(zero),
-                    raw_key: None,
-                }));
-            }
-            if let Ok(end) = parse_arith_expr(len_bytes, span, ctx) {
-                return Ok(ColonSlice::Slice(Subscript::Slice {
-                    start,
-                    end: Some(end),
-                    raw_key: None,
-                }));
-            }
-            let ch = len_bytes[0] as char;
-            return Ok(ColonSlice::BadSubst(SmallBytes::from(format!(
-                "unrecognized modifier `{ch}'"
+    let length = match length {
+        None => None,
+        Some(b"") => {
+            return Ok(Some(ParamOp::BadSubst(SmallBytes::from_slice(
+                b"unrecognized modifier",
             ))));
         }
-        return Ok(ColonSlice::Slice(Subscript::Slice {
-            start,
-            end: None,
-            raw_key: None,
-        }));
-    }
-    let word = parse_word_expr(after, span, ctx)?;
-    let wid = ctx.unit.alloc_word(word, span);
-    Ok(ColonSlice::Slice(Subscript::Key(wid)))
+        Some(bytes) => match parse_arith_expr(bytes, span, ctx) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return Ok(Some(ParamOp::BadSubst(SmallBytes::from(format!(
+                    "unrecognized modifier `{}'",
+                    bytes[0] as char
+                )))));
+            }
+        },
+    };
+    Ok(Some(ParamOp::Slice { offset, length }))
 }
 
 fn split_top_level_colon(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {

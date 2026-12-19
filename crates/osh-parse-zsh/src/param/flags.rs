@@ -1,195 +1,11 @@
 use osh_core::{SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{Subscript, WordId, ZshModifier, ZshParamFlag};
+use osh_hir::{Subscript, WordId, ZshModifier};
 use smallvec::SmallVec;
 
+use super::zsh_flags::{find_zsh_flag_end, read_delimiter, scan_delimited, scan_until};
 use crate::arith::parse_arith_expr;
 use crate::word::{WordCtx, parse_backtick_part, parse_dollar_part, try_skip_shell_atom};
-
-/// Finds the closing `)` of a Zsh parameter-expansion flag group `(...)`,
-/// respecting delimited arguments such as `(s:):)`, `(j:,:)`, and `(l:11:: :)`.
-pub(crate) fn find_zsh_flag_end(body: &[u8], open: usize) -> Option<usize> {
-    if body.get(open) != Some(&b'(') {
-        return None;
-    }
-    let mut i = open + 1;
-    while i < body.len() {
-        let b = body[i];
-        if b == b')' {
-            return Some(i);
-        }
-        i += 1;
-        match b {
-            b's' | b'j' | b'I' | b'g' | b'Z' => {
-                scan_flag_delim_arg(body, &mut i)?;
-            }
-            b'l' | b'r' => {
-                let (delim, _) = scan_flag_delim_arg(body, &mut i)?;
-                for _ in 0..2 {
-                    if body[i..].starts_with(delim) {
-                        scan_flag_delim_arg(body, &mut i)?;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn read_delim_pair<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
-    let &b = raw.get(*pos)?;
-    if b < 0x80 {
-        let open = &raw[*pos..*pos + 1];
-        *pos += 1;
-        let close: &[u8] = match b {
-            b'(' => b")",
-            b'[' => b"]",
-            b'{' => b"}",
-            b'<' => b">",
-            _ => open,
-        };
-        Some((open, close))
-    } else {
-        let len = crate::lexer::decode_utf8_char_at(raw, *pos).map_or(1, |(_, l)| l);
-        let slice = &raw[*pos..*pos + len];
-        *pos += len;
-        Some((slice, slice))
-    }
-}
-
-fn scan_escaped_until<'a>(raw: &'a [u8], pos: &mut usize, close: &[u8]) -> &'a [u8] {
-    let start = *pos;
-    while *pos < raw.len() && !raw[*pos..].starts_with(close) {
-        *pos += if raw[*pos] == b'\\' && *pos + 1 < raw.len() {
-            2
-        } else {
-            1
-        };
-    }
-    &raw[start..*pos]
-}
-
-fn scan_flag_delim_arg<'a>(raw: &'a [u8], pos: &mut usize) -> Option<(&'a [u8], &'a [u8])> {
-    let (open, close) = read_delim_pair(raw, pos)?;
-    let slice = scan_escaped_until(raw, pos, close);
-    raw[*pos..].starts_with(close).then(|| {
-        *pos += close.len();
-        (open, slice)
-    })
-}
-
-fn read_flag_arg_checked(raw: &[u8], pos: &mut usize) -> Option<SmallBytes> {
-    let (_, close) = read_delim_pair(raw, pos)?;
-    let slice = scan_escaped_until(raw, pos, close);
-    if !raw[*pos..].starts_with(close) {
-        return None;
-    }
-    *pos += close.len();
-    Some(SmallBytes::from_slice(slice))
-}
-
-fn read_flag_arg(raw: &[u8], pos: &mut usize) -> SmallBytes {
-    let Some((_, close)) = read_delim_pair(raw, pos) else {
-        return SmallBytes::empty();
-    };
-    let slice = scan_escaped_until(raw, pos, close);
-    if raw[*pos..].starts_with(close) {
-        *pos += close.len();
-    }
-    SmallBytes::from_slice(slice)
-}
-
-pub(crate) fn parse_zsh_flags(
-    raw: &[u8],
-    full_body: &[u8],
-    raw_offset_in_body: usize,
-    out: &mut SmallVec<[ZshParamFlag; 2]>,
-) -> Result<(), SmallBytes> {
-    let flag_err = |offset: usize| {
-        SmallBytes::from(format!(
-            "error in flags near position {} in '${{{}}}'",
-            3 + raw_offset_in_body + offset,
-            String::from_utf8_lossy(full_body)
-        ))
-    };
-    let mut i = 0usize;
-    while i < raw.len() {
-        let flag_start = i;
-        let b = raw[i];
-        i += 1;
-        match b {
-            b'f' => out.push(ZshParamFlag::SplitLines),
-            b's' => out.push(ZshParamFlag::SplitOn(read_flag_arg(raw, &mut i))),
-            b'j' => out.push(ZshParamFlag::JoinWith(read_flag_arg(raw, &mut i))),
-            b'Z' => {
-                let arg_start = i + 1;
-                let (_, slice) =
-                    scan_flag_delim_arg(raw, &mut i).ok_or_else(|| flag_err(flag_start))?;
-                for (offset, &ch) in slice.iter().enumerate() {
-                    if !matches!(ch, b'c' | b'C' | b'n') {
-                        return Err(flag_err(arg_start + offset));
-                    }
-                }
-                out.push(ZshParamFlag::SplitWordsZ(SmallBytes::from_slice(slice)));
-            }
-            b'I' | b'g' => {
-                let _ = read_flag_arg(raw, &mut i);
-                out.push(ZshParamFlag::Raw(SmallBytes::from_slice(
-                    &raw[flag_start..i],
-                )));
-            }
-            b'l' | b'r' => {
-                if let Some((delim, _)) = scan_flag_delim_arg(raw, &mut i) {
-                    for _ in 0..2 {
-                        if raw[i..].starts_with(delim) {
-                            let _ = read_flag_arg(raw, &mut i);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                out.push(ZshParamFlag::Raw(SmallBytes::from_slice(
-                    &raw[flag_start..i],
-                )));
-            }
-            b'U' => out.push(ZshParamFlag::Upper),
-            b'L' => out.push(ZshParamFlag::Lower),
-            b'C' => out.push(ZshParamFlag::Capitalize),
-            b'k' => out.push(ZshParamFlag::Keys),
-            b'v' => out.push(ZshParamFlag::Values),
-            b'u' => out.push(ZshParamFlag::Unique),
-            b'o' => out.push(ZshParamFlag::SortAsc),
-            b'O' => out.push(ZshParamFlag::SortDesc),
-            b'z' => out.push(ZshParamFlag::SplitWords),
-            b'P' => out.push(ZshParamFlag::EvalParam),
-            b'q' => {
-                let start = i - 1;
-                while i < raw.len() && matches!(raw[i], b'q' | b'-' | b'+') {
-                    i += 1;
-                }
-                out.push(if i - start == 1 {
-                    ZshParamFlag::Quote
-                } else {
-                    ZshParamFlag::Raw(SmallBytes::from_slice(&raw[start..i]))
-                });
-            }
-            b'%' => {
-                let s: &[u8] = if raw.get(i) == Some(&b'%') {
-                    i += 1;
-                    b"%%"
-                } else {
-                    b"%"
-                };
-                out.push(ZshParamFlag::Raw(SmallBytes::from_slice(s)));
-            }
-            other => out.push(ZshParamFlag::Raw(SmallBytes::from_slice(&[other]))),
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn parse_subscript(
     raw: &[u8],
@@ -513,10 +329,10 @@ fn parse_single_modifier(
         b'c' | b'&' => Ok(None),
         b'w' | b'W' => {
             let sep = if m == b'W' {
-                let Some(s) = read_flag_arg_checked(rest, i) else {
+                let Some((_, s)) = scan_delimited(rest, i) else {
                     return Err(Diagnostic::new(span, "unrecognized modifier `W'"));
                 };
-                Some(s)
+                Some(SmallBytes::from_slice(s))
             } else {
                 None
             };
@@ -535,11 +351,11 @@ fn parse_single_modifier(
         }
         b'f' | b'F' => {
             let max = if m == b'F' {
-                let Some(arg) = read_flag_arg_checked(rest, i) else {
+                let Some((_, arg)) = scan_delimited(rest, i) else {
                     return Err(Diagnostic::new(span, "unrecognized modifier `F'"));
                 };
                 Some(
-                    std::str::from_utf8(arg.as_bytes())
+                    std::str::from_utf8(arg)
                         .ok()
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(0),
@@ -583,18 +399,14 @@ fn parse_subst_modifier(
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
 ) -> Result<ZshModifier, Diagnostic> {
-    let Some((delim, _)) = read_delim_pair(rest, pos) else {
+    let Some((delim, _)) = read_delimiter(rest, pos) else {
         return Err(Diagnostic::new(span, "bad substitution"));
     };
-    let pat_slice = scan_escaped_until(rest, pos, delim);
-    if !rest[*pos..].starts_with(delim) {
+    let Some(pat_slice) = scan_until(rest, pos, delim) else {
         return Err(Diagnostic::new(span, "bad substitution"));
-    }
-    *pos += delim.len();
-    let rep_slice = scan_escaped_until(rest, pos, delim);
-    if rest[*pos..].starts_with(delim) {
-        *pos += delim.len();
-    }
+    };
+    let start = *pos;
+    let rep_slice = scan_until(rest, pos, delim).unwrap_or(&rest[start..]);
     let pat_unesc = unescape_subst(pat_slice, delim, true);
     let rep_unesc = unescape_subst(rep_slice, delim, false);
     Ok(ZshModifier::Substitute {

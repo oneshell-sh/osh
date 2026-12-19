@@ -482,7 +482,10 @@ pub(super) fn split_scalar_sub_words<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Vec<SmallBytes> {
     if let Some(raw_sep) = &flags.sep {
         let sep_sb = if flags.print_escapes {
-            crate::expand::param::quote_ops::zsh_decode_g_flag(raw_sep.as_bytes(), b"g::")
+            crate::expand::param::quote_ops::zsh_decode_escapes(
+                raw_sep.as_bytes(),
+                osh_hir::EscapeFlag::default(),
+            )
         } else {
             raw_sep.clone()
         };

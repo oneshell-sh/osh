@@ -1,15 +1,12 @@
 //! ANSI-C `$'...'` escape decoder for Zsh words.
 
-use osh_core::{SmallBytes, Span};
+use osh_core::{Interner, SmallBytes, Span};
 use osh_frontend::Diagnostic;
-use osh_hir::{ParamExpand, ParamOp, ParamTarget, WordExpr, WordPart, ZshParamFlag};
-use smallvec::SmallVec;
-
-use super::WordCtx;
+use osh_hir::WordPart;
 
 pub(super) enum AnsiCSegment {
     Bytes(SmallBytes),
-    Unicode(u32),
+    Unicode(char),
 }
 
 pub(super) enum AnsiCResult {
@@ -18,11 +15,7 @@ pub(super) enum AnsiCResult {
     RuntimeError(&'static str),
 }
 
-pub(super) fn ansi_c_result_to_part(
-    res: AnsiCResult,
-    span: Span,
-    ctx: &mut WordCtx<'_, '_>,
-) -> WordPart {
+pub(super) fn ansi_c_result_to_part(res: AnsiCResult, interner: &mut Interner) -> WordPart {
     match res {
         AnsiCResult::Bytes(bytes) => WordPart::Literal {
             bytes,
@@ -30,7 +23,7 @@ pub(super) fn ansi_c_result_to_part(
         },
         AnsiCResult::RuntimeError(msg) => WordPart::Param(Box::new(crate::param::bad_subst_param(
             SmallBytes::from_slice(msg.as_bytes()),
-            ctx.interner,
+            interner,
         ))),
         AnsiCResult::Deferred(segs) => {
             let mut parts = Vec::with_capacity(segs.len());
@@ -44,26 +37,8 @@ pub(super) fn ansi_c_result_to_part(
                             });
                         }
                     }
-                    AnsiCSegment::Unicode(code) => {
-                        let word = WordExpr::literal(code.to_string().into_bytes(), true);
-                        let word_id = ctx.unit.alloc_word(word, span);
-                        let empty = ctx.interner.intern(b"");
-                        let mut zsh_flags = SmallVec::new();
-                        zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from_slice(b"__u")));
-                        parts.push(WordPart::Param(Box::new(ParamExpand {
-                            target: ParamTarget::Named(empty),
-                            subscript: None,
-                            op: ParamOp::Default {
-                                colon_null: false,
-                                word: word_id,
-                            },
-                            zsh_flags,
-                            modifiers: SmallVec::new(),
-                            split_override: None,
-                            glob_override: None,
-                            rc_expand_override: None,
-                            exists_test: false,
-                        })));
+                    AnsiCSegment::Unicode(ch) => {
+                        parts.push(WordPart::UnicodeEscape(ch));
                     }
                 }
             }
@@ -136,9 +111,11 @@ pub(super) fn parse_ansi_c_quoted(
             b'u' | b'U' => {
                 let max_d = if esc == b'u' { 4 } else { 8 };
                 let code = read_hex_digits(raw, &mut i, max_d);
-                if char::from_u32(code).is_none() {
+                let Some(ch) = char::from_u32(code) else {
                     out_of_range = true;
-                } else if code <= 0x7f {
+                    continue;
+                };
+                if code <= 0x7f {
                     out.push(code as u8);
                 } else if !truncated_nul {
                     if posix_strings && let Some(nul) = out.iter().position(|&c| c == 0) {
@@ -150,7 +127,7 @@ pub(super) fn parse_ansi_c_quoted(
                                 &mut out,
                             ))));
                         }
-                        segs.push(AnsiCSegment::Unicode(code));
+                        segs.push(AnsiCSegment::Unicode(ch));
                         deferred = true;
                     }
                 }
@@ -298,11 +275,9 @@ pub(crate) fn unquote_heredoc_delimiter(raw: &[u8], rc_quotes: bool) -> (SmallBy
                         for seg in segs {
                             match seg {
                                 AnsiCSegment::Bytes(b) => out.extend_from_slice(b.as_bytes()),
-                                AnsiCSegment::Unicode(c) => {
-                                    if let Some(ch) = char::from_u32(c) {
-                                        let mut buf = [0u8; 4];
-                                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                                    }
+                                AnsiCSegment::Unicode(ch) => {
+                                    let mut buf = [0u8; 4];
+                                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                                 }
                             }
                         }

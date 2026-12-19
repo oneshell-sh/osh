@@ -14,6 +14,7 @@ use std::fmt;
 
 use osh_core::{AliasMode, DialectId, Interner, SmallBytes, SourceId, Symbol, SyntaxOptions};
 
+use crate::param_flags::FlagTextSource;
 use crate::stmt::{AssignTarget, HirUnit, LoopStmt, RedirFd, Stmt};
 use crate::word::{ArithExpr, ParamExpand, ParamTarget, TildePrefix, WordPart};
 
@@ -361,6 +362,7 @@ fn remap_word_part_symbols(
             | TildePrefix::DirStack { .. },
         )
         | WordPart::Brace(_)
+        | WordPart::UnicodeEscape(_)
         | WordPart::CmdSubst { .. }
         | WordPart::Arith(_)
         | WordPart::ProcSubst { .. }
@@ -377,6 +379,13 @@ fn remap_param_symbols(
         ParamTarget::Named(sym) => *sym = map(*sym)?,
         ParamTarget::Nested(inner) => remap_param_symbols(inner, map)?,
         ParamTarget::Positional(_) | ParamTarget::Special(_) => {}
+    }
+    if let Some(flags) = &mut param.zsh_flags {
+        for text in flags.texts_mut() {
+            if let FlagTextSource::Param(sym) = &mut text.source {
+                *sym = map(*sym)?;
+            }
+        }
     }
     Ok(())
 }

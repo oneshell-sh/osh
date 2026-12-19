@@ -321,18 +321,22 @@ fn common_ctrl_escape(b: u8) -> Option<&'static [u8]> {
         0x0b => b"\\v",
         0x0c => b"\\f",
         0x0d => b"\\r",
-        0x1b => b"\\e",
         _ => return None,
     })
 }
 
-fn emit_dollar_quote_byte(b: u8, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"$'");
+/// Writes `b` as `\n`-style or octal escape.
+pub(crate) fn emit_c_escape(b: u8, out: &mut Vec<u8>) {
     if let Some(esc) = common_ctrl_escape(b) {
         out.extend_from_slice(esc);
     } else {
         out.extend_from_slice(format!("\\{b:03o}").as_bytes());
     }
+}
+
+fn emit_dollar_quote_byte(b: u8, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"$'");
+    emit_c_escape(b, out);
     out.push(b'\'');
 }
 
@@ -446,7 +450,7 @@ pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexin
     SmallBytes::from(out)
 }
 
-pub(crate) fn is_safe_unquoted_run(input: &[u8], indexing: StrIndexing) -> bool {
+fn is_safe_unquoted_run(input: &[u8], indexing: StrIndexing) -> bool {
     if input.first() == Some(&b'=') {
         return false;
     }
@@ -494,11 +498,9 @@ fn needs_dollar_quote(input: &[u8], indexing: StrIndexing) -> bool {
 }
 
 fn emit_zsh_nicechar(b: u8, out: &mut Vec<u8>) {
-    if let Some(esc) = common_ctrl_escape(b) {
-        out.extend_from_slice(esc);
-        return;
-    }
     match b {
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\t' => out.extend_from_slice(b"\\t"),
         b'\\' => out.extend_from_slice(b"\\\\"),
         b'\'' => out.extend_from_slice(b"\\'"),
         0x00..=0x1f => {

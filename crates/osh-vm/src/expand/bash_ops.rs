@@ -4,10 +4,10 @@
 
 mod transform;
 
-pub(crate) use transform::try_apply_bash_at_transform;
+pub(crate) use transform::apply_bash_transform;
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
-use osh_hir::{CaseMode, HirUnit, WordId, ZshParamFlag};
+use osh_hir::{CaseMode, HirUnit, WordId};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{ScopeCell, ScopeKind};
 use osh_sys::OsWorld;
@@ -241,18 +241,15 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
 /// Returns `Some(sym)` when `target` is `${arr[@]}` / `${arr[*]}` backed by `Value::SparseArray`.
 pub(crate) fn sparse_array_slice_target_sym<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-    target: &osh_hir::ParamTarget,
+    param: &osh_hir::ParamExpand,
 ) -> Option<Symbol> {
-    let osh_hir::ParamTarget::Nested(inner) = target else {
-        return None;
-    };
     if !matches!(
-        inner.subscript,
+        param.subscript,
         Some(osh_hir::Subscript::At | osh_hir::Subscript::Star)
     ) {
         return None;
     }
-    let osh_hir::ParamTarget::Named(sym) = inner.target else {
+    let osh_hir::ParamTarget::Named(sym) = param.target else {
         return None;
     };
     let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
@@ -294,24 +291,11 @@ pub(crate) fn slice_sparse_offset_len<W: OsWorld, B: BuiltinDispatcher<W>>(
 }
 
 /// Evaluates Bash `${!prefix*}` and `${!prefix@}` variable-name prefix expansion.
-pub(crate) fn try_eval_bash_prefix_names<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn names_with_prefix<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
-    target: &osh_hir::ParamTarget,
-    flags: &[ZshParamFlag],
-) -> Option<ParamVal> {
-    let is_prefix_expand = flags.iter().any(|f| {
-        matches!(
-            f,
-            ZshParamFlag::Raw(r) if matches!(r.as_bytes(), b"bash:!prefix*" | b"bash:!prefix@")
-        )
-    });
-    if !is_prefix_expand {
-        return None;
-    }
-    let osh_hir::ParamTarget::Named(prefix_sym) = target else {
-        return Some(ParamVal::Array(Vec::new()));
-    };
-    let prefix = ctx.state.interner.try_resolve(*prefix_sym)?;
+    prefix: Symbol,
+) -> ParamVal {
+    let prefix = ctx.state.interner.try_resolve(prefix).unwrap_or(b"");
     let mut names: Vec<SmallBytes> = Vec::new();
     for frame in &ctx.state.scopes.frames {
         for cell in &frame.slots {
@@ -338,7 +322,7 @@ pub(crate) fn try_eval_bash_prefix_names<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     names.sort_unstable();
     names.dedup();
-    Some(ParamVal::Array(names))
+    ParamVal::Array(names)
 }
 
 /// Evaluates Bash `${!ref}` indirect expansion, including subscripted names like

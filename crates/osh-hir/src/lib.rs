@@ -36,6 +36,7 @@
 pub mod codec;
 pub mod ids;
 pub mod lazy;
+mod param_flags;
 pub mod print;
 pub mod simple;
 pub mod stmt;
@@ -51,6 +52,10 @@ pub use codec::{
 };
 pub use ids::{ArithId, CondId, RedirId, StmtId, WordId};
 pub use lazy::{LazyHirArchive, encode_hir_unit_aligned};
+pub use param_flags::{
+    CaseFlag, CommentWords, EscapeFlag, FlagText, FlagTextSource, LengthUnit, MatchReport, PadFlag,
+    PromptFlag, QuoteFlag, SortFlag, WordSplitFlag, ZshFlags,
+};
 pub use print::format_hir;
 pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, literal_text};
 pub use stmt::{
@@ -61,10 +66,10 @@ pub use stmt::{
 pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 pub use verify::{HirVerifyError, verify_hir};
 pub use word::{
-    ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, BraceExpr, CaseMode, CharClassItem,
-    CmdSubstMode, CondExpr, ExtGlobKind, FishIndex, GlobPart, ParamExpand, ParamOp, ParamTarget,
-    ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix, TrimSide, WordExpr, WordPart,
-    ZshGlobQualifier, ZshModifier, ZshParamFlag,
+    ArithAssignOp, ArithBinOp, ArithExpr, ArithUnaryOp, ArrayOp, BashTransform, BraceExpr,
+    CaseMode, CharClassItem, CmdSubstMode, CondExpr, ExtGlobKind, FishIndex, GlobPart, ParamExpand,
+    ParamOp, ParamTarget, ProcSubstDir, ReplaceMode, SpecialParam, Subscript, TildePrefix,
+    TrimSide, WordExpr, WordPart, ZshGlobQualifier, ZshModifier,
 };
 pub use zsh_text::format_zsh_stmt;
 

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::{
     ArithAssignOp, ArithExpr, AssignRhs, AssignScope, AssignTarget, Assignment, CondExpr, GlobPart,
-    HirUnit, ParamExpand, ParamOp, ParamTarget, SimpleCmd, SpecialParam, Stmt, WordExpr, WordId,
-    WordPart, ZshParamFlag,
+    HirUnit, ParamExpand, ParamOp, ParamTarget, PromptFlag, SimpleCmd, SpecialParam, Stmt,
+    WordExpr, WordId, WordPart,
 };
 use osh_state::{AutoloadSpec, ShellState, Value, VarFlags};
 use osh_sys::{MockWorld, OsWorld};
@@ -18,7 +18,7 @@ use smallvec::smallvec;
 use crate::arith::{ArithVal, eval_math_func};
 use crate::error::VmError;
 use crate::expand::expand_prompt;
-use crate::tests::{TestBuiltins, lit_word, simple_words, span};
+use crate::tests::{TestBuiltins, flags, lit_word, simple_words, span};
 use crate::traits::{BuiltinDispatcher, EvalHost, NoopBuiltins, NoopEvalHost};
 use crate::vm::ShellVm;
 
@@ -231,7 +231,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
                 colon_null: true,
                 word: w_pct_n,
             },
-            zsh_flags: smallvec![ZshParamFlag::Raw(SmallBytes::from("%"))],
+            zsh_flags: flags(|f| f.prompt = Some(PromptFlag::Percent)),
             ..ParamExpand::named(empty_sym)
         },
     );

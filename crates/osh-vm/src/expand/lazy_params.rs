@@ -226,10 +226,8 @@ pub(super) fn resolve_target<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         ParamTarget::Special(sp) => Ok(ResolvedTarget::plain(resolve_special(ctx, *sp), None)),
         ParamTarget::Nested(inner) => {
-            let inner_is_pure_indirect = inner.zsh_flags.iter().any(|f| {
-                matches!(f, osh_hir::ZshParamFlag::EvalParam)
-                    || matches!(f, osh_hir::ZshParamFlag::Raw(r) if r.as_bytes() == b"P")
-            }) && inner.subscript.is_none()
+            let inner_is_pure_indirect = inner.flags().by_name
+                && inner.subscript.is_none()
                 && matches!(inner.op, osh_hir::ParamOp::None)
                 && inner.modifiers.is_empty();
             let mut val = eval_param_value(

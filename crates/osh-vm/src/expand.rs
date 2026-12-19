@@ -28,7 +28,8 @@ use crate::error::VmError;
 use crate::expand::glob_ifs::{
     CshNullGlobTracker, concat_segments_literal, escape_pattern_bytes, expand_brace,
     expand_field_glob, expand_parts_with_braces, expand_tilde, field_has_assign_eq, has_glob_meta,
-    parts_have_brace_syntax, read_ifs, render_glob_part, split_field_by_ifs,
+    parts_have_brace_syntax, read_ifs, render_glob_part, render_zsh_qualifiers_literal,
+    split_field_by_ifs,
 };
 use crate::expand::param::{expand_param, expand_param_scalar};
 use crate::traits::BuiltinDispatcher;
@@ -487,6 +488,18 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         WordPart::Brace(brace) => expand_brace(ctx, unit, brace),
         WordPart::Param(p) => expand_param(ctx, unit, p, in_double_quotes),
+        WordPart::UnicodeEscape(ch) => {
+            if !locale::is_utf8_locale_state(ctx.state) {
+                return Err(VmError::Runtime("character not in range".to_owned()));
+            }
+            let mut buf = [0u8; 4];
+            Ok(WordFragment::Single(vec![Segment {
+                bytes: SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()),
+                quoted: true,
+                split_eligible: false,
+                glob_eligible: false,
+            }]))
+        }
         WordPart::Arith(arith_id) => {
             let v = eval_arith(ctx, unit, *arith_id)?;
             ctx.state.last_arith_val = match v {
@@ -542,36 +555,6 @@ pub(super) fn expand_part<W: OsWorld, B: BuiltinDispatcher<W>>(
             }]))
         }
     }
-}
-
-fn render_zsh_qualifiers_literal(qs: &[ZshGlobQualifier]) -> SmallBytes {
-    let mut out = vec![b'('];
-    for q in qs {
-        match q {
-            ZshGlobQualifier::PlainFile => out.push(b'.'),
-            ZshGlobQualifier::Directory => out.push(b'/'),
-            ZshGlobQualifier::Symlink => out.push(b'@'),
-            ZshGlobQualifier::Executable => out.push(b'*'),
-            ZshGlobQualifier::NullGlob => out.push(b'N'),
-            ZshGlobQualifier::DotGlob => out.push(b'D'),
-            ZshGlobQualifier::SortBy { key, reverse } => {
-                out.push(if *reverse { b'O' } else { b'o' });
-                out.push(*key);
-            }
-            ZshGlobQualifier::Slice { start, end } => {
-                out.push(b'[');
-                out.extend_from_slice(start.to_string().as_bytes());
-                if let Some(e) = end {
-                    out.push(b',');
-                    out.extend_from_slice(e.to_string().as_bytes());
-                }
-                out.push(b']');
-            }
-            ZshGlobQualifier::Raw(raw) => out.extend_from_slice(raw.as_bytes()),
-        }
-    }
-    out.push(b')');
-    SmallBytes::from(out)
 }
 
 /// Generic fragment representation shared by Stage-A segment and deferred-brace combination.

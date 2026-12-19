@@ -1,7 +1,7 @@
 //! Bash 5.x `@Q`, `@E`, `@P`, `@U`, `@u`, `@L`, `@a`, `@A`, `@K`, `@k` parameter transformations.
 
 use osh_core::{SmallBytes, Symbol};
-use osh_hir::{CaseMode, ZshParamFlag};
+use osh_hir::{BashTransform, CaseMode};
 use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
@@ -12,38 +12,30 @@ use crate::vm::ExecCtx;
 
 use super::transform_case_string;
 
-/// Checks if `flags` contains a Bash `@op` transformation flag and applies it.
-pub(crate) fn try_apply_bash_at_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
+/// Evaluates Bash `${name@op}`.
+pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     val: ParamVal,
-    flags: &[ZshParamFlag],
+    op: BashTransform,
     target_sym: Option<Symbol>,
-    has_array_sub: bool,
-) -> Option<ParamVal> {
-    let op_tag = flags.iter().find_map(|f| match f {
-        ZshParamFlag::Raw(r) if r.as_bytes().starts_with(b"bash:@") => Some(r.as_bytes()),
-        _ => None,
-    })?;
+    whole_array: bool,
+) -> ParamVal {
     let indexing = active_str_indexing(ctx);
-    let out = match op_tag {
-        b"bash:@Q" => val.map_strings(|s| bash_quote_value(s.as_bytes())),
-        b"bash:@E" => val.map_strings(|s| decode_bash_ansi_escapes(s.as_bytes())),
-        b"bash:@P" => val.map_strings(|s| expand_bash_prompt_escapes(ctx, s.as_bytes())),
-        b"bash:@U" => val.map_strings(|s| to_upper_bytes(s, indexing)),
-        b"bash:@u" => val
+    match op {
+        BashTransform::Quote => val.map_strings(|s| bash_quote_value(s.as_bytes())),
+        BashTransform::Escapes => val.map_strings(|s| decode_bash_ansi_escapes(s.as_bytes())),
+        BashTransform::Prompt => val.map_strings(|s| expand_bash_prompt_escapes(ctx, s.as_bytes())),
+        BashTransform::Upper => val.map_strings(|s| to_upper_bytes(s, indexing)),
+        BashTransform::UpperFirst => val
             .map_strings(|s| transform_case_string(s, CaseMode::UpperFirst, true, None, indexing)),
-        b"bash:@L" => val.map_strings(|s| to_lower_bytes(s, indexing)),
-        b"bash:@a" => ParamVal::Scalar(format_bash_attrs(ctx, target_sym)),
-        b"bash:@A" => ParamVal::Scalar(format_bash_assign_decl(
-            ctx,
-            target_sym,
-            &val,
-            has_array_sub,
-        )),
-        b"bash:@K" | b"bash:@k" => format_bash_kv(ctx, val, target_sym, op_tag == b"bash:@k"),
-        _ => val,
-    };
-    Some(out)
+        BashTransform::Lower => val.map_strings(|s| to_lower_bytes(s, indexing)),
+        BashTransform::Attributes => ParamVal::Scalar(format_bash_attrs(ctx, target_sym)),
+        BashTransform::Assignment => {
+            ParamVal::Scalar(format_bash_assign_decl(ctx, target_sym, &val, whole_array))
+        }
+        BashTransform::QuotedPairs => format_bash_kv(ctx, val, target_sym, false),
+        BashTransform::Pairs => format_bash_kv(ctx, val, target_sym, true),
+    }
 }
 
 /// Bash `${var@Q}` quoting: `$'...'` when control bytes are present, else `'...'`.

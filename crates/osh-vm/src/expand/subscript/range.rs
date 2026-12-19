@@ -1,7 +1,7 @@
 //! Pattern-bounded range slices (`$s[(r)p1,(R)p2]`, `${a[(rb:N:)p,-1]}`) and counted array pattern search.
 
 use osh_core::{ArrayBase, SmallBytes};
-use osh_hir::{HirUnit, WordId, WordPart, ZshParamFlag};
+use osh_hir::{HirUnit, WordId, WordPart, ZshFlags};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
@@ -14,7 +14,7 @@ use crate::expand::subscript::scalar::{
     resolve_begin_reverse, resolve_slice_end_inclusive, resolve_slice_start,
 };
 use crate::expand::subscript::{ParsedSubFlags, SubFlagMode, parse_subscript_flag_prefix};
-use crate::expand::zsh_flags::{ConsumedZshFlags, ParamVal};
+use crate::expand::zsh_flags::ParamVal;
 use crate::expand::{append_fragment_scalar, expand_part, expand_word_pattern};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
@@ -393,26 +393,16 @@ pub(crate) fn param_val_len(val: &ParamVal, indexing: StrIndexing) -> usize {
     }
 }
 
+/// Evaluates `${name:#pattern}` and `${#name:#pattern}`.
 pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    mut val: ParamVal,
+    val: ParamVal,
     pattern: WordId,
-    zsh_flags: &[ZshParamFlag],
-    consumed: &mut ConsumedZshFlags,
+    count: bool,
+    flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
-    let keep_matching = zsh_flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"M"));
-    let count_result = zsh_flags
-        .iter()
-        .any(|f| matches!(f, ZshParamFlag::Raw(r) if r.as_bytes() == b"#"));
-    let wants_keys = zsh_flags.iter().any(|f| matches!(f, ZshParamFlag::Keys));
-    if wants_keys && let ParamVal::Assoc(pairs) = val {
-        val = ParamVal::Array(pairs.into_iter().map(|(k, _)| k).collect());
-        consumed.keys = true;
-    }
-
+    let keep_matching = flags.report.matched;
     let pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
     let pat = compile_pattern_bytes(
         pat_bytes.as_bytes(),
@@ -447,8 +437,7 @@ pub(crate) fn apply_array_filter<W: OsWorld, B: BuiltinDispatcher<W>>(
         ),
     };
 
-    if count_result {
-        consumed.hash_count = true;
+    if count {
         let indexing = active_str_indexing(ctx);
         Ok(ParamVal::Scalar(SmallBytes::from(
             param_val_len(&filtered, indexing).to_string(),

@@ -1,7 +1,7 @@
 //! Zero-clone fast paths for common named parameter expansions (`${#var}`, `${(k)assoc}`, `${(v)assoc}`).
 
 use osh_core::SmallBytes;
-use osh_hir::{ParamExpand, ParamOp, ParamTarget, ZshParamFlag};
+use osh_hir::{ParamExpand, ParamOp, ParamTarget, ZshFlags};
 use osh_state::Value;
 use osh_sys::OsWorld;
 
@@ -38,7 +38,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     // O(1) zero-clone fast path for `${#var}` (`ParamOp::Length`, no subscript/flags/modifiers).
-    if matches!(param.op, ParamOp::Length) && param.zsh_flags.is_empty() {
+    if matches!(param.op, ParamOp::Length) && param.zsh_flags.is_none() {
         let len = match slot.value.as_ref() {
             None => 0,
             Some(Value::Scalar(s)) => {
@@ -59,18 +59,18 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     // Zero-clone fast path for `${(k)assoc}`, `${(v)assoc}`, `${(@k)assoc}`, `${(@v)assoc}`:
     // borrows `FxHashMap` directly and collects only keys or only values without cloning the map.
     if matches!(param.op, ParamOp::None)
-        && !param.zsh_flags.is_empty()
+        && let Some(flags) = &param.zsh_flags
         && let Some(Value::AssocArray(map)) = slot.value.as_ref()
     {
-        let mut wants_k = false;
-        let mut wants_v = false;
-        for flag in &param.zsh_flags {
-            match flag {
-                ZshParamFlag::Keys => wants_k = true,
-                ZshParamFlag::Values => wants_v = true,
-                ZshParamFlag::Raw(r) if r.as_bytes() == b"@" => {}
-                _ => return Ok(None),
-            }
+        let (wants_k, wants_v) = (flags.keys, flags.values);
+        let only_kv = ZshFlags {
+            keys: wants_k,
+            values: wants_v,
+            keep_array: flags.keep_array,
+            ..ZshFlags::default()
+        };
+        if **flags != only_kv {
+            return Ok(None);
         }
         if wants_k || wants_v {
             let out = if wants_k && wants_v {

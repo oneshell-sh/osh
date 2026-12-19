@@ -1,26 +1,12 @@
 //! First-principles Zsh shell-word lexer for `${(z)...}` and `${(Z:opts:)...}` (`bufferwords`).
 
 use osh_core::SmallBytes;
-
-/// Controls comment handling during Zsh shell-word splitting.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-#[allow(
-    dead_code,
-    reason = "Keep/Strip modes are wired for Wave 5 (Z:opts:) parser support"
-)]
-pub(crate) enum ZCommentMode {
-    /// Default `(z)`: `#` starts a comment only when `INTERACTIVE_COMMENTS` is active (discarded).
-    Default,
-    /// `(Z+c+)`: parse comments and preserve each comment as a word.
-    Keep,
-    /// `(Z+C+)`: parse comments and discard them.
-    Strip,
-}
+use osh_hir::CommentWords;
 
 /// Configuration for [`zsh_split_words`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) struct ZSplitOpts {
-    pub(crate) comments: ZCommentMode,
+    pub(crate) comments: CommentWords,
     pub(crate) newline_as_ws: bool,
     pub(crate) csh_junkie_quotes: bool,
     pub(crate) interactive_comments: bool,
@@ -79,12 +65,12 @@ impl<'a> ZshWordLexer<'a> {
                 }
                 continue;
             }
-            if b == b'#' && self.opts.comments != ZCommentMode::Default {
+            if b == b'#' && self.opts.comments != CommentWords::Ignore {
                 let start = self.pos;
                 while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
                     self.pos += 1;
                 }
-                if self.opts.comments == ZCommentMode::Keep {
+                if self.opts.comments == CommentWords::Keep {
                     self.out
                         .push(SmallBytes::from_slice(&self.src[start..self.pos]));
                 }
@@ -172,7 +158,7 @@ impl<'a> ZshWordLexer<'a> {
 
     fn has_more_non_ws(&self) -> bool {
         let mut p = self.pos;
-        let strip_comments = self.opts.comments == ZCommentMode::Strip;
+        let strip_comments = self.opts.comments == CommentWords::Strip;
         while p < self.src.len() {
             match self.src[p] {
                 b' ' | b'\t' | b'\r' | b'\n' => p += 1,

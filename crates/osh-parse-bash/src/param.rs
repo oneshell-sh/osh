@@ -3,10 +3,9 @@
 use osh_core::{DialectId, SmallBytes, Span};
 use osh_frontend::Diagnostic;
 use osh_hir::{
-    ArithExpr, CaseMode, ParamExpand, ParamOp, ParamTarget, ReplaceMode, SpecialParam, Subscript,
-    TrimSide, WordId, ZshParamFlag,
+    BashTransform, CaseMode, ParamExpand, ParamOp, ParamTarget, ReplaceMode, SpecialParam,
+    Subscript, TrimSide, WordId,
 };
-use smallvec::SmallVec;
 
 use crate::arith::parse_arith_expr;
 use crate::scan::{
@@ -21,15 +20,8 @@ use crate::word::{
 /// Constructs a deferred runtime bad-substitution [`ParamExpand`].
 pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut osh_core::Interner) -> ParamExpand {
     ParamExpand {
-        target: ParamTarget::Named(interner.intern(b"")),
-        subscript: None,
         op: ParamOp::BadSubst(msg),
-        zsh_flags: SmallVec::new(),
-        modifiers: SmallVec::new(),
-        split_override: None,
-        glob_override: None,
-        rc_expand_override: None,
-        exists_test: false,
+        ..ParamExpand::named(interner.intern(b""))
     }
 }
 
@@ -54,27 +46,11 @@ pub(crate) fn parse_braced_param(
         let prefix = &body[1..body.len() - 1];
         if matches!(last, b'*' | b'@') && is_valid_ident(prefix) {
             let sym = ctx.interner.intern(prefix);
-            let mut flags = SmallVec::new();
-            let tag = if last == b'@' {
-                b"bash:!prefix@".as_slice()
-            } else {
-                b"bash:!prefix*".as_slice()
-            };
-            flags.push(ZshParamFlag::Raw(SmallBytes::from_slice(tag)));
             return Ok(ParamExpand {
-                target: ParamTarget::Named(sym),
-                subscript: Some(if last == b'@' {
-                    Subscript::At
-                } else {
-                    Subscript::Star
-                }),
-                op: ParamOp::None,
-                zsh_flags: flags,
-                modifiers: SmallVec::new(),
-                split_override: None,
-                glob_override: None,
-                rc_expand_override: None,
-                exists_test: false,
+                op: ParamOp::NamesWithPrefix {
+                    separate: last == b'@',
+                },
+                ..ParamExpand::named(sym)
             });
         }
     }
@@ -126,15 +102,9 @@ pub(crate) fn parse_braced_param(
             ));
         }
         return Ok(ParamExpand {
-            target,
             subscript,
             op: ParamOp::Length,
-            zsh_flags: SmallVec::new(),
-            modifiers: SmallVec::new(),
-            split_override: None,
-            glob_override: None,
-            rc_expand_override: None,
-            exists_test: false,
+            ..ParamExpand::of(target)
         });
     }
 
@@ -142,84 +112,43 @@ pub(crate) fn parse_braced_param(
         if matches!(subscript, Some(Subscript::At | Subscript::Star)) && pos == body.len() {
             let splice = matches!(subscript, Some(Subscript::Star));
             return Ok(ParamExpand {
-                target,
                 subscript,
                 op: ParamOp::Keys { splice },
-                zsh_flags: SmallVec::new(),
-                modifiers: SmallVec::new(),
-                split_override: None,
-                glob_override: None,
-                rc_expand_override: None,
-                exists_test: false,
+                ..ParamExpand::of(target)
             });
         }
         if pos == body.len() {
             return Ok(ParamExpand {
-                target,
                 subscript,
                 op: ParamOp::Indirect,
-                zsh_flags: SmallVec::new(),
-                modifiers: SmallVec::new(),
-                split_override: None,
-                glob_override: None,
-                rc_expand_override: None,
-                exists_test: false,
+                ..ParamExpand::of(target)
             });
         }
         // Indirect expansion followed by another operator (e.g. `${!ref:-fallback}`):
         let inner = ParamExpand {
-            target,
             subscript: subscript.take(),
             op: ParamOp::Indirect,
-            zsh_flags: SmallVec::new(),
-            modifiers: SmallVec::new(),
-            split_override: None,
-            glob_override: None,
-            rc_expand_override: None,
-            exists_test: false,
+            ..ParamExpand::of(target)
         };
         target = ParamTarget::Nested(Box::new(inner));
     }
 
-    let mut zsh_flags: SmallVec<[ZshParamFlag; 2]> = SmallVec::new();
     let mut op = ParamOp::None;
-
     if pos < body.len() {
         let rest = &body[pos..];
-        if is_bash && let Some(slice_sub) = try_parse_bash_colon_slice(rest, span, ctx)? {
-            if let Some(prev_sub) = subscript.take() {
-                let inner = ParamExpand {
-                    target,
-                    subscript: Some(prev_sub),
-                    op: ParamOp::None,
-                    zsh_flags: SmallVec::new(),
-                    modifiers: SmallVec::new(),
-                    split_override: None,
-                    glob_override: None,
-                    rc_expand_override: None,
-                    exists_test: false,
-                };
-                target = ParamTarget::Nested(Box::new(inner));
-            }
-            subscript = Some(slice_sub);
-            zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from_slice(b":slice")));
-        } else if is_bash && let Some(transform_tag) = parse_bash_at_transform(rest) {
-            zsh_flags.push(ZshParamFlag::Raw(SmallBytes::from_slice(transform_tag)));
+        op = if is_bash && let Some(slice) = try_parse_bash_colon_slice(rest, span, ctx)? {
+            slice
+        } else if is_bash && let Some(transform) = parse_bash_at_transform(rest) {
+            ParamOp::Transform(transform)
         } else {
-            op = parse_param_op(rest, is_bash, in_double, span, ctx)?;
-        }
+            parse_param_op(rest, is_bash, in_double, span, ctx)?
+        };
     }
 
     Ok(ParamExpand {
-        target,
         subscript,
         op,
-        zsh_flags,
-        modifiers: SmallVec::new(),
-        split_override: None,
-        glob_override: None,
-        rc_expand_override: None,
-        exists_test: false,
+        ..ParamExpand::of(target)
     })
 }
 
@@ -302,7 +231,7 @@ fn try_parse_bash_colon_slice(
     rest: &[u8],
     span: Span,
     ctx: &mut WordCtx<'_, '_>,
-) -> Result<Option<Subscript>, Diagnostic> {
+) -> Result<Option<ParamOp>, Diagnostic> {
     let Some(after) = rest.strip_prefix(b":") else {
         return Ok(None);
     };
@@ -312,40 +241,30 @@ fn try_parse_bash_colon_slice(
     if matches!(first, b'-' | b'=' | b'?' | b'+') {
         return Ok(None);
     }
-    let (off_raw, len_raw) = split_top_level_colon(after);
-    let start = if off_raw.iter().all(u8::is_ascii_whitespace) {
-        ctx.unit.alloc_arith(ArithExpr::Int(0), span)
-    } else {
-        parse_arith_expr(off_raw, span, ctx)?
-    };
-    let end = match len_raw {
-        None => None,
-        Some(lb) if lb.iter().all(u8::is_ascii_whitespace) => {
-            Some(ctx.unit.alloc_arith(ArithExpr::Int(0), span))
-        }
-        Some(lb) => Some(parse_arith_expr(lb, span, ctx)?),
-    };
-    Ok(Some(Subscript::Slice {
-        start,
-        end,
-        raw_key: None,
+    let (offset, length) = split_top_level_colon(after);
+    Ok(Some(ParamOp::Slice {
+        offset: parse_arith_expr(offset, span, ctx)?,
+        length: match length {
+            Some(length) => Some(parse_arith_expr(length, span, ctx)?),
+            None => None,
+        },
     }))
 }
 
-fn parse_bash_at_transform(rest: &[u8]) -> Option<&'static [u8]> {
-    match rest {
-        b"@Q" => Some(b"bash:@Q"),
-        b"@E" => Some(b"bash:@E"),
-        b"@P" => Some(b"bash:@P"),
-        b"@U" => Some(b"bash:@U"),
-        b"@u" => Some(b"bash:@u"),
-        b"@L" => Some(b"bash:@L"),
-        b"@a" => Some(b"bash:@a"),
-        b"@A" => Some(b"bash:@A"),
-        b"@K" => Some(b"bash:@K"),
-        b"@k" => Some(b"bash:@k"),
-        _ => None,
-    }
+fn parse_bash_at_transform(rest: &[u8]) -> Option<BashTransform> {
+    Some(match rest {
+        b"@Q" => BashTransform::Quote,
+        b"@E" => BashTransform::Escapes,
+        b"@P" => BashTransform::Prompt,
+        b"@U" => BashTransform::Upper,
+        b"@u" => BashTransform::UpperFirst,
+        b"@L" => BashTransform::Lower,
+        b"@a" => BashTransform::Attributes,
+        b"@A" => BashTransform::Assignment,
+        b"@K" => BashTransform::QuotedPairs,
+        b"@k" => BashTransform::Pairs,
+        _ => return None,
+    })
 }
 
 fn parse_param_op(

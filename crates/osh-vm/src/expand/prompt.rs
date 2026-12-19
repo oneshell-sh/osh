@@ -591,7 +591,21 @@ fn resolve_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
 
 fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     let cwd = resolve_cwd(state, world);
-    let cwd_bytes = cwd.as_bytes();
+    match abbreviate_dir(state, cwd.as_bytes()) {
+        Some((name, rest)) => {
+            let mut out = name.as_bytes().to_vec();
+            out.extend_from_slice(rest);
+            SmallBytes::from(out)
+        }
+        None => cwd,
+    }
+}
+
+/// Splits `path` into `~name` for its longest named directory (or `~` for `$HOME`) and the rest.
+pub(crate) fn abbreviate_dir<'a>(
+    state: &ShellState,
+    path: &'a [u8],
+) -> Option<(SmallBytes, &'a [u8])> {
     // Check `hash -d` named directories (longest matching prefix wins).
     let mut best_named: Option<(&[u8], usize)> = None;
     for (name, dir) in &state.named_dirs {
@@ -599,8 +613,8 @@ fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
         if db.is_empty() || db == b"/" {
             continue;
         }
-        let matches = cwd_bytes == db
-            || cwd_bytes
+        let matches = path == db
+            || path
                 .strip_prefix(db)
                 .is_some_and(|rest| rest.starts_with(b"/"));
         if matches && best_named.is_none_or(|(_, len)| db.len() > len) {
@@ -608,12 +622,10 @@ fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
         }
     }
     if let Some((name, prefix_len)) = best_named {
-        let rest = &cwd_bytes[prefix_len..];
-        let mut out = Vec::with_capacity(1 + name.len() + rest.len());
+        let mut out = Vec::with_capacity(1 + name.len());
         out.push(b'~');
         out.extend_from_slice(name);
-        out.extend_from_slice(rest);
-        return SmallBytes::from(out);
+        return Some((SmallBytes::from(out), &path[prefix_len..]));
     }
     if let Some(sym) = state.interner.lookup(b"HOME")
         && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
@@ -621,21 +633,15 @@ fn resolve_tilde_cwd(state: &ShellState, world: &dyn OsWorld) -> SmallBytes {
     {
         let home = val.to_scalar_bytes(b' ');
         let hb = home.as_bytes();
-        if !hb.is_empty() && hb != b"/" {
-            if cwd_bytes == hb {
-                return SmallBytes::from("~");
-            }
-            if let Some(rest) = cwd_bytes.strip_prefix(hb)
-                && rest.starts_with(b"/")
-            {
-                let mut out = Vec::with_capacity(1 + rest.len());
-                out.push(b'~');
-                out.extend_from_slice(rest);
-                return SmallBytes::from(out);
-            }
+        if !hb.is_empty()
+            && hb != b"/"
+            && let Some(rest) = path.strip_prefix(hb)
+            && (rest.is_empty() || rest.starts_with(b"/"))
+        {
+            return Some((SmallBytes::from("~"), rest));
         }
     }
-    cwd
+    None
 }
 
 fn append_host_components(host: &[u8], count: i32, out: &mut Vec<u8>) {

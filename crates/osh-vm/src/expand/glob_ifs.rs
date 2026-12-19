@@ -674,3 +674,33 @@ fn is_ifs_whitespace(b: u8, ifs: &[u8]) -> bool {
 fn is_ifs_non_ws(b: u8, ifs: &[u8]) -> bool {
     !matches!(b, b' ' | b'\t' | b'\n') && ifs.contains(&b)
 }
+
+pub(super) fn render_zsh_qualifiers_literal(qs: &[ZshGlobQualifier]) -> SmallBytes {
+    let mut out = vec![b'('];
+    for q in qs {
+        match q {
+            ZshGlobQualifier::PlainFile => out.push(b'.'),
+            ZshGlobQualifier::Directory => out.push(b'/'),
+            ZshGlobQualifier::Symlink => out.push(b'@'),
+            ZshGlobQualifier::Executable => out.push(b'*'),
+            ZshGlobQualifier::NullGlob => out.push(b'N'),
+            ZshGlobQualifier::DotGlob => out.push(b'D'),
+            ZshGlobQualifier::SortBy { key, reverse } => {
+                out.push(if *reverse { b'O' } else { b'o' });
+                out.push(*key);
+            }
+            ZshGlobQualifier::Slice { start, end } => {
+                out.push(b'[');
+                out.extend_from_slice(start.to_string().as_bytes());
+                if let Some(e) = end {
+                    out.push(b',');
+                    out.extend_from_slice(e.to_string().as_bytes());
+                }
+                out.push(b']');
+            }
+            ZshGlobQualifier::Raw(raw) => out.extend_from_slice(raw.as_bytes()),
+        }
+    }
+    out.push(b')');
+    SmallBytes::from(out)
+}

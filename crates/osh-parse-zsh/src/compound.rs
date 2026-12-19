@@ -96,7 +96,7 @@ impl ZshParser<'_, '_, '_, '_> {
         };
         let expr = {
             let mut ctx = self.word_ctx();
-            parse_arith_expr_deferred(raw.as_bytes(), tok.span, &mut ctx)?
+            parse_arith_expr_deferred(raw.as_bytes(), tok.span, &mut ctx)
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self

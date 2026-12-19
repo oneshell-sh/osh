@@ -1,7 +1,7 @@
 //! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
 
 use osh_core::{ArrayBase, SmallBytes, Symbol};
-use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript};
+use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
 use osh_state::{HotOptions, Value};
 use osh_sys::OsWorld;
 
@@ -81,7 +81,7 @@ pub(super) fn expand_fallback_word_fragment<W: OsWorld, B: BuiltinDispatcher<W>>
     in_double_quotes: bool,
 ) -> Result<WordFragment, VmError> {
     let force_split_quoted = param.split_override == Some(true)
-        && matches!(param.op, osh_hir::ParamOp::Default { .. })
+        && matches!(param.op, ParamOp::Default { .. })
         && matches!(
             param.target,
             ParamTarget::Named(sym) if ctx.state.interner.try_resolve(sym) == Some(b"")
@@ -234,13 +234,12 @@ pub(crate) fn join_with_ifs<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-/// Evaluates `${var:offset[:length]}` (flagged with `Raw(":slice")` by the parser).
+/// Evaluates `${var:offset[:length]}`.
 pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     param: &ParamExpand,
     mut val: ParamVal,
-    sub: &Subscript,
 ) -> Result<ParamVal, VmError> {
     // In Zsh/Bash, `${*:offset:len}` and `${@:offset:len}` include `$0` at offset 0.
     let is_positional_all = matches!(
@@ -253,11 +252,12 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         with_zero.extend(val.into_elements());
         val = ParamVal::Array(with_zero);
     } else if let Some(sparse_sym) =
-        crate::expand::bash_ops::sparse_array_slice_target_sym(ctx, &param.target)
+        crate::expand::bash_ops::sparse_array_slice_target_sym(ctx, param)
     {
-        let (offset, length) = eval_colon_slice_args(ctx, unit, sub)?;
+        let (offset, length) = eval_colon_slice_args(ctx, unit, &param.op)?;
         return crate::expand::bash_ops::slice_sparse_offset_len(ctx, sparse_sym, offset, length);
     } else if ctx.state.policy.array_base == ArrayBase::ZeroBased
+        && param.subscript.is_none()
         && matches!(param.target, ParamTarget::Named(_))
         && let ParamVal::Array(elems) = val
     {
@@ -269,7 +269,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         val = crate::expand::bash_ops::decay_bare_zero_based_array(ctx, target_sym, elems);
     }
 
-    let (offset, length) = eval_colon_slice_args(ctx, unit, sub)?;
+    let (offset, length) = eval_colon_slice_args(ctx, unit, &param.op)?;
     let indexing = active_str_indexing(ctx);
     slice_offset_len(val, offset, length, indexing)
 }
@@ -365,18 +365,18 @@ pub(super) fn normalize_replace_anchors(
 fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
-    sub: &Subscript,
+    op: &ParamOp,
 ) -> Result<(i64, Option<i64>), VmError> {
-    match sub {
-        Subscript::Slice { start, end, .. } => {
-            let off = eval_arith(ctx, unit, *start)?.to_int();
-            let len = match end {
+    match op {
+        ParamOp::Slice { offset, length } => {
+            let off = eval_arith(ctx, unit, *offset)?.to_int();
+            let len = match length {
                 Some(e) => Some(eval_arith(ctx, unit, *e)?.to_int()),
                 None => None,
             };
             Ok((off, len))
         }
-        Subscript::Key(wid) => {
+        ParamOp::SliceText(wid) => {
             let raw = expand_word_scalar(ctx, unit, *wid)?;
             let bytes = raw.as_bytes();
             let (off_bytes, len_opt) = split_slice_colon(bytes);

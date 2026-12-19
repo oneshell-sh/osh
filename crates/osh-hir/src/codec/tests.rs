@@ -4,72 +4,16 @@ use osh_core::{
 use smallvec::smallvec;
 
 use super::*;
+use crate::param_flags::*;
 use crate::print::format_hir;
 use crate::stmt::*;
 use crate::verify::verify_hir;
 use crate::word::*;
 
+mod options;
+
 fn sp(s: u32, e: u32) -> Span {
     Span::new(SourceId(3), s, e)
-}
-
-#[test]
-fn syntax_options_pack_round_trip() {
-    let make = |dialect, alias_mode, v| SyntaxOptions {
-        dialect,
-        alias_mode,
-        extended_glob: v,
-        ksh_glob: v,
-        rc_quotes: v,
-        short_loops: v,
-        interactive_comments: v,
-        ignore_braces: v,
-        process_subst: v,
-        sh_glob: v,
-        posix_aliases: v,
-        posix_strings: v,
-        alias_func_def: v,
-        ignore_close_braces: v,
-        csh_junkie_loops: v,
-        csh_junkie_quotes: v,
-        short_repeat: v,
-        ksh_typeset: v,
-        posix_identifiers: v,
-    };
-    for dialect in [
-        DialectId::Zsh,
-        DialectId::Posix,
-        DialectId::Bash,
-        DialectId::Fish,
-    ] {
-        for alias_mode in [
-            AliasMode::Disabled,
-            AliasMode::CommandPosition,
-            AliasMode::GlobalAndSuffix,
-        ] {
-            let mut opts = SyntaxOptions::for_dialect(dialect, false);
-            opts.alias_mode = alias_mode;
-            assert_eq!(unpack_syntax_options(pack_syntax_options(opts)), Ok(opts));
-        }
-    }
-    let all_true = make(DialectId::Zsh, AliasMode::GlobalAndSuffix, true);
-    let all_false = make(DialectId::Fish, AliasMode::Disabled, false);
-    assert_eq!(
-        unpack_syntax_options(pack_syntax_options(all_true)),
-        Ok(all_true)
-    );
-    assert_eq!(
-        unpack_syntax_options(pack_syntax_options(all_false)),
-        Ok(all_false)
-    );
-    assert_eq!(
-        unpack_syntax_options([9, 0, 0, 0]),
-        Err(CodecError::InvalidTag)
-    );
-    assert_eq!(
-        unpack_syntax_options([0, 9, 0, 0]),
-        Err(CodecError::InvalidTag)
-    );
 }
 
 fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
@@ -222,15 +166,27 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                 pattern: w_pat,
                 replacement: w_rep,
             },
-            zsh_flags: smallvec![
-                ZshParamFlag::SplitLines,
-                ZshParamFlag::SplitOn(SmallBytes::from(":")),
-                ZshParamFlag::JoinWith(SmallBytes::from(",")),
-                ZshParamFlag::Keys,
-                ZshParamFlag::Values,
-                ZshParamFlag::SplitWordsZ(SmallBytes::from("cn")),
-                ZshParamFlag::Raw(SmallBytes::from("@")),
-            ],
+            zsh_flags: Some(Box::new(ZshFlags {
+                split: Some(FlagText::literal(":")),
+                join: Some(FlagText {
+                    source: FlagTextSource::Param(sym_x),
+                    pattern: true,
+                }),
+                pad_left: Some(PadFlag {
+                    width: a_int,
+                    fill: Some(FlagText::literal("-")),
+                    once: None,
+                }),
+                keys: true,
+                values: true,
+                keep_array: true,
+                words: Some(WordSplitFlag {
+                    comments: CommentWords::Keep,
+                    newlines_as_space: true,
+                }),
+                ..ZshFlags::default()
+            })),
+            bare_subscript: true,
             modifiers: smallvec![
                 ZshModifier::HeadCount(2),
                 ZshModifier::Repeat {
@@ -258,11 +214,16 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
             longest: true,
             pattern: w_pat,
         },
-        zsh_flags: smallvec![
-            ZshParamFlag::Upper,
-            ZshParamFlag::Unique,
-            ZshParamFlag::SortDesc
-        ],
+        zsh_flags: Some(Box::new(ZshFlags {
+            case: Some(CaseFlag::Upper),
+            unique: true,
+            sort: Some(SortFlag {
+                descending: true,
+                ..SortFlag::default()
+            }),
+            ..ZshFlags::default()
+        })),
+        bare_subscript: false,
         modifiers: smallvec![ZshModifier::Root, ZshModifier::Quote],
         split_override: None,
         glob_override: None,

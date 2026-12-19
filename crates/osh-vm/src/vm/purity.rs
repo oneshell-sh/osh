@@ -1,9 +1,7 @@
 //! Static HIR purity and live-alias analysis shared by zero-fork command-substitution,
 //! pipeline, arithmetic, and conditional fast paths.
 
-use osh_hir::{
-    HirUnit, ParamOp, Stmt, StmtId, Subscript, WordId, WordPart, ZshModifier, ZshParamFlag,
-};
+use osh_hir::{HirUnit, ParamOp, Stmt, StmtId, Subscript, WordId, WordPart, ZshModifier};
 
 /// Returns `true` when `body` contains a literal command or global-alias word matching a live
 /// entry in `state.aliases`, so `$(...)` re-parses with runtime aliases (`C01 #36`, `C04 #26`, `D06 #33`).
@@ -82,10 +80,7 @@ fn part_is_pure_no_side_effect(unit: &HirUnit, part: &WordPart) -> bool {
                 _ => false,
             };
             sub_ok
-                && !p
-                    .zsh_flags
-                    .iter()
-                    .any(|f| matches!(f, ZshParamFlag::EvalParam | ZshParamFlag::Raw(_)))
+                && p.flags().is_pure()
                 && p.modifiers.iter().all(|m| modifier_is_pure(unit, m))
                 && match &p.op {
                     ParamOp::None | ParamOp::Length | ParamOp::Keys { .. } => true,

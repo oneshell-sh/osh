@@ -5,7 +5,7 @@ mod brace_glob;
 use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SyntaxView};
 use osh_hir::{
-    CmdSubstMode, ExtGlobKind, GlobPart, HirUnit, ParamExpand, ParamOp, ParamTarget, ProcSubstDir,
+    CmdSubstMode, ExtGlobKind, GlobPart, HirUnit, ParamExpand, ParamTarget, ProcSubstDir,
     SpecialParam, WordExpr, WordPart,
 };
 use smallvec::SmallVec;
@@ -600,17 +600,7 @@ fn parse_dollar_part(
         Some(b'1'..=b'9') => {
             let n = u32::from(raw[pos + 1] - b'0');
             Ok((
-                WordPart::Param(Box::new(ParamExpand {
-                    target: ParamTarget::Positional(n),
-                    subscript: None,
-                    op: ParamOp::None,
-                    zsh_flags: SmallVec::new(),
-                    modifiers: SmallVec::new(),
-                    split_override: None,
-                    glob_override: None,
-                    rc_expand_override: None,
-                    exists_test: false,
-                })),
+                WordPart::Param(Box::new(ParamExpand::of(ParamTarget::Positional(n)))),
                 pos + 2,
             ))
         }
@@ -626,17 +616,7 @@ fn parse_dollar_part(
                 _ => SpecialParam::Arg0,
             };
             Ok((
-                WordPart::Param(Box::new(ParamExpand {
-                    target: ParamTarget::Special(sp),
-                    subscript: None,
-                    op: ParamOp::None,
-                    zsh_flags: SmallVec::new(),
-                    modifiers: SmallVec::new(),
-                    split_override: None,
-                    glob_override: None,
-                    rc_expand_override: None,
-                    exists_test: false,
-                })),
+                WordPart::Param(Box::new(ParamExpand::of(ParamTarget::Special(sp)))),
                 pos + 2,
             ))
         }

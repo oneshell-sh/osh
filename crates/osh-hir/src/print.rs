@@ -7,10 +7,7 @@ use crate::stmt::{
     ArrayInitItem, AssignRhs, AssignTarget, Assignment, CaseTerminator, FlowControl, HereDocBody,
     HirUnit, LoopStmt, RedirFd, RedirKind, Stmt,
 };
-use crate::word::{
-    ArithExpr, BraceExpr, CondExpr, FishIndex, GlobPart, ParamExpand, ParamOp, ParamTarget,
-    Subscript, TildePrefix, WordPart, ZshModifier,
-};
+use crate::word::{ArithExpr, BraceExpr, CondExpr, GlobPart, TildePrefix, WordPart};
 
 macro_rules! w {
     ($p:expr, $($arg:tt)+) => {{ let _ = write!($p.out, $($arg)+); }};
@@ -40,6 +37,8 @@ macro_rules! enter_arena {
         (idx, node)
     }};
 }
+
+mod param;
 
 /// Formats `unit` into a deterministic S-expression for snapshot tests and debugging.
 #[must_use]
@@ -486,6 +485,7 @@ impl Printer<'_> {
                 }
             ),
             WordPart::Param(param) => self.param(param),
+            WordPart::UnicodeEscape(ch) => w!(self, "(unicode {ch:?})"),
             WordPart::CmdSubst { body, mode } => {
                 sx!(self, ("cmd-subst {mode:?}"), self.stmt(*body))
             }
@@ -519,115 +519,6 @@ impl Printer<'_> {
                 other => w!(self, "(glob {other:?})"),
             },
         }
-    }
-
-    fn param(&mut self, param: &ParamExpand) {
-        self.out.push_str("(param ");
-        match &param.target {
-            ParamTarget::Named(sym) => self.sym(*sym),
-            ParamTarget::Positional(n) => w!(self, "${n}"),
-            ParamTarget::Special(sp) => w!(self, "{sp:?}"),
-            ParamTarget::Nested(inner) => self.param(inner),
-        }
-        if let Some(sub) = &param.subscript {
-            self.out.push_str(" [");
-            match sub {
-                Subscript::At => self.out.push('@'),
-                Subscript::Star => self.out.push('*'),
-                Subscript::Index(id) | Subscript::IndexOrKey { arith: id, .. } => self.arith(*id),
-                Subscript::Slice { start, end, .. } => {
-                    self.arith(*start);
-                    self.out.push(',');
-                    self.opt_arith(*end);
-                }
-                Subscript::Key(w) => self.word(*w),
-                Subscript::Fish(items) => self.sep_list(items, |p, item| match item {
-                    FishIndex::Single(id) => p.arith(*id),
-                    FishIndex::Range { start, end } => {
-                        p.opt_arith(*start);
-                        p.out.push_str("..");
-                        p.opt_arith(*end);
-                    }
-                }),
-            }
-            self.out.push(']');
-        }
-        match &param.op {
-            ParamOp::None => {}
-            ParamOp::Length => self.out.push_str(" :len"),
-            ParamOp::Keys { splice } => w!(self, " :keys(splice={splice})"),
-            ParamOp::Indirect => self.out.push_str(" :indirect"),
-            ParamOp::Default { colon_null, word }
-            | ParamOp::AssignDefault { colon_null, word }
-            | ParamOp::Alternate { colon_null, word } => {
-                let tag = match param.op {
-                    ParamOp::Default { .. } => "default",
-                    ParamOp::AssignDefault { .. } => "assign-default",
-                    _ => "alt",
-                };
-                w!(self, " :{tag}(colon={colon_null}) ");
-                self.word(*word);
-            }
-            ParamOp::ErrorIfUnset { colon_null, msg } => {
-                w!(self, " :err-unset(colon={colon_null})");
-                if let Some(w) = msg {
-                    self.out.push(' ');
-                    self.word(*w);
-                }
-            }
-            ParamOp::Trim {
-                side,
-                longest,
-                pattern,
-            } => {
-                w!(self, " :trim({side},longest={longest}) ");
-                self.word(*pattern);
-            }
-            ParamOp::Replace {
-                mode,
-                pattern,
-                replacement,
-            } => {
-                w!(self, " :replace({mode:?}) ");
-                self.word(*pattern);
-                self.out.push(' ');
-                self.word(*replacement);
-            }
-            ParamOp::CaseMod { mode, pattern } => {
-                w!(self, " :case({mode:?})");
-                if let Some(w) = pattern {
-                    self.out.push(' ');
-                    self.word(*w);
-                }
-            }
-            ParamOp::BadSubst(msg) => w!(self, " :bad-subst({:?})", msg.as_bytes()),
-        }
-        if !param.zsh_flags.is_empty() {
-            w!(self, " :flags {:?}", param.zsh_flags);
-        }
-        if !param.modifiers.is_empty() {
-            self.out.push_str(" :mods (");
-            self.sep_list(&param.modifiers, |p, m| match m {
-                ZshModifier::Substitute {
-                    pattern,
-                    replacement,
-                    global,
-                } => {
-                    sx!(
-                        p,
-                        ("sub global={global}"),
-                        p.word(*pattern),
-                        p.word(*replacement)
-                    );
-                }
-                other => w!(p, "{other:?}"),
-            });
-            self.out.push(')');
-        }
-        if param.exists_test {
-            self.out.push_str(" :exists");
-        }
-        self.out.push(')');
     }
 
     fn arith(&mut self, id: ArithId) {

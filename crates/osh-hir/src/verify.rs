@@ -489,7 +489,7 @@ impl<'a> Verifier<'a> {
 
     fn visit_word_part(&mut self, part: &'a WordPart) {
         match part {
-            WordPart::Literal { .. } | WordPart::Tilde(_) => {}
+            WordPart::Literal { .. } | WordPart::Tilde(_) | WordPart::UnicodeEscape(_) => {}
             WordPart::DoubleQuoted(inner) => {
                 for p in inner.iter().rev() {
                     self.stack.push(Work::WordPart(p));
@@ -521,18 +521,31 @@ impl<'a> Verifier<'a> {
         for m in param.modifiers.iter().rev() {
             self.stack.push(Work::Modifier(m));
         }
+        for id in param.flags().ariths() {
+            self.stack.push(Work::EnterArith(id));
+        }
         match &param.op {
             ParamOp::None
             | ParamOp::Length
             | ParamOp::Keys { .. }
             | ParamOp::Indirect
+            | ParamOp::NamesWithPrefix { .. }
+            | ParamOp::Transform(_)
             | ParamOp::BadSubst(_) => {}
             ParamOp::Default { word, .. }
             | ParamOp::AssignDefault { word, .. }
+            | ParamOp::AssignAlways { word }
             | ParamOp::Alternate { word, .. }
+            | ParamOp::Combine { word, .. }
+            | ParamOp::SliceText(word)
+            | ParamOp::Filter { pattern: word, .. }
             | ParamOp::Trim { pattern: word, .. } => self.stack.push(Work::EnterWord(*word)),
             ParamOp::ErrorIfUnset { msg, .. } | ParamOp::CaseMod { pattern: msg, .. } => {
                 self.push_opt_word(*msg);
+            }
+            ParamOp::Slice { offset, length } => {
+                self.push_opt_arith(*length);
+                self.stack.push(Work::EnterArith(*offset));
             }
             ParamOp::Replace {
                 pattern,

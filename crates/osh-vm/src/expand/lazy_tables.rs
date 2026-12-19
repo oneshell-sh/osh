@@ -434,7 +434,7 @@ pub(super) fn describe_slot_param_type(
         mflags |= sf & VarFlags::SPECIAL;
         is_tied |= st;
     }
-    describe_param_type(Some((val, mflags, is_tied)))
+    describe_param_type(val, mflags, is_tied)
 }
 
 pub(super) fn build_alias_assoc(

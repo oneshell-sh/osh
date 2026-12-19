@@ -8,7 +8,7 @@ use ansi_c::{ansi_c_result_to_part, parse_ansi_c_quoted};
 use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, SyntaxView};
 use osh_hir::{
-    CmdSubstMode, ExtGlobKind, GlobPart, HirUnit, ParamExpand, ParamOp, ParamTarget, ProcSubstDir,
+    CmdSubstMode, ExtGlobKind, GlobPart, HirUnit, ParamExpand, ParamTarget, ProcSubstDir,
     SpecialParam, WordExpr, WordPart,
 };
 use smallvec::SmallVec;
@@ -565,7 +565,7 @@ pub(crate) fn parse_dollar_part(
     match raw.get(pos + 1).copied() {
         Some(b'\'') if !in_double => {
             let (res, next) = parse_ansi_c_quoted(raw, pos, ctx.view.options.posix_strings, span)?;
-            Ok((ansi_c_result_to_part(res, span, ctx), next))
+            Ok((ansi_c_result_to_part(res, ctx.interner), next))
         }
         Some(b'{') => {
             let end = find_matching_param_brace(raw, pos + 1, in_double)
@@ -577,12 +577,12 @@ pub(crate) fn parse_dollar_part(
             let end = find_bracket_arith_end(raw, pos + 2).ok_or_else(|| {
                 Diagnostic::new(span, "unterminated '$[...]' arithmetic expansion")
             })?;
-            let arith_id = parse_arith_expr_deferred(&raw[pos + 2..end], span, ctx)?;
+            let arith_id = parse_arith_expr_deferred(&raw[pos + 2..end], span, ctx);
             Ok((WordPart::Arith(arith_id), end + 1))
         }
         Some(b'(') if raw.get(pos + 2) == Some(&b'(') => {
             if let Some(end) = find_arith_end(raw, pos + 3) {
-                let arith_id = parse_arith_expr_deferred(&raw[pos + 3..end], span, ctx)?;
+                let arith_id = parse_arith_expr_deferred(&raw[pos + 3..end], span, ctx);
                 return Ok((WordPart::Arith(arith_id), end + 2));
             }
             let end = find_matching_paren_shell(raw, pos + 1)
@@ -643,10 +643,7 @@ pub(crate) fn parse_dollar_part(
         }
         Some(b'1'..=b'9') => {
             let n = u32::from(raw[pos + 1] - b'0');
-            let param = ParamExpand {
-                target: ParamTarget::Positional(n),
-                ..empty_param()
-            };
+            let param = ParamExpand::of(ParamTarget::Positional(n));
             let (param, next) =
                 attach_unbraced_subscripts(param, raw, pos + 2, in_double, span, ctx)?;
             Ok((WordPart::Param(Box::new(param)), next))
@@ -662,10 +659,7 @@ pub(crate) fn parse_dollar_part(
                 b'!' => SpecialParam::LastBgPid,
                 _ => SpecialParam::Arg0,
             };
-            let param = ParamExpand {
-                target: ParamTarget::Special(sp),
-                ..empty_param()
-            };
+            let param = ParamExpand::of(ParamTarget::Special(sp));
             let (param, next) = if matches!(b, b'@' | b'*' | b'0') {
                 attach_unbraced_subscripts(param, raw, pos + 2, in_double, span, ctx)?
             } else {
@@ -721,18 +715,4 @@ pub(crate) fn parse_backtick_part(
         span,
         "unterminated backtick command substitution",
     ))
-}
-
-fn empty_param() -> ParamExpand {
-    ParamExpand {
-        target: ParamTarget::Special(SpecialParam::Status),
-        subscript: None,
-        op: ParamOp::None,
-        zsh_flags: SmallVec::new(),
-        modifiers: SmallVec::new(),
-        split_override: None,
-        glob_override: None,
-        rc_expand_override: None,
-        exists_test: false,
-    }
 }
