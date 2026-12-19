@@ -32,6 +32,8 @@ pub enum StateError {
     NamerefCycle { name: Symbol, hops: usize },
     /// Attempted to tie a variable to itself via `typeset -T`.
     InvalidTiedPair { scalar: Symbol, array: Symbol },
+    /// Writing this subscript would grow a dense array past [`crate::value::MAX_DENSE_SUBSCRIPT`].
+    SubscriptTooLarge { index: i64 },
     /// Unknown Zsh option name passed to `setopt` / `unsetopt`.
     UnknownOption { name: String },
 }
@@ -53,6 +55,7 @@ impl fmt::Display for StateError {
                 scalar.as_u32(),
                 array.as_u32()
             ),
+            Self::SubscriptTooLarge { index } => write!(f, "array subscript too large: {index}"),
             Self::UnknownOption { name } => write!(f, "unknown shell option: {name}"),
         }
     }
@@ -74,6 +77,7 @@ impl StateError {
             Self::InvalidTiedPair { scalar, array } => {
                 format!("cannot tie variable {} to {}", sym(*scalar), sym(*array))
             }
+            Self::SubscriptTooLarge { .. } => self.to_string(),
             Self::UnknownOption { name } => format!("unknown shell option: {name}"),
         }
     }

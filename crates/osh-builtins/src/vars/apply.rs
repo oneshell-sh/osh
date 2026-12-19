@@ -171,7 +171,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             } else {
                 Value::DenseArray(Vec::new())
             };
-            arr.set_indexed(n, base_idx, SmallBytes::from_slice(val));
+            arr.set_indexed(n, base_idx, SmallBytes::from_slice(val))?;
             arr
         };
         let policy = state.policy.clone();
@@ -235,7 +235,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             }
             Value::DenseArray(_) | Value::SparseArray(_) => {
                 if let Some(n) = parsed_idx {
-                    cur.set_indexed(n, base_idx, SmallBytes::from_slice(val));
+                    cur.set_indexed(n, base_idx, SmallBytes::from_slice(val))?;
                 }
             }
             Value::Scalar(s) => {

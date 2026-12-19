@@ -94,7 +94,7 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                         }
                         _ => None,
                     } {
-                        container.set_indexed(idx, policy.array_base, fallback.clone());
+                        container.set_indexed(idx, policy.array_base, fallback.clone())?;
                         ctx.state
                             .scopes
                             .set_var(sym, container, AssignScope::Default, &policy)?;

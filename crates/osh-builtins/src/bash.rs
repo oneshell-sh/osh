@@ -375,7 +375,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         if !*cleared {
             state.scopes.set_var(
                 sym,
-                Value::DenseArray(Vec::new()),
+                Value::indexed(Vec::new(), state.policy.sparse_arrays),
                 AssignScope::Array,
                 &init_policy,
             )?;
@@ -520,6 +520,8 @@ fn store_mapfile_elem(
     } else {
         item
     };
+    let index = i64::try_from(idx).unwrap_or(i64::MAX);
+    let mut stored = Ok(());
     let mut item_opt = Some(item);
     let outcome = state
         .scopes
@@ -527,25 +529,24 @@ fn store_mapfile_elem(
             let Some(v) = item_opt.take() else {
                 return false;
             };
-            val.set_indexed(idx as i64, ArrayBase::ZeroBased, v);
+            stored = val.set_indexed(index, ArrayBase::ZeroBased, v);
             true
         })?;
+    stored?;
     if outcome == InPlaceOutcome::Fallback {
-        let mut arr = state
+        let elems = state
             .scopes
             .get(sym, policy.scope_mode)
             .and_then(|s| s.value.as_ref())
             .map(Value::as_slice_elements)
             .unwrap_or_default();
-        if arr.len() <= idx {
-            arr.resize(idx + 1, SmallBytes::empty());
-        }
+        let mut arr = Value::indexed(elems, policy.sparse_arrays);
         if let Some(v) = item_opt {
-            arr[idx] = v;
+            arr.set_indexed(index, ArrayBase::ZeroBased, v)?;
         }
         state
             .scopes
-            .set_var(sym, Value::DenseArray(arr), AssignScope::Array, &policy)?;
+            .set_var(sym, arr, AssignScope::Array, &policy)?;
     }
     Ok(())
 }

@@ -82,7 +82,7 @@ pub use tables::{
     JobTable, ModuleRegistry, ModuleState, StickyEmulation, TrapAction, TrapTable, TrapTrigger,
     ZshHookKind, ZshHookTable,
 };
-pub use value::{Value, VarFlags, resolve_sparse_index, strip_nul_bytes};
+pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index, strip_nul_bytes};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zpty::ZptyEntry;
 pub use zsh_ext::{

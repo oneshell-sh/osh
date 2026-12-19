@@ -51,17 +51,20 @@ fn value_indexing_sparse_assoc_unique_and_case_flags() {
         Some("gamma".into())
     );
 
-    arr.set_indexed(0, ArrayBase::OneBased, SmallBytes::from("ignored"));
+    arr.set_indexed(0, ArrayBase::OneBased, SmallBytes::from("ignored"))
+        .expect("in range");
     assert_eq!(
         arr.get_indexed(1, ArrayBase::OneBased),
         Some("alpha".into())
     );
-    arr.set_indexed(-1, ArrayBase::OneBased, SmallBytes::from("GAMMA"));
+    arr.set_indexed(-1, ArrayBase::OneBased, SmallBytes::from("GAMMA"))
+        .expect("in range");
     assert_eq!(
         arr.get_indexed(3, ArrayBase::OneBased),
         Some("GAMMA".into())
     );
-    arr.set_indexed(5, ArrayBase::OneBased, SmallBytes::from("epsilon"));
+    arr.set_indexed(5, ArrayBase::OneBased, SmallBytes::from("epsilon"))
+        .expect("in range");
     assert_eq!(arr.len_elements(), 5);
     assert_eq!(arr.get_indexed(4, ArrayBase::OneBased), Some("".into()));
     assert_eq!(

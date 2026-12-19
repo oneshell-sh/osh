@@ -384,6 +384,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
     let text = coerced.to_small_bytes();
+    let mut grown = Ok(());
     let outcome = ctx.state.scopes.mutate_var_in_place(
         target,
         AssignScope::Default,
@@ -401,12 +402,13 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
                 true
             }
             (c @ (Value::DenseArray(_) | Value::SparseArray(_)), SubscriptLoc::Index(idx)) => {
-                c.set_indexed(*idx, base, text.clone());
+                grown = c.set_indexed(*idx, base, text.clone());
                 true
             }
             _ => false,
         },
     )?;
+    grown?;
     if outcome == InPlaceOutcome::Mutated {
         return Ok(coerced);
     }
@@ -426,7 +428,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     match loc {
         SubscriptLoc::Assoc(k) => container.set_assoc(k, text),
-        SubscriptLoc::Index(idx) => container.set_indexed(idx, base, text),
+        SubscriptLoc::Index(idx) => container.set_indexed(idx, base, text)?,
     }
     ctx.state
         .scopes

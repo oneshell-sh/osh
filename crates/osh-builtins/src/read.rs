@@ -209,7 +209,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             let sym = state.intern(target);
             state.scopes.set_var(
                 sym,
-                Value::DenseArray(fields),
+                Value::indexed(fields, state.policy.sparse_arrays),
                 AssignScope::Default,
                 &policy,
             )?;

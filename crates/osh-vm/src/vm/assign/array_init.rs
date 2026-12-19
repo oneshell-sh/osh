@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
-use osh_state::{Value, resolve_sparse_index, strip_nul_bytes};
+use osh_state::{Value, check_dense_subscript, resolve_sparse_index, strip_nul_bytes};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
@@ -183,6 +183,9 @@ pub(super) fn eval_indexed_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
             ArrayInitItem::Keyed { key, value, append } => {
                 let k_str = expand_word_scalar(ctx, unit, *key)?;
                 let idx = coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0)?.to_int();
+                if !ctx.state.policy.sparse_arrays {
+                    check_dense_subscript(idx)?;
+                }
                 let val = expand_word_scalar(ctx, unit, *value)?;
                 ops.push(IndexedInitOp::Keyed {
                     idx,

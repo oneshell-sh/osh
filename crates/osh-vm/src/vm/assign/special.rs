@@ -2,7 +2,9 @@
 
 use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, WordId, WordPart};
-use osh_state::{HotOptions, ScopeCell, ScopeKind, ShellState, Value, VarFlags};
+use osh_state::{
+    HotOptions, ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript,
+};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
@@ -29,6 +31,7 @@ pub(crate) fn assign_for_var(
         } else {
             let mut params = state.scopes.positional_params().to_vec();
             if params.len() < n {
+                check_dense_subscript(i64::try_from(n).unwrap_or(i64::MAX))?;
                 params.resize(n, SmallBytes::empty());
             }
             params[n - 1] = val;

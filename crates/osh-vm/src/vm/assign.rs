@@ -8,7 +8,7 @@ mod subscript;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{AssignRhs, AssignScope, AssignTarget, Assignment, HirUnit};
-use osh_state::{ScopeCell, Value, VarFlags};
+use osh_state::{ScopeCell, Value, VarFlags, check_dense_subscript};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -85,7 +85,7 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
                 eval_fresh_rhs(ctx, unit, &assign.rhs, assign.scope, false, false, false)?;
             let scalar = val.to_scalar_bytes(b' ');
             if !env_prefix {
-                assign_numeric_param(ctx, &name_owned, scalar, assign.append);
+                assign_numeric_param(ctx, &name_owned, scalar, assign.append)?;
             }
             return Ok(AssignOutcome::Ok);
         }
@@ -454,12 +454,12 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     scalar: SmallBytes,
     append: bool,
-) {
+) -> Result<(), VmError> {
     let Some(idx) = std::str::from_utf8(name)
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
     else {
-        return;
+        return Ok(());
     };
     if idx == 0 {
         if append {
@@ -470,10 +470,11 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             ctx.state.arg0 = scalar;
         }
-        return;
+        return Ok(());
     }
     let mut params = ctx.state.scopes.positional_params().to_vec();
     if params.len() < idx {
+        check_dense_subscript(i64::try_from(idx).unwrap_or(i64::MAX))?;
         params.resize(idx, SmallBytes::empty());
     }
     let slot = &mut params[idx - 1];
@@ -486,6 +487,7 @@ fn assign_numeric_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         *slot = scalar;
     }
     ctx.state.scopes.set_positional_params(params);
+    Ok(())
 }
 
 fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(

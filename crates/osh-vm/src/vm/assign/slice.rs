@@ -1,7 +1,7 @@
 //! Zsh subscript and slice assignment (`=`, `+=`) for arrays and scalars.
 
 use osh_core::{ArrayBase, SmallBytes, Symbol};
-use osh_state::Value;
+use osh_state::{Value, check_dense_subscript};
 use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
@@ -81,6 +81,10 @@ pub(super) fn resolve_dense_subscript_plan<W: OsWorld, B: BuiltinDispatcher<W>>(
                 base,
             )?)
         };
+        check_dense_subscript(start)?;
+        if append {
+            end.map_or(Ok(()), check_dense_subscript)?;
+        }
         return Ok(DenseSubscriptPlan::Slice { start, end });
     }
     let mut idx = resolve_array_sub_idx(ctx, var_sym, fallback_elems, key_bytes, base)?;
@@ -97,7 +101,7 @@ pub(super) fn resolve_dense_subscript_plan<W: OsWorld, B: BuiltinDispatcher<W>>(
             )));
         }
     }
-    let _ = append;
+    check_dense_subscript(idx)?;
     Ok(DenseSubscriptPlan::Single { idx })
 }
 

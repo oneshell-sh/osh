@@ -78,6 +78,7 @@ fn zformat_format<W: OsWorld>(
         } else {
             let mut params = state.scopes.positional_params().to_vec();
             if params.len() < pos {
+                osh_state::check_dense_subscript(i64::try_from(pos).unwrap_or(i64::MAX))?;
                 params.resize(pos, SmallBytes::empty());
             }
             params[pos - 1] = SmallBytes::from(out);

@@ -105,7 +105,7 @@ pub(crate) fn run_printf<W: OsWorld>(
                 container.set_assoc(SmallBytes::from_slice(sub), SmallBytes::from(combined));
             } else {
                 let (idx, _) = eval_int_arg(sub, state);
-                container.set_indexed(idx, state.policy.array_base, SmallBytes::from(combined));
+                container.set_indexed(idx, state.policy.array_base, SmallBytes::from(combined))?;
             }
             state
                 .scopes

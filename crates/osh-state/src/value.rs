@@ -4,6 +4,24 @@ use bitflags::bitflags;
 use osh_core::{ArrayBase, SmallBytes};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::scope::StateError;
+
+/// Largest subscript that may grow a dense array (about 3 GiB of empty elements). Zsh exits with
+/// "out of memory" for subscripts it cannot allocate; osh reports an error and keeps running.
+pub const MAX_DENSE_SUBSCRIPT: i64 = 1 << 27;
+
+/// Rejects a subscript that would grow a dense array past [`MAX_DENSE_SUBSCRIPT`].
+///
+/// # Errors
+///
+/// Returns [`StateError::SubscriptTooLarge`] when `index` is over the limit.
+pub const fn check_dense_subscript(index: i64) -> Result<(), StateError> {
+    if index > MAX_DENSE_SUBSCRIPT {
+        return Err(StateError::SubscriptTooLarge { index });
+    }
+    Ok(())
+}
+
 /// Inline linear-scan cutoff before allocating a [`FxHashSet`] in [`Value::apply_unique`].
 const UNIQUE_LINEAR_CUTOFF: usize = 16;
 
@@ -199,26 +217,47 @@ impl Value {
         }
     }
 
+    /// Builds an indexed array, sparse when the dialect's arrays can have holes (Bash).
+    #[must_use]
+    pub fn indexed(elems: Vec<SmallBytes>, sparse: bool) -> Self {
+        if sparse {
+            Self::SparseArray(Box::new(elems.into_iter().enumerate().collect()))
+        } else {
+            Self::DenseArray(elems)
+        }
+    }
+
     /// Writes `val` at signed index `idx` according to `base`.
     ///
     /// Positive out-of-range indices on a [`Self::DenseArray`] grow the array with empty
     /// elements; on a [`Self::SparseArray`] they insert directly at the target key. Invalid
     /// subscripts (`0` under [`ArrayBase::OneBased`], or negative indices underflowing past
     /// index `0`) leave the value unchanged. Scalars promote to an indexed array before writing.
-    pub fn set_indexed(&mut self, idx: i64, base: ArrayBase, val: SmallBytes) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::SubscriptTooLarge`], leaving the value unchanged, when a dense array
+    /// would have to grow past [`MAX_DENSE_SUBSCRIPT`].
+    pub fn set_indexed(
+        &mut self,
+        idx: i64,
+        base: ArrayBase,
+        val: SmallBytes,
+    ) -> Result<(), StateError> {
         match self {
             Self::DenseArray(v) => {
                 let Some(pos) = resolve_dense_write_index(idx, v.len(), base) else {
-                    return;
+                    return Ok(());
                 };
                 if pos >= v.len() {
+                    check_dense_subscript(idx)?;
                     v.resize(pos + 1, SmallBytes::empty());
                 }
                 v[pos] = val;
             }
             Self::SparseArray(m) => {
                 let Some(key) = resolve_sparse_index(idx, m, base) else {
-                    return;
+                    return Ok(());
                 };
                 m.insert(key, val);
             }
@@ -238,6 +277,7 @@ impl Value {
                     let mut arr = vec![existing];
                     if let Some(pos) = resolve_dense_write_index(idx, arr.len(), base) {
                         if pos >= arr.len() {
+                            check_dense_subscript(idx)?;
                             arr.resize(pos + 1, SmallBytes::empty());
                         }
                         arr[pos] = val;
@@ -246,6 +286,7 @@ impl Value {
                 }
             }
         }
+        Ok(())
     }
 
     /// Removes the element at signed index `idx` from a sparse (or dense, promoted to sparse)
