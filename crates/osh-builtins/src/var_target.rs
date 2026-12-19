@@ -2,9 +2,9 @@
 
 use osh_core::{DialectId, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, Value, VarFlags};
+use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, element_text, store_text};
+use osh_vm::{EvalHost, VmError, element_text, name_element, store_text};
 
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
@@ -33,18 +33,20 @@ pub(crate) fn check_target<W: OsWorld>(
     false
 }
 
-/// Assigns a string to a target accepted by [`check_target`].
+/// Assigns a string to a target accepted by [`check_target`]. Returns `false` if the array has no
+/// such element, and reports it.
 pub(crate) fn assign_target<W: OsWorld>(
     target: &[u8],
     text: SmallBytes,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
-) -> Result<(), VmError> {
+) -> Result<bool, VmError> {
     let policy = state.policy.clone();
     let Some((name, subscript)) = split_subscript(target) else {
         let sym = state.intern(target);
-        return store_text(sym, text, state, world, host);
+        store_text(sym, text, state, world, host)?;
+        return Ok(true);
     };
     let sym = state.intern(name);
     let text = element_text(sym, text, state, world, host)?;
@@ -65,10 +67,29 @@ pub(crate) fn assign_target<W: OsWorld>(
         container.set_assoc(SmallBytes::from_slice(subscript), text);
     } else {
         let index = eval_arith_int_arg(subscript, state, world, host)?;
-        container.set_indexed(index, policy.array_base, text)?;
+        if let Err(err) = container.set_indexed(index, policy.array_base, text) {
+            return report_bad_element(err, name, subscript, state, world);
+        }
     }
     state
         .scopes
         .set_var(sym, container, AssignScope::Default, &policy)?;
-    Ok(())
+    Ok(true)
+}
+
+/// Reports a subscript that lies before the first element and returns `false`.
+pub(crate) fn report_bad_element<W: OsWorld>(
+    err: StateError,
+    name: &[u8],
+    subscript: &[u8],
+    state: &ShellState,
+    world: &mut W,
+) -> Result<bool, VmError> {
+    match name_element(err, name, subscript) {
+        VmError::Runtime(message) => {
+            write_shell_stderr(state, world, &message);
+            Ok(false)
+        }
+        err => Err(err),
+    }
 }

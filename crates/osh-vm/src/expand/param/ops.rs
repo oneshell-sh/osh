@@ -89,22 +89,6 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(ParamVal::Scalar(fallback))
 }
 
-/// Resolves a display name for a parameter target (`name` or positional index) for diagnostics.
-pub(in crate::expand) fn resolve_param_label(
-    state: &osh_state::ShellState,
-    target_sym: Option<Symbol>,
-    target: &osh_hir::ParamTarget,
-) -> Option<String> {
-    match (target_sym, target) {
-        (Some(sym), _) => state
-            .interner
-            .try_resolve(sym)
-            .map(|b| String::from_utf8_lossy(b).into_owned()),
-        (None, osh_hir::ParamTarget::Positional(n)) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
 /// Evaluates `${arr:|excl}`, `${arr:*inter}`, `${arr:^other}`, `${arr:^^other}`.
 pub(super) fn combine_arrays<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,

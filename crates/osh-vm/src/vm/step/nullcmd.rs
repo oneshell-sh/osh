@@ -275,7 +275,7 @@ pub(super) fn try_exec_readonly_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
             Some(Stmt::Pipeline {
                 stages,
                 negated: false,
-                timed: false,
+                timed: None,
                 ..
             }) if stages.len() == 1 => stmt_id = stages[0],
             _ => return Ok(None),

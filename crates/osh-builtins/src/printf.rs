@@ -87,8 +87,9 @@ pub(crate) fn run_printf<W: OsWorld>(
             });
         }
         if split_subscript(var_name).is_some() {
-            assign_target(var_name, SmallBytes::from(combined), state, world, host)?;
-            return Ok(status);
+            let text = SmallBytes::from(combined);
+            let stored = assign_target(var_name, text, state, world, host)?;
+            return Ok(if stored { status } else { ExitStatus::FAILURE });
         }
         let sym = state.intern(var_name);
         let existing_is_array = state

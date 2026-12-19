@@ -1,6 +1,6 @@
 //! `typeset name[subscript]=value`.
 
-use osh_core::{ArrayBase, SmallBytes};
+use osh_core::{ArrayBase, DialectId, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -8,6 +8,7 @@ use osh_vm::{EvalHost, StoreAttr, VmError};
 
 use super::apply::{TypesetOpts, find_slot_location, report_var_state_err};
 use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
+use crate::var_target::report_bad_element;
 
 #[expect(
     clippy::too_many_arguments,
@@ -18,6 +19,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
     base: &[u8],
     key: &[u8],
     val: &[u8],
+    append: bool,
     opts: &TypesetOpts,
     make_local: bool,
     state: &mut ShellState,
@@ -61,12 +63,14 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             Value::AssocArray(Box::new(map))
         } else {
             let n = eval_arith_int_arg(key, state, world, host)?;
-            let mut arr = if state.policy.dialect == osh_core::DialectId::Bash {
+            let mut arr = if state.policy.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
             };
-            arr.set_indexed(n, base_idx, val)?;
+            if let Err(err) = arr.set_indexed(n, base_idx, val) {
+                return report_bad_element(err, base, key, state, world);
+            }
             arr
         };
         let policy = state.policy.clone();
@@ -87,6 +91,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
                 Some(Value::AssocArray(_)) => 0u8,
                 Some(Value::DenseArray(_) | Value::SparseArray(_)) => 1u8,
                 Some(Value::Scalar(_)) => 2u8,
+                Some(_) if state.policy.dialect == DialectId::Bash => 2u8,
                 None if opts.assoc || slot.flags.contains(VarFlags::ASSOC) => 0u8,
                 None => 1u8,
                 _ => 3u8,
@@ -111,11 +116,26 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         None
     };
 
+    let old = match &state.scopes.frames[fi].slots[si] {
+        ScopeCell::Slot(slot) if append => slot.value.as_ref().and_then(|value| match parsed_idx {
+            None => value.get_assoc(key),
+            Some(0) if !value.is_array() => Some(value.to_scalar_bytes(b' ')),
+            Some(_) if !value.is_array() => None,
+            Some(idx) => value.get_indexed(idx, base_idx),
+        }),
+        _ => None,
+    };
+    let val = match old {
+        Some(old) => attr.join(old, &val, |raw| host.eval_arith(state, world, raw))?,
+        None => val,
+    };
+    let is_bash = state.policy.dialect == DialectId::Bash;
+    let mut stored = Ok(());
     if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
         let cur = slot.value.get_or_insert_with(|| {
             if kind == 0 {
                 Value::AssocArray(Box::default())
-            } else if state.policy.dialect == osh_core::DialectId::Bash {
+            } else if state.policy.dialect == DialectId::Bash {
                 Value::SparseArray(Box::default())
             } else {
                 Value::DenseArray(Vec::new())
@@ -125,9 +145,9 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             Value::AssocArray(m) => {
                 m.insert(SmallBytes::from_slice(key), val);
             }
-            Value::DenseArray(_) | Value::SparseArray(_) => {
+            _ if is_bash || cur.is_array() => {
                 if let Some(n) = parsed_idx {
-                    cur.set_indexed(n, base_idx, val)?;
+                    stored = cur.set_indexed(n, base_idx, val);
                 }
             }
             Value::Scalar(s) => {
@@ -153,5 +173,8 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
             _ => {}
         }
     }
-    Ok(true)
+    match stored {
+        Ok(()) => Ok(true),
+        Err(err) => report_bad_element(err, base, key, state, world),
+    }
 }

@@ -32,6 +32,8 @@ pub enum StateError {
     InvalidTiedPair { scalar: Symbol, array: Symbol },
     /// Writing this subscript would grow a dense array past [`crate::value::MAX_DENSE_SUBSCRIPT`].
     SubscriptTooLarge { index: i64 },
+    /// A negative subscript reaches before the first element of a sparse array.
+    BadSubscript,
     /// Unknown Zsh option name passed to `setopt` / `unsetopt`.
     UnknownOption { name: String },
 }
@@ -54,6 +56,7 @@ impl fmt::Display for StateError {
                 array.as_u32()
             ),
             Self::SubscriptTooLarge { index } => write!(f, "array subscript too large: {index}"),
+            Self::BadSubscript => f.write_str("bad array subscript"),
             Self::UnknownOption { name } => write!(f, "unknown shell option: {name}"),
         }
     }
@@ -75,7 +78,7 @@ impl StateError {
             Self::InvalidTiedPair { scalar, array } => {
                 format!("cannot tie variable {} to {}", sym(*scalar), sym(*array))
             }
-            Self::SubscriptTooLarge { .. } => self.to_string(),
+            Self::SubscriptTooLarge { .. } | Self::BadSubscript => self.to_string(),
             Self::UnknownOption { name } => format!("unknown shell option: {name}"),
         }
     }

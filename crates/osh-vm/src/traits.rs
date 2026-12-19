@@ -50,6 +50,56 @@ pub trait EvalHost<W: OsWorld> {
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError>;
 
+    /// Calls the function `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] on state, OS, or runtime failure.
+    fn call_function(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        name: &[u8],
+        args: &[SmallBytes],
+    ) -> Result<ExitStatus, VmError> {
+        let words = std::iter::once(name).chain(args.iter().map(SmallBytes::as_bytes));
+        let unit = HirUnit::command(state.policy.dialect, words);
+        // The call is the shell's, not a command of the script.
+        state.suppress_next_xtrace = true;
+        let result = self.exec_hir_unit(state, world, &unit);
+        state.suppress_next_xtrace = false;
+        result
+    }
+
+    /// Does the expansions in `text`, which reads like a here-document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if an expansion is malformed or fails.
+    fn expand_text(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        text: SmallBytes,
+    ) -> Result<SmallBytes, VmError> {
+        Ok(text)
+    }
+
+    /// The elements of the parameter `name`, or its keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError`] if the parameter cannot be read.
+    fn param_elements(
+        &mut self,
+        _state: &mut ShellState,
+        _world: &mut W,
+        _name: &[u8],
+        _keys: bool,
+    ) -> Result<Vec<SmallBytes>, VmError> {
+        Ok(Vec::new())
+    }
+
     /// Evaluates file-backed autoload bytes under `dialect`, enabling metadata-keyed bytecode caching.
     ///
     /// Default implementation delegates to [`Self::eval_bytes`] for test hosts without disk caches.

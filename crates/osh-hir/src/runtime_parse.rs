@@ -31,10 +31,14 @@ pub type ParseVarRef = fn(&mut Interner, &SyntaxOptions, &[u8]) -> Result<Option
 pub type ParseText =
     fn(&mut Interner, &SyntaxOptions, &[u8], quoted: bool) -> Result<(HirUnit, WordId), String>;
 
+/// Checks that the text is a list of complete commands.
+pub type CheckCommands = fn(&mut Interner, &SyntaxOptions, &[u8]) -> Result<(), String>;
+
 /// The parts of a frontend that the VM needs while running.
 #[derive(Copy, Clone, Debug)]
 pub struct RuntimeParser {
     pub arith: ParseArith,
     pub var_ref: ParseVarRef,
     pub text: ParseText,
+    pub commands: CheckCommands,
 }

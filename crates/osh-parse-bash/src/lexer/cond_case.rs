@@ -56,7 +56,7 @@ impl Lexer<'_, '_, '_> {
                 }
                 b'`' => self.scan_backtick(&mut out, mark)?,
                 b'$' => self.scan_dollar(&mut out, &mut quoted, mark, false)?,
-                b'[' if !out.is_empty() && !quoted && is_valid_ident(&out) => {
+                b'[' if !quoted && self.starts_subscript(&out) => {
                     out.push(self.bump_byte().expect("["));
                     self.scan_balanced_brackets(&mut out, mark)?;
                 }
@@ -69,6 +69,15 @@ impl Lexer<'_, '_, '_> {
             }
         }
         Ok((SmallBytes::from(out), quoted))
+    }
+
+    /// Returns `true` if `[` after `word` starts a subscript, which may contain blanks.
+    fn starts_subscript(&self, word: &[u8]) -> bool {
+        if self.in_array_items {
+            self.is_bash() && word.is_empty()
+        } else {
+            is_valid_ident(word)
+        }
     }
 
     /// Scans one token inside `[[ ... ]]`.

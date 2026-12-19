@@ -156,7 +156,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
             if !check_target("read", target, state, world) {
                 return Ok(ExitStatus::FAILURE);
             }
-            assign_target(target, SmallBytes::from_slice(answer), state, world, host)?;
+            if !assign_target(target, SmallBytes::from_slice(answer), state, world, host)? {
+                return Ok(ExitStatus::FAILURE);
+            }
         }
         return Ok(if hit_eof {
             ExitStatus(2)
@@ -253,8 +255,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
             out.push(b'\n');
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
-        if !no_assign {
-            assign_target(name, trimmed, state, world, host)?;
+        if !no_assign && !assign_target(name, trimmed, state, world, host)? {
+            return Ok(ExitStatus::FAILURE);
         }
     } else {
         let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8, bash);
@@ -272,7 +274,9 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
-                assign_target(name, val, state, world, host)?;
+                if !assign_target(name, val, state, world, host)? {
+                    return Ok(ExitStatus::FAILURE);
+                }
             }
         }
     }

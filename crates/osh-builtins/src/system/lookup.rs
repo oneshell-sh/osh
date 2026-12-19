@@ -215,15 +215,7 @@ pub(crate) fn builtin_exec<W: OsWorld>(
             .lookup(cmd)
             .is_some_and(|sym| state.functions.contains(sym))
     {
-        let mut script = Vec::new();
-        for (pos, arg) in rest.iter().enumerate() {
-            if pos > 0 {
-                script.push(b' ');
-            }
-            script.extend_from_slice(&quote_zsh_minimal(arg.as_bytes()));
-        }
-        let dialect = state.policy.dialect;
-        let status = host.eval_bytes(state, world, dialect, &script)?;
+        let status = host.call_function(state, world, cmd, &rest[1..])?;
         state.last_status = status;
         return Err(VmError::Exit(status));
     }

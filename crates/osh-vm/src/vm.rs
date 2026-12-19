@@ -10,18 +10,22 @@ mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;
 mod coproc;
 pub(crate) mod exec;
+mod external;
 pub mod fd_ops;
+mod host_calls;
 pub(crate) mod mod_autoload;
 pub(crate) mod pipeline;
 pub(crate) mod pipeline_fast;
+mod select_menu;
 mod step;
 pub(crate) mod sticky;
 pub(crate) mod tempfile;
+mod time_report;
 mod traps;
 pub use pipeline::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
 };
-pub use traps::reap_completed_bg_jobs;
+pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_trap_text, signal_arg};
 pub(crate) fn vm_has_debug_trap(state: &ShellState) -> bool {
     traps::has_debug_trap(state)
 }
@@ -274,6 +278,7 @@ pub struct ShellVm {
     pub(crate) last_line_scan: Option<(std::sync::Weak<HirUnit>, usize, u32)>,
     pub(crate) cmd_subst_ran: bool,
     pub(crate) autoload_sticky: FxHashMap<Symbol, osh_state::StickyEmulation>,
+    pub(crate) xtrace: xtrace::Recorder,
     pub(crate) runtime_parser: Option<fn(DialectId) -> RuntimeParser>,
     pub(crate) arith_str_depth: u8,
     pub(crate) rng_state: u64,
@@ -326,6 +331,7 @@ impl ShellVm {
             last_line_scan: None,
             cmd_subst_ran: false,
             autoload_sticky: FxHashMap::default(),
+            xtrace: xtrace::Recorder::default(),
             runtime_parser: None,
             arith_str_depth: 0,
             rng_state: 0x9e37_79b9_7f4a_7c15,
@@ -495,23 +501,6 @@ impl ShellVm {
         unit: &HirUnit,
     ) -> Result<ExitStatus, VmError> {
         self.exec_hir_arc(state, world, builtins, host, Arc::new(unit.clone()))
-    }
-
-    /// Returns whether `text`, a name with an optional subscript, refers to a parameter with a value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VmError`] if the reference is malformed or its subscript cannot be evaluated.
-    pub fn is_set<W: OsWorld, B: BuiltinDispatcher<W>>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        builtins: &mut B,
-        host: &mut dyn EvalHost<W>,
-        text: &[u8],
-    ) -> Result<bool, VmError> {
-        let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-        crate::expand::var_ref::is_set(&mut ctx, text)
     }
 
     /// Compiles and executes an `Arc<HirUnit>` using the explicit heap-stack VM loop.

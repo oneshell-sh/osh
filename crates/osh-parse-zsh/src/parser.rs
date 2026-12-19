@@ -4,7 +4,7 @@ use osh_core::{Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, HereDocQueue, SourceCursor, SyntaxView};
 use osh_hir::{
     AssignScope, Assignment, BlockScopeKind, FuncDefAttrs, HirUnit, ListOp, SimpleCmd, Stmt,
-    StmtId, WordId,
+    StmtId, TimeFormat, WordId,
 };
 use smallvec::SmallVec;
 
@@ -358,15 +358,15 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
     }
 
     fn parse_pipeline(&mut self) -> Result<StmtId, Diagnostic> {
-        let mut timed = false;
+        let mut timed = None;
         let mut negated = false;
         let start_span = self.peek(true)?.span;
 
         let mut saw_bang = false;
         loop {
-            if !timed && self.peek(true)?.is_keyword(b"time") {
+            if timed.is_none() && self.peek(true)?.is_keyword(b"time") {
                 let _t = self.next_tok(true)?;
-                timed = true;
+                timed = Some(TimeFormat::Configured);
             } else if self.peek(true)?.is_keyword(b"!") {
                 let _b = self.next_tok(true)?;
                 negated = !negated;
@@ -391,7 +391,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
         first: StmtId,
         start_span: Span,
         negated: bool,
-        timed: bool,
+        timed: Option<TimeFormat>,
     ) -> Result<StmtId, Diagnostic> {
         let mut stages: SmallVec<[StmtId; 4]> = SmallVec::new();
         let mut pipe_stderr: SmallVec<[bool; 4]> = SmallVec::new();
@@ -409,7 +409,7 @@ impl<'src, 'view, 'b, 'c> ZshParser<'src, 'view, 'b, 'c> {
             stages.push(self.parse_command()?);
         }
 
-        if stages.len() == 1 && !negated && !timed {
+        if stages.len() == 1 && !negated && timed.is_none() {
             return Ok(first);
         }
         Ok(self.unit.alloc_stmt(

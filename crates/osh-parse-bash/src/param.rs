@@ -26,7 +26,22 @@ pub(crate) fn bad_subst_param(msg: SmallBytes, interner: &mut osh_core::Interner
 }
 
 /// Parses the body inside `${...}` (excluding outer `${` and `}`) using Bash/POSIX rules.
+///
+/// An expansion that the rules do not allow fails when it is evaluated, with its source text.
 pub(crate) fn parse_braced_param(
+    body: &[u8],
+    in_double: bool,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_>,
+) -> Result<ParamExpand, Diagnostic> {
+    let mut param = parse_param_body(body, in_double, span, ctx)?;
+    if let ParamOp::BadSubst(message) = &mut param.op {
+        *message = SmallBytes::from([b"${", body, b"}: bad substitution"].concat());
+    }
+    Ok(param)
+}
+
+fn parse_param_body(
     body: &[u8],
     in_double: bool,
     span: Span,
@@ -90,6 +105,12 @@ pub(crate) fn parse_braced_param(
                 ctx.interner,
             ));
         };
+        if end == pos + 1 {
+            return Ok(bad_subst_param(
+                SmallBytes::from_slice(b"bad substitution"),
+                ctx.interner,
+            ));
+        }
         subscript = Some(parse_subscript(&body[pos + 1..end], span, ctx)?);
         pos = end + 1;
     }
@@ -232,6 +253,7 @@ pub(crate) fn parse_subscript(
     }
     let key_word = parse_word_no_glob(raw, span, ctx)?;
     let key = ctx.unit.alloc_word(key_word, span);
+    ctx.unit.record_subscript_text(key, raw);
     if let Ok(arith) = parse_arith_expr(raw, span, ctx) {
         Ok(Subscript::IndexOrKey { arith, key })
     } else {

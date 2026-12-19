@@ -137,12 +137,16 @@ impl BashParser<'_, '_, '_, '_> {
                 "C-style 'for (( init; cond; step ))' requires three clauses",
             ));
         }
-        let parse_clause = |bytes: &[u8], parser: &mut Self| -> Result<Option<_>, Diagnostic> {
+        let parens = span.len().saturating_sub(raw.len() as u32) / 2;
+        let mut rest = span.trim(parens, parens);
+        let mut parse_clause = |bytes: &[u8], parser: &mut Self| -> Result<Option<_>, Diagnostic> {
+            let clause_span = rest.trim(0, rest.len().saturating_sub(bytes.len() as u32));
+            rest = rest.trim(bytes.len() as u32 + 1, 0);
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 return Ok(None);
             }
             let mut wctx = parser.word_ctx();
-            Ok(Some(parse_arith_deferred(bytes, span, &mut wctx)?))
+            Ok(Some(parse_arith_deferred(bytes, clause_span, &mut wctx)?))
         };
         let init = parse_clause(parts[0], self)?;
         let cond = parse_clause(parts[1], self)?;
@@ -494,7 +498,7 @@ impl BashParser<'_, '_, '_, '_> {
         };
         let expr = {
             let mut wctx = self.word_ctx();
-            parse_arith_deferred(raw.as_bytes(), tok.span, &mut wctx)?
+            parse_arith_deferred(raw.as_bytes(), tok.span.trim(2, 2), &mut wctx)?
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self

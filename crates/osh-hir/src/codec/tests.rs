@@ -379,7 +379,7 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
             stages: smallvec![s_simple, empty_stmt],
             pipe_stderr: smallvec![true],
             negated: true,
-            timed: true,
+            timed: Some(crate::TimeFormat::Configured),
         },
         sp(4, 24),
     );

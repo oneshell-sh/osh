@@ -322,7 +322,7 @@ impl<'a> Analyzer<'a> {
             Stmt::Pipeline {
                 stages,
                 negated,
-                timed: false,
+                timed: None,
                 ..
             } if stages.len() == 1 => {
                 let inner = self.analyze_stmt(stages[0])?;

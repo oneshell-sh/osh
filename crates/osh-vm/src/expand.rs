@@ -16,7 +16,7 @@ mod prompt_date;
 pub(crate) mod subscript;
 mod var_format;
 pub(crate) mod var_ref;
-mod zsh_flags;
+pub(crate) mod zsh_flags;
 
 pub use prompt::{expand_prompt, expand_prompt_with_host};
 

@@ -409,12 +409,11 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (Value::SparseArray(a), other) => {
             let mut out = (**a).clone();
-            let s = other.to_scalar_bytes(b' ');
-            if let Some(existing) = out.get_mut(&0) {
-                *existing = attr.append(existing, &s);
-            } else {
-                out.insert(0, s);
+            let mut first = other.to_scalar_bytes(b' ');
+            if let Some(old) = out.remove(&0) {
+                first = attr.join(old, &first, |raw| coerce_scalar_to_arith(ctx, raw, 0))?;
             }
+            out.insert(0, first);
             Ok((Value::SparseArray(Box::new(out)), false))
         }
         (Value::AssocArray(a), Value::AssocArray(b)) => {
@@ -424,7 +423,11 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         (Value::AssocArray(a), other) if ctx.state.policy.dialect != DialectId::Zsh => {
             let mut out = (**a).clone();
-            append_to_key_zero(&mut out, &other.to_scalar_bytes(b' '), attr);
+            let mut first = other.to_scalar_bytes(b' ');
+            if let Some(old) = out.remove(b"0".as_slice()) {
+                first = attr.join(old, &first, |raw| coerce_scalar_to_arith(ctx, raw, 0))?;
+            }
+            out.insert(SmallBytes::from("0"), first);
             Ok((Value::AssocArray(Box::new(out)), false))
         }
         (Value::AssocArray(_), other) => Ok((Value::Scalar(other.to_scalar_bytes(b' ')), false)),

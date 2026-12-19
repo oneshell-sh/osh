@@ -1,25 +1,29 @@
 //! Full Zsh/POSIX arithmetic expression evaluator (`(( ... ))`, `$(( ... ))`, subscripts).
 
+mod element;
 pub(crate) mod mathfunc;
 mod ops;
 pub(crate) mod parse;
-mod str_eval;
+pub(crate) mod str_eval;
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, HirUnit, WordId};
 use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 
+use crate::arith::element::{
+    SubscriptLoc, eval_subscript_loc, read_subscript_arith, read_subscript_at_loc,
+    write_arith_target_at_loc,
+};
 pub use crate::arith::mathfunc::eval_math_func;
 use crate::arith::mathfunc::{
     eval_math_func_with_raw, format_wrong_arity, format_zsh_arith_float, format_zsh_arith_int,
 };
 use crate::arith::ops::apply_binary_op;
-use crate::arith::parse::{
-    SubscriptLoc, eval_char_literal, eval_subscript_loc, read_char_code_var, read_subscript_arith,
-    read_subscript_at_loc, read_var_arith, write_arith_target, write_arith_target_at_loc,
-};
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
+use crate::arith::parse::{
+    eval_char_literal, read_char_code_var, read_var_arith, write_arith_target,
+};
 pub(crate) use crate::arith::str_eval::{eval_rand48, signed_int_constant, stored_int};
 use crate::error::VmError;
 use crate::expand::expand_word_scalar;
@@ -443,30 +447,26 @@ fn eval_user_math_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 .into_owned()),
         )));
     }
-    let mut cmd = Vec::with_capacity(spec.shell_func.len() + 32);
-    cmd.extend_from_slice(spec.shell_func.as_bytes());
-    for arg in &str_args {
-        cmd.push(b' ');
-        cmd.push(b'\'');
-        for &b in arg.as_bytes() {
-            if b == b'\'' {
-                cmd.extend_from_slice(b"'\\''");
-            } else {
-                cmd.push(b);
-            }
-        }
-        cmd.push(b'\'');
+    let is_function = |state: &ShellState| {
+        state
+            .interner
+            .lookup(spec.shell_func.as_bytes())
+            .is_some_and(|sym| state.functions.contains(sym) || state.autoloads.contains(sym))
+    };
+    if !is_function(ctx.state) {
+        return Err(VmError::Arith(format!(
+            "no such function: {}",
+            String::from_utf8_lossy(spec.shell_func.as_bytes())
+        )));
     }
     let prev_arith = ctx.state.last_arith_val;
-    let prev_arg0 = std::mem::replace(&mut ctx.state.arg0, SmallBytes::from_slice(fn_name));
-    let prev_farg0 = ctx.state.hot_opt(osh_state::HotOptions::FUNCTION_ARGZERO);
-    let _ = ctx.state.set_zsh_option("functionargzero", false);
+    ctx.state.next_arg0 = Some(SmallBytes::from_slice(fn_name));
     ctx.state.last_arith_val = (0, false, 0.0);
-    let dialect = ctx.state.policy.dialect;
-    let res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &cmd);
+    let res = ctx
+        .host
+        .call_function(ctx.state, ctx.world, spec.shell_func.as_bytes(), &str_args);
     let result_tuple = ctx.state.last_arith_val;
-    ctx.state.arg0 = prev_arg0;
-    let _ = ctx.state.set_zsh_option("functionargzero", prev_farg0);
+    ctx.state.next_arg0 = None;
     ctx.state.last_arith_val = prev_arith;
     res?;
     Ok(if result_tuple.1 {
@@ -555,7 +555,7 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let value = eval_arith(ctx, unit, value_id)?;
         let loc = eval_subscript_loc(ctx, unit, target, index)?;
-        return write_arith_target_at_loc(ctx, target, loc, value);
+        return write_arith_target_at_loc(ctx, unit, target, index, loc, value);
     }
     let loc = index
         .map(|index| eval_subscript_loc(ctx, unit, target, index))
@@ -594,8 +594,8 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             apply_binary_op(bin, cur, rhs).map_err(|fault| fault.at(unit, id))?
         }
     };
-    match loc {
-        Some(l) => write_arith_target_at_loc(ctx, target, l, result),
+    match loc.zip(index) {
+        Some((loc, index)) => write_arith_target_at_loc(ctx, unit, target, index, loc, result),
         None => write_arith_target(ctx, unit, target, None, result),
     }
 }
@@ -628,8 +628,8 @@ fn eval_inc_dec<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         ArithVal::Int(cur.to_int().wrapping_add(delta))
     };
-    let stored = match loc {
-        Some(l) => write_arith_target_at_loc(ctx, var, l, next)?,
+    let stored = match loc.zip(index) {
+        Some((loc, index)) => write_arith_target_at_loc(ctx, unit, var, index, loc, next)?,
         None => write_arith_target(ctx, unit, var, None, next)?,
     };
     Ok(if is_pre { stored } else { cur })

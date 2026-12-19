@@ -125,7 +125,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
             stages: smallvec![stage1, stage2],
             pipe_stderr: smallvec![false, false],
             negated: false,
-            timed: false,
+            timed: None,
         },
         span(),
     );
@@ -287,7 +287,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
             stages: smallvec![s_cat, s_read],
             pipe_stderr: smallvec![false, false],
             negated: false,
-            timed: false,
+            timed: None,
         },
         span(),
     );
@@ -399,7 +399,7 @@ fn mk_pipe(unit: &mut HirUnit, stages: &[StmtId], pipe_stderr: &[bool], negated:
             stages: stages.iter().copied().collect(),
             pipe_stderr: pipe_stderr.iter().copied().collect(),
             negated,
-            timed: false,
+            timed: None,
         },
         span(),
     )

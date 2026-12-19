@@ -57,7 +57,7 @@ impl<W: OsWorld> ShellSession<W> {
         pairs: &[(SmallBytes, SmallBytes)],
     ) -> Self {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
-        state.init_zsh_defaults();
+        state.init_defaults();
         state.shell_pid = Some(world.pid());
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
@@ -321,13 +321,15 @@ impl<W: OsWorld> ShellSession<W> {
                 return explicit;
             }
         }
-        let dialect = self.state.policy.dialect;
         if let Some(sym) = self.state.interner.lookup(b"TRAPEXIT")
             && (self.state.functions.contains(sym) || self.state.autoloads.contains(sym))
         {
-            let res = self
-                .host
-                .eval_bytes(&mut self.state, &mut self.world, dialect, b"TRAPEXIT");
+            let res = self.host.call_function(
+                &mut self.state,
+                &mut self.world,
+                b"TRAPEXIT",
+                &[osh_vm::signal_arg(osh_vm::SIG_EXIT)],
+            );
             if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
                 res
             {
@@ -340,7 +342,7 @@ impl<W: OsWorld> ShellSession<W> {
         {
             let _ = self
                 .host
-                .eval_bytes(&mut self.state, &mut self.world, dialect, b"zshexit");
+                .call_function(&mut self.state, &mut self.world, b"zshexit", &[]);
         }
         let mut hooks = self.state.hooks.zshexit.clone();
         if let Some(arr_sym) = self.state.interner.lookup(b"zshexit_functions")
@@ -357,12 +359,9 @@ impl<W: OsWorld> ShellSession<W> {
             if let Some(sym) = self.state.interner.lookup(hook.as_bytes())
                 && self.state.functions.contains(sym)
             {
-                let _ = self.host.eval_bytes(
-                    &mut self.state,
-                    &mut self.world,
-                    dialect,
-                    hook.as_bytes(),
-                );
+                let _ =
+                    self.host
+                        .call_function(&mut self.state, &mut self.world, hook.as_bytes(), &[]);
             }
         }
         self.state.last_status = exit_status;

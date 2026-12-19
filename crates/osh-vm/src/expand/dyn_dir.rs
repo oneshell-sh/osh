@@ -32,11 +32,10 @@ pub(crate) fn expand_dynamic_named_dir<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .scopes
             .unset_var(reply_sym, ctx.state.policy.scope_mode);
-        let cmd = build_dyn_dir_call(b"n", name);
-        let dialect = ctx.state.policy.dialect;
-        ctx.state.suppress_next_xtrace = true;
-        let res = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &cmd);
-        ctx.state.suppress_next_xtrace = false;
+        let args = [SmallBytes::from("n"), SmallBytes::from_slice(name)];
+        let res = ctx
+            .host
+            .call_function(ctx.state, ctx.world, b"zsh_directory_name", &args);
         ctx.state.current_lineno = saved_lineno;
         let resolved = if res.as_ref().is_ok_and(|st| st.is_success()) {
             ctx.state
@@ -90,11 +89,8 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     let saved_lineno = state.current_lineno;
     let reply_sym = state.intern_str("reply");
     let _ = state.scopes.unset_var(reply_sym, state.policy.scope_mode);
-    let cmd = build_dyn_dir_call(b"d", pwd);
-    let dialect = state.policy.dialect;
-    state.suppress_next_xtrace = true;
-    let res = host.eval_bytes(state, world, dialect, &cmd);
-    state.suppress_next_xtrace = false;
+    let args = [SmallBytes::from("d"), SmallBytes::from_slice(pwd)];
+    let res = host.call_function(state, world, b"zsh_directory_name", &args);
     state.current_lineno = saved_lineno;
     let elems = if res.as_ref().is_ok_and(|st| st.is_success()) {
         state
@@ -121,22 +117,6 @@ pub(crate) fn contract_dynamic_named_dir<W: OsWorld>(
     out.push(b']');
     out.extend_from_slice(&pwd[len..]);
     Some(SmallBytes::from(out))
-}
-
-fn build_dyn_dir_call(mode: &[u8], arg: &[u8]) -> Vec<u8> {
-    let mut cmd = Vec::with_capacity(28 + arg.len());
-    cmd.extend_from_slice(b"zsh_directory_name ");
-    cmd.extend_from_slice(mode);
-    cmd.extend_from_slice(b" '");
-    for &b in arg {
-        if b == b'\'' {
-            cmd.extend_from_slice(b"'\\''");
-        } else {
-            cmd.push(b);
-        }
-    }
-    cmd.push(b'\'');
-    cmd
 }
 
 /// Inspects a word starting with `~[name]...` (parsed as `Tilde(Home)` or unquoted `Literal("~")`,

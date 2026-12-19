@@ -6,19 +6,6 @@ use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, SyntaxOptions}
 use osh_state::{EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
 use rustc_hash::FxHashMap;
 
-/// Appends a single-quoted shell word to `out` (escaping embedded `'`).
-pub(crate) fn append_shell_quoted(out: &mut Vec<u8>, raw: &[u8]) {
-    out.push(b'\'');
-    for &b in raw {
-        if b == b'\'' {
-            out.extend_from_slice(b"'\\''");
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(b'\'');
-}
-
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
 pub(crate) fn current_caller_label(state: &ShellState) -> SmallBytes {
     if let Some(last_ctx) = state.eval_context.last().map(SmallBytes::as_bytes) {

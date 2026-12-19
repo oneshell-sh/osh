@@ -40,6 +40,7 @@ mod param_flags;
 pub mod print;
 mod runtime_parse;
 pub mod simple;
+mod source_text;
 pub mod stmt;
 pub mod test_expr;
 pub mod verify;
@@ -63,7 +64,7 @@ pub use simple::{CommandHead, SimpleForm, is_glob_meta_byte, is_zsh_decl_builtin
 pub use stmt::{
     ArithText, ArrayInitItem, AssignRhs, AssignScope, AssignTarget, Assignment, BlockScopeKind,
     CaseArm, CaseTerminator, DeclCmd, DeclOperand, FlowControl, FuncDefAttrs, HereDocBody, HirUnit,
-    ListOp, LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt,
+    ListOp, LoopStmt, OpenMode, Redir, RedirFd, RedirKind, SimpleCmd, Stmt, TimeFormat,
 };
 pub use test_expr::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
 pub use verify::{HirVerifyError, verify_hir};
@@ -345,7 +346,7 @@ mod tests {
                 stages: smallvec![s0],
                 pipe_stderr: smallvec![false, true],
                 negated: false,
-                timed: false,
+                timed: None,
             },
             span,
         );

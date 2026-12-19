@@ -16,7 +16,7 @@ pub use locale::{CollateLocale, LocalCivilTime, local_civil_time};
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
 pub use types::{
-    DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
+    CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,
 };
 #[cfg(unix)]

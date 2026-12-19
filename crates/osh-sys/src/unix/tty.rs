@@ -1,10 +1,11 @@
 //! Unix TTY, terminal mode, job-control, hostname, and wall-clock syscall helpers.
 
 use std::mem::MaybeUninit;
+use std::time::Duration;
 
 use osh_core::{Fd, Pgid, Pid, SmallBytes};
 
-use crate::types::{SavedTermios, SavedTermiosInner, SysError};
+use crate::types::{CpuTimes, SavedTermios, SavedTermiosInner, SysError};
 
 const TTYNAME_INIT_CAP: usize = 256;
 const TTYNAME_MAX_CAP: usize = 4096;
@@ -50,6 +51,24 @@ pub(super) fn hostname() -> SmallBytes {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     SmallBytes::from_slice(&buf[..end])
+}
+
+pub(super) fn cpu_times(who: libc::c_int) -> CpuTimes {
+    let mut usage = MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` is a valid writable `libc::rusage`.
+    if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
+        return CpuTimes::default();
+    }
+    // SAFETY: `getrusage` returned 0, initializing `usage`.
+    let usage = unsafe { usage.assume_init() };
+    let duration = |time: libc::timeval| {
+        let seconds = Duration::from_secs(u64::try_from(time.tv_sec).unwrap_or(0));
+        seconds + Duration::from_micros(u64::try_from(time.tv_usec).unwrap_or(0))
+    };
+    CpuTimes {
+        user: duration(usage.ru_utime),
+        system: duration(usage.ru_stime),
+    }
 }
 
 pub(super) fn realtime_now() -> (i64, u32) {

@@ -379,6 +379,8 @@ impl Lexer<'_, '_, '_> {
                 }
                 b'\'' => self.scan_single_quoted(out, mark)?,
                 b'"' => self.scan_double_quoted(out, mark)?,
+                b'`' => self.scan_backtick(out, mark)?,
+                b'$' => self.scan_dollar(out, &mut false, mark, false)?,
                 b'[' => {
                     depth += 1;
                     out.push(self.bump_byte().expect("["));

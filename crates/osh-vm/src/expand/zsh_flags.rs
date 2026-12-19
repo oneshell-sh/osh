@@ -1,6 +1,6 @@
 //! Zsh parameter expansion flags `${(...)var}` and value transformation helpers.
 
-mod eval_flag;
+pub(crate) mod eval_flag;
 mod sort_case;
 mod zsh_split;
 

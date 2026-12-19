@@ -9,7 +9,11 @@ use crate::error::{ControlFlow, VmError};
 use crate::traits::EvalHost;
 
 /// Runs the text of a trap. Bash counts its lines from the command that set the trap off.
-fn run_trap_text<W: OsWorld>(
+///
+/// # Errors
+///
+/// Returns what ends the text early, such as `exit` or a fatal error.
+pub fn run_trap_text<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -22,7 +26,14 @@ fn run_trap_text<W: OsWorld>(
         state.current_lineno.saturating_sub(1)
     };
     let prev_line_base = std::mem::replace(&mut state.text_line_base, line_base);
+    let is_nested = dialect != DialectId::Zsh;
+    if is_nested {
+        state.eval_context.push(SmallBytes::from("trap"));
+    }
     let result = host.eval_bytes(state, world, dialect, source.as_bytes());
+    if is_nested {
+        state.eval_context.pop();
+    }
     state.text_line_base = prev_line_base;
     result
 }
@@ -119,8 +130,7 @@ pub(super) fn try_run_zerr_trap<W: OsWorld>(
             }
         }
     } else if has_fn {
-        let dialect = state.policy.dialect;
-        match host.eval_bytes(state, world, dialect, b"TRAPZERR") {
+        match host.call_function(state, world, b"TRAPZERR", &[signal_arg(SIG_ZERR)]) {
             Ok(fn_st) => {
                 if !fn_st.is_success() {
                     Ok(Some(ControlFlow::Return(fn_st)))
@@ -211,11 +221,10 @@ pub(super) fn run_func_exit_trap<W: OsWorld>(
             }
         }
         FuncExitTrap::Fn(entry) => {
-            let sym = state.intern_str("__osh_func_exit_trap__");
+            let sym = state.intern_str("TRAPEXIT");
             let prev = state.functions.get(sym).cloned();
             state.functions_mut().insert_entry(sym, entry);
-            let dialect = state.policy.dialect;
-            let eval_res = host.eval_bytes(state, world, dialect, b"__osh_func_exit_trap__");
+            let eval_res = host.call_function(state, world, b"TRAPEXIT", &[signal_arg(SIG_EXIT)]);
             match prev {
                 Some(p) => state.functions_mut().insert_entry(sym, p),
                 None => {
@@ -315,8 +324,7 @@ pub(super) fn run_subshell_exit_traps<W: OsWorld>(
     if let Some(sym) = state.interner.lookup(b"TRAPEXIT")
         && (state.functions.contains(sym) || state.autoloads.contains(sym))
     {
-        let dialect = state.policy.dialect;
-        let res = host.eval_bytes(state, world, dialect, b"TRAPEXIT");
+        let res = host.call_function(state, world, b"TRAPEXIT", &[signal_arg(SIG_EXIT)]);
         if let Err(VmError::Exit(e) | VmError::Control(ControlFlow::Exit(e))) = res {
             return e;
         }
@@ -416,8 +424,7 @@ pub(super) fn run_debug_trap<W: OsWorld>(
             }
         }
     } else if trap_fn_sym.is_some() {
-        let dialect = state.policy.dialect;
-        match host.eval_bytes(state, world, dialect, b"TRAPDEBUG") {
+        match host.call_function(state, world, b"TRAPDEBUG", &[signal_arg(SIG_DEBUG)]) {
             Ok(fn_st) => {
                 if before_cmd && !fn_st.is_success() {
                     skip_cmd = true;
@@ -542,6 +549,17 @@ pub(super) const fn trap_fn_name_for_signal(sig: Signal) -> Option<&'static [u8]
 
 const SIG_CHLD: Signal = Signal(17);
 
+/// The numbers that Zsh gives to the traps which are not signals.
+pub const SIG_EXIT: Signal = Signal(0);
+const SIG_ZERR: Signal = Signal(32);
+const SIG_DEBUG: Signal = Signal(33);
+
+/// The argument with which Zsh calls the function that traps `signal`.
+#[must_use]
+pub fn signal_arg(signal: Signal) -> SmallBytes {
+    SmallBytes::from(signal.0.to_string())
+}
+
 /// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
 pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
     if state.jobs.is_inherited_snapshot() {
@@ -610,10 +628,9 @@ pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<
                 && let Some(sym) = ctx.state.interner.lookup(fn_name)
                 && ctx.state.functions.contains(sym)
             {
-                let dialect = ctx.state.policy.dialect;
-                let _ = ctx
-                    .host
-                    .eval_bytes(ctx.state, ctx.world, dialect, fn_name)?;
+                let _ =
+                    ctx.host
+                        .call_function(ctx.state, ctx.world, fn_name, &[signal_arg(sig)])?;
             } else if sig == Signal(2)
                 && ctx.state.interactive
                 && !matches!(action, Some(TrapAction::Ignore))

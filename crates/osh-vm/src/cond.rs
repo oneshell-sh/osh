@@ -6,7 +6,7 @@ mod helpers;
 pub use file_test::{eval_file_binary, eval_file_unary};
 pub use helpers::is_nameref;
 use helpers::{example_infix_ex_enabled, pcre_cond_enabled};
-use osh_core::{ExitStatus, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
     RedirKind, Stmt, StmtId, TestBinaryOp, WordId,
@@ -21,7 +21,7 @@ use crate::error::VmError;
 use crate::expand::param::backref::has_backref_or_match_flag;
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
 use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
+use crate::vm::{ExecCtx, xtrace};
 
 /// 4-state outcome of a `[[ ... ]]` conditional node (Zsh returns 2 on bad pattern, 3 on `-o invalidopt`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -38,7 +38,10 @@ pub(crate) fn eval_cond_status<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     id: CondId,
 ) -> Result<ExitStatus, VmError> {
-    Ok(match eval_cond_outcome(ctx, unit, id)? {
+    let outer = xtrace::begin_cond(ctx);
+    let outcome = eval_cond_outcome(ctx, unit, id);
+    xtrace::end_cond(ctx, outer);
+    Ok(match outcome? {
         CondOutcome::True => ExitStatus::SUCCESS,
         CondOutcome::False => ExitStatus::FAILURE,
         CondOutcome::BadPattern => ExitStatus(2),
@@ -75,26 +78,46 @@ fn eval_cond_outcome<W: OsWorld, B: BuiltinDispatcher<W>>(
     match expr {
         CondExpr::WordNonEmpty(word_id) => {
             let s = expand_word_scalar(ctx, unit, *word_id)?;
+            xtrace::cond_term(ctx, None, b"-n", s.as_bytes());
             Ok(if s.is_empty() {
                 CondOutcome::False
             } else {
                 CondOutcome::True
             })
         }
-        CondExpr::Not(inner) => Ok(match eval_cond_outcome(ctx, unit, *inner)? {
-            CondOutcome::True => CondOutcome::False,
-            CondOutcome::False => CondOutcome::True,
-            CondOutcome::BadPattern => CondOutcome::BadPattern,
-            CondOutcome::InvalidOption => CondOutcome::InvalidOption,
-        }),
+        CondExpr::Not(inner) => {
+            let mut negated = unit.cond(*inner);
+            while let Some((CondExpr::Not(inner), _)) = negated {
+                negated = unit.cond(*inner);
+            }
+            let is_term = matches!(
+                negated,
+                Some((CondExpr::Unary { .. } | CondExpr::Binary { .. }, _))
+            );
+            // Bash shows `!` with a term only.
+            if is_term || ctx.state.policy.dialect == DialectId::Zsh {
+                xtrace::cond_operator(ctx, b"! ");
+            }
+            Ok(match eval_cond_outcome(ctx, unit, *inner)? {
+                CondOutcome::True => CondOutcome::False,
+                CondOutcome::False => CondOutcome::True,
+                other => other,
+            })
+        }
         CondExpr::And(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
-            CondOutcome::True => eval_cond_outcome(ctx, unit, *rhs),
+            CondOutcome::True => {
+                xtrace::cond_operator(ctx, b" && ");
+                eval_cond_outcome(ctx, unit, *rhs)
+            }
             other => Ok(other),
         },
         CondExpr::Or(lhs, rhs) => match eval_cond_outcome(ctx, unit, *lhs)? {
             CondOutcome::True => Ok(CondOutcome::True),
             CondOutcome::BadPattern => Ok(CondOutcome::BadPattern),
-            CondOutcome::False | CondOutcome::InvalidOption => eval_cond_outcome(ctx, unit, *rhs),
+            CondOutcome::False | CondOutcome::InvalidOption => {
+                xtrace::cond_operator(ctx, b" || ");
+                eval_cond_outcome(ctx, unit, *rhs)
+            }
         },
         CondExpr::Unary { op, arg } => eval_unary_cond(ctx, unit, op.as_bytes(), *arg),
         CondExpr::Binary { op, lhs, rhs } => eval_binary_cond(ctx, unit, op.as_bytes(), *lhs, *rhs),
@@ -275,7 +298,7 @@ pub(crate) fn is_inproc_pure_subshell(
         }
         Stmt::Pipeline {
             stages,
-            timed: false,
+            timed: None,
             ..
         } => stages.len() == 1 && is_inproc_pure_subshell(unit, stages[0], state, depth + 1),
         Stmt::Block { body, redirs, .. } | Stmt::Subshell { body, redirs, .. } => {
@@ -333,6 +356,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> Result<CondOutcome, VmError> {
     let arg = expand_cond_word_maybe_glob(ctx, unit, arg_id)?;
     let raw = arg.as_bytes();
+    xtrace::cond_term(ctx, None, op, raw);
     if op == b"-o" {
         let opt_val = std::str::from_utf8(raw)
             .ok()
@@ -407,6 +431,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     match op {
         b"==" | b"=" | b"!=" => {
             let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, pat_bytes.as_bytes());
             let pb = pat_bytes.as_bytes();
             let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
             if !nocase
@@ -493,6 +518,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             } else {
                 expand_word_scalar(ctx, unit, rhs_id)?
             };
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, regex_word.as_bytes());
             Ok(to_outcome(eval_regex_match(
                 ctx,
                 lhs.as_bytes(),
@@ -501,14 +527,17 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"<" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             Ok(to_outcome(lhs.as_bytes() < rhs.as_bytes()))
         }
         b">" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             Ok(to_outcome(lhs.as_bytes() > rhs.as_bytes()))
         }
         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             let operands = coerce_scalar_to_arith(ctx, lhs.as_bytes(), 0)
                 .and_then(|a| Ok((a, coerce_scalar_to_arith(ctx, rhs.as_bytes(), 0)?)));
             let (a, b) = match operands {
@@ -552,6 +581,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         b"-ef" | b"-nt" | b"-ot" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             let op = match op {
                 b"-ef" => TestBinaryOp::SameFile,
                 b"-nt" => TestBinaryOp::Newer,
@@ -574,6 +604,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )));
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             let mut combined = Vec::with_capacity(lhs.len() + rhs.len());
             combined.extend_from_slice(lhs.as_bytes());
             combined.extend_from_slice(rhs.as_bytes());
@@ -592,6 +623,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                 )));
             }
             let rhs = expand_word_scalar(ctx, unit, rhs_id)?;
+            xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, rhs.as_bytes());
             let prev = ctx.state.hot_opts;
             ctx.state
                 .hot_opts

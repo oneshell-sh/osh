@@ -1,6 +1,6 @@
 //! Helpers for `typeset` option parsing, subscript assignment, and slot flag updates.
 
-use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
@@ -217,6 +217,15 @@ fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
     }
 }
 
+/// The text that the bare name of a variable stands for, which is element 0 of an array.
+fn named_element(value: &Value) -> Option<SmallBytes> {
+    match value {
+        Value::AssocArray(_) => value.get_assoc(b"0"),
+        Value::SparseArray(_) => value.get_indexed(0, ArrayBase::ZeroBased),
+        _ => Some(value.to_scalar_bytes(b' ')),
+    }
+}
+
 pub(super) fn split_name_val(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
     match bytes.iter().position(|&b| b == b'=') {
         Some(pos) => (&bytes[..pos], Some(&bytes[pos + 1..])),
@@ -359,6 +368,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
 
     for arg in rest {
         let (name_b, val_opt) = split_name_val(arg.as_bytes());
+        let (name_b, append) = match name_b.strip_suffix(b"+") {
+            Some(name) if is_bash && val_opt.is_some() => (name, true),
+            _ => (name_b, false),
+        };
         if let Some((base, subscript)) = osh_core::split_subscript(name_b)
             && is_valid_ident(base)
             && !(is_bash && matches!(cmd_name, "export" | "readonly"))
@@ -368,6 +381,7 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
                 base,
                 subscript,
                 val_opt.unwrap_or(b""),
+                append,
                 opts,
                 make_local,
                 state,
@@ -445,6 +459,10 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         });
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
+        let appended_to = existing_in_target
+            .filter(|_| append)
+            .and_then(|slot| slot.value.as_ref())
+            .and_then(named_element);
         let exists_in_target_slot = existing_in_target.is_some();
         let old_flags = existing_in_target.map_or(VarFlags::empty(), |s| s.flags);
 
@@ -496,15 +514,22 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             update_slot_flags(state, sym, none, opts.remove_flags, None, make_local)?;
         }
         let mut store = |attr: StoreAttr, text: &[u8]| {
-            attr.scalar(SmallBytes::from_slice(text), |raw| {
-                host.eval_arith(state, world, raw)
-            })
-            .map_err(|err| match err {
-                VmError::Arith(msg) if state.policy.dialect != DialectId::Zsh => {
-                    VmError::Arith(format!("{cmd_name}: {msg}"))
-                }
-                err => err,
-            })
+            let mut eval = |raw: &[u8]| host.eval_arith(state, world, raw);
+            let text = SmallBytes::from_slice(text);
+            let joined = match &appended_to {
+                Some(old) => attr
+                    .element(text, &mut eval)
+                    .and_then(|new| attr.join(old.clone(), &new, &mut eval)),
+                None => Ok(text),
+            };
+            joined
+                .and_then(|text| attr.scalar(text, eval))
+                .map_err(|err| match err {
+                    VmError::Arith(msg) if state.policy.dialect != DialectId::Zsh => {
+                        VmError::Arith(format!("{cmd_name}: {msg}"))
+                    }
+                    err => err,
+                })
         };
         let element_attr = StoreAttr::of_elements(new_flags, dialect);
         let initial_val = match val_opt {

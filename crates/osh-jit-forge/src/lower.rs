@@ -392,6 +392,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     RT_ARRAY_GET_SYMBOL,
                     &[self.ctx_ptr, a, idx, base],
                 )?;
+                if !one_based {
+                    let failed = self.builder.icmp_imm(IntCC::Slt, res, 0);
+                    self.emit_cold_guard(failed, 0, JitExitCode::DeoptRuntimeError);
+                }
                 self.def(dst, res);
             }
             MirInst::ArrayGetInt {

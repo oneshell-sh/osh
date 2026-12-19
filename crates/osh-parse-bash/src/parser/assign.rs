@@ -9,7 +9,7 @@ use osh_hir::{
 use smallvec::SmallVec;
 
 use crate::lexer::TokenKind;
-use crate::scan::is_valid_ident;
+use crate::scan::{find_matching_bracket, is_valid_ident};
 use crate::word::{parse_assign_rhs_word, parse_word_no_glob};
 
 use super::BashParser;
@@ -134,6 +134,7 @@ impl BashParser<'_, '_, '_, '_> {
             }
             let var = self.interner.intern(name);
             let index = {
+                let span = subscript_span(span, name, raw);
                 let mut ctx = self.word_ctx();
                 let word = parse_word_no_glob(raw, span, &mut ctx)?;
                 let word_id = ctx.unit.alloc_word(word, span);
@@ -153,6 +154,15 @@ impl BashParser<'_, '_, '_, '_> {
     }
 
     fn parse_array_items(&mut self) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
+        let outer = std::mem::replace(&mut self.lexer.in_array_items, true);
+        let items = self.parse_array_items_until_paren();
+        self.lexer.in_array_items = outer;
+        items
+    }
+
+    fn parse_array_items_until_paren(
+        &mut self,
+    ) -> Result<SmallVec<[ArrayInitItem; 4]>, Diagnostic> {
         let mut items = SmallVec::new();
         loop {
             self.skip_newlines()?;
@@ -168,16 +178,20 @@ impl BashParser<'_, '_, '_, '_> {
                     };
                     if let Some((key_raw, append, val_raw)) = split_keyed_array_item(raw.as_bytes())
                     {
+                        let key_span = subscript_span(tok.span, b"", key_raw);
+                        let val_span = tok
+                            .span
+                            .trim(tok.span.len().saturating_sub(val_raw.len() as u32), 0);
                         let key_word = {
                             let mut ctx = self.word_ctx();
-                            parse_word_no_glob(key_raw, tok.span, &mut ctx)?
+                            parse_word_no_glob(key_raw, key_span, &mut ctx)?
                         };
-                        let key = self.unit.alloc_word(key_word, tok.span);
+                        let key = self.unit.alloc_word(key_word, key_span);
                         let val_word = {
                             let mut ctx = self.word_ctx();
-                            parse_assign_rhs_word(val_raw, tok.span, &mut ctx)?
+                            parse_assign_rhs_word(val_raw, val_span, &mut ctx)?
                         };
-                        let value = self.unit.alloc_word(val_word, tok.span);
+                        let value = self.unit.alloc_word(val_word, val_span);
                         items.push(ArrayInitItem::Keyed { key, value, append });
                     } else {
                         items.push(ArrayInitItem::Value(
@@ -247,22 +261,7 @@ fn split_keyed_array_item(bytes: &[u8]) -> Option<(&[u8], bool, &[u8])> {
     if !bytes.starts_with(b"[") {
         return None;
     }
-    let mut depth = 0usize;
-    let mut close = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let rb = close?;
+    let rb = find_matching_bracket(bytes, 0)?;
     let after = &bytes[rb + 1..];
     if let Some(val) = after.strip_prefix(b"+=") {
         Some((&bytes[1..rb], true, val))
@@ -302,4 +301,11 @@ pub(super) fn update_decl_scope(cur: AssignScope, arg: &[u8]) -> Option<AssignSc
         }
     }
     Some(scope)
+}
+
+/// Where the subscript `raw` is in a word at `span` that starts with `name[raw]`.
+const fn subscript_span(span: osh_core::Span, name: &[u8], raw: &[u8]) -> osh_core::Span {
+    let start = name.len() as u32 + 1;
+    let end = start + raw.len() as u32;
+    span.trim(start, span.len().saturating_sub(end))
 }

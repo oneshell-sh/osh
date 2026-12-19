@@ -8,21 +8,21 @@ pub use jobs::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
 };
 
-use std::io::Write as _;
 use std::sync::Arc;
 
-use osh_core::{ExitStatus, Fd, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, Pid, Signal, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, Stmt, StmtId, format_zsh_stmt};
 use osh_sys::{ForkOutcome, OsWorld, WaitOpts, WaitStatus};
 
 use crate::error::{ControlFlow, VmError};
-use crate::redir::{SavedFdFrame, is_enosys, write_all_fd};
+use crate::redir::{SavedFdFrame, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
 use crate::vm::exec::pipe_above_stdio;
 use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
 use crate::vm::step::special::try_exec_subshell_inproc;
+use crate::vm::time_report::{Stopwatch, is_zsh_job};
 
 /// Executes a multi-stage or timed [`Stmt::Pipeline`] with `lastpipe`, `pipestatus`,
 /// `pipefail`, and `!` negation.
@@ -40,7 +40,10 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     else {
         return Err(VmError::Runtime(format!("expected pipeline at {stmt_id}")));
     };
-    let (negated, start_time) = (*negated, timed.then(std::time::Instant::now));
+    let (negated, stopwatch) = (
+        *negated,
+        timed.map(|format| Stopwatch::start(format, ctx.world)),
+    );
 
     let (raw_st, time_stmt) = if stages.len() <= 1 {
         let st = if let Some(&first) = stages.first() {
@@ -93,66 +96,14 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         raw_st
     };
     ctx.state.last_status = final_st;
-    if let Some(t0) = start_time {
-        emit_timefmt_report(ctx, unit, time_stmt, t0.elapsed());
+    if let Some(stopwatch) = stopwatch
+        && (ctx.state.policy.dialect != DialectId::Zsh
+            || stages.len() > 1
+            || is_zsh_job(ctx, unit, time_stmt))
+    {
+        stopwatch.report(ctx, unit, time_stmt);
     }
     Ok(final_st)
-}
-
-fn emit_timefmt_report<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    stmt_id: StmtId,
-    elapsed: std::time::Duration,
-) {
-    const DEFAULT_TIMEFMT: &[u8] = b"%J  %U user %S system %P cpu %*E total";
-    let fmt_val = ctx
-        .state
-        .interner
-        .lookup(b"TIMEFMT")
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
-        .and_then(|slot| slot.value.as_ref())
-        .map(|v| v.to_scalar_bytes(b' '));
-    let fmt = fmt_val
-        .as_ref()
-        .map_or(DEFAULT_TIMEFMT, SmallBytes::as_bytes);
-    let mut out = Vec::with_capacity(fmt.len() + 32);
-    let mut i = 0usize;
-    while i < fmt.len() {
-        if fmt[i] != b'%' || i + 1 >= fmt.len() {
-            out.push(fmt[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        let mod_ch = if matches!(fmt[i], b'm' | b'u' | b'*')
-            && matches!(fmt.get(i + 1), Some(b'E' | b'U' | b'S'))
-        {
-            i += 1;
-            Some(fmt[i - 1])
-        } else {
-            None
-        };
-        let spec = fmt[i];
-        i += 1;
-        let _ = match (mod_ch, spec) {
-            (None, b'%') => out.write_all(b"%"),
-            (None, b'E') => write!(out, "{:.2}s", elapsed.as_secs_f64()),
-            (Some(b'm'), b'E') => write!(out, "{}ms", elapsed.as_millis()),
-            (Some(b'u'), b'E') => write!(out, "{}us", elapsed.as_micros()),
-            (Some(b'*'), b'E') => write!(out, "{:.3}", elapsed.as_secs_f64()),
-            (Some(b'm'), b'U' | b'S') => out.write_all(b"0ms"),
-            (Some(b'u'), b'U' | b'S') => out.write_all(b"0us"),
-            (Some(b'*'), b'U' | b'S') => out.write_all(b"0.000"),
-            (None, b'U' | b'S') => out.write_all(b"0.00s"),
-            (None, b'P') => out.write_all(b"0%"),
-            (None, b'J') => out.write_all(&format_zsh_stmt(unit, stmt_id, &ctx.state.interner)),
-            (Some(ch), other) => out.write_all(&[b'%', ch, other]),
-            (None, other) => out.write_all(&[b'%', other]),
-        };
-    }
-    out.push(b'\n');
-    let _ = write_all_fd(ctx.world, Fd::STDERR, &out);
 }
 
 pub(crate) fn unwrap_isolated_status(
@@ -456,6 +407,33 @@ fn bind_child_pipe_end<W: OsWorld>(world: &mut W, keep: Fd, drop_fd: Fd, dst: Fd
     }
 }
 
+/// Runs the body of `${ …; }`, which Bash treats like that of a function: it can have local
+/// variables and `return`.
+fn exec_function_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    body: StmtId,
+) -> Result<ExitStatus, VmError> {
+    let dialect = ctx.state.policy.dialect;
+    if dialect != DialectId::Bash {
+        return ctx.exec_substatement_in_current_shell(unit, body);
+    }
+    let name = ctx.state.enclosing_function();
+    let name = name.unwrap_or_else(|| ctx.state.intern(b"main"));
+    let positional = ctx.state.scopes.positional_params().to_vec();
+    let script_name = ctx.state.script_name.clone();
+    ctx.state.push_function_frame(name, dialect, positional);
+    ctx.state.script_name = script_name;
+    let result = ctx.exec_substatement_in_current_shell(unit, body);
+    let positional = ctx.state.scopes.positional_params().to_vec();
+    let _ = ctx.state.pop_function_frame();
+    ctx.state.scopes.set_positional_params(positional);
+    match result {
+        Err(VmError::Control(ControlFlow::Return(status))) => Ok(status),
+        result => result,
+    }
+}
+
 /// Captures command substitution `$(...)` / `` `...` `` / `${| ... }` output, stripping trailing `\n`.
 pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -474,9 +452,8 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     let res = (|| -> Result<SmallBytes, VmError> {
         if mode == CmdSubstMode::NoFork {
             let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
-            let (raw, run_res) = capture_stdout_inproc(ctx, rfd, wfd, |c| {
-                c.exec_substatement_in_current_shell(unit, body)
-            })?;
+            let (raw, run_res) =
+                capture_stdout_inproc(ctx, rfd, wfd, |c| exec_function_subst(c, unit, body))?;
             ctx.state.last_status = run_res?;
             return Ok(strip_trailing_newlines(raw));
         }
@@ -493,6 +470,8 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     })();
     (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = saved_tail;
     ctx.state.eval_context.pop();
+    // The commands in a body that runs in this process have cleared it.
+    ctx.vm.cmd_subst_ran = true;
     res
 }
 
@@ -588,6 +567,8 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (false, false);
             bind_child_pipe_end(ctx.world, child_end, exposed, dst);
+            let level = if read_from { "outsubst" } else { "insubst" };
+            ctx.state.eval_context.push(SmallBytes::from(level));
             let res = ctx.exec_substatement_in_current_shell(unit, body);
             finish_child_and_exit(ctx, res, false, false);
         }

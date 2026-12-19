@@ -144,6 +144,33 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         res
     }
 
+    fn expand_text(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        text: SmallBytes,
+    ) -> Result<SmallBytes, VmError> {
+        let mut nested_vm = self.take_vm();
+        let mut builtins = BuiltinRegistry::new();
+        let res = nested_vm.expand_text(state, world, &mut builtins, self, text);
+        self.return_vm(nested_vm);
+        res
+    }
+
+    fn param_elements(
+        &mut self,
+        state: &mut ShellState,
+        world: &mut W,
+        name: &[u8],
+        keys: bool,
+    ) -> Result<Vec<SmallBytes>, VmError> {
+        let mut nested_vm = self.take_vm();
+        let mut builtins = BuiltinRegistry::new();
+        let res = nested_vm.param_elements(state, world, &mut builtins, self, name, keys);
+        self.return_vm(nested_vm);
+        res
+    }
+
     fn eval_arith(
         &mut self,
         state: &mut ShellState,

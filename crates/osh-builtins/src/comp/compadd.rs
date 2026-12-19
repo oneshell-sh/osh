@@ -334,22 +334,7 @@ fn read_candidates_from_var<W: OsWorld>(
     }
     // Fallback for dynamic `zsh/parameter` virtual arrays (`commands`, `parameters`, `functions`, ...).
     if name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') && !name.is_empty() {
-        let mut script = Vec::with_capacity(name.len() + 32);
-        script.extend_from_slice(b"__osh_comp_tmp=( ");
-        if assoc_keys {
-            script.extend_from_slice(b"\"${(@k)");
-        } else {
-            script.extend_from_slice(b"\"${(@)");
-        }
-        script.extend_from_slice(name);
-        script.extend_from_slice(b"}\" )");
-        let dialect = state.policy.dialect;
-        if host.eval_bytes(state, world, dialect, &script).is_ok() {
-            let elems = read_comp_array(state, b"__osh_comp_tmp");
-            let sym = state.intern(b"__osh_comp_tmp");
-            let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
-            return Some(elems);
-        }
+        return host.param_elements(state, world, name, assoc_keys).ok();
     }
     None
 }

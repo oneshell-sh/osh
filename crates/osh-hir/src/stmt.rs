@@ -1,4 +1,4 @@
-use osh_core::{DialectId, Fd, SmallBytes, Span, Symbol};
+use osh_core::{DialectId, Fd, SmallBytes, SourceId, Span, Symbol};
 use smallvec::SmallVec;
 
 use crate::ids::{ArithId, CondId, RedirId, StmtId, WordId};
@@ -14,28 +14,6 @@ pub struct ArithText {
     pub text: SmallBytes,
     /// Where in `text` an error message points.
     pub token: u32,
-}
-
-impl ArithText {
-    /// Words an error in the Bash manner: the expression, what is wrong, and where.
-    #[must_use]
-    pub fn describe(&self, message: &str) -> String {
-        Self::describe_at(self.text.as_bytes(), self.token as usize, message)
-    }
-
-    /// Like [`Self::describe`], for an error in `text` from byte `token` on.
-    #[must_use]
-    pub fn describe_at(text: &[u8], token: usize, message: &str) -> String {
-        let blanks = text
-            .iter()
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        format!(
-            "{}: {message} (error token is \"{}\")",
-            String::from_utf8_lossy(&text[blanks..]),
-            String::from_utf8_lossy(text.get(token..).unwrap_or_default()),
-        )
-    }
 }
 
 /// Arena-backed semantic IR unit produced by a shell frontend parser.
@@ -62,6 +40,9 @@ pub struct HirUnit {
     pub expanded_ariths: Vec<(ArithId, ArithId)>,
     /// Source text of Bash arithmetic nodes that need it at runtime, sorted by node.
     pub arith_texts: Vec<ArithText>,
+    /// Subscripts of parameter expansions as they were written, sorted by word. See
+    /// [`Self::subscript_text`].
+    pub subscript_texts: Vec<(WordId, SmallBytes)>,
     /// Byte offset in the original source where `source` begins.
     pub source_byte_base: u32,
     /// 1-based line number of `source_byte_base` in the original source (`0` if unavailable).
@@ -92,6 +73,7 @@ impl HirUnit {
             subscript_ariths: Vec::new(),
             expanded_ariths: Vec::new(),
             arith_texts: Vec::new(),
+            subscript_texts: Vec::new(),
             source_byte_base: 0,
             source_line_base: 0,
             func_line_base: None,
@@ -143,13 +125,6 @@ impl HirUnit {
     #[must_use]
     pub fn reads_value_before_subscript(&self, op: ArithAssignOp) -> bool {
         op == ArithAssignOp::Assign && self.dialect != DialectId::Zsh
-    }
-
-    /// Returns the source text recorded for node `id`, if any.
-    #[must_use]
-    pub fn arith_text(&self, id: ArithId) -> Option<&ArithText> {
-        let at = self.arith_texts.binary_search_by_key(&id, |t| t.id).ok()?;
-        self.arith_texts.get(at)
     }
 
     /// Looks up `id` for Tier-2, seeing through [`Self::expanded_ariths`].
@@ -225,6 +200,29 @@ impl HirUnit {
     #[inline]
     pub fn set_root(&mut self, root: StmtId) {
         self.root = root;
+    }
+
+    /// Creates a unit that runs the command `words`, which are taken as they are.
+    #[must_use]
+    pub fn command<'a>(dialect: DialectId, words: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let span = Span::new(SourceId(0), 0, 0);
+        let mut unit = Self::new(dialect);
+        let args = words
+            .into_iter()
+            .map(|word| {
+                unit.alloc_word(WordExpr::literal(SmallBytes::from_slice(word), true), span)
+            })
+            .collect();
+        let root = unit.alloc_stmt(
+            Stmt::Simple(SimpleCmd {
+                assigns: SmallVec::new(),
+                args,
+                redirs: SmallVec::new(),
+            }),
+            span,
+        );
+        unit.set_root(root);
+        unit
     }
 
     /// Allocates a statement node and returns its branded [`StmtId`].
@@ -318,7 +316,7 @@ pub enum Stmt {
         stages: SmallVec<[StmtId; 4]>,
         pipe_stderr: SmallVec<[bool; 4]>,
         negated: bool,
-        timed: bool,
+        timed: Option<TimeFormat>,
     },
     List {
         first: StmtId,
@@ -374,6 +372,26 @@ pub enum Stmt {
         body: StmtId,
     },
     Flow(FlowControl),
+}
+
+/// How `time` words its report.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(derive(Debug))]
+pub enum TimeFormat {
+    /// As `$TIMEFORMAT` or `$TIMEFMT` says.
+    Configured,
+    /// `time -p`
+    Posix,
+}
+
+impl TimeFormat {
+    /// What to write in front of the command.
+    pub(crate) const fn keyword(self) -> &'static [u8] {
+        match self {
+            Self::Configured => b"time ",
+            Self::Posix => b"time -p ",
+        }
+    }
 }
 
 /// Simple command consisting of prefix assignments, argv words, and redirections.

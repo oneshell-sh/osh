@@ -2,7 +2,9 @@
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
-use osh_state::{HotOptions, Value};
+use osh_state::{HotOptions, Value, VarFlags};
+
+use crate::expand::bash_ops::try_resolve_bash_special;
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, eval_arith, eval_assoc_key};
@@ -10,7 +12,7 @@ use crate::error::VmError;
 use crate::expand::glob_ifs::{concat_segments_literal, read_ifs, split_field_by_ifs};
 use crate::expand::lazy_params::resolve_arg0;
 pub(crate) use crate::expand::locale::{StrIndexing, active_str_indexing, locale_is_utf8};
-use crate::expand::param::ops::resolve_param_label;
+use crate::expand::param::label::{param_label, subscript_source, warn_bad_subscript};
 use crate::expand::subscript::{
     ParsedSubFlags, expand_assoc_key_word, expand_subscript_key_word, index_param_val,
     normalize_ksh_zero_idx, resolve_pos, slice_param_val, try_apply_pattern_subscript,
@@ -305,24 +307,6 @@ pub(super) fn normalize_replace_anchors(
     }
 }
 
-/// Names what is sliced in a Bash error message.
-fn slice_label(state: &osh_state::ShellState, param: &ParamExpand) -> String {
-    let name = match &param.target {
-        ParamTarget::Named(sym) => Some(*sym),
-        _ => None,
-    };
-    let name = match param.target {
-        ParamTarget::Special(SpecialParam::AllAt) => "@".to_owned(),
-        ParamTarget::Special(SpecialParam::AllStar) => "*".to_owned(),
-        _ => resolve_param_label(state, name, &param.target).unwrap_or_default(),
-    };
-    match param.subscript {
-        Some(osh_hir::Subscript::At) => format!("{name}[@]"),
-        Some(osh_hir::Subscript::Star) => format!("{name}[*]"),
-        _ => name,
-    }
-}
-
 fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -332,9 +316,10 @@ fn eval_colon_slice_args<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::Slice { offset, length } => {
             let mut eval = |id| match eval_arith(ctx, unit, id) {
                 Ok(val) => Ok(val.to_int()),
-                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => Err(
-                    VmError::Arith(format!("{}: {msg}", slice_label(ctx.state, param))),
-                ),
+                Err(VmError::Arith(msg)) if ctx.state.policy.dialect != DialectId::Zsh => {
+                    let label = param_label(ctx.state, unit, None, param).unwrap_or_default();
+                    Err(VmError::Arith(format!("{label}: {msg}")))
+                }
                 Err(err) => Err(err),
             };
             let off = eval(*offset)?;
@@ -620,26 +605,39 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     sym: Symbol,
-    sub: &Subscript,
+    param: &ParamExpand,
 ) -> Result<Option<ParamVal>, VmError> {
-    let mode = ctx.state.policy.scope_mode;
-    let kind = {
-        let Some(slot) = ctx.state.scopes.try_get(sym, mode)? else {
-            return Ok(None);
-        };
-        match slot.value.as_ref() {
+    /// What the subscript selects from.
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum Container {
+        Assoc,
+        Dense,
+        Sparse,
+        /// A scalar or nothing, which Bash treats as an array with one element or none.
+        Text,
+    }
+    let Some(sub) = &param.subscript else {
+        return Ok(None);
+    };
+    let is_bash = ctx.state.policy.dialect == DialectId::Bash;
+    let container = match ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)? {
+        Some(slot) => match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {
                 if ctx.state.interner.try_resolve(sym) == Some(b"sysparams") {
                     return Ok(None);
                 }
-                0u8
+                Container::Assoc
             }
-            Some(Value::DenseArray(_)) => 1u8,
-            Some(Value::SparseArray(_)) => 2u8,
+            Some(Value::DenseArray(_)) => Container::Dense,
+            Some(Value::SparseArray(_)) => Container::Sparse,
+            None if is_bash && slot.flags.contains(VarFlags::ASSOC) => Container::Assoc,
+            _ if is_bash => Container::Text,
             _ => return Ok(None),
-        }
+        },
+        None if is_bash && try_resolve_bash_special(ctx, sym).is_none() => Container::Text,
+        None => return Ok(None),
     };
-    if kind == 0 {
+    if container == Container::Assoc {
         let key = match sub {
             Subscript::Index(a) => eval_assoc_key(ctx, unit, *a)?,
             Subscript::IndexOrKey { key, .. } => expand_assoc_key_word(ctx, unit, *key)?,
@@ -659,16 +657,15 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
             | Subscript::Fish(_) => return Ok(None),
         };
         let mode = ctx.state.policy.scope_mode;
-        if let Some(slot) = ctx.state.scopes.try_get(sym, mode)?
-            && let Some(Value::AssocArray(map)) = slot.value.as_ref()
-        {
-            return Ok(Some(
-                map.get(key.as_bytes())
-                    .cloned()
-                    .map_or(ParamVal::Unset, ParamVal::Scalar),
-            ));
-        }
-        return Ok(None);
+        let found = match ctx.state.scopes.try_get(sym, mode)? {
+            Some(slot) => match slot.value.as_ref() {
+                Some(Value::AssocArray(map)) => map.get(key.as_bytes()).cloned(),
+                None => None,
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        return Ok(Some(found.map_or(ParamVal::Unset, ParamVal::Scalar)));
     }
 
     if ctx.state.hot_opt(HotOptions::KSH_ZERO_SUBSCRIPT) {
@@ -678,7 +675,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         Subscript::Index(a) | Subscript::IndexOrKey { arith: a, .. } => {
             eval_arith(ctx, unit, *a)?.to_int()
         }
-        Subscript::Key(w) if kind == 2 => {
+        Subscript::Key(w) if container != Container::Dense => {
             let k = expand_word_scalar(ctx, unit, *w)?;
             coerce_scalar_to_arith(ctx, k.as_bytes(), 0)?.to_int()
         }
@@ -686,24 +683,28 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
     };
     let mode = ctx.state.policy.scope_mode;
     let base = ctx.state.policy.array_base;
-    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
-        match slot.value.as_ref() {
-            Some(Value::DenseArray(elems)) => {
-                return Ok(Some(
-                    resolve_pos(idx, elems.len(), base)
-                        .and_then(|pos| elems.get(pos).cloned())
-                        .map_or(ParamVal::Unset, ParamVal::Scalar),
-                ));
-            }
-            Some(Value::SparseArray(map)) => {
-                return Ok(Some(
-                    osh_state::resolve_sparse_index(idx, map, base)
-                        .and_then(|k| map.get(&k).cloned())
-                        .map_or(ParamVal::Unset, ParamVal::Scalar),
-                ));
-            }
-            _ => {}
+    let value = ctx.state.scopes.try_get(sym, mode)?;
+    let (is_valid, found) = match value.and_then(|slot| slot.value.as_ref()) {
+        Some(Value::DenseArray(elems)) => {
+            let pos = resolve_pos(idx, elems.len(), base);
+            (true, pos.and_then(|pos| elems.get(pos).cloned()))
         }
+        Some(Value::SparseArray(map)) => {
+            let key = osh_state::resolve_sparse_index(idx, map, base);
+            (key.is_some(), key.and_then(|key| map.get(&key).cloned()))
+        }
+        Some(Value::AssocArray(_)) => return Ok(None),
+        Some(text) => (idx >= 0, (idx == 0).then(|| text.to_scalar_bytes(b' '))),
+        None => (idx >= 0, None),
+    };
+    if !is_valid {
+        if matches!(param.op, ParamOp::Length) {
+            let source = subscript_source(ctx.state, unit, sub);
+            let source = String::from_utf8_lossy(source.as_bytes());
+            return Err(VmError::Runtime(format!("[{source}]: bad array subscript")));
+        }
+        let name = ctx.state.interner.resolve_small(sym).clone();
+        warn_bad_subscript(ctx.state, ctx.world, name.as_bytes());
     }
-    Ok(None)
+    Ok(Some(found.map_or(ParamVal::Unset, ParamVal::Scalar)))
 }

@@ -423,7 +423,7 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
     if let Some(TrapAction::Run { source, dialect }) =
         state.traps.get(TrapTrigger::Signal(sig)).cloned()
     {
-        let _ = host.eval_bytes(state, world, dialect, source.as_bytes())?;
+        let _ = osh_vm::run_trap_text(state, world, host, dialect, &source)?;
         return Ok(true);
     }
     if let Some(name) = signal_name(sig, state.policy.dialect) {
@@ -433,8 +433,8 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
             .lookup(fn_name.as_bytes())
             .is_some_and(|sym| state.functions.contains(sym))
         {
-            let dialect = state.policy.dialect;
-            let _ = host.eval_bytes(state, world, dialect, fn_name.as_bytes())?;
+            let _ =
+                host.call_function(state, world, fn_name.as_bytes(), &[osh_vm::signal_arg(sig)])?;
             return Ok(true);
         }
     }

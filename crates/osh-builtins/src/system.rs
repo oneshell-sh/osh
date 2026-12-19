@@ -243,11 +243,10 @@ fn run_chpwd_hooks<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
-    let dialect = state.policy.dialect;
     if let Some(sym) = state.interner.lookup(b"chpwd")
         && state.functions.contains(sym)
     {
-        let _ = host.eval_bytes(state, world, dialect, b"chpwd")?;
+        let _ = host.call_function(state, world, b"chpwd", &[])?;
     }
     let mut hook_names = state.hooks.chpwd.clone();
     if let Some(arr_sym) = state.interner.lookup(b"chpwd_functions")
@@ -264,7 +263,7 @@ fn run_chpwd_hooks<W: OsWorld>(
         if let Some(sym) = state.interner.lookup(hook.as_bytes())
             && state.functions.contains(sym)
         {
-            let _ = host.eval_bytes(state, world, dialect, hook.as_bytes())?;
+            let _ = host.call_function(state, world, hook.as_bytes(), &[])?;
         }
     }
     Ok(())

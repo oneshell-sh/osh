@@ -35,7 +35,6 @@ use crate::comp::render::{
     apply_menu_match, compute_unambiguous, emit_completion_list, format_match_insertion,
 };
 use crate::comp::sort::finalize_comp_groups;
-use crate::util::shell_quote_zsh;
 
 /// Runs a `zle -C <widget> <builtin> <func>` completion widget (such as `_main_complete`),
 /// updating `$LBUFFER`/`$RBUFFER`/`$BUFFER`/`$CURSOR` and emitting any formatted list.
@@ -144,14 +143,7 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
         .and_then(|min| world.dup_high_cloexec(Fd::STDIN, min).ok());
 
     // Invoke the completion function (e.g., `_main_complete`).
-    let mut cmd = Vec::with_capacity(func_name.len() + 16);
-    cmd.extend_from_slice(&shell_quote_zsh(func_name));
-    for a in args {
-        cmd.push(b' ');
-        cmd.extend_from_slice(&shell_quote_zsh(a.as_bytes()));
-    }
-    let dialect = state.policy.dialect;
-    let eval_res = host.eval_bytes(state, world, dialect, &cmd);
+    let eval_res = host.call_function(state, world, func_name, args);
 
     if let Some(saved) = saved_stdin {
         let _ = world.dup2(saved, Fd::STDIN);

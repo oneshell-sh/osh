@@ -2,7 +2,7 @@
 //! `${!prefix*}`/`${!prefix@}`, pattern-filtered case modification, subscripted indirect expansion,
 //! and Bash special variables (`BASH_VERSION`, `PIPESTATUS`, `FUNCNAME`, `BASH_SOURCE`).
 
-mod transform;
+pub(crate) mod transform;
 
 pub(crate) use transform::apply_bash_transform;
 

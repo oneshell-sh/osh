@@ -127,6 +127,28 @@ impl StoreAttr {
     }
 }
 
+impl StoreAttr {
+    /// Like [`Self::append`] for an `old` text that the attribute did not convert yet, which a
+    /// later `declare -i` leaves alone. Evaluates it with `eval`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `eval`.
+    pub fn join(
+        self,
+        old: SmallBytes,
+        new: &SmallBytes,
+        eval: impl FnOnce(&[u8]) -> Result<ArithVal, VmError>,
+    ) -> Result<SmallBytes, VmError> {
+        let old = if self == Self::Integer && signed_int_constant(old.as_bytes()).is_none() {
+            self.element(old, eval)?
+        } else {
+            old
+        };
+        Ok(self.append(&old, new))
+    }
+}
+
 /// Reads a decimal number without a sign, which needs no evaluation in any dialect. A leading zero
 /// may mean octal.
 fn plain_decimal(raw: &[u8]) -> Option<i64> {

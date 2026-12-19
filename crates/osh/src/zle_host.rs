@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, SourceId, Span, SyntaxOptions};
+use osh_core::{DialectId, ExitStatus, Fd, Interner, SmallBytes, SourceId, SyntaxOptions};
 use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
-use osh_hir::{HirUnit, SimpleCmd, Stmt, WordExpr};
+use osh_hir::HirUnit;
 use osh_parse_zsh::ZshFrontend;
 use osh_state::{ScopeCell, ScopeFrame, ScopeKind, ShellState, Value, VarFlags, WidgetKind};
 use osh_sys::OsWorld;
@@ -46,22 +46,8 @@ impl<'a> SessionZleHost<'a> {
         if fn_name.is_empty() || !is_callable_function(state, fn_name) {
             return 1;
         }
-        let span = Span::new(SourceId(0), 0, 0);
-        let mut unit = HirUnit::new(state.policy.dialect);
-        let words = std::iter::once(fn_name)
-            .chain(args.iter().map(SmallBytes::as_bytes))
-            .map(|raw| unit.alloc_word(WordExpr::literal(SmallBytes::from_slice(raw), true), span))
-            .collect();
-        let root = unit.alloc_stmt(
-            Stmt::Simple(SimpleCmd {
-                assigns: Default::default(),
-                args: words,
-                redirs: Default::default(),
-            }),
-            span,
-        );
-        unit.set_root(root);
-
+        let words = std::iter::once(fn_name).chain(args.iter().map(SmallBytes::as_bytes));
+        let unit = HirUnit::command(state.policy.dialect, words);
         match self
             .vm
             .exec_hir_arc(state, world, self.builtins, self.host, Arc::new(unit))
@@ -70,45 +56,17 @@ impl<'a> SessionZleHost<'a> {
             Err(_) => 1,
         }
     }
-
-    fn eval_prompt_subst<W: OsWorld>(
-        &mut self,
-        state: &mut ShellState,
-        world: &mut W,
-        spec: &[u8],
-    ) -> Option<SmallBytes> {
-        let tmp_name = b"__osh_prompt_subst_tmp__";
-        let tmp_sym = state.intern(tmp_name);
-        state
-            .scopes
-            .push_frame(ScopeFrame::new(ScopeKind::LexicalBlock));
-        let _ = state.scopes.declare_local(
-            tmp_sym,
-            Some(Value::Scalar(SmallBytes::empty())),
-            VarFlags::LOCAL,
-        );
-
-        let script = build_prompt_subst_script(tmp_name, spec);
-        let dialect = state.policy.dialect;
-        let eval_res = self.host.eval_bytes(state, world, dialect, &script);
-        let captured = state
-            .scopes
-            .get(tmp_sym, state.policy.scope_mode)
-            .and_then(|slot| slot.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' '));
-        let _ = state.scopes.pop_frame();
-
-        eval_res.ok().and(captured)
-    }
 }
 
 impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     fn expand_prompt(&mut self, state: &mut ShellState, world: &mut W, spec: &[u8]) -> SmallBytes {
         let saved_status = state.last_status;
         if state.prompt_subst && (spec.contains(&b'$') || spec.contains(&b'`')) {
-            let subst = self.eval_prompt_subst(state, world, spec);
+            let subst = self
+                .host
+                .expand_text(state, world, SmallBytes::from_slice(spec));
             state.last_status = saved_status;
-            if let Some(expanded) = subst {
+            if let Ok(expanded) = subst {
                 return vm_expand_prompt(expanded.as_bytes(), state, world);
             }
         }
@@ -401,32 +359,6 @@ fn collect_hook_targets(state: &ShellState, hook_name: &[u8]) -> Vec<SmallBytes>
         }
     }
     targets
-}
-
-fn build_prompt_subst_script(tmp_name: &[u8], raw: &[u8]) -> Vec<u8> {
-    let mut script = Vec::with_capacity(tmp_name.len() + raw.len() + 8);
-    script.extend_from_slice(tmp_name);
-    script.extend_from_slice(b"=\"");
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < raw.len() {
-        let b = raw[i];
-        if depth == 0 && b == b'"' {
-            script.push(b'\\');
-            script.push(b'"');
-            i += 1;
-            continue;
-        }
-        if b == b'$' && matches!(raw.get(i + 1), Some(b'(' | b'{')) {
-            depth += 1;
-        } else if depth > 0 && matches!(b, b')' | b'}') {
-            depth -= 1;
-        }
-        script.push(b);
-        i += 1;
-    }
-    script.push(b'"');
-    script
 }
 
 fn extract_word_at_cursor(line: &[u8], cursor: usize) -> (usize, &[u8]) {

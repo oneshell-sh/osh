@@ -438,8 +438,8 @@ impl<'a> ZshFormatter<'a> {
                 negated,
                 timed,
             } => {
-                if *timed {
-                    self.put(b"time ");
+                if let Some(format) = timed {
+                    self.put(format.keyword());
                 }
                 if *negated {
                     if stages.len() == 1 && self.is_empty(stages[0]) {

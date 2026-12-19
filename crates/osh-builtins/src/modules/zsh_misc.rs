@@ -1,7 +1,7 @@
 //! Remaining Zsh 5.9.2 builtins: `functions`, `disable`, `enable`, `ulimit`, `times`,
 //! `disown`, `bg`, `fg`, and `vared`.
 
-use osh_core::{ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, Pgid, Pid, Signal, SmallBytes};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{AutoloadSpec, JobState, ShellState, Value};
@@ -318,11 +318,24 @@ fn toggle_disabled<W: OsWorld>(
 /// `times`
 pub(crate) fn builtin_times<W: OsWorld>(
     _args: &[SmallBytes],
-    _state: &mut ShellState,
+    state: &mut ShellState,
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    write_all_fd(world, Fd::STDOUT, b"0m0.00s 0m0.00s\n0m0.00s 0m0.00s\n")?;
+    let digits = match state.policy.dialect {
+        DialectId::Zsh => 2,
+        _ => 3,
+    };
+    let text = |time: std::time::Duration| {
+        let seconds = time.as_secs_f64();
+        let minutes = (seconds / 60.0).floor();
+        format!("{minutes}m{:.digits$}s", seconds - minutes * 60.0)
+    };
+    let (own, children) = world.cpu_times_split();
+    let out: String = [own, children]
+        .map(|spent| format!("{} {}\n", text(spent.user), text(spent.system)))
+        .concat();
+    write_all_fd(world, Fd::STDOUT, out.as_bytes())?;
     Ok(ExitStatus::SUCCESS)
 }
 

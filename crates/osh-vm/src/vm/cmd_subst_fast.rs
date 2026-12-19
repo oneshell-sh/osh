@@ -49,16 +49,18 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     body: StmtId,
 ) -> Result<Option<SmallBytes>, VmError> {
+    let traced = crate::vm::xtrace::is_xtrace_active(ctx.state);
     if let Some((
         Stmt::Pipeline {
             stages,
             pipe_stderr,
             negated: false,
-            timed: false,
+            timed: None,
         },
         _,
     )) = unit.stmt(body)
         && stages.len() >= 2
+        && !traced
     {
         return try_exec_pipeline_capture_posix_spawn(ctx, unit, stages, pipe_stderr);
     }
@@ -74,7 +76,8 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return try_read_file_subst(ctx, unit, redir);
     }
 
-    if simple.args.is_empty()
+    if traced
+        || simple.args.is_empty()
         || !simple
             .args
             .iter()
@@ -649,7 +652,7 @@ fn unwrap_simple_cmd(unit: &HirUnit, mut id: StmtId) -> Option<&SimpleCmd> {
             Stmt::Pipeline {
                 stages,
                 negated: false,
-                timed: false,
+                timed: None,
                 ..
             } if stages.len() == 1 => id = stages[0],
             _ => return None,

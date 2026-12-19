@@ -14,13 +14,13 @@ use crate::expand::expand_word_fields;
 use crate::redir::apply_redirs;
 use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::array_init::{
     AssocInitDelta, IndexedInitDelta, IndexedInitOp, apply_assoc_delta, build_bash_sparse_decl,
     eval_assoc_array_delta, eval_indexed_array_delta, promote_existing_to_dense,
 };
 use crate::vm::assign::special::AssignOutcome;
+use crate::vm::{ExecCtx, xtrace};
 
 const MAX_DENSE_ARRAY_LEN: usize = 1_048_576;
 
@@ -41,6 +41,8 @@ enum ExpandedArray {
 struct ExpandedDeclPlan {
     header_words: Vec<SmallBytes>,
     operands: Vec<ExpandedDeclOperand>,
+    /// The operands as the trace shows them.
+    traced: Vec<Vec<u8>>,
 }
 
 enum ExpandedDeclOperand {
@@ -113,7 +115,7 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let run_res = match expanded {
         None => Ok(ExitStatus::SUCCESS),
-        Some(plan) => run_decl_phase2(ctx, unit, cmd, &plan.header_words, plan.operands),
+        Some(plan) => run_decl_phase2(ctx, unit, cmd, plan),
     };
     let restore_res = saved_redirs.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
@@ -145,12 +147,20 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let mut call_args: Vec<SmallBytes> = Vec::with_capacity(hdr.pre_flags.len() + 1);
     let mut expanded_ops = Vec::with_capacity(cmd.operands.len());
+    let is_traced = xtrace::is_xtrace_active(ctx.state);
+    let mut traced = Vec::new();
     for op in &cmd.operands {
         match op {
             DeclOperand::Word(wid) => {
-                expanded_ops.push(ExpandedDeclOperand::Word(expand_word_fields(
-                    ctx, unit, *wid,
-                )?));
+                let fields = expand_word_fields(ctx, unit, *wid)?;
+                if is_traced {
+                    traced.extend(fields.iter().map(|field| {
+                        let mut text = Vec::new();
+                        xtrace::quote_operand(ctx.state, field.as_bytes(), true, &mut text);
+                        text
+                    }));
+                }
+                expanded_ops.push(ExpandedDeclOperand::Word(fields));
             }
             DeclOperand::Array(arr_a) => match arr_a.target {
                 AssignTarget::Var(sym) => {
@@ -160,11 +170,17 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                         AssignRhs::Array(items) => items.as_slice(),
                         AssignRhs::Scalar(_) => &[],
                     };
+                    let outer = is_traced.then(|| xtrace::begin_rhs(ctx));
                     let payload = if is_assoc {
-                        ExpandedArray::Assoc(eval_assoc_array_delta(ctx, unit, items)?)
+                        eval_assoc_array_delta(ctx, unit, items).map(ExpandedArray::Assoc)
                     } else {
-                        ExpandedArray::Indexed(eval_indexed_array_delta(ctx, unit, items)?)
+                        eval_indexed_array_delta(ctx, unit, items).map(ExpandedArray::Indexed)
                     };
+                    if let Some(outer) = outer {
+                        let rhs = xtrace::end_rhs(ctx, outer);
+                        traced.push(trace_array(ctx, &name, arr_a.append, &rhs));
+                    }
+                    let payload = payload?;
                     // Bash `W_COMPASSIGN`: compound array operands assign during word expansion
                     // (without applying `-r` yet) so later operands observe the array value
                     // while ordinary scalar `x=new` operands still wait for builtin dispatch.
@@ -197,16 +213,58 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(Some(ExpandedDeclPlan {
         header_words,
         operands: expanded_ops,
+        traced,
     }))
+}
+
+/// Traces an array operand, which Bash shows as an assignment of its own. Returns what the line of
+/// the command shows.
+fn trace_array<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: &SmallBytes,
+    append: bool,
+    rhs: &[u8],
+) -> Vec<u8> {
+    let operator = if append { b"+=".as_slice() } else { b"=" };
+    let text = [name.as_bytes(), operator, rhs].concat();
+    if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+        return text;
+    }
+    xtrace::emit_line(ctx.state, ctx.world, ctx.host, &text);
+    name.as_bytes().to_vec()
+}
+
+fn trace_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    header: &[SmallBytes],
+    operands: &[Vec<u8>],
+) {
+    if !xtrace::is_xtrace_active(ctx.state) {
+        return;
+    }
+    let mut words: Vec<Vec<u8>> = header
+        .iter()
+        .map(|word| {
+            let mut text = Vec::new();
+            xtrace::quote_operand(ctx.state, word.as_bytes(), false, &mut text);
+            text
+        })
+        .collect();
+    words.extend_from_slice(operands);
+    xtrace::emit_line(ctx.state, ctx.world, ctx.host, &words.join(&b' '));
 }
 
 fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     cmd: &DeclCmd,
-    header_words: &[SmallBytes],
-    expanded_ops: Vec<ExpandedDeclOperand>,
+    plan: ExpandedDeclPlan,
 ) -> Result<ExitStatus, VmError> {
+    let ExpandedDeclPlan {
+        header_words,
+        operands,
+        traced,
+    } = plan;
     let Some((cmd_word, flags)) = header_words.split_first() else {
         return Ok(ExitStatus::SUCCESS);
     };
@@ -238,15 +296,9 @@ fn run_decl_phase2<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
-    let commit_res = commit_decl_operands(
-        ctx,
-        unit,
-        cmd_name,
-        flags,
-        &hdr,
-        expanded_ops,
-        &mut agg_status,
-    );
+    trace_decl(ctx, &header_words, &traced);
+    let commit_res =
+        commit_decl_operands(ctx, unit, cmd_name, flags, &hdr, operands, &mut agg_status);
 
     if has_temp_env {
         let _ = ctx.state.scopes.pop_frame();

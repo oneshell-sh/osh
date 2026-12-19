@@ -644,7 +644,7 @@ fn module_registry_feature_gating_and_zsh_defaults() {
     assert!(sh.modules.is_param_feature_enabled(b"EPOCHSECONDS"));
     assert!(!sh.modules.is_param_feature_enabled(b"EPOCHREALTIME"));
 
-    sh.init_zsh_defaults();
+    sh.init_defaults();
     let nullcmd = sh.interner.lookup(b"NULLCMD").unwrap();
     let readnullcmd = sh.interner.lookup(b"READNULLCMD").unwrap();
     let run_help = sh.interner.lookup(b"run-help").unwrap();
@@ -670,7 +670,7 @@ fn module_registry_feature_gating_and_zsh_defaults() {
 fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
     let mut sh =
         ShellState::from_env_pairs(&[(SmallBytes::from("SHLVL"), SmallBytes::from("1+RANDOM"))]);
-    sh.init_zsh_defaults();
+    sh.init_defaults();
     let sym_shlvl = sh.interner.lookup(b"SHLVL").unwrap();
     let slot = sh.scopes.get(sym_shlvl, ScopeLookupMode::Dynamic).unwrap();
     assert_eq!(slot.value, Some(Value::Integer(2)));

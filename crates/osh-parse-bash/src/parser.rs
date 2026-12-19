@@ -7,7 +7,7 @@ use osh_core::{DialectId, Interner, SmallBytes, SourceId, Span};
 use osh_frontend::{Diagnostic, HereDocQueue, PendingHereDoc, SourceCursor, SyntaxView};
 use osh_hir::{
     AssignScope, Assignment, HereDocBody, HirUnit, ListOp, OpenMode, Redir, RedirFd, RedirId,
-    RedirKind, SimpleCmd, Stmt, StmtId, WordId,
+    RedirKind, SimpleCmd, Stmt, StmtId, TimeFormat, WordId,
 };
 use smallvec::SmallVec;
 
@@ -161,16 +161,6 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                         self.drain_heredocs()?;
                         break;
                     }
-                    TokenKind::Semi => {
-                        let _ = self.next_tok(true)?;
-                        if matches!(self.peek(true)?.kind, TokenKind::Newline | TokenKind::Eof) {
-                            if self.peek(true)?.kind == TokenKind::Newline {
-                                let _ = self.next_tok(true)?;
-                            }
-                            self.drain_heredocs()?;
-                            break;
-                        }
-                    }
                     _ => {}
                 }
                 let span = self.lexer.current_span();
@@ -255,14 +245,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
         let (mut lhs, mut prev_async) = self.parse_list_item()?;
         loop {
             if prev_async {
-                loop {
-                    self.skip_newlines()?;
-                    if self.peek(true)?.kind == TokenKind::Semi {
-                        let _ = self.next_tok(true)?;
-                        continue;
-                    }
-                    break;
-                }
+                self.skip_newlines()?;
                 if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
                     break;
                 }
@@ -285,14 +268,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                     if sep.kind == TokenKind::Newline {
                         self.drain_heredocs()?;
                     }
-                    loop {
-                        self.skip_newlines()?;
-                        if self.peek(true)?.kind == TokenKind::Semi {
-                            let _ = self.next_tok(true)?;
-                            continue;
-                        }
-                        break;
-                    }
+                    self.skip_newlines()?;
                     if stop(self.peek(true)?) || self.peek(true)?.kind == TokenKind::Eof {
                         break;
                     }
@@ -356,14 +332,19 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
 
     fn parse_pipeline(&mut self) -> Result<StmtId, Diagnostic> {
         let start_span = self.peek(true)?.span;
-        let mut timed = false;
+        let mut timed = None;
         let mut negated = false;
         loop {
             if self.is_bash() && self.peek(true)?.is_keyword(b"time") {
                 let _ = self.next_tok(true)?;
-                timed = true;
+                timed = Some(TimeFormat::Configured);
                 if self.peek(false)?.is_keyword(b"-p") {
                     let _ = self.next_tok(false)?;
+                    timed = Some(TimeFormat::Posix);
+                }
+                if self.peek(false)?.is_keyword(b"--") {
+                    let _ = self.next_tok(false)?;
+                    timed = Some(TimeFormat::Posix);
                 }
                 continue;
             }
@@ -375,7 +356,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             break;
         }
         // `!` and `time` may stand alone.
-        let ends_here = (timed || negated)
+        let ends_here = (timed.is_some() || negated)
             && matches!(
                 self.peek(true)?.kind,
                 TokenKind::Newline | TokenKind::Semi | TokenKind::Amp | TokenKind::Eof
@@ -395,7 +376,7 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
             self.skip_newlines()?;
             stages.push(self.parse_command()?);
         }
-        if stages.len() == 1 && !negated && !timed {
+        if stages.len() == 1 && !negated && timed.is_none() {
             return Ok(first);
         }
         Ok(self.unit.alloc_stmt(

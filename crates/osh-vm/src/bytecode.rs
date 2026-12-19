@@ -542,7 +542,7 @@ impl Compiler<'_> {
                 timed,
                 ..
             } => {
-                if stages.len() == 1 && !*timed {
+                if stages.len() == 1 && timed.is_none() {
                     let stage0 = stages[0];
                     if *negated {
                         self.with_suppressed_err(|c| c.compile_stmt(stage0))?;

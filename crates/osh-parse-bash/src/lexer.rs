@@ -96,6 +96,8 @@ pub(crate) struct Lexer<'src, 'view, 'c> {
     dialect: DialectId,
     frames: Vec<AliasFrame>,
     expand_next_alias: bool,
+    /// Whether the words are the items of `name=(…)`, which may start with a subscript.
+    pub(crate) in_array_items: bool,
 }
 
 impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
@@ -110,6 +112,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
             dialect,
             frames: Vec::new(),
             expand_next_alias: false,
+            in_array_items: false,
         }
     }
 

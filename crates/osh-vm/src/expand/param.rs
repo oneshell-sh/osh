@@ -2,6 +2,7 @@
 
 pub(crate) mod backref;
 mod fast;
+pub(crate) mod label;
 pub(crate) mod ops;
 pub(crate) mod quote_ops;
 pub(crate) mod slice_ops;
@@ -258,6 +259,7 @@ fn eval_param_value_full<W: OsWorld, B: BuiltinDispatcher<W>>(
         unit,
         place_unit: unit,
         param,
+        written: param,
         known: None,
         in_double_quotes,
         base_glob_eligible,
@@ -291,6 +293,8 @@ struct ParamEval<'a> {
     param: &'a ParamExpand,
     /// Replaces the value of the target.
     known: Option<ParamVal>,
+    /// The expansion in `unit` that `param` stands for, which differs if it follows a reference.
+    written: &'a ParamExpand,
     in_double_quotes: bool,
     base_glob_eligible: bool,
     base_split_eligible: bool,
@@ -309,6 +313,7 @@ impl ParamEval<'_> {
             place_unit,
             param,
             known,
+            written,
             in_double_quotes,
             base_glob_eligible,
             base_split_eligible,
@@ -403,7 +408,7 @@ impl ParamEval<'_> {
             && !wants_values_flag
             && let (ParamTarget::Named(sym), Some(sub)) = (&param.target, &param.subscript)
             && let Some(direct) =
-                match slice_ops::try_resolve_direct_scope_subscript(ctx, place_unit, *sym, sub)? {
+                match slice_ops::try_resolve_direct_scope_subscript(ctx, place_unit, *sym, param)? {
                     Some(v) => Some(v),
                     None => try_resolve_lazy_subscript(ctx, place_unit, *sym, sub)?,
                 }
@@ -502,6 +507,7 @@ impl ParamEval<'_> {
             place_unit,
             val,
             param,
+            written,
             target_sym,
             in_double_quotes,
             &mut default_glob_token,
@@ -520,7 +526,8 @@ impl ParamEval<'_> {
                     | ParamOp::Transform(_)
             )
         {
-            let label = ops::resolve_param_label(ctx.state, target_sym, &param.target);
+            let label =
+                label::evaluated_label(ctx.state, (unit, written), (place_unit, param), target_sym);
             return Err(ops::unset_error(ctx.state, label.as_deref()));
         }
 
@@ -578,6 +585,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     place_unit: &HirUnit,
     val: ParamVal,
     param: &ParamExpand,
+    written: &ParamExpand,
     target_sym: Option<Symbol>,
     in_double_quotes: bool,
     default_glob_token: &mut bool,
@@ -642,13 +650,18 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             let message = match msg {
                 Some(w) => expand_word_scalar(ctx, unit, *w)?,
-                None if *colon_null || ctx.state.policy.dialect == DialectId::Zsh => {
+                None if *colon_null && ctx.state.policy.dialect != DialectId::Zsh => {
                     SmallBytes::from("parameter null or not set")
                 }
                 None => SmallBytes::from("parameter not set"),
             };
             let text = String::from_utf8_lossy(message.as_bytes());
-            let full = match ops::resolve_param_label(ctx.state, target_sym, &param.target) {
+            let full = match label::evaluated_label(
+                ctx.state,
+                (unit, written),
+                (place_unit, param),
+                target_sym,
+            ) {
                 Some(name) => format!("{name}: {text}"),
                 None => text.into_owned(),
             };
@@ -673,7 +686,7 @@ fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
         ParamOp::Combine { op, word } => {
-            let lhs_label = ops::resolve_param_label(ctx.state, target_sym, &param.target);
+            let lhs_label = label::param_label(ctx.state, place_unit, target_sym, param);
             ops::combine_arrays(
                 ctx,
                 unit,

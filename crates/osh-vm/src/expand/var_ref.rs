@@ -16,7 +16,8 @@ use crate::expand::bash_ops::try_eval_bash_nameref_name;
 use crate::expand::exists::eval_target_exists;
 use crate::expand::lazy_params::{resolve_named_with_meta, resolve_target};
 use crate::expand::lazy_tables::check_indexed_exists;
-use crate::expand::param::ops::{found_something, resolve_param_label};
+use crate::expand::param::label::param_label;
+use crate::expand::param::ops::found_something;
 use crate::expand::param::{eval_param_value, expand_param_scalar};
 use crate::expand::subscript::{finds_first_index, try_apply_pattern_subscript};
 use crate::expand::zsh_flags::ParamVal;
@@ -75,13 +76,17 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
         });
     }
     let name = if is_bash {
-        let val = eval_param_value(ctx, unit, inner, false)?;
+        let val = match eval_param_value(ctx, unit, inner, false) {
+            // `set -u` does not change what the message says.
+            Err(VmError::Fatal(_)) if ctx.state.policy.nounset => ParamVal::Unset,
+            val => val?,
+        };
         if matches!(val, ParamVal::Unset) {
             let sym = match inner.target {
                 ParamTarget::Named(sym) => Some(sym),
                 _ => None,
             };
-            let label = resolve_param_label(ctx.state, sym, &inner.target).unwrap_or_default();
+            let label = param_label(ctx.state, unit, sym, inner).unwrap_or_default();
             return Err(VmError::Runtime(format!(
                 "{label}: invalid indirect expansion"
             )));

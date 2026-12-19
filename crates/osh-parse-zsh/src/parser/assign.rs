@@ -143,6 +143,9 @@ impl ZshParser<'_, '_, '_, '_> {
             }
             let var = self.interner.intern(name);
             let index = {
+                let start = name.len() as u32 + 1;
+                let end = start + raw.len() as u32;
+                let span = span.trim(start, span.len().saturating_sub(end));
                 let mut ctx = self.word_ctx();
                 let word = crate::param::parse_subscript_word(raw, false, span, &mut ctx)?;
                 let word_id = ctx.unit.alloc_word(word, span);

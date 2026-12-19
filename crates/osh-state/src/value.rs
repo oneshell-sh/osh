@@ -231,13 +231,14 @@ impl Value {
     ///
     /// Positive out-of-range indices on a [`Self::DenseArray`] grow the array with empty
     /// elements; on a [`Self::SparseArray`] they insert directly at the target key. Invalid
-    /// subscripts (`0` under [`ArrayBase::OneBased`], or negative indices underflowing past
-    /// index `0`) leave the value unchanged. Scalars promote to an indexed array before writing.
+    /// subscripts of a dense array (`0` under [`ArrayBase::OneBased`], or negative indices
+    /// underflowing past index `0`) leave the value unchanged. Scalars promote to an indexed array before writing.
     ///
     /// # Errors
     ///
     /// Returns [`StateError::SubscriptTooLarge`], leaving the value unchanged, when a dense array
-    /// would have to grow past [`MAX_DENSE_SUBSCRIPT`].
+    /// would have to grow past [`MAX_DENSE_SUBSCRIPT`], and [`StateError::BadSubscript`] when a
+    /// negative subscript lies before the first element of a sparse one.
     pub fn set_indexed(
         &mut self,
         idx: i64,
@@ -256,9 +257,7 @@ impl Value {
                 v[pos] = val;
             }
             Self::SparseArray(m) => {
-                let Some(key) = resolve_sparse_index(idx, m, base) else {
-                    return Ok(());
-                };
+                let key = resolve_sparse_index(idx, m, base).ok_or(StateError::BadSubscript)?;
                 m.insert(key, val);
             }
             Self::AssocArray(m) => {
@@ -269,10 +268,10 @@ impl Value {
                 if base == ArrayBase::ZeroBased {
                     let mut m = BTreeMap::new();
                     m.insert(0, existing);
-                    if let Some(key) = resolve_sparse_index(idx, &m, base) {
-                        m.insert(key, val);
-                        *self = Self::SparseArray(Box::new(m));
-                    }
+                    let key =
+                        resolve_sparse_index(idx, &m, base).ok_or(StateError::BadSubscript)?;
+                    m.insert(key, val);
+                    *self = Self::SparseArray(Box::new(m));
                 } else {
                     let mut arr = vec![existing];
                     if let Some(pos) = resolve_dense_write_index(idx, arr.len(), base) {

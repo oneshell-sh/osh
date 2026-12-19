@@ -153,7 +153,7 @@ pub(crate) fn eval_leading_zero_int(raw: &[u8], octal_zeroes: bool) -> Result<i6
 }
 
 /// Evaluates an arbitrary Zsh arithmetic expression string strictly, returning `Err` on syntax error.
-pub(super) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
+pub(crate) fn eval_arith_str_strict<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     raw: &[u8],
     depth: u8,

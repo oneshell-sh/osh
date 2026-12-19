@@ -5,6 +5,8 @@ mod signal_set;
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::ops::{Add, Sub};
+use std::time::Duration;
 
 use osh_core::{ExitStatus, Fd, NulFreeBytes, Pgid, Pid, Signal, SmallBytes};
 
@@ -409,6 +411,36 @@ pub struct PollReady {
     pub error: bool,
 }
 
+/// Processor time spent in user code and in the kernel.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct CpuTimes {
+    pub user: Duration,
+    pub system: Duration,
+}
+
+impl Add for CpuTimes {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            user: self.user + other.user,
+            system: self.system + other.system,
+        }
+    }
+}
+
+impl Sub for CpuTimes {
+    type Output = Self;
+
+    /// The time from `earlier` to `self`.
+    fn sub(self, earlier: Self) -> Self {
+        Self {
+            user: self.user.saturating_sub(earlier.user),
+            system: self.system.saturating_sub(earlier.system),
+        }
+    }
+}
+
 /// Sole OS syscall, FD, process, filesystem, and signal seam for `osh`.
 ///
 /// Production code uses [`crate::UnixWorld`]; deterministic parallel tests use
@@ -598,6 +630,17 @@ pub trait OsWorld {
     /// Returns the effective group ID (`getegid`).
     fn egid(&self) -> u32 {
         0
+    }
+
+    /// The processor time that this process and the children it waited for have used.
+    fn cpu_times(&self) -> CpuTimes {
+        let (own, children) = self.cpu_times_split();
+        own + children
+    }
+
+    /// Like [`Self::cpu_times`], with the children apart.
+    fn cpu_times_split(&self) -> (CpuTimes, CpuTimes) {
+        (CpuTimes::default(), CpuTimes::default())
     }
 
     /// Returns the host name (`gethostname`).

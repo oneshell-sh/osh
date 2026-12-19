@@ -12,6 +12,7 @@ mod funcs;
 mod opts;
 mod subscript;
 mod tied;
+mod unset;
 
 pub(crate) use emulate::builtin_emulate;
 pub(crate) use opts::{
@@ -66,6 +67,10 @@ pub(crate) fn builtin_local<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash && !is_in_function(state) {
+        write_builtin_stderr(state, world, "local", "can only be used in a function");
+        return Ok(ExitStatus::FAILURE);
+    }
     run_typeset("local", args, VarFlags::empty(), true, state, world, host)
 }
 

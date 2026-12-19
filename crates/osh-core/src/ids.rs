@@ -238,6 +238,18 @@ impl Span {
         Self { source, start, end }
     }
 
+    /// The part of `self` without its first `head` and last `tail` bytes.
+    #[must_use]
+    pub const fn trim(self, head: u32, tail: u32) -> Self {
+        let end = self.end.saturating_sub(tail);
+        let start = self.start.saturating_add(head);
+        Self {
+            source: self.source,
+            start: if start < end { start } else { end },
+            end,
+        }
+    }
+
     /// Returns the span byte length (`0` if `end <= start`).
     #[inline]
     #[must_use]

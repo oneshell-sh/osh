@@ -2,6 +2,7 @@
 
 use osh_core::{SmallBytes, Symbol};
 use osh_hir::{BashTransform, CaseMode};
+use osh_state::ShellState;
 use osh_state::{Value, bash_attribute_letters};
 use osh_sys::OsWorld;
 
@@ -24,7 +25,9 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
     match op {
         BashTransform::Quote => val.map_strings(|s| bash_quote_value(s.as_bytes())),
         BashTransform::Escapes => val.map_strings(|s| decode_bash_ansi_escapes(s.as_bytes())),
-        BashTransform::Prompt => val.map_strings(|s| expand_bash_prompt_escapes(ctx, s.as_bytes())),
+        BashTransform::Prompt => {
+            val.map_strings(|s| expand_bash_prompt_escapes(ctx.state, ctx.world, s.as_bytes()))
+        }
         BashTransform::Upper => val.map_strings(|s| to_upper_bytes(s, indexing)),
         BashTransform::UpperFirst => val
             .map_strings(|s| transform_case_string(s, CaseMode::UpperFirst, true, None, indexing)),
@@ -193,8 +196,9 @@ fn read_hex_digits(slice: &[u8], max_digits: usize) -> (u32, usize) {
     (val, n)
 }
 
-fn expand_bash_prompt_escapes<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
+pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
+    state: &ShellState,
+    world: &W,
     input: &[u8],
 ) -> SmallBytes {
     let mut out = Vec::with_capacity(input.len());
@@ -226,21 +230,21 @@ fn expand_bash_prompt_escapes<W: OsWorld, B: BuiltinDispatcher<W>>(
                     i += 2;
                 }
                 b'$' => {
-                    out.push(if ctx.world.euid() == 0 { b'#' } else { b'$' });
+                    out.push(if world.euid() == 0 { b'#' } else { b'$' });
                     i += 2;
                 }
                 b'h' => {
-                    let host = ctx.world.hostname();
+                    let host = world.hostname();
                     let short = host.as_bytes().split(|&b| b == b'.').next().unwrap_or(b"");
                     out.extend_from_slice(short);
                     i += 2;
                 }
                 b'H' => {
-                    out.extend_from_slice(ctx.world.hostname().as_bytes());
+                    out.extend_from_slice(world.hostname().as_bytes());
                     i += 2;
                 }
                 b's' => {
-                    let arg0 = ctx.state.arg0.as_bytes();
+                    let arg0 = state.arg0.as_bytes();
                     let base = arg0.rsplit(|&b| b == b'/').next().unwrap_or(b"bash");
                     out.extend_from_slice(base);
                     i += 2;
@@ -254,8 +258,7 @@ fn expand_bash_prompt_escapes<W: OsWorld, B: BuiltinDispatcher<W>>(
                     i += 2;
                 }
                 b'w' | b'W' => {
-                    let cwd = ctx
-                        .world
+                    let cwd = world
                         .getcwd()
                         .map(|c| c.as_bytes().to_vec())
                         .unwrap_or_else(|_| b"/".to_vec());
@@ -268,8 +271,8 @@ fn expand_bash_prompt_escapes<W: OsWorld, B: BuiltinDispatcher<W>>(
                     i += 2;
                 }
                 b'u' => {
-                    if let Some(sym) = ctx.state.interner.lookup(b"USER")
-                        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    if let Some(sym) = state.interner.lookup(b"USER")
+                        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
                         && let Some(ref val) = slot.value
                     {
                         out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());

@@ -139,14 +139,7 @@ fn zle_invoke_widget<W: OsWorld>(
             } else {
                 None
             };
-            let mut cmd = Vec::with_capacity(func_name.len() + 16);
-            cmd.extend_from_slice(&shell_quote_zsh(func_name.as_bytes()));
-            for a in rest {
-                cmd.push(b' ');
-                cmd.extend_from_slice(&shell_quote_zsh(a.as_bytes()));
-            }
-            let dialect = state.policy.dialect;
-            let status_res = host.eval_bytes(state, world, dialect, &cmd);
+            let status_res = host.call_function(state, world, func_name.as_bytes(), rest);
             if let Some((sym, prev)) = saved_widget {
                 let policy = std::sync::Arc::clone(&state.policy);
                 match prev {

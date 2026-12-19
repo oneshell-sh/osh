@@ -87,7 +87,11 @@ pub(crate) fn builtin_return<W: OsWorld>(
     }
     let code = match count_arg("return", args, state, world, host)? {
         CountArg::Absent => state.last_status,
-        CountArg::Number(n) if state.policy.dialect == DialectId::Zsh => ExitStatus(n as i32),
+        CountArg::Number(n) if state.policy.dialect == DialectId::Zsh => {
+            // The result of a function that `functions -M` made callable in arithmetic.
+            state.last_arith_val = (n, false, 0.0);
+            ExitStatus(n as i32)
+        }
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
         CountArg::Invalid => ExitStatus::MISUSE,
     };

@@ -343,7 +343,7 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
             stages: smallvec![st1, st2],
             pipe_stderr: smallvec![false, false],
             negated: false,
-            timed: false,
+            timed: None,
         },
         span(),
     );

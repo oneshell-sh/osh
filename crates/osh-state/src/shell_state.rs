@@ -94,6 +94,9 @@ pub struct ShellState {
     /// How many lines came before the text being run: those already read from standard input, or
     /// those above an `eval`, from which Bash goes on counting.
     pub text_line_base: u32,
+    /// What `$0` is in the next function that starts, if not its name. A math function goes by the
+    /// name in the expression.
+    pub next_arg0: Option<SmallBytes>,
     pub autoloads: AutoloadTable,
     pub zstyles: ZStyleTable,
     pub widgets: WidgetTable,
@@ -184,6 +187,7 @@ impl ShellState {
             command_source: CommandSource::File,
             current_lineno: 0,
             text_line_base: 0,
+            next_arg0: None,
             autoloads: AutoloadTable::new(),
             zstyles: ZStyleTable::new(),
             widgets: WidgetTable::new(),
@@ -405,11 +409,11 @@ impl ShellState {
             self.script_name.clone()
         };
         let function_argzero = self.hot_opt(HotOptions::FUNCTION_ARGZERO);
-        let saved_arg0 = if function_argzero && let Some(f) = fn_name {
-            Some(std::mem::replace(&mut self.arg0, f))
-        } else {
-            None
-        };
+        let saved_arg0 = self
+            .next_arg0
+            .take()
+            .or_else(|| fn_name.filter(|_| function_argzero))
+            .map(|name| std::mem::replace(&mut self.arg0, name));
         let saved_traps = (!self.traps.is_empty()).then(|| Box::new(self.traps.clone()));
         let saved_trap_fns = (!self.active_trap_fns.is_empty()).then(|| {
             Box::new(
@@ -556,11 +560,16 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub fn in_function(&self) -> bool {
-        self.scopes
-            .frames
-            .iter()
-            .rev()
-            .any(|f| matches!(f.kind, ScopeKind::Function { .. }))
+        self.enclosing_function().is_some()
+    }
+
+    /// The name of the innermost shell function being executed.
+    #[must_use]
+    pub fn enclosing_function(&self) -> Option<Symbol> {
+        self.scopes.frames.iter().rev().find_map(|f| match f.kind {
+            ScopeKind::Function { name, .. } => Some(name),
+            _ => None,
+        })
     }
 
     /// Records `sym` as an active `TRAP*` function so `LOCAL_TRAPS` restores it in O(1) common case.
@@ -645,10 +654,9 @@ impl ShellState {
             .tie_vars(sym_fpath_upper, sym_fpath_lower, b':', false);
     }
 
-    /// Seeds Zsh 5.9 startup defaults (`NULLCMD=cat`, `READNULLCMD=more`, `alias run-help=man`,
-    /// `alias which-command=whence`) when running in [`DialectId::Zsh`], preserving any
+    /// Seeds the parameters and aliases that the dialect starts with, preserving any
     /// preexisting environment or alias bindings.
-    pub fn init_zsh_defaults(&mut self) {
+    pub fn init_defaults(&mut self) {
         let shlvl_sym = self.intern_str("SHLVL");
         let cur_shlvl = self
             .scopes
@@ -659,12 +667,15 @@ impl ShellState {
             });
         self.scopes
             .seed_global_special_int(shlvl_sym, i64::from(cur_shlvl.saturating_add(1)));
-        if self.policy.dialect != DialectId::Zsh {
-            return;
-        }
         let policy = Arc::clone(&self.policy);
         let mode = policy.scope_mode;
-        for (name, val) in [("NULLCMD", "cat"), ("READNULLCMD", "more")] {
+        let is_zsh = policy.dialect == DialectId::Zsh;
+        let params: &[(&str, &str)] = if is_zsh {
+            &[("NULLCMD", "cat"), ("READNULLCMD", "more")]
+        } else {
+            &[("PS4", "+ ")]
+        };
+        for &(name, val) in params {
             let sym = self.intern_str(name);
             if self.scopes.get(sym, mode).is_none() {
                 let _ = self.scopes.set_var(
@@ -674,6 +685,9 @@ impl ShellState {
                     &policy,
                 );
             }
+        }
+        if !is_zsh {
+            return;
         }
         for (alias_name, exp) in [("run-help", "man"), ("which-command", "whence")] {
             let sym = self.intern_str(alias_name);

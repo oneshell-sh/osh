@@ -285,7 +285,6 @@ impl ShellVm {
                 Op::ExecCondCmd(cond_id) => {
                     state.zerr_already_fired = false;
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                    crate::vm::xtrace::emit_xtrace_cond(&mut ctx, unit, cond_id);
                     state.last_status = eval_cond_status(&mut ctx, unit, cond_id)?;
                     check_err_action(state, world, host)
                 }
@@ -426,7 +425,7 @@ impl ShellVm {
                 }
                 Op::SelectNext { var, exit_pc } => {
                     let frame = frames.last_mut().expect("active frame");
-                    step_select_next(frame, state, world, host, var, exit_pc)?;
+                    step_select_next(frame, chunk, state, world, host, var, exit_pc)?;
                     Ok(ControlFlow::Normal)
                 }
                 Op::RepeatInit { count_word } => {
@@ -457,6 +456,7 @@ impl ShellVm {
                 }
                 Op::CaseInit(scrutinee_word) => {
                     let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+                    crate::vm::xtrace::trace_case_head(&mut ctx, unit, scrutinee_word);
                     let scrutinee = expand_word_scalar(&mut ctx, unit, scrutinee_word)?;
                     let frame = frames.last_mut().expect("active frame");
                     frame.case_stack.push(ActiveCase {
@@ -594,14 +594,19 @@ impl ShellVm {
         let mut matched = false;
         {
             let mut ctx = ExecCtx::new(state, world, builtins, host, self);
+            let mut tried = Vec::new();
             for pat_word in patterns {
                 let pat_bytes = expand_word_pattern(&mut ctx, unit, pat_word)?;
+                if crate::vm::xtrace::is_xtrace_active(ctx.state) {
+                    tried.push(pat_bytes.clone());
+                }
                 let pat = compile_pattern_bytes(pat_bytes.as_bytes(), opts);
                 if pat.is_match(scrutinee.as_bytes()) {
                     matched = true;
                     break;
                 }
             }
+            crate::vm::xtrace::trace_case_arm(&mut ctx, scrutinee.as_bytes(), &tried);
         }
         let frame = frames.last_mut().expect("active frame");
         if matched {

@@ -16,7 +16,6 @@ use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
 use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
 use crate::vm::assign::append::{
     append_value_fallback, apply_array_append_assign, try_append_scalar_in_place,
 };
@@ -28,6 +27,7 @@ use crate::vm::assign::special::{
 };
 pub(crate) use crate::vm::assign::subscript::assign_element;
 use crate::vm::assign::subscript::{apply_nameref_subscript_write, apply_subscript_assignment};
+use crate::vm::{ExecCtx, xtrace};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum PathVarKind {
@@ -44,26 +44,36 @@ pub(crate) fn apply_assignments<W: OsWorld, B: BuiltinDispatcher<W>>(
     env_prefix: bool,
 ) -> Result<AssignOutcome, VmError> {
     let restricted = ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED);
-    for assign in assigns {
+    let apply = |ctx: &mut ExecCtx<'_, W, B>, assign: &Assignment| {
         let scope = if env_prefix {
             AssignScope::EnvPrefix
         } else {
             assign.scope
         };
-        match &assign.target {
+        let outcome = match &assign.target {
             AssignTarget::Var(sym) => {
-                if apply_var_assignment(ctx, unit, assign, *sym, scope, env_prefix, restricted)?
-                    == AssignOutcome::AbortCommand
-                {
-                    return Ok(AssignOutcome::AbortCommand);
-                }
+                apply_var_assignment(ctx, unit, assign, *sym, scope, env_prefix, restricted)?
             }
             AssignTarget::Subscript { var, index } => {
                 apply_subscript_assignment(ctx, unit, assign, *var, *index, scope, env_prefix)?;
+                AssignOutcome::Ok
+            }
+        };
+        Ok::<_, VmError>((outcome != AssignOutcome::Ok).then_some(outcome))
+    };
+    let stopped = if xtrace::is_xtrace_active(ctx.state) && !assigns.is_empty() {
+        xtrace::trace_assigns(ctx, unit, assigns, apply)?
+    } else {
+        let mut stopped = None;
+        for assign in assigns {
+            stopped = apply(ctx, assign)?;
+            if stopped.is_some() {
+                break;
             }
         }
-    }
-    Ok(AssignOutcome::Ok)
+        stopped
+    };
+    Ok(stopped.unwrap_or(AssignOutcome::Ok))
 }
 
 fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -486,6 +496,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
         AssignRhs::Scalar(word_id) => {
             if ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN) && !existing_is_assoc {
                 let raw_word = expand_word_scalar(ctx, unit, *word_id)?;
+                xtrace::record_scalar(ctx, raw_word.as_bytes());
                 if raw_word
                     .as_bytes()
                     .iter()
@@ -504,6 +515,7 @@ fn eval_fresh_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok((val, false));
             }
             let raw = expand_word_scalar(ctx, unit, *word_id)?;
+            xtrace::record_scalar(ctx, raw.as_bytes());
             let val = attr.scalar(raw, |text| coerce_scalar_to_arith(ctx, text, 0))?;
             Ok((val, false))
         }

@@ -576,9 +576,19 @@ fn zle_bindkey_and_compdef_builtins() {
             _: &mut ShellState,
             _: &mut MockWorld,
             _: DialectId,
-            source: &[u8],
+            _: &[u8],
         ) -> Result<ExitStatus, VmError> {
-            self.0.push(source.to_vec());
+            Ok(ExitStatus::SUCCESS)
+        }
+        fn call_function(
+            &mut self,
+            _: &mut ShellState,
+            _: &mut MockWorld,
+            name: &[u8],
+            args: &[SmallBytes],
+        ) -> Result<ExitStatus, VmError> {
+            let args: Vec<_> = args.iter().map(SmallBytes::as_bytes).collect();
+            self.0.push([name, &args.join(&b' ')].join(&b' '));
             Ok(ExitStatus::SUCCESS)
         }
         fn source_file(

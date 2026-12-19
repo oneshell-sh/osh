@@ -44,6 +44,14 @@ impl OsrArray {
         }
     }
 
+    /// Whether `index` lies before the first element of a Bash array, which Tier-1 warns about.
+    pub(super) fn is_bad_index(&self, index: i64, one_based: bool) -> bool {
+        match self {
+            Self::Sparse(map) => index < 0 && sparse_key(map, index, one_based).is_none(),
+            Self::Dense(_) => false,
+        }
+    }
+
     /// Returns the storage position for a write, or `None` when Tier-1 must handle it.
     fn write_pos(&self, index: i64, one_based: bool) -> Option<usize> {
         match self {

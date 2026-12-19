@@ -1,10 +1,10 @@
 //! Special parameter assignment handlers (`aliases`, `functions`, `UID`, `RESTRICTED`, `WARN_NESTED_VAR`).
 
+use std::sync::Arc;
+
 use osh_core::{Fd, SmallBytes, Symbol};
 use osh_hir::{HirUnit, WordId, WordPart};
-use osh_state::{
-    HotOptions, ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript,
-};
+use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, check_dense_subscript};
 use osh_sys::OsWorld;
 use rustc_hash::FxHashMap;
 
@@ -103,133 +103,6 @@ pub(crate) fn advance_exec_opt_scan(
     if skip_next {
         *next_no_glob = true;
     }
-}
-
-/// Formats a Zsh `select` menu in column-major layout respecting `$COLUMNS`, `$LINES`,
-/// and multibyte display widths (`Src/loop.c::selectlist`).
-pub(crate) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Vec<u8> {
-    let read_dim = |name: &[u8], default: usize| -> usize {
-        state
-            .interner
-            .lookup(name)
-            .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
-            .and_then(|slot| slot.value.as_ref())
-            .and_then(|val| {
-                std::str::from_utf8(val.to_scalar_bytes(b' ').as_bytes())
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-            })
-            .filter(|&n| n > 0)
-            .unwrap_or(default)
-    };
-    let cols = read_dim(b"COLUMNS", 80);
-    let lines = read_dim(b"LINES", 24);
-    let utf8 =
-        state.hot_opt(HotOptions::MULTIBYTE) && crate::expand::locale::is_utf8_locale_state(state);
-
-    let ndigits = items.len().max(1).to_string().len();
-    let longest = items
-        .iter()
-        .map(|it| select_display_width(it.as_bytes(), utf8))
-        .max()
-        .unwrap_or(0);
-    let fw = ndigits + 2 + longest + 2;
-    let avail = cols.saturating_sub(1);
-    let ncols = avail / fw.max(1);
-    let mut out = Vec::new();
-    if ncols == 0 {
-        let max_rows = if lines > 2 {
-            (lines - 2).min(items.len())
-        } else {
-            items.len()
-        };
-        for (i, item) in items.iter().take(max_rows).enumerate() {
-            out.extend_from_slice(format!("{}) ", i + 1).as_bytes());
-            out.extend_from_slice(item.as_bytes());
-            out.push(b'\n');
-        }
-        return out;
-    }
-    let colw = avail / ncols;
-    let nrows = items.len().div_ceil(ncols);
-    let page_rows = if lines > 2 {
-        (lines - 2).min(nrows)
-    } else {
-        nrows
-    };
-    for row in 0..page_rows {
-        for col in 0..ncols {
-            let idx = col * nrows + row;
-            if idx >= items.len() {
-                break;
-            }
-            let num = format!("{}) ", idx + 1);
-            let item = items[idx].as_bytes();
-            let used = num.len() + select_display_width(item, utf8);
-            out.extend_from_slice(num.as_bytes());
-            out.extend_from_slice(item);
-            let pad = colw.saturating_sub(used);
-            out.resize(out.len() + pad, b' ');
-        }
-        out.push(b'\n');
-    }
-    out
-}
-
-fn select_display_width(bytes: &[u8], utf8: bool) -> usize {
-    if !utf8 {
-        return bytes.len();
-    }
-    let mut width = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] < 0x80 {
-            if bytes[i] >= 0x20 && bytes[i] != 0x7f {
-                width += 1;
-            }
-            i += 1;
-        } else if let Some(ch) = crate::expand::locale::decode_first_utf8_char(&bytes[i..]) {
-            width += unicode_char_display_width(ch);
-            i += ch.len_utf8();
-        } else {
-            width += 1;
-            i += 1;
-        }
-    }
-    width
-}
-
-fn unicode_char_display_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200F
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-            | 0xFEFF
-    ) {
-        return 0;
-    }
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
 }
 
 /// Returns `true` when the `builtin` precommand modifier is neither disabled nor shadowed by a
@@ -358,11 +231,12 @@ pub(crate) fn set_option_entry<W: OsWorld>(
             return;
         }
     };
-    let ok = std::str::from_utf8(key)
-        .ok()
-        .is_some_and(|name| state.set_zsh_option(name, on).is_ok());
-    if !ok {
-        let msg = format!("can't change option: {}", String::from_utf8_lossy(key));
+    let name = String::from_utf8_lossy(key);
+    if state.set_zsh_option(&name, on).is_err() {
+        let msg = match ShellState::resolve_option(&name) {
+            Some(_) => format!("can't change option: {name}"),
+            None => format!("no such option: {name}"),
+        };
         crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
     }
 }
@@ -391,6 +265,17 @@ pub(crate) fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     name: &[u8],
     body: &[u8],
 ) {
+    let dialect = ctx.state.policy.dialect;
+    if let Some(parser) = ctx.vm.runtime_parser.map(|select| select(dialect)) {
+        let opts = ctx.state.syntax;
+        let interner = Arc::make_mut(&mut ctx.state.interner);
+        if let Err(error) = (parser.commands)(interner, &opts, body) {
+            for message in [error.as_str(), "invalid function definition"] {
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, message.as_bytes());
+            }
+            return;
+        }
+    }
     let mut script = Vec::with_capacity(name.len() + body.len() + 24);
     script.extend_from_slice(b"function -- '");
     for &b in name {
@@ -403,7 +288,6 @@ pub(crate) fn define_function_from_body<W: OsWorld, B: BuiltinDispatcher<W>>(
     script.extend_from_slice(b"' {\n");
     script.extend_from_slice(body);
     script.extend_from_slice(b"\n}");
-    let dialect = ctx.state.policy.dialect;
     let _ = ctx.host.eval_bytes(ctx.state, ctx.world, dialect, &script);
 }
 

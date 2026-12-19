@@ -7,7 +7,7 @@ use osh_core::{Fd, SmallBytes};
 use osh_state::ShellState;
 use osh_state::comp_state::{CompGroup, CompMatch, CompMenuState};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError};
+use osh_vm::{EvalHost, VmError, expand_prompt_with_host};
 
 use crate::util::{shell_quote_zsh, write_all_fd};
 
@@ -262,13 +262,13 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
         let visible_matches: Vec<&CompMatch> = g.matches.iter().filter(|m| !m.hidden).collect();
         if !visible_matches.is_empty() {
             for exp in &g.explanations {
-                let rendered = expand_description_prompt(exp.as_bytes(), state, world, host);
+                let rendered = expand_prompt_with_host(exp.as_bytes(), state, world, host);
                 if !any {
                     out.extend_from_slice(b"\r\n");
                     any = true;
                 }
-                out.extend_from_slice(&rendered);
-                if !rendered.ends_with(b"\n") {
+                out.extend_from_slice(rendered.as_bytes());
+                if !rendered.as_bytes().ends_with(b"\n") {
                     out.extend_from_slice(b"\r\n");
                 }
             }
@@ -295,13 +295,13 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
             }
         }
         for msg in &g.messages {
-            let rendered = expand_description_prompt(msg.as_bytes(), state, world, host);
+            let rendered = expand_prompt_with_host(msg.as_bytes(), state, world, host);
             if !any {
                 out.extend_from_slice(b"\r\n");
                 any = true;
             }
-            out.extend_from_slice(&rendered);
-            if !rendered.ends_with(b"\n") {
+            out.extend_from_slice(rendered.as_bytes());
+            if !rendered.as_bytes().ends_with(b"\n") {
                 out.extend_from_slice(b"\r\n");
             }
         }
@@ -311,30 +311,4 @@ pub(crate) fn emit_completion_list<W: OsWorld>(
         write_all_fd(world, Fd::STDOUT, &out)?;
     }
     Ok(())
-}
-
-/// Expands Zsh prompt escapes (`%F{..}`, `%5F`, `%f`, `%B`, `%b`, `%U`, `%u`, `%S`, `%s`, `%%`)
-/// inside completion `-X` / `-x` format strings (Y01 test 9: workers/42164).
-fn expand_description_prompt<W: OsWorld>(
-    spec: &[u8],
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Vec<u8> {
-    if !spec.contains(&b'%') {
-        return spec.to_vec();
-    }
-    // Delegate to Zsh `print -Pn` style prompt expansion via `${(%):-...}`!
-    let mut script = Vec::with_capacity(spec.len() + 32);
-    script.extend_from_slice(b"__osh_comp_fmt=${(%):-");
-    script.extend_from_slice(&shell_quote_zsh(spec));
-    script.extend_from_slice(b"}");
-    let dialect = state.policy.dialect;
-    if host.eval_bytes(state, world, dialect, &script).is_ok() {
-        let expanded = super::read_comp_scalar(state, b"__osh_comp_fmt");
-        let sym = state.intern(b"__osh_comp_fmt");
-        let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
-        return expanded.as_bytes().to_vec();
-    }
-    spec.to_vec()
 }

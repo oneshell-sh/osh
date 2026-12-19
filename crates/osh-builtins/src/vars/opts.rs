@@ -142,7 +142,7 @@ fn run_unset<W: OsWorld>(
             && is_valid_ident(var_name)
         {
             if let Some(sym) = state.interner.lookup(var_name)
-                && !unset_array_element(sym, key, state, world, host)?
+                && !super::unset::unset_array_element(sym, key, state, world, host)?
             {
                 status = ExitStatus::FAILURE;
             }
@@ -225,7 +225,13 @@ fn run_unset<W: OsWorld>(
                 .scopes
                 .resolve_nameref_subscript(sym, state.policy.scope_mode)
             {
-                if !unset_array_element(target_sym, sub.as_bytes(), state, world, host)? {
+                if !super::unset::unset_array_element(
+                    target_sym,
+                    sub.as_bytes(),
+                    state,
+                    world,
+                    host,
+                )? {
                     status = ExitStatus::FAILURE;
                 }
                 continue;
@@ -256,56 +262,6 @@ fn run_unset<W: OsWorld>(
     }
 
     Ok(status)
-}
-
-fn unset_array_element<W: OsWorld>(
-    sym: Symbol,
-    key: &[u8],
-    state: &mut ShellState,
-    world: &mut W,
-    host: &mut dyn EvalHost<W>,
-) -> Result<bool, VmError> {
-    if state.policy.dialect == DialectId::Bash && matches!(key, b"@" | b"*") {
-        let reveal_outer = !state.get_bash_shopt("localvar_unset").unwrap_or(false);
-        if let Err(err) = state
-            .scopes
-            .unset_var_bash(sym, state.policy.scope_mode, reveal_outer)
-        {
-            report_unset_err(state, world, "unset", &err);
-            return Ok(false);
-        }
-        return Ok(true);
-    }
-    let Some(mut val) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
-    else {
-        return Ok(true);
-    };
-    let changed = match &mut val {
-        Value::AssocArray(map) => {
-            map.remove(key);
-            true
-        }
-        Value::SparseArray(_) | Value::DenseArray(_) => {
-            let idx = crate::util::eval_arith_int_arg(key, state, world, host)?;
-            val.unset_indexed(idx, state.policy.array_base);
-            true
-        }
-        _ => false,
-    };
-    if changed {
-        let policy = state.policy.clone();
-        if let Err(err) = state
-            .scopes
-            .set_var(sym, val, AssignScope::Default, &policy)
-        {
-            report_unset_err(state, world, "unset", &err);
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// `unfunction name ...` (Zsh alias for `unhash -f`)
@@ -686,7 +642,7 @@ fn run_setopt<W: OsWorld>(
     Ok(status)
 }
 
-fn report_unset_err<W: OsWorld>(
+pub(super) fn report_unset_err<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
     cmd_name: &str,

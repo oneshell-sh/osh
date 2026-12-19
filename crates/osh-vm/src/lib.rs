@@ -63,6 +63,7 @@ pub use bytecode::{
 };
 pub use cond::{eval_cond, eval_file_binary, eval_file_unary, is_nameref};
 pub use error::{ControlFlow, VmError};
+pub use expand::param::label::name_element;
 pub use expand::{
     Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,
     expand_word_pattern, expand_word_scalar,
@@ -79,6 +80,6 @@ pub use vm::fd_ops::{
 };
 pub use vm::launch_error::LaunchError;
 pub use vm::{
-    ExecCtx, ShellVm, check_interactive_exit_jobs, format_job_state_label, notify_done_jobs,
-    reap_and_notify_bg_jobs, reap_completed_bg_jobs,
+    ExecCtx, SIG_EXIT, ShellVm, check_interactive_exit_jobs, format_job_state_label,
+    notify_done_jobs, reap_and_notify_bg_jobs, reap_completed_bg_jobs, run_trap_text, signal_arg,
 };

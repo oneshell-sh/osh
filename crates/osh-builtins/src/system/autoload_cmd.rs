@@ -192,21 +192,7 @@ fn exec_autoload_dash_x<W: OsWorld>(
         }
         return Ok(ExitStatus::FAILURE);
     }
-    let mut invoke = fn_name;
-    for arg in &positional {
-        invoke.push(b' ');
-        invoke.push(b'\'');
-        for &b in arg.as_bytes() {
-            if b == b'\'' {
-                invoke.extend_from_slice(b"'\\''");
-            } else {
-                invoke.push(b);
-            }
-        }
-        invoke.push(b'\'');
-    }
-    let dialect = state.policy.dialect;
-    host.eval_bytes(state, world, dialect, &invoke)
+    host.call_function(state, world, &fn_name, &positional)
 }
 
 /// Eagerly loads an autoloaded function into `state.functions`, preserving its source path.

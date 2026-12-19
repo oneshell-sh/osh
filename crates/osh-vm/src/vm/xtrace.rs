@@ -1,20 +1,34 @@
-//! Zsh `XTRACE` (`set -x` / `setopt xtrace` / `functions -t`/`-T`) trace emission.
+//! The trace of `set -x`, `setopt xtrace` and `functions -t`/`-T`.
+
+mod assign;
+mod bash;
+mod compound;
+mod cond;
+
+pub(crate) use assign::{
+    Element, Recorder, begin_rhs, end_assigns, end_rhs, is_recording, record_array, record_scalar,
+    trace_assigns,
+};
+pub(crate) use compound::{
+    ArithPlace, eval_traced_arith, trace_case_arm, trace_case_head, trace_loop_head,
+    trace_loop_value,
+};
+pub(crate) use cond::{begin_cond, cond_operator, cond_term, end_cond};
 
 use std::sync::Arc;
 
-use osh_core::{Fd, SmallBytes};
-use osh_hir::{ArithId, CondExpr, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
-use osh_state::{HotOptions, ScopeKind, ShellState};
+use osh_core::{DialectId, Fd, SmallBytes};
+use osh_hir::{ArithId, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
+use osh_state::{HotOptions, ScopeKind, ShellState, TraceSink};
 use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, Op, compile_hir_subroot};
 use crate::error::VmError;
 use crate::vm::{CallFrame, ShellVm};
 
-use crate::expand::{expand_prompt, expand_word_pattern, expand_word_scalar};
+use crate::expand::expand_prompt;
 use crate::redir::write_all_fd;
-use crate::traits::BuiltinDispatcher;
-use crate::vm::ExecCtx;
+use crate::traits::EvalHost;
 use crate::vm::exec::is_zsh_decl_builtin;
 
 const DEFAULT_PS4: &[u8] = b"+%N:%i> ";
@@ -84,67 +98,44 @@ fn expand_ps4<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
     expand_prompt(rewritten.as_bytes(), state, world)
 }
 
-/// Emits an `xtrace` line for assignment-only simple commands (`var=val ... `).
-pub(crate) fn emit_xtrace_assigns<W: OsWorld>(
-    state: &ShellState,
+/// Starts a line of the trace with the prompt.
+fn start_line<W: OsWorld>(
+    state: &mut ShellState,
     world: &mut W,
-    assigns: &[osh_hir::Assignment],
-) {
-    if !is_xtrace_active(state) || assigns.is_empty() {
-        return;
+    host: &mut dyn EvalHost<W>,
+) -> Vec<u8> {
+    if is_zsh(state) {
+        expand_ps4(state, world).as_bytes().to_vec()
+    } else {
+        bash::prompt(state, world, host)
     }
-    let ps4 = expand_ps4(state, world);
-    let mut line = Vec::with_capacity(ps4.len() + assigns.len() * 16 + 2);
-    line.extend_from_slice(ps4.as_bytes());
-    let mut wrote = false;
-    for assign in assigns {
-        let osh_hir::AssignTarget::Var(sym) = assign.target else {
-            continue;
-        };
-        let Some(name) = state.interner.try_resolve(sym) else {
-            continue;
-        };
-        let Some(slot) = state.scopes.get(sym, state.policy.scope_mode) else {
-            continue;
-        };
-        let Some(ref val) = slot.value else {
-            continue;
-        };
-        line.extend_from_slice(name);
-        line.push(b'=');
-        if val.is_array() {
-            line.push(b'(');
-            for (idx, elem) in val.as_slice_elements().iter().enumerate() {
-                if idx > 0 {
-                    line.push(b' ');
-                }
-                quote_xtrace_word(elem.as_bytes(), &mut line);
-            }
-            line.push(b')');
-        } else {
-            let scalar = val.to_scalar_bytes(b' ');
-            quote_xtrace_word(scalar.as_bytes(), &mut line);
-        }
-        line.push(b' ');
-        wrote = true;
-    }
-    if !wrote {
-        return;
-    }
-    line.push(b'\n');
-    write_xtrace_line(state, world, &line);
 }
 
-#[inline]
-fn write_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
+fn write_line<W: OsWorld>(state: &ShellState, world: &mut W, line: &[u8]) {
     let out_fd = match &state.xtrace_fd {
-        osh_state::TraceSink::CurrentStderr => Some(Fd::STDERR),
-        osh_state::TraceSink::Saved(h) => h.current(),
-        osh_state::TraceSink::Closed => None,
+        TraceSink::CurrentStderr => bash_xtrace_fd(state).or(Some(Fd::STDERR)),
+        TraceSink::Saved(h) => bash_xtrace_fd(state).or_else(|| h.current()),
+        TraceSink::Closed => bash_xtrace_fd(state),
     };
     if let Some(fd) = out_fd {
         let _ = write_all_fd(world, fd, line);
     }
+}
+
+/// The descriptor in `BASH_XTRACEFD`, where Bash writes the trace.
+fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
+    if state.policy.dialect != DialectId::Bash {
+        return None;
+    }
+    let sym = state.interner.lookup(b"BASH_XTRACEFD")?;
+    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
+    Fd::new(std::str::from_utf8(text.as_bytes()).ok()?.parse().ok()?).ok()
+}
+
+#[inline]
+fn is_zsh(state: &ShellState) -> bool {
+    state.policy.dialect == DialectId::Zsh
 }
 
 /// Formats a single word for `xtrace` stderr output using Zsh-style quoting.
@@ -157,7 +148,7 @@ pub(crate) fn quote_xtrace_word(word: &[u8], out: &mut Vec<u8>) {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'-' | b',' | b'='
+                b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'-' | b',' | b'!'
             )
     });
     if safe {
@@ -175,117 +166,72 @@ pub(crate) fn quote_xtrace_word(word: &[u8], out: &mut Vec<u8>) {
     out.push(b'\'');
 }
 
-/// Emits a raw trace line (`$PS4` + `body` + `\n`) to `Fd::STDERR` if `XTRACE` is active.
-pub(crate) fn emit_xtrace_line<W: OsWorld>(state: &ShellState, world: &mut W, body: &[u8]) {
+/// Writes a line of the trace, if the trace is on.
+pub(crate) fn emit_line<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    body: &[u8],
+) {
     if !is_xtrace_active(state) {
         return;
     }
-    let ps4 = expand_ps4(state, world);
-    let mut line = Vec::with_capacity(ps4.len() + body.len() + 1);
-    line.extend_from_slice(ps4.as_bytes());
+    let mut line = start_line(state, world, host);
     line.extend_from_slice(body);
     line.push(b'\n');
-    write_xtrace_line(state, world, &line);
+    write_line(state, world, &line);
 }
 
-/// Emits an `xtrace` line for a simple command's expanded `argv` (and optional prefix assigns).
-pub(crate) fn emit_xtrace_argv<W: OsWorld>(state: &ShellState, world: &mut W, argv: &[SmallBytes]) {
-    if !is_xtrace_active(state) || argv.is_empty() {
-        return;
-    }
-    let ps4 = expand_ps4(state, world);
-    let mut line = Vec::with_capacity(ps4.len() + argv.len() * 12 + 2);
-    line.extend_from_slice(ps4.as_bytes());
-    let is_decl = is_zsh_decl_builtin(argv[0].as_bytes());
-    for (idx, word) in argv.iter().enumerate() {
-        if idx > 0 {
-            line.push(b' ');
-        }
-        let bytes = word.as_bytes();
-        if idx > 0
-            && is_decl
-            && let Some(eq) = bytes.iter().position(|&b| b == b'=')
-            && is_decl_assign_lhs(&bytes[..eq])
-        {
-            line.extend_from_slice(&bytes[..=eq]);
-            quote_xtrace_word(&bytes[eq + 1..], &mut line);
-        } else {
-            quote_xtrace_word(bytes, &mut line);
-        }
-    }
-    line.push(b'\n');
-    write_xtrace_line(state, world, &line);
-}
-
-/// Emits an `xtrace` line for a `[[ ... ]]` conditional command.
-pub(crate) fn emit_xtrace_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    cond_id: CondId,
+/// Traces the expanded words of a command.
+pub(crate) fn emit_argv<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    argv: &[SmallBytes],
 ) {
-    if !is_xtrace_active(ctx.state) {
-        return;
-    }
-    let mut body = Vec::with_capacity(64);
-    body.extend_from_slice(b"[[ ");
-    format_cond_trace(ctx, unit, cond_id, &mut body);
-    body.extend_from_slice(b" ]]");
-    emit_xtrace_line(ctx.state, ctx.world, &body);
-}
-
-fn format_cond_trace<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    id: CondId,
-    out: &mut Vec<u8>,
-) {
-    let Some((expr, _)) = unit.cond(id) else {
+    let Some(command) = argv.first().filter(|_| is_xtrace_active(state)) else {
         return;
     };
-    let expr = expr.clone();
-    match expr {
-        CondExpr::WordNonEmpty(w) => {
-            if let Ok(s) = expand_word_scalar(ctx, unit, w) {
-                quote_xtrace_word(s.as_bytes(), out);
+    let is_decl = is_zsh(state) && is_zsh_decl_builtin(command.as_bytes());
+    let mut body = Vec::with_capacity(argv.len() * 12);
+    for (idx, word) in argv.iter().enumerate() {
+        if idx > 0 {
+            body.push(b' ');
+        }
+        quote_operand(state, word.as_bytes(), is_decl && idx > 0, &mut body);
+    }
+    emit_line(state, world, host, &body);
+    if is_zsh(state) || !matches!(command.as_bytes(), b"export" | b"readonly") {
+        return;
+    }
+    // These two assign like a command of their own.
+    for word in &argv[1..] {
+        if let Some((name, value)) = split_decl_assign(word.as_bytes()) {
+            let mut body = name.to_vec();
+            if !value.is_empty() {
+                bash::quote_word(value, &mut body);
             }
-        }
-        CondExpr::Not(inner) => {
-            out.extend_from_slice(b"! ");
-            format_cond_trace(ctx, unit, inner, out);
-        }
-        CondExpr::And(lhs, rhs) => {
-            format_cond_trace(ctx, unit, lhs, out);
-            out.extend_from_slice(b" && ");
-            format_cond_trace(ctx, unit, rhs, out);
-        }
-        CondExpr::Or(lhs, rhs) => {
-            format_cond_trace(ctx, unit, lhs, out);
-            out.extend_from_slice(b" || ");
-            format_cond_trace(ctx, unit, rhs, out);
-        }
-        CondExpr::Unary { op, arg } => {
-            out.extend_from_slice(op.as_bytes());
-            out.push(b' ');
-            if let Ok(s) = expand_word_scalar(ctx, unit, arg) {
-                quote_xtrace_word(s.as_bytes(), out);
-            }
-        }
-        CondExpr::Binary { op, lhs, rhs } => {
-            if let Ok(s) = expand_word_scalar(ctx, unit, lhs) {
-                quote_xtrace_word(s.as_bytes(), out);
-            }
-            out.push(b' ');
-            out.extend_from_slice(op.as_bytes());
-            out.push(b' ');
-            if matches!(op.as_bytes(), b"=" | b"==" | b"!=") {
-                if let Ok(s) = expand_word_pattern(ctx, unit, rhs) {
-                    quote_xtrace_pattern(s.as_bytes(), out);
-                }
-            } else if let Ok(s) = expand_word_scalar(ctx, unit, rhs) {
-                quote_xtrace_word(s.as_bytes(), out);
-            }
+            emit_line(state, world, host, &body);
         }
     }
+}
+
+/// Quotes a word of a command. The name in the operand of a Zsh declaration stays bare.
+pub(crate) fn quote_operand(state: &ShellState, word: &[u8], is_decl: bool, out: &mut Vec<u8>) {
+    if !is_zsh(state) {
+        bash::quote_word(word, out);
+    } else if is_decl && let Some((name, value)) = split_decl_assign(word) {
+        out.extend_from_slice(name);
+        quote_xtrace_word(value, out);
+    } else {
+        quote_xtrace_word(word, out);
+    }
+}
+
+/// Splits `name=value` after the `=`.
+fn split_decl_assign(word: &[u8]) -> Option<(&[u8], &[u8])> {
+    let eq = word.iter().position(|&b| b == b'=')?;
+    is_decl_assign_lhs(&word[..eq]).then(|| word.split_at(eq + 1))
 }
 
 fn is_decl_assign_lhs(lhs: &[u8]) -> bool {

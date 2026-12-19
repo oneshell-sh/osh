@@ -16,6 +16,7 @@ use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::slice::concat_bytes;
+use crate::vm::xtrace::{self, Element};
 
 #[inline]
 fn maybe_strip(s: SmallBytes, strip_nuls: bool) -> SmallBytes {
@@ -145,6 +146,40 @@ pub(crate) fn eval_assoc_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     items: &[ArrayInitItem],
 ) -> Result<AssocInitDelta, VmError> {
+    let delta = expand_assoc_items(ctx, unit, items)?;
+    if !xtrace::is_recording(ctx) {
+        return Ok(delta);
+    }
+    match &delta {
+        AssocInitDelta::Pairs(flat) if ctx.state.policy.dialect == DialectId::Zsh => {
+            let elements = flat.iter().map(|text| Element::plain(text.as_bytes()));
+            xtrace::record_array(ctx, elements);
+        }
+        AssocInitDelta::Pairs(flat) => {
+            let elements = flat.as_chunks().0.iter().map(|[key, value]| Element {
+                key: Some(key.as_bytes()),
+                append: false,
+                value: value.as_bytes(),
+            });
+            xtrace::record_array(ctx, elements);
+        }
+        AssocInitDelta::Keyed(ops) => {
+            let elements = ops.iter().map(|(key, value, append)| Element {
+                key: Some(key.as_bytes()),
+                append: *append,
+                value: value.as_bytes(),
+            });
+            xtrace::record_array(ctx, elements);
+        }
+    }
+    Ok(delta)
+}
+
+fn expand_assoc_items<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    items: &[ArrayInitItem],
+) -> Result<AssocInitDelta, VmError> {
     let has_keyed = items
         .iter()
         .any(|it| matches!(it, ArrayInitItem::Keyed { .. }));
@@ -210,6 +245,42 @@ pub(crate) fn apply_assoc_delta(
 
 /// Evaluates an indexed-array initializer without mutating or cloning any existing array.
 pub(crate) fn eval_indexed_array_delta<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    items: &[ArrayInitItem],
+) -> Result<IndexedInitDelta, VmError> {
+    let delta = expand_indexed_items(ctx, unit, items)?;
+    if !xtrace::is_recording(ctx) {
+        return Ok(delta);
+    }
+    match &delta {
+        IndexedInitDelta::Values(values) => {
+            let elements = values.iter().map(|value| Element::plain(value.as_bytes()));
+            xtrace::record_array(ctx, elements);
+        }
+        IndexedInitDelta::Ops(ops) => {
+            let keys: Vec<Option<String>> = ops
+                .iter()
+                .map(|op| match op {
+                    IndexedInitOp::Push(_) => None,
+                    IndexedInitOp::Keyed { idx, .. } => Some(idx.to_string()),
+                })
+                .collect();
+            let elements = ops.iter().zip(&keys).map(|(op, key)| match op {
+                IndexedInitOp::Push(value) => Element::plain(value.as_bytes()),
+                IndexedInitOp::Keyed { val, append, .. } => Element {
+                    key: key.as_ref().map(String::as_bytes),
+                    append: *append,
+                    value: val.as_bytes(),
+                },
+            });
+            xtrace::record_array(ctx, elements);
+        }
+    }
+    Ok(delta)
+}
+
+fn expand_indexed_items<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     items: &[ArrayInitItem],
@@ -328,7 +399,8 @@ pub(crate) fn apply_sparse_delta(
                     IndexedInitOp::Push(field) => (next_key, maybe_strip(field, strip_nuls), false),
                     IndexedInitOp::Keyed { idx, val, append } => {
                         let Some(k) = resolve_sparse_index(idx, map, ArrayBase::ZeroBased) else {
-                            return Err(format!("[{idx}]: bad array subscript"));
+                            let val = String::from_utf8_lossy(val.as_bytes());
+                            return Err(format!("[{idx}]={val}: bad array subscript"));
                         };
                         (k, maybe_strip(val, strip_nuls), append)
                     }

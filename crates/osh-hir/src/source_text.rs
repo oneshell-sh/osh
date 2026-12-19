@@ -1,0 +1,74 @@
+//! What the source said where the meaning of a node is not enough.
+
+use osh_core::SmallBytes;
+
+use crate::ids::{ArithId, WordId};
+use crate::stmt::{ArithText, HirUnit};
+use crate::word::WordPart;
+
+impl ArithText {
+    /// Words an error in the Bash manner: the expression, what is wrong, and where.
+    #[must_use]
+    pub fn describe(&self, message: &str) -> String {
+        Self::describe_at(self.text.as_bytes(), self.token as usize, message)
+    }
+
+    /// Like [`Self::describe`], for an error in `text` from byte `token` on.
+    #[must_use]
+    pub fn describe_at(text: &[u8], token: usize, message: &str) -> String {
+        let blanks = text
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        format!(
+            "{}: {message} (error token is \"{}\")",
+            String::from_utf8_lossy(&text[blanks..]),
+            String::from_utf8_lossy(text.get(token..).unwrap_or_default()),
+        )
+    }
+}
+
+impl HirUnit {
+    /// Keeps how the subscript `word` was written, unless the word tells.
+    pub fn record_subscript_text(&mut self, word: WordId, text: &[u8]) {
+        if self.plain_text(word) != Some(text)
+            && let Err(at) = self.subscript_texts.binary_search_by_key(&word, |t| t.0)
+        {
+            let text = SmallBytes::from_slice(text);
+            self.subscript_texts.insert(at, (word, text));
+        }
+    }
+
+    /// Returns the subscript `word` as it was written.
+    #[must_use]
+    pub fn subscript_text(&self, word: WordId) -> &[u8] {
+        if let Ok(at) = self.subscript_texts.binary_search_by_key(&word, |t| t.0) {
+            return self.subscript_texts[at].1.as_bytes();
+        }
+        self.plain_text(word)
+            .or_else(|| self.source_slice(self.word(word)?.1))
+            .unwrap_or_default()
+    }
+
+    /// The text of a word, if it has no quotes and expansions.
+    #[must_use]
+    pub fn plain_text(&self, word: WordId) -> Option<&[u8]> {
+        match self.word(word)?.0.parts.as_slice() {
+            [] => Some(b""),
+            [
+                WordPart::Literal {
+                    bytes,
+                    quoted: false,
+                },
+            ] => Some(bytes.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// Returns the source text recorded for node `id`, if any.
+    #[must_use]
+    pub fn arith_text(&self, id: ArithId) -> Option<&ArithText> {
+        let at = self.arith_texts.binary_search_by_key(&id, |t| t.id).ok()?;
+        self.arith_texts.get(at)
+    }
+}

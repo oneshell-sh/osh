@@ -366,6 +366,7 @@ pub(super) fn effective_origin(bridge: &OsrBridge<'_>, idx: usize, fs: FastSlice
         .unwrap_or(SliceOrigin::Empty)
 }
 
+/// Returns the slot of the element, or a negative number when Tier-1 must read it.
 pub(super) extern "C" fn osh_rt_array_get(
     ctx_ptr: *mut JitExecCtx,
     arr_slot: i64,
@@ -376,6 +377,9 @@ pub(super) extern "C" fn osh_rt_array_get(
     let bridge = unsafe { bridge_from_ctx(ctx_ptr) };
     let aidx = arr_slot as usize;
     if let Some(Some(array)) = bridge.owned_arrays.get(aidx) {
+        if array.is_bad_index(index, one_based != 0) {
+            return -1;
+        }
         // The element may be overwritten while the result is live, so hand out a copy.
         let Some(val) = array.get(index, one_based != 0).cloned() else {
             return bridge.empty_slot_idx as i64;
@@ -425,6 +429,7 @@ pub(super) extern "C" fn osh_rt_array_get_int(
     let aidx = arr_slot as usize;
     let one_based = one_based != 0;
     let elem = match bridge.owned_arrays.get(aidx) {
+        Some(Some(array)) if array.is_bad_index(index, one_based) => return NOT_CANONICAL_INT,
         Some(Some(array)) => array.get(index, one_based),
         _ => bridge.arrays.get(aidx).and_then(|elems| {
             resolve_dense_read_index(index, elems.len(), one_based).map(|pos| &elems[pos])

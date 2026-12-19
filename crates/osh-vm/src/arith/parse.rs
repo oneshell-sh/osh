@@ -4,9 +4,10 @@ use std::borrow::Cow;
 
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithExpr, ArithId, AssignScope, HirUnit};
-use osh_state::{InPlaceOutcome, ShellState, Value, VarFlags};
+use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
+use crate::arith::element::{SubscriptLoc, eval_subscript_loc, write_arith_target_at_loc};
 use crate::arith::mathfunc::eval_math_func_with_raw;
 use crate::arith::{ArithVal, eval_arith};
 use crate::error::VmError;
@@ -285,7 +286,7 @@ pub(super) fn read_var_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
 
 /// Reports `sym` as unset under `set -u`. Zsh names the element that was read.
 #[inline]
-fn check_nounset(
+pub(super) fn check_nounset(
     state: &ShellState,
     sym: Symbol,
     element: Option<&SubscriptLoc>,
@@ -315,7 +316,7 @@ fn check_nounset(
 }
 
 /// Reports a variable that was declared without a value, which only Zsh gives one.
-fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
+pub(super) fn check_declared_only(state: &ShellState, sym: Symbol) -> Result<(), VmError> {
     if state.policy.dialect == DialectId::Zsh {
         return Ok(());
     }
@@ -331,147 +332,6 @@ fn scalar_operand(val: &Value) -> Value {
         scalar => return scalar.clone(),
     };
     first.map_or(Value::Integer(0), |b| Value::Scalar(b.clone()))
-}
-
-pub(super) enum SubscriptLoc {
-    Assoc(SmallBytes),
-    Index(i64),
-}
-
-pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    target: Symbol,
-    index: ArithId,
-) -> Result<SubscriptLoc, VmError> {
-    if is_zsh_inf_or_nan_ident(ctx.state, target) {
-        return Err(VmError::Arith("bad base syntax".to_owned()));
-    }
-    let is_assoc = ctx
-        .state
-        .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?
-        .is_some_and(|s| match &s.value {
-            Some(v) => matches!(v, Value::AssocArray(_)),
-            None => s.flags.contains(VarFlags::ASSOC),
-        });
-    if is_assoc {
-        Ok(SubscriptLoc::Assoc(eval_assoc_key(ctx, unit, index)?))
-    } else {
-        Ok(SubscriptLoc::Index(eval_arith(ctx, unit, index)?.to_int()))
-    }
-}
-
-pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    var: Symbol,
-    loc: &SubscriptLoc,
-) -> Result<ArithVal, VmError> {
-    let policy = &ctx.state.policy;
-    let Some(slot) = ctx.state.scopes.try_get(var, policy.scope_mode)? else {
-        check_nounset(ctx.state, var, Some(loc))?;
-        return Ok(ArithVal::Int(0));
-    };
-    let Some(val) = &slot.value else {
-        check_declared_only(ctx.state, var)?;
-        return Ok(ArithVal::Int(0));
-    };
-    let is_float = slot.flags.contains(VarFlags::FLOAT);
-    let elem = match loc {
-        SubscriptLoc::Assoc(k) => val.get_assoc(k.as_bytes()),
-        SubscriptLoc::Index(i) => val.get_indexed(*i, policy.array_base),
-    };
-    let num = match elem {
-        Some(bytes) => coerce_scalar_to_arith(ctx, bytes.as_bytes(), 0)?,
-        None => ArithVal::Int(0),
-    };
-    Ok(if is_float {
-        ArithVal::Float(num.to_float())
-    } else {
-        num
-    })
-}
-
-pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    target: Symbol,
-    loc: SubscriptLoc,
-    val: ArithVal,
-) -> Result<ArithVal, VmError> {
-    let existing = ctx
-        .state
-        .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?;
-    let coerced = if existing.is_some_and(|s| s.flags.contains(VarFlags::FLOAT)) {
-        ArithVal::Float(val.to_float())
-    } else {
-        val
-    };
-    let base = ctx.state.policy.array_base;
-    if matches!(loc, SubscriptLoc::Index(0)) && base == osh_core::ArrayBase::OneBased {
-        let name = ctx
-            .state
-            .interner
-            .try_resolve(target)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        return Err(VmError::Arith(format!(
-            "{name}: assignment to invalid subscript range"
-        )));
-    }
-
-    let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
-    let text = coerced.to_small_bytes();
-    let mut grown = Ok(());
-    let outcome = ctx.state.scopes.mutate_var_in_place(
-        target,
-        AssignScope::Default,
-        &ctx.state.policy,
-        |container| match (container, &loc) {
-            (Value::AssocArray(map), SubscriptLoc::Assoc(k)) => {
-                map.insert(k.clone(), text.clone());
-                true
-            }
-            // Zsh prepends when a negative subscript reaches before the first element.
-            (Value::DenseArray(elems), SubscriptLoc::Index(idx))
-                if is_zsh && *idx < 0 && idx.unsigned_abs() > elems.len() as u64 =>
-            {
-                elems.insert(0, text.clone());
-                true
-            }
-            (c @ (Value::DenseArray(_) | Value::SparseArray(_)), SubscriptLoc::Index(idx)) => {
-                grown = c.set_indexed(*idx, base, text.clone());
-                true
-            }
-            _ => false,
-        },
-    )?;
-    grown?;
-    if outcome == InPlaceOutcome::Mutated {
-        return Ok(coerced);
-    }
-
-    // New variables, scalars promoted to arrays, and element attributes rebuild the value.
-    let mut container = ctx
-        .state
-        .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?
-        .and_then(|s| s.value.clone())
-        .unwrap_or_else(|| {
-            if ctx.state.policy.dialect == DialectId::Bash {
-                Value::SparseArray(Box::default())
-            } else {
-                Value::DenseArray(Vec::new())
-            }
-        });
-    match loc {
-        SubscriptLoc::Assoc(k) => container.set_assoc(k, text),
-        SubscriptLoc::Index(idx) => container.set_indexed(idx, base, text)?,
-    }
-    ctx.state
-        .scopes
-        .set_var(target, container, AssignScope::Default, &ctx.state.policy)?;
-    Ok(coerced)
 }
 
 pub(super) fn read_char_code_var<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -523,31 +383,6 @@ pub(super) fn eval_char_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 }
 
-pub(super) fn read_subscript_arith<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    var: Symbol,
-    index: ArithId,
-) -> Result<ArithVal, VmError> {
-    if is_zsh_inf_or_nan_ident(ctx.state, var) {
-        return Err(VmError::Arith("bad base syntax".to_owned()));
-    }
-    if let Some(name) = ctx.state.interner.try_resolve(var)
-        && let Some(table) = name.strip_prefix(b"$+")
-    {
-        let table_owned = table.to_vec();
-        let key = eval_assoc_key(ctx, unit, index)?;
-        return Ok(ArithVal::Int(i64::from(eval_lazy_exists(
-            ctx,
-            &table_owned,
-            Some(key.as_bytes()),
-        ))));
-    }
-
-    let loc = eval_subscript_loc(ctx, unit, var, index)?;
-    read_subscript_at_loc(ctx, var, &loc)
-}
-
 pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
@@ -562,7 +397,7 @@ pub(super) fn write_arith_target<W: OsWorld, B: BuiltinDispatcher<W>>(
             SubscriptLoc::Index(_) => "array",
         };
         crate::vm::assign::special::maybe_warn_nested_var_kind(ctx.state, ctx.world, target, kind);
-        return write_arith_target_at_loc(ctx, target, loc, val);
+        return write_arith_target_at_loc(ctx, unit, target, idx_id, loc, val);
     }
 
     let policy = ctx.state.policy.clone();

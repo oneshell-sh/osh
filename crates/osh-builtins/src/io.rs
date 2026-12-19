@@ -6,7 +6,6 @@ mod read;
 pub(crate) use read::builtin_read;
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
-use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -396,42 +395,9 @@ fn expand_print_prompt<W: OsWorld>(
 ) -> Result<SmallBytes, VmError> {
     let mut cur = input.to_vec();
     if state.prompt_subst {
-        let mut script = Vec::with_capacity(cur.len() + 48);
-        script.extend_from_slice(b"builtin print -rn -v __osh_psubst_tmp -- \"");
-        for &b in &cur {
-            if b == b'"' {
-                script.push(b'\\');
-            }
-            script.push(b);
-        }
-        script.push(b'"');
-        let dialect = state.policy.dialect;
-        let sym = state.intern_str("__osh_psubst_tmp");
-        let saved = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.clone());
-        let eval_res = host.eval_bytes(state, world, dialect, &script);
-        let expanded = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.as_ref())
-            .map(|v| v.to_scalar_bytes(b' ').as_bytes().to_vec());
-        match saved {
-            Some(prev) => {
-                let policy = state.policy.clone();
-                let _ = state
-                    .scopes
-                    .set_var(sym, prev, AssignScope::Default, &policy);
-            }
-            None => {
-                let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
-            }
-        }
-        if eval_res.is_ok()
-            && let Some(val) = expanded
-        {
-            cur = val;
+        let text = SmallBytes::from_slice(&cur);
+        if let Ok(expanded) = host.expand_text(state, world, text) {
+            cur = expanded.as_bytes().to_vec();
         }
     }
     if state.hot_opt(osh_state::HotOptions::PROMPT_BANG) {

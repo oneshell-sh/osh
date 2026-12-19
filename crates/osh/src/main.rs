@@ -135,7 +135,7 @@ fn main() {
                 insert(b"OLDPWD", pwd);
             }
         });
-        session.state.init_zsh_defaults();
+        session.state.init_defaults();
         if interactive {
             session.init_interactive_signals();
         }

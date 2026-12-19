@@ -166,7 +166,7 @@ impl Printer<'_> {
                 if *negated {
                     p.out.push_str(" :negated");
                 }
-                if *timed {
+                if timed.is_some() {
                     p.out.push_str(" :timed");
                 }
                 if pipe_stderr.iter().any(|&v| v) {

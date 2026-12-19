@@ -8,7 +8,7 @@ use osh_state::{ScopeFrame, ScopeKind, ShellState};
 use osh_sys::OsWorld;
 use smallvec::SmallVec;
 
-use crate::bytecode::compile_hir_subroot;
+use crate::bytecode::{BytecodeChunk, compile_hir_subroot};
 use crate::cond::is_inproc_pure_subshell;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
@@ -17,13 +17,13 @@ use crate::store_attr::store_text;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::assign::apply_assignments;
 use crate::vm::assign::special::{
-    advance_exec_opt_scan, assign_for_var, format_select_menu, is_unshadowed_builtin_cmd,
-    word_has_attached_exec_a,
+    advance_exec_opt_scan, assign_for_var, is_unshadowed_builtin_cmd, word_has_attached_exec_a,
 };
 use crate::vm::diag::{report_arith_error, write_diag_stderr};
-use crate::vm::exec::{append_shell_quoted, build_external_spawn_spec, resolve_command_path};
+use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
 use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::wait_for_exit_status;
+use crate::vm::xtrace::{ArithPlace, eval_traced_arith, trace_loop_head, trace_loop_value};
 use crate::vm::{CallFrame, ExecCtx, ShellVm};
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`
@@ -100,6 +100,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Ok(None);
     };
+
+    if ctx.state.policy.dialect != DialectId::Zsh {
+        crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
+    }
 
     let (mut clear_env, mut login_dash, mut argv0_override) = (false, false, None);
     let mut idx = exec_pos + 1;
@@ -215,16 +219,10 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .lookup(rest[0].as_bytes())
             .is_some_and(|s| ctx.state.functions.contains(s));
     if is_zsh_fn {
-        let mut line = Vec::new();
-        for (i, a) in rest.iter().enumerate() {
-            if i > 0 {
-                line.push(b' ');
-            }
-            append_shell_quoted(&mut line, a.as_bytes());
-        }
+        crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, rest);
         let eval_res = ctx
             .host
-            .eval_bytes(ctx.state, ctx.world, DialectId::Zsh, &line);
+            .call_function(ctx.state, ctx.world, rest[0].as_bytes(), &rest[1..]);
         let _ = saved.restore(ctx.state, ctx.world);
         ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
         let st = eval_res?;
@@ -308,7 +306,7 @@ pub(crate) fn run_arith_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     expr: osh_hir::ArithId,
 ) -> Result<(), VmError> {
-    ctx.state.last_status = match crate::arith::eval_arith(ctx, unit, expr) {
+    ctx.state.last_status = match eval_traced_arith(ctx, unit, expr, ArithPlace::Command) {
         Ok(val) => {
             ctx.state.last_arith_val = val.as_last_result();
             ExitStatus(i32::from(!val.is_truthy()))
@@ -333,7 +331,7 @@ pub(crate) fn run_for_clause<W: OsWorld, B: BuiltinDispatcher<W>>(
     exit_pc: u32,
     frame: &mut crate::vm::CallFrame,
 ) -> Result<(), VmError> {
-    match crate::arith::eval_arith(ctx, unit, expr) {
+    match eval_traced_arith(ctx, unit, expr, ArithPlace::ForClause) {
         Ok(val) => {
             ctx.state.last_arith_val = val.as_last_result();
             if !is_cond || val.is_truthy() {
@@ -356,6 +354,7 @@ pub(crate) fn run_for_clause<W: OsWorld, B: BuiltinDispatcher<W>>(
 /// Prompts on stderr, reads `REPLY` from stdin, and assigns the selected menu item to `var`.
 pub(crate) fn step_select_next<W: OsWorld>(
     frame: &mut crate::vm::CallFrame,
+    chunk: &BytecodeChunk,
     state: &mut ShellState,
     world: &mut W,
     host: &mut dyn EvalHost<W>,
@@ -375,13 +374,21 @@ pub(crate) fn step_select_next<W: OsWorld>(
         .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '))
-        .unwrap_or_else(|| SmallBytes::from_slice(b"?# "));
+        .unwrap_or_else(|| {
+            SmallBytes::from_slice(match state.policy.dialect {
+                DialectId::Zsh => b"?# ",
+                _ => b"#? ",
+            })
+        });
 
     loop {
         if let Some(crate::vm::IterState::Select { printed_menu, .. }) = frame.iter_stack.last_mut()
             && !std::mem::replace(printed_menu, true)
         {
-            let menu = format_select_menu(state, &items);
+            if let Some(stmt) = loop_of_iterator(frame.pc, chunk) {
+                trace_loop_head(state, world, host, &chunk.unit, stmt);
+            }
+            let menu = crate::vm::select_menu::format_select_menu(state, &items);
             let _ = write_all_fd(world, Fd::STDERR, &menu);
         }
         let _ = write_all_fd(world, Fd::STDERR, ps3.as_bytes());
@@ -399,7 +406,15 @@ pub(crate) fn step_select_next<W: OsWorld>(
             line.push(byte[0]);
         }
         if !got_any {
-            let _ = write_all_fd(world, Fd::STDERR, b"\n");
+            if state.policy.dialect == DialectId::Zsh {
+                let _ = write_all_fd(world, Fd::STDERR, b"\n");
+            } else {
+                let _ = write_all_fd(world, Fd::STDOUT, b"\n");
+                if let Some(active) = frame.loop_stack.last_mut() {
+                    active.ran_body = true;
+                    active.last_body_status = ExitStatus::FAILURE;
+                }
+            }
             frame.pc = exit_pc as usize;
             return Ok(());
         }
@@ -441,13 +456,10 @@ pub(crate) fn step_for_in_next<W: OsWorld>(
     var: osh_core::Symbol,
     exit_pc: u32,
 ) -> Result<(), VmError> {
-    let extra_vars = if !unit.for_extra_vars.is_empty()
-        && let Some(crate::bytecode::Op::ForInInit { stmt, .. }) =
-            chunk.ops.get(frame.pc.wrapping_sub(2))
-    {
-        unit.for_extra_vars_for(*stmt)
-    } else {
-        &[]
+    let stmt = loop_of_iterator(frame.pc, chunk);
+    let extra_vars = match stmt {
+        Some(stmt) if !unit.for_extra_vars.is_empty() => unit.for_extra_vars_for(stmt),
+        _ => &[],
     };
     let next_vals = match frame.iter_stack.last_mut() {
         Some(crate::vm::IterState::ForIn { items, idx }) if *idx < items.len() => {
@@ -470,15 +482,28 @@ pub(crate) fn step_for_in_next<W: OsWorld>(
     };
     match next_vals {
         Some(mut vals) => {
+            if let Some(stmt) = stmt {
+                trace_loop_head(state, world, host, unit, stmt);
+            }
             let first_v = vals.remove(0);
+            trace_loop_value(state, world, host, var, first_v.as_bytes());
             assign_for_var(state, world, host, var, first_v)?;
             for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
+                trace_loop_value(state, world, host, ev_sym, ev_val.as_bytes());
                 assign_for_var(state, world, host, ev_sym, ev_val)?;
             }
         }
         None => frame.pc = exit_pc as usize,
     }
     Ok(())
+}
+
+/// The loop whose iterator the instruction before `pc` advances.
+fn loop_of_iterator(pc: usize, chunk: &BytecodeChunk) -> Option<StmtId> {
+    match chunk.ops.get(pc.wrapping_sub(2)) {
+        Some(crate::bytecode::Op::ForInInit { stmt, .. }) => Some(*stmt),
+        _ => None,
+    }
 }
 
 /// Executes `Op::DefFunc`, preserving per-function tracing flags on self-redefinition.
@@ -693,7 +718,7 @@ pub(crate) fn exec_call_anon<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Err(err);
             }
         };
-    crate::vm::xtrace::emit_xtrace_line(state, world, b"'(anon)'");
+    crate::vm::xtrace::emit_line(state, world, host, b"'(anon)'");
     let saved_xtrace = anon_traced.then(|| {
         let prev = (
             state.hot_opt(osh_state::HotOptions::XTRACE),

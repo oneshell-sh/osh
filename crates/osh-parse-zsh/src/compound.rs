@@ -96,7 +96,7 @@ impl ZshParser<'_, '_, '_, '_> {
         };
         let expr = {
             let mut ctx = self.word_ctx();
-            parse_arith_expr_deferred(raw.as_bytes(), tok.span, &mut ctx)
+            parse_arith_expr_deferred(raw.as_bytes(), tok.span.trim(2, 2), &mut ctx)
         };
         let redirs = self.parse_trailing_redirs()?;
         Ok(self
@@ -262,7 +262,7 @@ impl ZshParser<'_, '_, '_, '_> {
         let (cond, body) = if self.lexer.view().options.csh_junkie_loops {
             let cond = if self.is_short_cond_start()? {
                 let first = self.parse_command()?;
-                let piped = self.finish_pipeline_from(first, kw.span, false, false)?;
+                let piped = self.finish_pipeline_from(first, kw.span, false, None)?;
                 self.finish_and_or_from(piped)?
             } else {
                 self.parse_and_or()?
@@ -543,10 +543,13 @@ impl ZshParser<'_, '_, '_, '_> {
         };
         let clauses = split_cfor_clauses(raw.as_bytes(), hdr.span)?;
         let mut parsed = [None, None, None];
+        let mut rest = hdr.span.trim(2, 2);
         for (slot, clause) in parsed.iter_mut().zip(clauses) {
+            let clause_span = rest.trim(0, rest.len().saturating_sub(clause.len() as u32));
+            rest = rest.trim(clause.len() as u32 + 1, 0);
             if !clause.iter().all(u8::is_ascii_whitespace) {
                 let mut ctx = self.word_ctx();
-                *slot = Some(parse_arith_expr(clause, hdr.span, &mut ctx)?);
+                *slot = Some(parse_arith_expr(clause, clause_span, &mut ctx)?);
             }
         }
         self.skip_list_sep()?;
@@ -688,7 +691,7 @@ impl ZshParser<'_, '_, '_, '_> {
             .unit
             .stmt(first)
             .map_or_else(|| self.lexer.current_span(), |s| s.1);
-        let piped = self.finish_pipeline_from(first, first_span, false, false)?;
+        let piped = self.finish_pipeline_from(first, first_span, false, None)?;
         let mut acc = self.finish_and_or_from(piped)?;
         loop {
             match self.peek(true)?.kind {

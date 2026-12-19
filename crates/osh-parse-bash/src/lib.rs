@@ -69,14 +69,7 @@ impl DialectFrontend for BashFrontend {
         let slice_end = end_pos.min(full_bytes.len());
         let slice_start = start_pos.min(slice_end);
         let slice = &full_bytes[slice_start..slice_end];
-        if slice.contains(&b'\n')
-            || unit
-                .stmts
-                .iter()
-                .any(|(s, _)| matches!(s, osh_hir::Stmt::FuncDef { .. }))
-        {
-            unit.source = Some(SmallBytes::from_slice(slice));
-        }
+        unit.source = Some(SmallBytes::from_slice(slice));
         unit.set_root(root_id);
         Ok(Some(unit))
     }
@@ -130,7 +123,29 @@ pub const RUNTIME_PARSER: RuntimeParser = RuntimeParser {
     arith: parse_arith_str,
     var_ref: parse_var_ref,
     text: parse_text,
+    commands: check_commands,
 };
+
+/// Checks that `text` is a list of complete commands.
+///
+/// # Errors
+///
+/// Returns the first syntax error.
+pub fn check_commands(
+    interner: &mut Interner,
+    opts: &SyntaxOptions,
+    text: &[u8],
+) -> Result<(), String> {
+    let view = SyntaxView::with_options(opts);
+    let mut cursor = SourceCursor::new(SourceId(0), text);
+    loop {
+        match BashFrontend::new().parse_next_unit(&mut cursor, &view, interner) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(()),
+            Err(diag) => return Err(diag.message),
+        }
+    }
+}
 
 /// Parses `text` as one parameter reference, or returns `None` if it is anything else.
 ///
