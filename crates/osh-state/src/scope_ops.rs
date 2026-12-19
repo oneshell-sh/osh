@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use osh_core::{
-    Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
+    DialectId, Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes,
+    Symbol,
 };
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
@@ -141,6 +142,35 @@ impl ScopeStack {
             frame.slots[idx] = ScopeCell::Slot(slot);
         } else {
             frame.slots.push(ScopeCell::Slot(slot));
+        }
+    }
+
+    /// Takes the array out of a slot whose first element a scalar assignment writes.
+    ///
+    /// Where arrays count from zero, `a=x` means `a[0]=x` for an existing array `a`. Only Bash
+    /// extends that to associative arrays, through the key `0`.
+    pub(crate) fn take_array_for_scalar(
+        &mut self,
+        frame: usize,
+        slot: usize,
+        dialect: DialectId,
+    ) -> Option<Value> {
+        let ScopeCell::Slot(slot) = &mut self.frames[frame].slots[slot] else {
+            return None;
+        };
+        let keeps_assoc = dialect != DialectId::Zsh;
+        match &slot.value {
+            Some(v) if v.is_indexed_array() => slot.value.take(),
+            Some(Value::AssocArray(_)) if keeps_assoc => slot.value.take(),
+            None if keeps_assoc && slot.flags.contains(VarFlags::ASSOC) => {
+                Some(Value::AssocArray(Box::default()))
+            }
+            None if slot.flags.contains(VarFlags::ARRAY) => Some(if dialect == DialectId::Zsh {
+                Value::DenseArray(Vec::new())
+            } else {
+                Value::SparseArray(Box::default())
+            }),
+            _ => None,
         }
     }
 

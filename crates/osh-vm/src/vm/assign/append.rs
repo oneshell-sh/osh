@@ -1,6 +1,6 @@
 //! In-place `+=` append handlers for arrays, associative arrays, scalars, and numeric variables.
 
-use osh_core::{NulPolicy, SmallBytes, Symbol};
+use osh_core::{DialectId, NulPolicy, SmallBytes, Symbol};
 use osh_hir::{ArrayInitItem, AssignScope, HirUnit};
 use osh_state::{InPlaceOutcome, Value, strip_nul_bytes};
 use osh_sys::OsWorld;
@@ -31,7 +31,7 @@ fn prepare_in_place_append<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) {
     if !env_prefix && scope == AssignScope::Default {
         maybe_warn_nested_var_kind(ctx.state, ctx.world, sym, kind_label);
-        if ctx.state.policy.dialect == osh_core::DialectId::Zsh
+        if ctx.state.policy.dialect == DialectId::Zsh
             && let Some(name_bytes) = tied_name
         {
             ensure_special_tied_on_assign(ctx.state, name_bytes);
@@ -78,6 +78,12 @@ fn append_scalar_to_dense(elems: &mut Vec<SmallBytes>, s: SmallBytes, ksh_arrays
     } else {
         elems.push(s);
     }
+}
+
+/// Appends to the element the bare name of a Bash associative array stands for.
+fn append_to_key_zero(map: &mut FxHashMap<SmallBytes, SmallBytes>, s: &SmallBytes) {
+    let first = map.entry(SmallBytes::from(b"0".as_slice())).or_default();
+    *first = concat_bytes(first.as_bytes(), s.as_bytes());
 }
 
 fn prepend_scalar_to_dense(head: SmallBytes, tail: Vec<SmallBytes>) -> Vec<SmallBytes> {
@@ -286,6 +292,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let ksh_arrays = ctx.state.policy.array_base == osh_core::ArrayBase::ZeroBased;
     let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
+    let is_zsh = ctx.state.policy.dialect == DialectId::Zsh;
     let outcome = ctx
         .state
         .scopes
@@ -339,7 +346,12 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
                     Value::AssocArray(b) => a.extend(*b),
                     other => {
                         let s = other.to_scalar_bytes(b' ');
-                        *val = Value::Scalar(if strip_nuls { strip_nul_bytes(s) } else { s });
+                        let s = if strip_nuls { strip_nul_bytes(s) } else { s };
+                        if is_zsh {
+                            *val = Value::Scalar(s);
+                        } else {
+                            append_to_key_zero(a, &s);
+                        }
                     }
                 }
                 true
@@ -393,6 +405,11 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
         (Value::AssocArray(a), Value::AssocArray(b)) => {
             let mut out = (**a).clone();
             out.extend(*b);
+            Ok((Value::AssocArray(Box::new(out)), false))
+        }
+        (Value::AssocArray(a), other) if ctx.state.policy.dialect != DialectId::Zsh => {
+            let mut out = (**a).clone();
+            append_to_key_zero(&mut out, &other.to_scalar_bytes(b' '));
             Ok((Value::AssocArray(Box::new(out)), false))
         }
         (Value::AssocArray(_), other) => Ok((Value::Scalar(other.to_scalar_bytes(b' ')), false)),

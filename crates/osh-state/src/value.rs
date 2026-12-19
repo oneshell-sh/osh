@@ -323,6 +323,21 @@ impl Value {
         }
     }
 
+    /// Writes the element a zero-based array's bare name stands for: index or key `0`.
+    pub(crate) fn set_first(&mut self, val: SmallBytes) {
+        match self {
+            Self::DenseArray(v) if v.is_empty() => v.push(val),
+            Self::DenseArray(v) => v[0] = val,
+            Self::SparseArray(m) => {
+                m.insert(0, val);
+            }
+            Self::AssocArray(m) => {
+                m.insert(SmallBytes::from(b"0".as_slice()), val);
+            }
+            Self::Scalar(_) | Self::Integer(_) | Self::Float(_) => *self = Self::Scalar(val),
+        }
+    }
+
     /// Expands this value into a flat list of element byte strings.
     ///
     /// Sparse array values are emitted in ascending key order; associative array values are

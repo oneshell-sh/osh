@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use osh_core::{
-    DialectId, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
-    SyntaxOptions,
+    ArrayBase, DialectId, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes,
+    Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -339,13 +339,19 @@ impl ScopeStack {
         if self.allexport {
             flags |= VarFlags::EXPORT;
         }
-        if matches!(val, Value::Scalar(_) | Value::Integer(_) | Value::Float(_))
-            && scope != AssignScope::Array
-        {
+        let is_scalar = !val.is_array() && scope != AssignScope::Array;
+        let kept_array = existing_slot
+            .filter(|_| is_scalar && policy.array_base == ArrayBase::ZeroBased)
+            .and_then(|idx| self.take_array_for_scalar(target_frame, idx, policy.dialect));
+        if is_scalar && kept_array.is_none() {
             flags.remove(VarFlags::ARRAY | VarFlags::ASSOC);
         }
         let tied_peer = existing_meta.and_then(|(_, peer, _)| peer);
-        let val = prepare_value(val, scope, flags, policy.nul_in_scalar);
+        let mut val = prepare_value(val, scope, flags, policy.nul_in_scalar);
+        if let Some(mut array) = kept_array {
+            array.set_first(val.to_scalar_bytes(b' '));
+            val = array;
+        }
 
         if let Some((peer_sym, sep)) = tied_peer {
             let peer_unique = self
