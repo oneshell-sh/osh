@@ -55,6 +55,16 @@ pub(crate) fn invoke_completion_widget<W: OsWorld>(
 
     let lbuf = read_comp_scalar(state, b"LBUFFER");
     let rbuf = read_comp_scalar(state, b"RBUFFER");
+    // Zsh `delete-char-or-list`: when cursor is not at EOL (`!rbuf.is_empty()`), delete the
+    // character under the cursor instead of invoking the completion function.
+    if norm_builtin == b"delete-char-or-list" && !rbuf.is_empty() {
+        let mut r_str = String::from_utf8_lossy(rbuf.as_bytes()).into_owned();
+        if let Some(ch) = r_str.chars().next() {
+            r_str.drain(..ch.len_utf8());
+            write_zle_lr(state, lbuf.as_bytes(), r_str.as_bytes());
+        }
+        return Ok(ExitStatus::SUCCESS);
+    }
     let mut full_buf = Vec::with_capacity(lbuf.len() + rbuf.len());
     full_buf.extend_from_slice(lbuf.as_bytes());
     full_buf.extend_from_slice(rbuf.as_bytes());

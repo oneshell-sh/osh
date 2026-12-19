@@ -142,6 +142,15 @@ impl ZleEditor {
             b"send-break" => return LoopAction::Interrupt,
             b"delete-char-or-list" => {
                 if self.buffer.is_completely_empty() {
+                    if state.get_zsh_option("ignore_eof").unwrap_or(false) {
+                        let msg = if state.policy.dialect == osh_core::DialectId::Bash {
+                            "Use \"exit\" to leave the shell."
+                        } else {
+                            "zsh: use 'exit' to exit."
+                        };
+                        state.zle_status_msg = Some(osh_core::SmallBytes::from(msg));
+                        return LoopAction::Continue;
+                    }
                     return LoopAction::Eof;
                 }
                 self.buffer.delete_char();

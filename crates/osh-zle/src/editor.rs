@@ -475,6 +475,8 @@ impl ZleEditor {
                 }
                 LoopAction::Eof => {
                     raw_guard.restore_now();
+                    self.renderer
+                        .finish_line(raw_guard.world_mut(), out_fd, b"\r\n");
                     return ReadLineResult::Eof;
                 }
                 LoopAction::Interrupt => {
@@ -514,6 +516,15 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) -> LoopAction {
+        // Zsh `zlecore` / POSIX EOF rule: pressing `^D` on a completely empty buffer exits the
+        // shell BEFORE dispatching any widget (even when `compinit`, `zsh-autosuggestions`, or
+        // `zsh-syntax-highlighting` wraps `delete-char-or-list`), unless `ignore_eof` is set.
+        if event.kind == KeyKind::Ctrl(b'D')
+            && self.buffer.is_completely_empty()
+            && !state.get_zsh_option("ignore_eof").unwrap_or(false)
+        {
+            return LoopAction::Eof;
+        }
         let overlay_km = self.vi.overlay_keymap(
             self.active_keymap.as_bytes(),
             self.buffer.region_active_mode(),

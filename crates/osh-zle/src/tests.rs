@@ -280,6 +280,31 @@ fn ctrl_d_exits_on_empty_line_and_deletes_char_when_non_empty() {
     let res2 = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res2, ReadLineResult::Line(SmallBytes::from("abc")));
     assert!(!world.is_raw_mode(Fd::STDIN));
+
+    // ^D on empty line still returns Eof even when `delete-char-or-list` is wrapped by a user
+    // or completion widget (e.g. `compinit`, `zsh-autosuggestions`, `zsh-syntax-highlighting`).
+    state
+        .widgets
+        .define_user("delete-char-or-list", "_wrapped_delete_char_or_list");
+    world.set_stdin(b"\x04");
+    let res3 = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res3, ReadLineResult::Eof);
+    assert!(
+        host.widget_log.is_empty(),
+        "empty-line ^D without IGNOREEOF must not invoke wrapped delete-char-or-list"
+    );
+
+    // With IGNOREEOF set, ^D on empty line must NOT exit and must dispatch the wrapped widget.
+    let _ = state.set_zsh_option("ignore_eof", true);
+    world.set_stdin(b"\x04\r");
+    let res4 = editor.read_line(&mut state, &mut world, &mut host);
+    assert_eq!(res4, ReadLineResult::Line(SmallBytes::empty()));
+    assert!(
+        host.widget_log
+            .iter()
+            .any(|(fn_name, _, _)| fn_name.as_bytes() == b"_wrapped_delete_char_or_list"),
+        "empty-line ^D with IGNOREEOF must dispatch wrapped widget"
+    );
 }
 
 #[test]
