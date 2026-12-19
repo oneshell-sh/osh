@@ -224,9 +224,11 @@ fn diff_bash_traps_lineno_caller_coproc() {
                 concat!(
                     "coproc { read -r l1; echo \"1:$l1\"; read -r l2; echo \"2:$l2\"; }\n",
                     "p=$COPROC_PID\n",
+                    // Bash closes `COPROC` as soon as it notices that the coprocess ended.
+                    "exec 7<&\"${COPROC[0]}\"\n",
                     "printf 'alpha\\nbeta\\n' >&\"${COPROC[1]}\"\n",
-                    "read -r o1 <&\"${COPROC[0]}\"\n",
-                    "read -r o2 <&\"${COPROC[0]}\"\n",
+                    "read -r o1 <&7\n",
+                    "read -r o2 <&7\n",
                     "wait \"$p\"\n",
                     "echo \"$o1|$o2\"\n",
                 ),
