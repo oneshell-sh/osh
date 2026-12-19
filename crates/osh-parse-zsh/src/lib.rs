@@ -67,10 +67,11 @@ impl DialectFrontend for ZshFrontend {
         let root = ZshParser::new(cursor, *view, interner, &mut unit)
             .parse_top_unit()
             .map_err(|diag| diag.located_in(cursor.bytes()))?;
-        Ok(root.map(|root| {
-            finish_unit(&mut unit, root, cursor, start);
-            unit
-        }))
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        finish_unit(&mut unit, root, cursor, start);
+        Ok(Some(unit))
     }
 }
 

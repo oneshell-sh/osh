@@ -148,7 +148,9 @@ impl ShellInput<'_, '_, '_> {
             return Ok(self.token(kind, mark));
         }
         let (mut out, mut quoted, mut depth) = (Vec::new(), false, 0usize);
-        while let Some(b) = self.peek_raw() {
+        loop {
+            self.copy_plain(&mut out);
+            let Some(b) = self.peek_raw() else { break };
             // The `=(` of Zsh has to be at the start of the word.
             if self.is_process_subst_ahead() && (b != b'=' || out.is_empty()) {
                 self.copy(2, &mut out);

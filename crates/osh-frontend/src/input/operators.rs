@@ -4,7 +4,7 @@ use osh_core::{AliasMode, DialectId, Fd, SmallBytes};
 
 use super::{Mark, ShellInput};
 use crate::context::PendingHereDoc;
-use crate::scan::{Scanner, is_valid_ident};
+use crate::scan::{Scanner, is_meta, is_valid_ident};
 use crate::token::{RedirOp, RedirPrefix, Token, TokenKind};
 
 impl<'view> ShellInput<'_, 'view, '_> {
@@ -94,7 +94,12 @@ impl<'view> ShellInput<'_, 'view, '_> {
 
     /// Reads a control operator or a redirection.
     pub fn scan_operator(&mut self) -> Option<TokenKind> {
-        if self.is_process_subst_ahead() || self.is_numeric_range_ahead() {
+        let first = self.peek_raw()?;
+        // A digit or `{name}` can be the descriptor of a redirection.
+        if !(is_meta(first) || first.is_ascii_digit() || first == b'{')
+            || self.is_process_subst_ahead()
+            || self.is_numeric_range_ahead()
+        {
             return None;
         }
         if let Some((prefix, len)) = self.redir_prefix_ahead() {
@@ -107,7 +112,7 @@ impl<'view> ShellInput<'_, 'view, '_> {
         }
         let (zsh, extended) = (self.is_zsh(), self.has_extensions());
         let next = [self.peek_raw_n(1), self.peek_raw_n(2)];
-        let (kind, len) = match (self.peek_raw()?, next) {
+        let (kind, len) = match (first, next) {
             (b';', [Some(b';'), Some(b'&')]) if extended => (TokenKind::DoubleSemiAmp, 3),
             (b';', [Some(b';'), _]) => (TokenKind::DoubleSemi, 2),
             (b';', [Some(b'&'), _]) => (TokenKind::SemiAmp, 2),

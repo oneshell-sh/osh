@@ -23,6 +23,16 @@ use crate::word::{WordCtx, WordSyntax, parse_heredoc_word, parse_word_expr, unex
 /// A token that was read ahead, and whether it was read in the command position.
 pub type Lookahead = Option<(Token, bool)>;
 
+/// Checks that `token` is the same when it is read for a command name and for an argument.
+fn debug_assert_position(token: &Token, read_in_cmd_pos: bool, cmd_pos: bool) {
+    debug_assert!(
+        cmd_pos == read_in_cmd_pos
+            || !matches!(token.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
+            || token.is_keyword(b"}"),
+        "a token that was read for another position: {token:?}"
+    );
+}
+
 /// A parser for commands.
 pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     type Syntax: WordSyntax;
@@ -69,8 +79,15 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
     ///
     /// Returns a [`Diagnostic`] if a quote or an expansion in the token does not end.
     fn peek(&mut self, cmd_pos: bool) -> Result<&Token, Diagnostic> {
-        let token = self.next_tok(cmd_pos)?;
-        Ok(&self.lookahead().insert((token, cmd_pos)).0)
+        if !self.has_peeked() {
+            let token = self.lex(cmd_pos)?;
+            self.put_back(token, cmd_pos);
+        }
+        let Some((token, read_in_cmd_pos)) = self.lookahead() else {
+            unreachable!("a token has been read")
+        };
+        debug_assert_position(token, *read_in_cmd_pos, cmd_pos);
+        Ok(token)
     }
 
     /// Takes the next token.
@@ -82,12 +99,7 @@ pub trait Grammar<'src: 'c, 'view, 'c>: Sized {
         let Some((token, read_in_cmd_pos)) = self.lookahead().take() else {
             return self.lex(cmd_pos);
         };
-        debug_assert!(
-            cmd_pos == read_in_cmd_pos
-                || !matches!(token.kind, TokenKind::Word(_) | TokenKind::ArithCmd(_))
-                || token.is_keyword(b"}"),
-            "a token that was read for another position: {token:?}"
-        );
+        debug_assert_position(&token, read_in_cmd_pos, cmd_pos);
         Ok(token)
     }
 

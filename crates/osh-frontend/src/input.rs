@@ -8,7 +8,7 @@ use osh_core::{SmallBytes, SourceId, Span};
 
 use crate::context::SyntaxView;
 use crate::cursor::SourceCursor;
-use crate::scan::{Scanner, is_meta};
+use crate::scan::{Scanner, is_meta, is_plain};
 
 /// The text of an alias, which is read before the source after it.
 #[derive(Clone, Debug)]
@@ -178,6 +178,21 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         for _ in 0..count {
             out.extend(self.bump_raw());
         }
+    }
+
+    /// Reads a run of characters that have no meaning in any dialect, unless they come from an
+    /// alias.
+    ///
+    /// This only saves time: they may as well be read one by one.
+    #[inline]
+    pub fn copy_plain(&mut self, out: &mut Vec<u8>) {
+        if self.is_in_alias() {
+            return;
+        }
+        let rest = self.cursor.remaining();
+        let len = rest.iter().take_while(|&&b| is_plain(b)).count();
+        out.extend_from_slice(&rest[..len]);
+        self.cursor.advance(len);
     }
 
     /// Reads up to `count` bytes and drops them.

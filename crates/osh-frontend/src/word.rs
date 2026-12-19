@@ -18,7 +18,7 @@ use osh_hir::{
 };
 
 use crate::context::{Diagnostic, SyntaxView};
-use crate::scan::{Scanner, is_valid_ident};
+use crate::scan::{Scanner, is_plain, is_valid_ident};
 use crate::token::{Token, TokenKind};
 
 pub use ansi_c::unquote_heredoc_delimiter;
@@ -302,6 +302,9 @@ fn parse_word<S: WordSyntax>(
 ) -> Result<WordExpr, Diagnostic> {
     let options = ctx.view.options;
     let globs = matches!(mode, WordMode::Normal | WordMode::Pattern);
+    if !raw.is_empty() && raw.iter().all(|&b| is_plain(b)) {
+        return Ok(WordExpr::literal(raw, !globs));
+    }
     let has_files = matches!(mode, WordMode::Normal | WordMode::AssignRhs);
     let mut out = WordBuilder::new(!globs);
     // `name=` gives the rest of a word the tildes of an assignment.

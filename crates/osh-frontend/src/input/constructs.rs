@@ -90,7 +90,9 @@ impl ShellInput<'_, '_, '_> {
     fn scan_double_quoted(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let csh_quotes = self.view.options.csh_junkie_quotes;
         self.copy(1, out);
-        while let Some(b) = self.peek_raw() {
+        loop {
+            self.copy_plain(out);
+            let Some(b) = self.peek_raw() else { break };
             match b {
                 b'"' => {
                     self.copy(1, out);
@@ -225,7 +227,9 @@ impl ShellInput<'_, '_, '_> {
         message: &'static str,
     ) -> Result<(), Diagnostic> {
         let mut depth = 1usize;
-        while let Some(b) = self.peek_raw() {
+        loop {
+            self.copy_plain(out);
+            let Some(b) = self.peek_raw() else { break };
             if self
                 .scan_atom_within(out, &mut false, mark, within)?
                 .is_some()

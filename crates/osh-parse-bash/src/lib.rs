@@ -56,10 +56,11 @@ impl DialectFrontend for BashFrontend {
                     cursor.read_line();
                 }
             })?;
-        Ok(root.map(|root| {
-            finish_unit(&mut unit, root, cursor, start);
-            unit
-        }))
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        finish_unit(&mut unit, root, cursor, start);
+        Ok(Some(unit))
     }
 }
 

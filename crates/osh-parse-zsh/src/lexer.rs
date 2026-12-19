@@ -153,7 +153,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         let (mut out, mut quoted) = (Vec::new(), false);
         let (mut has_glob, mut depth) = (false, 0usize);
         let options = self.input.view.options;
-        while let Some(b) = self.input.peek_raw() {
+        loop {
+            self.input.copy_plain(&mut out);
+            let Some(b) = self.input.peek_raw() else {
+                break;
+            };
             let is_word_start = out.is_empty() || out.last() == Some(&b'=');
             if self.input.is_process_subst_ahead() && (b != b'=' || is_word_start) {
                 self.input.copy(2, &mut out);

@@ -19,6 +19,13 @@ pub const fn is_meta(b: u8) -> bool {
     )
 }
 
+/// Returns `true` if `b` is an ordinary character in every place of every dialect.
+#[inline]
+#[must_use]
+pub const fn is_plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b',' | b':') || b >= 0x80
+}
+
 /// Returns the index after the `'` that closes the one at `open`.
 #[must_use]
 pub fn skip_single_quoted(bytes: &[u8], open: usize) -> Option<usize> {

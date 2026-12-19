@@ -81,7 +81,11 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
 
     fn scan_word(&mut self, cmd_pos: bool, mark: Mark) -> Result<(Vec<u8>, bool), Diagnostic> {
         let (mut out, mut quoted) = (Vec::new(), false);
-        while let Some(b) = self.input.peek_raw() {
+        loop {
+            self.input.copy_plain(&mut out);
+            let Some(b) = self.input.peek_raw() else {
+                break;
+            };
             if is_meta(b) {
                 if self.input.is_process_subst_ahead() {
                     self.input.copy(2, &mut out);
