@@ -2,13 +2,14 @@ mod helpers;
 
 use osh_core::{SmallBytes, Span, Symbol};
 use osh_frontend::Diagnostic;
-use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordExpr, WordPart};
+use osh_frontend::arith::{ArithOperator, c_precedence, zsh_precedence};
+use osh_hir::{ArithBinOp, ArithExpr, ArithId, ArithUnaryOp, WordExpr, WordPart};
 use smallvec::SmallVec;
 
 use crate::arith::helpers::{
     ArithFormatSpec, decode_hash_hash_expr, encode_leading_zero_int, has_c_prec_sensitive_ops,
     has_exact_only_sub_flag_prefix, needs_dynamic_word_expansion, parse_format_prefix_inner,
-    peek_arith_bin_op, scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
+    scan_embedded_word_pos, strip_underscores, trailing_arith_diagnostic,
     unexpected_primary_diagnostic,
 };
 use crate::param::parse_braced_param;
@@ -183,7 +184,7 @@ impl<'a> ArithParser<'a> {
     fn parse_assign(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
         let lhs = self.parse_ternary(ctx)?;
         self.skip_ws();
-        if let Some((op, len)) = self.peek_assign_op() {
+        if let Some((ArithOperator::Assign(op), len)) = self.peek_operator() {
             self.pos += len;
             let value = self.parse_assign(ctx)?;
             if let Ok((target, index)) = extract_lvalue(ctx, lhs, self.span) {
@@ -207,33 +208,13 @@ impl<'a> ArithParser<'a> {
         Ok(lhs)
     }
 
-    fn peek_assign_op(&self) -> Option<(ArithAssignOp, usize)> {
+    /// Returns the operator here and its length, except for `++` and `--`.
+    fn peek_operator(&self) -> Option<(ArithOperator, usize)> {
         let rest = &self.input[self.pos..];
-        if rest.starts_with(b"<<=") {
-            Some((ArithAssignOp::ShlAssign, 3))
-        } else if rest.starts_with(b">>=") {
-            Some((ArithAssignOp::ShrAssign, 3))
-        } else if rest.starts_with(b"+=") {
-            Some((ArithAssignOp::AddAssign, 2))
-        } else if rest.starts_with(b"-=") {
-            Some((ArithAssignOp::SubAssign, 2))
-        } else if rest.starts_with(b"*=") {
-            Some((ArithAssignOp::MulAssign, 2))
-        } else if rest.starts_with(b"/=") {
-            Some((ArithAssignOp::DivAssign, 2))
-        } else if rest.starts_with(b"%=") {
-            Some((ArithAssignOp::RemAssign, 2))
-        } else if rest.starts_with(b"&=") {
-            Some((ArithAssignOp::BitAndAssign, 2))
-        } else if rest.starts_with(b"^=") {
-            Some((ArithAssignOp::BitXorAssign, 2))
-        } else if rest.starts_with(b"|=") {
-            Some((ArithAssignOp::BitOrAssign, 2))
-        } else if rest.starts_with(b"=") && !rest.starts_with(b"==") {
-            Some((ArithAssignOp::Assign, 1))
-        } else {
-            None
+        if matches!(rest, [b'+', b'+', ..] | [b'-', b'-', ..]) {
+            return None;
         }
+        ArithOperator::read(rest, true)
     }
 
     fn parse_ternary(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {
@@ -268,24 +249,25 @@ impl<'a> ArithParser<'a> {
         let mut lhs = self.parse_unary(ctx)?;
         loop {
             self.skip_ws();
-            let Some((op, prec, len, right_assoc)) = self.peek_bin_op() else {
+            let Some((ArithOperator::Binary(op), len)) = self.peek_operator() else {
                 break;
             };
-            if prec < min_prec {
+            let precedence = if self.c_precedences {
+                c_precedence(op)
+            } else {
+                zsh_precedence(op)
+            };
+            if precedence < min_prec {
                 break;
             }
             self.pos += len;
-            let next_min = if right_assoc { prec } else { prec + 1 };
+            let next_min = precedence + u8::from(op != ArithBinOp::Pow);
             let rhs = self.parse_binary(next_min, ctx)?;
             lhs = ctx
                 .unit
                 .alloc_arith(ArithExpr::Binary { op, lhs, rhs }, self.span);
         }
         Ok(lhs)
-    }
-
-    fn peek_bin_op(&self) -> Option<(ArithBinOp, u8, usize, bool)> {
-        peek_arith_bin_op(&self.input[self.pos..], self.c_precedences)
     }
 
     fn parse_unary(&mut self, ctx: &mut WordCtx<'_, '_>) -> Result<ArithId, Diagnostic> {

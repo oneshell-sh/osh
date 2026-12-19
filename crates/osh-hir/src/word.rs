@@ -636,6 +636,8 @@ pub enum ArithBinOp {
     Ge,
     LogAnd,
     LogOr,
+    /// `^^`, which Zsh has.
+    LogXor,
 }
 
 /// Arithmetic assignment operator.
@@ -655,6 +657,35 @@ pub enum ArithAssignOp {
     BitAndAssign,
     BitXorAssign,
     BitOrAssign,
+    /// `**=`, which only Zsh has, like the ones below.
+    PowAssign,
+    LogAndAssign,
+    LogOrAssign,
+    LogXorAssign,
+}
+
+impl ArithAssignOp {
+    /// Returns the operator that a compound assignment applies before it assigns.
+    #[must_use]
+    pub const fn binary(self) -> Option<ArithBinOp> {
+        Some(match self {
+            Self::Assign => return None,
+            Self::AddAssign => ArithBinOp::Add,
+            Self::SubAssign => ArithBinOp::Sub,
+            Self::MulAssign => ArithBinOp::Mul,
+            Self::DivAssign => ArithBinOp::Div,
+            Self::RemAssign => ArithBinOp::Rem,
+            Self::ShlAssign => ArithBinOp::Shl,
+            Self::ShrAssign => ArithBinOp::Shr,
+            Self::BitAndAssign => ArithBinOp::BitAnd,
+            Self::BitXorAssign => ArithBinOp::BitXor,
+            Self::BitOrAssign => ArithBinOp::BitOr,
+            Self::PowAssign => ArithBinOp::Pow,
+            Self::LogAndAssign => ArithBinOp::LogAnd,
+            Self::LogOrAssign => ArithBinOp::LogOr,
+            Self::LogXorAssign => ArithBinOp::LogXor,
+        })
+    }
 }
 
 /// Conditional expression inside `[[ ... ]]`.

@@ -5,10 +5,11 @@
 
 use osh_core::{SmallBytes, Span, Symbol, int_constant_len, parse_int_constant};
 use osh_frontend::Diagnostic;
+use osh_frontend::arith::{ArithOperator as Operator, c_precedence};
 use osh_frontend::scan::{is_ident_cont, is_ident_start};
 use osh_hir::{ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ArithText, ArithUnaryOp};
 
-use super::lexer::{Token, operator, precedence};
+use super::lexer::Token;
 use crate::word::{SCAN, WordCtx, parse_arith_dynamic_word};
 
 /// Nesting beyond this is reported instead of overflowing the stack.
@@ -119,9 +120,9 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
             let (token, len) = self.increment(rest)?;
             self.pos += len;
             self.shift_to(token);
-        } else if let Some((token, len)) = operator(rest) {
+        } else if let Some((operator, len)) = Operator::read(rest, false) {
             self.pos += len;
-            self.shift_to(token);
+            self.shift_to(Token::Op(operator));
         } else if self.current.is_operand() {
             return Err(self.error("arithmetic syntax error: invalid arithmetic operator"));
         } else {
@@ -156,8 +157,8 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
             }
             _ if is_name_next() && plus => (Token::PreInc, 2),
             _ if is_name_next() => (Token::PreDec, 2),
-            _ if plus => (Token::Binary(ArithBinOp::Add), 1),
-            _ => (Token::Binary(ArithBinOp::Sub), 1),
+            _ if plus => (Token::Op(Operator::Binary(ArithBinOp::Add)), 1),
+            _ => (Token::Op(Operator::Binary(ArithBinOp::Sub)), 1),
         };
         Ok((token, len))
     }
@@ -274,7 +275,7 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
 
     fn comma(&mut self) -> Parsed<ArithId> {
         let mut lhs = self.assignment()?;
-        while self.current == Token::Comma {
+        while self.current == Token::Op(Operator::Comma) {
             self.advance()?;
             let rhs = self.assignment()?;
             lhs = self.alloc(ArithExpr::Comma { lhs, rhs });
@@ -284,7 +285,7 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
 
     fn assignment(&mut self) -> Parsed<ArithId> {
         let lhs = self.conditional()?;
-        let Token::Assign(op) = self.current else {
+        let Token::Op(Operator::Assign(op)) = self.current else {
             return Ok(lhs);
         };
         // After an operator or a closing parenthesis the previous token is something else.
@@ -324,15 +325,15 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
 
     fn conditional(&mut self) -> Parsed<ArithId> {
         let cond = self.binary(1)?;
-        if self.current != Token::Question {
+        if self.current != Token::Op(Operator::Question) {
             return Ok(cond);
         }
         self.advance()?;
-        if matches!(self.current, Token::End | Token::Colon) {
+        if matches!(self.current, Token::End | Token::Op(Operator::Colon)) {
             return Err(self.error("expression expected"));
         }
         let then_expr = self.nested(Self::comma)?;
-        if self.current != Token::Colon {
+        if self.current != Token::Op(Operator::Colon) {
             return Err(self.error("`:' expected for conditional expression"));
         }
         self.advance()?;
@@ -340,7 +341,7 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
             return Err(self.error("expression expected"));
         }
         let else_expr = self.nested(Self::conditional)?;
-        self.previous = Token::Question;
+        self.previous = Token::Op(Operator::Question);
         Ok(self.alloc(ArithExpr::Ternary {
             cond,
             then_expr,
@@ -351,8 +352,8 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
     /// Parses operators that bind at least as tightly as `min`.
     fn binary(&mut self, min: u8) -> Parsed<ArithId> {
         let mut lhs = self.unary()?;
-        while let Token::Binary(op) = self.current
-            && precedence(op) >= min
+        while let Token::Op(Operator::Binary(op)) = self.current
+            && c_precedence(op) >= min
         {
             let blanks = self.text[self.pos..]
                 .iter()
@@ -361,7 +362,7 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
             let rhs_start = self.pos + blanks;
             self.advance()?;
             let is_pow = op == ArithBinOp::Pow;
-            let rhs_min = precedence(op) + u8::from(!is_pow);
+            let rhs_min = c_precedence(op) + u8::from(!is_pow);
             let rhs = self.nested(|p| p.binary(rhs_min))?;
             self.previous = Token::Number;
             let id = self.alloc(ArithExpr::Binary { op, lhs, rhs });
@@ -374,10 +375,10 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
 
     fn unary(&mut self) -> Parsed<ArithId> {
         let op = match self.current {
-            Token::Not => ArithUnaryOp::LogNot,
-            Token::BitNot => ArithUnaryOp::BitNot,
-            Token::Binary(ArithBinOp::Sub) => ArithUnaryOp::Neg,
-            Token::Binary(ArithBinOp::Add) => ArithUnaryOp::Plus,
+            Token::Op(Operator::Not) => ArithUnaryOp::LogNot,
+            Token::Op(Operator::BitNot) => ArithUnaryOp::BitNot,
+            Token::Op(Operator::Binary(ArithBinOp::Sub)) => ArithUnaryOp::Neg,
+            Token::Op(Operator::Binary(ArithBinOp::Add)) => ArithUnaryOp::Plus,
             _ => return self.primary(),
         };
         self.advance()?;
@@ -388,10 +389,10 @@ impl<'p, 'text, 'view, 'ctx> Parser<'p, 'text, 'view, 'ctx> {
 
     fn primary(&mut self) -> Parsed<ArithId> {
         match self.current {
-            Token::Open => {
+            Token::Op(Operator::Open) => {
                 self.advance()?;
                 let id = self.nested(Self::comma)?;
-                if self.current != Token::Close {
+                if self.current != Token::Op(Operator::Close) {
                     return Err(self.error("missing `)'"));
                 }
                 self.advance()?;

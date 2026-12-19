@@ -18,6 +18,7 @@
 //! assert_eq!(view.aliases.fingerprint(), 0);
 //! ```
 
+pub mod arith;
 pub mod cond;
 pub mod context;
 pub mod cursor;

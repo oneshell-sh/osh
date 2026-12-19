@@ -35,12 +35,34 @@ impl ArithFault {
     }
 }
 
-/// Applies a binary operator other than `&&` and `||`.
-pub(super) fn apply_binary_op(
+/// Evaluates operator `id` of `unit` on its operands.
+pub(super) fn eval_binary_op(
+    unit: &HirUnit,
+    id: ArithId,
     op: ArithBinOp,
     lhs: ArithVal,
     rhs: ArithVal,
-) -> Result<ArithVal, ArithFault> {
+) -> Result<ArithVal, VmError> {
+    match apply_binary_op(op, lhs, rhs) {
+        // Zsh, whose parser keeps no text for errors, goes on with floating-point numbers.
+        Err(ArithFault::NegativeExponent) if unit.arith_text(id).is_none() => {
+            Ok(ArithVal::Float(lhs.to_float().powf(rhs.to_float())))
+        }
+        result => result.map_err(|fault| fault.at(unit, id)),
+    }
+}
+
+/// Applies a binary operator to operands that have both been evaluated.
+fn apply_binary_op(op: ArithBinOp, lhs: ArithVal, rhs: ArithVal) -> Result<ArithVal, ArithFault> {
+    let truth = match op {
+        ArithBinOp::LogAnd => Some(lhs.is_truthy() && rhs.is_truthy()),
+        ArithBinOp::LogOr => Some(lhs.is_truthy() || rhs.is_truthy()),
+        ArithBinOp::LogXor => Some(lhs.is_truthy() != rhs.is_truthy()),
+        _ => None,
+    };
+    if let Some(truth) = truth {
+        return Ok(ArithVal::Int(i64::from(truth)));
+    }
     if lhs.is_float() || rhs.is_float() {
         let a = lhs.to_float();
         let b = rhs.to_float();
@@ -62,8 +84,8 @@ pub(super) fn apply_binary_op(
             | ArithBinOp::BitAnd
             | ArithBinOp::BitXor
             | ArithBinOp::BitOr => Err(ArithFault::FloatOperand),
-            ArithBinOp::LogAnd | ArithBinOp::LogOr => {
-                unreachable!("short-circuit logical ops handled earlier")
+            ArithBinOp::LogAnd | ArithBinOp::LogOr | ArithBinOp::LogXor => {
+                unreachable!("logical operators have been handled")
             }
         };
     }
@@ -105,8 +127,8 @@ pub(super) fn apply_binary_op(
         ArithBinOp::Le => Ok(ArithVal::Int(i64::from(a <= b))),
         ArithBinOp::Gt => Ok(ArithVal::Int(i64::from(a > b))),
         ArithBinOp::Ge => Ok(ArithVal::Int(i64::from(a >= b))),
-        ArithBinOp::LogAnd | ArithBinOp::LogOr => {
-            unreachable!("short-circuit logical ops handled earlier")
+        ArithBinOp::LogAnd | ArithBinOp::LogOr | ArithBinOp::LogXor => {
+            unreachable!("logical operators have been handled")
         }
     }
 }

@@ -140,6 +140,77 @@ exit 0"#,
 }
 
 #[test]
+fn zsh_arithmetic_operators() {
+    check(
+        "--dialect=zsh",
+        &[
+            (
+                r#"echo $((1 ^^ 1)) $((1 ^^ 0)) $((0 ^^ 0 )) $((1 || 0 ^^ 1)) $((1 && 0 ^^ 1))"#,
+                r#"0 1 0 0 1
+exit 0"#,
+            ),
+            (
+                r#"echo $((2 ** 3 ** 2)) $((-2 ** 2)) $((2 ** -1)) $((0 ** -1)) $((-2 ** -1))"#,
+                r#"512 4 0.5 Inf -0.5
+exit 0"#,
+            ),
+            (
+                r#"a=0 b=1; ((a &&= (b=5))); echo $a $b; ((a ||= (b=7))); echo $a $b; c=(1 3); ((c[2] **= 2)); echo $c"#,
+                r#"0 1
+1 7
+1 9
+exit 0"#,
+            ),
+            (
+                r#"x=0; for ((i=0;i<3000;i++)); do ((x += i ^^ (i % 2))); done; echo $x"#,
+                r#"1499
+exit 0"#,
+            ),
+            (
+                r#"echo $((1 < 2 == 1)) $((1 | 2 * 3)) $((1 << 2 + 1)); setopt cprecedences;  echo $((1 | 2 * 3)) $((1 << 2 + 1)) $(( 1 && 0 || 1 ^^ 1))"#,
+                r#"1 9 5
+7 8 0
+exit 0"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn bash_arithmetic_operators() {
+    check(
+        "--dialect=bash",
+        &[
+            (
+                r#"echo $((1 ^^ 1)) $((1 ^^ 0)) $((0 ^^ 0 )) $((1 || 0 ^^ 1)) $((1 && 0 ^^ 1))"#,
+                r#"1 ^^ 1: arithmetic syntax error: operand expected (error token is "^ 1")
+exit 1"#,
+            ),
+            (
+                r#"a=3; echo $((a **= 2)) $a; echo $((a &&= 0)) $a; echo $((a ||= 5)) $a; echo $((a ^^= 1)) $a"#,
+                r#"a **= 2: arithmetic syntax error: operand expected (error token is "= 2")
+exit 1"#,
+            ),
+            (
+                r#"echo $((2 ** 3 ** 2)) $((-2 ** 2)) $((2 ** -1)) $((0 ** -1)) $((-2 ** -1))"#,
+                r#"2 ** -1: exponent less than 0 (error token is "1")
+exit 1"#,
+            ),
+            (
+                r#"a=0 b=1; ((a &&= (b=5))); echo $a $b; ((a ||= (b=7))); echo $a $b; a[2]=3; ((a[2] **= 2)); echo $a"#,
+                r#"0 1
+0 1
+0
+((: a &&= (b=5): arithmetic syntax error: operand expected (error token is "= (b=5)")
+((: a ||= (b=7): arithmetic syntax error: operand expected (error token is "= (b=7)")
+((: a[2] **= 2: arithmetic syntax error: operand expected (error token is "= 2")
+exit 0"#,
+            ),
+        ],
+    );
+}
+
+#[test]
 fn zsh_clauses() {
     check(
         "--dialect=zsh",

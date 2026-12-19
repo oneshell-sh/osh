@@ -19,7 +19,7 @@ pub use crate::arith::mathfunc::eval_math_func;
 use crate::arith::mathfunc::{
     eval_math_func_with_raw, format_wrong_arity, format_zsh_arith_float, format_zsh_arith_int,
 };
-use crate::arith::ops::apply_binary_op;
+use crate::arith::ops::eval_binary_op;
 pub(crate) use crate::arith::parse::{coerce_scalar_to_arith, eval_assoc_key};
 use crate::arith::parse::{
     eval_char_literal, read_char_code_var, read_var_arith, write_arith_target,
@@ -533,7 +533,7 @@ fn eval_binary<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let lhs = eval_arith(ctx, unit, lhs_id)?;
     let rhs = eval_arith(ctx, unit, rhs_id)?;
-    apply_binary_op(op, lhs, rhs).map_err(|fault| fault.at(unit, id))
+    eval_binary_op(unit, id, op, lhs, rhs)
 }
 
 fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -564,34 +564,31 @@ fn eval_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         Some(l) => read_subscript_at_loc(ctx, target, l),
         None => read_var_arith(ctx, target, 0),
     };
-    let reads_first = op != ArithAssignOp::Assign && unit.reads_assign_target_first();
+    let short_circuit = match op {
+        ArithAssignOp::LogAndAssign => Some(false),
+        ArithAssignOp::LogOrAssign => Some(true),
+        _ => None,
+    };
+    let reads_first = short_circuit.is_some()
+        || (op != ArithAssignOp::Assign && unit.reads_assign_target_first());
     let before = if reads_first {
         Some(current(ctx)?)
     } else {
         None
     };
-    let rhs = eval_arith(ctx, unit, value_id)?;
-    let result = match op {
-        ArithAssignOp::Assign => rhs,
-        other => {
-            let cur = match before {
+    let rhs = match before {
+        // The result does not depend on the value then.
+        Some(val) if short_circuit == Some(val.is_truthy()) => val,
+        _ => eval_arith(ctx, unit, value_id)?,
+    };
+    let result = match op.binary() {
+        None => rhs,
+        Some(binary) => {
+            let current = match before {
                 Some(val) => val,
                 None => current(ctx)?,
             };
-            let bin = match other {
-                ArithAssignOp::AddAssign => ArithBinOp::Add,
-                ArithAssignOp::SubAssign => ArithBinOp::Sub,
-                ArithAssignOp::MulAssign => ArithBinOp::Mul,
-                ArithAssignOp::DivAssign => ArithBinOp::Div,
-                ArithAssignOp::RemAssign => ArithBinOp::Rem,
-                ArithAssignOp::ShlAssign => ArithBinOp::Shl,
-                ArithAssignOp::ShrAssign => ArithBinOp::Shr,
-                ArithAssignOp::BitAndAssign => ArithBinOp::BitAnd,
-                ArithAssignOp::BitXorAssign => ArithBinOp::BitXor,
-                ArithAssignOp::BitOrAssign => ArithBinOp::BitOr,
-                ArithAssignOp::Assign => unreachable!(),
-            };
-            apply_binary_op(bin, cur, rhs).map_err(|fault| fault.at(unit, id))?
+            eval_binary_op(unit, id, binary, current, rhs)?
         }
     };
     match loc.zip(index) {
