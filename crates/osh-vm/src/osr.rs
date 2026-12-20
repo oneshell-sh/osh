@@ -600,7 +600,7 @@ mod feedback_tests {
         );
         let call_s = ou.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![helper_w],
                 redirs: smallvec![],
             }),

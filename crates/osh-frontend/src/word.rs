@@ -418,7 +418,7 @@ fn parse_word<S: WordSyntax>(
             }
             b'{' if globs && ctx.has_extensions() && !options.ignore_braces => {
                 if let Some((brace, end)) = glob::parse_brace(raw, pos, span, ctx)? {
-                    out.push(WordPart::Brace(brace));
+                    out.push(WordPart::Brace(Box::new(brace)));
                     pos = end;
                 } else {
                     out.byte(b);

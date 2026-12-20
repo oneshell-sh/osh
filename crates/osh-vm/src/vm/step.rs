@@ -691,7 +691,7 @@ impl ShellVm {
     }
 }
 
-pub(super) fn report_no_exec_bad_subst<W: OsWorld>(
+pub fn report_no_exec_bad_subst<W: OsWorld>(
     unit: &osh_hir::HirUnit,
     state: &mut ShellState,
     world: &mut W,

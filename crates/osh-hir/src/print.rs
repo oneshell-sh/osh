@@ -475,7 +475,7 @@ impl Printer<'_> {
             WordPart::Brace(brace) => sx!(
                 self,
                 ("brace"),
-                match brace {
+                match brace.as_ref() {
                     BraceExpr::Alternation(words) => self.word_group(words),
                     BraceExpr::Ccl(w) => {
                         self.out.push_str("ccl ");

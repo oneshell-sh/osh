@@ -63,7 +63,7 @@ pub(crate) fn parse_subscript(
     })
 }
 
-fn flush_lit(parts: &mut SmallVec<[osh_hir::WordPart; 4]>, lit: &mut Vec<u8>, quoted: bool) {
+fn flush_lit(parts: &mut SmallVec<[osh_hir::WordPart; 1]>, lit: &mut Vec<u8>, quoted: bool) {
     if !lit.is_empty() {
         parts.push(osh_hir::WordPart::Literal {
             bytes: SmallBytes::from(std::mem::take(lit)),

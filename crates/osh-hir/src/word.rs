@@ -13,7 +13,7 @@ use crate::stmt::ArithOutput;
 )]
 #[rkyv(derive(Debug))]
 pub struct WordExpr {
-    pub parts: SmallVec<[WordPart; 4]>,
+    pub parts: SmallVec<[WordPart; 1]>,
     pub concat_override: Option<ConcatMode>,
 }
 
@@ -57,7 +57,7 @@ pub enum WordPart {
     },
     DoubleQuoted(#[rkyv(omit_bounds)] Vec<WordPart>),
     Tilde(TildePrefix),
-    Brace(BraceExpr),
+    Brace(#[rkyv(omit_bounds)] Box<BraceExpr>),
     Param(Box<ParamExpand>),
     /// `$'\uXXXX'` whose encoding depends on the locale in effect when it is expanded.
     UnicodeEscape(char),
@@ -144,9 +144,9 @@ pub enum GlobPart {
     Question,
     ExtGlob {
         kind: ExtGlobKind,
-        patterns: SmallVec<[WordId; 2]>,
+        patterns: Vec<WordId>,
     },
-    ZshQualifiers(SmallVec<[ZshGlobQualifier; 2]>),
+    ZshQualifiers(Vec<ZshGlobQualifier>),
 }
 
 /// Ksh / Bash / Zsh `KSH_GLOB` extended glob prefix.

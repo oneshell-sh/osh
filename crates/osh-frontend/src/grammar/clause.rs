@@ -104,7 +104,7 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         } else {
             return Err(unexpected::<Self::Syntax>(&open, "expected keyword 'in'"));
         };
-        let mut arms: SmallVec<[CaseArm; 4]> = SmallVec::new();
+        let mut arms: Vec<CaseArm> = Vec::new();
         loop {
             self.skip_newlines()?;
             let is_end = match self.lookahead() {

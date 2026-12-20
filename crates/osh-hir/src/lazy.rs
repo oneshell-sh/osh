@@ -218,7 +218,7 @@ mod tests {
         );
         let root = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![cmd, arg],
                 redirs: smallvec![],
             }),

@@ -246,19 +246,19 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                     },
                     WordPart::Param(Box::new(nested_param)),
                 ]),
-                WordPart::Brace(BraceExpr::IntSeq {
+                WordPart::Brace(Box::new(BraceExpr::IntSeq {
                     start: 1,
                     end: 10,
                     step: Some(2),
                     pad_width: 2
-                }),
-                WordPart::Brace(BraceExpr::CharSeq {
+                })),
+                WordPart::Brace(Box::new(BraceExpr::CharSeq {
                     start: 'a',
                     end: 'z',
                     step: Some(-1)
-                }),
-                WordPart::Brace(BraceExpr::Alternation(smallvec![w_lit, w_rep])),
-                WordPart::Brace(BraceExpr::Ccl(w_pat)),
+                })),
+                WordPart::Brace(Box::new(BraceExpr::Alternation(smallvec![w_lit, w_rep]))),
+                WordPart::Brace(Box::new(BraceExpr::Ccl(w_pat))),
                 WordPart::CmdSubst {
                     body: empty_stmt,
                     mode: CmdSubstMode::NoFork
@@ -270,9 +270,9 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
                 },
                 WordPart::Glob(GlobPart::ExtGlob {
                     kind: ExtGlobKind::Not,
-                    patterns: smallvec![w_pat]
+                    patterns: vec![w_pat]
                 }),
-                WordPart::Glob(GlobPart::ZshQualifiers(smallvec![
+                WordPart::Glob(GlobPart::ZshQualifiers(vec![
                     ZshGlobQualifier::PlainFile,
                     ZshGlobQualifier::SortBy {
                         key: b'm',
@@ -335,22 +335,22 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     // Statements covering all major variants.
     let s_simple = u.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Assoc,
                 target: AssignTarget::Subscript {
                     var: sym_x,
-                    index: w_lit
+                    index: w_lit,
                 },
                 append: true,
-                rhs: AssignRhs::Array(smallvec![
+                rhs: AssignRhs::Array(vec![
                     ArrayInitItem::Value(w_lit),
                     ArrayInitItem::Keyed {
                         key: w_pat,
                         value: w_rep,
-                        append: false
+                        append: false,
                     },
                 ]),
-            },],
+            }],
             args: smallvec![w_lit, w_complex],
             redirs: smallvec![r_file, r_dup, r_hd, r_hs],
         }),
@@ -403,11 +403,11 @@ fn build_rich_unit(interner: &mut Interner, source: &[u8]) -> HirUnit {
     let s_case = u.alloc_stmt(
         Stmt::Case {
             scrutinee: w_lit,
-            arms: smallvec![CaseArm {
+            arms: vec![CaseArm {
                 patterns: smallvec![w_pat],
                 is_group: true,
                 body: s_cfor,
-                terminator: CaseTerminator::ContinueTest
+                terminator: CaseTerminator::ContinueTest,
             }],
             redirs: smallvec![],
         },
@@ -588,7 +588,7 @@ fn rejects_corrupt_truncated_and_invalid_payloads() {
     );
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w],
             redirs: smallvec![],
         }),

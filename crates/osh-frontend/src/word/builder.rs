@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 
 /// Collects the parts of a word. Adjacent ordinary characters become one literal.
 pub(super) struct WordBuilder {
-    parts: SmallVec<[WordPart; 4]>,
+    parts: SmallVec<[WordPart; 1]>,
     literal: Vec<u8>,
     /// Ordinary characters count as quoted: they are no glob operators.
     quoted: bool,
@@ -57,7 +57,7 @@ impl WordBuilder {
         }
     }
 
-    pub(super) fn into_parts(mut self) -> SmallVec<[WordPart; 4]> {
+    pub(super) fn into_parts(mut self) -> SmallVec<[WordPart; 1]> {
         self.flush();
         self.parts
     }

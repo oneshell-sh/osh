@@ -176,7 +176,7 @@ impl H {
             rhs: AssignRhs::Scalar(rhs),
         };
         self.stmt(Stmt::Simple(SimpleCmd {
-            assigns: smallvec![assign],
+            assigns: vec![assign],
             args: smallvec![],
             redirs: smallvec![],
         }))
@@ -305,7 +305,7 @@ fn lazy_jit_stays_uninitialized_on_cold_noop_and_compiles_hot_loop_once() {
     );
     let call_unit = H::build(DialectId::Zsh, |h| {
         h.stmt(Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![h.w_lit("hot_fn", false)],
             redirs: smallvec![],
         }))

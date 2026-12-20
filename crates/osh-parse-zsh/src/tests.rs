@@ -184,25 +184,25 @@ fn parses_words_quotes_ansi_c_tilde_globs_braces_and_substitutions() {
     ));
     // Braces
     assert!(matches!(
-        u.word(cmd.args[10]).unwrap().0.parts[0],
-        WordPart::Brace(BraceExpr::Alternation(_))
+        &u.word(cmd.args[10]).unwrap().0.parts[0],
+        WordPart::Brace(b) if matches!(b.as_ref(), BraceExpr::Alternation(_))
     ));
     assert_eq!(
         u.word(cmd.args[11]).unwrap().0.parts[0],
-        WordPart::Brace(BraceExpr::IntSeq {
+        WordPart::Brace(Box::new(BraceExpr::IntSeq {
             start: 1,
             end: 10,
             step: Some(2),
             pad_width: 2,
-        })
+        }))
     );
     assert_eq!(
         u.word(cmd.args[12]).unwrap().0.parts[0],
-        WordPart::Brace(BraceExpr::CharSeq {
+        WordPart::Brace(Box::new(BraceExpr::CharSeq {
             start: 'a',
             end: 'z',
             step: None,
-        })
+        }))
     );
     // Process substitutions
     assert!(matches!(

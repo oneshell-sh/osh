@@ -8,7 +8,6 @@ use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
-use osh_vm::bytecode::{BytecodeChunk, Op};
 use osh_vm::vm::SharedChunkCache;
 use osh_vm::{ControlFlow, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
 
@@ -20,6 +19,10 @@ use crate::bc_cache::{
     write_stderr_all,
 };
 use crate::dialect_dispatch::AnyFrontend;
+use crate::eval_cache::{
+    SmallEvalCache, cached_entry_start_line, chunk_is_noop, exec_batch_items, exec_cached_chunks,
+    resume_after_discard,
+};
 use crate::histfile::HistFileTracker;
 use crate::parse_diag::{format_open_heredoc_warning, format_parse_diag, format_sh_syntax_error};
 use crate::stdin_loop::confirm_rm_star_if_needed;
@@ -41,6 +44,7 @@ pub(crate) struct SessionHost {
     pub(crate) frontend: AnyFrontend,
     pub(crate) aliases: AliasSnapshot,
     pub(crate) bc_cache: BytecodeDiskCache,
+    pub(crate) small_eval_cache: SmallEvalCache,
     pub(crate) next_source_id: u32,
     pub(crate) jit_enabled: bool,
     pub(crate) shared_chunk_cache: SharedChunkCache,
@@ -179,7 +183,7 @@ impl SessionHost {
             source_id,
             Arc::make_mut(&mut state.interner),
         );
-        let miss = hit.is_none().then_some((key, stamp));
+        let miss = (hit.is_none() && !self.bc_cache.is_disabled()).then_some((key, stamp));
         (hit, miss)
     }
 
@@ -231,7 +235,8 @@ impl SessionHost {
         let allow_tail = vm.tail_exit_eligible;
 
         let mut cache_miss: Option<(String, FileStamp)> = None;
-        if let Some(fctx) = file_ctx
+        if !state.no_exec
+            && let Some(fctx) = file_ctx
             && fctx.meta.is_file
         {
             let zwc_hit = load_zwc_or_warn(
@@ -306,7 +311,24 @@ impl SessionHost {
             }
         }
 
+        let small_eval_key = (origin == ParseOrigin::Eval && file_ctx.is_none())
+            .then(|| SmallEvalCache::key_for(self, state, force_comments, source))
+            .flatten();
+        if let Some(key) = small_eval_key
+            && let Some(chunks) = self.small_eval_cache.get(key, source)
+            && chunks.len() == 1
+        {
+            let res = vm.exec_chunk(state, world, builtins, self, Arc::clone(&chunks[0]));
+            let st = resume_after_discard(state, res)?;
+            state.last_status = st;
+            vm.tail_exit_eligible = allow_tail;
+            return Ok(st);
+        }
+
         let mut recorded: Vec<RecordedChunk> = Vec::new();
+        let mut unit_count = 0usize;
+        let mut saw_open_heredoc = false;
+        let mut single_chunk = None;
         loop {
             let start_byte = cursor.pos() as u32;
             let mut syntax_opts = state.syntax;
@@ -335,6 +357,7 @@ impl SessionHost {
             if let Some(open) = cursor.take_open_heredoc()
                 && state.policy.dialect != DialectId::Zsh
             {
+                saw_open_heredoc = true;
                 let msg = format_open_heredoc_warning(state, source, &open);
                 write_stderr_all(world, &msg);
             }
@@ -372,7 +395,20 @@ impl SessionHost {
                 state.last_status = last_status;
                 continue;
             }
+            if state.no_exec {
+                osh_vm::report_no_exec_bad_subst(&unit, state, world);
+                last_status = state.last_status;
+                if cache_miss.is_some() {
+                    cache_miss = None;
+                    recorded.clear();
+                }
+                continue;
+            }
             let chunk = compile_hir(Arc::new(unit))?;
+            unit_count += 1;
+            if small_eval_key.is_some() {
+                single_chunk = (unit_count == 1).then(|| Arc::clone(&chunk));
+            }
             if cache_miss.is_some() {
                 let end_byte = cursor.pos().max(start_byte as usize) as u32;
                 recorded.push(RecordedChunk {
@@ -392,6 +428,14 @@ impl SessionHost {
             state.last_status = last_status;
         }
         vm.tail_exit_eligible = allow_tail;
+        if let Some(key) = small_eval_key
+            && !saw_open_heredoc
+            && unit_count == 1
+            && let Some(chunk) = single_chunk
+        {
+            self.small_eval_cache
+                .insert(key, source, Arc::from([chunk]));
+        }
 
         if let Some((key, stamp)) = cache_miss {
             self.bc_cache
@@ -503,6 +547,21 @@ impl SessionHost {
             syntax_opts.interactive_comments = true;
         }
 
+        let small_eval_key = SmallEvalCache::key_for(self, state, force_comments, source);
+        if let Some(key) = small_eval_key
+            && let Some(chunks) = self.small_eval_cache.get(key, source)
+        {
+            return exec_cached_chunks(
+                self,
+                state,
+                world,
+                vm,
+                builtins,
+                &chunks,
+                track_eval_lineno,
+            );
+        }
+
         let cache_miss = if self.bc_cache.is_eligible(source.len()) {
             let init_alias_fp = self.current_alias_content_fp(state);
             let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
@@ -556,6 +615,20 @@ impl SessionHost {
             origin,
         )?;
 
+        if let Some(key) = small_eval_key {
+            let chunks: Arc<[Arc<_>]> = recorded.iter().map(|r| Arc::clone(&r.chunk)).collect();
+            self.small_eval_cache
+                .insert(key, source, Arc::clone(&chunks));
+            return exec_cached_chunks(
+                self,
+                state,
+                world,
+                vm,
+                builtins,
+                &chunks,
+                track_eval_lineno,
+            );
+        }
         if let Some((eval_fp, key, stamp, _, _)) = cache_miss
             && self.bc_cache.check_or_record_eval_seen(eval_fp)
         {
@@ -661,69 +734,5 @@ impl SessionHost {
                 .store_recorded(&key, stamp, &recorded, &state.interner);
         }
         self.exec_chunks(state, world, vm, builtins, recorded, false)
-    }
-}
-
-fn chunk_is_noop(chunk: &BytecodeChunk) -> bool {
-    chunk
-        .ops
-        .iter()
-        .all(|o| matches!(o, Op::Nop | Op::ReturnFrame))
-}
-
-fn exec_batch_items<T>(
-    vm: &mut ShellVm,
-    state: &mut ShellState,
-    items: Vec<T>,
-    is_noop: impl Fn(&T) -> bool,
-    mut run_one: impl FnMut(&mut ShellVm, &mut ShellState, T) -> Result<ExitStatus, VmError>,
-) -> Result<ExitStatus, VmError> {
-    let allow_tail = vm.tail_exit_eligible;
-    let last_exec = allow_tail
-        .then(|| items.iter().rposition(|it| !is_noop(it)))
-        .flatten();
-    let mut res = Ok(state.last_status);
-    for (idx, item) in items.into_iter().enumerate() {
-        vm.tail_exit_eligible = allow_tail && last_exec == Some(idx);
-        res = run_one(vm, state, item);
-        match res {
-            Ok(st) => state.last_status = st,
-            Err(_) => break,
-        }
-    }
-    vm.tail_exit_eligible = allow_tail;
-    res
-}
-
-fn cached_entry_start_line(source: &[u8], entry: &CachedEntry) -> Option<u32> {
-    if let CachedEntry::Chunk(c) = entry
-        && let Some(&ln) = c.chunk.pc_lines.first()
-        && ln > 0
-    {
-        return Some(ln);
-    }
-    let pos = (entry.start_byte() as usize).min(source.len());
-    let ws = source[pos..]
-        .iter()
-        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        .count();
-    Some(1 + source[..pos + ws].iter().filter(|&&b| b == b'\n').count() as u32)
-}
-
-/// Bash and POSIX shells go on with the next command after an error that was already reported,
-/// except in a subshell.
-fn resume_after_discard(
-    state: &ShellState,
-    result: Result<ExitStatus, VmError>,
-) -> Result<ExitStatus, VmError> {
-    match result {
-        Err(VmError::Aborted(status)) if state.policy.dialect != DialectId::Zsh => {
-            if state.subshell_depth > 0 {
-                Err(VmError::Exit(status))
-            } else {
-                Ok(status)
-            }
-        }
-        other => other,
     }
 }

@@ -27,6 +27,7 @@ mod traps;
 pub use pipeline::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
 };
+pub use step::report_no_exec_bad_subst;
 pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_return_trap, run_trap_text, signal_arg};
 mod unwind;
 pub(crate) mod xtrace;

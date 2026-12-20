@@ -172,7 +172,7 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
         if let WordPart::Brace(brace) = part
             && !ctx.state.syntax.ignore_braces
         {
-            match brace {
+            match brace.as_ref() {
                 BraceExpr::Alternation(words) => {
                     let id = *next_brace_id;
                     *next_brace_id += 1;

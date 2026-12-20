@@ -18,7 +18,7 @@
 //! let word = unit.alloc_word(WordExpr::literal("echo", false), span);
 //! let root = unit.alloc_stmt(
 //!     Stmt::Simple(SimpleCmd {
-//!         assigns: smallvec![],
+//!         assigns: vec![],
 //!         args: smallvec![word],
 //!         redirs: smallvec![],
 //!     }),
@@ -128,7 +128,7 @@ mod tests {
 
         let simple = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![cmd_name, arg_word],
                 redirs: smallvec![redir],
             }),
@@ -211,7 +211,7 @@ mod tests {
         let mut bad_word = HirUnit::new(DialectId::Posix);
         let root = bad_word.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![WordId(7)],
                 redirs: smallvec![],
             }),
@@ -316,7 +316,7 @@ mod tests {
         );
         let s0 = cross_cycle.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![w0],
                 redirs: smallvec![],
             }),
@@ -380,7 +380,7 @@ mod tests {
         );
         let root = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: smallvec![dq_word],
                 redirs: smallvec![],
             }),
@@ -391,6 +391,26 @@ mod tests {
         assert_eq!(
             format_hir(&unit, &interner),
             "(hir Zsh (simple (args (word (dquote (qlit \"val=\") (param \"x\"))))))"
+        );
+    }
+
+    #[test]
+    fn hir_node_size_guards() {
+        let word_sz = std::mem::size_of::<WordExpr>();
+        let stmt_sz = std::mem::size_of::<Stmt>();
+        let part_sz = std::mem::size_of::<WordPart>();
+        // `SmallBytes` is 24 B -> `WordPart` is 40 B -> `SmallVec<[WordPart; 1]>` + `Option<ConcatMode>` is 64 B.
+        assert!(
+            part_sz <= 40,
+            "WordPart={part_sz}, WordExpr={word_sz}, Stmt={stmt_sz}"
+        );
+        assert!(
+            word_sz <= 64,
+            "WordExpr={word_sz}, WordPart={part_sz}, Stmt={stmt_sz}"
+        );
+        assert!(
+            stmt_sz <= 80,
+            "WordExpr={word_sz}, WordPart={part_sz}, Stmt={stmt_sz}"
         );
     }
 }

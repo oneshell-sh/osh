@@ -289,7 +289,7 @@ mod tests {
             args.push(unit.alloc_word(expr, span));
         }
         let cmd = SimpleCmd {
-            assigns: SmallVec::new(),
+            assigns: Vec::new(),
             args,
             redirs: SmallVec::new(),
         };

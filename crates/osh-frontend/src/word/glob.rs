@@ -129,8 +129,12 @@ pub(super) fn parse_extglob<S: WordSyntax>(
         b'@' => ExtGlobKind::ExactlyOne,
         _ => ExtGlobKind::Not,
     };
-    let patterns = alloc_patterns(&S::SCAN.split_top_level(body, b'|'), span, ctx)?;
-    Ok(WordPart::Glob(GlobPart::ExtGlob { kind, patterns }))
+    let patterns: SmallVec<[WordId; 2]> =
+        alloc_patterns(&S::SCAN.split_top_level(body, b'|'), span, ctx)?;
+    Ok(WordPart::Glob(GlobPart::ExtGlob {
+        kind,
+        patterns: patterns.into_vec(),
+    }))
 }
 
 fn alloc_patterns<S: WordSyntax, A>(

@@ -219,6 +219,13 @@ impl BytecodeDiskCache {
             && !matches!(self.dir_state, CacheDirState::Disabled)
     }
 
+    /// Returns `true` when the cache directory is explicitly disabled (e.g. `OSH_NO_CACHE=1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.dir_state, CacheDirState::Disabled)
+    }
+
     /// Attempts to load and validate cached compiled chunks matching `key_hex` and `stamp`.
     ///
     /// Missing, stale, corrupt, truncated, schema-mismatched, or version-mismatched files return

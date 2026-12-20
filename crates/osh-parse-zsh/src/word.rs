@@ -128,6 +128,6 @@ impl WordSyntax for Zsh {
         if ctx.view.options.sh_glob {
             return None;
         }
-        qualifiers::parse(body).map(GlobPart::ZshQualifiers)
+        qualifiers::parse(body).map(|q| GlobPart::ZshQualifiers(q.into_vec()))
     }
 }

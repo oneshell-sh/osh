@@ -192,7 +192,7 @@ fn cfor_break_continue_pathname_glob_and_not_found_status() {
     );
     let groot = gunit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_echo, w_glob],
             redirs: smallvec![],
         }),
@@ -208,7 +208,7 @@ fn cfor_break_continue_pathname_glob_and_not_found_status() {
     let w_missing = lit_word(&mut nf_unit, "definitely_missing_cmd_xyz");
     let nf_root = nf_unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_missing],
             redirs: smallvec![],
         }),
@@ -244,7 +244,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
                     mut unit: HirUnit| {
         let root = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![assign],
+                assigns: vec![assign],
                 args: smallvec![],
                 redirs: smallvec![],
             }),
@@ -450,7 +450,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         let v3 = lit_word(&mut unit, "v3");
         let a = Assignment {
             target: AssignTarget::Var(sym_assoc),
-            rhs: AssignRhs::Array(smallvec![
+            rhs: AssignRhs::Array(vec![
                 ArrayInitItem::Keyed {
                     key: k1,
                     value: vx,

@@ -81,7 +81,7 @@ impl ZshParser<'_, '_, '_, '_> {
         span: Span,
     ) -> StmtId {
         let mut arrays = SimpleCmd {
-            assigns: declaration.arrays,
+            assigns: declaration.arrays.into_vec(),
             ..SimpleCmd::default()
         };
         if declaration.runs_first {

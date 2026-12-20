@@ -584,9 +584,10 @@ fn parses_plugin_hardening_braces_cmdsubst_case_and_nested_if() {
     let Stmt::Simple(alt_cmd) = &u_brace_alt.stmt(u_brace_alt.root).unwrap().0 else {
         panic!("expected Simple");
     };
-    let WordPart::Brace(BraceExpr::Alternation(alts)) =
-        &u_brace_alt.word(alt_cmd.args[1]).unwrap().0.parts[0]
-    else {
+    let WordPart::Brace(b_alt) = &u_brace_alt.word(alt_cmd.args[1]).unwrap().0.parts[0] else {
+        panic!("expected BraceExpr::Alternation");
+    };
+    let BraceExpr::Alternation(alts) = b_alt.as_ref() else {
         panic!("expected BraceExpr::Alternation");
     };
     assert_eq!(alts.len(), 2);

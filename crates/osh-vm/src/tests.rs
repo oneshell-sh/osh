@@ -37,7 +37,7 @@ pub(super) fn simple_words(unit: &mut HirUnit, words: &[&str]) -> StmtId {
     let args = words.iter().map(|w| lit_word(unit, w)).collect();
     unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args,
             redirs: smallvec![],
         }),

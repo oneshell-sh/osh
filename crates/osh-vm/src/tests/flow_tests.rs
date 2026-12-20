@@ -73,7 +73,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
     let s_case = unit.alloc_stmt(
         Stmt::Case {
             scrutinee: w_ab,
-            arms: smallvec![
+            arms: vec![
                 CaseArm {
                     patterns: smallvec![pat_a],
                     is_group: false,
@@ -107,7 +107,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
     let w_cat = lit_word(&mut unit, "cat");
     let s_hd = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_cat],
             redirs: smallvec![r_hd],
         }),
@@ -127,7 +127,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
     );
     let f_body = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_echo, w_var],
             redirs: smallvec![],
         }),
@@ -233,7 +233,7 @@ fn try_always_unwind_and_local_options_and_subshell_isolation() {
     let w_inside = lit_word(&mut unit, "inside");
     let sub_assign = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_secret),
                 append: false,
@@ -265,7 +265,7 @@ fn try_always_unwind_and_local_options_and_subshell_isolation() {
     );
     let s_save_rc = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_rc),
                 append: false,

@@ -399,38 +399,33 @@ fn array_literal_parses_brace_ranges_and_alternations() {
     let items1 = root_array_items(&u1);
     assert_eq!(items1.len(), 1);
     let (w, _) = u1.word(item_word(&items1[0])).expect("word");
-    assert_eq!(
-        w.parts.as_slice(),
-        &[WordPart::Brace(BraceExpr::IntSeq {
-            start: 1,
-            end: 2000,
+    let seq = |start, end| {
+        WordPart::Brace(Box::new(BraceExpr::IntSeq {
+            start,
+            end,
             step: None,
             pad_width: 0,
-        })]
-    );
+        }))
+    };
+    assert_eq!(w.parts.as_slice(), &[seq(1, 2000)]);
 
     let (u2, _) = parse_with_opts(b"a=({a,b} {1..3})", &opts);
     let items2 = root_array_items(&u2);
     assert_eq!(items2.len(), 2);
     let (w_alt, _) = u2.word(item_word(&items2[0])).expect("alt word");
     assert_eq!(w_alt.parts.len(), 1);
-    let WordPart::Brace(BraceExpr::Alternation(alts)) = &w_alt.parts[0] else {
-        panic!("expected BraceExpr::Alternation, got {:?}", w_alt.parts[0]);
+    let WordPart::Brace(b_alt) = &w_alt.parts[0] else {
+        panic!("expected Alternation, got {:?}", w_alt.parts[0]);
+    };
+    let BraceExpr::Alternation(alts) = b_alt.as_ref() else {
+        panic!("expected Alternation, got {b_alt:?}");
     };
     assert_eq!(alts.len(), 2);
     assert_eq!(word_single_literal(&u2, alts[0]), b"a");
     assert_eq!(word_single_literal(&u2, alts[1]), b"b");
 
     let (w_seq, _) = u2.word(item_word(&items2[1])).expect("seq word");
-    assert_eq!(
-        w_seq.parts.as_slice(),
-        &[WordPart::Brace(BraceExpr::IntSeq {
-            start: 1,
-            end: 3,
-            step: None,
-            pad_width: 0,
-        })]
-    );
+    assert_eq!(w_seq.parts.as_slice(), &[seq(1, 3)]);
 }
 
 #[test]
@@ -509,12 +504,12 @@ fn array_literal_multiline_blank_lines_comments_and_semicolons() {
             .0
             .parts
             .as_slice(),
-        &[WordPart::Brace(BraceExpr::IntSeq {
+        &[WordPart::Brace(Box::new(BraceExpr::IntSeq {
             start: 1,
             end: 3,
             step: None,
             pad_width: 0,
-        })]
+        }))]
     );
     assert_eq!(word_single_literal(&unit, item_word(&items[3])), b"gamma");
 }
@@ -547,12 +542,12 @@ fn array_literal_typeset_indexed_and_assoc_keyed() {
             .0
             .parts
             .as_slice(),
-        &[WordPart::Brace(BraceExpr::IntSeq {
+        &[WordPart::Brace(Box::new(BraceExpr::IntSeq {
             start: 1,
             end: 2,
             step: None,
             pad_width: 0,
-        })]
+        }))]
     );
 
     // `typeset -A` predeclares associative `m`, then assigns keyed & keyed-append items.
@@ -738,11 +733,11 @@ fn array_literal_nested_parens_cmd_subst_and_heredoc() {
             .0
             .parts
             .as_slice(),
-        &[WordPart::Brace(BraceExpr::IntSeq {
+        &[WordPart::Brace(Box::new(BraceExpr::IntSeq {
             start: 1,
             end: 2,
             step: None,
             pad_width: 0,
-        })]
+        }))]
     );
 }

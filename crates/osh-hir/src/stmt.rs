@@ -254,7 +254,7 @@ impl HirUnit {
             .collect();
         let root = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: SmallVec::new(),
+                assigns: Vec::new(),
                 args,
                 redirs: SmallVec::new(),
             }),
@@ -379,7 +379,7 @@ pub enum Stmt {
     Loop(LoopStmt),
     Case {
         scrutinee: WordId,
-        arms: SmallVec<[CaseArm; 4]>,
+        arms: Vec<CaseArm>,
         redirs: SmallVec<[RedirId; 2]>,
     },
     FuncDef {
@@ -439,7 +439,7 @@ impl TimeFormat {
 )]
 #[rkyv(derive(Debug))]
 pub struct SimpleCmd {
-    pub assigns: SmallVec<[Assignment; 2]>,
+    pub assigns: Vec<Assignment>,
     pub args: SmallVec<[WordId; 4]>,
     pub redirs: SmallVec<[RedirId; 2]>,
 }
@@ -458,7 +458,7 @@ pub enum DeclOperand {
 #[derive(Clone, Eq, PartialEq, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
 pub struct DeclCmd {
-    pub assigns: SmallVec<[Assignment; 2]>,
+    pub assigns: Vec<Assignment>,
     pub header: SmallVec<[WordId; 4]>,
     pub operands: SmallVec<[DeclOperand; 4]>,
     pub redirs: SmallVec<[RedirId; 2]>,
@@ -515,7 +515,7 @@ pub enum AssignTarget {
 #[rkyv(derive(Debug))]
 pub enum AssignRhs {
     Scalar(WordId),
-    Array(SmallVec<[ArrayInitItem; 4]>),
+    Array(Vec<ArrayInitItem>),
 }
 
 /// Element inside an array initializer `(...)`.

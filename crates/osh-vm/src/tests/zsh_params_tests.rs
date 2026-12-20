@@ -36,7 +36,7 @@ fn run_echo(
     args.extend(words);
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args,
             redirs: smallvec![],
         }),
@@ -676,7 +676,7 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
     );
     let w_brace = unit.alloc_word(
         WordExpr {
-            parts: smallvec![WordPart::Brace(osh_hir::BraceExpr::Ccl(inner_b))],
+            parts: smallvec![WordPart::Brace(Box::new(osh_hir::BraceExpr::Ccl(inner_b)))],
             concat_override: None,
         },
         span(),

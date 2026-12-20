@@ -82,6 +82,6 @@ pub use vm::fd_ops::{
 pub use vm::launch_error::LaunchError;
 pub use vm::{
     ExecCtx, SIG_EXIT, ShellVm, check_interactive_exit_jobs, format_job_state_label,
-    notify_done_jobs, reap_and_notify_bg_jobs, reap_completed_bg_jobs, run_return_trap,
-    run_trap_text, signal_arg,
+    notify_done_jobs, reap_and_notify_bg_jobs, reap_completed_bg_jobs, report_no_exec_bad_subst,
+    run_return_trap, run_trap_text, signal_arg,
 };

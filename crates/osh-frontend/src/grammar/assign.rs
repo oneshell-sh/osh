@@ -76,7 +76,7 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
             scope,
             target,
             append: text.append,
-            rhs: AssignRhs::Array(items?),
+            rhs: AssignRhs::Array(items?.into_vec()),
         }))
     }
 

@@ -61,7 +61,7 @@ fn unix_external_spawn_path_cache_and_redir_restore() {
     );
     let s_echo = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_echo, w_arg],
             redirs: smallvec![r_out],
         }),
@@ -141,7 +141,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     );
     let s_assign = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_res),
                 append: false,
@@ -180,7 +180,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     );
     let s_multio = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_e, w_fo],
             redirs: smallvec![r1, r2],
         }),
@@ -191,7 +191,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     let w_one = lit_word(&mut unit, "1");
     let s_sub_var = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_sub),
                 append: false,
@@ -275,7 +275,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     let w_cat = lit_word(&mut hd_unit, "cat");
     let s_cat = hd_unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_cat],
             redirs: smallvec![r_hd],
         }),
@@ -344,7 +344,7 @@ fn run_cmd_subst_pipeline(
     );
     let assign = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_out),
                 append: false,
@@ -385,7 +385,7 @@ fn simple_words_redirs(unit: &mut HirUnit, words: &[&str], redirs: &[RedirId]) -
     let args = words.iter().map(|w| lit_word(unit, w)).collect();
     unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args,
             redirs: redirs.iter().copied().collect(),
         }),
@@ -457,7 +457,7 @@ fn unix_cmd_subst_pipeline_capture_external_inproc_and_array_subscript() {
     );
     let a0 = unit_arr.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_echo, w_arr_at],
             redirs: smallvec![],
         }),

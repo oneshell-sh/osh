@@ -42,7 +42,7 @@ fn run_echo_words(
     args.extend(words);
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args,
             redirs: smallvec![],
         }),
@@ -184,7 +184,7 @@ fn arg0_assignment_and_prompt_expansion_flag() {
     let rhs = lit_word(&mut unit, "/plugins/myplugin.zsh");
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(sym_0),
                 append: false,
@@ -354,7 +354,7 @@ fn export_glob_assign_suppression_and_noglob_nocorrect() {
     );
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_export, w_val],
             redirs: smallvec![],
         }),
@@ -392,7 +392,7 @@ fn export_glob_assign_suppression_and_noglob_nocorrect() {
     );
     let ng_root = ng.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_ng, w_nc, w_echo, w_star],
             redirs: smallvec![],
         }),
@@ -436,7 +436,7 @@ fn autoload_uz_loads_from_mock_fpath_and_invokes_with_args() {
             let w_fs = param_word(&mut fn_unit, ParamExpand::named(sym_fs));
             let body = fn_unit.alloc_stmt(
                 Stmt::Simple(SimpleCmd {
-                    assigns: smallvec![],
+                    assigns: vec![],
                     args: smallvec![w_echo, w_hi, w_p1, w_fs],
                     redirs: smallvec![],
                 }),
@@ -660,7 +660,7 @@ fn numeric_positional_assignments_update_positional_params_not_scopes() {
     let w2_app = lit_word(&mut unit, "_tail");
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![
+            assigns: vec![
                 Assignment {
                     scope: AssignScope::Default,
                     target: AssignTarget::Var(sym_0),

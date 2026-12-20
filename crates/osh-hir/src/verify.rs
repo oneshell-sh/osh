@@ -495,9 +495,11 @@ impl<'a> Verifier<'a> {
                     self.stack.push(Work::WordPart(p));
                 }
             }
-            WordPart::Brace(BraceExpr::Alternation(words)) => self.push_words(words),
-            WordPart::Brace(BraceExpr::Ccl(w)) => self.stack.push(Work::EnterWord(*w)),
-            WordPart::Brace(_) => {}
+            WordPart::Brace(brace) => match brace.as_ref() {
+                BraceExpr::Alternation(words) => self.push_words(words),
+                BraceExpr::Ccl(w) => self.stack.push(Work::EnterWord(*w)),
+                _ => {}
+            },
             WordPart::Param(param) => self.stack.push(Work::Param(param)),
             WordPart::CmdSubst { body, .. } | WordPart::ProcSubst { body, .. } => {
                 self.stack.push(Work::EnterStmt(*body));

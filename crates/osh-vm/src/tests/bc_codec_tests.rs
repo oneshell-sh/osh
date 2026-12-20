@@ -154,7 +154,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
     let w = unit.alloc_word(WordExpr::literal("true", false), sp);
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w],
             redirs: smallvec![],
         }),
@@ -309,7 +309,7 @@ fn rejects_corrupt_truncated_stale_and_oob_bytecode_bundles() {
 
     // Magic, version, schema hash, and wire_bundle_len header field sanity.
     assert_eq!(&encoded[0..4], &BYTECODE_CACHE_MAGIC);
-    assert_eq!(BYTECODE_CACHE_VERSION, 6);
+    assert_eq!(BYTECODE_CACHE_VERSION, 7);
     assert_ne!(BYTECODE_SCHEMA_HASH, 0);
     assert_eq!(&encoded[8..16], &BYTECODE_SCHEMA_HASH.to_le_bytes());
     let wire_len = u64::from_le_bytes(encoded[72..80].try_into().unwrap()) as usize;
@@ -394,7 +394,7 @@ fn aligned_snapshot_decodes_bundle_zero_copy_and_enforces_bound() {
     }
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args,
             redirs: smallvec![],
         }),
@@ -503,7 +503,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
         }
         let body = unit.alloc_stmt(
             Stmt::Simple(SimpleCmd {
-                assigns: smallvec![],
+                assigns: vec![],
                 args: words,
                 redirs: smallvec![],
             }),
@@ -604,7 +604,7 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
     let val_w = unit.alloc_word(WordExpr::literal("ok", false), sp);
     let body = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![Assignment {
+            assigns: vec![Assignment {
                 scope: AssignScope::Default,
                 target: AssignTarget::Var(var_sym),
                 append: false,
@@ -682,7 +682,7 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
     let call_w = call_unit.alloc_word(WordExpr::literal("my_lazy_fn", false), sp);
     let call_root = call_unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![call_w],
             redirs: smallvec![],
         }),

@@ -422,12 +422,12 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
                     bytes: SmallBytes::from("/"),
                     quoted: false,
                 },
-                WordPart::Brace(BraceExpr::IntSeq {
+                WordPart::Brace(Box::new(BraceExpr::IntSeq {
                     start: 1,
                     end: 2,
                     step: None,
                     pad_width: 0,
-                }),
+                })),
             ],
             concat_override: None,
         },
@@ -484,7 +484,7 @@ fn expand_trim_replace_zsh_flags_braces_tilde_and_cmd_subst() {
 
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![
                 w_echo,
                 w_trim_pre,
@@ -540,7 +540,7 @@ fn proc_subst_tempfile_close_error_unlinks_closes_dirfd_and_registers_nothing() 
     );
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_echo, w_temp],
             redirs: smallvec![],
         }),
@@ -685,7 +685,7 @@ fn proc_subst_tempfile_relative_cleanup_without_getcwd_and_across_chdir() {
     );
     let root = unit.alloc_stmt(
         Stmt::Simple(SimpleCmd {
-            assigns: smallvec![],
+            assigns: vec![],
             args: smallvec![w_cmd, w_temp],
             redirs: smallvec![],
         }),

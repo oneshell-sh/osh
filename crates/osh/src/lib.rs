@@ -9,6 +9,7 @@ mod alias_snapshot;
 pub mod bc_cache;
 pub mod cli;
 pub mod dialect_dispatch;
+mod eval_cache;
 mod histfile;
 pub mod interactive;
 mod parse_diag;
