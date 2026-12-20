@@ -246,6 +246,8 @@ env = os.environ.copy()
 env["TERM"] = "xterm-256color"
 # Ensure auto-attach multiplexers do not hijack the PTY test
 env.pop("ALACRITTY_SOCKET", None)
+# Oh My Zsh asks about updates every two weeks and would read the first key of the test
+env["DISABLE_AUTO_UPDATE"] = "true"
 
 proc = subprocess.Popen(
     [osh_bin, "-i"],
