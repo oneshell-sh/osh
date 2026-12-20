@@ -9,7 +9,7 @@ use crate::types::{DirEntry, OpenFlags, SysError};
 const MIN_MOCK_DIRFD: u32 = 10;
 
 impl MockWorld {
-    /// Forces [`crate::OsWorld::fstat_fd`] to return `EIO` when `fail` is `true`.
+    /// Forces [`crate::FdIo::fstat_fd`] to return `EIO` when `fail` is `true`.
     pub fn set_fail_fstat(&mut self, fail: bool) {
         self.fail_fstat = fail;
     }
@@ -41,7 +41,7 @@ impl MockWorld {
         }
     }
 
-    /// Forces [`crate::OsWorld::get_cloexec`] to return `EIO` when `fail` is `true`.
+    /// Forces [`crate::FdIo::get_cloexec`] to return `EIO` when `fail` is `true`.
     pub fn set_fail_get_cloexec(&mut self, fail: bool) {
         self.fail_get_cloexec = fail;
     }
@@ -52,12 +52,12 @@ impl MockWorld {
         self.fds.get(&fd).map(|s| s.cloexec)
     }
 
-    /// Forces [`crate::OsWorld::getcwd`] to return `ENOENT` when `fail` is `true`.
+    /// Forces [`crate::FsOps::getcwd`] to return `ENOENT` when `fail` is `true`.
     pub fn set_fail_getcwd(&mut self, fail: bool) {
         self.fail_getcwd = fail;
     }
 
-    /// Injects a one-shot `errno` failure on the next [`crate::OsWorld::close_fd`] call
+    /// Injects a one-shot `errno` failure on the next [`crate::FdIo::close_fd`] call
     /// targeting a virtual regular file descriptor (still releasing the FD slot).
     pub fn fail_next_file_close(&mut self, errno: i32) {
         self.fail_next_file_close = Some(errno);

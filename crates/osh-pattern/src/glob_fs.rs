@@ -78,8 +78,8 @@ impl Default for GlobFsOpts {
 }
 /// Expands a pathname glob `pattern` against `world`.
 ///
-/// Traverses directories strictly through [`OsWorld::read_dir`], [`OsWorld::stat`],
-/// and [`OsWorld::lstat`], supporting `*`, `?`, `[...]`, Zsh `EXTENDED_GLOB`,
+/// Traverses directories strictly through [`osh_sys::FsOps::read_dir`], [`osh_sys::FsOps::stat`],
+/// and [`osh_sys::FsOps::lstat`], supporting `*`, `?`, `[...]`, Zsh `EXTENDED_GLOB`,
 /// Ksh `extglob`, `**` recursive globbing, dotfile suppression, lexicographical
 /// sorting, and Zsh glob qualifiers (`(.)`, `(/)`, `(@)`, `(*)`, `(N)`, `(D)`).
 ///

@@ -1,4 +1,4 @@
-//! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
+//! Unix/POSIX [`crate::OsWorld`] implementation backed by direct `libc` syscalls.
 
 #[cfg(target_os = "linux")]
 mod clone_spawn;

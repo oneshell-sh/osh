@@ -1,4 +1,4 @@
-//! Deterministic, 100% safe, in-memory [`OsWorld`] implementation for parallel tests.
+//! Deterministic, 100% safe, in-memory [`crate::OsWorld`] implementation for parallel tests.
 
 mod dirfd;
 mod fs;
@@ -66,7 +66,7 @@ struct FdSlot {
     cloexec: bool,
 }
 
-/// 100% safe, in-memory [`OsWorld`] double with virtual files, pipes, FD table,
+/// 100% safe, in-memory [`crate::OsWorld`] double with virtual files, pipes, FD table,
 /// injectable signals, and deterministic process metadata.
 pub struct MockWorld {
     fs: MockFs,

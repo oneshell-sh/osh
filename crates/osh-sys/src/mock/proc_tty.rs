@@ -153,7 +153,7 @@ impl MockProcTty {
 }
 
 impl MockWorld {
-    /// Sets the deterministic process ID reported by [`crate::OsWorld::pid`].
+    /// Sets the deterministic process ID reported by [`crate::HostInfo::pid`].
     pub fn set_pid(&mut self, pid: Pid) {
         self.pid = pid;
     }
@@ -197,7 +197,7 @@ impl MockWorld {
     }
 
     /// Injects a pending signal into the boxed `AtomicU64` bitmask visible via
-    /// [`crate::OsWorld::pending_signals_ptr`] and [`crate::OsWorld::take_pending_signals`].
+    /// [`crate::SignalOps::pending_signals_ptr`] and [`crate::SignalOps::take_pending_signals`].
     pub fn inject_signal(&self, sig: Signal) {
         if let Some(bit) = SignalSet::bit_for(sig) {
             self.pending_signals.fetch_or(bit, Ordering::Release);
@@ -213,18 +213,18 @@ impl MockWorld {
             .unwrap_or(SigDisp::Default)
     }
 
-    /// Returns all [`SpawnSpec`] requests recorded by [`crate::OsWorld::spawn_external`].
+    /// Returns all [`SpawnSpec`] requests recorded by [`crate::ProcessOps::spawn_external`].
     #[must_use]
     pub fn spawned(&self) -> &[SpawnSpec] {
         &self.spawned
     }
 
-    /// Installs a custom hook invoked on every [`crate::OsWorld::spawn_external`] call.
+    /// Installs a custom hook invoked on every [`crate::ProcessOps::spawn_external`] call.
     pub fn set_spawn_hook(&mut self, hook: MockSpawnHook) {
         self.spawn_hook = Some(hook);
     }
 
-    /// Sets the deterministic parent process ID reported by [`crate::OsWorld::ppid`].
+    /// Sets the deterministic parent process ID reported by [`crate::HostInfo::ppid`].
     pub fn set_ppid(&mut self, ppid: Pid) {
         self.proc_tty.ppid = ppid;
     }
@@ -237,13 +237,13 @@ impl MockWorld {
         self.proc_tty.egid = egid;
     }
 
-    /// Sets the deterministic hostname reported by [`crate::OsWorld::hostname`].
+    /// Sets the deterministic hostname reported by [`crate::HostInfo::hostname`].
     pub fn set_hostname(&mut self, hostname: impl AsRef<[u8]>) {
         self.proc_tty.hostname = SmallBytes::from_slice(hostname.as_ref());
     }
 
     /// Sets the deterministic wall-clock time `(seconds, nanoseconds)` reported by
-    /// [`crate::OsWorld::realtime_now`].
+    /// [`crate::HostInfo::realtime_now`].
     pub fn set_realtime(&mut self, sec: i64, nsec: u32) {
         self.proc_tty.realtime_sec = sec;
         self.proc_tty.realtime_nsec = nsec.min(999_999_999);
@@ -257,7 +257,7 @@ impl MockWorld {
     }
 
     /// Configures the virtual terminal window size `(cols, rows)` returned by
-    /// [`crate::OsWorld::term_size`].
+    /// [`crate::TtyOps::term_size`].
     pub fn set_term_size(&mut self, fd: Fd, cols: u16, rows: u16) {
         self.proc_tty.term_sizes.insert(fd, (cols, rows));
     }
@@ -268,7 +268,7 @@ impl MockWorld {
         self.proc_tty.raw_fds.contains(&fd)
     }
 
-    /// Returns the virtual process group assigned to `pid` via [`crate::OsWorld::setpgid`].
+    /// Returns the virtual process group assigned to `pid` via [`crate::TtyOps::setpgid`].
     #[must_use]
     pub fn pgid_of(&self, pid: Pid) -> Option<Pgid> {
         self.proc_tty.pgids.get(&pid).copied()
