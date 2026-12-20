@@ -16,7 +16,7 @@ use osh_state::{ScopeCell, ScopeStack, Value, VarFlags, VarSlot};
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_expr::is_supported_assign_op;
 use crate::osr::analyze_helpers::{
-    has_no_param_mods, is_plain_named_param, unwrap_single_part, word_has_subscript_flags,
+    has_no_param_mods_in, is_plain_named_param, unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::expanded_text::element_index;
 use crate::osr::int_text::parse_canonical_decimal;
@@ -118,7 +118,8 @@ impl Analyzer<'_> {
         let ParamTarget::Named(var) = p.target else {
             return None;
         };
-        if !has_no_param_mods(p) {
+        let allow_bare = self.state.policy.array_base == ArrayBase::OneBased;
+        if !has_no_param_mods_in(p, allow_bare) {
             return None;
         }
         self.check_element(var, element_index(p)?, true, false)

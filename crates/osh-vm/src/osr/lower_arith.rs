@@ -138,6 +138,11 @@ impl LowerCtx<'_> {
                 let product = self.b.imul(quotient, r, self.span);
                 self.b.isub(l, product, self.span)
             }
+            ArithBinOp::BitAnd => self.b.ibit_and(l, r, self.span),
+            ArithBinOp::BitOr => self.b.ibit_or(l, r, self.span),
+            ArithBinOp::BitXor => self.b.ibit_xor(l, r, self.span),
+            ArithBinOp::Shl => self.b.ishl(l, r, self.span),
+            ArithBinOp::Shr => self.b.ishr(l, r, self.span),
             _ => return None,
         })
     }
@@ -156,6 +161,11 @@ impl LowerCtx<'_> {
             ArithAssignOp::MulAssign => ArithBinOp::Mul,
             ArithAssignOp::DivAssign => ArithBinOp::Div,
             ArithAssignOp::RemAssign => ArithBinOp::Rem,
+            ArithAssignOp::BitAndAssign => ArithBinOp::BitAnd,
+            ArithAssignOp::BitOrAssign => ArithBinOp::BitOr,
+            ArithAssignOp::BitXorAssign => ArithBinOp::BitXor,
+            ArithAssignOp::ShlAssign => ArithBinOp::Shl,
+            ArithAssignOp::ShrAssign => ArithBinOp::Shr,
             _ => return None,
         };
         self.lower_binop(op, lhs, rhs)
@@ -239,6 +249,7 @@ impl LowerCtx<'_> {
                 self.lower_element_expansion(p, empty_is_zero, live)
             }
             WordPart::Param(p) => self.lower_arith_param(p, live),
+            WordPart::Arith(inner) => self.lower_arith_val(*inner, live),
             _ => None,
         }
     }

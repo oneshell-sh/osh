@@ -91,6 +91,31 @@ pub(crate) fn interp_mir(
                     let b = get_int(&vals, rhs)?;
                     set_val(&mut vals, dst, TvVal::Int(a.wrapping_mul(b)))?;
                 }
+                MirInst::IBitAnd { dst, lhs, rhs } => {
+                    let a = get_int(&vals, lhs)?;
+                    let b = get_int(&vals, rhs)?;
+                    set_val(&mut vals, dst, TvVal::Int(a & b))?;
+                }
+                MirInst::IBitOr { dst, lhs, rhs } => {
+                    let a = get_int(&vals, lhs)?;
+                    let b = get_int(&vals, rhs)?;
+                    set_val(&mut vals, dst, TvVal::Int(a | b))?;
+                }
+                MirInst::IBitXor { dst, lhs, rhs } => {
+                    let a = get_int(&vals, lhs)?;
+                    let b = get_int(&vals, rhs)?;
+                    set_val(&mut vals, dst, TvVal::Int(a ^ b))?;
+                }
+                MirInst::IShl { dst, lhs, rhs } => {
+                    let a = get_int(&vals, lhs)?;
+                    let b = get_int(&vals, rhs)?;
+                    set_val(&mut vals, dst, TvVal::Int(a.wrapping_shl((b & 63) as u32)))?;
+                }
+                MirInst::IShr { dst, lhs, rhs } => {
+                    let a = get_int(&vals, lhs)?;
+                    let b = get_int(&vals, rhs)?;
+                    set_val(&mut vals, dst, TvVal::Int(a.wrapping_shr((b & 63) as u32)))?;
+                }
                 MirInst::IDiv { dst, lhs, rhs } => {
                     let a = get_int(&vals, lhs)?;
                     let b = get_int(&vals, rhs)?;

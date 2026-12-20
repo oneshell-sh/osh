@@ -200,6 +200,11 @@ impl MirBuilder {
         pub fn iadd(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IAdd { lhs, rhs };
         pub fn isub(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => ISub { lhs, rhs };
         pub fn imul(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IMul { lhs, rhs };
+        pub fn ibit_and(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IBitAnd { lhs, rhs };
+        pub fn ibit_or(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IBitOr { lhs, rhs };
+        pub fn ibit_xor(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IBitXor { lhs, rhs };
+        pub fn ishl(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IShl { lhs, rhs };
+        pub fn ishr(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IShr { lhs, rhs };
         pub fn idiv(&mut self, lhs: MirVal, rhs: MirVal) -> MirTy::Int64 => IDiv { lhs, rhs };
         pub fn icmp(&mut self, op: CmpOp, lhs: MirVal, rhs: MirVal) -> MirTy::Bool => ICmp { op, lhs, rhs };
         pub fn bool_not(&mut self, src: MirVal) -> MirTy::Bool => BoolNot { src };

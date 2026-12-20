@@ -82,6 +82,31 @@ pub enum MirInst {
         lhs: MirVal,
         rhs: MirVal,
     },
+    IBitAnd {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
+    IBitOr {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
+    IBitXor {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
+    IShl {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
+    IShr {
+        dst: MirVal,
+        lhs: MirVal,
+        rhs: MirVal,
+    },
     IDiv {
         dst: MirVal,
         lhs: MirVal,
@@ -288,6 +313,11 @@ impl MirInst {
             | Self::IAdd { dst, .. }
             | Self::ISub { dst, .. }
             | Self::IMul { dst, .. }
+            | Self::IBitAnd { dst, .. }
+            | Self::IBitOr { dst, .. }
+            | Self::IBitXor { dst, .. }
+            | Self::IShl { dst, .. }
+            | Self::IShr { dst, .. }
             | Self::IDiv { dst, .. }
             | Self::ICmp { dst, .. }
             | Self::BoolNot { dst, .. }
@@ -345,6 +375,11 @@ impl MirInst {
             Self::IAdd { lhs, rhs, .. }
             | Self::ISub { lhs, rhs, .. }
             | Self::IMul { lhs, rhs, .. }
+            | Self::IBitAnd { lhs, rhs, .. }
+            | Self::IBitOr { lhs, rhs, .. }
+            | Self::IBitXor { lhs, rhs, .. }
+            | Self::IShl { lhs, rhs, .. }
+            | Self::IShr { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
             | Self::ICmp { lhs, rhs, .. }
             | Self::BytesConcat { lhs, rhs, .. }
@@ -425,6 +460,11 @@ impl MirInst {
             Self::IAdd { lhs, rhs, .. }
             | Self::ISub { lhs, rhs, .. }
             | Self::IMul { lhs, rhs, .. }
+            | Self::IBitAnd { lhs, rhs, .. }
+            | Self::IBitOr { lhs, rhs, .. }
+            | Self::IBitXor { lhs, rhs, .. }
+            | Self::IShl { lhs, rhs, .. }
+            | Self::IShr { lhs, rhs, .. }
             | Self::IDiv { lhs, rhs, .. }
             | Self::ICmp { lhs, rhs, .. }
             | Self::BytesConcat { lhs, rhs, .. }

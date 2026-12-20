@@ -164,6 +164,11 @@ const fn blocks_epoch_hoist(inst: &MirInst) -> bool {
             | MirInst::IAdd { .. }
             | MirInst::ISub { .. }
             | MirInst::IMul { .. }
+            | MirInst::IBitAnd { .. }
+            | MirInst::IBitOr { .. }
+            | MirInst::IBitXor { .. }
+            | MirInst::IShl { .. }
+            | MirInst::IShr { .. }
             | MirInst::ICmp { .. }
             | MirInst::BoolNot { .. }
             | MirInst::IntToStatus { .. }

@@ -173,6 +173,79 @@ impl FoldState {
                     stats.consts_folded += 1;
                 }
             }
+            MirInst::IBitAnd { dst, lhs, rhs } => {
+                let a = self.const_int[lhs.index()];
+                let b = self.const_int[rhs.index()];
+                if let (Some(av), Some(bv)) = (a, b) {
+                    self.fold_to_const_int(inst, dst, av & bv, bb);
+                    stats.consts_folded += 1;
+                } else if a == Some(0) || b == Some(0) {
+                    self.fold_to_const_int(inst, dst, 0, bb);
+                    stats.consts_folded += 1;
+                } else if (b == Some(-1) || lhs == rhs) && self.can_alias_in(lhs, bb) {
+                    self.record_alias(dst, lhs);
+                    stats.consts_folded += 1;
+                } else if a == Some(-1) && self.can_alias_in(rhs, bb) {
+                    self.record_alias(dst, rhs);
+                    stats.consts_folded += 1;
+                }
+            }
+            MirInst::IBitOr { dst, lhs, rhs } => {
+                let a = self.const_int[lhs.index()];
+                let b = self.const_int[rhs.index()];
+                if let (Some(av), Some(bv)) = (a, b) {
+                    self.fold_to_const_int(inst, dst, av | bv, bb);
+                    stats.consts_folded += 1;
+                } else if a == Some(-1) || b == Some(-1) {
+                    self.fold_to_const_int(inst, dst, -1, bb);
+                    stats.consts_folded += 1;
+                } else if (b == Some(0) || lhs == rhs) && self.can_alias_in(lhs, bb) {
+                    self.record_alias(dst, lhs);
+                    stats.consts_folded += 1;
+                } else if a == Some(0) && self.can_alias_in(rhs, bb) {
+                    self.record_alias(dst, rhs);
+                    stats.consts_folded += 1;
+                }
+            }
+            MirInst::IBitXor { dst, lhs, rhs } => {
+                let a = self.const_int[lhs.index()];
+                let b = self.const_int[rhs.index()];
+                if let (Some(av), Some(bv)) = (a, b) {
+                    self.fold_to_const_int(inst, dst, av ^ bv, bb);
+                    stats.consts_folded += 1;
+                } else if lhs == rhs {
+                    self.fold_to_const_int(inst, dst, 0, bb);
+                    stats.consts_folded += 1;
+                } else if b == Some(0) && self.can_alias_in(lhs, bb) {
+                    self.record_alias(dst, lhs);
+                    stats.consts_folded += 1;
+                } else if a == Some(0) && self.can_alias_in(rhs, bb) {
+                    self.record_alias(dst, rhs);
+                    stats.consts_folded += 1;
+                }
+            }
+            MirInst::IShl { dst, lhs, rhs } => {
+                let a = self.const_int[lhs.index()];
+                let b = self.const_int[rhs.index()];
+                if let (Some(av), Some(bv)) = (a, b) {
+                    self.fold_to_const_int(inst, dst, av.wrapping_shl((bv & 63) as u32), bb);
+                    stats.consts_folded += 1;
+                } else if b.is_some_and(|bv| (bv & 63) == 0) && self.can_alias_in(lhs, bb) {
+                    self.record_alias(dst, lhs);
+                    stats.consts_folded += 1;
+                }
+            }
+            MirInst::IShr { dst, lhs, rhs } => {
+                let a = self.const_int[lhs.index()];
+                let b = self.const_int[rhs.index()];
+                if let (Some(av), Some(bv)) = (a, b) {
+                    self.fold_to_const_int(inst, dst, av.wrapping_shr((bv & 63) as u32), bb);
+                    stats.consts_folded += 1;
+                } else if b.is_some_and(|bv| (bv & 63) == 0) && self.can_alias_in(lhs, bb) {
+                    self.record_alias(dst, lhs);
+                    stats.consts_folded += 1;
+                }
+            }
             MirInst::IDiv { dst, lhs, rhs } => {
                 let a = self.const_int[lhs.index()];
                 let b = self.const_int[rhs.index()];
@@ -401,6 +474,11 @@ fn is_pure_for_dce(inst: &MirInst, const_int: &[Option<i64>]) -> bool {
         | MirInst::IAdd { .. }
         | MirInst::ISub { .. }
         | MirInst::IMul { .. }
+        | MirInst::IBitAnd { .. }
+        | MirInst::IBitOr { .. }
+        | MirInst::IBitXor { .. }
+        | MirInst::IShl { .. }
+        | MirInst::IShr { .. }
         | MirInst::ICmp { .. }
         | MirInst::BoolNot { .. }
         | MirInst::IntToStatus { .. }

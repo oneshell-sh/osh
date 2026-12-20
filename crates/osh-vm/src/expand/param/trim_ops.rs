@@ -130,6 +130,46 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
     flags: &ZshFlags,
 ) -> Result<ParamVal, VmError> {
     let ext_glob = ctx.state.syntax.extended_glob || flags.extended_glob;
+    let literal_pat =
+        (!ctx.state.policy.glob_nocase && !flags.substring && flags.match_index.is_none())
+            .then(|| try_literal_trim_pattern(unit, pattern, ext_glob, ctx.state.syntax.ksh_glob))
+            .flatten()
+            .filter(|lit| !lit.is_empty() && !lit.starts_with(b"#") && !lit.starts_with(b"%"));
+    if let Some(lit) = literal_pat {
+        let patsub_amp = ctx.state.policy.dialect == osh_core::DialectId::Bash
+            && ctx
+                .state
+                .get_bash_shopt("patsub_replacement")
+                .unwrap_or(true);
+        if !patsub_amp {
+            let rep_bytes = expand_word_scalar(ctx, unit, replacement)?;
+            return Ok(apply_literal_replace(val, lit, rep_bytes.as_bytes(), mode));
+        }
+        let tmpl = build_bash_replace_template(ctx, unit, replacement)?;
+        if !tmpl.iter().any(|c| matches!(c, BashRepChunk::Match)) {
+            let rep: Vec<u8> = tmpl
+                .into_iter()
+                .flat_map(|c| match c {
+                    BashRepChunk::Literal(b) => b,
+                    BashRepChunk::Match => Vec::new(),
+                })
+                .collect();
+            return Ok(apply_literal_replace(val, lit, &rep, mode));
+        }
+        let pat = compile_pattern_bytes(
+            lit,
+            PatternOpts {
+                extended_glob: ext_glob,
+                ..PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase)
+            },
+        )
+        .with_multibyte(active_str_indexing(ctx).is_utf8());
+        return Ok(val.map_strings(|s| {
+            pat.replace_with(s.as_bytes(), mode, |matched, out| {
+                emit_bash_replace_template(&tmpl, matched, out);
+            })
+        }));
+    }
     let raw_pat_bytes = expand_word_pattern(ctx, unit, pattern)?;
     let (eff_mode, pat_slice) = normalize_replace_anchors(mode, raw_pat_bytes.as_bytes());
     let (has_b, has_m) = if ext_glob {
@@ -212,6 +252,97 @@ pub(super) fn apply_replace_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         }));
     }
     Ok(val.map_strings(|s| pat.replace(s.as_bytes(), rep_bytes.as_bytes(), eff_mode)))
+}
+
+fn apply_literal_replace(val: ParamVal, needle: &[u8], rep: &[u8], mode: ReplaceMode) -> ParamVal {
+    if matches!(mode, ReplaceMode::Whole)
+        && rep.is_empty()
+        && let ParamVal::Array(elems) = val
+    {
+        return ParamVal::Array(
+            elems
+                .into_iter()
+                .filter(|s| s.as_bytes() != needle)
+                .collect(),
+        );
+    }
+    val.map_strings(|s| replace_literal_bytes(&s, needle, rep, mode))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() == 1 {
+        let target = needle[0];
+        haystack.iter().position(|&b| b == target)
+    } else {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+}
+
+fn replace_literal_bytes(
+    src: &SmallBytes,
+    needle: &[u8],
+    rep: &[u8],
+    mode: ReplaceMode,
+) -> SmallBytes {
+    let haystack = src.as_bytes();
+    match mode {
+        ReplaceMode::Prefix => match haystack.strip_prefix(needle) {
+            Some(rest) => {
+                let mut out = Vec::with_capacity(rep.len() + rest.len());
+                out.extend_from_slice(rep);
+                out.extend_from_slice(rest);
+                SmallBytes::from(out)
+            }
+            None => src.clone(),
+        },
+        ReplaceMode::Suffix => match haystack.strip_suffix(needle) {
+            Some(prefix) => {
+                let mut out = Vec::with_capacity(prefix.len() + rep.len());
+                out.extend_from_slice(prefix);
+                out.extend_from_slice(rep);
+                SmallBytes::from(out)
+            }
+            None => src.clone(),
+        },
+        ReplaceMode::Whole => {
+            if haystack == needle {
+                SmallBytes::from_slice(rep)
+            } else {
+                src.clone()
+            }
+        }
+        ReplaceMode::First => match find_subslice(haystack, needle) {
+            Some(pos) => {
+                let mut out = Vec::with_capacity(haystack.len() - needle.len() + rep.len());
+                out.extend_from_slice(&haystack[..pos]);
+                out.extend_from_slice(rep);
+                out.extend_from_slice(&haystack[pos + needle.len()..]);
+                SmallBytes::from(out)
+            }
+            None => src.clone(),
+        },
+        ReplaceMode::All => {
+            let Some(first) = find_subslice(haystack, needle) else {
+                return src.clone();
+            };
+            let mut out = Vec::with_capacity(haystack.len());
+            let mut cursor = 0usize;
+            let mut pos = first;
+            loop {
+                out.extend_from_slice(&haystack[cursor..pos]);
+                out.extend_from_slice(rep);
+                cursor = pos + needle.len();
+                match find_subslice(&haystack[cursor..], needle) {
+                    Some(rel) => pos = cursor + rel,
+                    None => {
+                        out.extend_from_slice(&haystack[cursor..]);
+                        break;
+                    }
+                }
+            }
+            SmallBytes::from(out)
+        }
+    }
 }
 
 enum BashRepChunk {

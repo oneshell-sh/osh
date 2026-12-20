@@ -541,6 +541,7 @@ pub(super) struct LoopPlan {
     pub(super) inlined_funcs: Vec<(Symbol, u64)>,
     pub(super) max_inline_depth: u8,
     pub(super) has_arg_guard: bool,
+    pub(super) has_loops: bool,
     pub(super) span: Span,
 }
 

@@ -431,6 +431,14 @@ pub(super) fn analyze_loop(
     if !analyzer.can_undo() {
         return None;
     }
+    // Inner-loop safepoints deopt to the outer loop header; disallow heap mutations that cannot
+    // be rolled back to the start of the current outer iteration.
+    if analyzer.has_loops
+        && (analyzer.footprint.has_assoc_set
+            || analyzer.footprint.array_vars.iter().any(|v| v.written))
+    {
+        return None;
+    }
     if let LoopKind::ForIn { iter_arr_slot, .. } = &mut kind {
         *iter_arr_slot = u16::try_from(analyzer.footprint.array_vars.len()).ok()?;
     }
@@ -445,6 +453,7 @@ pub(super) fn analyze_loop(
         inlined_funcs: analyzer.inlined_funcs,
         max_inline_depth: analyzer.max_inline_depth,
         has_arg_guard: analyzer.has_arg_guard,
+        has_loops: analyzer.has_loops,
         span: *span,
     })
 }

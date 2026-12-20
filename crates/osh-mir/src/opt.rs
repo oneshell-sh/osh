@@ -535,6 +535,11 @@ const fn is_pure_licm_op(inst: &crate::ir::MirInst) -> bool {
             | crate::ir::MirInst::IAdd { .. }
             | crate::ir::MirInst::ISub { .. }
             | crate::ir::MirInst::IMul { .. }
+            | crate::ir::MirInst::IBitAnd { .. }
+            | crate::ir::MirInst::IBitOr { .. }
+            | crate::ir::MirInst::IBitXor { .. }
+            | crate::ir::MirInst::IShl { .. }
+            | crate::ir::MirInst::IShr { .. }
             | crate::ir::MirInst::ICmp { .. }
             | crate::ir::MirInst::BoolNot { .. }
             | crate::ir::MirInst::IntToStatus { .. }

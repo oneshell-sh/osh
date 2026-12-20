@@ -355,13 +355,19 @@ fn arith_may_have_effect(unit: &HirUnit, id: ArithId) -> bool {
     };
     match expr {
         ArithExpr::Int(_) | ArithExpr::Var(_) => false,
-        // `${a[i]}` deoptimizes when the element is not an integer.
-        ArithExpr::Word(wid) => unit.word(*wid).is_none_or(|(word, _)| {
-            matches!(
-                crate::osr::analyze_helpers::unwrap_single_part(&word.parts),
-                Some(osh_hir::WordPart::Param(p)) if p.subscript.is_some()
-            )
-        }),
+        // `${a[i]}` deoptimizes when the element is not an integer; nested `$((...))` recurses.
+        ArithExpr::Word(wid) => {
+            if let Some(inner) = crate::osr::analyze_helpers::unwrap_arith_word(unit, *wid) {
+                arith_may_have_effect(unit, inner)
+            } else {
+                unit.word(*wid).is_none_or(|(word, _)| {
+                    matches!(
+                        crate::osr::analyze_helpers::unwrap_single_part(&word.parts),
+                        Some(osh_hir::WordPart::Param(p)) if p.subscript.is_some()
+                    )
+                })
+            }
+        }
         ArithExpr::Unary { expr, .. } => arith_may_have_effect(unit, *expr),
         ArithExpr::Binary { op, lhs, rhs } => {
             matches!(op, ArithBinOp::Div | ArithBinOp::Rem)

@@ -48,7 +48,7 @@ pub(super) fn build_loop_mir(
         .then(|| add_slot(&mut b, Symbol(0), MirTy::Int64));
     let control = ControlSlots::allocate(&mut b);
 
-    let has_fallible = footprint.has_fallible_arith || plan.has_arg_guard;
+    let has_fallible = footprint.has_fallible_arith || plan.has_arg_guard || plan.has_loops;
     let counted = (!has_fallible)
         .then(|| detect_counted_loop(unit, plan, &vars.index.ints))
         .flatten();

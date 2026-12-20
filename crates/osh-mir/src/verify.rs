@@ -279,6 +279,11 @@ impl VerifyCtx<'_> {
             MirInst::IAdd { dst, lhs, rhs }
             | MirInst::ISub { dst, lhs, rhs }
             | MirInst::IMul { dst, lhs, rhs }
+            | MirInst::IBitAnd { dst, lhs, rhs }
+            | MirInst::IBitOr { dst, lhs, rhs }
+            | MirInst::IBitXor { dst, lhs, rhs }
+            | MirInst::IShl { dst, lhs, rhs }
+            | MirInst::IShr { dst, lhs, rhs }
             | MirInst::IDiv { dst, lhs, rhs } => {
                 self.use_ty(bb, pos, lhs, MirTy::Int64)?;
                 self.use_ty(bb, pos, rhs, MirTy::Int64)?;

@@ -202,6 +202,8 @@ fn arith_writes_sym(unit: &HirUnit, id: ArithId, sym: Symbol) -> bool {
                 || arith_writes_sym(unit, *then_expr, sym)
                 || arith_writes_sym(unit, *else_expr, sym)
         }
+        Some(ArithExpr::Word(wid)) => crate::osr::analyze_helpers::unwrap_arith_word(unit, *wid)
+            .is_some_and(|inner| arith_writes_sym(unit, inner, sym)),
         _ => false,
     }
 }

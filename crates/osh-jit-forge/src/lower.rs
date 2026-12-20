@@ -289,6 +289,42 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 self.def(dst, v);
             }
+            MirInst::IBitAnd { dst, lhs, rhs } => {
+                let v = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder.band_imm(self.val(lhs), imm)
+                } else if let Some(imm) = self.const_ints[lhs.index()] {
+                    self.builder.band_imm(self.val(rhs), imm)
+                } else {
+                    self.builder.band(self.val(lhs), self.val(rhs))
+                };
+                self.def(dst, v);
+            }
+            MirInst::IBitOr { dst, lhs, rhs } => {
+                let v = self.builder.bor(self.val(lhs), self.val(rhs));
+                self.def(dst, v);
+            }
+            MirInst::IBitXor { dst, lhs, rhs } => {
+                let v = self.builder.bxor(self.val(lhs), self.val(rhs));
+                self.def(dst, v);
+            }
+            MirInst::IShl { dst, lhs, rhs } => {
+                let shift = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder.iconst(Type::I64, imm & 63)
+                } else {
+                    self.builder.band_imm(self.val(rhs), 63)
+                };
+                let v = self.builder.ishl(self.val(lhs), shift);
+                self.def(dst, v);
+            }
+            MirInst::IShr { dst, lhs, rhs } => {
+                let shift = if let Some(imm) = self.const_ints[rhs.index()] {
+                    self.builder.iconst(Type::I64, imm & 63)
+                } else {
+                    self.builder.band_imm(self.val(rhs), 63)
+                };
+                let v = self.builder.sshr(self.val(lhs), shift);
+                self.def(dst, v);
+            }
             MirInst::IDiv { dst, lhs, rhs } => {
                 self.lower_idiv(dst, lhs, rhs);
             }

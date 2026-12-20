@@ -15,6 +15,9 @@ use crate::osr::plan::{
     BytesExpr, CaseArm, CasePattern, InnerLoopKind, IntExpr, MAX_INLINE_DEPTH, NativeStmt,
 };
 
+/// Maximum nested loop depth accepted inside a single OSR/function region.
+const MAX_OSR_LOOP_DEPTH: u32 = 4;
+
 impl Analyzer<'_> {
     /// Analyzes a statement that may not run, so its assignments do not count afterwards.
     fn analyze_conditional(&mut self, stmt_id: StmtId) -> Option<NativeStmt> {
@@ -106,7 +109,7 @@ impl Analyzer<'_> {
                 arms,
                 redirs,
             } if redirs.is_empty() => self.analyze_case(*scrutinee, arms),
-            Stmt::Loop(lp) if self.is_function() => self.analyze_inner_loop(lp),
+            Stmt::Loop(lp) if self.loop_depth < MAX_OSR_LOOP_DEPTH => self.analyze_inner_loop(lp),
             Stmt::Flow(flow) => match flow {
                 FlowControl::Return(code) => self.analyze_return(*code),
                 FlowControl::Break(count) => self.analyze_jump(*count, NativeStmt::Break),

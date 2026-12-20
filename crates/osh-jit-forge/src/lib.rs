@@ -653,4 +653,97 @@ mod tests {
             .expect("compile mixed slots");
         assert_eq!(compiled.bytes_local_slots(), &[1, 3]);
     }
+
+    #[test]
+    fn bitwise_ops_native_match_shell_shift_and_sign_semantics() {
+        let span = test_span();
+        let mut interner = Interner::new();
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let s_a = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("a"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_b = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("b"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_and = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_and"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_or = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_or"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_xor = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_xor"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_shl = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_shl"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_shr = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_shr"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_shl_c = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("o_shl_c"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let a = b.load_local_int(s_a, span);
+        let bv = b.load_local_int(s_b, span);
+        let c64 = b.const_int(64, span);
+        let r_and = b.ibit_and(a, bv, span);
+        let r_or = b.ibit_or(a, bv, span);
+        let r_xor = b.ibit_xor(a, bv, span);
+        let r_shl = b.ishl(a, bv, span);
+        let r_shr = b.ishr(a, bv, span);
+        let r_shl_c = b.ishl(a, c64, span);
+        b.store_local_int(s_and, r_and, span);
+        b.store_local_int(s_or, r_or, span);
+        b.store_local_int(s_xor, r_xor, span);
+        b.store_local_int(s_shl, r_shl, span);
+        b.store_local_int(s_shr, r_shr, span);
+        b.store_local_int(s_shl_c, r_shl_c, span);
+        let one = b.const_int(1, span);
+        let st = b.int_to_status(one, span);
+        b.ret(st);
+        let mir = b.build_verified().expect("valid bitwise MIR");
+        let mut backend = ForgeJitBackend::new().expect("host ISA");
+        let compiled = backend
+            .compile_function(MirFuncId(11), &mir, JitOptTier::Optimizing)
+            .expect("compile bitwise");
+        for (a, sh, want_shl, want_shr) in [
+            (1i64, 64i64, 1i64, 1i64),
+            (1, -1, i64::MIN, 0),
+            (-8, 1, -16, -4),
+            (-8, 65, -16, -4),
+            (i64::MIN, 63, 0, -1),
+        ] {
+            let mut slots = [a as u64, sh as u64, 0, 0, 0, 0, 0, 0];
+            let mut ctx = JitExecCtx {
+                local_slots_ptr: slots.as_mut_ptr(),
+                ..JitExecCtx::default()
+            };
+            // SAFETY: `slots` covers all 8 local slots declared by `mir`.
+            assert_eq!(unsafe { compiled.invoke(&mut ctx) }, JitExitCode::Completed);
+            assert_eq!(slots[2] as i64, a & sh);
+            assert_eq!(slots[3] as i64, a | sh);
+            assert_eq!(slots[4] as i64, a ^ sh);
+            assert_eq!(slots[5] as i64, want_shl, "shl({a}, {sh})");
+            assert_eq!(slots[6] as i64, want_shr, "shr({a}, {sh})");
+            assert_eq!(slots[7] as i64, a, "shl({a}, 64)");
+        }
+    }
 }

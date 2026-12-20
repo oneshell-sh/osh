@@ -126,6 +126,12 @@ impl Scan<'_> {
                 self.arith(*lhs, ints);
                 self.arith(*rhs, ints);
             }
+            ArithExpr::Word(wid) => {
+                if let Some(inner) = crate::osr::analyze_helpers::unwrap_arith_word(self.unit, *wid)
+                {
+                    self.arith(inner, ints);
+                }
+            }
             _ => {}
         }
     }

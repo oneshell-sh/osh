@@ -2,7 +2,8 @@
 
 use osh_core::SmallBytes;
 use osh_hir::{
-    GlobPart, HirUnit, ParamExpand, ParamOp, ParamTarget, WordId, WordPart, is_glob_meta_byte,
+    ArithId, GlobPart, HirUnit, ParamExpand, ParamOp, ParamTarget, WordId, WordPart,
+    is_glob_meta_byte,
 };
 use osh_mir::CompiledPattern;
 
@@ -24,14 +25,25 @@ pub(super) fn unwrap_single_part(parts: &[WordPart]) -> Option<&WordPart> {
     }
 }
 
-pub(super) fn has_no_param_mods(p: &ParamExpand) -> bool {
-    !p.exists_test && has_no_value_mods(p)
+pub(super) fn unwrap_arith_word(unit: &HirUnit, wid: WordId) -> Option<ArithId> {
+    match unwrap_single_part(&unit.word(wid)?.0.parts)? {
+        WordPart::Arith(inner) => Some(*inner),
+        _ => None,
+    }
 }
 
-/// Like [`has_no_param_mods`], but allows the `${+name}` test.
-pub(super) fn has_no_value_mods(p: &ParamExpand) -> bool {
+pub(super) fn has_no_param_mods(p: &ParamExpand) -> bool {
+    has_no_param_mods_in(p, false)
+}
+
+pub(super) fn has_no_param_mods_in(p: &ParamExpand, allow_bare_subscript: bool) -> bool {
+    !p.exists_test && has_no_value_mods_in(p, allow_bare_subscript)
+}
+
+/// Like [`has_no_param_mods_in`], but allows the `${+name}` test.
+pub(super) fn has_no_value_mods_in(p: &ParamExpand, allow_bare_subscript: bool) -> bool {
     p.zsh_flags.is_none()
-        && !p.bare_subscript
+        && (allow_bare_subscript || !p.bare_subscript)
         && p.modifiers.is_empty()
         && p.split_override.is_none()
         && p.glob_override.is_none()

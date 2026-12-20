@@ -23,6 +23,11 @@ enum GvnKey {
     IAdd(MirVal, MirVal),
     ISub(MirVal, MirVal),
     IMul(MirVal, MirVal),
+    IBitAnd(MirVal, MirVal),
+    IBitOr(MirVal, MirVal),
+    IBitXor(MirVal, MirVal),
+    IShl(MirVal, MirVal),
+    IShr(MirVal, MirVal),
     ICmp(CmpOp, MirVal, MirVal),
     BoolNot(MirVal),
     IntToStatus(MirVal),
@@ -52,6 +57,20 @@ impl GvnKey {
                 let (a, b) = sort_pair(lhs, rhs);
                 Some((dst, Self::IMul(a, b)))
             }
+            MirInst::IBitAnd { dst, lhs, rhs } => {
+                let (a, b) = sort_pair(lhs, rhs);
+                Some((dst, Self::IBitAnd(a, b)))
+            }
+            MirInst::IBitOr { dst, lhs, rhs } => {
+                let (a, b) = sort_pair(lhs, rhs);
+                Some((dst, Self::IBitOr(a, b)))
+            }
+            MirInst::IBitXor { dst, lhs, rhs } => {
+                let (a, b) = sort_pair(lhs, rhs);
+                Some((dst, Self::IBitXor(a, b)))
+            }
+            MirInst::IShl { dst, lhs, rhs } => Some((dst, Self::IShl(lhs, rhs))),
+            MirInst::IShr { dst, lhs, rhs } => Some((dst, Self::IShr(lhs, rhs))),
             MirInst::ICmp { dst, op, lhs, rhs } => {
                 let (a, b) = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                     sort_pair(lhs, rhs)
@@ -463,4 +482,89 @@ fn rewrite_inst_uses(inst: &mut MirInst, alias: &[Option<MirVal>]) {
 
 fn rewrite_term_uses(term: &mut MirTerm, alias: &[Option<MirVal>]) {
     term.visit_uses_mut(|v| *v = resolve_alias(alias, *v));
+}
+
+#[cfg(test)]
+mod bitwise_tests {
+    use osh_core::{DialectId, Interner, SourceId, Span};
+
+    use crate::builder::MirBuilder;
+    use crate::ir::MirInst;
+    use crate::opt::optimize_mir;
+    use crate::opt::tv::{TvEnv, TvOutcome, interp_mir};
+    use crate::types::{LocalSlotMeta, MirTy};
+
+    #[test]
+    fn bitwise_ops_verify_fold_gvn_and_match_tv() {
+        let mut interner = Interner::new();
+        let span = Span::new(SourceId(0), 0, 1);
+        let mut b = MirBuilder::new(None, DialectId::Zsh);
+        let s_a = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("a"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_b = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("b"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let s_out = b.add_local(LocalSlotMeta {
+            name: interner.intern_str("out"),
+            speculated_ty: MirTy::Int64,
+            escapes_to_dynamic: false,
+        });
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let a = b.load_local_int(s_a, span);
+        let bv = b.load_local_int(s_b, span);
+        // Commutative GVN duplicate: (a ^ b) and (b ^ a) should collapse.
+        let x1 = b.ibit_xor(a, bv, span);
+        let x2 = b.ibit_xor(bv, a, span);
+        let m1 = b.ibit_and(x1, x2, span);
+        let zero = b.const_int(0, span);
+        let or0 = b.ibit_or(m1, zero, span);
+        let sh_cnt = b.const_int(64, span);
+        let shl0 = b.ishl(or0, sh_cnt, span);
+        let shr = b.ishr(shl0, bv, span);
+        b.store_local_int(s_out, shr, span);
+        let one = b.const_int(1, span);
+        let st = b.int_to_status(one, span);
+        b.ret(st);
+
+        let before = b.build_verified().expect("valid bitwise MIR");
+        let mut after = before.clone();
+        let stats = optimize_mir(&mut after);
+        assert!(stats.consts_folded > 0 || stats.gvn_eliminated > 0);
+        // GVN eliminated duplicate xor and idempotence folded `x1 & x1 -> x1`, `| 0 -> x1`, `<< 64 -> x1`.
+        let xor_count = after
+            .blocks
+            .iter()
+            .flat_map(|bl| &bl.insts)
+            .filter(|(i, _)| matches!(i, MirInst::IBitXor { .. }))
+            .count();
+        assert_eq!(xor_count, 1);
+
+        for (av, shift) in [(-8i64, 1i64), (-8, 65), (i64::MIN, 63), (0x5a, 0), (1, -1)] {
+            let env = TvEnv {
+                slots: vec![av, shift, 0],
+                scope_epoch: 1,
+                pending_signals: 0,
+            };
+            let TvOutcome::Returned { slots: r0, .. } = interp_mir(&before, &env, 64).unwrap()
+            else {
+                panic!("expected return before opt");
+            };
+            let TvOutcome::Returned { slots: r1, .. } = interp_mir(&after, &env, 64).unwrap()
+            else {
+                panic!("expected return after opt");
+            };
+            assert_eq!(r0[2], r1[2], "mismatch for av={av}, shift={shift}");
+            let expected = (av ^ shift).wrapping_shr((shift & 63) as u32);
+            assert_eq!(
+                r1[2], expected,
+                "bad shift semantics for av={av}, shift={shift}"
+            );
+        }
+    }
 }

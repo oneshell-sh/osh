@@ -1,6 +1,6 @@
 //! Expression eligibility for native loops and functions.
 
-use osh_core::{DialectId, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArithId, ParamExpand, ParamOp, ParamTarget, SpecialParam,
     Subscript, WordId, WordPart, is_glob_meta_byte, literal_text,
@@ -9,7 +9,7 @@ use osh_state::Value;
 
 use crate::osr::analyze::Analyzer;
 use crate::osr::analyze_helpers::{
-    extract_constant_pattern, has_no_param_mods, has_no_value_mods, is_plain_named_param,
+    extract_constant_pattern, has_no_param_mods_in, has_no_value_mods_in, is_plain_named_param,
     parse_decimal_i64, unwrap_single_part, word_has_subscript_flags,
 };
 use crate::osr::expanded_text::element_index;
@@ -89,12 +89,13 @@ impl Analyzer<'_> {
             WordPart::Param(p)
                 if p.exists_test && matches!(p.target, ParamTarget::Positional(1..)) =>
             {
-                let is_plain = has_no_value_mods(p) && matches!(p.op, ParamOp::None);
+                let allow_bare = self.state.policy.array_base == ArrayBase::OneBased;
+                let is_plain = has_no_value_mods_in(p, allow_bare) && matches!(p.op, ParamOp::None);
                 return (is_plain && p.subscript.is_none())
                     .then(|| self.use_arg_count())?
                     .map(|_| ());
             }
-            WordPart::Arith(_) => return None,
+            WordPart::Arith(inner) => return self.check_arith(*inner),
             _ => {}
         }
         // The lowering finds everything again from the word, except what `${+name}` tests.
@@ -140,7 +141,8 @@ impl Analyzer<'_> {
     }
 
     fn analyze_int_param(&mut self, p: &ParamExpand) -> Option<IntExpr> {
-        if !has_no_value_mods(p) {
+        let allow_bare = self.state.policy.array_base == ArrayBase::OneBased;
+        if !has_no_value_mods_in(p, allow_bare) {
             return None;
         }
         if p.exists_test {
@@ -228,7 +230,8 @@ impl Analyzer<'_> {
     }
 
     fn analyze_bytes_param(&mut self, p: &ParamExpand) -> Option<BytesExpr> {
-        if !has_no_param_mods(p) {
+        let allow_bare = self.state.policy.array_base == ArrayBase::OneBased;
+        if !has_no_param_mods_in(p, allow_bare) {
             return None;
         }
         match (&p.subscript, &p.op) {
@@ -424,6 +427,11 @@ const fn is_supported_bin_op(op: ArithBinOp) -> bool {
             | ArithBinOp::Mul
             | ArithBinOp::Div
             | ArithBinOp::Rem
+            | ArithBinOp::BitAnd
+            | ArithBinOp::BitOr
+            | ArithBinOp::BitXor
+            | ArithBinOp::Shl
+            | ArithBinOp::Shr
             | ArithBinOp::Eq
             | ArithBinOp::Ne
             | ArithBinOp::Lt
@@ -444,5 +452,10 @@ pub(super) const fn is_supported_assign_op(op: ArithAssignOp) -> bool {
             | ArithAssignOp::MulAssign
             | ArithAssignOp::DivAssign
             | ArithAssignOp::RemAssign
+            | ArithAssignOp::BitAndAssign
+            | ArithAssignOp::BitOrAssign
+            | ArithAssignOp::BitXorAssign
+            | ArithAssignOp::ShlAssign
+            | ArithAssignOp::ShrAssign
     )
 }
