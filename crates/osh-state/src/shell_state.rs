@@ -400,12 +400,6 @@ impl ShellState {
     /// bulk dialect or emulation mode transition.
     pub fn sync_hot_options(&mut self) {
         let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
-        opts.set(HotOptions::CLOBBER, !self.policy.noclobber);
-        opts.set(HotOptions::ERR_EXIT, self.policy.errexit);
-        opts.set(HotOptions::PIPE_FAIL, self.policy.pipefail);
-        opts.set(HotOptions::SHORT_LOOPS, self.syntax.short_loops);
-        opts.set(HotOptions::CSH_JUNKIE_QUOTES, self.syntax.csh_junkie_quotes);
-        opts.set(HotOptions::POSIX_IDENTIFIERS, self.syntax.posix_identifiers);
         opts.set(
             HotOptions::NO_MATCH,
             self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,

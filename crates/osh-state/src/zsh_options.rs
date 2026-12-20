@@ -294,13 +294,12 @@ fn extended_option_default(canonical: &str, interactive: bool) -> bool {
 }
 
 macro_rules! bool_field_opt {
-    ($($var:ident : $kind:ident . $field:ident $(inv=$inv:ident)? $(hot=$hot:ident)?),* $(,)?) => {
+    ($($var:ident : $kind:ident . $field:ident $(inv=$inv:ident)?),* $(,)?) => {
         fn try_set_bool_opt(&mut self, opt: ZshOption, eff: bool) -> bool {
             match opt {
                 $(ZshOption::$var => {
                     let v = bool_field_opt!(@val eff $(, $inv)?);
                     bool_field_opt!(@write self, $kind, $field, v);
-                    $(self.hot_opts.set(HotOptions::$hot, eff);)?
                     true
                 })*
                 _ => false,
@@ -317,9 +316,11 @@ macro_rules! bool_field_opt {
     (@val $e:expr, invert) => { !$e };
     (@write $self:expr, policy, $f:ident, $v:expr) => { $self.policy_mut().$f = $v; };
     (@write $self:expr, syntax, $f:ident, $v:expr) => { $self.syntax.$f = $v; };
+    (@write $self:expr, hot, $f:ident, $v:expr) => { $self.hot_opts.set(HotOptions::$f, $v); };
     (@write $self:expr, state, $f:ident, $v:expr) => { $self.$f = $v; };
     (@read $self:expr, policy, $f:ident) => { $self.policy.$f };
     (@read $self:expr, syntax, $f:ident) => { $self.syntax.$f };
+    (@read $self:expr, hot, $f:ident) => { $self.hot_opt(HotOptions::$f) };
     (@read $self:expr, state, $f:ident) => { $self.$f };
 }
 
@@ -336,23 +337,23 @@ impl ShellState {
         Multios: policy.multios,
         ExtendedGlob: syntax.extended_glob,
         RcQuotes: syntax.rc_quotes,
-        ShortLoops: syntax.short_loops hot=SHORT_LOOPS,
+        ShortLoops: syntax.short_loops,
         InteractiveComments: syntax.interactive_comments,
         IgnoreBraces: syntax.ignore_braces,
-        ErrExit: policy.errexit hot=ERR_EXIT,
+        ErrExit: hot.ERR_EXIT,
         Unset: policy.nounset inv=invert,
-        PipeFail: policy.pipefail hot=PIPE_FAIL,
-        Clobber: policy.noclobber inv=invert hot=CLOBBER,
+        PipeFail: hot.PIPE_FAIL,
+        Clobber: hot.CLOBBER,
         PromptSubst: state.prompt_subst,
         ShNullCmd: policy.sh_nullcmd,
         ShGlob: syntax.sh_glob,
         PosixAliases: syntax.posix_aliases,
-        PosixIdentifiers: syntax.posix_identifiers hot=POSIX_IDENTIFIERS,
+        PosixIdentifiers: syntax.posix_identifiers,
         PosixStrings: syntax.posix_strings,
         AliasFuncDef: syntax.alias_func_def,
         IgnoreCloseBraces: syntax.ignore_close_braces,
         CshJunkieLoops: syntax.csh_junkie_loops,
-        CshJunkieQuotes: syntax.csh_junkie_quotes hot=CSH_JUNKIE_QUOTES,
+        CshJunkieQuotes: syntax.csh_junkie_quotes,
         ShortRepeat: syntax.short_repeat,
         KshTypeset: syntax.ksh_typeset,
         Exec: state.no_exec inv=invert,

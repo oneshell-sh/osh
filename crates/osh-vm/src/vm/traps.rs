@@ -81,7 +81,7 @@ pub(super) fn check_err_action<W: OsWorld>(
     }
 
     // 2. Check `ERR_EXIT` (`noerrexit == 0`).
-    if state.policy.errexit && state.noerrexit == 0 {
+    if state.hot_opt(osh_state::HotOptions::ERR_EXIT) && state.noerrexit == 0 {
         return Ok(ControlFlow::Exit(st));
     }
 

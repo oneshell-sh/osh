@@ -499,7 +499,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             let penv = PatternEnv {
                 ifs: env_ifs.as_ref().map_or(def.ifs, SmallBytes::as_bytes),
                 wordchars: env_wc.as_ref().map_or(def.wordchars, SmallBytes::as_bytes),
-                posix_identifiers: ctx.state.hot_opt(osh_state::HotOptions::POSIX_IDENTIFIERS),
+                posix_identifiers: ctx.state.syntax.posix_identifiers,
             };
             let mb = crate::expand::locale::active_str_indexing(ctx).is_utf8();
             let pat =

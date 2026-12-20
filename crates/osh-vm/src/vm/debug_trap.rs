@@ -322,7 +322,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
 
     let saved_status = state.last_status;
     let saved_lineno = state.current_lineno;
-    let prev_errexit = state.policy.errexit;
+    let prev_errexit = state.hot_opt(HotOptions::ERR_EXIT);
     let prev_noerr = state.noerrexit;
     let prev_noerrret = state.noerrreturn;
     state.current_lineno = lineno;
@@ -355,8 +355,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
         } else {
             match run_trap_text(state, world, host, TrapTrigger::Debug, dialect, source) {
                 Ok(_) => {
-                    if before_cmd && !prev_errexit && state.policy.errexit {
-                        state.policy_mut().errexit = false;
+                    if before_cmd && !prev_errexit && state.hot_opt(HotOptions::ERR_EXIT) {
                         state.hot_opts.remove(osh_state::HotOptions::ERR_EXIT);
                         skip_cmd = true;
                     }
