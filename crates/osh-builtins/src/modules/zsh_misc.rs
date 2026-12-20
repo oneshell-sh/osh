@@ -9,9 +9,7 @@ use osh_sys::{KillTarget, OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{
-    is_valid_ident, parse_int_arg, single_quote_bytes, write_all_fd, write_builtin_stderr,
-};
+use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `functions [-UzkutTm+] [name ...]`
 pub(crate) fn builtin_functions<W: OsWorld>(
@@ -198,7 +196,7 @@ pub(crate) fn builtin_disable<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    toggle_disabled("disable", args, true, state, world)
+    crate::bash_enable::zsh_toggle_disabled("disable", args, true, state, world)
 }
 
 /// `enable [-afmrp] [name ...]`
@@ -211,98 +209,7 @@ pub(crate) fn builtin_enable<W: OsWorld>(
     if state.policy.dialect == DialectId::Bash {
         return crate::bash_enable::builtin_bash_enable(args, state, world, host);
     }
-    toggle_disabled("enable", args, false, state, world)
-}
-
-fn toggle_disabled<W: OsWorld>(
-    cmd_name: &str,
-    args: &[SmallBytes],
-    disable: bool,
-    state: &mut ShellState,
-    world: &mut W,
-) -> Result<ExitStatus, VmError> {
-    let mut reswords = false;
-    let mut patterns = false;
-    let mut fp = FlagParser::new(args);
-    while let Some((_, c)) = fp.next_flag() {
-        match c {
-            b'r' => reswords = true,
-            b'p' => patterns = true,
-            b'a' | b'f' | b'm' | b's' => {}
-            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
-        }
-    }
-    let rest = fp.rest();
-    if rest.is_empty() {
-        if patterns {
-            if !state.disabled_patterns.is_empty() {
-                let mut pats: Vec<&[u8]> = state
-                    .disabled_patterns
-                    .iter()
-                    .map(SmallBytes::as_bytes)
-                    .collect();
-                pats.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-                let mut out = Vec::new();
-                for (i, p) in pats.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b' ');
-                    }
-                    out.extend_from_slice(&single_quote_bytes(p));
-                }
-                out.push(b'\n');
-                write_all_fd(world, Fd::STDOUT, &out)?;
-            }
-            return Ok(ExitStatus::SUCCESS);
-        }
-        let mut names: Vec<&[u8]> = if reswords {
-            state
-                .disabled_reswords
-                .iter()
-                .map(SmallBytes::as_bytes)
-                .collect()
-        } else {
-            state
-                .disabled_builtins
-                .iter()
-                .map(SmallBytes::as_bytes)
-                .collect()
-        };
-        names.sort_unstable();
-        let mut out = Vec::new();
-        for n in names {
-            out.extend_from_slice(n);
-            out.push(b'\n');
-        }
-        write_all_fd(world, Fd::STDOUT, &out)?;
-        return Ok(ExitStatus::SUCCESS);
-    }
-
-    if patterns {
-        for name in rest {
-            if disable {
-                state.disabled_patterns.insert(name.clone());
-            } else {
-                state.disabled_patterns.remove(name.as_bytes());
-            }
-        }
-    } else if reswords {
-        for name in rest {
-            if disable {
-                state.disabled_reswords.insert(name.clone());
-            } else {
-                state.disabled_reswords.remove(name.as_bytes());
-            }
-        }
-    } else {
-        for name in rest {
-            if disable {
-                state.disabled_builtins.insert(name.clone());
-            } else {
-                state.disabled_builtins.remove(name.as_bytes());
-            }
-        }
-    }
-    Ok(ExitStatus::SUCCESS)
+    crate::bash_enable::zsh_toggle_disabled("enable", args, false, state, world)
 }
 
 /// `times`

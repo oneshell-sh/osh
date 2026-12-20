@@ -338,7 +338,7 @@ pub(crate) fn apply_bash_case_mod<W: OsWorld, B: BuiltinDispatcher<W>>(
     mode: CaseMode,
     pattern: Option<WordId>,
 ) -> Result<ParamVal, VmError> {
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let compiled = if let Some(pat_id) = pattern {
         let pat_bytes = expand_word_pattern(ctx, unit, pat_id)?;
         Some(
@@ -368,7 +368,7 @@ pub(super) fn transform_case_string(
     mode: CaseMode,
     first_only: bool,
     pat: Option<&osh_pattern::CompiledPattern>,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> SmallBytes {
     if s.is_empty() {
         return s;

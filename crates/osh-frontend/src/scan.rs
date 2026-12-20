@@ -6,10 +6,14 @@
 mod case_paren;
 mod heredoc;
 mod multibyte;
+mod param_within;
 
 pub use case_paren::CaseParenTracker;
+#[cfg(test)]
+pub(crate) use heredoc::HereDocScan;
 pub(crate) use multibyte::MultibyteEncoding;
 pub use osh_core::{is_ident_cont, is_ident_start, is_valid_ident};
+pub(crate) use param_within::param_inner_within;
 
 /// Returns `true` if `b` ends a word when it is not quoted.
 #[inline]
@@ -38,19 +42,29 @@ pub fn skip_single_quoted(bytes: &[u8], open: usize) -> Option<usize> {
 /// Returns the index after the `'` that closes the `$'` at `dollar`.
 #[must_use]
 pub fn skip_ansi_c_quoted(bytes: &[u8], dollar: usize) -> Option<usize> {
-    skip_escaped_delim(bytes, dollar + 2, b'\'')
+    skip_escaped_delim_mb(bytes, dollar + 2, b'\'', &mut None)
 }
 
 /// Returns the index after the `` ` `` that closes the one at `open`.
 #[must_use]
 pub fn skip_backtick(bytes: &[u8], open: usize) -> Option<usize> {
-    skip_escaped_delim(bytes, open + 1, b'`')
+    skip_escaped_delim_mb(bytes, open + 1, b'`', &mut None)
 }
 
-fn skip_escaped_delim(bytes: &[u8], mut i: usize, delim: u8) -> Option<usize> {
+fn skip_escaped_delim_mb(
+    bytes: &[u8],
+    mut i: usize,
+    delim: u8,
+    mb: &mut Option<MultibyteEncoding>,
+) -> Option<usize> {
     while i < bytes.len() {
+        let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+        if step > 1 {
+            i += step;
+            continue;
+        }
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => i += 1 + MultibyteEncoding::step_bytes(mb, bytes, i + 1).max(1),
             b if b == delim => return Some(i + 1),
             _ => i += 1,
         }
@@ -95,39 +109,46 @@ impl Scanner {
     /// Returns `None` if nothing like that starts there, and `Some(None)` if it does not end.
     #[inline]
     fn skip_atom(self, bytes: &[u8], i: usize, within: Within) -> Option<Option<usize>> {
-        self.skip_atom_in(bytes, i, within, false)
+        self.skip_atom_in_mb(bytes, i, within, false, &mut None)
     }
 
     #[inline]
-    fn skip_atom_in(
+    fn skip_atom_in_mb(
         self,
         bytes: &[u8],
         i: usize,
         within: Within,
         posix: bool,
+        mb: &mut Option<MultibyteEncoding>,
     ) -> Option<Option<usize>> {
         let after = |end: Option<usize>| Some(end.map(|end| end + 1));
         match bytes[i] {
-            b'\\' => Some(Some((i + 2).min(bytes.len()))),
+            b'\\' => {
+                let esc = MultibyteEncoding::step_bytes(mb, bytes, i + 1).max(1);
+                Some(Some((i + 1 + esc).min(bytes.len())))
+            }
             b'\'' if within == Within::Plain => Some(skip_single_quoted(bytes, i)),
-            b'"' => Some(self.skip_double_quoted_in(bytes, i, posix)),
-            b'`' => Some(skip_backtick(bytes, i)),
+            b'"' => Some(self.skip_double_quoted_in_mb(bytes, i, posix, mb)),
+            b'`' => Some(skip_escaped_delim_mb(bytes, i + 1, b'`', mb)),
             b'$' => match bytes.get(i + 1)? {
-                b'\'' if within != Within::Double => Some(skip_ansi_c_quoted(bytes, i)),
-                b'{' => after(self.find_matching_param_brace_in(
+                b'\'' if within != Within::Double => {
+                    Some(skip_escaped_delim_mb(bytes, i + 2, b'\'', mb))
+                }
+                b'{' => after(self.find_matching_param_brace_in_mb(
                     bytes,
                     i + 1,
                     within != Within::Plain,
                     posix,
+                    mb,
                 )),
-                b'[' => after(self.find_bracket_arith_end(bytes, i + 2)),
+                b'[' => after(self.find_bracket_arith_end_mb(bytes, i + 2, mb)),
                 b'(' => {
                     if bytes.get(i + 2) == Some(&b'(')
-                        && let Some(end) = self.find_arith_end(bytes, i + 3)
+                        && let Some(end) = self.find_arith_end_mb(bytes, i + 3, mb)
                     {
                         return Some(Some(end + 2));
                     }
-                    after(self.find_matching_paren_shell(bytes, i + 1))
+                    after(self.find_matching_paren_shell_mb(bytes, i + 1, mb))
                 }
                 _ => None,
             },
@@ -155,16 +176,27 @@ impl Scanner {
     /// Returns the index after the `"` that closes the one at `open`.
     #[must_use]
     pub fn skip_double_quoted(self, bytes: &[u8], open: usize) -> Option<usize> {
-        self.skip_double_quoted_in(bytes, open, false)
+        self.skip_double_quoted_in_mb(bytes, open, false, &mut None)
     }
 
-    fn skip_double_quoted_in(self, bytes: &[u8], open: usize, posix: bool) -> Option<usize> {
+    pub(crate) fn skip_double_quoted_in_mb(
+        self,
+        bytes: &[u8],
+        open: usize,
+        posix: bool,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
         let mut i = open + 1;
         while i < bytes.len() {
+            let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
             if bytes[i] == b'"' {
                 return Some(i + 1);
             }
-            i = match self.skip_atom_in(bytes, i, Within::Double, posix) {
+            i = match self.skip_atom_in_mb(bytes, i, Within::Double, posix, mb) {
                 Some(end) => end?,
                 None => i + 1,
             };
@@ -192,12 +224,23 @@ impl Scanner {
         in_double: bool,
         posix: bool,
     ) -> Option<usize> {
+        self.find_matching_param_brace_in_mb(bytes, open, in_double, posix, &mut None)
+    }
+
+    pub(crate) fn find_matching_param_brace_in_mb(
+        self,
+        bytes: &[u8],
+        open: usize,
+        in_double: bool,
+        posix: bool,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
         let is_command = matches!(
             bytes.get(open + 1),
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
         );
         if !self.zsh && is_command {
-            return self.find_matching_command_brace(bytes, open);
+            return self.find_matching_command_brace_mb(bytes, open, mb);
         }
         let outer = if in_double {
             Within::Double
@@ -207,10 +250,15 @@ impl Scanner {
         let within =
             param_inner_within(self.zsh, outer, posix, |n| bytes.get(open + 1 + n).copied());
         let nested = is_command || (self.zsh && !in_double);
-        self.find_close_in(bytes, open, *b"{}", within, nested, posix)
+        self.find_close_in_mb(bytes, open, *b"{}", within, nested, posix, mb)
     }
 
-    fn find_matching_command_brace(self, bytes: &[u8], open: usize) -> Option<usize> {
+    fn find_matching_command_brace_mb(
+        self,
+        bytes: &[u8],
+        open: usize,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
         if bytes.get(open) != Some(&b'{') {
             return None;
         }
@@ -220,7 +268,13 @@ impl Scanner {
             i += 1;
         }
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+            if step > 1 {
+                tracker.on_word_byte(bytes[i]);
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, mb) {
                 tracker.on_opaque_part();
                 i = end?;
                 continue;
@@ -254,7 +308,7 @@ impl Scanner {
                 b'&' | b'|' => tracker.on_amp_or_pipe_byte(bytes[i]),
                 b'(' if tracker.is_at_command()
                     && bytes.get(i + 1) == Some(&b'(')
-                    && let Some(end) = self.find_arith_end(bytes, i + 2) =>
+                    && let Some(end) = self.find_arith_end_mb(bytes, i + 2, mb) =>
                 {
                     tracker.on_opaque_part();
                     i = end + 2;
@@ -305,10 +359,14 @@ impl Scanner {
         within: Within,
         nested: bool,
     ) -> Option<usize> {
-        self.find_close_in(bytes, open, delims, within, nested, false)
+        self.find_close_in_mb(bytes, open, delims, within, nested, false, &mut None)
     }
 
-    fn find_close_in(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal scanner helper threading mb state"
+    )]
+    fn find_close_in_mb(
         self,
         bytes: &[u8],
         open: usize,
@@ -316,6 +374,7 @@ impl Scanner {
         within: Within,
         nested: bool,
         posix: bool,
+        mb: &mut Option<MultibyteEncoding>,
     ) -> Option<usize> {
         if bytes.get(open) != Some(&opener) {
             return None;
@@ -323,7 +382,12 @@ impl Scanner {
         let mut depth = 1usize;
         let mut i = open + 1;
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom_in(bytes, i, within, posix) {
+            let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, within, posix, mb) {
                 i = end?;
                 continue;
             }
@@ -343,20 +407,50 @@ impl Scanner {
     /// Returns the index of the `))` that ends the arithmetic that starts at `start`.
     #[must_use]
     pub fn find_arith_end(self, bytes: &[u8], start: usize) -> Option<usize> {
-        let end = self.find_unmatched(bytes, start, b'(', b')')?;
+        self.find_arith_end_mb(bytes, start, &mut None)
+    }
+
+    fn find_arith_end_mb(
+        self,
+        bytes: &[u8],
+        start: usize,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
+        let end = self.find_unmatched_mb(bytes, start, b'(', b')', mb)?;
         (bytes.get(end + 1) == Some(&b')')).then_some(end)
     }
 
     /// Returns the index of the `]` that ends the `$[...]` whose expression starts at `start`.
     #[must_use]
     pub fn find_bracket_arith_end(self, bytes: &[u8], start: usize) -> Option<usize> {
-        self.find_unmatched(bytes, start, b'[', b']')
+        self.find_bracket_arith_end_mb(bytes, start, &mut None)
     }
 
-    fn find_unmatched(self, bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    fn find_bracket_arith_end_mb(
+        self,
+        bytes: &[u8],
+        start: usize,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
+        self.find_unmatched_mb(bytes, start, b'[', b']', mb)
+    }
+
+    fn find_unmatched_mb(
+        self,
+        bytes: &[u8],
+        start: usize,
+        open: u8,
+        close: u8,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
         let (mut depth, mut i) = (0usize, start);
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, mb) {
                 i = end?;
                 continue;
             }
@@ -378,13 +472,28 @@ impl Scanner {
     /// The code can have comments and `case` patterns, whose parentheses do not pair up.
     #[must_use]
     pub fn find_matching_paren_shell(self, bytes: &[u8], open: usize) -> Option<usize> {
+        self.find_matching_paren_shell_mb(bytes, open, &mut None)
+    }
+
+    pub(crate) fn find_matching_paren_shell_mb(
+        self,
+        bytes: &[u8],
+        open: usize,
+        mb: &mut Option<MultibyteEncoding>,
+    ) -> Option<usize> {
         if bytes.get(open) != Some(&b'(') {
             return None;
         }
         let mut tracker = CaseParenTracker::new();
         let mut i = open + 1;
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(mb, bytes, i);
+            if step > 1 {
+                tracker.on_word_byte(bytes[i]);
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, mb) {
                 tracker.on_opaque_part();
                 i = end?;
                 continue;
@@ -418,7 +527,7 @@ impl Scanner {
                 b'&' | b'|' => tracker.on_amp_or_pipe(),
                 b'(' if tracker.is_at_command()
                     && bytes.get(i + 1) == Some(&b'(')
-                    && let Some(end) = self.find_arith_end(bytes, i + 2) =>
+                    && let Some(end) = self.find_arith_end_mb(bytes, i + 2, mb) =>
                 {
                     tracker.on_opaque_part();
                     i = end + 2;
@@ -449,8 +558,14 @@ impl Scanner {
         if bytes.get(i) == Some(&b']') {
             i += 1;
         }
+        let mut mb = None;
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(&mut mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, &mut mb) {
                 i = end?;
                 continue;
             }
@@ -470,9 +585,15 @@ impl Scanner {
     /// Splits `bytes` at each `separator` that is not in quotes, expansions, braces or parentheses.
     #[must_use]
     pub fn split_top_level(self, bytes: &[u8], separator: u8) -> Vec<&[u8]> {
-        let (mut parts, mut start, mut depth, mut i) = (Vec::new(), 0usize, 0usize, 0usize);
+        let (mut parts, mut start, mut depth, mut i, mut mb) =
+            (Vec::new(), 0usize, 0usize, 0usize, None);
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(&mut mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, &mut mb) {
                 i = end.unwrap_or(bytes.len());
                 continue;
             }
@@ -496,7 +617,22 @@ impl Scanner {
     /// The name may be anything, even empty. Callers check it.
     #[must_use]
     pub fn split_assignment(self, bytes: &[u8]) -> Option<AssignText<'_>> {
-        let name_end = bytes.iter().position(|b| matches!(b, b'[' | b'=' | b'+'))?;
+        let mut mb = None;
+        let mut name_end = 0usize;
+        while name_end < bytes.len() {
+            let step = MultibyteEncoding::step_bytes(&mut mb, bytes, name_end);
+            if step > 1 {
+                name_end += step;
+                continue;
+            }
+            if matches!(bytes[name_end], b'[' | b'=' | b'+') {
+                break;
+            }
+            name_end += 1;
+        }
+        if name_end >= bytes.len() {
+            return None;
+        }
         let (subscript, rest) = if bytes[name_end] == b'[' {
             let close = self.find_matching_bracket(bytes, name_end)?;
             (Some(&bytes[name_end + 1..close]), &bytes[close + 1..])
@@ -515,9 +651,14 @@ impl Scanner {
     /// Splits `offset:length`. In Bash, a `:` that belongs to a `?` before it does not count.
     #[must_use]
     pub fn split_slice(self, bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-        let (mut depth, mut conditionals, mut i) = (0usize, 0usize, 0usize);
+        let (mut depth, mut conditionals, mut i, mut mb) = (0usize, 0usize, 0usize, None);
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+            let step = MultibyteEncoding::step_bytes(&mut mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, Within::Plain, false, &mut mb) {
                 i = end.unwrap_or(bytes.len());
                 continue;
             }
@@ -538,9 +679,14 @@ impl Scanner {
     #[must_use]
     pub fn split_replacement(self, bytes: &[u8], in_double: bool) -> (&[u8], &[u8]) {
         let within = self.param_context(in_double);
-        let mut i = 0usize;
+        let (mut i, mut mb) = (0usize, None);
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, within) {
+            let step = MultibyteEncoding::step_bytes(&mut mb, bytes, i);
+            if step > 1 {
+                i += step;
+                continue;
+            }
+            if let Some(end) = self.skip_atom_in_mb(bytes, i, within, false, &mut mb) {
                 i = end.unwrap_or(bytes.len());
             } else if bytes[i] == b'/' {
                 return (&bytes[..i], &bytes[i + 1..]);
@@ -550,113 +696,4 @@ impl Scanner {
         }
         (bytes, b"")
     }
-}
-
-pub(crate) fn param_inner_within(
-    zsh: bool,
-    within: Within,
-    posix: bool,
-    peek: impl Fn(usize) -> Option<u8>,
-) -> Within {
-    let is_command = matches!(peek(0), Some(b' ' | b'\t' | b'\n' | b'\r' | b'|'));
-    if is_command {
-        return Within::Plain;
-    }
-    if within != Within::Double {
-        return within;
-    }
-    if zsh {
-        return Within::DoubleParam;
-    }
-    if !posix {
-        return Within::Plain;
-    }
-    let is_param_start = |b: u8| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'$' | b'@' | b'*' | b'#' | b'?' | b'-' | b'!')
-    };
-    let mut pos = 0usize;
-    if let Some(first @ (b'#' | b'!')) = peek(0)
-        && let Some(second) = peek(1)
-        && is_param_start(second)
-    {
-        let is_op_after = matches!(
-            second,
-            b'-' | b'+' | b'=' | b'?' | b':' | b'#' | b'%' | b'/'
-        ) && !((first == b'#' && matches!(second, b'#' | b'?' | b'-')
-            || first == b'!' && matches!(second, b'#' | b'?'))
-            && peek(2) == Some(b'}'));
-        if !is_op_after {
-            pos = 1;
-        }
-    }
-    match peek(pos) {
-        Some(b) if is_ident_start(b) => {
-            pos += 1;
-            while peek(pos).is_some_and(is_ident_cont) {
-                pos += 1;
-            }
-        }
-        Some(b) if b.is_ascii_digit() => {
-            pos += 1;
-            while peek(pos).is_some_and(|c| c.is_ascii_digit()) {
-                pos += 1;
-            }
-        }
-        Some(b) if is_param_start(b) => pos += 1,
-        _ => return Within::DoubleParam,
-    }
-    if peek(pos) == Some(b'[') {
-        pos = skip_bracket_peek(&peek, pos);
-    }
-    if matches!(peek(pos), Some(b'#' | b'%' | b'/' | b'^' | b',')) {
-        Within::Plain
-    } else {
-        Within::DoubleParam
-    }
-}
-
-fn skip_bracket_peek(peek: &impl Fn(usize) -> Option<u8>, start: usize) -> usize {
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while let Some(b) = peek(i) {
-        match b {
-            b'\\' => i += 2,
-            b'\'' => {
-                i += 1;
-                while let Some(c) = peek(i) {
-                    i += 1;
-                    if c == b'\'' {
-                        break;
-                    }
-                }
-            }
-            b'"' => {
-                i += 1;
-                while let Some(c) = peek(i) {
-                    if c == b'\\' {
-                        i += 2;
-                    } else if c == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return i;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    i
 }

@@ -257,6 +257,17 @@ fn spawn_external_direct<W: OsWorld>(
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let cmd = argv[0].as_bytes();
+    if cmd.contains(&b'/')
+        && state.policy.dialect == DialectId::Bash
+        && state.hot_opt(osh_state::HotOptions::RESTRICTED)
+    {
+        let text = format!(
+            "{}: restricted: cannot specify `/' in command names",
+            String::from_utf8_lossy(cmd)
+        );
+        crate::util::write_shell_stderr(state, world, &text);
+        return Ok(ExitStatus::FAILURE);
+    }
     let program = if cmd.contains(&b'/') {
         NulFreeBytes::new(cmd).ok()
     } else {

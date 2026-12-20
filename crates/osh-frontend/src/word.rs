@@ -27,6 +27,8 @@ use crate::token::{Token, TokenKind};
 pub use ansi_c::unquote_heredoc_delimiter;
 use builder::WordBuilder;
 pub use dollar::{parse_backtick_part, parse_dollar_part, special_param};
+#[cfg(test)]
+pub(crate) use glob::try_expand_cross_quote_brace;
 pub use param::{
     alloc_pattern_subword, alloc_subword, bad_subst_param, is_param_start,
     parse_dquoted_param_subword, parse_param_name, parse_param_op,
@@ -69,6 +71,11 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
 
     fn multibyte(&mut self) -> MultibyteEncoding {
         *self.mb.get_or_insert_with(MultibyteEncoding::from_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn set_multibyte(&mut self, mb: MultibyteEncoding) {
+        self.mb = Some(mb);
     }
 
     /// Creates a context that forwards undrained nested here-documents to `heredocs`.
@@ -518,11 +525,19 @@ fn parse_word<S: WordSyntax>(
             }
             b'\\' => {
                 if let Some(escaped) = next {
-                    out.push_quoted(SmallBytes::from_slice(&[escaped]));
-                } else if !S::ZSH {
-                    out.push_quoted(SmallBytes::from_slice(b"\\"));
+                    let n = if mb != MultibyteEncoding::None && escaped >= 0x80 {
+                        mb.char_len(raw, pos + 1)
+                    } else {
+                        1
+                    };
+                    out.push_quoted(SmallBytes::from_slice(&raw[pos + 1..pos + 1 + n]));
+                    pos += 1 + n;
+                } else {
+                    if !S::ZSH {
+                        out.push_quoted(SmallBytes::from_slice(b"\\"));
+                    }
+                    pos += 2;
                 }
-                pos += 2;
             }
             b'$' => {
                 let (part, end) = parse_dollar_part(raw, pos, false, span, ctx)?;

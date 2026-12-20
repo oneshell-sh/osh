@@ -45,16 +45,16 @@ fn apply_single_modifier<W: OsWorld, B: BuiltinDispatcher<W>>(
         ZshModifier::Root => Ok(val.map_strings(path_root)),
         ZshModifier::Extension => Ok(val.map_strings(path_ext)),
         ZshModifier::Lower => {
-            let indexing = active_str_indexing(ctx);
+            let indexing = &active_str_indexing(ctx);
             Ok(val.map_strings(|s| to_lower_bytes(s, indexing)))
         }
         ZshModifier::Upper => {
-            let indexing = active_str_indexing(ctx);
+            let indexing = &active_str_indexing(ctx);
             Ok(val.map_strings(|s| to_upper_bytes(s, indexing)))
         }
         ZshModifier::Quote => {
             let equals_opt = ctx.state.hot_opt(osh_state::HotOptions::EQUALS);
-            let indexing = active_str_indexing(ctx);
+            let indexing = &active_str_indexing(ctx);
             Ok(val.map_strings(|s| {
                 if s.is_empty() {
                     s
@@ -239,7 +239,7 @@ pub(crate) fn zsh_quote_pattern(input: &[u8]) -> SmallBytes {
 pub(crate) fn zsh_quote_backslash(
     input: &[u8],
     equals_opt: bool,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> SmallBytes {
     zsh_quote_backslash_inner(input, equals_opt, indexing, false)
 }
@@ -249,7 +249,7 @@ pub(crate) fn zsh_quote_backslash(
 pub(crate) fn zsh_quote_backslash_keep_glob(
     input: &[u8],
     equals_opt: bool,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> SmallBytes {
     zsh_quote_backslash_inner(input, equals_opt, indexing, true)
 }
@@ -257,7 +257,7 @@ pub(crate) fn zsh_quote_backslash_keep_glob(
 fn zsh_quote_backslash_inner(
     input: &[u8],
     equals_opt: bool,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
     keep_glob: bool,
 ) -> SmallBytes {
     if input.is_empty() {
@@ -377,7 +377,7 @@ pub(crate) fn zsh_unquote(input: &[u8]) -> SmallBytes {
 }
 
 /// Zsh `(q+)` minimal readable quoting: unquoted if safe, `$'...'` for unprintable bytes, else `'...'`.
-pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexing) -> SmallBytes {
+pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: &StrIndexing) -> SmallBytes {
     if input.is_empty() {
         return SmallBytes::from("''");
     }
@@ -444,7 +444,7 @@ pub(crate) fn zsh_quote_plus(input: &[u8], rc_quotes: bool, indexing: StrIndexin
     SmallBytes::from(out)
 }
 
-fn is_safe_unquoted_run(input: &[u8], indexing: StrIndexing) -> bool {
+fn is_safe_unquoted_run(input: &[u8], indexing: &StrIndexing) -> bool {
     if input.first() == Some(&b'=') {
         return false;
     }
@@ -469,7 +469,7 @@ fn is_safe_unquoted_run(input: &[u8], indexing: StrIndexing) -> bool {
     true
 }
 
-fn needs_dollar_quote(input: &[u8], indexing: StrIndexing) -> bool {
+fn needs_dollar_quote(input: &[u8], indexing: &StrIndexing) -> bool {
     let mut i = 0usize;
     while i < input.len() {
         let b = input[i];

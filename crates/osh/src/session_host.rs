@@ -60,6 +60,24 @@ pub(crate) struct SessionHost {
     pub(crate) stdin_rejected: bool,
 }
 
+struct SuppressBashHistLoopGuard<'a> {
+    host: &'a mut SessionHost,
+    prev: bool,
+}
+
+impl<'a> SuppressBashHistLoopGuard<'a> {
+    fn enter(host: &'a mut SessionHost) -> Self {
+        let prev = std::mem::replace(&mut host.suppress_bash_hist_loop, true);
+        Self { host, prev }
+    }
+}
+
+impl Drop for SuppressBashHistLoopGuard<'_> {
+    fn drop(&mut self) {
+        self.host.suppress_bash_hist_loop = self.prev;
+    }
+}
+
 impl SessionHost {
     pub(crate) fn for_dialect(dialect: DialectId) -> Self {
         Self {
@@ -300,19 +318,19 @@ impl SessionHost {
                     crate::bash_script_hist::BashHistExpStep::Expanded(exp_bytes, adv) => {
                         cursor.set_pos(cursor.pos() + adv);
                         crate::bash_script_hist::record_bash_unit_source(&exp_bytes, state, world);
-                        let prev_sup = self.suppress_bash_hist_loop;
-                        self.suppress_bash_hist_loop = true;
-                        let st = self.eval_incremental_with_origin(
-                            state,
-                            world,
-                            vm,
-                            builtins,
-                            &exp_bytes,
-                            force_comments,
-                            None,
-                            origin,
-                        )?;
-                        self.suppress_bash_hist_loop = prev_sup;
+                        let st = {
+                            let guard = SuppressBashHistLoopGuard::enter(self);
+                            guard.host.eval_incremental_with_origin(
+                                state,
+                                world,
+                                vm,
+                                builtins,
+                                &exp_bytes,
+                                force_comments,
+                                None,
+                                origin,
+                            )
+                        }?;
                         last_status = st;
                         state.last_status = st;
                         continue;
@@ -415,19 +433,19 @@ impl SessionHost {
                                 &exp_bytes, state, world,
                             );
                             if !print_only {
-                                let prev_sup = self.suppress_bash_hist_loop;
-                                self.suppress_bash_hist_loop = true;
-                                let st = self.eval_incremental_with_origin(
-                                    state,
-                                    world,
-                                    vm,
-                                    builtins,
-                                    &exp_bytes,
-                                    force_comments,
-                                    None,
-                                    origin,
-                                )?;
-                                self.suppress_bash_hist_loop = prev_sup;
+                                let st = {
+                                    let guard = SuppressBashHistLoopGuard::enter(self);
+                                    guard.host.eval_incremental_with_origin(
+                                        state,
+                                        world,
+                                        vm,
+                                        builtins,
+                                        &exp_bytes,
+                                        force_comments,
+                                        None,
+                                        origin,
+                                    )
+                                }?;
                                 last_status = st;
                                 state.last_status = st;
                             }

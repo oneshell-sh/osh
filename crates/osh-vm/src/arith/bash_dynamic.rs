@@ -2,11 +2,13 @@
 //! preservation and `AV_NOEXPAND` protection.
 
 use osh_core::{SmallBytes, is_valid_ident};
-use osh_hir::{
-    ArithExpr, HirUnit, ParamExpand, ParamTarget, SpecialParam, Subscript, WordId, WordPart,
-};
+use osh_hir::{ArithExpr, HirUnit, WordId, WordPart};
 use osh_state::Value;
 use osh_sys::OsWorld;
+
+use crate::arith::bash_dynamic_str::{
+    advance_past_ident_bracket, format_sq_part_literal, slice_sq_source_part,
+};
 
 use crate::arith::{ArithVal, str_eval};
 use crate::error::VmError;
@@ -48,47 +50,6 @@ pub(super) fn is_assoc_var<W: OsWorld, B: BuiltinDispatcher<W>>(
         })
 }
 
-fn format_param_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &ExecCtx<'_, W, B>,
-    p: &ParamExpand,
-) -> SmallBytes {
-    let mut out = Vec::new();
-    out.push(b'$');
-    let braced = p.subscript.is_some() || !matches!(p.op, osh_hir::ParamOp::None);
-    if braced {
-        out.push(b'{');
-    }
-    match &p.target {
-        ParamTarget::Named(sym) => {
-            if let Some(name) = ctx.state.interner.try_resolve(*sym) {
-                out.extend_from_slice(name);
-            }
-        }
-        ParamTarget::Positional(n) => out.extend_from_slice(n.to_string().as_bytes()),
-        ParamTarget::Special(sp) => out.push(match sp {
-            SpecialParam::AllAt => b'@',
-            SpecialParam::AllStar => b'*',
-            SpecialParam::ArgCount => b'#',
-            SpecialParam::Status => b'?',
-            SpecialParam::Pid => b'$',
-            SpecialParam::LastBgPid => b'!',
-            SpecialParam::Flags => b'-',
-            SpecialParam::Arg0 => b'0',
-            SpecialParam::LastArg => b'_',
-        }),
-        _ => {}
-    }
-    if let Some(Subscript::At) = p.subscript {
-        out.extend_from_slice(b"[@]");
-    } else if let Some(Subscript::Star) = p.subscript {
-        out.extend_from_slice(b"[*]");
-    }
-    if braced {
-        out.push(b'}');
-    }
-    SmallBytes::from(out)
-}
-
 /// Expands `word_id` in Bash arithmetic context and returns `(display_text, eval_result)` in a
 /// single pass without leaking temporary `bash_arith_keys` placeholders.
 pub(super) fn expand_and_eval_bash_arith_word<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -103,8 +64,9 @@ pub(super) fn expand_and_eval_bash_arith_word<W: OsWorld, B: BuiltinDispatcher<W
     let mut flat = Vec::new();
     flatten_parts(&word.parts, &mut flat);
 
+    let raw_src = unit.written_text(word_id);
     let key_base = ctx.state.scopes.bash_arith_keys.len();
-    let res = expand_and_eval_inner_with_display(ctx, unit, &flat, key_base);
+    let res = expand_and_eval_inner_with_display(ctx, unit, &flat, raw_src, key_base);
     ctx.state.scopes.bash_arith_keys.truncate(key_base);
     res
 }
@@ -125,11 +87,13 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     flat: &[FlatPart<'_>],
+    raw_src: &[u8],
     key_base: usize,
 ) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     let mut byte_off = 0usize;
+    let mut src_pos = 0usize;
     let mut quals = Vec::new();
     let mut in_sq = false;
     let mut in_dq = false;
@@ -186,16 +150,24 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
                 {
                     let is_escaped_bracket =
                         out.len() > ident.len() && out[out.len() - ident.len() - 1] == b'\\';
-                    if !is_escaped_bracket
-                        && let Some((key, next_idx, next_off)) =
-                            extract_assoc_subscript(ctx, unit, flat, idx, byte_off + 1)?
-                    {
-                        let key_idx = ctx.state.scopes.bash_arith_keys.len();
-                        ctx.state.scopes.bash_arith_keys.push(key);
-                        out.extend_from_slice(format!("[__oshk_{key_idx}]").as_bytes());
-                        idx = next_idx;
-                        byte_off = next_off;
-                        continue;
+                    if !is_escaped_bracket {
+                        advance_past_ident_bracket(raw_src, &mut src_pos, ident);
+                        if let Some((key, next_idx, next_off)) = extract_assoc_subscript(
+                            ctx,
+                            unit,
+                            flat,
+                            raw_src,
+                            &mut src_pos,
+                            idx,
+                            byte_off + 1,
+                        )? {
+                            let key_idx = ctx.state.scopes.bash_arith_keys.len();
+                            ctx.state.scopes.bash_arith_keys.push(key);
+                            out.extend_from_slice(format!("[__oshk_{key_idx}]").as_bytes());
+                            idx = next_idx;
+                            byte_off = next_off;
+                            continue;
+                        }
                     }
                 }
                 // Check for indexed `ident[...]` containing an expansion with `$(...)` / `` `...` ``.
@@ -204,38 +176,51 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
                     && b == b'['
                     && let Some(ident) = trailing_ident(&out)
                     && !is_assoc_var(ctx, ident)
-                    && let Some(extracted) =
-                        extract_indexed_subscript(ctx, unit, flat, idx, byte_off + 1)?
                 {
-                    if extracted.cmdsub {
-                        let tok =
-                            String::from_utf8_lossy(extracted.bytes.as_bytes().trim_ascii_start());
-                        return Err(VmError::Arith(format!(
-                            "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
-                        )));
+                    advance_past_ident_bracket(raw_src, &mut src_pos, ident);
+                    if let Some(extracted) = extract_indexed_subscript(
+                        ctx,
+                        unit,
+                        flat,
+                        raw_src,
+                        &mut src_pos,
+                        idx,
+                        byte_off + 1,
+                    )? {
+                        if extracted.cmdsub {
+                            let tok = String::from_utf8_lossy(
+                                extracted.bytes.as_bytes().trim_ascii_start(),
+                            );
+                            return Err(VmError::Arith(format!(
+                                "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
+                            )));
+                        }
+                        if extracted.bracket
+                            && let Err(VmError::Arith(msg)) =
+                                str_eval::eval_arith_str_strict_preprocessed(
+                                    ctx,
+                                    extracted.bytes.as_bytes(),
+                                    0,
+                                )
+                        {
+                            let escaped = msg.replace('[', "\\[").replace(']', "\\]");
+                            return Err(VmError::Arith(escaped));
+                        }
+                        out.push(b'[');
+                        out.extend_from_slice(extracted.bytes.as_bytes());
+                        out.push(b']');
+                        idx = extracted.next_idx;
+                        byte_off = extracted.next_off;
+                        continue;
                     }
-                    if extracted.bracket
-                        && let Err(VmError::Arith(msg)) =
-                            str_eval::eval_arith_str_strict_preprocessed(
-                                ctx,
-                                extracted.bytes.as_bytes(),
-                                0,
-                            )
-                    {
-                        let escaped = msg.replace('[', "\\[").replace(']', "\\]");
-                        return Err(VmError::Arith(escaped));
-                    }
-                    out.push(b'[');
-                    out.extend_from_slice(extracted.bytes.as_bytes());
-                    out.push(b']');
-                    idx = extracted.next_idx;
-                    byte_off = extracted.next_off;
-                    continue;
                 }
                 out.push(b);
                 byte_off += 1;
             }
             FlatPart::Other(part) => {
+                if !raw_src.is_empty() {
+                    let _ = slice_sq_source_part(part, raw_src, &mut src_pos);
+                }
                 let before = out.len();
                 let frag = expand_part(ctx, unit, part, true, &mut quals)?;
                 append_fragment_scalar(&frag, b" ", &mut out);
@@ -339,6 +324,8 @@ fn extract_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     flat: &[FlatPart<'_>],
+    raw_src: &[u8],
+    src_pos: &mut usize,
     start_idx: usize,
     start_off: usize,
 ) -> Result<Option<(SmallBytes, usize, usize)>, VmError> {
@@ -413,10 +400,13 @@ fn extract_assoc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             FlatPart::Other(part) => {
                 if in_sq {
-                    if let WordPart::Param(p) = part {
-                        buf.extend_from_slice(format_param_literal(ctx, p).as_bytes());
-                    }
+                    buf.extend_from_slice(&format_sq_part_literal(
+                        ctx, unit, part, raw_src, src_pos,
+                    ));
                 } else {
+                    if !raw_src.is_empty() {
+                        let _ = slice_sq_source_part(part, raw_src, src_pos);
+                    }
                     let frag = expand_part(ctx, unit, part, true, &mut quals)?;
                     append_fragment_scalar(&frag, b" ", &mut buf);
                 }
@@ -458,6 +448,8 @@ fn extract_indexed_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     flat: &[FlatPart<'_>],
+    raw_src: &[u8],
+    src_pos: &mut usize,
     start_idx: usize,
     start_off: usize,
 ) -> Result<Option<IndexedSubExtract>, VmError> {
@@ -520,18 +512,27 @@ fn extract_indexed_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 off += 1;
             }
             FlatPart::Other(part) => {
-                let mut part_buf = Vec::new();
-                let frag = expand_part(ctx, unit, part, true, &mut quals)?;
-                append_fragment_scalar(&frag, b" ", &mut part_buf);
-                if matches!(part, WordPart::Param(_)) {
-                    if part_buf.windows(2).any(|w| w == b"$(") || part_buf.contains(&b'`') {
-                        cmdsub = true;
+                if in_sq {
+                    buf.extend_from_slice(&format_sq_part_literal(
+                        ctx, unit, part, raw_src, src_pos,
+                    ));
+                } else {
+                    if !raw_src.is_empty() {
+                        let _ = slice_sq_source_part(part, raw_src, src_pos);
                     }
-                    if part_buf.contains(&b'[') || part_buf.contains(&b']') {
-                        bracket = true;
+                    let mut part_buf = Vec::new();
+                    let frag = expand_part(ctx, unit, part, true, &mut quals)?;
+                    append_fragment_scalar(&frag, b" ", &mut part_buf);
+                    if matches!(part, WordPart::Param(_)) {
+                        if part_buf.windows(2).any(|w| w == b"$(") || part_buf.contains(&b'`') {
+                            cmdsub = true;
+                        }
+                        if part_buf.contains(&b'[') || part_buf.contains(&b']') {
+                            bracket = true;
+                        }
                     }
+                    buf.extend_from_slice(&part_buf);
                 }
-                buf.extend_from_slice(&part_buf);
                 idx += 1;
                 off = 0;
             }

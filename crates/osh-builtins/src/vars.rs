@@ -250,15 +250,15 @@ fn run_typeset<W: OsWorld>(
             b'T' if opts.functions => opts.func_trace_local = Some(adding),
             b'T' if adding => opts.tied = true,
             b'T' => opts.untie_error = true,
-            b'n' if cmd_name == "export" => {
+            b'n' if cmd_name == "export" && state.policy.dialect == DialectId::Bash => {
                 opts.unexport = adding;
                 if adding {
                     opts.add_flags.remove(VarFlags::EXPORT);
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
-            b'n' if cmd_name == "readonly" => {}
-            b'n' => {
+            b'n' if cmd_name == "readonly" && state.policy.dialect == DialectId::Bash => {}
+            b'n' if state.policy.dialect == DialectId::Bash => {
                 opts.nameref = adding;
                 opts.remove_nameref = !adding;
             }

@@ -12,6 +12,7 @@ use super::{
     parse_single_quoted, parse_word_expr, parse_word_pattern, special_param,
 };
 use crate::context::{Diagnostic, DiagnosticKind};
+use crate::scan::MultibyteEncoding;
 
 /// Returns an expansion that fails with `message` when it is evaluated.
 pub fn bad_subst_param(message: SmallBytes, interner: &mut Interner) -> ParamExpand {
@@ -257,8 +258,17 @@ fn parse_dquoted_subword<S: WordSyntax>(
 ) -> Result<WordExpr, Diagnostic> {
     // An unquoted `&` in a replacement stands for the match.
     let mut out = WordBuilder::new(!is_pattern && !is_replacement);
+    let mb = ctx.multibyte();
     let mut pos = 0usize;
     while pos < raw.len() {
+        if mb != MultibyteEncoding::None && raw[pos] >= 0x80 {
+            let n = mb.char_len(raw, pos);
+            if n > 1 {
+                out.bytes(&raw[pos..pos + n]);
+                pos += n;
+                continue;
+            }
+        }
         let next = raw.get(pos + 1).copied();
         match raw[pos] {
             b'"' => {
@@ -282,8 +292,13 @@ fn parse_dquoted_subword<S: WordSyntax>(
                 if (is_pattern || is_replacement)
                     && let Some(escaped) = next =>
             {
-                out.push_quoted(SmallBytes::from_slice(&[escaped]));
-                pos += 2;
+                let n = if mb != MultibyteEncoding::None && escaped >= 0x80 {
+                    mb.char_len(raw, pos + 1)
+                } else {
+                    1
+                };
+                out.push_quoted(SmallBytes::from_slice(&raw[pos + 1..pos + 1 + n]));
+                pos += 1 + n;
             }
             b'\\'
                 if !is_pattern
@@ -322,14 +337,28 @@ fn parse_dquoted_param_inner_quoted<S: WordSyntax>(
     ctx: &mut WordCtx<'_, '_, S>,
 ) -> Result<(Vec<WordPart>, usize), Diagnostic> {
     let mut out = WordBuilder::new(true);
+    let mb = ctx.multibyte();
     let mut pos = open + 1;
     while pos < raw.len() {
+        if mb != MultibyteEncoding::None && raw[pos] >= 0x80 {
+            let n = mb.char_len(raw, pos);
+            if n > 1 {
+                out.bytes(&raw[pos..pos + n]);
+                pos += n;
+                continue;
+            }
+        }
         match raw[pos] {
             b'\\' => match raw.get(pos + 1) {
                 Some(b'\n') => pos += 2,
                 Some(&b) => {
-                    out.byte(b);
-                    pos += 2;
+                    let n = if mb != MultibyteEncoding::None && b >= 0x80 {
+                        mb.char_len(raw, pos + 1)
+                    } else {
+                        1
+                    };
+                    out.bytes(&raw[pos + 1..pos + 1 + n]);
+                    pos += 1 + n;
                 }
                 None => {
                     out.byte(b'\\');

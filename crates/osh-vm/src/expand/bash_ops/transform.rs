@@ -21,7 +21,7 @@ pub(crate) fn apply_bash_transform<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
     whole_array: bool,
 ) -> ParamVal {
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let quoter = ctx.state.bash_quoter();
     match op {
         BashTransform::Quote => {

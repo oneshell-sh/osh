@@ -1,13 +1,14 @@
-//! Bash `enable [-adnps] [-f filename] [name ...]` builtin and dynamic loadable dispatch.
+//! Bash/Zsh `enable` / `disable` builtins and dynamic loadable dispatch.
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::registry::{BuiltinRegistry, is_builtin_for_dialect};
-use crate::util::{write_all_fd, write_builtin_stderr};
+use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr};
 
 /// Bash `enable [-adnps] [-f filename] [name ...]`.
 pub(crate) fn builtin_bash_enable<W: OsWorld>(
@@ -200,4 +201,210 @@ pub fn bash_strmatch(pattern: &[u8], string: &[u8], flags: i32) -> i32 {
     .with_period(period)
     .is_match(string);
     i32::from(!matched)
+}
+
+#[rustfmt::skip]
+const ZSH_RESERVED_WORDS: &[&[u8]] = &[
+    b"!", b"[[", b"case", b"coproc", b"declare", b"do", b"done", b"elif", b"else", b"end",
+    b"esac", b"export", b"fi", b"float", b"for", b"foreach", b"function", b"if", b"integer",
+    b"local", b"nocorrect", b"readonly", b"repeat", b"select", b"then", b"time", b"typeset",
+    b"until", b"while", b"{", b"}",
+];
+
+#[rustfmt::skip]
+const ZSH_PATTERN_TOKENS: &[&[u8]] = &[
+    b"!(", b"#", b"(", b"*", b"*(", b"+(", b"<", b"?", b"?(", b"@(", b"[", b"\\!(", b"^", b"|",
+    b"~",
+];
+
+/// Zsh/POSIX `disable` and `enable` builtin implementation (`[-afmrps] [name ...]`).
+pub(crate) fn zsh_toggle_disabled<W: OsWorld>(
+    cmd_name: &str,
+    args: &[SmallBytes],
+    disable: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    let mut reswords = false;
+    let mut patterns = false;
+    let mut functions = false;
+    let mut aliases = false;
+    let mut suffix_aliases = false;
+    let mut match_pats = false;
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'r' => reswords = true,
+            b'p' => patterns = true,
+            b'f' => functions = true,
+            b'a' => aliases = true,
+            b's' => suffix_aliases = true,
+            b'm' => match_pats = true,
+            _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
+        }
+    }
+    let rest = fp.rest();
+    if rest.is_empty() {
+        if patterns {
+            if !state.disabled_patterns.is_empty() {
+                let mut pats: Vec<&[u8]> = state
+                    .disabled_patterns
+                    .iter()
+                    .map(SmallBytes::as_bytes)
+                    .collect();
+                pats.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                let mut out = Vec::new();
+                for (i, p) in pats.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(&single_quote_bytes(p));
+                }
+                out.push(b'\n');
+                write_all_fd(world, Fd::STDOUT, &out)?;
+            }
+            return Ok(ExitStatus::SUCCESS);
+        }
+        let mut names: Vec<&[u8]> = if reswords {
+            state
+                .disabled_reswords
+                .iter()
+                .map(SmallBytes::as_bytes)
+                .collect()
+        } else {
+            state
+                .disabled_builtins
+                .iter()
+                .map(SmallBytes::as_bytes)
+                .collect()
+        };
+        names.sort_unstable();
+        let mut out = Vec::new();
+        for n in names {
+            out.extend_from_slice(n);
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+
+    let popts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
+    let mut status = ExitStatus::SUCCESS;
+    let err_prefix = if patterns {
+        "invalid pattern"
+    } else {
+        "no such hash table element"
+    };
+
+    if functions || aliases || suffix_aliases {
+        for name in rest {
+            let bytes = name.as_bytes();
+            let exists = if match_pats {
+                let pat = compile_pattern_bytes(bytes, popts);
+                let sym_matches =
+                    |sym: &osh_core::Symbol| pat.is_match(state.interner.resolve(*sym));
+                (functions && state.functions.iter().any(|(s, _)| sym_matches(s)))
+                    || (aliases
+                        && state
+                            .aliases
+                            .normal
+                            .keys()
+                            .chain(state.aliases.global.keys())
+                            .any(sym_matches))
+                    || (suffix_aliases && state.aliases.suffix.keys().any(sym_matches))
+            } else {
+                state.interner.lookup(bytes).is_some_and(|sym| {
+                    (functions
+                        && (state.functions.contains(sym) || state.autoloads.get(sym).is_some()))
+                        || (aliases
+                            && (state.aliases.normal.contains_key(&sym)
+                                || state.aliases.global.contains_key(&sym)))
+                        || (suffix_aliases && state.aliases.suffix.contains_key(&sym))
+                })
+            };
+            if !exists {
+                if !match_pats {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd_name,
+                        &format!("{err_prefix}: {}", String::from_utf8_lossy(bytes)),
+                    );
+                }
+                status = ExitStatus::FAILURE;
+            }
+        }
+        return Ok(status);
+    }
+
+    let apply_name = |state: &mut ShellState, item: &[u8]| {
+        if patterns {
+            if disable {
+                state.disabled_patterns.insert(SmallBytes::from(item));
+            } else {
+                state.disabled_patterns.remove(item);
+            }
+        } else if reswords {
+            if disable {
+                state.disabled_reswords.insert(SmallBytes::from(item));
+            } else {
+                state.disabled_reswords.remove(item);
+            }
+        } else if disable {
+            state.disabled_builtins.insert(SmallBytes::from(item));
+        } else {
+            state.disabled_builtins.remove(item);
+        }
+    };
+
+    for name in rest {
+        let bytes = name.as_bytes();
+        if match_pats {
+            let pat = compile_pattern_bytes(bytes, popts);
+            let matched_items: Vec<&[u8]> = if patterns {
+                ZSH_PATTERN_TOKENS
+                    .iter()
+                    .copied()
+                    .filter(|tok| pat.is_match(tok))
+                    .collect()
+            } else if reswords {
+                ZSH_RESERVED_WORDS
+                    .iter()
+                    .copied()
+                    .filter(|rw| pat.is_match(rw))
+                    .collect()
+            } else {
+                BuiltinRegistry::builtin_names_for_dialect(state.policy.dialect)
+                    .filter(|b| pat.is_match(b))
+                    .collect()
+            };
+            if matched_items.is_empty() {
+                status = ExitStatus::FAILURE;
+            } else {
+                for item in matched_items {
+                    apply_name(state, item);
+                }
+            }
+        } else {
+            let valid = if patterns {
+                ZSH_PATTERN_TOKENS.binary_search(&bytes).is_ok()
+            } else if reswords {
+                ZSH_RESERVED_WORDS.binary_search(&bytes).is_ok()
+            } else {
+                is_builtin_for_dialect(bytes, state.policy.dialect)
+            };
+            if valid {
+                apply_name(state, bytes);
+            } else {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{err_prefix}: {}", String::from_utf8_lossy(bytes)),
+                );
+                status = ExitStatus::FAILURE;
+            }
+        }
+    }
+    Ok(status)
 }

@@ -323,7 +323,12 @@ pub enum RlimitKind {
     As,
 }
 
-const fn to_libc_resource(kind: RlimitKind) -> libc::__rlimit_resource_t {
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type LibcRlimitResource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type LibcRlimitResource = libc::c_int;
+
+const fn to_libc_resource(kind: RlimitKind) -> LibcRlimitResource {
     match kind {
         RlimitKind::Core => libc::RLIMIT_CORE,
         RlimitKind::Cpu => libc::RLIMIT_CPU,

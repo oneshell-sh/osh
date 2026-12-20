@@ -68,14 +68,20 @@ impl ShellInput<'_, '_, '_> {
             return false;
         }
         *quoted = true;
-        self.copy(2, out);
+        self.copy(1, out);
+        let esc = self.mb_char_len().max(1);
+        self.copy(esc, out);
         true
     }
 
     fn scan_single_quoted(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let options = self.view.options;
         self.copy(1, out);
-        while let Some(b) = self.bump_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.bump_raw() else { break };
             if options.csh_junkie_quotes {
                 if b == b'\\' && self.peek_raw() == Some(b'\n') {
                     self.copy(1, out);
@@ -101,6 +107,9 @@ impl ShellInput<'_, '_, '_> {
         self.copy(1, out);
         loop {
             self.copy_plain(out);
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
             let Some(b) = self.peek_raw() else { break };
             match b {
                 b'"' => {
@@ -131,7 +140,11 @@ impl ShellInput<'_, '_, '_> {
         message: &'static str,
     ) -> Result<(), Diagnostic> {
         self.copy(1, out);
-        while let Some(b) = self.bump_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.bump_raw() else { break };
             if b == b'\\'
                 && delim == b'`'
                 && self.peek_raw() == Some(b'\n')
@@ -145,7 +158,8 @@ impl ShellInput<'_, '_, '_> {
                 return Ok(());
             }
             if b == b'\\' {
-                self.copy(1, out);
+                let esc = self.mb_char_len().max(1);
+                self.copy(esc, out);
             }
         }
         Err(self.unclosed(mark, delim, message))
@@ -253,7 +267,12 @@ impl ShellInput<'_, '_, '_> {
         if self.peek_raw() == Some(b'|') {
             self.copy(1, out);
         }
-        while let Some(b) = self.peek_raw() {
+        loop {
+            if let Some(lead) = self.copy_multibyte(out) {
+                tracker.on_word_byte(lead);
+                continue;
+            }
+            let Some(b) = self.peek_raw() else { break };
             if let Some(added) = self.scan_atom(out, &mut false, mark)? {
                 if added {
                     tracker.on_opaque_part();
@@ -340,6 +359,9 @@ impl ShellInput<'_, '_, '_> {
         let mut depth = 1usize;
         loop {
             self.copy_plain(out);
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
             let Some(b) = self.peek_raw() else { break };
             if self
                 .scan_atom_within(out, &mut false, mark, within)?
@@ -388,7 +410,11 @@ impl ShellInput<'_, '_, '_> {
     /// Returns a [`Diagnostic`] if there is no `))`.
     pub fn scan_arith(&mut self, out: &mut Vec<u8>, mark: Mark) -> Result<(), Diagnostic> {
         let mut depth = 0usize;
-        while let Some(b) = self.peek_raw() {
+        loop {
+            if self.copy_multibyte(out).is_some() {
+                continue;
+            }
+            let Some(b) = self.peek_raw() else { break };
             if self.scan_atom(out, &mut false, mark)?.is_some() {
                 continue;
             }
@@ -440,6 +466,11 @@ impl ShellInput<'_, '_, '_> {
                     self.push_alias(osh_core::SmallBytes::from(word), text, origin);
                     continue;
                 }
+            }
+            if let Some(lead) = self.copy_multibyte(out) {
+                tracker.on_word_byte(lead);
+                allow_alias = false;
+                continue;
             }
             let Some(b) = self.peek_raw() else { break };
             if let Some(added) = self.scan_atom(out, &mut false, mark)? {

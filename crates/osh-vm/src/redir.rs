@@ -24,7 +24,7 @@ use crate::redir::multios::{apply_redirs_multios, default_fd_for};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::fd_ops::{
-    ForkChildPolicy, check_user_fd, close_private_handle, dup_high_unreserved,
+    ForkChildPolicy, check_user_fd, close_private_handle, dup_high_unreserved, dup_protected_slot,
     ensure_target_relocatable, prepare_forked_child_fds,
 };
 
@@ -178,13 +178,14 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ));
                 };
                 let min_fd = Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-                let dup_copy = dup_high_unreserved(ctx.state, ctx.world, src_fd, min_fd, None)
-                    .map_err(|err| match err {
-                        VmError::Sys(se) if is_ebadf(se) => {
-                            VmError::Runtime("coprocess: bad file descriptor".to_owned())
-                        }
-                        other => other,
-                    })?;
+                let dup_copy =
+                    dup_protected_slot(ctx.state, ctx.world, src_fd, min_fd, Some(target_fd))
+                        .map_err(|err| match err {
+                            VmError::Sys(se) if is_ebadf(se) => {
+                                VmError::Runtime("coprocess: bad file descriptor".to_owned())
+                            }
+                            other => other,
+                        })?;
                 install_opened_fd(ctx.state, ctx.world, frame, dup_copy, target_fd)?;
                 if close_coproc {
                     close_private_handle(ctx.state, ctx.world, &handle);
@@ -212,14 +213,15 @@ pub(super) fn apply_single_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
                     }
                     let min_fd =
                         Fd::new(SAVED_FD_MIN as i32).expect("SAVED_FD_MIN is non-negative");
-                    let dup_copy = ctx.world.dup_high_cloexec(src_fd, min_fd).map_err(|err| {
-                        if is_ebadf(err) {
-                            let label = bash_redir_label(ctx.state, unit, *target, raw);
-                            bad_fd_error(ctx.state, label)
-                        } else {
-                            VmError::Sys(err)
-                        }
-                    })?;
+                    let dup_copy =
+                        dup_protected_slot(ctx.state, ctx.world, src_fd, min_fd, Some(target_fd))
+                            .map_err(|err| match err {
+                            VmError::Sys(se) if is_ebadf(se) => {
+                                let label = bash_redir_label(ctx.state, unit, *target, raw);
+                                bad_fd_error(ctx.state, label)
+                            }
+                            other => other,
+                        })?;
                     let is_move = (*move_fd || trailing_close) && src_fd != target_fd;
                     if is_move && let Err(err) = frame.save_user_fd(ctx.state, ctx.world, src_fd) {
                         let _ = ctx.world.close_fd(dup_copy);

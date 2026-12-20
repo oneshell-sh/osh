@@ -186,6 +186,50 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn set_multibyte(&mut self, mb: MultibyteEncoding) {
+        self.mb = Some(mb);
+    }
+
+    /// Returns the byte length of the character at the current raw position (`0` at EOF).
+    #[inline]
+    pub(crate) fn mb_char_len(&mut self) -> usize {
+        let Some(lead) = self.peek_raw() else {
+            return 0;
+        };
+        if lead < 0x80 {
+            return 1;
+        }
+        let mb = *self.mb.get_or_insert_with(MultibyteEncoding::from_env);
+        if mb == MultibyteEncoding::None {
+            return 1;
+        }
+        let mut buf = [lead, 0, 0, 0];
+        let mut avail = 1usize;
+        while avail < 4 {
+            let Some(b) = self.peek_raw_n(avail) else {
+                break;
+            };
+            buf[avail] = b;
+            avail += 1;
+        }
+        mb.char_len(&buf[..avail], 0)
+    }
+
+    /// If the current raw byte starts a multibyte character (`len > 1`), copies it to `out` and
+    /// returns its lead byte.
+    #[inline]
+    pub(crate) fn copy_multibyte(&mut self, out: &mut Vec<u8>) -> Option<u8> {
+        let len = self.mb_char_len();
+        if len > 1 {
+            let lead = self.peek_raw()?;
+            self.copy(len, out);
+            Some(lead)
+        } else {
+            None
+        }
+    }
+
     /// Reads a run of characters that have no meaning in any dialect, unless they come from an
     /// alias.
     ///

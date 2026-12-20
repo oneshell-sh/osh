@@ -7,7 +7,6 @@ use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
-use crate::expand::locale::utf8_char_boundaries;
 use crate::expand::param::slice_ops::StrIndexing;
 use crate::expand::subscript::{ParsedSubFlags, SubFlagMode};
 use crate::expand::zsh_flags::ParamVal;
@@ -42,13 +41,9 @@ pub(super) fn find_scalar_pattern_span(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Option<(usize, usize)> {
-    let bounds: Vec<usize> = if indexing.is_utf8() {
-        utf8_char_boundaries(bytes)
-    } else {
-        (0..=bytes.len()).collect()
-    };
+    let bounds = indexing.char_boundaries(bytes);
     let char_len = bounds.len() - 1;
     let target = count.max(1);
 
@@ -142,15 +137,11 @@ pub(super) fn apply_scalar_pattern_sub(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
     ksh_zero: bool,
 ) -> ParamVal {
     let bytes = s.as_bytes();
-    let bounds: Vec<usize> = if indexing.is_utf8() {
-        utf8_char_boundaries(bytes)
-    } else {
-        (0..=bytes.len()).collect()
-    };
+    let bounds = indexing.char_boundaries(bytes);
     let char_len = bounds.len() - 1;
     let offset = usize::from(base == ArrayBase::OneBased);
     let forward = matches!(
@@ -330,7 +321,7 @@ pub(crate) fn index_param_val(
     val: ParamVal,
     idx: i64,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> ParamVal {
     match val {
         ParamVal::Unset => ParamVal::Unset,
@@ -341,16 +332,12 @@ pub(crate) fn index_param_val(
             } else {
                 ParamVal::Scalar(SmallBytes::empty())
             };
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let Some(pos) = resolve_pos(idx, offsets.len(), base) else {
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let char_len = offsets.len() - 1;
+                let Some(pos) = resolve_pos(idx, char_len, base) else {
                     return outside;
                 };
-                let b_start = offsets[pos];
-                let b_end = offsets.get(pos + 1).copied().unwrap_or(text.len());
-                return ParamVal::Scalar(s.slice(b_start..b_end));
+                return ParamVal::Scalar(s.slice(offsets[pos]..offsets[pos + 1]));
             }
             resolve_pos(idx, s.len(), base)
                 .and_then(|pos| s.try_slice(pos..pos + 1))
@@ -395,16 +382,13 @@ pub(crate) fn slice_param_val(
     start: i64,
     end: Option<i64>,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> ParamVal {
     match val {
         ParamVal::Unset => ParamVal::Unset,
         ParamVal::Scalar(s) => {
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let len = offsets.len();
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let len = offsets.len() - 1;
                 if len == 0 {
                     return ParamVal::Scalar(SmallBytes::empty());
                 }
@@ -414,9 +398,7 @@ pub(crate) fn slice_param_val(
                     None => len,
                 };
                 if sp < ep && ep <= len {
-                    let b_start = offsets[sp];
-                    let b_end = if ep >= len { text.len() } else { offsets[ep] };
-                    return ParamVal::Scalar(s.slice(b_start..b_end));
+                    return ParamVal::Scalar(s.slice(offsets[sp]..offsets[ep]));
                 }
                 return ParamVal::Scalar(SmallBytes::empty());
             }

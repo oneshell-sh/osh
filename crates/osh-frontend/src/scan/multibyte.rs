@@ -37,6 +37,18 @@ impl MultibyteEncoding {
         Self::None
     }
 
+    /// Byte length of the character at `bytes[i]`, resolving lazily from env for non-ASCII.
+    #[inline]
+    pub(crate) fn step_bytes(mb: &mut Option<Self>, bytes: &[u8], i: usize) -> usize {
+        let Some(&lead) = bytes.get(i) else {
+            return 0;
+        };
+        if lead < 0x80 {
+            return 1;
+        }
+        mb.get_or_insert_with(Self::from_env).char_len(bytes, i)
+    }
+
     /// Returns the byte length of the character starting at `bytes[i]`.
     #[inline]
     #[must_use]

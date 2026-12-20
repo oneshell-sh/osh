@@ -157,7 +157,7 @@ where
 
 /// Expands Bash lexical braces that become unquoted inside nested `"..."` within `"${...}"`
 /// (e.g. `"${letters["{2..6}"]}"` or `"${foo:-"{a,b}"}"`).
-pub(super) fn try_expand_cross_quote_brace(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn try_expand_cross_quote_brace(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
     expand_cross_quote_rec(raw, 0)
 }
 
@@ -240,8 +240,8 @@ fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
             if step == 0 {
                 return None;
             }
-            let step = step.abs();
-            let count = start.abs_diff(end) / (step as u64) + 1;
+            let step = step.unsigned_abs();
+            let count = start.abs_diff(end) / step + 1;
             if count > 4096 {
                 return None;
             }
@@ -263,12 +263,12 @@ fn expand_bash_brace_items(inner: &[u8]) -> Option<Vec<Vec<u8>>> {
                 };
                 out.push(s.into_bytes());
                 if start <= end {
-                    match cur.checked_add(step) {
+                    match cur.checked_add_unsigned(step) {
                         Some(next) if next <= end => cur = next,
                         _ => break,
                     }
                 } else {
-                    match cur.checked_sub(step) {
+                    match cur.checked_sub_unsigned(step) {
                         Some(next) if next >= end => cur = next,
                         _ => break,
                     }

@@ -381,11 +381,9 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .filter(|(_, e)| matches!(e.state, JobState::Running))
             .map(|(&id, e)| (id, e.pids.clone()))
             .collect();
-        let mut last_pid: Option<Pid> = None;
         for (id, jpids) in pids {
             let mut last = ExitStatus::SUCCESS;
             for pid in jpids {
-                last_pid = Some(pid);
                 match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                     WaitOutcome::Exited(st) => {
                         completed += 1;
@@ -397,9 +395,6 @@ pub(crate) fn builtin_wait<W: OsWorld>(
                 }
             }
             state.jobs.update_state(id, JobState::Done(last));
-        }
-        if let (Some(var), Some(pid)) = (pid_var.as_ref(), last_pid) {
-            super::wait::assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
         }
         finish_wait_chld(completed, chld_fired, state, world, host)?;
         osh_vm::notify_done_jobs(state, world);
@@ -461,23 +456,25 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             .filter(|&n| !is_bash || n >= 0)
         {
             let pid = Pid(pid_num);
-            last_waited_pid = Some(pid);
             if let Some((id, JobState::Done(st))) = state
                 .jobs
                 .find_by_pid(pid)
                 .map(|entry| (entry.id, entry.state))
             {
+                last_waited_pid = Some(pid);
                 last_status = st;
                 super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
                 state.jobs.remove(id);
                 continue;
             }
             if let Some(st) = state.jobs.take_procsub_status(pid) {
+                last_waited_pid = Some(pid);
                 last_status = st;
                 continue;
             }
             match wait_one(state, world, host, pid, force_term, &mut chld_fired)? {
                 WaitOutcome::Exited(st) => {
+                    last_waited_pid = Some(pid);
                     completed += 1;
                     last_status = st;
                     super::wait::cleanup_bash_coproc_for_pid(state, world, pid);

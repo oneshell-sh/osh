@@ -146,7 +146,7 @@ pub(super) fn handle_bash_nameref_cycle_assign<W: OsWorld, B: BuiltinDispatcher<
     if !ctx.state.in_function() {
         let msg = format!("warning: {vname}: circular name reference");
         crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-        return Ok(AssignOutcome::Ok);
+        return Ok(AssignOutcome::AbortCommand);
     }
     let msg = format!(
         "warning: {vname}: maximum nameref depth ({}) exceeded",

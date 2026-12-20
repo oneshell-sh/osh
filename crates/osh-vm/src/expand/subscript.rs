@@ -215,7 +215,7 @@ pub(super) fn try_apply_pattern_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             (flags, pat_rest.to_vec(), scalar_rest.to_vec())
         };
 
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     let ksh_zero = ctx.state.hot_opt(osh_state::HotOptions::KSH_ZERO_SUBSCRIPT);
     let count = match &flags.count_expr {
         Some(expr) => {
@@ -465,7 +465,7 @@ fn apply_array_pattern_sub(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
     ksh_zero: bool,
 ) -> ParamVal {
     let offset = usize::from(base == ArrayBase::OneBased);

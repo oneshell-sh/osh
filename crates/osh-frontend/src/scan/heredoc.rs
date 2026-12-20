@@ -148,16 +148,13 @@ impl HereDocEnd {
             }
             if !zsh
                 && let Some(rest) = line.strip_prefix(self.delimiter.as_slice())
-                && rest.contains(&b')')
+                && let Some(rparen) = rest.iter().position(|&b| b == b')')
+                && rest[..rparen].iter().all(|&b| matches!(b, b' ' | b'\t'))
             {
                 let newline = usize::from(saw_newline);
-                let spaces = rest
-                    .iter()
-                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                    .count();
                 return HereDocBodyScan {
                     len: i - newline - rest.len(),
-                    skip_before_rparen: spaces,
+                    skip_before_rparen: rparen,
                     eof_delimited: Some(self.delimiter.clone()),
                     closed_by_rparen: true,
                 };

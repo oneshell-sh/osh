@@ -222,6 +222,9 @@ fn main() {
         if config.no_rcs {
             let _ = session.state.set_zsh_option("rcs", false);
         }
+        if config.no_editing {
+            let _ = session.state.set_zsh_option("zle", false);
+        }
         let sh_letters = session
             .state
             .get_zsh_option("shoptionletters")
@@ -273,6 +276,7 @@ fn main() {
 
         if is_bash
             && !interactive
+            && !config.login
             && !config.restricted
             && !session.state.extra_option("posix", false)
             && let Some(bash_env) = lookup_non_empty_var(&session.state, b"BASH_ENV")
@@ -280,7 +284,17 @@ fn main() {
             session.source_rc_if_exists(&bash_env);
         }
 
-        if !is_bash {
+        if is_bash {
+            if config.login && !config.no_profile {
+                source_bash_login_profiles(&mut session);
+            } else if !config.login && interactive && !config.no_rcs {
+                if let Some(ref init_file) = config.init_file {
+                    session.source_rc_if_exists(init_file.as_bytes());
+                } else if let Some(home) = lookup_non_empty_var(&session.state, b"HOME") {
+                    session.source_rc_if_exists(&join_rc(&home, b".bashrc"));
+                }
+            }
+        } else {
             for stage in [
                 RcStage::Zshenv,
                 RcStage::Zprofile,
@@ -307,6 +321,7 @@ fn main() {
             RunMode::Script(path) => session.run_file(path.as_bytes()),
             RunMode::Stdin
                 if interactive
+                    && !config.no_editing
                     && session.world.isatty(Fd::STDIN)
                     && session.state.get_zsh_option("zle").unwrap_or(true) =>
             {
@@ -361,6 +376,29 @@ fn probe_tty_for_cli_monitor(session: &mut ShellSession<UnixWorld>, interactive:
             || session.world.isatty(Fd::STDERR)
             || std::fs::File::open("/dev/tty").is_ok(),
     );
+}
+
+fn source_bash_login_profiles(session: &mut ShellSession<UnixWorld>) {
+    session.source_rc_if_exists(b"/etc/profile");
+    if session.should_exit() {
+        return;
+    }
+    let Some(home) = lookup_non_empty_var(&session.state, b"HOME") else {
+        return;
+    };
+    for candidate in [
+        b".bash_profile".as_slice(),
+        b".bash_login".as_slice(),
+        b".profile".as_slice(),
+    ] {
+        let path = join_rc(&home, candidate);
+        if let Ok(nfb) = NulFreeBytes::new(path.as_slice())
+            && session.world.stat(&nfb).is_ok_and(|m| !m.is_dir)
+        {
+            session.source_rc_if_exists(&path);
+            break;
+        }
+    }
 }
 
 fn source_rc_stage(

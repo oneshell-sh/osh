@@ -51,9 +51,9 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
                 1
             } else {
                 match flags.length_unit {
-                    None => param_val_len(&val, indexing),
+                    None => param_val_len(&val, &indexing),
                     Some(LengthUnit::Chars) => {
-                        param_val_len(&ParamVal::Scalar(val.to_scalar(b" ")), indexing)
+                        param_val_len(&ParamVal::Scalar(val.to_scalar(b" ")), &indexing)
                     }
                     Some(unit) => {
                         let sep = match &flags.split {

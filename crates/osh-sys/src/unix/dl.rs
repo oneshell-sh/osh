@@ -202,7 +202,7 @@ pub fn load_dynamic_builtin(path: &[u8], name: &[u8]) -> Result<(), String> {
         prev
     };
     if let Some(old) = prev {
-        close_if_unused(name, old);
+        close_entry(name, old);
     }
     Ok(())
 }
@@ -223,11 +223,11 @@ pub fn unload_dynamic_builtin(name: &[u8]) -> bool {
     let Some(entry) = removed else {
         return false;
     };
-    close_if_unused(name, entry);
+    close_entry(name, entry);
     true
 }
 
-fn close_if_unused(name: &[u8], entry: LoadedEntry) {
+fn close_entry(name: &[u8], entry: LoadedEntry) {
     if let Some(unload_addr) = entry.unload_fn
         && let Ok(c_name) = CString::new(name)
     {
@@ -236,13 +236,11 @@ fn close_if_unused(name: &[u8], entry: LoadedEntry) {
         // SAFETY: `c_name` is a valid NUL-terminated C string.
         unsafe { unload_fn(c_name.as_ptr()) };
     }
-    let still_in_use = loaded_map()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values()
-        .any(|e| e.handle == entry.handle);
-    if !still_in_use && entry.handle != 0 {
-        // SAFETY: `entry.handle` is an open `dlopen` handle with no remaining loaded entries.
+    // Each `load_dynamic_builtin` calls `dlopen` once and retains one handle per entry,
+    // so every unload/overwrite must call `dlclose` 1:1 to avoid leaking linker refcounts
+    // when multiple builtins are loaded from the same shared object.
+    if entry.handle != 0 {
+        // SAFETY: `entry.handle` came from a matching `dlopen` for this `LoadedEntry`.
         unsafe {
             libc::dlclose(entry.handle as *mut libc::c_void);
         }
@@ -276,6 +274,60 @@ pub fn loaded_builtin_names() -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct RawWordStorage(Vec<*mut [libc::c_char]>);
+
+impl Drop for RawWordStorage {
+    fn drop(&mut self) {
+        for raw in self.0.drain(..) {
+            // SAFETY: Each fat pointer was created via `Box::into_raw` below and is freed once,
+            // preserving the original slice length even if C mutated bytes (including NUL) in place.
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+}
+
+fn build_word_list(
+    args: &[&[u8]],
+) -> (RawWordStorage, Vec<WordDesc>, Vec<WordList>, *mut WordList) {
+    let mut storage = RawWordStorage(Vec::with_capacity(args.len()));
+    let mut descs = Vec::with_capacity(args.len());
+    for &arg in args {
+        let end = arg.iter().position(|&b| b == 0).unwrap_or(arg.len());
+        let mut buf: Vec<libc::c_char> = Vec::with_capacity(end + 1);
+        buf.extend(arg[..end].iter().map(|&b| b as libc::c_char));
+        buf.push(0);
+        let raw = Box::into_raw(buf.into_boxed_slice());
+        storage.0.push(raw);
+        descs.push(WordDesc {
+            word: raw.cast::<libc::c_char>(),
+            flags: 0,
+        });
+    }
+    let descs_ptr = descs.as_mut_ptr();
+    let mut nodes: Vec<WordList> = (0..args.len())
+        .map(|i| WordList {
+            next: ptr::null_mut(),
+            // SAFETY: `descs` is already populated to `args.len()` elements and won't reallocate.
+            word: unsafe { descs_ptr.add(i) },
+        })
+        .collect();
+    let nodes_ptr = nodes.as_mut_ptr();
+    for i in 0..nodes.len().saturating_sub(1) {
+        // SAFETY: `i` and `i + 1` are both within `0..nodes.len()`.
+        unsafe {
+            (*nodes_ptr.add(i)).next = nodes_ptr.add(i + 1);
+        }
+    }
+    let head = if nodes.is_empty() {
+        ptr::null_mut()
+    } else {
+        nodes_ptr
+    };
+    (storage, descs, nodes, head)
+}
+
 /// Invokes a previously loaded dynamic builtin with `args` (excluding `argv[0]`).
 ///
 /// # Errors
@@ -291,37 +343,44 @@ pub fn call_loaded_builtin(name: &[u8], args: &[&[u8]]) -> Result<i32, String> {
             .ok_or_else(|| format!("{}: not loaded", String::from_utf8_lossy(name)))?
     };
 
-    let mut c_strings: Vec<CString> = Vec::with_capacity(args.len());
-    for &arg in args {
-        let end = arg.iter().position(|&b| b == 0).unwrap_or(arg.len());
-        let cstr = CString::new(&arg[..end]).unwrap_or_default();
-        c_strings.push(cstr);
-    }
-
-    let mut descs: Vec<WordDesc> = c_strings
-        .iter()
-        .map(|s| WordDesc {
-            word: s.as_ptr().cast_mut(),
-            flags: 0,
-        })
-        .collect();
-    let mut nodes: Vec<WordList> = descs
-        .iter_mut()
-        .map(|d| WordList {
-            next: ptr::null_mut(),
-            word: ptr::from_mut(d),
-        })
-        .collect();
-    for i in 0..nodes.len().saturating_sub(1) {
-        let next_ptr = ptr::from_mut(&mut nodes[i + 1]);
-        nodes[i].next = next_ptr;
-    }
-    let head = nodes.first_mut().map_or(ptr::null_mut(), ptr::from_mut);
+    // Drop order is reverse of declaration: `nodes`, then `descs`, then `_storage`.
+    let (_storage, _descs, _nodes, head) = build_word_list(args);
 
     // SAFETY: `func_addr` is a non-null `int (*)(WORD_LIST *)` resolved from `<name>_struct`.
     let func: BuiltinCFn = unsafe { std::mem::transmute(func_addr) };
     // SAFETY: `head` is NULL or a valid singly-linked `WORD_LIST` whose `WordDesc` and
-    // `CString` storage outlives this call.
+    // mutable `Box<[c_char]>` storage outlives this call.
     let rc = unsafe { func(head) };
     Ok(rc as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_list_buffers_support_in_place_mutation_and_drop_cleanly() {
+        let args: &[&[u8]] = &[b"alpha", b"", b"be\0ignored"];
+        let (_storage, _descs, _nodes, head) = build_word_list(args);
+        assert!(!head.is_null());
+
+        // SAFETY: Walk the generated linked list and mutate the first word in place (including
+        // writing an interior NUL) to verify mutable provenance and size-preserving deallocation.
+        unsafe {
+            let first = &mut *(*head).word;
+            assert_eq!(CStr::from_ptr(first.word).to_bytes(), b"alpha");
+            *first.word = b'X' as libc::c_char;
+            *first.word.add(1) = 0;
+            assert_eq!(CStr::from_ptr(first.word).to_bytes(), b"X");
+
+            let second_node = (*head).next;
+            assert!(!second_node.is_null());
+            assert_eq!(CStr::from_ptr((*(*second_node).word).word).to_bytes(), b"");
+
+            let third_node = (*second_node).next;
+            assert!(!third_node.is_null());
+            assert_eq!(CStr::from_ptr((*(*third_node).word).word).to_bytes(), b"be");
+            assert!((*third_node).next.is_null());
+        }
+    }
 }

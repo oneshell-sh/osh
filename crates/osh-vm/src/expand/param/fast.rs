@@ -61,13 +61,7 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     if matches!(param.op, ParamOp::Length) && param.zsh_flags.is_none() {
         let len = match slot.value.as_ref() {
             None => 0,
-            Some(Value::Scalar(s)) => {
-                if active_str_indexing(ctx).is_utf8() {
-                    s.as_str().map_or_else(|_| s.len(), |t| t.chars().count())
-                } else {
-                    s.len()
-                }
-            }
+            Some(Value::Scalar(s)) => active_str_indexing(ctx).char_count(s.as_bytes()),
             Some(Value::DenseArray(v)) => v.len(),
             Some(Value::SparseArray(m)) => m.len(),
             Some(Value::AssocArray(m)) => m.len(),

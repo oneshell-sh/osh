@@ -174,7 +174,7 @@ pub enum DiagnosticDetail {
     /// Standard `syntax error near unexpected token` / `unexpected EOF` formatting.
     #[default]
     None,
-    /// Unclosed compound construct (`from `<keyword>' command on line N`).
+    /// Unclosed compound construct (``from `<keyword>' command on line N``).
     OpenCommand {
         keyword: &'static str,
         open_offset: u32,

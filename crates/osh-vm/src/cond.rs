@@ -7,8 +7,8 @@ pub(crate) mod posix_ere;
 pub use file_test::{eval_file_binary, eval_file_unary};
 pub use helpers::is_nameref;
 use helpers::{
-    cmp_arith_vals, example_infix_ex_enabled, expand_bash_cond_pattern, has_literal_cond_bracket,
-    pcre_cond_enabled,
+    cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, expand_bash_cond_pattern,
+    has_literal_cond_bracket, pcre_cond_enabled,
 };
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{
@@ -398,7 +398,7 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
         b"-n" => !raw.is_empty(),
         b"-v" => {
             if has_literal_cond_bracket(unit, arg_id) {
-                crate::expand::var_ref::is_set_cond(ctx, raw)?
+                eval_cond_v_with_bracket(ctx, raw)?
             } else {
                 crate::expand::var_ref::is_set(ctx, raw)?
             }

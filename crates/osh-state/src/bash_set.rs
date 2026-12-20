@@ -169,6 +169,29 @@ impl ShellState {
     pub fn set_bash_restricted(&mut self, on: bool) {
         let _ = self.set_zsh_option("restricted", on);
         let _ = self.set_bash_shopt("restricted_shell", on);
+        if on {
+            for name in [b"PATH".as_slice(), b"SHELL", b"ENV", b"BASH_ENV"] {
+                let sym = self.intern(name);
+                let mut found = false;
+                for frame in self.scopes.frames.iter_mut().rev() {
+                    if let Some(idx) = frame.find_slot(sym)
+                        && let crate::ScopeCell::Slot(ref mut slot) = frame.slots[idx]
+                    {
+                        slot.flags |= crate::VarFlags::READONLY;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    self.scopes.frames[0].put_slot(crate::VarSlot::new(
+                        sym,
+                        None,
+                        crate::VarFlags::READONLY,
+                    ));
+                }
+            }
+            self.scopes.bump_epoch_pub();
+        }
     }
 
     /// Marks the session as a Bash login shell (`--login`, `-l`, `-bash`).

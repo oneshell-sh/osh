@@ -7,7 +7,6 @@ use osh_sys::OsWorld;
 
 use crate::arith::coerce_scalar_to_arith;
 use crate::error::VmError;
-use crate::expand::locale::utf8_char_boundaries;
 use crate::expand::param::slice_ops::{StrIndexing, active_str_indexing};
 use crate::expand::subscript::scalar::{
     append_subscript_pattern_part, find_scalar_pattern_span, is_bad_pattern, resolve_begin_forward,
@@ -168,15 +167,11 @@ pub(super) fn try_apply_pattern_range_parts<W: OsWorld, B: BuiltinDispatcher<W>>
     if !lhs_has_mode && !rhs_has_mode {
         return Ok(None);
     }
-    let indexing = active_str_indexing(ctx);
+    let indexing = &active_str_indexing(ctx);
     match val {
         ParamVal::Scalar(s) => {
             let bytes = s.as_bytes();
-            let bounds: Vec<usize> = if indexing.is_utf8() {
-                utf8_char_boundaries(bytes)
-            } else {
-                (0..=bytes.len()).collect()
-            };
+            let bounds = indexing.char_boundaries(bytes);
             let char_len = bounds.len() - 1;
             let start_ci = if let Some(flags) = lhs_flags_opt.as_ref().filter(|f| f.has_mode()) {
                 let (begin, count) = eval_sub_begin_count(ctx, flags)?;
@@ -337,7 +332,7 @@ pub(super) fn find_array_pattern_pos(
     begin: Option<i64>,
     count: usize,
     base: ArrayBase,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Option<usize> {
     let bad_pat = !exact && is_bad_pattern(pat_rest);
     let compiled = (!exact && !bad_pat)
@@ -378,16 +373,10 @@ pub(super) fn find_array_pattern_pos(
     }
 }
 
-pub(crate) fn param_val_len(val: &ParamVal, indexing: StrIndexing) -> usize {
+pub(crate) fn param_val_len(val: &ParamVal, indexing: &StrIndexing) -> usize {
     match val {
         ParamVal::Unset => 0,
-        ParamVal::Scalar(s) => {
-            if indexing.is_utf8() {
-                s.as_str().map_or_else(|_| s.len(), |t| t.chars().count())
-            } else {
-                s.len()
-            }
-        }
+        ParamVal::Scalar(s) => indexing.char_count(s.as_bytes()),
         ParamVal::Array(v) => v.len(),
         ParamVal::Assoc(p) => p.len(),
     }

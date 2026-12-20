@@ -14,7 +14,7 @@ pub(super) fn sort_zsh_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     elems: &mut [SmallBytes],
     sort: SortFlag,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) {
     if sort.by_index {
         if sort.descending {
@@ -52,7 +52,7 @@ pub(super) fn sort_zsh_elements<W: OsWorld, B: BuiltinDispatcher<W>>(
     });
 }
 
-pub(crate) fn to_upper_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
+pub(crate) fn to_upper_bytes(s: SmallBytes, indexing: &StrIndexing) -> SmallBytes {
     if indexing.is_utf8()
         && let Ok(text) = s.as_str()
     {
@@ -63,7 +63,7 @@ pub(crate) fn to_upper_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes
     SmallBytes::from(v)
 }
 
-pub(crate) fn to_lower_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
+pub(crate) fn to_lower_bytes(s: SmallBytes, indexing: &StrIndexing) -> SmallBytes {
     if indexing.is_utf8()
         && let Ok(text) = s.as_str()
     {
@@ -74,7 +74,7 @@ pub(crate) fn to_lower_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes
     SmallBytes::from(v)
 }
 
-pub(super) fn capitalize_bytes(s: SmallBytes, indexing: StrIndexing) -> SmallBytes {
+pub(super) fn capitalize_bytes(s: SmallBytes, indexing: &StrIndexing) -> SmallBytes {
     if indexing.is_utf8()
         && let Ok(text) = s.as_str()
     {

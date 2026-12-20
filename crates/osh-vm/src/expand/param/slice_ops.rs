@@ -45,11 +45,7 @@ pub(crate) fn first_ifs_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     if bytes.is_empty() {
         return SmallBytes::empty();
     }
-    let len = if active_str_indexing(ctx).is_utf8() && bytes[0] >= 0x80 {
-        crate::expand::locale::decode_first_utf8_char(bytes).map_or(1, char::len_utf8)
-    } else {
-        1
-    };
+    let len = active_str_indexing(ctx).first_char_len(bytes);
     scalar.slice(0..len)
 }
 
@@ -334,7 +330,7 @@ pub(super) fn apply_colon_slice<W: OsWorld, B: BuiltinDispatcher<W>>(
         ));
     }
     let indexing = active_str_indexing(ctx);
-    slice_offset_len(val, offset, length, indexing)
+    slice_offset_len(val, offset, length, &indexing)
 }
 
 pub(super) type ParamTypeMeta = (osh_state::Value, osh_state::VarFlags, bool);
@@ -370,27 +366,18 @@ fn slice_offset_len(
     val: ParamVal,
     offset: i64,
     length: Option<i64>,
-    indexing: StrIndexing,
+    indexing: &StrIndexing,
 ) -> Result<ParamVal, VmError> {
     match val {
         ParamVal::Unset => Ok(ParamVal::Unset),
         ParamVal::Scalar(s) => {
-            if indexing.is_utf8()
-                && let Ok(text) = s.as_str()
-            {
-                let offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-                let char_len = offsets.len();
+            if let Some(offsets) = indexing.char_offsets(s.as_bytes()) {
+                let char_len = offsets.len() - 1;
                 let (start, end) = resolve_offset_bounds(char_len, offset, length)?;
                 if start >= end {
                     return Ok(ParamVal::Scalar(SmallBytes::empty()));
                 }
-                let b_start = offsets[start];
-                let b_end = if end >= char_len {
-                    text.len()
-                } else {
-                    offsets[end]
-                };
-                return Ok(ParamVal::Scalar(s.slice(b_start..b_end)));
+                return Ok(ParamVal::Scalar(s.slice(offsets[start]..offsets[end])));
             }
             let len = s.len();
             let (start, end) = resolve_offset_bounds(len, offset, length)?;
@@ -465,7 +452,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                         base,
                         ksh_zero,
                     );
-                    Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                    Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
                 }
             }
         }
@@ -477,7 +464,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             other => {
                 let idx =
                     normalize_ksh_zero_idx(eval_arith(ctx, unit, *a)?.to_int(), base, ksh_zero);
-                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
             }
         },
         Subscript::IndexOrKey { arith, key } => match val {
@@ -488,7 +475,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             other => {
                 let idx =
                     normalize_ksh_zero_idx(eval_arith(ctx, unit, *arith)?.to_int(), base, ksh_zero);
-                Ok(index_param_val(other, idx, base, active_str_indexing(ctx)))
+                Ok(index_param_val(other, idx, base, &active_str_indexing(ctx)))
             }
         },
         Subscript::Slice {
@@ -517,7 +504,7 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 s_idx,
                 e_idx,
                 base,
-                active_str_indexing(ctx),
+                &active_str_indexing(ctx),
             ))
         }
         Subscript::Fish(indices) => {

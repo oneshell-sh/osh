@@ -1,12 +1,12 @@
 //! Auxiliary helpers for `[[ ... ]]` conditional evaluation (`-R` and module conditions).
 
-use osh_core::SmallBytes;
+use osh_core::{DialectId, SmallBytes, is_valid_ident};
 use osh_hir::{HirUnit, WordId, WordPart};
 use osh_pattern::escape_pattern_bytes;
-use osh_state::ShellState;
+use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
 
-use crate::arith::ArithVal;
+use crate::arith::{ArithVal, coerce_scalar_to_arith};
 use crate::error::VmError;
 use crate::expand::param::slice_ops::first_ifs_sep;
 use crate::expand::{WordFragment, expand_part};
@@ -206,4 +206,50 @@ pub(super) fn has_literal_cond_bracket(unit: &HirUnit, word_id: WordId) -> bool 
         }
     }
     false
+}
+
+pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> Result<bool, VmError> {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return crate::expand::var_ref::is_set_cond(ctx, raw);
+    }
+    let Some(open) = raw.iter().position(|&b| b == b'[') else {
+        return crate::expand::var_ref::is_set_cond(ctx, raw);
+    };
+    let name = &raw[..open];
+    if !raw.ends_with(b"]") || !is_valid_ident(name) {
+        return crate::expand::var_ref::is_set_cond(ctx, raw);
+    }
+    let is_assoc = if let Some(sym) = ctx.state.interner.lookup(name) {
+        ctx.state
+            .scopes
+            .try_get(sym, ctx.state.policy.scope_mode)?
+            .is_some_and(|slot| {
+                matches!(slot.value, Some(Value::AssocArray(_)))
+                    || slot.flags.contains(VarFlags::ASSOC)
+            })
+    } else {
+        false
+    };
+    if is_assoc {
+        return crate::expand::var_ref::is_set_cond(ctx, raw);
+    }
+    let sub = &raw[open + 1..raw.len() - 1];
+    if sub.is_empty() {
+        return Ok(false);
+    }
+    if matches!(sub, b"@" | b"*") {
+        return crate::expand::var_ref::is_set_cond(ctx, raw);
+    }
+    let idx = match coerce_scalar_to_arith(ctx, sub, 0) {
+        Ok(val) => val.to_int(),
+        Err(err) => {
+            crate::vm::diag::report_arith_error(ctx.state, ctx.world, "", err)?;
+            return Ok(false);
+        }
+    };
+    let normalized = format!("{}[{idx}]", String::from_utf8_lossy(name));
+    crate::expand::var_ref::is_set_cond(ctx, normalized.as_bytes())
 }

@@ -673,13 +673,13 @@ fn build_stage_fd_actions<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
             }
             RedirKind::Close => {
-                let RedirFd::Explicit(dst) = redir.fd else {
-                    return None;
-                };
-                if !claim_fd(&mut seen_fds, dst) {
+                if let RedirFd::Explicit(dst) = redir.fd
+                    && claim_fd(&mut seen_fds, dst)
+                {
+                    actions.push(FdAction::Close(dst));
+                } else {
                     return None;
                 }
-                actions.push(FdAction::Close(dst));
             }
             RedirKind::HereDoc { .. } | RedirKind::HereString(_) => return None,
         }
@@ -698,10 +698,7 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             first if first.starts_with(b"-") => return None,
             _ => &argv[1..],
         };
-        if rest.is_empty() {
-            return None;
-        }
-        (rest, true)
+        (!rest.is_empty()).then_some((rest, true))?
     } else {
         (argv, false)
     };
@@ -727,15 +724,17 @@ pub(super) fn resolve_external_stage<W: OsWorld, B: BuiltinDispatcher<W>>(
             return None;
         }
     }
-    let program = if cmd.contains(&b'/') {
+    let program = if !cmd.contains(&b'/') {
+        resolve_command_path(ctx, cmd)?
+    } else if ctx.state.hot_opt(HotOptions::RESTRICTED) {
+        return None;
+    } else {
         let nfb = NulFreeBytes::new(cmd).ok()?;
         ctx.world
             .stat(&nfb)
             .ok()
             .filter(|m| !m.is_dir && (m.mode & 0o111) != 0)?;
         nfb
-    } else {
-        resolve_command_path(ctx, cmd)?
     };
     let c_argv = slice
         .iter()

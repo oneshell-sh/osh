@@ -37,6 +37,9 @@ pub use cursor::{OpenHereDoc, SourceCursor, SourceText};
 pub use input::{Mark, ShellInput};
 
 #[cfg(test)]
+mod repair_tests;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
