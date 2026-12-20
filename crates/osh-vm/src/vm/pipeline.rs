@@ -477,6 +477,15 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
     res
 }
 
+fn clear_bash_cmd_subst_errexit(state: &mut osh_state::ShellState) {
+    if state.policy.dialect == DialectId::Bash
+        && !state.get_bash_shopt("inherit_errexit").unwrap_or(false)
+        && !state.get_bash_option("posix").unwrap_or(false)
+    {
+        let _ = state.set_zsh_option("errexit", false);
+    }
+}
+
 /// Captures raw stdout bytes of a subshell command (preserving trailing `\n`, used by `=(...)`).
 fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -489,6 +498,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
             ctx.state.reset_subshell_exit_traps();
+            clear_bash_cmd_subst_errexit(ctx.state);
             ctx.vm.discard_inherited_temp_files(ctx.state, ctx.world);
             (ctx.vm.tail_exit_eligible, ctx.vm.in_tail_exec) = (false, false);
             ctx.vm.direct_exec_in_child = false;
@@ -514,10 +524,19 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
                 Some(src) => {
                     let mut child = c.state.fork_logical();
                     child.reset_subshell_exit_traps();
+                    clear_bash_cmd_subst_errexit(&mut child);
                     let dialect = child.policy.dialect;
                     c.host.eval_bytes(&mut child, c.world, dialect, src)
                 }
-                None => c.exec_substatement_isolated(unit, body),
+                None => {
+                    let had_errexit = c.state.hot_opt(osh_state::HotOptions::ERR_EXIT);
+                    clear_bash_cmd_subst_errexit(c.state);
+                    let res = c.exec_substatement_isolated(unit, body);
+                    if had_errexit && !c.state.hot_opt(osh_state::HotOptions::ERR_EXIT) {
+                        let _ = c.state.set_zsh_option("errexit", true);
+                    }
+                    res
+                }
             })?;
             (raw, unwrap_isolated_status(run_res)?)
         }

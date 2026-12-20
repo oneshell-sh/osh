@@ -116,8 +116,11 @@ impl ShellState {
     /// The value of the `set -o` option `name`, if Bash has it.
     #[must_use]
     pub fn get_bash_option(&self, name: &str) -> Option<bool> {
-        self.list_bash_options()
-            .find_map(|(known, on)| (known == name).then_some(on))
+        let option = SET_OPTIONS.iter().find(|option| option.name == name)?;
+        Some(match option.backing {
+            Backing::Zsh(zsh) => self.get_zsh_option(zsh).unwrap_or(false),
+            Backing::Flag(default) => self.extra_option(option.name, default),
+        })
     }
 
     /// Every `set -o` option with its value.

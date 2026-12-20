@@ -246,10 +246,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         &ctx.state.policy,
     );
 
-    let is_posix_special = (dialect == DialectId::Posix
-        || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
-        && (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
-            || argv[0].as_bytes() == b"times");
+    let is_posix_special = (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
+        || argv[0].as_bytes() == b"times")
+        && (dialect == DialectId::Posix
+            || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
+            || (dialect == DialectId::Bash && ctx.state.extra_option("posix", false)));
     let cmd_sym = (!is_posix_special)
         .then(|| ctx.state.interner.lookup(argv[0].as_bytes()))
         .flatten();

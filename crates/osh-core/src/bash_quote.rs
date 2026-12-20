@@ -65,6 +65,10 @@ impl BashQuoter {
 
     /// Writes `'text'`.
     pub fn single(self, text: &[u8], out: &mut Vec<u8>) {
+        if text == b"'" {
+            out.extend_from_slice(b"\\'");
+            return;
+        }
         out.push(b'\'');
         for (i, part) in text.split(|&b| b == b'\'').enumerate() {
             if i > 0 {
@@ -175,6 +179,8 @@ mod tests {
         assert_eq!(quoted(BashQuoter::double, true, text), r#""a,b c~=~#'\$x""#);
         assert_eq!(quoted(BashQuoter::word, true, "a,b"), "a,b");
         assert_eq!(quoted(BashQuoter::word, true, "#"), "'#'");
+        assert_eq!(quoted(BashQuoter::value, true, "'"), r"\'");
+        assert_eq!(quoted(BashQuoter::word, true, "'"), r"\'");
     }
 
     #[test]
