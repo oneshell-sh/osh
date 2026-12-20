@@ -12,7 +12,8 @@ fn contains_anchors(node: &GlobNode) -> bool {
     match node {
         GlobNode::StartAnchor | GlobNode::EndAnchor => true,
         GlobNode::Seq(ns) | GlobNode::Alt(ns) => ns.iter().any(contains_anchors),
-        GlobNode::Repeat { inner, .. }
+        GlobNode::Capture { inner, .. }
+        | GlobNode::Repeat { inner, .. }
         | GlobNode::Negate(inner)
         | GlobNode::Approx { inner, .. } => contains_anchors(inner),
         GlobNode::Exclude { include, excludes } => {
@@ -75,6 +76,7 @@ pub(super) fn match_node_span(
             }
             true
         }
+        GlobNode::Capture { inner, .. } => match_node_span(inner, full_text, start, end, flags),
         GlobNode::Alt(branches) => branches
             .iter()
             .any(|b| match_node_span(b, full_text, start, end, flags)),
@@ -517,7 +519,7 @@ fn match_seq(
     matched
 }
 
-fn matches_numeric_range(text: &[u8], start: Option<u64>, end: Option<u64>) -> bool {
+pub(super) fn matches_numeric_range(text: &[u8], start: Option<u64>, end: Option<u64>) -> bool {
     if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
         return false;
     }

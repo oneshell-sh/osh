@@ -318,6 +318,10 @@ pub(crate) enum GlobNode {
     UnicodeClass(Box<UnicodeCharClass>),
     Star,
     Alt(Vec<GlobNode>),
+    Capture {
+        slot: u16,
+        inner: Box<GlobNode>,
+    },
     Repeat {
         inner: Box<GlobNode>,
         min: u8,
@@ -351,10 +355,19 @@ pub struct GlobProgram {
     pub(crate) multibyte: bool,
     pub(crate) period: bool,
     pub(crate) pathname: bool,
+    pub(crate) capture_count: u16,
 }
 
 impl GlobProgram {
     pub(crate) fn from_node(root: GlobNode, nocase: bool) -> Self {
+        Self::from_node_with_captures(root, nocase, 0)
+    }
+
+    pub(crate) fn from_node_with_captures(
+        root: GlobNode,
+        nocase: bool,
+        capture_count: u16,
+    ) -> Self {
         let linear = extract_linear(&root);
         let anchors = Box::new(PatternAnchors::from_node(&root, nocase, false));
         Self {
@@ -365,6 +378,7 @@ impl GlobProgram {
             multibyte: false,
             period: false,
             pathname: false,
+            capture_count,
         }
     }
 
@@ -542,8 +556,9 @@ pub fn compile_pattern_bytes_full(
     env: PatternEnv<'_>,
     flags: PatternCompileFlags,
 ) -> Pattern {
-    let root = normalize_node(parser::parse_pattern_bytes(pat, opts, env, flags));
-    classify_node(root, opts.nocase)
+    let (raw_root, capture_count) = parser::parse_pattern_bytes(pat, opts, env, flags);
+    let root = normalize_node(raw_root);
+    classify_node(root, opts.nocase, capture_count)
 }
 
 pub(super) fn wrap_extglob(kind: ExtGlobKind, inner: GlobNode) -> GlobNode {

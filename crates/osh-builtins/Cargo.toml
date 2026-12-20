@@ -9,7 +9,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-fancy-regex.workspace = true
 osh-core.workspace = true
 osh-sys.workspace = true
 osh-hir.workspace = true

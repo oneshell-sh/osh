@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 osh-core.workspace = true
 osh-hir.workspace = true
+osh-pattern.workspace = true
 osh-sys.workspace = true
 bitflags.workspace = true
 rustc-hash.workspace = true

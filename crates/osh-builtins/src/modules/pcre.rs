@@ -1,41 +1,14 @@
 //! `zsh/pcre` module builtins (`pcre_compile`, `pcre_study`, `pcre_match`).
 
-use std::cell::RefCell;
-use std::sync::Arc;
-
-use fancy_regex::{BytesMode, Regex, RegexBuilder, RegexInput};
 use osh_core::{ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ShellState, Value, VarFlags};
+use osh_pattern::regex::{CompiledRegex, PcreFlags, PcreSpec};
+use osh_state::{ShellState, Value};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{is_utf8_locale, is_valid_ident, parse_int_arg, write_builtin_stderr};
-
-const PCRE_SPEC_VAR: &str = "__osh_pcre_spec";
-
-const FLAG_ANCHORED: u8 = 1 << 0;
-const FLAG_CASELESS: u8 = 1 << 1;
-const FLAG_MULTILINE: u8 = 1 << 2;
-const FLAG_EXTENDED: u8 = 1 << 3;
-const FLAG_DOTALL: u8 = 1 << 4;
-
-struct CachedPcre {
-    compile_flags: u8,
-    unicode: bool,
-    pattern: Vec<u8>,
-    regex: Arc<Regex>,
-}
-
-struct PcreCaptureSpans {
-    whole: (usize, usize),
-    groups: Vec<Option<(usize, usize)>>,
-}
-
-thread_local! {
-    static PCRE_CACHE: RefCell<Option<CachedPcre>> = const { RefCell::new(None) };
-}
 
 /// `pcre_compile [-aimxs] [--] PCRE`
 pub(crate) fn builtin_pcre_compile<W: OsWorld>(
@@ -44,15 +17,15 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
     world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut flags = 0u8;
+    let mut flags = PcreFlags::empty();
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'a' => flags |= FLAG_ANCHORED,
-            b'i' => flags |= FLAG_CASELESS,
-            b'm' => flags |= FLAG_MULTILINE,
-            b'x' => flags |= FLAG_EXTENDED,
-            b's' => flags |= FLAG_DOTALL,
+            b'a' => flags.insert(PcreFlags::ANCHORED),
+            b'i' => flags.insert(PcreFlags::CASELESS),
+            b'm' => flags.insert(PcreFlags::MULTILINE),
+            b'x' => flags.insert(PcreFlags::EXTENDED),
+            b's' => flags.insert(PcreFlags::DOTALL),
             _ => return Ok(fp.bad_option(state, world, "pcre_compile", c)),
         }
     }
@@ -67,8 +40,17 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
 
+    let Ok(pat_str) = std::str::from_utf8(pat.as_bytes()) else {
+        write_builtin_stderr(
+            state,
+            world,
+            "pcre_compile",
+            "invalid UTF-8 in PCRE pattern",
+        );
+        return Ok(ExitStatus::FAILURE);
+    };
     let unicode = is_utf8_locale(state);
-    let re = match compile_pcre_regex(flags, pat.as_bytes(), unicode) {
+    let re = match CompiledRegex::compile_pcre(pat_str, flags, unicode) {
         Ok(re) => re,
         Err(err) => {
             write_builtin_stderr(state, world, "pcre_compile", &err);
@@ -76,14 +58,11 @@ pub(crate) fn builtin_pcre_compile<W: OsWorld>(
         }
     };
 
-    store_pcre_spec(state, flags, pat.as_bytes())?;
-    PCRE_CACHE.with(|cell| {
-        *cell.borrow_mut() = Some(CachedPcre {
-            compile_flags: flags & !FLAG_ANCHORED,
-            unicode,
-            pattern: pat.as_bytes().to_vec(),
-            regex: Arc::new(re),
-        });
+    state.session.pcre_spec = Some(PcreSpec {
+        flags,
+        unicode,
+        pattern: pat.as_bytes().to_vec(),
+        regex: re,
     });
     Ok(ExitStatus::SUCCESS)
 }
@@ -99,7 +78,7 @@ pub(crate) fn builtin_pcre_study<W: OsWorld>(
         write_builtin_stderr(state, world, "pcre_study", "too many arguments");
         return Ok(ExitStatus::FAILURE);
     }
-    if load_pcre_spec(state).is_none() {
+    if state.session.pcre_spec.is_none() {
         write_builtin_stderr(
             state,
             world,
@@ -165,7 +144,7 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
 
-    let Some((flags, pattern)) = load_pcre_spec(state) else {
+    let Some(spec) = state.session.pcre_spec.clone() else {
         write_builtin_stderr(state, world, "pcre_match", "no pattern has been compiled");
         return Ok(ExitStatus::FAILURE);
     };
@@ -176,16 +155,28 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
     }
 
     let unicode = is_utf8_locale(state);
-    let regex = match get_or_compile_pcre(flags, &pattern, unicode) {
-        Ok(re) => re,
-        Err(err) => {
-            write_builtin_stderr(state, world, "pcre_match", &err);
+    let regex = if spec.unicode == unicode {
+        spec.regex
+    } else {
+        let Ok(pat_str) = std::str::from_utf8(&spec.pattern) else {
+            write_builtin_stderr(state, world, "pcre_match", "invalid UTF-8 in PCRE pattern");
             return Ok(ExitStatus::FAILURE);
+        };
+        match state
+            .session
+            .regex_cache
+            .get_or_compile_pcre(pat_str, spec.flags, unicode)
+        {
+            Ok(re) => re,
+            Err(err) => {
+                write_builtin_stderr(state, world, "pcre_match", &err);
+                return Ok(ExitStatus::FAILURE);
+            }
         }
     };
 
-    let anchored = (flags & FLAG_ANCHORED) != 0;
-    let spans = match match_pcre_spans(&regex, haystack, offset, anchored, unicode) {
+    let anchored = spec.flags.contains(PcreFlags::ANCHORED);
+    let spans = match regex.captures_at(haystack, offset, anchored, unicode) {
         Ok(Some(spans)) => spans,
         Ok(None) => return Ok(ExitStatus::FAILURE),
         Err(err) => {
@@ -240,165 +231,6 @@ pub(crate) fn builtin_pcre_match<W: OsWorld>(
     }
 
     Ok(ExitStatus::SUCCESS)
-}
-
-fn match_pcre_spans(
-    regex: &Regex,
-    haystack: &[u8],
-    offset: usize,
-    anchored: bool,
-    unicode: bool,
-) -> Result<Option<PcreCaptureSpans>, String> {
-    if unicode {
-        let subject_str =
-            std::str::from_utf8(haystack).map_err(|_| "invalid UTF-8 in subject".to_owned())?;
-        if !subject_str.is_char_boundary(offset) {
-            return Err("invalid UTF-8 offset".to_owned());
-        }
-        let input = RegexInput::new(subject_str)
-            .from_pos(offset)
-            .anchored(anchored);
-        let caps = regex
-            .captures_input(input)
-            .map_err(|e| format!("error in pcre_match: {e}"))?;
-        Ok(caps.and_then(|c| {
-            let whole = c.get(0)?;
-            let groups = (1..c.len())
-                .map(|idx| c.get(idx).map(|m| (m.start(), m.end())))
-                .collect();
-            Some(PcreCaptureSpans {
-                whole: (whole.start(), whole.end()),
-                groups,
-            })
-        }))
-    } else {
-        let input = RegexInput::new(haystack)
-            .from_pos(offset)
-            .anchored(anchored);
-        let caps = regex
-            .captures_input(input)
-            .map_err(|e| format!("error in pcre_match: {e}"))?;
-        Ok(caps.and_then(|c| {
-            let whole = c.get(0)?;
-            let groups = (1..c.len())
-                .map(|idx| c.get(idx).map(|m| (m.start(), m.end())))
-                .collect();
-            Some(PcreCaptureSpans {
-                whole: (whole.start(), whole.end()),
-                groups,
-            })
-        }))
-    }
-}
-
-fn get_or_compile_pcre(flags: u8, pattern: &[u8], unicode: bool) -> Result<Arc<Regex>, String> {
-    let compile_flags = flags & !FLAG_ANCHORED;
-    if let Some(cached) = PCRE_CACHE.with(|cell| {
-        cell.borrow().as_ref().and_then(|c| {
-            (c.compile_flags == compile_flags
-                && c.unicode == unicode
-                && c.pattern.as_slice() == pattern)
-                .then(|| Arc::clone(&c.regex))
-        })
-    }) {
-        return Ok(cached);
-    }
-    let re = Arc::new(compile_pcre_regex(flags, pattern, unicode)?);
-    PCRE_CACHE.with(|cell| {
-        *cell.borrow_mut() = Some(CachedPcre {
-            compile_flags,
-            unicode,
-            pattern: pattern.to_vec(),
-            regex: Arc::clone(&re),
-        });
-    });
-    Ok(re)
-}
-
-fn compile_pcre_regex(flags: u8, pattern: &[u8], unicode: bool) -> Result<Regex, String> {
-    let raw_str =
-        std::str::from_utf8(pattern).map_err(|_| "invalid UTF-8 in PCRE pattern".to_owned())?;
-    let translated = translate_pcre_escapes(raw_str);
-    let bytes_mode = if unicode {
-        BytesMode::Unicode
-    } else {
-        BytesMode::Ascii
-    };
-    RegexBuilder::new(&translated)
-        .bytes_mode(bytes_mode)
-        .case_insensitive((flags & FLAG_CASELESS) != 0)
-        .multi_line((flags & FLAG_MULTILINE) != 0)
-        .ignore_whitespace((flags & FLAG_EXTENDED) != 0)
-        .dot_matches_new_line((flags & FLAG_DOTALL) != 0)
-        .build()
-        .map_err(|e| format!("failed to compile PCRE: {e}"))
-}
-
-fn translate_pcre_escapes(pat: &str) -> std::borrow::Cow<'_, str> {
-    if !pat.contains("\\0") {
-        return std::borrow::Cow::Borrowed(pat);
-    }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(pat.len() + 8);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'\\' => {
-                    out.push_str("\\\\");
-                    i += 2;
-                    continue;
-                }
-                b'0' => {
-                    out.push_str("\\x00");
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let Some(ch) = pat[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-fn store_pcre_spec(state: &mut ShellState, flags: u8, pattern: &[u8]) -> Result<(), VmError> {
-    let sym = state.intern_str(PCRE_SPEC_VAR);
-    let mut encoded = Vec::with_capacity(1 + pattern.len());
-    encoded.push(flags);
-    encoded.extend_from_slice(pattern);
-    let policy = state.core.options;
-    state.core.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(encoded)),
-        AssignScope::Global,
-        &policy,
-    )?;
-    if let Some(fi) = state.core.scopes.frames.first_mut()
-        && let Some(si) = fi.find_slot(sym)
-        && let ScopeCell::Slot(ref mut slot) = fi.slots[si]
-    {
-        slot.flags |= VarFlags::HIDE;
-    }
-    Ok(())
-}
-
-fn load_pcre_spec(state: &ShellState) -> Option<(u8, Vec<u8>)> {
-    let sym = state.core.interner.lookup(PCRE_SPEC_VAR.as_bytes())?;
-    let frame = state.core.scopes.frames.first()?;
-    let si = frame.find_slot(sym)?;
-    let ScopeCell::Slot(slot) = &frame.slots[si] else {
-        return None;
-    };
-    let Some(Value::Scalar(ref raw)) = slot.value else {
-        return None;
-    };
-    let (&flags, pat) = raw.as_bytes().split_first()?;
-    Some((flags, pat.to_vec()))
 }
 
 #[cfg(test)]

@@ -15,7 +15,6 @@ osh-hir.workspace = true
 osh-pattern.workspace = true
 osh-state.workspace = true
 osh-jit.workspace = true
-regex.workspace = true
 rkyv.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true

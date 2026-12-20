@@ -1,58 +1,16 @@
 //! Regex (`=~`) and Zsh `(#b)` backreference capture helpers for `[[ ... ]]`.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, RematchMode, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
+use osh_pattern::regex::{PcreFlags, translate_ere_anchors};
+use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::Value;
 use osh_sys::OsWorld;
-use regex::bytes::RegexBuilder;
 
 use crate::error::VmError;
 use crate::expand::expand_part;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-
-fn translate_regex_pattern(pat: &str, rematch_pcre: bool) -> std::borrow::Cow<'_, str> {
-    let needs_nul = rematch_pcre && pat.contains("\\0");
-    let needs_ere_z = !rematch_pcre && (pat.contains("\\z") || pat.contains("\\A"));
-    if !needs_nul && !needs_ere_z {
-        return std::borrow::Cow::Borrowed(pat);
-    }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(pat.len() + 8);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'\\' => {
-                    out.push_str("\\\\");
-                    i += 2;
-                    continue;
-                }
-                b'0' if rematch_pcre => {
-                    out.push_str("\\x00");
-                    i += 2;
-                    continue;
-                }
-                b'z' if !rematch_pcre => {
-                    // POSIX ERE treats `\z` as literal `z`, unlike PCRE end-of-string anchor.
-                    out.push('z');
-                    i += 2;
-                    continue;
-                }
-                b'A' if !rematch_pcre => {
-                    out.push('A');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let ch = pat[i..].chars().next().expect("valid utf-8 char");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    std::borrow::Cow::Owned(out)
-}
 
 pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
@@ -78,23 +36,39 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     }
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-    let translated = if !rematch_pcre && ctx.state.core.options.dialect == DialectId::Bash {
-        std::borrow::Cow::Owned(
-            crate::cond::posix_ere::translate_posix_ere(pat_str)
-                .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?,
-        )
-    } else {
-        translate_regex_pattern(pat_str, rematch_pcre)
-    };
     let nocase = ctx.state.core.options.glob_nocase() || ctx.state.bash_nocasematch();
-    let regex = RegexBuilder::new(&translated)
-        .unicode(unicode_mode)
-        .case_insensitive(nocase)
-        .build()
-        .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?;
+    let compiled = if rematch_pcre {
+        let mut flags = PcreFlags::empty();
+        if nocase {
+            flags.insert(PcreFlags::CASELESS);
+        }
+        ctx.state
+            .session
+            .regex_cache
+            .get_or_compile_pcre(pat_str, flags, unicode_mode)
+            .map_err(VmError::Runtime)?
+    } else {
+        let translated = if ctx.state.core.options.dialect == DialectId::Bash {
+            std::borrow::Cow::Owned(
+                crate::cond::posix_ere::translate_posix_ere(pat_str)
+                    .map_err(|err| VmError::Runtime(format!("invalid regex `{pat_str}`: {err}")))?,
+            )
+        } else {
+            translate_ere_anchors(pat_str)
+        };
+        ctx.state
+            .session
+            .regex_cache
+            .get_or_compile_linear(&translated, unicode_mode, nocase)
+            .map_err(VmError::Runtime)?
+    };
 
-    let Some(caps) = regex.captures(haystack) else {
-        if ctx.state.core.options.rematch_mode() == osh_core::RematchMode::BashRematch {
+    let rematch_mode = ctx.state.core.options.rematch_mode();
+    let caps = compiled
+        .captures(haystack, unicode_mode)
+        .map_err(VmError::Runtime)?;
+    let Some(caps) = caps else {
+        if rematch_mode == RematchMode::BashRematch {
             let policy = ctx.state.core.options;
             let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
             let _ = ctx.state.core.scopes.set_var(
@@ -107,86 +81,98 @@ pub(crate) fn eval_regex_match<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(false);
     };
 
-    let whole = caps.get(0).expect("capture group 0 always exists");
-    let matched_bytes = SmallBytes::from_slice(whole.as_bytes());
+    let (ws, we) = caps.whole;
+    let whole_slice = haystack.get(ws..we).unwrap_or_default();
+    let matched_bytes = SmallBytes::from_slice(whole_slice);
+    let policy = ctx.state.core.options;
 
-    let mut zsh_match: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mbegin: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mend: Vec<SmallBytes> = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut bash_rematch: Vec<SmallBytes> = Vec::with_capacity(caps.len());
-    bash_rematch.push(matched_bytes.clone());
-    for idx in 1..caps.len() {
-        if let Some(m) = caps.get(idx) {
-            let val = SmallBytes::from_slice(m.as_bytes());
-            let start_1 = byte_offset_to_pos_1based(haystack, m.start(), unicode_mode);
-            let end_1 =
-                byte_offset_to_pos_1based(haystack, m.end(), unicode_mode).saturating_sub(1);
-            zsh_match.push(val.clone());
-            zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
-            zsh_mend.push(SmallBytes::from(end_1.to_string()));
-            bash_rematch.push(val);
-        } else {
-            zsh_match.push(SmallBytes::empty());
-            zsh_mbegin.push(SmallBytes::from("-1"));
-            zsh_mend.push(SmallBytes::from("-1"));
-            bash_rematch.push(SmallBytes::empty());
+    match rematch_mode {
+        RematchMode::BashRematch => {
+            let mut bash_rematch = Vec::with_capacity(caps.groups.len() + 1);
+            bash_rematch.push(matched_bytes);
+            for group in &caps.groups {
+                if let Some((gs, ge)) = *group {
+                    bash_rematch.push(SmallBytes::from_slice(
+                        haystack.get(gs..ge).unwrap_or_default(),
+                    ));
+                } else {
+                    bash_rematch.push(SmallBytes::empty());
+                }
+            }
+            let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
+            ctx.state.core.scopes.set_var(
+                sym_bash_rematch,
+                Value::DenseArray(bash_rematch),
+                AssignScope::Default,
+                &policy,
+            )?;
+        }
+        RematchMode::ZshMatch => {
+            let mut zsh_match = Vec::with_capacity(caps.groups.len());
+            let mut zsh_mbegin = Vec::with_capacity(caps.groups.len());
+            let mut zsh_mend = Vec::with_capacity(caps.groups.len());
+            for group in &caps.groups {
+                if let Some((gs, ge)) = *group {
+                    let val = SmallBytes::from_slice(haystack.get(gs..ge).unwrap_or_default());
+                    let start_1 = byte_offset_to_pos_1based(haystack, gs, unicode_mode);
+                    let end_1 =
+                        byte_offset_to_pos_1based(haystack, ge, unicode_mode).saturating_sub(1);
+                    zsh_match.push(val);
+                    zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
+                    zsh_mend.push(SmallBytes::from(end_1.to_string()));
+                } else {
+                    zsh_match.push(SmallBytes::empty());
+                    zsh_mbegin.push(SmallBytes::from("-1"));
+                    zsh_mend.push(SmallBytes::from("-1"));
+                }
+            }
+            let sym_match_upper = ctx.state.intern_str("MATCH");
+            let sym_match_lower = ctx.state.intern_str("match");
+            let sym_mbegin_lower = ctx.state.intern_str("mbegin");
+            let sym_mend_lower = ctx.state.intern_str("mend");
+            let sym_mbegin = ctx.state.intern_str("MBEGIN");
+            let sym_mend = ctx.state.intern_str("MEND");
+            ctx.state.core.scopes.set_var(
+                sym_match_upper,
+                Value::Scalar(matched_bytes),
+                AssignScope::Default,
+                &policy,
+            )?;
+            ctx.state.core.scopes.set_var(
+                sym_match_lower,
+                Value::DenseArray(zsh_match),
+                AssignScope::Default,
+                &policy,
+            )?;
+            ctx.state.core.scopes.set_var(
+                sym_mbegin_lower,
+                Value::DenseArray(zsh_mbegin),
+                AssignScope::Default,
+                &policy,
+            )?;
+            ctx.state.core.scopes.set_var(
+                sym_mend_lower,
+                Value::DenseArray(zsh_mend),
+                AssignScope::Default,
+                &policy,
+            )?;
+            let whole_start = byte_offset_to_pos_1based(haystack, ws, unicode_mode) as i64;
+            let whole_end =
+                (byte_offset_to_pos_1based(haystack, we, unicode_mode).saturating_sub(1)) as i64;
+            ctx.state.core.scopes.set_var(
+                sym_mbegin,
+                Value::Integer(whole_start),
+                AssignScope::Default,
+                &policy,
+            )?;
+            ctx.state.core.scopes.set_var(
+                sym_mend,
+                Value::Integer(whole_end),
+                AssignScope::Default,
+                &policy,
+            )?;
         }
     }
-
-    let policy = ctx.state.core.options;
-    let sym_match_upper = ctx.state.intern_str("MATCH");
-    let sym_match_lower = ctx.state.intern_str("match");
-    let sym_mbegin_lower = ctx.state.intern_str("mbegin");
-    let sym_mend_lower = ctx.state.intern_str("mend");
-    let sym_bash_rematch = ctx.state.intern_str("BASH_REMATCH");
-    let sym_mbegin = ctx.state.intern_str("MBEGIN");
-    let sym_mend = ctx.state.intern_str("MEND");
-
-    ctx.state.core.scopes.set_var(
-        sym_match_upper,
-        Value::Scalar(matched_bytes),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.core.scopes.set_var(
-        sym_match_lower,
-        Value::DenseArray(zsh_match),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.core.scopes.set_var(
-        sym_mbegin_lower,
-        Value::DenseArray(zsh_mbegin),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.core.scopes.set_var(
-        sym_mend_lower,
-        Value::DenseArray(zsh_mend),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.core.scopes.set_var(
-        sym_bash_rematch,
-        Value::DenseArray(bash_rematch),
-        AssignScope::Default,
-        &policy,
-    )?;
-    let whole_start = byte_offset_to_pos_1based(haystack, whole.start(), unicode_mode) as i64;
-    let whole_end =
-        (byte_offset_to_pos_1based(haystack, whole.end(), unicode_mode).saturating_sub(1)) as i64;
-    ctx.state.core.scopes.set_var(
-        sym_mbegin,
-        Value::Integer(whole_start),
-        AssignScope::Default,
-        &policy,
-    )?;
-    ctx.state.core.scopes.set_var(
-        sym_mend,
-        Value::Integer(whole_end),
-        AssignScope::Default,
-        &policy,
-    )?;
 
     Ok(true)
 }
@@ -208,28 +194,27 @@ pub(crate) fn try_match_glob_backrefs<W: OsWorld, B: BuiltinDispatcher<W>>(
     pat_bytes: &[u8],
 ) -> Result<Option<bool>, VmError> {
     let unicode_mode = crate::expand::locale::active_str_indexing(ctx).is_utf8();
-    let re_str =
-        crate::expand::param::ops::glob_to_capture_regex(pat_bytes, osh_hir::ReplaceMode::Whole);
-    let Ok(re) = RegexBuilder::new(&re_str)
-        .case_insensitive(ctx.state.core.options.glob_nocase())
-        .dot_matches_new_line(true)
-        .unicode(false)
-        .build()
-    else {
-        return Ok(None);
-    };
-    let Some(caps) = re.captures(haystack) else {
+    let nocase = ctx.state.core.options.glob_nocase();
+    let pat = compile_pattern_bytes(
+        pat_bytes,
+        PatternOpts {
+            extended_glob: true,
+            ..PatternOpts::of(&ctx.state.syntax_view(), nocase)
+        },
+    )
+    .with_multibyte(unicode_mode);
+    let Some(caps) = pat.captures_whole(haystack) else {
         return Ok(Some(false));
     };
-    let mut zsh_match = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mbegin = Vec::with_capacity(caps.len().saturating_sub(1));
-    let mut zsh_mend = Vec::with_capacity(caps.len().saturating_sub(1));
-    for idx in 1..caps.len() {
-        if let Some(m) = caps.get(idx) {
-            let start_1 = byte_offset_to_pos_1based(haystack, m.start(), unicode_mode);
-            let end_1 =
-                byte_offset_to_pos_1based(haystack, m.end(), unicode_mode).saturating_sub(1);
-            zsh_match.push(SmallBytes::from_slice(m.as_bytes()));
+    let mut zsh_match = Vec::with_capacity(caps.groups.len());
+    let mut zsh_mbegin = Vec::with_capacity(caps.groups.len());
+    let mut zsh_mend = Vec::with_capacity(caps.groups.len());
+    for group in &caps.groups {
+        if let Some((gs, ge)) = *group {
+            let start_1 = byte_offset_to_pos_1based(haystack, gs, unicode_mode);
+            let end_1 = byte_offset_to_pos_1based(haystack, ge, unicode_mode).saturating_sub(1);
+            let slice = haystack.get(gs..ge).unwrap_or_default();
+            zsh_match.push(SmallBytes::from_slice(slice));
             zsh_mbegin.push(SmallBytes::from(start_1.to_string()));
             zsh_mend.push(SmallBytes::from(end_1.to_string()));
         } else {

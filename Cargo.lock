@@ -437,7 +437,6 @@ dependencies = [
 name = "osh-builtins"
 version = "0.1.0"
 dependencies = [
- "fancy-regex",
  "osh-core",
  "osh-hir",
  "osh-pattern",
@@ -475,6 +474,7 @@ dependencies = [
  "libc",
  "osh-core",
  "osh-hir",
+ "osh-pattern",
  "osh-state",
  "proptest",
  "rustc-hash",
@@ -495,9 +495,11 @@ dependencies = [
 name = "osh-pattern"
 version = "0.1.0"
 dependencies = [
+ "fancy-regex",
  "osh-core",
  "osh-hir",
  "osh-sys",
+ "regex",
  "smallvec",
 ]
 
@@ -508,6 +510,7 @@ dependencies = [
  "bitflags",
  "osh-core",
  "osh-hir",
+ "osh-pattern",
  "osh-sys",
  "rustc-hash",
 ]
@@ -530,7 +533,6 @@ dependencies = [
  "osh-pattern",
  "osh-state",
  "osh-sys",
- "regex",
  "rkyv",
  "rustc-hash",
  "smallvec",
