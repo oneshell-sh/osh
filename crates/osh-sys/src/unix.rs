@@ -71,12 +71,15 @@ impl OsWorld for UnixWorld {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(SysError::last_os_error("pipe"));
             }
             for &raw_fd in &fds {
+                // SAFETY: `raw_fd` was just returned by `pipe` and is open.
                 if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
                     let err = SysError::last_os_error("fcntl(FD_CLOEXEC)");
+                    // SAFETY: Both descriptors were opened by `pipe` above and are being closed.
                     unsafe {
                         let _ = libc::close(fds[0]);
                         let _ = libc::close(fds[1]);
