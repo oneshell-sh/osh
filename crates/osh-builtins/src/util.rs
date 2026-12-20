@@ -361,7 +361,16 @@ fn scan_path_execs<W: OsWorld>(
                 .then(|| get_var_scalar(state, b"path"))
                 .flatten()
                 .or_else(|| get_var_scalar(state, b"PATH"))
-                .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));
+                .unwrap_or_else(|| {
+                    if state.policy.dialect == DialectId::Bash {
+                        world
+                            .getcwd()
+                            .map(|p| SmallBytes::from_slice(p.as_bytes()))
+                            .unwrap_or_else(|_| SmallBytes::from("."))
+                    } else {
+                        SmallBytes::from("/usr/local/bin:/usr/bin:/bin")
+                    }
+                });
             path_owned.as_bytes()
         }
     };

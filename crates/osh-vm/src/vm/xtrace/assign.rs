@@ -72,16 +72,21 @@ pub(crate) fn record_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     value: &[u8],
 ) {
+    if ctx.vm.xtrace.rhs.is_none() {
+        return;
+    }
     let zsh = is_zsh(ctx.state);
-    let quoter = ctx.state.bash_quoter();
+    let quoter = (!zsh).then(|| ctx.state.bash_quoter());
     let Some(rhs) = &mut ctx.vm.xtrace.rhs else {
         return;
     };
     rhs.text.clear();
     if zsh {
         quote_xtrace_word(value, &mut rhs.text);
-    } else if !value.is_empty() {
-        quoter.word(value, &mut rhs.text);
+    } else if !value.is_empty()
+        && let Some(q) = quoter
+    {
+        q.word(value, &mut rhs.text);
     }
     if let Some(mut line) = rhs.target.take() {
         line.extend_from_slice(&rhs.text);
@@ -93,17 +98,20 @@ pub(crate) fn record_array<'a, W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     elements: impl Iterator<Item = Element<'a>>,
 ) {
+    if ctx.vm.xtrace.rhs.is_none() {
+        return;
+    }
     let zsh = is_zsh(ctx.state);
-    let quoter = ctx.state.bash_quoter();
+    let quoter = (!zsh).then(|| ctx.state.bash_quoter());
     let Some(rhs) = &mut ctx.vm.xtrace.rhs else {
         return;
     };
     let rhs = &mut rhs.text;
     let quote = |text: &[u8], out: &mut Vec<u8>| {
-        if zsh {
-            quote_xtrace_word(text, out);
+        if let Some(q) = quoter {
+            q.single(text, out);
         } else {
-            quoter.single(text, out);
+            quote_xtrace_word(text, out);
         }
     };
     rhs.clear();
@@ -228,6 +236,31 @@ pub(super) fn source_of_word(unit: &HirUnit, word: WordId) -> &[u8] {
         .unwrap_or_default()
 }
 
+fn format_array_word_source(unit: &HirUnit, word: WordId, out: &mut Vec<u8>) {
+    let raw = source_of_word(unit, word);
+    if raw.starts_with(b"$'")
+        && let Some((w, _)) = unit.word(word)
+        && let [
+            osh_hir::WordPart::Literal {
+                bytes,
+                quoted: true,
+            },
+        ] = w.parts.as_slice()
+    {
+        out.push(b'\'');
+        for &b in bytes.as_bytes() {
+            if b == b'\'' {
+                out.extend_from_slice(b"'\\''");
+            } else {
+                out.push(b);
+            }
+        }
+        out.push(b'\'');
+        return;
+    }
+    out.extend_from_slice(raw);
+}
+
 fn source_of_array(unit: &HirUnit, items: &[ArrayInitItem]) -> Vec<u8> {
     let mut out = vec![b'('];
     for (i, item) in items.iter().enumerate() {
@@ -235,12 +268,12 @@ fn source_of_array(unit: &HirUnit, items: &[ArrayInitItem]) -> Vec<u8> {
             out.push(b' ');
         }
         match item {
-            ArrayInitItem::Value(word) => out.extend_from_slice(source_of_word(unit, *word)),
+            ArrayInitItem::Value(word) => format_array_word_source(unit, *word, &mut out),
             ArrayInitItem::Keyed { key, value, append } => {
                 out.push(b'[');
                 out.extend_from_slice(source_of_word(unit, *key));
                 out.extend_from_slice(if *append { b"]+=" } else { b"]=" });
-                out.extend_from_slice(source_of_word(unit, *value));
+                format_array_word_source(unit, *value, &mut out);
             }
         }
     }

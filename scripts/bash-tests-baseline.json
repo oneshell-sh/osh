@@ -77,14 +77,14 @@
     "rhs-exp": 6,
     "rsh": 30,
     "set-e": 0,
-    "set-x": 3,
+    "set-x": 0,
     "shopt": 33,
     "strip": 0,
     "test": 0,
     "tilde": 6,
     "tilde2": 6,
     "trap": 2,
-    "type": 6,
+    "type": 5,
     "varenv": 211,
     "vredir": 39
   }
