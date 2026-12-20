@@ -292,7 +292,7 @@ impl SemanticsPolicy {
             scope_mode: ScopeLookupMode::Dynamic,
             glob_nomatch: NoMatchPolicy::Error,
             glob_dot: false,
-            glob_star: true,
+            glob_star: false,
             glob_nocase: false,
             multios: true,
             nounset: false,
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(zsh.concat_mode, ConcatMode::Splice);
         assert_eq!(zsh.scope_mode, ScopeLookupMode::Dynamic);
         assert_eq!(zsh.glob_nomatch, NoMatchPolicy::Error);
-        assert!(zsh.glob_star);
+        assert!(!zsh.glob_star);
         assert!(zsh.multios);
         assert!(zsh.lastpipe);
         assert_eq!(zsh.nul_in_scalar, NulPolicy::Allow);
