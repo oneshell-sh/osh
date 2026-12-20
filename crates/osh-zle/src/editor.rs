@@ -95,6 +95,15 @@ pub(crate) enum LoopAction {
     Interrupt,
 }
 
+impl From<LineEnd> for LoopAction {
+    fn from(end: LineEnd) -> Self {
+        match end {
+            LineEnd::Accept => Self::Accept,
+            LineEnd::Interrupt => Self::Interrupt,
+        }
+    }
+}
+
 /// Stateful Zsh Line Editor instance with zero global mutable state and zero threads.
 #[derive(Clone, Default, Debug)]
 pub struct ZleEditor {
@@ -233,7 +242,10 @@ impl ZleEditor {
                 self.fd_injected_unread = false;
             }
 
-            let pre_action = if self.decoder.pending_len() == 0
+            // A hook such as `zle-line-init` can end the line before any key is read.
+            let pre_action = if let Some(end) = state.zle_mut().take_line_end() {
+                Some(end.into())
+            } else if self.decoder.pending_len() == 0
                 && !defer_fd_unread
                 && !state.zle.fd_handlers.is_empty()
             {
@@ -591,11 +603,8 @@ impl ZleEditor {
                     world,
                     host,
                 );
-                match state.zle_mut().take_line_end() {
-                    Some(LineEnd::Interrupt) => LoopAction::Interrupt,
-                    Some(LineEnd::Accept) => LoopAction::Accept,
-                    None => LoopAction::Continue,
-                }
+                let end = state.zle_mut().take_line_end();
+                end.map_or(LoopAction::Continue, LoopAction::from)
             }
             WidgetKind::Builtin(builtin_name) => {
                 self.maybe_remove_comp_auto_suffix(builtin_name.as_bytes(), event, state);

@@ -716,3 +716,31 @@ fn raw_mode_guard_retains_snapshot_and_retries_on_drop_after_failure() {
     assert_eq!(world.restore_attempts, 2);
     assert!(!world.inner.is_raw_mode(Fd::STDIN));
 }
+
+#[test]
+fn hooks_end_the_line_before_a_key_is_read() {
+    use osh_state::LineEnd;
+    for hook in ["zle-line-init", "zle-line-pre-redraw"] {
+        for (end, expected) in [
+            (
+                LineEnd::Accept,
+                ReadLineResult::Line(SmallBytes::from("ready")),
+            ),
+            (LineEnd::Interrupt, ReadLineResult::Interrupted),
+        ] {
+            let mut state = ShellState::new(DialectId::Zsh, true);
+            state.zle_mut().widgets.define_user(hook, "hook_fn");
+            let mut host = OpsHost {
+                on_widget: Some(Box::new(move |state, _world, _fn_name, _args| {
+                    state.publish_zle_line("ready", "");
+                    state.zle_mut().end_line(end);
+                    0
+                })),
+                ..OpsHost::default()
+            };
+            let mut world = mock_tty(b"unread\r");
+            let got = ZleEditor::new().read_line(&mut state, &mut world, &mut host);
+            assert_eq!(got, expected, "{hook} {end:?}");
+        }
+    }
+}
