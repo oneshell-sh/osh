@@ -53,6 +53,7 @@ pub mod hot_options;
 mod jobs;
 pub mod module_features;
 pub mod number_format;
+mod option_snapshot;
 pub mod private_fd;
 pub mod scope;
 mod scope_frame;
@@ -82,6 +83,7 @@ pub use diag::Message;
 pub use epoch_set::{EpochSet, JitProtectorKey};
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
+pub use option_snapshot::OptionSnapshot;
 pub use osh_core::strip_nul_bytes;
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{

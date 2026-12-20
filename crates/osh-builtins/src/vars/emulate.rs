@@ -159,23 +159,12 @@ pub(crate) fn builtin_emulate<W: OsWorld>(
             .iter()
             .map(|(&sym, entry)| (sym, entry.id))
             .collect();
-        let saved_policy = Arc::clone(&state.policy);
-        let saved_syntax = state.syntax;
-        let saved_extra = Arc::clone(&state.extra_options);
-        let saved_hot_opts = state.hot_opts;
-        let saved_prompt_subst = state.prompt_subst;
-        let saved_no_exec = state.no_exec;
+        let saved_options = state.save_options();
         let saved_sticky = state.active_sticky.replace(Box::new(sticky.clone()));
         apply_emulation(state, target, false, reset_all, &extra_opts);
         let res = host.eval_bytes(state, world, host_dialect, code.as_bytes());
         state.active_sticky = saved_sticky;
-        state.policy = saved_policy;
-        state.syntax = saved_syntax;
-        state.extra_options = saved_extra;
-        state.hot_opts = saved_hot_opts;
-        state.scopes.allexport = state.hot_opt(osh_state::HotOptions::ALL_EXPORT);
-        state.prompt_subst = saved_prompt_subst;
-        state.no_exec = saved_no_exec;
+        state.restore_options(saved_options);
 
         // Attach the sticky emulation profile to every function newly defined or redefined
         // during `emulate <mode> -c`.

@@ -86,8 +86,11 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             state.scopes.set_positional_params(args.to_vec());
             Some(old)
         };
-        let saved_runtime = (state.policy.dialect != target_dialect)
-            .then(|| state.switch_dialect_runtime(target_dialect));
+        let saved_options = (state.policy.dialect != target_dialect).then(|| {
+            let saved = state.save_options();
+            state.switch_dialect_options(target_dialect);
+            saved
+        });
         let uninherited_traps = (state.policy.dialect == DialectId::Bash
             && !state.traps.is_empty())
         .then(|| state.take_uninherited_traps(false));
@@ -109,8 +112,8 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
             fctx,
         );
         self.return_vm(nested_vm);
-        if let Some(prev) = saved_runtime {
-            state.restore_dialect_runtime(prev);
+        if let Some(saved) = saved_options {
+            state.restore_options(saved);
         }
         state.syntax.interactive_comments = prev_comments;
         state.eval_context.pop();

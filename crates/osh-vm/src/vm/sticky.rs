@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions};
-use osh_state::{CallSite, EmulationMode, HotOptions, ScopeKind, ShellState, StickyEmulation};
-use rustc_hash::FxHashMap;
+use osh_state::{
+    CallSite, EmulationMode, HotOptions, OptionSnapshot, ScopeKind, ShellState, StickyEmulation,
+};
 
 /// Computes the caller label for `$functrace` (active sourced file, enclosing function, or script/arg0).
 /// Records that `callee` is called here, or that a file is sourced.
@@ -47,14 +48,9 @@ fn current_caller_label(state: &ShellState) -> SmallBytes {
 /// Snapshot of shell options and active sticky emulation restored when leaving a sticky function.
 #[derive(Clone, Debug)]
 pub(crate) struct SavedStickyState {
-    pub(crate) restore_options: bool,
-    pub(crate) policy: Arc<SemanticsPolicy>,
-    pub(crate) syntax: SyntaxOptions,
-    pub(crate) extra_options: Arc<FxHashMap<SmallBytes, bool>>,
-    pub(crate) hot_opts: HotOptions,
-    pub(crate) prompt_subst: bool,
-    pub(crate) no_exec: bool,
-    pub(crate) prev_sticky: Option<Box<StickyEmulation>>,
+    /// `None` if the function keeps the options it changes.
+    options: Option<OptionSnapshot>,
+    prev_sticky: Option<Box<StickyEmulation>>,
 }
 
 /// Parses `emulate [-LR] [-o opt] [mode] -c 'code'` arguments into a [`StickyEmulation`] if `-c`
@@ -193,13 +189,7 @@ pub(crate) fn enter_sticky_emulation(
         }
         (_, Some(target)) => {
             let saved = Box::new(SavedStickyState {
-                restore_options: true,
-                policy: Arc::clone(&state.policy),
-                syntax: state.syntax,
-                extra_options: Arc::clone(&state.extra_options),
-                hot_opts: state.hot_opts,
-                prompt_subst: state.prompt_subst,
-                no_exec: state.no_exec,
+                options: Some(state.save_options()),
                 prev_sticky: state.active_sticky.take(),
             });
             apply_sticky_profile(state, target);
@@ -210,13 +200,7 @@ pub(crate) fn enter_sticky_emulation(
             // Leaving sticky context into a non-sticky function: inherit current options,
             // clear `active_sticky` during call, and restore `active_sticky` on return.
             let saved = Box::new(SavedStickyState {
-                restore_options: false,
-                policy: Arc::clone(&state.policy),
-                syntax: state.syntax,
-                extra_options: Arc::clone(&state.extra_options),
-                hot_opts: state.hot_opts,
-                prompt_subst: state.prompt_subst,
-                no_exec: state.no_exec,
+                options: None,
                 prev_sticky: state.active_sticky.take(),
             });
             Some(saved)
@@ -251,14 +235,8 @@ pub(crate) fn apply_func_emulation(
 
 /// Restores shell state saved by [`enter_sticky_emulation`].
 pub(crate) fn leave_sticky_emulation(state: &mut ShellState, saved: SavedStickyState) {
-    if saved.restore_options {
-        state.policy = saved.policy;
-        state.syntax = saved.syntax;
-        state.extra_options = saved.extra_options;
-        state.hot_opts = saved.hot_opts;
-        state.prompt_subst = saved.prompt_subst;
-        state.no_exec = saved.no_exec;
-        state.scopes.allexport = state.hot_opt(HotOptions::ALL_EXPORT);
+    if let Some(options) = saved.options {
+        state.restore_options(options);
     }
     state.active_sticky = saved.prev_sticky;
 }
