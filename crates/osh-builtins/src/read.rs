@@ -112,21 +112,27 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     let var_specs = fp.rest();
-    let mut var_names: Vec<&[u8]> = Vec::with_capacity(var_specs.len() + 1);
+    let mut single_var: Option<&[u8]> = None;
+    let mut extra_vars: Vec<&[u8]> = Vec::new();
     if let Some(ref arr_name) = bash_array_name {
-        var_names.push(arr_name.as_bytes());
+        single_var = Some(arr_name.as_bytes());
     }
     for (pos, spec) in var_specs.iter().enumerate() {
         let b = spec.as_bytes();
-        if pos == 0
+        let name = if pos == 0
             && let Some(qpos) = b.iter().position(|&c| c == b'?')
         {
             if state.interactive {
                 let _ = write_all_fd(world, Fd::STDERR, &b[qpos + 1..]);
             }
-            var_names.push(&b[..qpos]);
+            &b[..qpos]
         } else {
-            var_names.push(b);
+            b
+        };
+        if single_var.is_none() {
+            single_var = Some(name);
+        } else {
+            extra_vars.push(name);
         }
     }
 
@@ -150,7 +156,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
         if !no_assign {
-            let target = var_names.first().copied().unwrap_or(b"REPLY");
+            let target = single_var.unwrap_or(b"REPLY");
             if !check_target("read", target, state, world) {
                 return Ok(ExitStatus::FAILURE);
             }
@@ -186,7 +192,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     };
 
     if array_mode {
-        let target = var_names.first().copied().unwrap_or(b"reply");
+        let target = single_var.unwrap_or(b"reply");
         if !no_assign && !is_valid_ident(target) {
             write_builtin_stderr(state, world, "read", "invalid identifier");
             return Ok(ExitStatus::FAILURE);
@@ -221,7 +227,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         });
     }
 
-    if var_names.is_empty() {
+    let Some(first_var) = single_var else {
         if echo_output {
             let mut out = line.clone();
             out.push(b'\n');
@@ -236,10 +242,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
         } else {
             ExitStatus::SUCCESS
         });
-    }
+    };
 
-    if var_names.len() == 1 {
-        let name = var_names[0];
+    if extra_vars.is_empty() {
+        let name = first_var;
         if !no_assign && !check_target("read", name, state, world) {
             return Ok(ExitStatus::FAILURE);
         }
@@ -260,7 +266,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
             return Ok(ExitStatus::FAILURE);
         }
     } else {
-        let parts = split_ifs_n(&line, &ifs, var_names.len(), utf8, bash);
+        let total_vars = 1 + extra_vars.len();
+        let parts = split_ifs_n(&line, &ifs, total_vars, utf8, bash);
         if echo_output {
             let mut out = Vec::new();
             for part in &parts {
@@ -270,7 +277,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
             write_all_fd(world, Fd::STDOUT, &out)?;
         }
         if !no_assign {
-            for (idx_v, &name) in var_names.iter().enumerate() {
+            for (idx_v, name) in std::iter::once(first_var)
+                .chain(extra_vars.iter().copied())
+                .enumerate()
+            {
                 if !check_target("read", name, state, world) {
                     return Ok(ExitStatus::FAILURE);
                 }
@@ -428,8 +438,14 @@ fn read_until_delim<W: OsWorld>(
     delim: &[u8],
     raw: bool,
 ) -> Result<(Vec<u8>, bool), SysError> {
-    if delim.len() == 1 && world.seek_fd_rel(fd, 0).is_ok() {
-        return read_until_delim_seekable(world, fd, delim[0], raw);
+    if delim.len() == 1 {
+        let mut buf = Vec::new();
+        if let Some(hit_eof) = world.read_until_byte_buffered(fd, delim[0], raw, &mut buf)? {
+            return Ok((buf, hit_eof));
+        }
+        if world.seek_fd_rel(fd, 0).is_ok() {
+            return read_until_delim_seekable(world, fd, delim[0], raw);
+        }
     }
     let mut out = Vec::new();
     let mut byte = [0u8; 1];

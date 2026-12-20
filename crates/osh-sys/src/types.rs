@@ -505,6 +505,16 @@ pub trait OsWorld {
     fn seek_fd_rel(&mut self, _fd: Fd, _offset: i64) -> Result<u64, SysError> {
         Err(SysError::new(libc::ESPIPE, "lseek"))
     }
+    /// Buffered read up to `delim` on seekable FDs (`Ok(None)` if non-seekable).
+    fn read_until_byte_buffered(
+        &mut self,
+        _fd: Fd,
+        _delim: u8,
+        _raw: bool,
+        _out: &mut Vec<u8>,
+    ) -> Result<Option<bool>, SysError> {
+        Ok(None)
+    }
 
     /// Writes up to `buf.len()` bytes to `fd`.
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError>;
@@ -698,8 +708,7 @@ pub trait OsWorld {
         Err(SysError::new(libc::ENOTTY, "tcsetattr"))
     }
 
-    /// Polls `fds` for read readiness, hangup, or error conditions up to `timeout_ms`
-    /// milliseconds (`-1` waits indefinitely, `0` returns immediately).
+    /// Polls `fds` for readability/hangup/error up to `timeout_ms` ms (`-1` forever, `0` immediate).
     fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
         let _ = timeout_ms;
         Ok(fds
@@ -714,18 +723,13 @@ pub trait OsWorld {
             .collect())
     }
 
-    /// Acquires an advisory BSD file lock (`flock`) on `fd` (`LOCK_EX` when `exclusive`,
-    /// `LOCK_SH` otherwise), retrying on `EINTR`. Released automatically when `fd` is closed.
+    /// Acquires an advisory BSD `flock` (`LOCK_EX`/`LOCK_SH`) on `fd`, retrying on `EINTR`.
     fn flock_fd(&mut self, fd: Fd, exclusive: bool) -> Result<(), SysError> {
         let _ = (fd, exclusive);
         Ok(())
     }
 
-    /// Acquires a POSIX `fcntl(F_SETLK / F_SETLKW)` whole-file advisory record lock on `fd`
-    /// (`F_WRLCK` when `exclusive`, `F_RDLCK` otherwise), retrying on `EINTR`.
-    ///
-    /// Returns `Ok(true)` if the lock was acquired, `Ok(false)` when `blocking == false` and
-    /// another process holds a conflicting lock (`EAGAIN` / `EACCES`).
+    /// Acquires a POSIX `fcntl` whole-file record lock on `fd` (`Ok(false)` if non-blocking conflict).
     fn fcntl_lock_fd(&mut self, fd: Fd, exclusive: bool, blocking: bool) -> Result<bool, SysError> {
         let _ = (fd, exclusive, blocking);
         Ok(true)

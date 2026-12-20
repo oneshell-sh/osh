@@ -28,6 +28,7 @@ pub struct UnixWorld {
     signals: SignalBridge,
     argv_ptrs: Vec<*mut libc::c_char>,
     envp_ptrs: Vec<*mut libc::c_char>,
+    read_bufs: crate::read_buf::SeekableReadBufCache,
 }
 
 impl UnixWorld {
@@ -39,6 +40,7 @@ impl UnixWorld {
             signals: SignalBridge::new(),
             argv_ptrs: Vec::new(),
             envp_ptrs: Vec::new(),
+            read_bufs: crate::read_buf::SeekableReadBufCache::new(),
         }
     }
 
@@ -92,6 +94,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn dup_high_cloexec(&mut self, fd: Fd, min_fd: Fd) -> Result<Fd, SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` takes a raw FD and a minimum target FD integer.
         let new_raw = unsafe { libc::fcntl(fd.as_raw(), libc::F_DUPFD_CLOEXEC, min_fd.as_raw()) };
         if new_raw < 0 {
@@ -146,6 +149,8 @@ impl OsWorld for UnixWorld {
     }
 
     fn dup2(&mut self, from: Fd, to: Fd) -> Result<(), SysError> {
+        self.read_bufs.unix_flush_fd(from);
+        self.read_bufs.unix_flush_fd(to);
         loop {
             // SAFETY: `dup2` operates only on integer file descriptor numbers.
             let rc = unsafe { libc::dup2(from.as_raw(), to.as_raw()) };
@@ -160,6 +165,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn close_fd(&mut self, fd: Fd) -> Result<(), SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `close` operates only on an integer file descriptor number.
         let rc = unsafe { libc::close(fd.as_raw()) };
         if rc != 0 {
@@ -216,6 +222,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn read_fd(&mut self, fd: Fd, buf: &mut [u8]) -> Result<usize, SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
         let n = unsafe {
             libc::read(
@@ -230,7 +237,18 @@ impl OsWorld for UnixWorld {
         Ok(n as usize)
     }
 
+    fn read_until_byte_buffered(
+        &mut self,
+        fd: Fd,
+        delim: u8,
+        raw: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<bool>, SysError> {
+        self.read_bufs.unix_read_until_byte(fd, delim, raw, out)
+    }
+
     fn seek_fd_rel(&mut self, fd: Fd, offset: i64) -> Result<u64, SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `lseek` operates solely on the OS fd table entry without touching Rust memory.
         let pos = unsafe { libc::lseek(fd.as_raw(), offset, libc::SEEK_CUR) };
         if pos < 0 {
@@ -240,6 +258,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn write_fd(&mut self, fd: Fd, buf: &[u8]) -> Result<usize, SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         // SAFETY: `buf` is a valid readable byte slice of length `buf.len()`.
         let n = unsafe { libc::write(fd.as_raw(), buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
         if n < 0 {
@@ -254,6 +273,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
     }
 
@@ -262,10 +282,12 @@ impl OsWorld for UnixWorld {
         spec: &SpawnSpec,
         envp: &[NulFreeBytes],
     ) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
         spawn::spawn_external_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
+        self.read_bufs.unix_flush_all();
         // SAFETY: `osh` maintains a strictly single-threaded process; `fork` is safe to invoke.
         let rc = unsafe { libc::fork() };
         if rc < 0 {
@@ -279,6 +301,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn exit_subshell(&mut self, status: ExitStatus) -> ! {
+        self.read_bufs.unix_flush_all();
         // SAFETY: `_exit` terminates the current process immediately without running
         // parent `atexit` handlers or flushing stdio buffers.
         unsafe { libc::_exit(status.code()) }
@@ -355,10 +378,12 @@ impl OsWorld for UnixWorld {
     }
 
     fn spawn_multio_tee(&mut self, input: Fd, outputs: &[Fd]) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
         spawn::spawn_multio_tee(input, outputs)
     }
 
     fn spawn_multio_cat(&mut self, inputs: &[Fd], output: Fd) -> Result<Pid, SysError> {
+        self.read_bufs.unix_flush_all();
         spawn::spawn_multio_cat(inputs, output)
     }
 
@@ -408,6 +433,7 @@ impl OsWorld for UnixWorld {
     }
 
     fn ftruncate_fd(&mut self, fd: Fd, len: u64) -> Result<(), SysError> {
+        self.read_bufs.unix_flush_fd(fd);
         let raw_len =
             libc::off_t::try_from(len).map_err(|_| SysError::new(libc::EINVAL, "ftruncate"))?;
         loop {
@@ -593,6 +619,9 @@ impl OsWorld for UnixWorld {
     fn poll_readable(&mut self, fds: &[Fd], timeout_ms: i32) -> Result<Vec<PollReady>, SysError> {
         if fds.is_empty() {
             return Ok(Vec::new());
+        }
+        for &fd in fds {
+            self.read_bufs.unix_flush_fd(fd);
         }
         let mut pollfds: Vec<libc::pollfd> = fds
             .iter()

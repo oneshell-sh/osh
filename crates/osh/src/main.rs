@@ -223,6 +223,7 @@ fn main() {
     session.state.last_status = exit_status;
 
     let final_status = session.run_exit_traps();
+    drop(session);
     process::exit(final_status.code());
 }
 

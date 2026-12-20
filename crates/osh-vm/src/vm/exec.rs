@@ -349,8 +349,11 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         has_env,
     };
     let outcome = dispatch_command(ctx, unit, cmd, argv, target, saved_redirs);
-    if has_env && !matches!(outcome, Ok(SimpleOutcome::PushFunctionCall { .. })) {
-        let _ = ctx.state.scopes.pop_frame();
+    if has_env
+        && !matches!(outcome, Ok(SimpleOutcome::PushFunctionCall { .. }))
+        && let Some(frame) = ctx.state.scopes.pop_frame()
+    {
+        ctx.state.scopes.recycle_frame(frame);
     }
     outcome
 }
@@ -367,9 +370,8 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     outlive_command: bool,
 ) -> Result<Result<Option<ScopeFrame>, AssignsAborted>, VmError> {
     if !outlive_command {
-        ctx.state
-            .scopes
-            .push_frame(ScopeFrame::new(ScopeKind::TempEnv));
+        let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
+        ctx.state.scopes.push_frame(frame);
     }
     let outcome = apply_assignments(ctx, unit, assigns, !outlive_command);
     let frame = if outlive_command {
@@ -377,11 +379,22 @@ fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         ctx.state.scopes.pop_frame()
     };
-    if outcome? == AssignOutcome::Ok {
-        return Ok(Ok(frame));
+    match outcome {
+        Ok(AssignOutcome::Ok) => Ok(Ok(frame)),
+        Ok(_) => {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(Err(AssignsAborted))
+        }
+        Err(err) => {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            Err(err)
+        }
     }
-    ctx.state.last_status = ExitStatus::FAILURE;
-    Ok(Err(AssignsAborted))
 }
 
 /// Sends the trace to the stderr from before `redirs`. Returns where it went until now.

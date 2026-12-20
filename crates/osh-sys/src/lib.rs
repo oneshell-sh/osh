@@ -6,6 +6,8 @@
 pub mod dir_trust;
 pub mod locale;
 pub mod mock;
+#[cfg(unix)]
+mod read_buf;
 pub mod signal;
 pub mod types;
 #[cfg(unix)]
