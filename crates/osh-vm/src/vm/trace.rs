@@ -13,7 +13,7 @@ use crate::vm::ShellVm;
 use crate::vm::fd_ops::pipe_above_stdio_observed;
 use crate::vm::pipeline::FgJobControl;
 
-/// Observable lifecycle event emitted by [`FgJobControl`] matching `docs/tla/FgJobControl.tla`.
+/// Observable lifecycle event emitted by `FgJobControl` matching `docs/tla/FgJobControl.tla`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum FgJobTraceEvent {
     Enter {
@@ -167,7 +167,7 @@ pub(crate) fn emit_pipe(obs: Option<&PipeObserver>, event: PipeTraceEvent) {
 }
 
 impl ShellVm {
-    /// Installs or clears an optional trace observer for [`FgJobControl`].
+    /// Installs or clears an optional trace observer for `FgJobControl`.
     pub fn set_fg_job_observer(&mut self, observer: Option<FgJobObserver>) {
         self.fg_job_observer = observer;
     }
