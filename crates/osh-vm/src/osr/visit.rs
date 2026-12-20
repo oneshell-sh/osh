@@ -84,6 +84,7 @@ impl NativeStmt {
                 InlineArg::Both { bytes, int } => {
                     bytes.any_arith(unit, test) || int.any_arith(unit, test)
                 }
+                InlineArg::IntBoth { expr } => expr.any_arith(unit, test),
             }),
             Self::Empty
             | Self::Seq(_)

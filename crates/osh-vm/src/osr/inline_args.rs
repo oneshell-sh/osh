@@ -10,6 +10,7 @@ use osh_mir::{CmpOp, CompiledPattern, MirVal};
 use osh_state::ShellState;
 
 use crate::osr::analyze::Analyzer;
+use crate::osr::analyze_helpers::unwrap_single_part;
 use crate::osr::inline_call::{bytes_expr_may_have_effect, int_expr_may_have_effect};
 use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::lower_ctx::LowerCtx;
@@ -94,6 +95,9 @@ fn analyze_call_arg(
     match (param.int, param.bytes) {
         (true, true) => {
             let int = analyzer.analyze_int_arg(wid, param.int_text || unquoted)?;
+            if matches!(unwrap_single_part(parts), Some(WordPart::Arith(_))) {
+                return Some(InlineArg::IntBoth { expr: int });
+            }
             let (bytes, _) = analyzer.analyze_bytes_arg(wid, false)?;
             if int_expr_may_have_effect(unit, &int) || bytes_expr_may_have_effect(unit, &bytes) {
                 return None;
