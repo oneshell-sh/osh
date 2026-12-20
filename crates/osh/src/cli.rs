@@ -70,15 +70,15 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 /// Detects default dialect from `argv[0]` basename for BusyBox-style symlink dispatch
-/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, `-fish`/`fish` -> Fish, else Zsh).
-fn dialect_from_argv0(raw_arg0: &[u8]) -> DialectId {
+/// (`-sh`/`/bin/sh` -> POSIX, `-bash`/`bash` -> Bash, else Zsh).
+fn dialect_from_argv0(raw_arg0: &[u8]) -> Result<DialectId, CliError> {
     let base = raw_arg0.rsplit(|&b| b == b'/').next().unwrap_or(raw_arg0);
     let name = base.strip_prefix(b"-").unwrap_or(base);
     match name {
-        b"sh" | b"dash" => DialectId::Posix,
-        b"bash" => DialectId::Bash,
-        b"fish" => DialectId::Fish,
-        _ => DialectId::Zsh,
+        b"sh" | b"dash" => Ok(DialectId::Posix),
+        b"bash" => Ok(DialectId::Bash),
+        b"fish" => Err(no_fish(2)),
+        _ => Ok(DialectId::Zsh),
     }
 }
 
@@ -101,7 +101,7 @@ where
         .cloned()
         .unwrap_or_else(|| SmallBytes::from("osh"));
     let mut login = raw_arg0.as_bytes().starts_with(b"-");
-    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes());
+    let mut dialect = dialect_from_argv0(raw_arg0.as_bytes())?;
     let mut dialect_explicit = false;
     let mut emulate: Option<&'static str> = None;
     let base_name = raw_arg0
@@ -392,12 +392,20 @@ fn parse_emulate_arg(raw: &[u8]) -> &'static str {
     }
 }
 
+/// `osh` has no Fish parser, and reading Fish code as Zsh would give wrong results.
+fn no_fish(exit_code: i32) -> CliError {
+    CliError {
+        message: "the fish dialect is not supported yet".to_owned(),
+        exit_code,
+    }
+}
+
 fn parse_dialect(raw: &[u8], exit_code: i32) -> Result<DialectId, CliError> {
     match raw {
         b"zsh" => Ok(DialectId::Zsh),
         b"posix" | b"sh" => Ok(DialectId::Posix),
         b"bash" => Ok(DialectId::Bash),
-        b"fish" => Ok(DialectId::Fish),
+        b"fish" => Err(no_fish(exit_code)),
         _ => Err(CliError {
             message: format!("unknown dialect: {}", String::from_utf8_lossy(raw)),
             exit_code,
