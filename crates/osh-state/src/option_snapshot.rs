@@ -8,14 +8,8 @@ use rustc_hash::FxHashMap;
 use crate::hot_options::HotOptions;
 use crate::shell_state::{ShellState, empty_extra_options};
 
-/// Options that describe the session rather than the dialect, so a dialect switch keeps them.
-const SESSION_OPTIONS: &[&str] = &[
-    "restricted",
-    "privileged",
-    "login",
-    "shinstdin",
-    "singlecommand",
-];
+/// Options besides `restricted` that describe the session rather than the dialect.
+const SESSION_OPTIONS: &[&str] = &["privileged", "login", "shinstdin", "singlecommand"];
 
 /// The value of every shell option at one moment.
 #[derive(Clone, Debug)]
@@ -23,6 +17,7 @@ pub struct OptionSnapshot {
     policy: Arc<SemanticsPolicy>,
     syntax: SyntaxOptions,
     hot_opts: HotOptions,
+    explicit_hot_opts: HotOptions,
     extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     prompt_subst: bool,
     no_exec: bool,
@@ -44,6 +39,7 @@ impl ShellState {
             policy: Arc::clone(&self.policy),
             syntax: self.syntax,
             hot_opts: self.hot_opts,
+            explicit_hot_opts: self.explicit_hot_opts,
             extra_options: Arc::clone(&self.extra_options),
             prompt_subst: self.prompt_subst,
             no_exec: self.no_exec,
@@ -56,6 +52,7 @@ impl ShellState {
             policy,
             syntax,
             hot_opts,
+            explicit_hot_opts,
             extra_options,
             prompt_subst,
             no_exec,
@@ -63,19 +60,21 @@ impl ShellState {
         self.policy = policy;
         self.syntax = syntax;
         self.hot_opts = hot_opts;
+        self.explicit_hot_opts = explicit_hot_opts;
         self.extra_options = extra_options;
         self.prompt_subst = prompt_subst;
         self.no_exec = no_exec;
         self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
     }
 
-    /// Gives every option its default in `target`, apart from [`SESSION_OPTIONS`] and `noexec`.
+    /// Gives every option its default in `target`, apart from `noexec` and those that describe the
+    /// session, such as `restricted`.
     pub fn switch_dialect_options(&mut self, target: DialectId) {
-        let restricted = self.hot_opt(HotOptions::RESTRICTED);
+        let restricted = self.hot_opts & HotOptions::RESTRICTED;
         self.policy = Arc::new(SemanticsPolicy::for_dialect(target));
         self.syntax = SyntaxOptions::for_dialect(target, self.interactive);
-        self.hot_opts = HotOptions::for_dialect(target, self.interactive);
-        self.hot_opts.set(HotOptions::RESTRICTED, restricted);
+        self.hot_opts = HotOptions::for_dialect(target, self.interactive) | restricted;
+        self.explicit_hot_opts = restricted;
         self.prompt_subst = false;
         self.scopes.allexport = false;
         if !self.extra_options.is_empty() {

@@ -110,8 +110,11 @@ pub struct ShellState {
     pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: EpochSet<SmallBytes>,
+    /// Options that a command set and that have no bit in [`HotOptions`].
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
+    /// Which bits of `hot_opts` a command set, as opposed to the defaults of the dialect.
+    pub(crate) explicit_hot_opts: HotOptions,
     pub xtrace_local: bool,
     /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
     pub xtrace_fd: TraceSink,
@@ -219,6 +222,7 @@ impl ShellState {
             disabled_patterns: EpochSet::new(),
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
+            explicit_hot_opts: HotOptions::empty(),
             xtrace_local: false,
             xtrace_fd: TraceSink::CurrentStderr,
             no_exec: false,
@@ -391,28 +395,21 @@ impl ShellState {
         if !self.extra_options.is_empty() {
             Arc::make_mut(&mut self.extra_options).clear();
         }
-        self.scopes.allexport = false;
+        self.explicit_hot_opts = HotOptions::empty();
         self.prompt_subst = false;
         self.sync_hot_options();
     }
 
-    /// Recomputes `hot_opts` from `(policy, syntax, interactive, extra_options)` after a
-    /// bulk dialect or emulation mode transition.
+    /// Resets the bits of `hot_opts` that no command set to the defaults of the active policy.
     pub fn sync_hot_options(&mut self) {
         let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
         opts.set(
             HotOptions::NO_MATCH,
             self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
         );
-        for (k, &v) in self.extra_options.iter() {
-            if let Ok(s) = std::str::from_utf8(k.as_bytes())
-                && let Some(bit) = HotOptions::from_canonical(s)
-            {
-                opts.set(bit, v);
-            }
-        }
-        self.hot_opts = opts;
-        self.scopes.allexport = opts.contains(HotOptions::ALL_EXPORT);
+        let explicit = self.explicit_hot_opts;
+        self.hot_opts = (opts - explicit) | (self.hot_opts & explicit);
+        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
     }
 
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.

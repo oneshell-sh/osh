@@ -359,17 +359,38 @@ impl ShellState {
         Exec: state.no_exec inv=invert,
     }
 
-    /// Fast O(1) lookup for a canonical extended Zsh option in [`Self::extra_options`].
+    /// The value of the canonical option `name`, or `default` if nothing has set it.
     #[inline]
     #[must_use]
-    pub fn extra_option(&self, canonical: &str, default: bool) -> bool {
-        if self.extra_options.is_empty() {
-            return default;
+    pub fn extra_option(&self, name: &str, default: bool) -> bool {
+        self.explicit_option(name).unwrap_or(default)
+    }
+
+    /// The value that a command gave the canonical option `name`.
+    fn explicit_option(&self, name: &str) -> Option<bool> {
+        if self.explicit_hot_opts.is_empty() && self.extra_options.is_empty() {
+            return None;
         }
-        self.extra_options
-            .get(canonical.as_bytes())
-            .copied()
-            .unwrap_or(default)
+        match HotOptions::from_canonical(name) {
+            Some(bit) => self
+                .explicit_hot_opts
+                .contains(bit)
+                .then(|| self.hot_opt(bit)),
+            None => self.extra_options.get(name.as_bytes()).copied(),
+        }
+    }
+
+    /// Sets the canonical option `name`, which an emulation change then leaves alone.
+    pub(crate) fn set_extra_option(&mut self, name: &str, on: bool) {
+        match HotOptions::from_canonical(name) {
+            Some(bit) => {
+                self.hot_opts.set(bit, on);
+                self.explicit_hot_opts.insert(bit);
+            }
+            None => {
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
+            }
+        }
     }
 
     /// Resolves a Zsh option name via [`resolve_option`].
@@ -420,8 +441,7 @@ impl ShellState {
         }
         match resolved.option {
             ZshOption::NoMatch => {
-                self.hot_opts.set(HotOptions::NO_MATCH, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("nomatch"), eff);
+                self.set_extra_option("nomatch", eff);
                 if self.policy.glob_nomatch != NoMatchPolicy::NullGlob {
                     self.policy_mut().glob_nomatch = if eff {
                         NoMatchPolicy::Error
@@ -470,8 +490,7 @@ impl ShellState {
             ZshOption::Extended("interactive") => self.interactive = eff,
             ZshOption::Extended("allexport") => {
                 self.scopes.allexport = eff;
-                self.hot_opts.set(HotOptions::ALL_EXPORT, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("allexport"), eff);
+                self.set_extra_option("allexport", eff);
             }
             ZshOption::Extended("restricted") => {
                 if !eff && self.hot_opt(HotOptions::RESTRICTED) {
@@ -479,8 +498,7 @@ impl ShellState {
                         name: "can't change option: restricted".to_owned(),
                     });
                 }
-                self.hot_opts.set(HotOptions::RESTRICTED, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("restricted"), eff);
+                self.set_extra_option("restricted", eff);
             }
             ZshOption::Extended("monitor") => {
                 if eff && !self.interactive && !self.has_tty.unwrap_or(false) {
@@ -488,15 +506,9 @@ impl ShellState {
                         name: "can't change option: monitor".to_owned(),
                     });
                 }
-                self.hot_opts.set(HotOptions::MONITOR, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("monitor"), eff);
+                self.set_extra_option("monitor", eff);
             }
-            ZshOption::Extended(key) => {
-                if let Some(bit) = HotOptions::from_canonical(key) {
-                    self.hot_opts.set(bit, eff);
-                }
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(key), eff);
-            }
+            ZshOption::Extended(key) => self.set_extra_option(key, eff),
             _ => unreachable!("handled by try_set_bool_opt"),
         }
         Ok(())
@@ -518,9 +530,8 @@ impl ShellState {
             }
             ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
             ZshOption::Extended("interactive") => self.interactive,
-            ZshOption::Extended(key) => (!self.extra_options.is_empty())
-                .then(|| self.extra_options.get(key.as_bytes()).copied())
-                .flatten()
+            ZshOption::Extended(key) => self
+                .explicit_option(key)
                 .unwrap_or_else(|| extended_option_default(key, self.interactive)),
             _ => unreachable!("handled by try_get_bool_opt"),
         }

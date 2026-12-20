@@ -405,9 +405,8 @@ impl ShellState {
             ShoptBacking::Tracked(_) => {
                 self.set_shopt_raw(spec.name, value);
                 if spec.name == "extdebug" {
-                    let options = Arc::make_mut(&mut self.extra_options);
-                    options.insert(SmallBytes::from("errtrace"), value);
-                    options.insert(SmallBytes::from("functrace"), value);
+                    self.set_extra_option("errtrace", value);
+                    self.set_extra_option("functrace", value);
                 }
             }
         }
