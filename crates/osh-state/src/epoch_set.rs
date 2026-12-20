@@ -152,6 +152,43 @@ pub struct JitProtectorKey {
     pub policy_bits: u16,
 }
 
+pub(crate) fn compute_jit_protector_key(state: &crate::ShellState) -> JitProtectorKey {
+    use osh_core::{ArrayBase, DialectId, NulPolicy, ScopeLookupMode};
+
+    let p = &state.policy;
+    let dialect = match p.dialect {
+        DialectId::Zsh => 0u16,
+        DialectId::Posix => 1,
+        DialectId::Bash => 2,
+        DialectId::Fish => 3,
+    };
+    let nul = match p.nul_in_scalar {
+        NulPolicy::Allow => 0u16,
+        NulPolicy::StripSilent => 1,
+    };
+    let policy_bits = dialect
+        | (u16::from(p.array_base == ArrayBase::OneBased) << 2)
+        | (u16::from(p.word_split_default) << 3)
+        | (u16::from(p.glob_on_expansion) << 4)
+        | (u16::from(p.scope_mode == ScopeLookupMode::Lexical) << 5)
+        | (u16::from(p.glob_nocase) << 6)
+        | (u16::from(p.errexit) << 7)
+        | (u16::from(p.nounset) << 8)
+        | (nul << 9)
+        | (u16::from(state.scopes.allexport) << 11)
+        | (u16::from(state.xtrace_local) << 12)
+        | (u16::from(state.func_exit_trap.is_some()) << 13);
+    JitProtectorKey {
+        scope_epoch: state.scopes.scope_epoch(),
+        func_epoch: state.functions.epoch(),
+        trap_epoch: state.traps.epoch(),
+        disabled_builtins_epoch: state.disabled_builtins.epoch(),
+        disabled_patterns_epoch: state.disabled_patterns.epoch(),
+        hot_opts_bits: state.hot_opts.bits(),
+        policy_bits,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -404,38 +404,7 @@ impl ShellState {
     #[inline]
     #[must_use]
     pub fn jit_protector_key(&self) -> JitProtectorKey {
-        let p = &self.policy;
-        let dialect = match p.dialect {
-            DialectId::Zsh => 0u16,
-            DialectId::Posix => 1,
-            DialectId::Bash => 2,
-            DialectId::Fish => 3,
-        };
-        let nul = match p.nul_in_scalar {
-            NulPolicy::Allow => 0u16,
-            NulPolicy::StripSilent => 1,
-        };
-        let policy_bits = dialect
-            | (u16::from(p.array_base == osh_core::ArrayBase::OneBased) << 2)
-            | (u16::from(p.word_split_default) << 3)
-            | (u16::from(p.glob_on_expansion) << 4)
-            | (u16::from(p.scope_mode == ScopeLookupMode::Lexical) << 5)
-            | (u16::from(p.glob_nocase) << 6)
-            | (u16::from(p.errexit) << 7)
-            | (u16::from(p.nounset) << 8)
-            | (nul << 9)
-            | (u16::from(self.scopes.allexport) << 11)
-            | (u16::from(self.xtrace_local) << 12)
-            | (u16::from(self.func_exit_trap.is_some()) << 13);
-        JitProtectorKey {
-            scope_epoch: self.scopes.scope_epoch(),
-            func_epoch: self.functions.epoch(),
-            trap_epoch: self.traps.epoch(),
-            disabled_builtins_epoch: self.disabled_builtins.epoch(),
-            disabled_patterns_epoch: self.disabled_patterns.epoch(),
-            hot_opts_bits: self.hot_opts.bits(),
-            policy_bits,
-        }
+        crate::epoch_set::compute_jit_protector_key(self)
     }
 
     /// Pushes a function scope frame, snapshotting options and traps for `LOCAL_OPTIONS`
