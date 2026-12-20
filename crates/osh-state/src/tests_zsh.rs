@@ -3,7 +3,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ScopeLookupMode, SmallBytes, SourceId, Span};
 use osh_hir::{AssignScope, HirUnit};
 
-use crate::zsh_options::OPTION_SPECS;
+use crate::option_table::OPTION_SPECS;
 use crate::{
     AutoloadSpec, AutoloadTable, CompDefTable, HistoryStore, KeymapTable, ResolvedOption,
     ShellState, Value, VarFlags, WidgetKind, WidgetTable, ZStyleTable, ZshOption, resolve_option,

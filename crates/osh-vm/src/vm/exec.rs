@@ -20,7 +20,6 @@ use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::external::spawn_external_command;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
-use crate::vm::sticky::parse_emulate_c_sticky;
 
 const SIG_INT: Signal = Signal(2);
 const SIG_QUIT: Signal = Signal(3);
@@ -605,10 +604,6 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         let run_res = {
             let cmd_name = argv[0].as_bytes();
-            let saved_emulate_sticky = (cmd_name == b"emulate")
-                .then(|| parse_emulate_c_sticky(&argv[1..], ctx.state))
-                .flatten()
-                .map(|sticky| ctx.state.active_sticky.replace(Box::new(sticky)));
             let prev_closed_stdout = ctx.state.cmd_closed_stdout;
             ctx.state.cmd_closed_stdout = cmd.redirs.iter().any(|&rid| {
                 unit.redir(rid).is_some_and(|(r, _)| {
@@ -663,9 +658,6 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                             .set_sticky_emulation(sym, Some(Box::new(sticky_clone.clone())));
                     }
                 }
-            }
-            if let Some(prev_sticky) = saved_emulate_sticky {
-                ctx.state.active_sticky = prev_sticky;
             }
             res
         };

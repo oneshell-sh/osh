@@ -313,7 +313,7 @@ fn apply_var_alloc_redir<W: OsWorld, B: BuiltinDispatcher<W>>(
             "can't allocate file descriptor to readonly parameter {var_name}"
         )));
     }
-    if ctx.state.policy.noclobber
+    if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
         && let Some(existing_fd) = param_value
             .as_ref()
             .and_then(|v| parse_fd_bytes(v.as_bytes()))
@@ -493,7 +493,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let path = NulFreeBytes::new(raw_path)
         .map_err(|_| VmError::Runtime("redirection path contains NUL byte".to_owned()))?;
-    if ctx.state.policy.noclobber
+    if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER)
         && mode == OpenMode::Write
         && let Ok(meta) = ctx.world.stat(&path)
         && meta.is_file
@@ -508,7 +508,7 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     let flags = match mode {
         OpenMode::Read => OpenFlags::READ_ONLY,
         OpenMode::Write | OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
-        OpenMode::Append if ctx.state.policy.noclobber => OpenFlags {
+        OpenMode::Append if !ctx.state.hot_opt(osh_state::HotOptions::CLOBBER) => OpenFlags {
             read: false,
             write: true,
             create: false,

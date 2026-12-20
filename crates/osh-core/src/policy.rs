@@ -267,10 +267,7 @@ pub struct SemanticsPolicy {
     pub glob_nocase: bool,
     /// `true` by default in Zsh.
     pub multios: bool,
-    pub errexit: bool,
     pub nounset: bool,
-    pub pipefail: bool,
-    pub noclobber: bool,
     /// `true` by default in Zsh.
     pub lastpipe: bool,
     /// Zsh `LOCAL_OPTIONS`.
@@ -295,13 +292,10 @@ impl SemanticsPolicy {
             scope_mode: ScopeLookupMode::Dynamic,
             glob_nomatch: NoMatchPolicy::Error,
             glob_dot: false,
-            glob_star: true,
+            glob_star: false,
             glob_nocase: false,
             multios: true,
-            errexit: false,
             nounset: false,
-            pipefail: false,
-            noclobber: false,
             lastpipe: true,
             local_options: false,
             local_traps: false,
@@ -326,10 +320,7 @@ impl SemanticsPolicy {
             glob_star: false,
             glob_nocase: false,
             multios: false,
-            errexit: false,
             nounset: false,
-            pipefail: false,
-            noclobber: false,
             lastpipe: false,
             local_options: false,
             local_traps: false,
@@ -354,10 +345,7 @@ impl SemanticsPolicy {
             glob_star: false,
             glob_nocase: false,
             multios: false,
-            errexit: false,
             nounset: false,
-            pipefail: false,
-            noclobber: false,
             lastpipe: false,
             local_options: false,
             local_traps: false,
@@ -384,10 +372,7 @@ impl SemanticsPolicy {
             glob_star: true,
             glob_nocase: false,
             multios: false,
-            errexit: false,
             nounset: false,
-            pipefail: false,
-            noclobber: false,
             lastpipe: false,
             local_options: false,
             local_traps: false,
@@ -431,7 +416,7 @@ mod tests {
         assert_eq!(zsh.concat_mode, ConcatMode::Splice);
         assert_eq!(zsh.scope_mode, ScopeLookupMode::Dynamic);
         assert_eq!(zsh.glob_nomatch, NoMatchPolicy::Error);
-        assert!(zsh.glob_star);
+        assert!(!zsh.glob_star);
         assert!(zsh.multios);
         assert!(zsh.lastpipe);
         assert_eq!(zsh.nul_in_scalar, NulPolicy::Allow);

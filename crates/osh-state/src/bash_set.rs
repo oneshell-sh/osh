@@ -1,7 +1,5 @@
 //! Options of Bash's `set -o`.
 
-use std::sync::Arc;
-
 use osh_core::SmallBytes;
 
 use crate::shell_state::{CommandSource, ShellState};
@@ -75,14 +73,10 @@ impl ShellState {
         };
         match option.backing {
             // In Bash, `set -m` / `set -o monitor` updates `monitor` even without a terminal.
-            Backing::Zsh("monitor") => {
-                self.hot_opts
-                    .set(crate::hot_options::HotOptions::MONITOR, on);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("monitor"), on);
-            }
+            Backing::Zsh("monitor") => self.set_extra_option("monitor", on),
             Backing::Zsh(zsh) => drop(self.set_zsh_option(zsh, on)),
             Backing::Flag(_) => {
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
+                self.set_extra_option(name, on);
                 if name == "posix" {
                     let _ = self.set_bash_shopt("expand_aliases", on || self.interactive);
                 }

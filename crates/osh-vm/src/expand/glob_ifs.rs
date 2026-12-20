@@ -10,7 +10,7 @@ pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
 use osh_hir::{AssignScope, ExtGlobKind, GlobPart, HirUnit, TildePrefix, ZshGlobQualifier};
 use osh_pattern::{
-    GlobFsOpts, PatternOpts, escape_pattern_bytes, expand_pathname_glob_with_eval,
+    GlobFsOpts, PatternOpts, Recursion, escape_pattern_bytes, expand_pathname_glob_with_eval,
     parse_numeric_range, strip_inline_qualifiers_prefix,
 };
 use osh_state::{ShellState, Value};
@@ -243,7 +243,12 @@ pub(super) fn expand_field_glob<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let opts = GlobFsOpts {
         dotglob: ctx.state.policy.glob_dot,
-        globstar: ctx.state.policy.glob_star,
+        recursion: match (ctx.state.policy.dialect, ctx.state.policy.glob_star) {
+            (DialectId::Zsh, true) => Recursion::Prefix,
+            (DialectId::Zsh, false) => Recursion::BeforeSlash,
+            (_, true) => Recursion::Component,
+            (_, false) => Recursion::Off,
+        },
         pattern: PatternOpts::of(&ctx.state.syntax, ctx.state.policy.glob_nocase),
         numeric_glob_sort: ctx.state.hot_opt(osh_state::HotOptions::NUMERIC_GLOB_SORT),
         qualifiers: effective_quals,

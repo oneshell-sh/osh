@@ -363,7 +363,7 @@ fn zsh_option_normalization_and_toggling() {
     assert_eq!(sh.get_zsh_option("unset"), Some(false));
 
     sh.set_zsh_option("noclobber", true).unwrap();
-    assert!(sh.policy.noclobber);
+    assert_eq!(sh.get_zsh_option("noclobber"), Some(true));
 
     sh.set_zsh_option("errexit", true).unwrap();
     sh.set_zsh_option("pipefail", true).unwrap();
@@ -374,8 +374,8 @@ fn zsh_option_normalization_and_toggling() {
     sh.set_zsh_option("rcexpandparam", true).unwrap();
     sh.set_zsh_option("promptsubst", true).unwrap();
 
-    assert!(sh.policy.errexit);
-    assert!(sh.policy.pipefail);
+    assert!(sh.hot_opt(HotOptions::ERR_EXIT));
+    assert!(sh.hot_opt(HotOptions::PIPE_FAIL));
     assert!(sh.policy.glob_dot);
     assert!(!sh.policy.multios);
     assert!(sh.syntax.rc_quotes);
@@ -477,7 +477,7 @@ fn export_env_pairs_and_fork_logical_isolation() {
     let sym_ll = child.intern_str("ll");
     child.aliases_mut().set_normal(sym_ll, "ls -la".into());
 
-    assert!(!sh.policy.errexit);
+    assert!(!sh.hot_opt(HotOptions::ERR_EXIT));
     assert!(sh.aliases.is_empty());
     assert!(sh.interner.lookup(b"CHILD_ONLY").is_none());
 }

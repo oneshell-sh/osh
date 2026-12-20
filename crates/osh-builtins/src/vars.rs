@@ -479,8 +479,9 @@ fn resolve_is_global(cmd_name: &str, opts: &TypesetOpts, state: &ShellState) -> 
         Some(g) => g,
         None => {
             !opts.force_local
-                && ((opts.add_flags.contains(VarFlags::EXPORT)
-                    && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
+                && (cmd_name == "export"
+                    || (opts.add_flags.contains(VarFlags::EXPORT)
+                        && state.hot_opt(osh_state::HotOptions::GLOBAL_EXPORT))
                     || (cmd_name == "readonly"
                         && state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)))
         }

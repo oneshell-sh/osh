@@ -2,6 +2,7 @@
 
 mod qual_mode;
 mod qualifiers;
+mod segments;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -15,6 +16,9 @@ use qualifiers::{
     EffectiveQualifiers, QualParseError, apply_path_modifiers, apply_slice, sort_and_dedup,
     strip_inline_qualifiers,
 };
+use segments::{PathSeg, split_path_segments};
+
+pub use segments::Recursion;
 
 pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 
@@ -23,8 +27,8 @@ pub use qualifiers::{has_inline_qualifiers, strip_inline_qualifiers_prefix};
 pub struct GlobFsOpts {
     /// Include entries starting with `.` without requiring an explicit leading `.` in the pattern.
     pub dotglob: bool,
-    /// Enable `**` (and `***`) recursive directory traversal.
-    pub globstar: bool,
+    /// Where `**` (and `***`, which follows symbolic links) searches directories recursively.
+    pub recursion: Recursion,
     /// The syntax of the segments of the path.
     pub pattern: PatternOpts,
     /// Sort matching filenames numerically on embedded digit runs (`NUMERIC_GLOB_SORT` / `(n)`).
@@ -45,7 +49,7 @@ impl Default for GlobFsOpts {
     fn default() -> Self {
         Self {
             dotglob: false,
-            globstar: false,
+            recursion: Recursion::Off,
             pattern: PatternOpts::default(),
             numeric_glob_sort: false,
             qualifiers: Vec::new(),
@@ -55,19 +59,6 @@ impl Default for GlobFsOpts {
             mark_dirs: false,
         }
     }
-}
-
-enum PathSeg {
-    Dot,
-    DotDot,
-    Literal(Vec<u8>),
-    GlobStar {
-        follow_symlinks: bool,
-    },
-    Pattern {
-        compiled: Pattern,
-        explicit_dot: bool,
-    },
 }
 
 struct WalkCtx {
@@ -142,7 +133,7 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
+    let segments = split_path_segments(include_pat, opts.recursion, pat_opts, opts.multibyte);
     let ctx = WalkCtx {
         trailing_slash,
         mark_dirs: opts.mark_dirs,
@@ -245,7 +236,7 @@ where
 
     let is_abs = include_pat.starts_with(b"/");
     let trailing_slash = include_pat.len() > 1 && include_pat.ends_with(b"/");
-    let segments = split_path_segments(include_pat, opts.globstar, pat_opts, opts.multibyte);
+    let segments = split_path_segments(include_pat, opts.recursion, pat_opts, opts.multibyte);
     let ctx = WalkCtx {
         trailing_slash,
         mark_dirs: opts.mark_dirs,
@@ -407,51 +398,6 @@ fn finish_empty(nullglob: bool) -> Result<Vec<SmallBytes>, SysError> {
             "nomatch",
         ))
     }
-}
-
-fn split_path_segments(
-    core: &[u8],
-    globstar: bool,
-    pat_opts: PatternOpts,
-    multibyte: bool,
-) -> Vec<PathSeg> {
-    let mut segs: Vec<PathSeg> = Vec::new();
-    for raw in core.split(|&b| b == b'/') {
-        if raw.is_empty() {
-            continue;
-        }
-        if raw == b"." {
-            segs.push(PathSeg::Dot);
-            continue;
-        }
-        if raw == b".." {
-            segs.push(PathSeg::DotDot);
-            continue;
-        }
-        if globstar && (raw == b"**" || raw == b"***") {
-            let follow = raw == b"***";
-            if let Some(PathSeg::GlobStar { follow_symlinks }) = segs.last_mut() {
-                *follow_symlinks |= follow;
-            } else {
-                segs.push(PathSeg::GlobStar {
-                    follow_symlinks: follow,
-                });
-            }
-            continue;
-        }
-        let compiled = compile_pattern_bytes(raw, pat_opts).with_multibyte(multibyte);
-        if !pat_opts.nocase
-            && let Pattern::Literal(lit) = compiled
-        {
-            segs.push(PathSeg::Literal(lit.as_bytes().to_vec()));
-        } else {
-            segs.push(PathSeg::Pattern {
-                compiled,
-                explicit_dot: matches!(raw, [b'.', ..] | [b'\\', b'.', ..]),
-            });
-        }
-    }
-    segs
 }
 
 fn limit_reached(ctx: &WalkCtx, out: &[SmallBytes]) -> bool {

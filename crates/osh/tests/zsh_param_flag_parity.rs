@@ -225,8 +225,8 @@ c",
             "7 k 7",
         ),
         (
-            "a=*; s='$a'; cd /; print -r -- ${(e)s} ${~${(e)s}}",
-            "* app bin boot core.430398 core.437697 core.45 core.49 core.7464 dev etc fastboot home lib lib64 lost+found mnt opt proc root run sbin srv sys tmp usr var",
+            "a='/us*'; s='$a'; print -r -- ${(e)s} ${~${(e)s}}",
+            "/us* /usr",
         ),
         (r"s='$(echo \*)'; cd /; print -r -- ${(e)s}", "*"),
         (

@@ -278,11 +278,11 @@ k",
                 "typeset -A h=( [k]=v )",
             ),
             (
-                r"typeset -A h; : ${h[a b]:=v} ${h[1]:=w}; typeset -p h | tr ' ' '\n' | sort",
+                r"typeset -A h; : ${h[a b]:=v} ${h[1]:=w}; typeset -p h | tr ' ' '\n' | LC_ALL=C sort",
                 r")
-[1]=w
-['a
 -A
+['a
+[1]=w
 b']=v
 h=(
 typeset",

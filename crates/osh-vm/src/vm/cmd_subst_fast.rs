@@ -254,7 +254,9 @@ fn parse_fast_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(None);
                 }
                 let mut flags = match mode {
-                    OpenMode::Write if !ctx.state.policy.noclobber => OpenFlags::WRITE_TRUNC,
+                    OpenMode::Write if ctx.state.hot_opt(osh_state::HotOptions::CLOBBER) => {
+                        OpenFlags::WRITE_TRUNC
+                    }
                     OpenMode::WriteClobber => OpenFlags::WRITE_TRUNC,
                     OpenMode::Append | OpenMode::AppendClobber => OpenFlags::WRITE_APPEND,
                     _ => return Ok(None),

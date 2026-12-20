@@ -55,6 +55,8 @@ pub(crate) struct SessionHost {
     pub(crate) hist_tracker: HistFileTracker,
     pub(crate) interactive_hist_enabled: bool,
     pub(crate) eval_depth: u32,
+    /// The lowest address that the stack may reach before another `eval` fails.
+    pub(crate) eval_stack_floor: usize,
     /// A syntax error ended a script that Bash reads from its standard input.
     pub(crate) stdin_rejected: bool,
 }
@@ -661,7 +663,8 @@ impl SessionHost {
     ) -> Result<ExitStatus, VmError> {
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         let source_id = self.alloc_source_id();
-        let syntax_opts = state.syntax;
+        let mut syntax_opts = state.syntax;
+        syntax_opts.interactive_comments = true;
         let init_alias_fp = self.current_alias_content_fp(state);
         let init_dis_fp = disabled_reswords_fp(&state.disabled_reswords);
         let mode = if wrapped {

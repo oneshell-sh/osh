@@ -2,13 +2,15 @@ use std::sync::Arc;
 
 use osh_core::{AliasMode, ArrayBase, ConcatMode, DialectId, NoMatchPolicy, SmallBytes};
 
+use crate::emulation::EmulationMode;
 use crate::hot_options::HotOptions;
+use crate::option_table::{OPTION_SPECS, find_spec};
 use crate::scope::StateError;
 use crate::shell_state::ShellState;
 
 /// Canonical Zsh option identifiers backed by [`osh_core::SemanticsPolicy`],
 /// [`osh_core::SyntaxOptions`], or [`ShellState::extra_options`].
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub enum ZshOption {
     ShWordSplit,
     GlobSubst,
@@ -57,105 +59,6 @@ pub struct ResolvedOption {
     pub option: ZshOption,
     pub negated: bool,
 }
-
-#[derive(Copy, Clone)]
-pub(crate) struct OptionSpec {
-    pub name: &'static str,
-    pub option: ZshOption,
-    pub negated: bool,
-    pub default_on: bool,
-}
-
-macro_rules! opt_specs {
-    ($($entry:tt),* $(,)?) => {
-        &[$(opt_specs!(@one $entry)),*]
-    };
-    (@one ($name:literal, $def:literal)) => {
-        OptionSpec { name: $name, option: ZshOption::Extended($name), negated: false, default_on: $def }
-    };
-    (@one ($name:literal => $opt:ident, $def:literal)) => {
-        OptionSpec { name: $name, option: ZshOption::$opt, negated: false, default_on: $def }
-    };
-    (@one ($name:literal => $opt:expr, $neg:literal, $def:literal)) => {
-        OptionSpec { name: $name, option: $opt, negated: $neg, default_on: $def }
-    };
-}
-
-/// All 197 canonical Zsh 5.9.2 option entries in strictly sorted ASCII order.
-#[rustfmt::skip]
-pub(crate) const OPTION_SPECS: &[OptionSpec] = opt_specs! {
-    ("aliases" => Aliases, true), ("aliasfuncdef" => AliasFuncDef, false), ("allexport", false),
-    ("alwayslastprompt", true), ("alwaystoend", false), ("appendcreate", false),
-    ("appendhistory", true), ("autocd", false), ("autocontinue", false),
-    ("autolist", true), ("automenu", true), ("autonamedirs", false),
-    ("autoparamkeys", true), ("autoparamslash", true), ("autopushd", false),
-    ("autoremoveslash", true), ("autoresume", false), ("badpattern", true),
-    ("banghist", true), ("bareglobqual", true), ("bashautolist", false),
-    ("bashrematch", false), ("beep", true), ("bgnice", true), ("braceccl", false),
-    ("braceexpand" => ZshOption::IgnoreBraces, true, true), ("bsdecho", false),
-    ("caseglob" => CaseGlob, true), ("casematch", true), ("casepaths", false),
-    ("cbases", false), ("cdablevars", false), ("cdsilent", false),
-    ("chasedots", false), ("chaselinks", false), ("checkjobs", true),
-    ("checkrunningjobs", true), ("clobber" => Clobber, true), ("clobberempty", false),
-    ("combiningchars", false), ("completealiases", false), ("completeinword", false),
-    ("continueonerror", false), ("correct", false), ("correctall", false),
-    ("cprecedences", false), ("cshjunkiehistory", false),
-    ("cshjunkieloops" => CshJunkieLoops, false), ("cshjunkiequotes" => CshJunkieQuotes, false),
-    ("cshnullcmd", false), ("cshnullglob", false), ("debugbeforecmd", true),
-    ("dotglob" => ZshOption::GlobDots, false, false), ("dvorak", false), ("emacs", false),
-    ("equals", true), ("errexit" => ErrExit, false), ("errreturn", false),
-    ("evallineno", true), ("exec" => Exec, true), ("extendedglob" => ExtendedGlob, false),
-    ("extendedhistory", false), ("flowcontrol", true), ("forcefloat", false),
-    ("functionargzero", true), ("glob", true), ("globalexport", true), ("globalrcs", true),
-    ("globassign", false), ("globcomplete", false), ("globdots" => GlobDots, false),
-    ("globstarshort" => GlobStar, false), ("globsubst" => GlobSubst, false),
-    ("hashall" => ZshOption::Extended("hashcmds"), false, true), ("hashcmds", true),
-    ("hashdirs", false), ("hashexecutablesonly", false), ("hashlistall", true),
-    ("histallowclobber", false), ("histappend" => ZshOption::Extended("appendhistory"), false, true),
-    ("histbeep", true), ("histexpand" => ZshOption::Extended("banghist"), false, true),
-    ("histexpiredupsfirst", false), ("histfcntllock", false), ("histfindnodups", false),
-    ("histignorealldups", false), ("histignoredups", false), ("histignorespace", false),
-    ("histlexwords", false), ("histnofunctions", false), ("histnostore", false),
-    ("histreduceblanks", false), ("histsavebycopy", true), ("histsavenodups", false),
-    ("histsubstpattern", false), ("histverify", false), ("hup", true),
-    ("ignorebraces" => IgnoreBraces, false), ("ignoreclosebraces" => IgnoreCloseBraces, false),
-    ("ignoreeof", false), ("incappendhistory", false), ("incappendhistorytime", false),
-    ("interactive", false), ("interactivecomments" => InteractiveComments, false),
-    ("ksharrays" => KshArrays, false), ("kshautoload", false), ("kshglob" => KshGlob, false),
-    ("kshoptionprint", false), ("kshtypeset" => KshTypeset, false), ("kshzerosubscript", false),
-    ("listambiguous", true), ("listbeep", true), ("listpacked", false),
-    ("listrowsfirst", false), ("listtypes", true), ("localloops", false),
-    ("localoptions" => LocalOptions, false), ("localpatterns", false),
-    ("localtraps" => LocalTraps, false), ("log" => ZshOption::Extended("histnofunctions"), true, true),
-    ("login", false), ("longlistjobs", false), ("magicequalsubst", false),
-    ("mailwarn" => ZshOption::Extended("mailwarning"), false, false), ("mailwarning", false),
-    ("markdirs", false), ("menucomplete", false), ("monitor", false), ("multibyte", true),
-    ("multifuncdef", true), ("multios" => Multios, true), ("nomatch" => NoMatch, true),
-    ("notify", true), ("nullglob" => NullGlob, false), ("numericglobsort", false),
-    ("octalzeroes", false), ("onecmd" => ZshOption::Extended("singlecommand"), false, false),
-    ("overstrike", false), ("pathdirs", false), ("pathscript", false),
-    ("physical" => ZshOption::Extended("chaselinks"), false, false), ("pipefail" => PipeFail, false),
-    ("posixaliases" => PosixAliases, false), ("posixargzero", false), ("posixbuiltins", false),
-    ("posixcd", false), ("posixidentifiers" => PosixIdentifiers, false), ("posixjobs", false),
-    ("posixstrings" => PosixStrings, false), ("posixtraps", false), ("printeightbit", false),
-    ("printexitvalue", false), ("privileged", false), ("promptbang", false),
-    ("promptcr", true), ("promptpercent", true), ("promptsp", true),
-    ("promptsubst" => PromptSubst, false), ("promptvars" => ZshOption::PromptSubst, false, false),
-    ("pushdignoredups", false), ("pushdminus", false), ("pushdsilent", false),
-    ("pushdtohome", false), ("rcexpandparam" => RcExpandParam, false),
-    ("rcquotes" => RcQuotes, false), ("rcs", true), ("recexact", false),
-    ("rematchpcre", false), ("restricted", false), ("rmstarsilent", false),
-    ("rmstarwait", false), ("sharehistory", false), ("shfileexpansion", false),
-    ("shglob" => ShGlob, false), ("shinstdin", false), ("shnullcmd" => ShNullCmd, false),
-    ("shoptionletters", false), ("shortloops" => ShortLoops, true),
-    ("shortrepeat" => ShortRepeat, false), ("shwordsplit" => ShWordSplit, false),
-    ("singlecommand", false), ("singlelinezle", false), ("sourcetrace", false),
-    ("stdin" => ZshOption::Extended("shinstdin"), false, false), ("sunkeyboardhack", false),
-    ("trackall" => ZshOption::Extended("hashcmds"), false, true), ("transientrprompt", false),
-    ("trapsasync", false), ("typesetsilent", false), ("typesettounset", false),
-    ("unset" => Unset, true), ("verbose", false), ("vi", false),
-    ("warncreateglobal", false), ("warnnestedvar", false), ("xtrace", false), ("zle", false),
-};
 
 /// Resolves a Zsh option name using Zsh's normalization rules: ASCII case-insensitive,
 /// underscores ignored, and a single optional leading `no` prefix flips polarity.
@@ -278,29 +181,24 @@ fn lookup_canonical_option(normalized: &str) -> Option<(ZshOption, bool)> {
     if normalized == "globstar" {
         return Some((ZshOption::GlobStar, false));
     }
-    let idx = OPTION_SPECS
-        .binary_search_by_key(&normalized, |spec| spec.name)
-        .ok()?;
-    Some((OPTION_SPECS[idx].option, OPTION_SPECS[idx].negated))
+    find_spec(normalized).map(|spec| (spec.option, spec.negated))
 }
 
-fn extended_option_default(canonical: &str, interactive: bool) -> bool {
-    match canonical {
+/// The value of the canonical option `name` as long as nothing has set it.
+pub(crate) fn unset_option_value(name: &str, interactive: bool) -> bool {
+    match name {
         "interactive" | "zle" | "monitor" | "hashdirs" => interactive,
-        _ => OPTION_SPECS
-            .binary_search_by_key(&canonical, |spec| spec.name)
-            .is_ok_and(|idx| OPTION_SPECS[idx].default_on),
+        _ => find_spec(name).is_some_and(|spec| spec.on.contains(EmulationMode::Zsh)),
     }
 }
 
 macro_rules! bool_field_opt {
-    ($($var:ident : $kind:ident . $field:ident $(inv=$inv:ident)? $(hot=$hot:ident)?),* $(,)?) => {
+    ($($var:ident : $kind:ident . $field:ident $(inv=$inv:ident)?),* $(,)?) => {
         fn try_set_bool_opt(&mut self, opt: ZshOption, eff: bool) -> bool {
             match opt {
                 $(ZshOption::$var => {
                     let v = bool_field_opt!(@val eff $(, $inv)?);
                     bool_field_opt!(@write self, $kind, $field, v);
-                    $(self.hot_opts.set(HotOptions::$hot, eff);)?
                     true
                 })*
                 _ => false,
@@ -317,9 +215,11 @@ macro_rules! bool_field_opt {
     (@val $e:expr, invert) => { !$e };
     (@write $self:expr, policy, $f:ident, $v:expr) => { $self.policy_mut().$f = $v; };
     (@write $self:expr, syntax, $f:ident, $v:expr) => { $self.syntax.$f = $v; };
+    (@write $self:expr, hot, $f:ident, $v:expr) => { $self.hot_opts.set(HotOptions::$f, $v); };
     (@write $self:expr, state, $f:ident, $v:expr) => { $self.$f = $v; };
     (@read $self:expr, policy, $f:ident) => { $self.policy.$f };
     (@read $self:expr, syntax, $f:ident) => { $self.syntax.$f };
+    (@read $self:expr, hot, $f:ident) => { $self.hot_opt(HotOptions::$f) };
     (@read $self:expr, state, $f:ident) => { $self.$f };
 }
 
@@ -336,39 +236,59 @@ impl ShellState {
         Multios: policy.multios,
         ExtendedGlob: syntax.extended_glob,
         RcQuotes: syntax.rc_quotes,
-        ShortLoops: syntax.short_loops hot=SHORT_LOOPS,
-        InteractiveComments: syntax.interactive_comments,
+        ShortLoops: syntax.short_loops,
         IgnoreBraces: syntax.ignore_braces,
-        ErrExit: policy.errexit hot=ERR_EXIT,
+        ErrExit: hot.ERR_EXIT,
         Unset: policy.nounset inv=invert,
-        PipeFail: policy.pipefail hot=PIPE_FAIL,
-        Clobber: policy.noclobber inv=invert hot=CLOBBER,
+        PipeFail: hot.PIPE_FAIL,
+        Clobber: hot.CLOBBER,
         PromptSubst: state.prompt_subst,
         ShNullCmd: policy.sh_nullcmd,
         ShGlob: syntax.sh_glob,
         PosixAliases: syntax.posix_aliases,
-        PosixIdentifiers: syntax.posix_identifiers hot=POSIX_IDENTIFIERS,
+        PosixIdentifiers: syntax.posix_identifiers,
         PosixStrings: syntax.posix_strings,
         AliasFuncDef: syntax.alias_func_def,
         IgnoreCloseBraces: syntax.ignore_close_braces,
         CshJunkieLoops: syntax.csh_junkie_loops,
-        CshJunkieQuotes: syntax.csh_junkie_quotes hot=CSH_JUNKIE_QUOTES,
+        CshJunkieQuotes: syntax.csh_junkie_quotes,
         ShortRepeat: syntax.short_repeat,
         KshTypeset: syntax.ksh_typeset,
         Exec: state.no_exec inv=invert,
     }
 
-    /// Fast O(1) lookup for a canonical extended Zsh option in [`Self::extra_options`].
+    /// The value of the canonical option `name`, or `default` if nothing has set it.
     #[inline]
     #[must_use]
-    pub fn extra_option(&self, canonical: &str, default: bool) -> bool {
-        if self.extra_options.is_empty() {
-            return default;
+    pub fn extra_option(&self, name: &str, default: bool) -> bool {
+        self.explicit_option(name).unwrap_or(default)
+    }
+
+    /// The value that a command gave the canonical option `name`.
+    fn explicit_option(&self, name: &str) -> Option<bool> {
+        if self.explicit_hot_opts.is_empty() && self.extra_options.is_empty() {
+            return None;
         }
-        self.extra_options
-            .get(canonical.as_bytes())
-            .copied()
-            .unwrap_or(default)
+        match HotOptions::from_canonical(name) {
+            Some(bit) => self
+                .explicit_hot_opts
+                .contains(bit)
+                .then(|| self.hot_opt(bit)),
+            None => self.extra_options.get(name.as_bytes()).copied(),
+        }
+    }
+
+    /// Sets the canonical option `name`, which an emulation change then leaves alone.
+    pub(crate) fn set_extra_option(&mut self, name: &str, on: bool) {
+        match HotOptions::from_canonical(name) {
+            Some(bit) => {
+                self.hot_opts.set(bit, on);
+                self.explicit_hot_opts.insert(bit);
+            }
+            None => {
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);
+            }
+        }
     }
 
     /// Resolves a Zsh option name via [`resolve_option`].
@@ -382,7 +302,7 @@ impl ShellState {
     #[must_use]
     pub fn get_zsh_option(&self, name: &str) -> Option<bool> {
         let resolved = resolve_option(name)?;
-        let base = self.read_resolved_base(resolved.option);
+        let base = self.read_option(resolved.option);
         Some(if resolved.negated { !base } else { base })
     }
 
@@ -392,7 +312,7 @@ impl ShellState {
         OPTION_SPECS
             .iter()
             .map(|spec| {
-                let base = self.read_resolved_base(spec.option);
+                let base = self.read_option(spec.option);
                 (
                     SmallBytes::from(spec.name),
                     if spec.negated { !base } else { base },
@@ -406,21 +326,29 @@ impl ShellState {
     ///
     /// # Errors
     ///
-    /// Returns [`StateError::UnknownOption`] if `name` does not match a known Zsh option.
+    /// Returns [`StateError::UnknownOption`] if `name` does not match a known Zsh option, and
+    /// [`StateError::FixedOption`] if the option cannot take this value now.
     pub fn set_zsh_option(&mut self, name: &str, on: bool) -> Result<(), StateError> {
         let Some(resolved) = resolve_option(name) else {
             return Err(StateError::UnknownOption {
                 name: name.to_owned(),
             });
         };
-        let eff = if resolved.negated { !on } else { on };
-        if self.try_set_bool_opt(resolved.option, eff) {
+        self.set_option(resolved.option, on != resolved.negated)
+    }
+
+    /// Enables or disables `option`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError::FixedOption`] if `option` cannot take this value now.
+    pub fn set_option(&mut self, option: ZshOption, eff: bool) -> Result<(), StateError> {
+        if self.try_set_bool_opt(option, eff) {
             return Ok(());
         }
-        match resolved.option {
+        match option {
             ZshOption::NoMatch => {
-                self.hot_opts.set(HotOptions::NO_MATCH, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("nomatch"), eff);
+                self.set_extra_option("nomatch", eff);
                 if self.policy.glob_nomatch != NoMatchPolicy::NullGlob {
                     self.policy_mut().glob_nomatch = if eff {
                         NoMatchPolicy::Error
@@ -438,6 +366,14 @@ impl ShellState {
                 } else {
                     NoMatchPolicy::KeepLiteral
                 };
+            }
+            ZshOption::InteractiveComments => {
+                // Zsh always reads comments in scripts, whatever the option says.
+                let is_zsh = self.policy.dialect == DialectId::Zsh;
+                if is_zsh {
+                    self.set_extra_option("interactivecomments", eff);
+                }
+                self.syntax.interactive_comments = eff || (is_zsh && !self.interactive);
             }
             ZshOption::KshArrays => {
                 self.policy_mut().array_base = if eff {
@@ -469,39 +405,27 @@ impl ShellState {
             ZshOption::Extended("interactive") => self.interactive = eff,
             ZshOption::Extended("allexport") => {
                 self.scopes.allexport = eff;
-                self.hot_opts.set(HotOptions::ALL_EXPORT, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("allexport"), eff);
+                self.set_extra_option("allexport", eff);
             }
             ZshOption::Extended("restricted") => {
                 if !eff && self.hot_opt(HotOptions::RESTRICTED) {
-                    return Err(StateError::UnknownOption {
-                        name: "can't change option: restricted".to_owned(),
-                    });
+                    return Err(StateError::FixedOption { name: "restricted" });
                 }
-                self.hot_opts.set(HotOptions::RESTRICTED, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("restricted"), eff);
+                self.set_extra_option("restricted", eff);
             }
             ZshOption::Extended("monitor") => {
                 if eff && !self.interactive && !self.has_tty.unwrap_or(false) {
-                    return Err(StateError::UnknownOption {
-                        name: "can't change option: monitor".to_owned(),
-                    });
+                    return Err(StateError::FixedOption { name: "monitor" });
                 }
-                self.hot_opts.set(HotOptions::MONITOR, eff);
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("monitor"), eff);
+                self.set_extra_option("monitor", eff);
             }
-            ZshOption::Extended(key) => {
-                if let Some(bit) = HotOptions::from_canonical(key) {
-                    self.hot_opts.set(bit, eff);
-                }
-                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(key), eff);
-            }
+            ZshOption::Extended(key) => self.set_extra_option(key, eff),
             _ => unreachable!("handled by try_set_bool_opt"),
         }
         Ok(())
     }
 
-    fn read_resolved_base(&self, option: ZshOption) -> bool {
+    pub(crate) fn read_option(&self, option: ZshOption) -> bool {
         if let Some(v) = self.try_get_bool_opt(option) {
             return v;
         }
@@ -511,16 +435,19 @@ impl ShellState {
                 self.policy.glob_nomatch != NoMatchPolicy::KeepLiteral,
             ),
             ZshOption::NullGlob => self.policy.glob_nomatch == NoMatchPolicy::NullGlob,
+            ZshOption::InteractiveComments if self.policy.dialect == DialectId::Zsh => {
+                self.extra_option("interactivecomments", false)
+            }
+            ZshOption::InteractiveComments => self.syntax.interactive_comments,
             ZshOption::KshArrays => self.policy.array_base == ArrayBase::ZeroBased,
             ZshOption::RcExpandParam => {
                 matches!(self.policy.concat_mode, ConcatMode::Cartesian { .. })
             }
             ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
             ZshOption::Extended("interactive") => self.interactive,
-            ZshOption::Extended(key) => (!self.extra_options.is_empty())
-                .then(|| self.extra_options.get(key.as_bytes()).copied())
-                .flatten()
-                .unwrap_or_else(|| extended_option_default(key, self.interactive)),
+            ZshOption::Extended(key) => self
+                .explicit_option(key)
+                .unwrap_or_else(|| unset_option_value(key, self.interactive)),
             _ => unreachable!("handled by try_get_bool_opt"),
         }
     }
@@ -537,11 +464,10 @@ pub(crate) fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
             dirs.push(SmallBytes::from("/usr/share/zsh/vendor-completions"));
         }
     }
-    let func_root = std::path::Path::new("/usr/share/zsh/functions");
-    if func_root.is_dir() {
-        let subdirs = sorted_child_dirs(func_root);
+    if let Some(func_root) = system_function_root(std::path::Path::new("/usr/share/zsh")) {
+        let subdirs = sorted_child_dirs(&func_root);
         if subdirs.is_empty() {
-            dirs.push(SmallBytes::from("/usr/share/zsh/functions"));
+            dirs.push(SmallBytes::from(func_root.to_string_lossy().as_ref()));
         } else {
             for sub in subdirs {
                 dirs.push(SmallBytes::from(sub.to_string_lossy().as_ref()));
@@ -560,6 +486,20 @@ pub(crate) fn discover_system_fpath_dirs() -> Vec<SmallBytes> {
     dirs
 }
 
+/// Distributions install the functions in `functions`. Zsh itself, and macOS, use
+/// `<version>/functions`.
+fn system_function_root(share: &std::path::Path) -> Option<std::path::PathBuf> {
+    let unversioned = share.join("functions");
+    if unversioned.is_dir() {
+        return Some(unversioned);
+    }
+    sorted_child_dirs(share)
+        .into_iter()
+        .rev()
+        .map(|version| version.join("functions"))
+        .find(|dir| dir.is_dir())
+}
+
 fn sorted_child_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -571,4 +511,23 @@ fn sorted_child_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect();
     dirs.sort_unstable();
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::system_function_root;
+
+    #[test]
+    fn functions_are_found_with_and_without_a_version_directory() {
+        let share = std::env::temp_dir().join(format!("osh-fpath-{}", std::process::id()));
+        let versioned = share.join("5.9/functions");
+        std::fs::create_dir_all(share.join("site-functions")).expect("create site-functions");
+        assert_eq!(system_function_root(&share), None);
+        std::fs::create_dir_all(&versioned).expect("create versioned functions");
+        assert_eq!(system_function_root(&share), Some(versioned));
+        let unversioned = share.join("functions");
+        std::fs::create_dir_all(&unversioned).expect("create functions");
+        assert_eq!(system_function_root(&share), Some(unversioned));
+        std::fs::remove_dir_all(&share).expect("remove temp dir");
+    }
 }

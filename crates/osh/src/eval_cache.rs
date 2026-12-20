@@ -262,17 +262,17 @@ mod tests {
         let mut sess2 = ShellSession::new_fast(MockWorld::new(), DialectId::Zsh, false);
         assert_eq!(
             sess2
-                .eval_command_string(b"setopt interactivecomments; eval 'print a # c'")
+                .eval_command_string(b"setopt ignorebraces; eval 'print {a,b}'")
                 .0,
             0
         );
         assert_eq!(
             sess2
-                .eval_command_string(b"unsetopt interactivecomments; eval 'print a # c'")
+                .eval_command_string(b"unsetopt ignorebraces; eval 'print {a,b}'")
                 .0,
             0
         );
-        assert_eq!(sess2.world.stdout_bytes(), b"a\na # c\n");
+        assert_eq!(sess2.world.stdout_bytes(), b"{a,b}\na b\n");
 
         // Changing EVAL_LINENO produces a distinct key.
         let mut st_off = ShellState::new(DialectId::Zsh, false);

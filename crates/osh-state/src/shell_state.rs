@@ -10,13 +10,14 @@ use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::comp_state::CompletionRuntime;
+use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
 use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
-    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, StickyEmulation, TrapTable,
-    TrapTrigger, ZshHookTable,
+    AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
+    ZshHookTable,
 };
 use crate::value::Value;
 use crate::zpty::ZptyEntry;
@@ -28,7 +29,7 @@ pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
 pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1000;
 
-fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
+pub(crate) fn empty_extra_options() -> Arc<FxHashMap<SmallBytes, bool>> {
     static EMPTY: OnceLock<Arc<FxHashMap<SmallBytes, bool>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(FxHashMap::default())))
 }
@@ -110,8 +111,12 @@ pub struct ShellState {
     pub disabled_builtins: EpochSet<SmallBytes>,
     pub disabled_reswords: FxHashSet<SmallBytes>,
     pub disabled_patterns: EpochSet<SmallBytes>,
+    /// Options that a command set and that have no bit in [`HotOptions`].
     pub extra_options: Arc<FxHashMap<SmallBytes, bool>>,
     pub hot_opts: HotOptions,
+    pub emulation: EmulationMode,
+    /// Which bits of `hot_opts` a command set, as opposed to the defaults of the dialect.
+    pub(crate) explicit_hot_opts: HotOptions,
     pub xtrace_local: bool,
     /// Preserved pre-redirection stderr sink used for `XTRACE` inside redirected builtins.
     pub xtrace_fd: TraceSink,
@@ -219,6 +224,8 @@ impl ShellState {
             disabled_patterns: EpochSet::new(),
             extra_options: empty_extra_options(),
             hot_opts: HotOptions::for_dialect(dialect, interactive),
+            explicit_hot_opts: HotOptions::empty(),
+            emulation: EmulationMode::for_dialect(dialect),
             xtrace_local: false,
             xtrace_fd: TraceSink::CurrentStderr,
             no_exec: false,
@@ -386,39 +393,16 @@ impl ShellState {
         self.hot_opts.intersects(mask)
     }
 
-    /// Clears extended option overrides and resets `hot_opts` to active dialect defaults.
-    pub fn reset_extra_options(&mut self) {
-        if !self.extra_options.is_empty() {
-            Arc::make_mut(&mut self.extra_options).clear();
-        }
-        self.scopes.allexport = false;
-        self.prompt_subst = false;
-        self.sync_hot_options();
-    }
-
-    /// Recomputes `hot_opts` from `(policy, syntax, interactive, extra_options)` after a
-    /// bulk dialect or emulation mode transition.
+    /// Resets the bits of `hot_opts` that no command set to the defaults of the active policy.
     pub fn sync_hot_options(&mut self) {
         let mut opts = HotOptions::for_dialect(self.policy.dialect, self.interactive);
-        opts.set(HotOptions::CLOBBER, !self.policy.noclobber);
-        opts.set(HotOptions::ERR_EXIT, self.policy.errexit);
-        opts.set(HotOptions::PIPE_FAIL, self.policy.pipefail);
-        opts.set(HotOptions::SHORT_LOOPS, self.syntax.short_loops);
-        opts.set(HotOptions::CSH_JUNKIE_QUOTES, self.syntax.csh_junkie_quotes);
-        opts.set(HotOptions::POSIX_IDENTIFIERS, self.syntax.posix_identifiers);
         opts.set(
             HotOptions::NO_MATCH,
             self.policy.glob_nomatch != osh_core::NoMatchPolicy::KeepLiteral,
         );
-        for (k, &v) in self.extra_options.iter() {
-            if let Ok(s) = std::str::from_utf8(k.as_bytes())
-                && let Some(bit) = HotOptions::from_canonical(s)
-            {
-                opts.set(bit, v);
-            }
-        }
-        self.hot_opts = opts;
-        self.scopes.allexport = opts.contains(HotOptions::ALL_EXPORT);
+        let explicit = self.explicit_hot_opts;
+        self.hot_opts = (opts - explicit) | (self.hot_opts & explicit);
+        self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
     }
 
     /// Returns a compact protector key summarizing state checked before Whole-Function JIT entry.
@@ -438,8 +422,6 @@ impl ShellState {
     ) {
         let lexical_barrier =
             dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
-        let saved_extra_options =
-            (!self.extra_options.is_empty()).then(|| Arc::clone(&self.extra_options));
         let saved_disabled_patterns = (!self.disabled_patterns.is_empty())
             .then(|| Box::new(self.disabled_patterns.clone_inner()));
         let fn_name = ((name.0 as usize) < self.interner.len())
@@ -470,16 +452,11 @@ impl ShellState {
             name,
             dialect,
             positional,
-            saved_policy: Some(Arc::clone(&self.policy)),
-            saved_syntax: Some(self.syntax),
+            saved_options: self.save_options(),
             saved_traps,
             saved_trap_fns,
             saved_func_exit_trap,
             saved_noerrreturn,
-            saved_prompt_subst: self.prompt_subst,
-            saved_no_exec: self.no_exec,
-            saved_extra_options,
-            saved_hot_opts: self.hot_opts,
             saved_disabled_patterns,
             saved_arg0,
             saved_script_name,
@@ -487,7 +464,7 @@ impl ShellState {
         });
         self.scopes.push_frame(frame);
         if dialect != self.policy.dialect {
-            let _ = self.switch_dialect_runtime(dialect);
+            self.switch_dialect_options(dialect);
         }
     }
 
@@ -496,16 +473,11 @@ impl ShellState {
     pub fn pop_function_frame(&mut self) -> Option<ScopeFrame> {
         let mut popped = self.scopes.pop_frame()?;
         if let ScopeKind::Function {
-            ref mut saved_policy,
-            saved_syntax,
+            ref saved_options,
             ref mut saved_traps,
             ref mut saved_trap_fns,
             ref mut saved_func_exit_trap,
             saved_noerrreturn,
-            saved_prompt_subst,
-            saved_no_exec,
-            ref mut saved_extra_options,
-            saved_hot_opts,
             ref mut saved_disabled_patterns,
             ref mut saved_arg0,
             ref mut saved_script_name,
@@ -518,10 +490,8 @@ impl ShellState {
             }
             self.func_exit_trap = saved_func_exit_trap.take().map(|b| *b);
             self.noerrreturn = saved_noerrreturn;
-            let restore_options = self.policy.local_options
-                || saved_policy
-                    .as_ref()
-                    .is_some_and(|p| p.dialect != self.policy.dialect);
+            let restore_options =
+                self.policy.local_options || saved_options.dialect() != self.policy.dialect;
             let restore_traps = self.policy.local_traps;
             let restore_patterns = (!self.disabled_patterns.is_empty()
                 || saved_disabled_patterns.is_some())
@@ -533,23 +503,7 @@ impl ShellState {
                 }
             }
             if restore_options {
-                if let Some(policy) = saved_policy.take() {
-                    self.policy = policy;
-                }
-                if let Some(syntax) = saved_syntax {
-                    self.syntax = syntax;
-                }
-                self.prompt_subst = saved_prompt_subst;
-                self.no_exec = saved_no_exec;
-                match saved_extra_options.take() {
-                    Some(saved) => self.extra_options = saved,
-                    None if !self.extra_options.is_empty() => {
-                        Arc::make_mut(&mut self.extra_options).clear();
-                    }
-                    None => {}
-                }
-                self.hot_opts = saved_hot_opts;
-                self.scopes.allexport = self.hot_opt(HotOptions::ALL_EXPORT);
+                self.restore_options(saved_options.clone());
             }
             if restore_traps {
                 let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);

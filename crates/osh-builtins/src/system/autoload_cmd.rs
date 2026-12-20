@@ -231,16 +231,13 @@ pub(crate) fn eager_load_autoload<W: OsWorld>(
     def.extend_from_slice(b"}\n");
 
     let saved_alias = state.syntax.alias_mode;
-    let saved_comments = state.syntax.interactive_comments;
     let saved_src = state.current_source_file.clone();
     if spec.unaliased {
         state.syntax.alias_mode = AliasMode::Disabled;
     }
-    state.syntax.interactive_comments = true;
     state.current_source_file = Some(abs_path.clone());
     let eval_res = host.eval_bytes(state, world, DialectId::Zsh, &def);
     state.syntax.alias_mode = saved_alias;
-    state.syntax.interactive_comments = saved_comments;
     state.current_source_file = saved_src;
     let _ = eval_res?;
     let _ = state.functions_mut().set_source(sym, Some(abs_path), 1);

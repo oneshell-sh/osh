@@ -10,17 +10,28 @@
 
 mod common;
 
-use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{
+    fs,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use osh::ShellSession;
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Signal};
-use osh_sys::{FdAction, MockWorld, OsWorld, SigDisp, SignalSet, SpawnSpec, UnixWorld, WaitOpts};
+use osh_core::{DialectId, ExitStatus, Fd};
+#[cfg(target_os = "linux")]
+use osh_core::{NulFreeBytes, Signal};
+#[cfg(target_os = "linux")]
+use osh_sys::{FdAction, SigDisp, SignalSet, SpawnSpec, UnixWorld, WaitOpts};
+use osh_sys::{MockWorld, OsWorld};
 
-use common::{OSH_BIN, assert_batched_parity, assert_single_parity, run_cmd};
+#[cfg(target_os = "linux")]
+use common::run_cmd;
+use common::{OSH_BIN, assert_batched_parity, assert_single_parity};
 
+#[cfg(target_os = "linux")]
 fn make_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

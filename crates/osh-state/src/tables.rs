@@ -2,8 +2,8 @@ use osh_core::{DialectId, Signal, SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
 pub use crate::exec_tables::{
-    EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState, JobTable, ModuleRegistry,
-    ModuleState, OpaqueJitValue, StickyEmulation,
+    FuncTable, FunctionEntry, JobEntry, JobState, JobTable, ModuleRegistry, ModuleState,
+    OpaqueJitValue,
 };
 
 /// Kind tag used to domain-separate alias table hashes.

@@ -47,12 +47,15 @@ pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
 mod diag;
+mod emulation;
 pub mod epoch_set;
 mod exec_tables;
 pub mod hot_options;
 mod jobs;
 pub mod module_features;
 pub mod number_format;
+mod option_snapshot;
+mod option_table;
 pub mod private_fd;
 pub mod scope;
 mod scope_frame;
@@ -79,9 +82,11 @@ pub use bash_complete::{
     BASH_COMPOPT_NAMES, BashCompletionSpec, BashCompletions, is_valid_compopt,
 };
 pub use diag::Message;
+pub use emulation::{EmulationMode, StickyEmulation};
 pub use epoch_set::{EpochSet, JitProtectorKey};
 pub use hot_options::HotOptions;
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
+pub use option_snapshot::OptionSnapshot;
 pub use osh_core::strip_nul_bytes;
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
 pub use scope::{
@@ -94,9 +99,9 @@ pub use shell_state::{
     resolve_option,
 };
 pub use tables::{
-    AliasChangeKind, AliasTable, EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState,
-    JobTable, ModuleRegistry, ModuleState, OpaqueJitValue, StickyEmulation, TrapAction, TrapTable,
-    TrapTrigger, ZshHookKind, ZshHookTable,
+    AliasChangeKind, AliasTable, FuncTable, FunctionEntry, JobEntry, JobState, JobTable,
+    ModuleRegistry, ModuleState, OpaqueJitValue, TrapAction, TrapTable, TrapTrigger, ZshHookKind,
+    ZshHookTable,
 };
 pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};

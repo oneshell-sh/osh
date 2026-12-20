@@ -163,10 +163,7 @@ pub struct SemanticsPolicy {
     pub glob_star: bool,
     pub glob_nocase: bool,
     pub multios: bool,             // true by default in Zsh
-    pub errexit: bool,
     pub nounset: bool,
-    pub pipefail: bool,
-    pub noclobber: bool,
     pub lastpipe: bool,            // true by default in Zsh
     pub local_options: bool,       // Zsh `LOCAL_OPTIONS`
     pub local_traps: bool,         // Zsh `LOCAL_TRAPS`
@@ -487,7 +484,7 @@ pub trait CompiledJitEntry: Send + Sync {
     fn code_bytes(&self) -> usize;
 }
 
-/// Tiering seam defined in `osh-vm` and implemented in `osh-jit-forge`.
+/// Tiering seam defined and implemented in `osh-jit-forge`.
 /// Isolates the entire shell from `0xtlt/forge` internal API changes.
 pub trait JitBackend: Send + Sync {
     fn compile_function(
@@ -529,7 +526,6 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Pid, SemanticsPolicy, Signal, SmallBytes, Span, Symbol, SyntaxOptions};
 use osh_hir::HirUnit;
-use osh_mir::MirFunction;
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -563,7 +559,6 @@ pub struct FunctionEntry {
     pub name: Symbol,
     pub dialect: DialectId,
     pub hir: Arc<HirUnit>,
-    pub mir: Option<Arc<MirFunction>>, // Lazily lowered on first call
     pub call_count: u32,               // Triggers Tier-2 Forge JIT at threshold (16)
     pub defined_at: Span,
     pub source_text: Option<Arc<str>>,

@@ -111,7 +111,9 @@ impl<W: OsWorld> ShellSession<W> {
             if self.should_exit() || (self.host.stdin_rejected && !self.state.interactive) {
                 break;
             }
-            if !self.state.interactive && status != ExitStatus::SUCCESS && self.state.policy.errexit
+            if !self.state.interactive
+                && status != ExitStatus::SUCCESS
+                && self.state.hot_opt(osh_state::HotOptions::ERR_EXIT)
             {
                 // `errexit` is handled inside the VM; stop only on explicit exit.
             }
