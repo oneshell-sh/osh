@@ -187,3 +187,50 @@ print -r -- "$r:$acc:${(t)r}"
 "#;
     assert_osr_matches_no_jit_and_zsh("inlined_case_local_isolation", local_isolation_script, true);
 }
+
+#[test]
+fn loop_invariant_bytes_len_and_trim_parity() {
+    let script = r#"
+s=foobarbazqux
+i=0
+sum=0
+t=""
+while (( i < 200 )); do
+  t=${s#foo}
+  (( sum += ${#s} + ${#t} ))
+  (( i += 1 ))
+done
+print -r -- "$sum:$t"
+"#;
+    assert_osr_matches_no_jit_and_zsh("loop_invariant_len_trim", script, true);
+
+    let multibyte_script = r#"
+s=fooébar
+i=0
+sum=0
+t=""
+while (( i < 120 )); do
+  t=${s#foo}
+  (( sum += ${#s} + ${#t} ))
+  (( i += 1 ))
+done
+print -r -- "$sum:$t"
+"#;
+    assert_osr_matches_no_jit_and_zsh("loop_invariant_len_trim_multibyte", multibyte_script, false);
+
+    let mut_script = r#"
+s=foobarbaz
+i=0
+sum=0
+while (( i < 120 )); do
+  t=${s#foo}
+  (( sum += ${#s} + ${#t} ))
+  if (( i == 60 )); then
+    s=fooz
+  fi
+  (( i += 1 ))
+done
+print -r -- "$sum:$s:$t"
+"#;
+    assert_osr_matches_no_jit_and_zsh("loop_mutated_bytes_len_trim", mut_script, true);
+}

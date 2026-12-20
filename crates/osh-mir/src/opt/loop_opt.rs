@@ -181,7 +181,10 @@ const fn blocks_epoch_hoist(inst: &MirInst) -> bool {
     )
 }
 
-fn build_reachable_preds(func: &MirFunction, rpo: &[MirBlockId]) -> Vec<Vec<MirBlockId>> {
+pub(super) fn build_reachable_preds(
+    func: &MirFunction,
+    rpo: &[MirBlockId],
+) -> Vec<Vec<MirBlockId>> {
     let n = func.blocks.len();
     let mut preds = vec![Vec::new(); n];
     for &bb in rpo {
@@ -304,7 +307,7 @@ fn hoist_loop_epoch_guards(
     hoisted
 }
 
-fn collect_natural_loop(
+pub(super) fn collect_natural_loop(
     block_count: usize,
     header: MirBlockId,
     backedges: &[MirBlockId],

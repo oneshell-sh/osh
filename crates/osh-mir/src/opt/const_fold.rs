@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use osh_core::SmallBytes;
 use smallvec::SmallVec;
 
 use crate::ir::{MirFunction, MirInst, MirTerm};
@@ -36,6 +37,7 @@ struct FoldState {
     def_bb: Vec<Option<MirBlockId>>,
     const_int: Vec<Option<i64>>,
     const_bool: Vec<Option<bool>>,
+    const_bytes: Vec<Option<u32>>,
     alias: Vec<Option<MirVal>>,
     int_defs: HashMap<i64, SmallVec<[(MirBlockId, MirVal); 2]>>,
     status_defs: [SmallVec<[(MirBlockId, MirVal); 2]>; 2],
@@ -50,6 +52,7 @@ impl FoldState {
             def_bb: collect_def_blocks(func),
             const_int: vec![None; val_count],
             const_bool: vec![None; val_count],
+            const_bytes: vec![None; val_count],
             alias: vec![None; val_count],
             int_defs: HashMap::new(),
             status_defs: [SmallVec::new(), SmallVec::new()],
@@ -103,7 +106,13 @@ impl FoldState {
         })
     }
 
-    fn fold_inst(&mut self, inst: &mut MirInst, bb: MirBlockId, stats: &mut OptStats) {
+    fn fold_inst(
+        &mut self,
+        inst: &mut MirInst,
+        bb: MirBlockId,
+        literals: &[SmallBytes],
+        stats: &mut OptStats,
+    ) {
         stats.copies_propagated += rewrite_inst_uses(inst, &self.alias);
 
         match *inst {
@@ -115,6 +124,9 @@ impl FoldState {
                 } else {
                     self.int_defs.entry(val).or_default().push((bb, dst));
                 }
+            }
+            MirInst::ConstBytes { dst, lit } => {
+                self.const_bytes[dst.index()] = Some(lit);
             }
             MirInst::IAdd { dst, lhs, rhs } => {
                 let a = self.const_int[lhs.index()];
@@ -193,6 +205,12 @@ impl FoldState {
             MirInst::BytesEq { dst, lhs, rhs } => {
                 if lhs == rhs {
                     self.const_bool[dst.index()] = Some(true);
+                } else if let (Some(la), Some(lb)) =
+                    (self.const_bytes[lhs.index()], self.const_bytes[rhs.index()])
+                    && let (Some(ab), Some(bb_bytes)) =
+                        (literals.get(la as usize), literals.get(lb as usize))
+                {
+                    self.const_bool[dst.index()] = Some(ab.as_bytes() == bb_bytes.as_bytes());
                 }
             }
             MirInst::IntToStatus { dst, src } => {
@@ -224,38 +242,65 @@ fn fold_and_propagate_round(func: &mut MirFunction) -> OptStats {
         let block = &mut func.blocks[bb.index()];
 
         for (inst, _span) in &mut block.insts {
-            state.fold_inst(inst, bb, &mut stats);
+            state.fold_inst(inst, bb, &func.literals, &mut stats);
         }
 
         stats.copies_propagated += rewrite_term_uses(&mut block.term, &state.alias);
 
-        if let MirTerm::Branch {
-            cond,
-            then_bb,
-            ref then_args,
-            else_bb,
-            ref else_args,
-        } = block.term
-        {
-            let replacement = match state.const_bool[cond.index()] {
-                Some(true) => Some(MirTerm::Jump {
-                    target: then_bb,
-                    args: then_args.clone(),
-                }),
-                Some(false) => Some(MirTerm::Jump {
-                    target: else_bb,
-                    args: else_args.clone(),
-                }),
-                None if then_bb == else_bb && then_args == else_args => Some(MirTerm::Jump {
-                    target: then_bb,
-                    args: then_args.clone(),
-                }),
-                None => None,
-            };
-            if let Some(jump) = replacement {
-                block.term = jump;
-                stats.branches_folded += 1;
+        match block.term {
+            MirTerm::Branch {
+                cond,
+                then_bb,
+                ref then_args,
+                else_bb,
+                ref else_args,
+            } => {
+                let replacement = match state.const_bool[cond.index()] {
+                    Some(true) => Some(MirTerm::Jump {
+                        target: then_bb,
+                        args: then_args.clone(),
+                    }),
+                    Some(false) => Some(MirTerm::Jump {
+                        target: else_bb,
+                        args: else_args.clone(),
+                    }),
+                    None if then_bb == else_bb && then_args == else_args => Some(MirTerm::Jump {
+                        target: then_bb,
+                        args: then_args.clone(),
+                    }),
+                    None => None,
+                };
+                if let Some(jump) = replacement {
+                    block.term = jump;
+                    stats.branches_folded += 1;
+                }
             }
+            MirTerm::SwitchBytes {
+                scrutinee,
+                table,
+                default_bb,
+            } => {
+                if state.can_alias_in(scrutinee, bb)
+                    && let Some(lit_idx) = state.const_bytes.get(scrutinee.index()).and_then(|v| *v)
+                    && let Some(scrut_lit) = func.literals.get(lit_idx as usize)
+                    && let Some(tbl) = func.switch_tables.get(table as usize)
+                {
+                    let scrut_bytes = scrut_lit.as_bytes();
+                    let target = tbl
+                        .arms
+                        .iter()
+                        .find_map(|(arm_lit, arm_bb)| {
+                            (arm_lit.as_bytes() == scrut_bytes).then_some(*arm_bb)
+                        })
+                        .unwrap_or(default_bb);
+                    block.term = MirTerm::Jump {
+                        target,
+                        args: SmallVec::new(),
+                    };
+                    stats.switches_folded += 1;
+                }
+            }
+            MirTerm::Jump { .. } | MirTerm::Return { .. } => {}
         }
     }
 
