@@ -174,7 +174,7 @@ extern "C" fn clone_child_entry(raw: *mut libc::c_void) -> libc::c_int {
         } else {
             std::slice::from_raw_parts(args.actions_ptr, args.actions_len)
         };
-        if !apply_exec_prep(args.reset_mask, args.cwd, actions, false) {
+        if !apply_exec_prep(args.reset_mask, args.cwd, actions) {
             record_errno_and_exit(args);
         }
 

@@ -173,8 +173,8 @@ mod tests {
 
         // 1. Fast path (`posix_spawn`): `/bin/true`
         let true_spec = SpawnSpec {
-            program: nfb("/bin/true"),
-            argv: vec![nfb("/bin/true")],
+            program: nfb("/usr/bin/true"),
+            argv: vec![nfb("/usr/bin/true")],
             envp: Vec::new(),
             cwd: None,
             fd_actions: Vec::new(),
