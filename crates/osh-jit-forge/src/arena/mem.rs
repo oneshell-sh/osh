@@ -58,6 +58,25 @@ pub(super) fn set_jit_writable(writable: bool) {
     unsafe { pthread_jit_write_protect_np(i32::from(!writable)) };
 }
 
+/// RAII guard restoring per-thread `MAP_JIT` RX protection on early return or error.
+#[cfg(target_os = "macos")]
+pub(super) struct JitWriteGuard;
+
+#[cfg(target_os = "macos")]
+impl JitWriteGuard {
+    pub(super) fn enter() -> Self {
+        set_jit_writable(true);
+        Self
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for JitWriteGuard {
+    fn drop(&mut self) {
+        set_jit_writable(false);
+    }
+}
+
 pub(super) fn veneer_size() -> usize {
     if cfg!(target_arch = "aarch64") {
         16

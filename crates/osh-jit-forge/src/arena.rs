@@ -1,10 +1,10 @@
 mod mem;
 mod trace;
 
+#[cfg(target_os = "macos")]
+use mem::JitWriteGuard;
 #[cfg(test)]
 use mem::fill_trap_bytes;
-#[cfg(target_os = "macos")]
-use mem::set_jit_writable;
 #[cfg(not(target_os = "macos"))]
 use mem::set_region_prot;
 use mem::{alloc_chunk_mmap, fill_trap_padding, veneer_size, write_veneer};
@@ -168,15 +168,15 @@ impl CodeChunk {
             },
         );
 
-        #[cfg(target_os = "macos")]
-        set_jit_writable(true);
+        let (shared_got, shared_stub) = {
+            #[cfg(target_os = "macos")]
+            let _jit_write_guard = JitWriteGuard::enter();
 
-        let (shared_got, shared_stub, p0_end) = populate_page0(base, page_size, helpers)?;
-        // SAFETY: `base` is writable for `chunk_size` bytes and `p0_end <= chunk_size`.
-        unsafe { fill_trap_padding(base, align_up(p0_end, 4)?, chunk_size) };
-
-        #[cfg(target_os = "macos")]
-        set_jit_writable(false);
+            let (shared_got, shared_stub, p0_end) = populate_page0(base, page_size, helpers)?;
+            // SAFETY: `base` is writable for `chunk_size` bytes and `p0_end <= chunk_size`.
+            unsafe { fill_trap_padding(base, align_up(p0_end, 4)?, chunk_size) };
+            (shared_got, shared_stub)
+        };
         #[cfg(not(target_os = "macos"))]
         if set_region_prot(base, chunk_size, libc::PROT_READ | libc::PROT_EXEC) != 0 {
             return Err(JitCompileError::MprotectFailed {
@@ -230,53 +230,52 @@ impl CodeChunk {
         // SAFETY: `patch_start..patch_end` is page-aligned within `self.base..+self.len`.
         let patch_ptr = unsafe { self.base.add(patch_start) };
 
-        #[cfg(target_os = "macos")]
-        set_jit_writable(true);
-        #[cfg(not(target_os = "macos"))]
-        if set_region_prot(patch_ptr, patch_len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-            return Err(JitCompileError::MprotectFailed {
-                errno: last_os_errno(),
-            });
-        }
-        emit(
-            &self.observer,
-            ArenaTraceEvent::BeginPatchTail {
-                chunk_id: self.chunk_id,
-            },
-        );
-
-        let write_result = (|| {
-            // SAFETY: `entry_off..aligned_code_end` lies inside the writable patch window and
-            // is disjoint from `compiled.code`.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    compiled.code.as_ptr(),
-                    self.base.add(entry_off),
-                    code_len,
-                );
-                fill_trap_padding(self.base, entry_off + code_len, aligned_code_end);
+        let write_result = {
+            #[cfg(target_os = "macos")]
+            let _jit_write_guard = JitWriteGuard::enter();
+            #[cfg(not(target_os = "macos"))]
+            if set_region_prot(patch_ptr, patch_len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                return Err(JitCompileError::MprotectFailed {
+                    errno: last_os_errno(),
+                });
             }
-            let mut patcher = SlabPatcher::new(
-                self.base,
-                entry_off,
-                code_len,
-                alloc_end,
-                aligned_code_end,
-                Some((&self.shared_got, &self.shared_stub)),
+            emit(
+                &self.observer,
+                ArenaTraceEvent::BeginPatchTail {
+                    chunk_id: self.chunk_id,
+                },
             );
-            for rel in &compiled.relocs {
-                patcher.apply_reloc(rel, decls, helpers)?;
-            }
-            align_up(patcher.cursor(), 16)
-        })();
 
-        #[cfg(target_os = "macos")]
-        let rx_rc = {
-            set_jit_writable(false);
-            0
+            (|| {
+                // SAFETY: `entry_off..aligned_code_end` lies inside the writable patch window and
+                // is disjoint from `compiled.code`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        compiled.code.as_ptr(),
+                        self.base.add(entry_off),
+                        code_len,
+                    );
+                    fill_trap_padding(self.base, entry_off + code_len, aligned_code_end);
+                }
+                let mut patcher = SlabPatcher::new(
+                    self.base,
+                    entry_off,
+                    code_len,
+                    alloc_end,
+                    aligned_code_end,
+                    Some((&self.shared_got, &self.shared_stub)),
+                );
+                for rel in &compiled.relocs {
+                    patcher.apply_reloc(rel, decls, helpers)?;
+                }
+                align_up(patcher.cursor(), 16)
+            })()
         };
+
         #[cfg(not(target_os = "macos"))]
         let rx_rc = set_region_prot(patch_ptr, patch_len, libc::PROT_READ | libc::PROT_EXEC);
+        #[cfg(target_os = "macos")]
+        let rx_rc = 0;
         if rx_rc != 0 {
             return Err(JitCompileError::MprotectFailed {
                 errno: last_os_errno(),
