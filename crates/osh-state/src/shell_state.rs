@@ -134,6 +134,7 @@ pub struct ShellState {
     pub seconds_start: Instant,
     pub private_fds: PrivateFdTable,
     pub comp: Option<Box<CompletionRuntime>>,
+    pub bash_completions: Option<Box<crate::BashCompletions>>,
 }
 
 impl Default for ShellState {
@@ -237,6 +238,7 @@ impl ShellState {
             seconds_start: Instant::now(),
             private_fds: PrivateFdTable::new(),
             comp: None,
+            bash_completions: None,
         }
     }
 
@@ -313,6 +315,12 @@ impl ShellState {
     pub fn comp_mut(&mut self) -> &mut CompletionRuntime {
         self.comp
             .get_or_insert_with(|| Box::new(CompletionRuntime::default()))
+    }
+
+    /// Lazily initializes and returns the Bash programmable completion specification table.
+    pub fn bash_completions_mut(&mut self) -> &mut crate::BashCompletions {
+        self.bash_completions
+            .get_or_insert_with(|| Box::new(crate::BashCompletions::default()))
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)

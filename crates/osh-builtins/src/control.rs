@@ -174,6 +174,12 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let is_zsh = state.policy.dialect == DialectId::Zsh;
+    let args = match args.first().map(SmallBytes::as_bytes) {
+        Some(b"--") => &args[1..],
+        Some(b"-") if is_zsh => &args[1..],
+        _ => args,
+    };
     if args.is_empty() {
         return Ok(ExitStatus::SUCCESS);
     }
@@ -191,7 +197,6 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     let dialect = state.policy.dialect;
     let prev_script_name = state.script_name.replace(SmallBytes::from("(eval)"));
     let prev_lineno = state.current_lineno;
-    let is_zsh = state.policy.dialect == DialectId::Zsh;
     let eval_lineno = is_zsh && state.hot_opt(osh_state::HotOptions::EVAL_LINENO);
     let line_base = if is_zsh {
         0

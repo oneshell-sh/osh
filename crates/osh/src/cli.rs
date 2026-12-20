@@ -38,6 +38,7 @@ pub struct CliConfig {
     pub positional: Vec<SmallBytes>,
     pub short_opts: Vec<(u8, bool)>,
     pub named_opts: Vec<(String, bool)>,
+    pub bash_shopts: Vec<(String, bool)>,
 }
 
 impl CliConfig {
@@ -119,6 +120,7 @@ where
     let mut cmd_flag = false;
     let mut short_opts: Vec<(u8, bool)> = Vec::new();
     let mut named_opts: Vec<(String, bool)> = Vec::new();
+    let mut bash_shopts: Vec<(String, bool)> = Vec::new();
 
     let mut idx = 1usize;
     while idx < raw_args.len() {
@@ -143,6 +145,7 @@ where
                 positional: Vec::new(),
                 short_opts,
                 named_opts,
+                bash_shopts,
             });
         }
         if bytes == b"--help" {
@@ -161,6 +164,7 @@ where
                 positional: Vec::new(),
                 short_opts,
                 named_opts,
+                bash_shopts,
             });
         }
         if bytes == b"--emulate" {
@@ -263,6 +267,21 @@ where
                         named_opts.push((opt, enable));
                         break;
                     }
+                    b'O' if dialect == DialectId::Bash => {
+                        let opt = if ci + 1 < bytes.len() {
+                            String::from_utf8_lossy(&bytes[ci + 1..]).into_owned()
+                        } else if let Some(next) = raw_args.get(idx + 1) {
+                            consumed_next = true;
+                            String::from_utf8_lossy(next.as_bytes()).into_owned()
+                        } else {
+                            return Err(CliError {
+                                message: "option requires an argument: -O".to_owned(),
+                                exit_code: err_code,
+                            });
+                        };
+                        bash_shopts.push((opt, enable));
+                        break;
+                    }
                     other
                         if osh_state::zsh_options::resolve_short_option(other, sh_letters)
                             .is_some() =>
@@ -320,6 +339,7 @@ where
             positional,
             short_opts,
             named_opts,
+            bash_shopts,
         });
     }
 
@@ -339,6 +359,7 @@ where
             positional: tail.to_vec(),
             short_opts,
             named_opts,
+            bash_shopts,
         });
     }
 
@@ -357,6 +378,7 @@ where
         positional: raw_args[idx..].to_vec(),
         short_opts,
         named_opts,
+        bash_shopts,
     })
 }
 

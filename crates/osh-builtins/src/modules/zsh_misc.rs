@@ -222,11 +222,13 @@ fn toggle_disabled<W: OsWorld>(
     let mut reswords = false;
     let mut patterns = false;
     let mut show_all = false;
+    let mut special_only = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
             b'n' if is_bash_enable => disable = true,
             b'a' if is_bash_enable => show_all = true,
+            b's' if is_bash_enable => special_only = true,
             b'r' if !is_bash_enable => reswords = true,
             b'p' if !is_bash_enable => patterns = true,
             b'p' if is_bash_enable => {}
@@ -240,6 +242,9 @@ fn toggle_disabled<W: OsWorld>(
         for name in
             crate::registry::BuiltinRegistry::builtin_names_for_dialect(osh_core::DialectId::Bash)
         {
+            if special_only && !crate::registry::BuiltinRegistry::is_special(name) {
+                continue;
+            }
             let is_dis = state.disabled_builtins.contains(name);
             if show_all || is_dis == disable {
                 out.extend_from_slice(if is_dis { b"enable -n " } else { b"enable " });

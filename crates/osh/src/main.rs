@@ -170,6 +170,12 @@ fn main() {
                 process::exit(ExitStatus::FAILURE.code());
             }
         }
+        for (opt_name, enable) in config.bash_shopts {
+            if let Err(err) = session.state.set_bash_shopt(&opt_name, enable) {
+                let _ = writeln!(std::io::stderr(), "{}: {err}", session.prog_basename());
+                process::exit(ExitStatus::MISUSE.code());
+            }
+        }
 
         for stage in [
             RcStage::Zshenv,

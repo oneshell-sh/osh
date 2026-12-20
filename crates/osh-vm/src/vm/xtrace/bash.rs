@@ -49,18 +49,19 @@ fn expand_prompt<W: OsWorld>(
     expanded.unwrap_or(text)
 }
 
-/// How many substitutions, `eval`s, sourced files and traps surround the current command.
+/// How many substitutions, `eval`s, sourced files and nested traps surround the current command.
 ///
-/// A trap may run when no other command does, so it can be the first level.
+/// A top-level trap runs at index 0 with no surrounding command, so it does not add a nesting level.
 fn nesting(state: &ShellState) -> usize {
     state
         .eval_context
         .iter()
-        .filter(|level| {
+        .enumerate()
+        .filter(|(idx, level)| {
             matches!(
                 level.as_bytes(),
-                b"cmdsubst" | b"insubst" | b"outsubst" | b"eval" | b"file" | b"trap"
-            )
+                b"cmdsubst" | b"insubst" | b"outsubst" | b"eval" | b"file"
+            ) || (*idx > 0 && level.as_bytes() == b"trap")
         })
         .count()
 }

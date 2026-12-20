@@ -41,6 +41,7 @@
 //! );
 //! ```
 
+pub mod bash_complete;
 pub mod bash_options;
 pub mod bash_params;
 mod bash_set;
@@ -74,6 +75,9 @@ mod tests;
 #[cfg(test)]
 mod tests_zsh;
 
+pub use bash_complete::{
+    BASH_COMPOPT_NAMES, BashCompletionSpec, BashCompletions, is_valid_compopt,
+};
 pub use diag::Message;
 pub use epoch_set::{EpochSet, JitProtectorKey};
 pub use hot_options::HotOptions;

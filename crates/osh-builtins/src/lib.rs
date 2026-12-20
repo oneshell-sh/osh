@@ -37,6 +37,7 @@
 //! ```
 
 pub mod bash;
+mod bash_complete;
 mod bash_ext;
 mod bash_lookup;
 mod bash_trap;

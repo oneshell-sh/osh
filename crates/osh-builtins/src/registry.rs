@@ -150,6 +150,16 @@ define_builtins![
         DialectMask::ZSH_ONLY
     ),
     (
+        b"complete",
+        crate::bash_complete::builtin_complete,
+        DialectMask::BASH_ONLY
+    ),
+    (
+        b"compopt",
+        crate::bash_complete::builtin_compopt,
+        DialectMask::BASH_ONLY
+    ),
+    (
         b"compquote",
         zle_comp::builtin_compquote,
         DialectMask::ZSH_ONLY
