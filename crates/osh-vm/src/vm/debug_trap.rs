@@ -8,14 +8,14 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::bash_text::CommandPart;
 use osh_hir::{AssignScope, HirUnit, Stmt, StmtId, format_zsh_stmt};
-use osh_state::{OptId, ShellState, TrapAction, TrapTrigger, Value};
+use osh_state::{OptId, ShellState, TrapAction, TrapTrigger, Value, signal_arg};
 use osh_sys::OsWorld;
 
 use crate::bytecode::{BytecodeChunk, Op, UnwindKind};
 use crate::error::{ControlFlow, VmError};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::step::special::loop_of_iterator;
-use crate::vm::traps::{SIG_DEBUG, run_trap_text, signal_arg};
+use crate::vm::traps::{SIG_DEBUG, run_trap_text};
 use crate::vm::{CallFrame, ExecCtx, IterState, ShellVm};
 
 /// Returns what Bash calls the command at `pc` of `frame`, if a command starts there.

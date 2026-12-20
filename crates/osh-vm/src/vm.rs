@@ -4,7 +4,6 @@ pub(crate) mod assign;
 mod autoload;
 mod cmd_subst_fast;
 pub(crate) mod diag;
-pub(crate) mod launch_error;
 mod line_cache;
 mod purity;
 pub(crate) use purity::word_is_pure_no_side_effect;
@@ -25,11 +24,8 @@ pub(crate) mod tempfile;
 mod time_report;
 pub mod trace;
 mod traps;
-pub use pipeline::{
-    check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
-};
 pub use step::report_no_exec_bad_subst;
-pub use traps::{SIG_EXIT, reap_completed_bg_jobs, run_return_trap, run_trap_text, signal_arg};
+pub use traps::{SIG_EXIT, run_return_trap, run_trap_text};
 mod unwind;
 pub(crate) mod xtrace;
 

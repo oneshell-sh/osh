@@ -112,7 +112,7 @@ pub(crate) fn builtin_jobs<W: OsWorld>(
                 format!("[{}]{marker}  {:<27}{cmd}{suffix}\n", id.0, state_str)
             }
         } else {
-            let state_str = osh_vm::format_job_state_label(entry);
+            let state_str = osh_state::format_job_state_label(entry);
             let show_pid = long_fmt || pids_only;
             if show_pid {
                 format!("[{}]  {marker} {} {state_str}  {cmd}\n", id.0, entry.pgid.0)
@@ -410,7 +410,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             state.session.jobs.update_state(id, JobState::Done(last));
         }
         finish_wait_chld(completed, chld_fired, state, world, host)?;
-        osh_vm::notify_done_jobs(state, world);
+        osh_state::notify_done_jobs(state, world);
         for entry in state.session.jobs.reap_done() {
             for pid in entry.pids {
                 super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
@@ -595,7 +595,12 @@ pub(super) fn dispatch_signal_trap<W: OsWorld>(
     }
     if let Some(sym) = state.trap_fn(sig) {
         let fn_name = state.core.interner.resolve_small(sym).clone();
-        let _ = host.call_function(state, world, fn_name.as_bytes(), &[osh_vm::signal_arg(sig)])?;
+        let _ = host.call_function(
+            state,
+            world,
+            fn_name.as_bytes(),
+            &[osh_state::signal_arg(sig)],
+        )?;
         return Ok(true);
     }
     Ok(false)

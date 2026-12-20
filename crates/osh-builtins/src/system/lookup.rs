@@ -5,9 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
-use osh_state::ShellState;
+use osh_state::{LaunchError, ShellState};
 use osh_sys::{OsWorld, SignalSet, SpawnSpec, WaitOpts, WaitStatus};
-use osh_vm::{EvalHost, LaunchError, VmError};
+use osh_vm::{EvalHost, VmError};
 
 use crate::bash_lookup::{builtin_bash_type, describe_commands};
 use crate::flags::FlagParser;

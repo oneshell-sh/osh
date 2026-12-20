@@ -1,10 +1,9 @@
 //! Zsh prompt escape expansion (`%N`, `%x`, `%i`, `%~`, `%F{...}`, `%(?.t.f)`, etc.).
 
 use osh_core::SmallBytes;
-use osh_state::{ScopeKind, ShellState};
+use osh_state::{ScopeKind, ShellState, logical_cwd};
 use osh_sys::OsWorld;
 
-use crate::cwd::logical_cwd;
 use crate::expand::prompt_date::emit_prompt_date;
 use crate::traits::EvalHost;
 

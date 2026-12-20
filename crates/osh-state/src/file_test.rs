@@ -1,9 +1,11 @@
-//! File and terminal primaries shared by `[[ ... ]]` and the `test` / `[` builtins.
+//! File, terminal, and nameref primaries shared by `[[ ... ]]` and the `test` / `[` builtins.
 
 use osh_core::{DialectId, Fd, NulFreeBytes};
 use osh_hir::TestBinaryOp;
-use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
+
+use crate::fd_ops::check_user_fd;
+use crate::shell_state::ShellState;
 
 fn stat_path<W: OsWorld>(world: &W, raw: &[u8], follow: bool) -> Option<FileMeta> {
     let path = NulFreeBytes::new(raw).ok()?;
@@ -48,7 +50,7 @@ pub fn eval_file_unary<W: OsWorld>(
             .ok()
             .and_then(|text| text.trim().parse().ok())
             .and_then(|fd| Fd::new(fd).ok())
-            .is_some_and(|fd| crate::vm::fd_ops::check_user_fd(state, fd) && world.isatty(fd)),
+            .is_some_and(|fd| check_user_fd(state, fd) && world.isatty(fd)),
         _ => return None,
     })
 }
@@ -77,4 +79,16 @@ pub fn eval_file_binary<W: OsWorld>(
         }
         _ => return None,
     })
+}
+
+/// `-R name`: whether `name` is a Bash nameref.
+#[must_use]
+pub fn is_nameref(state: &ShellState, raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(sym) = state.core.interner.lookup(raw) else {
+        return false;
+    };
+    state.core.scopes.lookup_nameref_direct(sym).is_some()
 }

@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};
-use osh_state::{ScopeFrame, ScopeKind};
+use osh_state::{LaunchError, ScopeFrame, ScopeKind};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -16,7 +16,6 @@ use crate::vm::assign::special::{
 };
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
-use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::wait_for_exit_status;
 
 /// Handles `exec` (permanent redirections + `-a`/`-c`/`-l`) and Zsh `NULLCMD`/`READNULLCMD`

@@ -1,11 +1,8 @@
 //! Full `[[ ... ]]` conditional expression evaluator.
 
-mod file_test;
 mod helpers;
 pub(crate) mod posix_ere;
 
-pub use file_test::{eval_file_binary, eval_file_unary};
-pub use helpers::is_nameref;
 use helpers::{
     cmp_arith_vals, eval_cond_v_with_bracket, example_infix_ex_enabled, expand_bash_cond_pattern,
     has_literal_cond_bracket, pcre_cond_enabled,
@@ -17,6 +14,7 @@ use osh_hir::{
 };
 use osh_pattern::{PatternEnv, PatternOpts};
 use osh_state::ShellState;
+use osh_state::{eval_file_binary, eval_file_unary, is_nameref};
 use osh_sys::OsWorld;
 
 use crate::arith::{coerce_scalar_to_arith, pure_builtin_head};

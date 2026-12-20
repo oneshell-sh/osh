@@ -44,7 +44,7 @@ impl<W: OsWorld> ShellSession<W> {
         if self.state.core.interactive {
             if !self.should_exit() {
                 let _ =
-                    osh_vm::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
+                    osh_state::check_interactive_exit_jobs(&mut self.state, &mut self.world, false);
             }
             if self.state.core.options.dialect == osh_core::DialectId::Bash {
                 osh_builtins::modules::save_bash_histfile_on_exit(&self.state, &mut self.world);
@@ -77,7 +77,7 @@ impl<W: OsWorld> ShellSession<W> {
                 return self.run_interactive_zle();
             }
             if self.state.core.interactive {
-                osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
+                osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
                 self.write_stdin_prompt(pending.is_empty());
             }
 
@@ -141,7 +141,7 @@ impl<W: OsWorld> ShellSession<W> {
             let status = self.exec_stdin_unit(&cmd_bytes);
             self.state.session.jobs.finish_command_turn();
             if self.state.core.interactive && self.state.core.options.get(osh_core::OptId::Notify) {
-                osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
+                osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             }
 
             if self.should_exit() || (self.host.stdin_rejected && !self.state.core.interactive) {
@@ -583,7 +583,7 @@ fn read_bash_nontty_readline<W: OsWorld>(
             }
             Err(e) if e.is_interrupted() => {
                 if state.core.interactive && state.core.options.get(osh_core::OptId::Notify) {
-                    osh_vm::reap_and_notify_bg_jobs(state, world);
+                    osh_state::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
             }
@@ -611,7 +611,7 @@ fn read_stdin_line<W: OsWorld>(
             }
             Err(e) if e.is_interrupted() => {
                 if state.core.interactive && state.core.options.get(osh_core::OptId::Notify) {
-                    osh_vm::reap_and_notify_bg_jobs(state, world);
+                    osh_state::reap_and_notify_bg_jobs(state, world);
                 }
                 continue;
             }

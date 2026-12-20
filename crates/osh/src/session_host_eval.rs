@@ -338,14 +338,4 @@ impl<W: OsWorld> EvalHost<W> for SessionHost {
         write_file_via_world(world, zwc_path.as_bytes(), &encoded)?;
         Ok(ExitStatus::SUCCESS)
     }
-
-    fn ensure_history_loaded(&mut self, state: &mut ShellState, world: &mut W) {
-        if self.interactive_hist_enabled {
-            state.session.histfile.ensure_started_for_scope(
-                &state.core,
-                &mut state.session.history,
-                world,
-            );
-        }
-    }
 }

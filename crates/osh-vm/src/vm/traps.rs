@@ -1,7 +1,10 @@
 //! Zsh `ZERR` trap dispatch, `ERR_EXIT`/`ERR_RETURN` checks, and function/subshell `EXIT` traps.
 
 use osh_core::{DialectId, ExitStatus, Signal, SmallBytes};
-use osh_state::{FuncExitTrap, RunningTrap, ShellState, TrapAction, TrapTrigger};
+use osh_state::{
+    FuncExitTrap, RunningTrap, ShellState, TrapAction, TrapTrigger, reap_completed_bg_jobs,
+    signal_arg,
+};
 use osh_sys::OsWorld;
 
 use crate::error::{ControlFlow, VmError};
@@ -384,57 +387,6 @@ pub(super) fn parse_trap_fn_trigger(name: &[u8]) -> Option<TrapTrigger> {
 pub const SIG_EXIT: Signal = Signal(0);
 const SIG_ZERR: Signal = Signal(32);
 pub(super) const SIG_DEBUG: Signal = Signal(33);
-
-/// The argument with which Zsh calls the function that traps `signal`.
-#[must_use]
-pub fn signal_arg(signal: Signal) -> SmallBytes {
-    SmallBytes::from(signal.0.to_string())
-}
-
-/// Reaps any finished `Running` background jobs with `WNOHANG`, returning how many jobs completed.
-pub fn reap_completed_bg_jobs<W: OsWorld>(state: &mut ShellState, world: &mut W) -> usize {
-    if state.session.jobs.is_inherited_snapshot() {
-        return 0;
-    }
-    let running: Vec<(osh_core::JobId, Vec<osh_core::Pid>)> = state
-        .session
-        .jobs
-        .iter()
-        .filter(|(_, entry)| matches!(entry.state, osh_state::JobState::Running))
-        .map(|(&id, entry)| (id, entry.pids.clone()))
-        .collect();
-    let opts = osh_sys::WaitOpts {
-        nohang: true,
-        untraced: false,
-    };
-    let mut completed = 0usize;
-    for (id, pids) in running {
-        let mut all_done = true;
-        let mut last_st = ExitStatus::SUCCESS;
-        let mut last_sig: Option<Signal> = None;
-        for pid in pids {
-            match world.wait_pid(pid, opts) {
-                Ok(osh_sys::WaitStatus::Exited(st)) => {
-                    last_st = st;
-                    last_sig = None;
-                }
-                Ok(osh_sys::WaitStatus::Signaled(sig)) => {
-                    last_st = ExitStatus::from_signal(sig);
-                    last_sig = Some(sig);
-                }
-                Ok(osh_sys::WaitStatus::Running | osh_sys::WaitStatus::Stopped(_)) => {
-                    all_done = false;
-                }
-                Err(_) => {}
-            }
-        }
-        if all_done {
-            state.session.jobs.update_done(id, last_st, last_sig);
-            completed += 1;
-        }
-    }
-    completed
-}
 
 /// Polls async-signal-safe pending signals and runs any registered signal traps or `TRAP<SIG>` functions.
 pub(crate) fn poll_signal_traps<W: OsWorld, B: crate::traits::BuiltinDispatcher<W>>(

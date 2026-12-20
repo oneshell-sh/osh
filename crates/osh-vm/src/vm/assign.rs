@@ -16,7 +16,6 @@ use osh_sys::OsWorld;
 use std::sync::Arc;
 
 use crate::arith::coerce_scalar_to_arith;
-use crate::arith::store::adopt_text_base;
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields_with_glob, expand_word_scalar};
 use crate::store_attr::StoreAttr;
@@ -34,6 +33,7 @@ use crate::vm::assign::special::{
 use crate::vm::assign::subscript::apply_subscript_assignment;
 pub(crate) use crate::vm::assign::subscript::assign_element;
 use crate::vm::{ExecCtx, xtrace};
+use osh_state::adopt_text_base;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum PathVarKind {

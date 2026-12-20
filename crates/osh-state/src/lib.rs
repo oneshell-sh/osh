@@ -50,12 +50,17 @@ pub mod bash_params;
 mod bash_set;
 pub mod comp_state;
 pub mod core_state;
+pub mod cwd;
 mod diag;
 mod emulation;
 pub mod epoch_set;
 mod exec_tables;
+pub mod fd_ops;
+pub mod file_test;
 pub mod histfile;
+pub mod job_ops;
 mod jobs;
+pub mod launch_error;
 pub mod module_features;
 pub mod number_format;
 mod option_table;
@@ -91,10 +96,21 @@ pub use bash_hash::{
     ALIAS_HASH_BUCKETS, ASSOC_HASH_BUCKETS, BashRandom, DEFAULT_HASH_BUCKETS,
     FILENAME_HASH_BUCKETS, hash_string, sort_assoc_pairs_bash, sorted_assoc_entries,
 };
-pub use diag::Message;
+pub use cwd::logical_cwd;
+pub use diag::{Message, format_zsh_visible_bytes, write_diag_stderr, zsh_diag_prefix};
 pub use emulation::StickyEmulation;
 pub use epoch_set::{EpochSet, JitProtectorKey};
+pub use fd_ops::{
+    ForkChildPolicy, PRIVATE_FD_MIN, check_user_fd, close_private_handle, dup_high_unreserved,
+    dup_protected_slot, lift_to_protected_slot, prepare_forked_child_fds,
+};
+pub use file_test::{eval_file_binary, eval_file_unary, is_nameref};
 pub use histfile::{HistDiskKind, HistFileTracker, HistObserver, HistObserverSlot, HistTraceEvent};
+pub use job_ops::{
+    check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
+    reap_completed_bg_jobs, signal_arg,
+};
+pub use launch_error::{LaunchError, read_shebang};
 pub use module_features::{ModuleFeature, ModuleFeatureKind, ModuleFeatureRegistry};
 pub use osh_core::{EmulationMode, OptId, OptionBits, ShellOptions, strip_nul_bytes};
 pub use private_fd::{ActiveProcSub, PrivateFdHandle, PrivateFdKind, PrivateFdTable, TraceSink};
@@ -114,7 +130,7 @@ pub use tables::{
 };
 pub use trap_run::{RunningTrap, TrapRun};
 pub use value::{Value, VarFlags, check_dense_subscript, resolve_sparse_index};
-pub use var_attrs::{CaseMap, bash_attribute_letters};
+pub use var_attrs::{CaseMap, adopt_text_base, bash_attribute_letters};
 pub use zle_engine::{SharedZleEngine, ZleEngine, ZleLineVars};
 pub use zle_state::{DisplayRequest, LineEnd, ZleState};
 pub use zpty::ZptyEntry;

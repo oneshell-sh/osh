@@ -1,14 +1,13 @@
 //! External commands: the search in `$PATH` and the start of the program.
 
 use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
-use osh_state::ScopeKind;
+use osh_state::{LaunchError, ScopeKind};
 use osh_sys::{OsWorld, SysError};
 
 use crate::error::VmError;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::build_external_spawn_spec;
-use crate::vm::launch_error::LaunchError;
 use crate::vm::pipeline::{FgJobControl, wait_for_exit_status};
 use crate::vm::traps::poll_signal_traps_after_fg_child;
 

@@ -4,7 +4,7 @@ use osh_core::{DialectId, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, element_text, name_element, store_text};
+use osh_vm::{EvalHost, VmError, element_text, store_text};
 use std::sync::Arc;
 
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
@@ -108,5 +108,16 @@ pub(crate) fn report_bad_element<W: OsWorld>(
             Ok(false)
         }
         err => Err(err),
+    }
+}
+
+fn name_element(err: StateError, name: &[u8], subscript: &[u8]) -> VmError {
+    match err {
+        StateError::BadSubscript => VmError::Runtime(format!(
+            "{}[{}]: {err}",
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(subscript),
+        )),
+        err => VmError::State(err),
     }
 }

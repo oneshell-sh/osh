@@ -40,7 +40,6 @@ pub mod arith;
 pub mod bytecode;
 pub mod cond;
 mod cond_regex;
-mod cwd;
 pub mod error;
 pub mod expand;
 pub mod osr;
@@ -52,7 +51,6 @@ pub mod vm;
 #[cfg(test)]
 mod tests;
 
-pub use arith::store::adopt_text_base;
 pub use arith::{ArithVal, eval_arith, eval_math_func};
 pub use bytecode::codec::{
     BYTECODE_CACHE_MAGIC, BYTECODE_CACHE_VERSION, BYTECODE_SCHEMA_HASH, BytecodeCodecError,
@@ -63,10 +61,8 @@ pub use bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, LoopMeta, Op, UnwindEntry, UnwindKind, compile_hir,
     compile_hir_with_id,
 };
-pub use cond::{eval_cond, eval_file_binary, eval_file_unary, is_nameref};
-pub use cwd::logical_cwd;
+pub use cond::eval_cond;
 pub use error::{ControlFlow, VmError};
-pub use expand::param::label::name_element;
 pub use expand::{
     Segment, WordFragment, expand_prompt, expand_prompt_with_host, expand_word_fields,
     expand_word_pattern, expand_word_scalar,
@@ -78,18 +74,11 @@ pub use traits::{
     BuiltinDispatcher, BuiltinHandler, BuiltinLookup, EvalHost, NoopBuiltins, NoopEvalHost,
 };
 pub use vm::diag::report_arith_error;
-pub use vm::fd_ops::{
-    ForkChildPolicy, check_user_fd, close_private_handle, discard_live_temp_dirfds,
-    dup_protected_slot, lift_to_protected_slot, prepare_forked_child_fds, promote_private_fd,
-    relocate_private_fd,
-};
-pub use vm::launch_error::LaunchError;
+pub use vm::fd_ops::{discard_live_temp_dirfds, promote_private_fd, relocate_private_fd};
 pub use vm::trace::{
     FgJobObserver, FgJobTraceEvent, OsrExitKind, OsrIntVarSnapshot, OsrObserver, OsrTraceEvent,
     PipeObserver, PipeTraceEvent,
 };
 pub use vm::{
-    ExecCtx, SIG_EXIT, ShellVm, check_interactive_exit_jobs, format_job_state_label,
-    notify_done_jobs, reap_and_notify_bg_jobs, reap_completed_bg_jobs, report_no_exec_bad_subst,
-    run_return_trap, run_trap_text, signal_arg,
+    ExecCtx, SIG_EXIT, ShellVm, report_no_exec_bad_subst, run_return_trap, run_trap_text,
 };

@@ -445,7 +445,7 @@ fn zsystem_flock<W: OsWorld>(
     }
 
     if let Some(fd) = unlock_fd {
-        if !osh_vm::check_user_fd(state, fd) {
+        if !osh_state::check_user_fd(state, fd) {
             write_builtin_stderr(
                 state,
                 world,
@@ -493,7 +493,7 @@ fn zsystem_flock<W: OsWorld>(
     };
     // Lift to final protected high slot BEFORE acquiring the POSIX fcntl lock so closing
     // `raw_fd` during promotion cannot drop the newly acquired record lock.
-    let lock_fd = match osh_vm::lift_to_protected_slot(state, world, raw_fd) {
+    let lock_fd = match osh_state::lift_to_protected_slot(state, world, raw_fd) {
         Ok(fd) => fd,
         Err(err) => {
             write_builtin_stderr(state, world, "zsystem", &format!("flock: {err}"));
@@ -624,7 +624,7 @@ pub(crate) fn builtin_zselect<W: OsWorld>(
         if let Some(n) = parse_int_arg(arg)
             && let Ok(fd_i32) = i32::try_from(n)
             && let Ok(fd) = Fd::new(fd_i32)
-            && osh_vm::check_user_fd(state, fd)
+            && osh_state::check_user_fd(state, fd)
             && mode == b'r'
         {
             read_fds.push(fd);

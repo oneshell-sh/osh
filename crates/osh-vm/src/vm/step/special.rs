@@ -570,7 +570,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                     state.remove_trap_fn(sig);
                 }
                 if sig == osh_core::Signal::CHLD {
-                    let _ = crate::vm::traps::reap_completed_bg_jobs(state, world);
+                    let _ = osh_state::reap_completed_bg_jobs(state, world);
                 }
                 let _ = world.set_signal_disposition(sig, osh_sys::SigDisp::Catch);
             }
