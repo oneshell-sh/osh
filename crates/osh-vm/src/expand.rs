@@ -119,6 +119,8 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
     argv.reserve(args.len());
     let mut unset_cmd_pos: Option<usize> = None;
     let mut unset_no_reexpand: Vec<usize> = Vec::new();
+    let mut arr_cmd_pos: Option<usize> = None;
+    let mut unquoted_arr_refs: Vec<usize> = Vec::new();
     for &word_id in args {
         if argv.is_empty() && dialect == DialectId::Zsh {
             if is_unquoted_literal(unit, word_id, b"noglob") {
@@ -137,11 +139,20 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             GlobMode::Normal
         };
+        let word_parts = unit.word(word_id).map(|(w, _)| w.parts.as_slice());
         let is_unquoted_arr_ref = unset_cmd_pos.is_some()
             && dialect == DialectId::Bash
-            && unit
-                .word(word_id)
-                .is_some_and(|(w, _)| is_unquoted_bash_array_ref(&w.parts));
+            && word_parts.is_some_and(is_unquoted_bash_array_ref);
+        let has_unquoted_lbracket = arr_cmd_pos.is_some()
+            && dialect == DialectId::Bash
+            && word_parts.is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        WordPart::Literal { bytes, quoted: false } if bytes.as_bytes().contains(&b'[')
+                    )
+                })
+            });
         let prev_len = argv.len();
         expand_word_fields_with_glob_tracked(
             ctx,
@@ -157,20 +168,29 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             unset_no_reexpand.push(prev_len - pos - 1);
         }
+        if has_unquoted_lbracket
+            && argv.len() == prev_len + 1
+            && let Some(pos) = arr_cmd_pos
+        {
+            unquoted_arr_refs.push(prev_len - pos - 1);
+        }
         if dialect == DialectId::Bash
-            && unset_cmd_pos.is_none()
             && let Some(last) = argv.last()
-            && last.as_bytes() == b"unset"
             && (argv.len() == 1
                 || (argv.len() == 2 && matches!(argv[0].as_bytes(), b"builtin" | b"command")))
         {
-            unset_cmd_pos = Some(argv.len() - 1);
+            if unset_cmd_pos.is_none() && last.as_bytes() == b"unset" {
+                unset_cmd_pos = Some(argv.len() - 1);
+            } else if arr_cmd_pos.is_none() && matches!(last.as_bytes(), b"read" | b"printf") {
+                arr_cmd_pos = Some(argv.len() - 1);
+            }
         }
         if was_empty_check(argv, was_empty, dialect, ctx.state) {
             decl_suppress_assign_glob = true;
         }
     }
     ctx.state.scopes.bash_unset_no_reexpand = unset_no_reexpand;
+    ctx.state.scopes.bash_unquoted_array_refs = unquoted_arr_refs;
     if csh_tracker.active && csh_tracker.any_nomatch && !csh_tracker.any_match {
         return Err(VmError::Runtime("no match".to_owned()));
     }

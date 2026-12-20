@@ -274,6 +274,8 @@ pub fn compile_hir_subroot(
         func_line_base,
         subshell_end_line: None,
         line_shift: 0,
+        in_bash_funsub: false,
+        funsub_for_line: None,
         ops: Vec::with_capacity(init_cap),
         pc_lines: if has_lines {
             Vec::with_capacity(init_cap)
@@ -345,6 +347,8 @@ pub(super) struct Compiler<'a> {
     pub(super) func_line_base: Option<u32>,
     pub(super) subshell_end_line: Option<u32>,
     pub(super) line_shift: u32,
+    pub(super) in_bash_funsub: bool,
+    pub(super) funsub_for_line: Option<u32>,
     pub(super) ops: Vec<Op>,
     pub(super) pc_lines: Vec<u32>,
     pub(super) debug_hooks: Vec<DebugHook>,
@@ -430,7 +434,7 @@ impl Compiler<'_> {
             }
             _ => {
                 let prev_line = self.current_line;
-                let lineno = self.lineno_at_offset(span.start).unwrap_or(0);
+                let lineno = self.stmt_lineno(span.start).unwrap_or(0);
                 if self.has_lines {
                     self.current_line = lineno;
                 }
@@ -529,7 +533,7 @@ impl Compiler<'_> {
             .ok_or_else(|| VmError::Runtime(format!("invalid stmt handle {id}")))?;
         let prev_line = self.current_line;
         if self.has_lines
-            && let Some(ln) = self.lineno_at_offset(span.start)
+            && let Some(ln) = self.stmt_lineno(span.start)
         {
             self.current_line = ln;
         }

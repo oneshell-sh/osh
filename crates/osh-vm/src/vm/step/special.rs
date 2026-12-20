@@ -445,6 +445,12 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let body_root = *body;
+    let def_start_lineno = if state.policy.dialect == DialectId::Bash {
+        vm.file_line_at_offset_cached(unit, span.start)
+            .map_or(state.current_lineno, |ln| state.text_line_base + ln)
+    } else {
+        state.current_lineno
+    };
     if state.policy.dialect == DialectId::Bash
         && state.subshell_depth == 0
         && let Some(ln) = vm.file_line_at_offset_cached(unit, span.end)
@@ -586,7 +592,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             (false, false)
         };
         let (src_file, src_line) = if has_source {
-            (state.current_source_file.clone(), state.current_lineno)
+            (state.current_source_file.clone(), def_start_lineno)
         } else {
             (None, 0)
         };

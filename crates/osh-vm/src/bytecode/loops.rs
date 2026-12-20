@@ -7,6 +7,12 @@ use crate::bytecode::{Compiler, Op, UnwindEntry, UnwindKind};
 use crate::error::VmError;
 
 impl Compiler<'_> {
+    #[inline]
+    pub(super) fn stmt_lineno(&mut self, offset: u32) -> Option<u32> {
+        self.funsub_for_line
+            .or_else(|| self.lineno_at_offset(offset))
+    }
+
     pub(super) fn init_bash_line_context(
         &mut self,
         root: StmtId,
@@ -26,6 +32,9 @@ impl Compiler<'_> {
             )
         {
             self.line_shift = body_ln.saturating_sub(open_ln);
+        }
+        if self.subshell_end_line.is_none() && self.line_shift == 0 {
+            self.in_bash_funsub = has_funsub_open(self.unit, root);
         }
     }
 
@@ -173,7 +182,15 @@ impl Compiler<'_> {
                         c.emit(Op::ForInNext { var, exit_pc: 0 })
                     };
                     c.emit(Op::LoopMarkBody);
-                    c.compile_sublist(body)?;
+                    let prev_for_line =
+                        if c.in_bash_funsub && !is_select && c.current_line != u32::MAX {
+                            c.funsub_for_line.replace(c.current_line.saturating_add(1))
+                        } else {
+                            c.funsub_for_line
+                        };
+                    let body_res = c.compile_sublist(body);
+                    c.funsub_for_line = prev_for_line;
+                    body_res?;
                     c.emit(Op::LoopBackedge {
                         loop_id,
                         target_pc: next_pc,
@@ -286,6 +303,29 @@ impl Compiler<'_> {
             }
         }
     }
+}
+
+pub(super) fn has_funsub_open(unit: &HirUnit, mut id: StmtId) -> bool {
+    let Some(body_start) = (|| -> Option<u32> {
+        loop {
+            let (stmt, sp) = unit.stmt(id)?;
+            match stmt {
+                Stmt::List { first, .. } => id = *first,
+                Stmt::Pipeline { stages, .. } if !stages.is_empty() => id = stages[0],
+                _ => return Some(sp.start),
+            }
+        }
+    })() else {
+        return false;
+    };
+    let Some(src) = unit.source.as_ref().map(osh_core::SmallBytes::as_bytes) else {
+        return false;
+    };
+    let mut pos = (body_start.saturating_sub(unit.source_byte_base) as usize).min(src.len());
+    while pos > 0 && matches!(src[pos - 1], b' ' | b'\t' | b'\n' | b'\r' | b'|') {
+        pos -= 1;
+    }
+    pos >= 2 && &src[pos - 2..pos] == b"${"
 }
 
 pub(super) fn find_dollar_paren_bounds(unit: &HirUnit, mut id: StmtId) -> Option<(u32, u32)> {

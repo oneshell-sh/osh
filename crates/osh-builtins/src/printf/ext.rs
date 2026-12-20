@@ -380,7 +380,8 @@ pub(super) fn check_printf_target<W: OsWorld>(
 ) -> bool {
     if state.policy.dialect != DialectId::Bash
         || !target.contains(&b'[')
-        || state.get_bash_shopt("assoc_expand_once") == Some(true)
+        || (state.get_bash_shopt("assoc_expand_once") == Some(true)
+            && !state.scopes.bash_unquoted_array_refs.is_empty())
     {
         return check_target("printf", target, state, world);
     }

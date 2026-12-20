@@ -288,7 +288,8 @@ pub(super) fn report_sh_error<W: OsWorld>(
         && let VmError::Runtime(ref msg) = err
         && msg == "unterminated '$(...)' command substitution"
     {
-        format_deferred_comsub_eof(state, state.current_lineno.max(1))
+        let shift = u32::from(state.policy.dialect == DialectId::Bash) * 2;
+        format_deferred_comsub_eof(state, state.current_lineno.max(1) + shift)
     } else {
         format_vm_err(state, &err)
     };

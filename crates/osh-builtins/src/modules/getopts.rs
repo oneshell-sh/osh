@@ -115,14 +115,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
 
     let Some(sp) = spec_pos else {
         advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
-        if silent {
-            state.scopes.set_var(
-                optarg_sym,
-                Value::Scalar(opt_val_bytes),
-                AssignScope::Default,
-                &policy,
-            )?;
-        } else {
+        if !silent {
             unset_getopts_optarg(state, optarg_sym);
             if state.policy.dialect == DialectId::Zsh {
                 write_shell_stderr(
@@ -142,6 +135,9 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         if let Some(st) = store_getopts_var(state, world, var_name, SmallBytes::from("?"), &policy)?
         {
             return Ok(st);
+        }
+        if silent {
+            set_getopts_optarg(state, world, optarg_sym, opt_val_bytes, &policy)?;
         }
         return Ok(ExitStatus::SUCCESS);
     };
@@ -164,12 +160,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         if let Some(st) = store_getopts_var(state, world, var_name, opt_val_bytes, &policy)? {
             return Ok(st);
         }
-        state.scopes.set_var(
-            optarg_sym,
-            Value::Scalar(val),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_getopts_optarg(state, world, optarg_sym, val, &policy)?;
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -180,12 +171,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         if let Some(st) = store_getopts_var(state, world, var_name, opt_val_bytes, &policy)? {
             return Ok(st);
         }
-        state.scopes.set_var(
-            optarg_sym,
-            Value::Scalar(next_val.clone()),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_getopts_optarg(state, world, optarg_sym, next_val.clone(), &policy)?;
         return Ok(ExitStatus::SUCCESS);
     }
 
@@ -202,12 +188,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         {
             return Ok(st);
         }
-        state.scopes.set_var(
-            optarg_sym,
-            Value::Scalar(opt_val_bytes),
-            AssignScope::Default,
-            &policy,
-        )?;
+        set_getopts_optarg(state, world, optarg_sym, opt_val_bytes, &policy)?;
     } else {
         if let Some(st) = store_getopts_var(state, world, var_name, SmallBytes::from("?"), &policy)?
         {
@@ -283,12 +264,33 @@ fn store_getopts_var<W: OsWorld>(
             .set_var(var_sym, Value::Scalar(val), AssignScope::Default, policy)
     {
         if state.policy.dialect == DialectId::Bash {
-            write_builtin_stderr(state, world, "getopts", &state.describe_error(&err));
+            write_shell_stderr(state, world, &state.describe_error(&err));
             return Ok(Some(ExitStatus::FAILURE));
         }
         return Err(err.into());
     }
     Ok(None)
+}
+
+fn set_getopts_optarg<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    optarg_sym: osh_core::Symbol,
+    val: SmallBytes,
+    policy: &std::sync::Arc<osh_core::SemanticsPolicy>,
+) -> Result<(), VmError> {
+    if let Err(err) =
+        state
+            .scopes
+            .set_var(optarg_sym, Value::Scalar(val), AssignScope::Default, policy)
+    {
+        if state.policy.dialect == DialectId::Bash {
+            write_shell_stderr(state, world, &state.describe_error(&err));
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn unset_getopts_optarg(state: &mut ShellState, optarg_sym: osh_core::Symbol) {

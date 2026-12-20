@@ -154,6 +154,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     let var_specs = fp.rest();
+    let args_offset = args.len() - var_specs.len();
     let mut single_var: Option<&[u8]> = None;
     let mut extra_vars: Vec<&[u8]> = Vec::new();
     if let Some(ref arr_name) = bash_array_name {
@@ -195,8 +196,12 @@ pub(crate) fn builtin_read<W: OsWorld>(
                         );
                     }
                 } else if let Some(first_var) = single_var {
-                    for name in std::iter::once(first_var).chain(extra_vars.iter().copied()) {
-                        if check_bash_target("read", name, state, world) {
+                    for (idx_v, name) in std::iter::once(first_var)
+                        .chain(extra_vars.iter().copied())
+                        .enumerate()
+                    {
+                        if check_bash_target("read", name, Some(args_offset + idx_v), state, world)
+                        {
                             let _ = assign_target(name, SmallBytes::empty(), state, world, host);
                         }
                     }
@@ -228,7 +233,13 @@ pub(crate) fn builtin_read<W: OsWorld>(
         }
         if !no_assign {
             let target = single_var.unwrap_or(b"REPLY");
-            if !check_bash_target("read", target, state, world) {
+            if !check_bash_target(
+                "read",
+                target,
+                single_var.map(|_| args_offset),
+                state,
+                world,
+            ) {
                 return Ok(ExitStatus::FAILURE);
             }
             if !assign_target(target, SmallBytes::from_slice(answer), state, world, host)? {
@@ -465,7 +476,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 }
                 return Ok(ExitStatus::FAILURE);
             }
-        } else if !no_assign && !check_bash_target("read", name, state, world) {
+        } else if !no_assign && !check_bash_target("read", name, Some(args_offset), state, world) {
             if let Some(s) = scratch_owned {
                 restore_read_scratch(state, s);
             }
@@ -518,7 +529,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 .chain(extra_vars.iter().copied())
                 .enumerate()
             {
-                if !check_bash_target("read", name, state, world) {
+                if !check_bash_target("read", name, Some(args_offset + idx_v), state, world) {
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
@@ -544,12 +555,14 @@ pub(crate) fn builtin_read<W: OsWorld>(
 fn check_bash_target<W: OsWorld>(
     cmd: &str,
     target: &[u8],
+    arg_idx: Option<usize>,
     state: &ShellState,
     world: &mut W,
 ) -> bool {
     if state.policy.dialect != DialectId::Bash
         || !target.contains(&b'[')
-        || state.get_bash_shopt("assoc_expand_once") == Some(true)
+        || (state.get_bash_shopt("assoc_expand_once") == Some(true)
+            && arg_idx.is_some_and(|idx| state.is_bash_unquoted_array_ref(idx)))
     {
         return check_target(cmd, target, state, world);
     }

@@ -299,8 +299,7 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         let def_span = if Self::Syntax::ZSH {
             start
         } else {
-            let end_pos = body_span.end.saturating_sub(1).max(start.start);
-            Span::new(start.source, end_pos, body_span.end.max(end_pos))
+            Span::new(start.source, start.start, body_span.end.max(start.end))
         };
         Ok(self.unit().alloc_stmt(definition, def_span))
     }
