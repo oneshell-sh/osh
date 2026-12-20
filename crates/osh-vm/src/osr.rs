@@ -30,6 +30,7 @@ mod state_bridge;
 mod visit;
 
 pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};
+pub(crate) use state_bridge::NativeFrame;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -45,9 +46,7 @@ use crate::error::VmError;
 use crate::osr::analyze::analyze_loop;
 use crate::osr::lower::{LoopLayout, build_loop_mir};
 use crate::osr::native::{CodeSettings, NativeCode};
-use crate::osr::state_bridge::{
-    NativeFrame, funcnest_allows_call, settings_allow_native, state_allows_layout,
-};
+use crate::osr::state_bridge::{funcnest_allows_call, settings_allow_native, state_allows_layout};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
 use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};

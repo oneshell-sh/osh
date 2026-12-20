@@ -194,6 +194,7 @@ impl FunctionEntry {
 pub struct FuncTable {
     entries: FxHashMap<Symbol, Arc<FunctionEntry>>,
     next_id: u64,
+    epoch: u64,
     has_warn_nested: bool,
 }
 
@@ -202,6 +203,18 @@ impl FuncTable {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the monotonic mutation epoch incremented whenever table contents change.
+    #[inline]
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Defines or redefines a shell function, assigning a fresh monotonic `id`.
@@ -288,6 +301,7 @@ impl FuncTable {
         entry.sticky_emulation = sticky_emulation;
         let arc = Arc::new(entry);
         self.entries.insert(name, Arc::clone(&arc));
+        self.bump_epoch();
         arc
     }
 
@@ -326,6 +340,7 @@ impl FuncTable {
             sticky_emulation,
         });
         self.entries.insert(name, Arc::clone(&arc));
+        self.bump_epoch();
         arc
     }
 
@@ -345,11 +360,16 @@ impl FuncTable {
     /// Inserts a pre-built function entry (used for `LOCAL_TRAPS` and `functions -c`).
     pub fn insert_entry(&mut self, name: Symbol, entry: Arc<FunctionEntry>) {
         self.entries.insert(name, entry);
+        self.bump_epoch();
     }
 
     /// Removes a function definition (`unfunction` / `unset -f`).
     pub fn remove(&mut self, name: Symbol) -> Option<Arc<FunctionEntry>> {
-        self.entries.remove(&name)
+        let removed = self.entries.remove(&name);
+        if removed.is_some() {
+            self.bump_epoch();
+        }
+        removed
     }
 
     /// Returns `true` if `name` is defined.
@@ -377,6 +397,7 @@ impl FuncTable {
         let inner = Arc::make_mut(entry);
         inner.source_file = source_file;
         inner.source_line = source_line;
+        self.bump_epoch();
         true
     }
 
@@ -388,6 +409,7 @@ impl FuncTable {
         let inner = Arc::make_mut(entry);
         inner.traced = traced;
         inner.trace_local = trace_local;
+        self.bump_epoch();
         true
     }
 
@@ -407,6 +429,7 @@ impl FuncTable {
             self.has_warn_nested = true;
         }
         Arc::make_mut(entry).warn_nested_var = warn_nested_var;
+        self.bump_epoch();
         true
     }
 
@@ -416,6 +439,7 @@ impl FuncTable {
             return false;
         };
         Arc::make_mut(entry).sticky_emulation = sticky.map(Box::new);
+        self.bump_epoch();
         true
     }
 

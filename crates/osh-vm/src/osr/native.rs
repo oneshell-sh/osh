@@ -106,6 +106,12 @@ impl NativeCode {
         })
     }
 
+    /// Borrows compiled literals for building or refreshing a Whole-Function guard cache.
+    #[inline]
+    pub(super) fn literals(&self) -> &[SmallBytes] {
+        &self.literals
+    }
+
     /// Loads the slots; see [`NativeFrame::load`].
     pub(super) fn load(
         &self,
