@@ -53,6 +53,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         && let Some(cached) = ctx.state.path_cache.get(&s)
         && is_exec_file(ctx.world, cached)
     {
+        *ctx.state.path_hits.entry(s).or_insert(0) += 1;
         return Some(cached.clone());
     }
 
@@ -81,6 +82,7 @@ pub(crate) fn resolve_command_path<W: OsWorld, B: BuiltinDispatcher<W>>(
         {
             if let Some(s) = sym {
                 ctx.state.path_cache.insert(s, nfb.clone());
+                ctx.state.path_hits.insert(s, 1);
             }
             return Some(nfb);
         }

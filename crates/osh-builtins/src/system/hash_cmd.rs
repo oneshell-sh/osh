@@ -146,6 +146,7 @@ fn builtin_hash_bash<W: OsWorld>(
     }
     if clear_table {
         state.path_cache.clear();
+        state.path_hits.clear();
     }
     let rest = fp.rest();
     if rest.is_empty() {
@@ -156,17 +157,33 @@ fn builtin_hash_bash<W: OsWorld>(
             write_builtin_stderr(state, world, "hash", "-t: option requires an argument");
             return Ok(ExitStatus::FAILURE);
         }
-        let mut items: Vec<(&[u8], &[u8])> = state
+        let mut items: Vec<(u32, &[u8], &[u8])> = state
             .path_cache
             .iter()
             .filter_map(|(&sym, path)| {
                 let n = state.interner.try_resolve(sym)?;
-                Some((n, path.as_bytes()))
+                let hits = state.path_hits.get(&sym).copied().unwrap_or(0);
+                Some((hits, n, path.as_bytes()))
             })
             .collect();
-        items.sort_unstable_by_key(|(k, _)| *k);
+        if items.is_empty() {
+            if !list_reusable {
+                write_all_fd(world, Fd::STDERR, b"hash: hash table empty\n")?;
+            }
+            return Ok(ExitStatus::SUCCESS);
+        }
+        items.sort_unstable_by_key(|&(_, name, path)| {
+            if list_reusable {
+                (name, path)
+            } else {
+                (path, name)
+            }
+        });
         let mut out = Vec::new();
-        for (k, v) in items {
+        if !list_reusable {
+            out.extend_from_slice(b"hits\tcommand\n");
+        }
+        for (hits, k, v) in items {
             if list_reusable {
                 out.extend_from_slice(b"builtin hash -p ");
                 out.extend_from_slice(v);
@@ -174,6 +191,7 @@ fn builtin_hash_bash<W: OsWorld>(
                 out.extend_from_slice(k);
                 out.push(b'\n');
             } else {
+                out.extend_from_slice(format!("{hits:4}\t").as_bytes());
                 out.extend_from_slice(v);
                 out.push(b'\n');
             }
@@ -192,6 +210,7 @@ fn builtin_hash_bash<W: OsWorld>(
             if let Some(sym) = state.interner.lookup(name)
                 && state.path_cache.remove(&sym).is_some()
             {
+                state.path_hits.remove(&sym);
                 continue;
             }
             write_builtin_stderr(
@@ -224,10 +243,12 @@ fn builtin_hash_bash<W: OsWorld>(
             if let Ok(nfb) = NulFreeBytes::new(p.as_bytes()) {
                 let sym = state.intern(name);
                 state.path_cache.insert(sym, nfb);
+                state.path_hits.insert(sym, 0);
             }
         } else if let Some(path) = resolve_path_exec(state, world, name, None) {
             let sym = state.intern(name);
             state.path_cache.insert(sym, path);
+            state.path_hits.insert(sym, 0);
         } else {
             write_builtin_stderr(
                 state,

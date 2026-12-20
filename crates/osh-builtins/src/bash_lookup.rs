@@ -189,7 +189,7 @@ fn report_not_found<W: OsWorld>(builtin: &str, name: &[u8], state: &ShellState, 
 /// `type [-afptP] name [name ...]`
 pub(crate) fn builtin_bash_type<W: OsWorld>(
     args: &[SmallBytes],
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut search = Search::default();
@@ -213,7 +213,7 @@ pub(crate) fn describe_commands<W: OsWorld>(
     names: &[SmallBytes],
     is_verbose: bool,
     path: Option<&[u8]>,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let search = Search {
@@ -233,7 +233,7 @@ fn describe<W: OsWorld>(
     names: &[SmallBytes],
     search: Search<'_>,
     style: Style,
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut any_found = false;
@@ -241,11 +241,18 @@ fn describe<W: OsWorld>(
     for name in names {
         let name = name.as_bytes();
         let mut out = Vec::new();
-        let found = search.run(name, state, world);
-        for meaning in &found {
-            meaning.print(name, style, state, &mut out);
+        let (is_empty, hit_hashed) = {
+            let found = search.run(name, state, world);
+            let hit_hashed = found.iter().any(|m| matches!(m, Meaning::Hashed(_)));
+            for meaning in &found {
+                meaning.print(name, style, state, &mut out);
+            }
+            (found.is_empty(), hit_hashed)
+        };
+        if hit_hashed && let Some(sym) = state.interner.lookup(name) {
+            *state.path_hits.entry(sym).or_insert(0) += 1;
         }
-        if !found.is_empty() {
+        if !is_empty {
             any_found = true;
             write_all_fd(world, Fd::STDOUT, &out)?;
             continue;
