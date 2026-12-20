@@ -86,7 +86,6 @@ fn bash_script_shell() -> Option<(NulFreeBytes, NulFreeBytes)> {
 }
 
 pub(crate) use crate::vm::external::resolve_command_path;
-pub(crate) use crate::vm::fd_ops::pipe_above_stdio;
 pub(crate) use crate::vm::traps::poll_signal_traps;
 pub(crate) use osh_hir::is_zsh_decl_builtin;
 

@@ -49,8 +49,10 @@ mod history_mods;
 pub mod history_search;
 pub mod input;
 pub mod keymap;
+mod raw_mode;
 pub mod render;
 mod sync;
+pub mod trace;
 mod vi;
 mod widgets;
 
@@ -72,6 +74,7 @@ pub use history_expand::{
 pub use history_search::SearchDirection;
 pub use input::{KeyDecoder, KeyEvent, KeyKind, ReadKeyOutcome};
 pub use render::{Color, HighlightSpan, HighlightStyle, parse_region_highlight, visible_width};
+pub use trace::{ZleObserver, ZleTraceEvent};
 
 /// Host seam implemented by the shell driver (`osh::ShellSession`) to connect
 /// [`ZleEditor`] to prompt expansion, shell hooks, user widgets, completion, and

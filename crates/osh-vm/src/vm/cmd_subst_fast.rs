@@ -18,7 +18,7 @@ use crate::redir::SavedFdFrame;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::special::is_unshadowed_builtin_cmd;
-use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc, pipe_above_stdio};
+use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc};
 use crate::vm::pipeline::{read_all_fd, strip_trailing_newlines, wait_for_exit_status};
 use crate::vm::pipeline_fast::{resolve_external_stage, try_exec_pipeline_capture_posix_spawn};
 
@@ -135,7 +135,7 @@ fn try_exec_cmd_subst_fast_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
 
-    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
+    let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let mut fd_actions = Vec::with_capacity(parsed_redirs.stderr_actions.len() + 4);
     if let Some((path, flags)) = parsed_redirs.stdin_open {
         fd_actions.push(FdAction::Open {
@@ -348,7 +348,7 @@ fn try_exec_pure_builtin_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(None);
     }
 
-    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
+    let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let mut saved = SavedFdFrame::new();
     let setup = saved
         .save_fd(ctx.state, ctx.world, Fd::STDOUT)

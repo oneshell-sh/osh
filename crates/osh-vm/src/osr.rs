@@ -62,6 +62,7 @@ use crate::osr::state_bridge::{
 };
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
+use crate::vm::trace::{OsrExitKind, OsrTraceEvent, emit_osr};
 use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
@@ -241,8 +242,13 @@ impl ShellVm {
         };
         let layout = &compiled.layout;
         let slots = &layout.slots;
+        emit_osr(&self.osr_observer, OsrTraceEvent::StartPreCheck { loop_id });
 
         if !loop_may_run(state, layout) {
+            emit_osr(
+                &self.osr_observer,
+                OsrTraceEvent::PreCheckReject { loop_id },
+            );
             return Ok(OsrBackedgeOutcome::NotRun);
         }
         let mut frame = self
@@ -262,12 +268,25 @@ impl ShellVm {
         ) != CachedLoadStatus::Loaded
         {
             self.native_frame_scratch = Some(frame);
+            emit_osr(
+                &self.osr_observer,
+                OsrTraceEvent::PreCheckReject { loop_id },
+            );
             return Ok(OsrBackedgeOutcome::NotRun);
         }
         if !load_iterator(layout, iter_state.as_deref(), state, &mut frame) {
             self.native_frame_scratch = Some(frame);
+            emit_osr(
+                &self.osr_observer,
+                OsrTraceEvent::PreCheckReject { loop_id },
+            );
             return Ok(OsrBackedgeOutcome::NotRun);
         }
+        emit_osr(&self.osr_observer, OsrTraceEvent::PreCheckPass { loop_id });
+        let osr_pre = self
+            .osr_observer
+            .is_some()
+            .then(|| state_bridge::snapshot_osr_pre(state, slots));
         let entry_slots: SmallVec<[u64; 16]> = frame.local_slots.clone();
         let items = match iter_state.as_deref() {
             Some(IterState::ForIn { items, .. }) if layout.iter_len_slot.is_some() => {
@@ -299,6 +318,20 @@ impl ShellVm {
         } else {
             Ok(())
         };
+        if let Some(pre) = osr_pre {
+            let (int_vars, wrote_shell_state) =
+                state_bridge::snapshot_osr_post(state, slots, &frame, pre);
+            emit_osr(
+                &self.osr_observer,
+                OsrTraceEvent::NativeExit {
+                    loop_id,
+                    exit: OsrExitKind::from(outcome.exit),
+                    body_ran,
+                    wrote_shell_state,
+                    int_vars,
+                },
+            );
+        }
         self.native_frame_scratch = Some(frame);
         effect_res?;
 
