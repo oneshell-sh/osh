@@ -29,7 +29,10 @@ use osh_sys::OsWorld;
 pub(crate) use bash_word::{
     AtomFragment, append_fragment_scalar, combine_atoms, combine_fragments,
 };
-use bash_word::{append_fragment_pattern, split_fragment_with_ifs};
+use bash_word::{
+    append_fragment_pattern, append_fragment_pattern_sep, is_unquoted_bash_array_ref,
+    split_fragment_with_ifs, starts_with_assign_literal,
+};
 
 use crate::arith::eval_arith;
 use crate::error::VmError;
@@ -172,64 +175,6 @@ pub(crate) fn expand_command_argv_into<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Err(VmError::Runtime("no match".to_owned()));
     }
     Ok(())
-}
-
-fn is_unquoted_bash_array_ref(parts: &[WordPart]) -> bool {
-    let Some(WordPart::Literal {
-        bytes: head,
-        quoted: false,
-    }) = parts.first()
-    else {
-        return false;
-    };
-    let Some(WordPart::Literal {
-        bytes: tail,
-        quoted: false,
-    }) = parts.last()
-    else {
-        return false;
-    };
-    if !tail.as_bytes().ends_with(b"]") {
-        return false;
-    }
-    let hb = head.as_bytes();
-    let Some(open) = hb.iter().position(|&b| b == b'[') else {
-        return false;
-    };
-    osh_core::is_valid_ident(&hb[..open])
-}
-
-fn starts_with_assign_literal(parts: &[WordPart]) -> bool {
-    let slice = match parts {
-        [WordPart::DoubleQuoted(inner)] => inner.as_slice(),
-        _ => parts,
-    };
-    match slice {
-        [
-            WordPart::Literal {
-                bytes,
-                quoted: false,
-            },
-            ..,
-        ] => {
-            let b = bytes.as_bytes();
-            let Some(eq_pos) = b.iter().position(|&c| c == b'=') else {
-                return false;
-            };
-            let name = b[..eq_pos].strip_suffix(b"+").unwrap_or(&b[..eq_pos]);
-            osh_core::is_valid_ident(name)
-        }
-        [
-            WordPart::Literal { bytes: lhs, .. },
-            WordPart::Literal { bytes: op, .. },
-            ..,
-        ] if matches!(op.as_bytes(), b"=" | b"+=") => {
-            let b = lhs.as_bytes();
-            let name = b.strip_suffix(b"+").unwrap_or(b);
-            osh_core::is_valid_ident(name)
-        }
-        _ => false,
-    }
 }
 
 fn is_unquoted_literal(unit: &HirUnit, word_id: WordId, expected: &[u8]) -> bool {
@@ -481,11 +426,27 @@ pub fn expand_word_pattern<W: OsWorld, B: BuiltinDispatcher<W>>(
         .ok_or_else(|| VmError::Runtime(format!("invalid word handle {word_id}")))?
         .0;
 
+    let ifs_sep = if ctx.state.policy.dialect == DialectId::Bash {
+        Some(crate::expand::param::slice_ops::first_ifs_sep(ctx))
+    } else {
+        None
+    };
     let mut qualifiers = Vec::new();
     let mut out = Vec::new();
     for part in &word.parts {
         let frag = expand_part(ctx, unit, part, false, &mut qualifiers)?;
-        append_fragment_pattern(&frag, &mut out);
+        let sep: &[u8] = match &ifs_sep {
+            Some(s)
+                if !matches!(
+                    part,
+                    WordPart::Param(p) if crate::expand::param::keeps_elements_in_dquotes(unit, p)
+                ) =>
+            {
+                s.as_bytes()
+            }
+            _ => b" ",
+        };
+        append_fragment_pattern_sep(&frag, sep, &mut out);
     }
     Ok(SmallBytes::from(out))
 }

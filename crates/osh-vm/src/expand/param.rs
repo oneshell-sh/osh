@@ -45,7 +45,7 @@ pub(crate) fn expand_param<W: OsWorld, B: BuiltinDispatcher<W>>(
     in_double_quotes: bool,
 ) -> Result<WordFragment, VmError> {
     if let ParamOp::BadSubst(ref msg) = param.op {
-        return Err(bad_subst_error(msg));
+        return Err(bad_subst_error(ctx.state, msg));
     }
     if ctx.state.policy.array_base == ArrayBase::ZeroBased && has_unbraced_subscript(param) {
         let (base, suffix) = split_unbraced_ksh_subscripts(ctx, unit, param)?;
@@ -462,6 +462,12 @@ impl ParamEval<'_> {
                 let buckets = match target_sym.and_then(|s| ctx.state.interner.try_resolve(s)) {
                     Some(b"BASH_ALIASES") => osh_state::ALIAS_HASH_BUCKETS,
                     Some(b"BASH_CMDS") => osh_state::FILENAME_HASH_BUCKETS,
+                    _ if target_sym.is_some_and(|s| {
+                        ctx.state.scopes.bash_assoc_default_buckets.contains(&s)
+                    }) =>
+                    {
+                        osh_state::DEFAULT_HASH_BUCKETS
+                    }
                     _ => osh_state::ASSOC_HASH_BUCKETS,
                 };
                 osh_state::bash_hash::sort_assoc_pairs_bash_buckets(pairs, buckets);

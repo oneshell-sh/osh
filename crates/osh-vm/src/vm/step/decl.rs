@@ -27,6 +27,8 @@ const MAX_DENSE_ARRAY_LEN: usize = 1_048_576;
 
 struct DeclHeaderInfo<'a> {
     is_readonly: bool,
+    is_nameref: bool,
+    is_inherit: bool,
     is_global: bool,
     is_assoc: bool,
     is_array: bool,
@@ -206,12 +208,18 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                             ctx.state,
                             ctx.world,
                             cmd_name,
-                            (hdr.is_array, hdr.is_assoc, hdr.is_global),
+                            (hdr.is_array, hdr.is_assoc, hdr.is_global, hdr.is_inherit),
                             lookup_target_slot(ctx.state, sym, AssignScope::Local),
                             if cmd_name == b"local" {
                                 ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
                             } else {
-                                lookup_target_slot(ctx.state, sym, target_scope)
+                                lookup_target_or_inherited_slot(
+                                    ctx.state,
+                                    sym,
+                                    target_scope,
+                                    hdr.is_inherit,
+                                    hdr.is_global,
+                                )
                             },
                             &name,
                         )
@@ -394,7 +402,7 @@ fn commit_decl_operands<W: OsWorld, B: BuiltinDispatcher<W>>(
                         continue;
                     }
                 }
-                if hdr.is_readonly || finalize_on_err {
+                if hdr.is_readonly || hdr.is_nameref || finalize_on_err {
                     call_args.clear();
                     call_args.extend_from_slice(flags);
                     call_args.push(name);
@@ -598,25 +606,32 @@ fn lookup_target_slot(state: &ShellState, sym: Symbol, scope: AssignScope) -> Op
     if target != sym {
         return state.scopes.get(target, state.policy.scope_mode);
     }
-    match scope {
-        AssignScope::Global => {
-            let frame = state.scopes.global_frame();
-            let idx = frame.find_slot(sym)?;
-            match &frame.slots[idx] {
-                ScopeCell::Slot(slot) => Some(slot),
-                _ => None,
-            }
-        }
-        AssignScope::Local => {
-            let frame = &state.scopes.frames[state.scopes.active_local_frame_idx()];
-            let idx = frame.find_slot(sym)?;
-            match &frame.slots[idx] {
-                ScopeCell::Slot(slot) => Some(slot),
-                _ => None,
-            }
-        }
-        _ => state.scopes.get(sym, state.policy.scope_mode),
+    let frame = match scope {
+        AssignScope::Global => state.scopes.global_frame(),
+        AssignScope::Local => &state.scopes.frames[state.scopes.active_local_frame_idx()],
+        _ => return state.scopes.get(sym, state.policy.scope_mode),
+    };
+    let idx = frame.find_slot(sym)?;
+    match &frame.slots[idx] {
+        ScopeCell::Slot(slot) => Some(slot),
+        _ => None,
     }
+}
+
+fn lookup_target_or_inherited_slot(
+    state: &ShellState,
+    sym: Symbol,
+    target_scope: AssignScope,
+    is_inherit: bool,
+    is_global: bool,
+) -> Option<&VarSlot> {
+    lookup_target_slot(state, sym, target_scope).or_else(|| {
+        (!is_global
+            && target_scope == AssignScope::Local
+            && (is_inherit || state.get_bash_shopt("localvar_inherit") == Some(true)))
+        .then(|| state.scopes.get(sym, state.policy.scope_mode))
+        .flatten()
+    })
 }
 
 fn resolve_operand_is_assoc(
@@ -631,14 +646,17 @@ fn resolve_operand_is_assoc(
     if hdr.is_array {
         return false;
     }
-    lookup_target_slot(state, sym, target_scope).is_some_and(|slot| {
-        matches!(slot.value, Some(Value::AssocArray(_)))
-            || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC))
-    })
+    lookup_target_or_inherited_slot(state, sym, target_scope, hdr.is_inherit, hdr.is_global)
+        .is_some_and(|slot| {
+            matches!(slot.value, Some(Value::AssocArray(_)))
+                || (slot.value.is_none() && slot.flags.contains(VarFlags::ASSOC))
+        })
 }
 
 fn parse_decl_header<'a>(cmd_name: &'a [u8], flags: &[SmallBytes]) -> DeclHeaderInfo<'a> {
     let mut is_readonly = cmd_name == b"readonly";
+    let mut is_nameref = false;
+    let mut is_inherit = false;
     let mut is_global = false;
     let mut is_assoc = false;
     let mut is_array = false;
@@ -654,6 +672,10 @@ fn parse_decl_header<'a>(cmd_name: &'a [u8], flags: &[SmallBytes]) -> DeclHeader
             for &c in &b[1..] {
                 match c {
                     b'r' if enable => is_readonly = true,
+                    b'n' if enable && !matches!(cmd_name, b"export" | b"readonly") => {
+                        is_nameref = true;
+                    }
+                    b'I' => is_inherit = enable,
                     b'g' => is_global = enable,
                     b'A' => {
                         is_assoc = enable;
@@ -673,42 +695,42 @@ fn parse_decl_header<'a>(cmd_name: &'a [u8], flags: &[SmallBytes]) -> DeclHeader
         }
     }
 
-    if !is_readonly {
-        return DeclHeaderInfo {
-            is_readonly,
-            is_global,
-            is_assoc,
-            is_array,
-            pre_cmd: cmd_name,
-            pre_flags: flags.to_vec(),
-        };
-    }
-
-    let mut pre_flags = Vec::with_capacity(flags.len() + 1);
-    let pre_cmd = if cmd_name == b"readonly" {
-        b"declare".as_slice()
+    let (pre_cmd, pre_flags) = if !is_readonly && !is_nameref {
+        (cmd_name, flags.to_vec())
     } else {
-        cmd_name
-    };
-    past_double_dash = false;
-    for f in flags {
-        let b = f.as_bytes();
-        if !past_double_dash && b == b"--" {
-            past_double_dash = true;
-            pre_flags.push(f.clone());
-            continue;
-        }
-        if !past_double_dash && b.starts_with(b"-") && b.contains(&b'r') {
-            let stripped: Vec<u8> = b.iter().copied().filter(|&c| c != b'r').collect();
-            if stripped.len() > 1 {
-                pre_flags.push(SmallBytes::from(stripped));
+        let mut pre_flags = Vec::with_capacity(flags.len() + 1);
+        let pre_cmd = if cmd_name == b"readonly" {
+            b"declare".as_slice()
+        } else {
+            cmd_name
+        };
+        let mut past_double_dash = false;
+        for f in flags {
+            let b = f.as_bytes();
+            if !past_double_dash && b == b"--" {
+                past_double_dash = true;
+            } else if !past_double_dash
+                && b.starts_with(b"-")
+                && ((is_readonly && b.contains(&b'r')) || (is_nameref && b.contains(&b'n')))
+            {
+                let stripped: Vec<u8> = b
+                    .iter()
+                    .copied()
+                    .filter(|&c| !((is_readonly && c == b'r') || (is_nameref && c == b'n')))
+                    .collect();
+                if stripped.len() > 1 {
+                    pre_flags.push(SmallBytes::from(stripped));
+                }
+                continue;
             }
-            continue;
+            pre_flags.push(f.clone());
         }
-        pre_flags.push(f.clone());
-    }
+        (pre_cmd, pre_flags)
+    };
     DeclHeaderInfo {
         is_readonly,
+        is_nameref,
+        is_inherit,
         is_global,
         is_assoc,
         is_array,

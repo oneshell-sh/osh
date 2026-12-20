@@ -210,6 +210,8 @@ pub struct ScopeStack {
     pub bash_readonly_funcs: Vec<Symbol>,
     /// Argument indices (relative to `unset`) with unquoted outer brackets `ident[...]`.
     pub bash_unset_no_reexpand: Vec<usize>,
+    /// Bash associative arrays converted from scalars (use `DEFAULT_HASH_BUCKETS = 128`).
+    pub bash_assoc_default_buckets: Vec<Symbol>,
 }
 
 impl Default for ScopeStack {
@@ -240,6 +242,7 @@ impl ScopeStack {
             bash_exported_funcs: Vec::new(),
             bash_readonly_funcs: Vec::new(),
             bash_unset_no_reexpand: Vec::new(),
+            bash_assoc_default_buckets: Vec::new(),
         }
     }
 

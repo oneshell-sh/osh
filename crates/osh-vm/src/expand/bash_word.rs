@@ -202,6 +202,10 @@ pub(crate) fn append_fragment_scalar(frag: &WordFragment, sep: &[u8], buf: &mut 
 }
 
 pub(super) fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
+    append_fragment_pattern_sep(frag, b" ", buf);
+}
+
+pub(super) fn append_fragment_pattern_sep(frag: &WordFragment, sep: &[u8], buf: &mut Vec<u8>) {
     match frag {
         WordFragment::Single(segs) => {
             for s in segs {
@@ -210,8 +214,8 @@ pub(super) fn append_fragment_pattern(frag: &WordFragment, buf: &mut Vec<u8>) {
         }
         WordFragment::Splice(items) | WordFragment::Cartesian { items, .. } => {
             for (idx, segs) in items.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(b' ');
+                if idx > 0 && !sep.is_empty() {
+                    buf.extend_from_slice(sep);
                 }
                 for s in segs {
                     emit_pattern_segment(s, buf);
@@ -226,5 +230,63 @@ fn emit_pattern_segment(s: &Segment, buf: &mut Vec<u8>) {
         escape_pattern_bytes(s.bytes.as_bytes(), buf);
     } else {
         buf.extend_from_slice(s.bytes.as_bytes());
+    }
+}
+
+pub(super) fn is_unquoted_bash_array_ref(parts: &[osh_hir::WordPart]) -> bool {
+    let Some(osh_hir::WordPart::Literal {
+        bytes: head,
+        quoted: false,
+    }) = parts.first()
+    else {
+        return false;
+    };
+    let Some(osh_hir::WordPart::Literal {
+        bytes: tail,
+        quoted: false,
+    }) = parts.last()
+    else {
+        return false;
+    };
+    if !tail.as_bytes().ends_with(b"]") {
+        return false;
+    }
+    let hb = head.as_bytes();
+    let Some(open) = hb.iter().position(|&b| b == b'[') else {
+        return false;
+    };
+    osh_core::is_valid_ident(&hb[..open])
+}
+
+pub(super) fn starts_with_assign_literal(parts: &[osh_hir::WordPart]) -> bool {
+    let slice = match parts {
+        [osh_hir::WordPart::DoubleQuoted(inner)] => inner.as_slice(),
+        _ => parts,
+    };
+    match slice {
+        [
+            osh_hir::WordPart::Literal {
+                bytes,
+                quoted: false,
+            },
+            ..,
+        ] => {
+            let b = bytes.as_bytes();
+            let Some(eq_pos) = b.iter().position(|&c| c == b'=') else {
+                return false;
+            };
+            let name = b[..eq_pos].strip_suffix(b"+").unwrap_or(&b[..eq_pos]);
+            osh_core::is_valid_ident(name)
+        }
+        [
+            osh_hir::WordPart::Literal { bytes: lhs, .. },
+            osh_hir::WordPart::Literal { bytes: op, .. },
+            ..,
+        ] if matches!(op.as_bytes(), b"=" | b"+=") => {
+            let b = lhs.as_bytes();
+            let name = b.strip_suffix(b"+").unwrap_or(b);
+            osh_core::is_valid_ident(name)
+        }
+        _ => false,
     }
 }

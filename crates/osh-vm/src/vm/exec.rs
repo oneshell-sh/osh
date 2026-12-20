@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
-use osh_hir::{HirUnit, Stmt, StmtId};
+use osh_hir::{AssignScope, HirUnit, Stmt, StmtId};
 use osh_state::zsh_ext::ModuleFeatureKind;
 use osh_state::{TrapAction, TrapTrigger};
 use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
@@ -290,14 +290,32 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
         };
+        let patched_assigns;
+        let assigns: &[osh_hir::Assignment] = if dialect == DialectId::Bash
+            && cmd
+                .assigns
+                .iter()
+                .any(|a| a.scope == AssignScope::EnvPrefix)
+        {
+            patched_assigns = cmd
+                .assigns
+                .iter()
+                .cloned()
+                .map(|mut a| {
+                    if a.scope == AssignScope::EnvPrefix {
+                        a.scope = AssignScope::Default;
+                    }
+                    a
+                })
+                .collect::<smallvec::SmallVec<[osh_hir::Assignment; 4]>>();
+            &patched_assigns
+        } else {
+            &cmd.assigns
+        };
         let assign_res = if kw_words.is_empty() {
-            apply_assignments(ctx, unit, &cmd.assigns, false)
+            apply_assignments(ctx, unit, assigns, false)
         } else if crate::vm::step::keyword::apply_command_and_keyword_assigns(
-            ctx,
-            unit,
-            &cmd.assigns,
-            &kw_words,
-            false,
+            ctx, unit, assigns, &kw_words, false,
         )? {
             Ok(AssignOutcome::Ok)
         } else {

@@ -246,7 +246,25 @@ fn apply_bash_indexed_init<W: OsWorld, B: BuiltinDispatcher<W>>(
                     aborted = true;
                     break;
                 }
-                let idx = match coerce_scalar_to_arith(ctx, k_str.as_bytes(), 0) {
+                let arith_key;
+                let eff_k = if k_str.as_bytes().contains(&0x01) {
+                    let mut buf = Vec::with_capacity(k_str.len());
+                    let mut it = k_str.as_bytes().iter().copied();
+                    while let Some(b) = it.next() {
+                        if b == 0x01 {
+                            if let Some(next_b) = it.next() {
+                                buf.push(next_b);
+                            }
+                        } else {
+                            buf.push(b);
+                        }
+                    }
+                    arith_key = buf;
+                    arith_key.as_slice()
+                } else {
+                    k_str.as_bytes()
+                };
+                let idx = match coerce_scalar_to_arith(ctx, eff_k, 0) {
                     Ok(v) => v.to_int(),
                     Err(VmError::Arith(msg)) => {
                         crate::vm::diag::write_diag_stderr(

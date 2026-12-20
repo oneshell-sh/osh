@@ -347,6 +347,7 @@ impl ScopeStack {
         }
 
         let active_local = self.local_target_frame_idx();
+        self.bash_assoc_default_buckets.retain(|&s| s != resolved);
         self.frames[frame].ensure_index();
         if reveal_outer && frame > GLOBAL_FRAME_IDX && frame < active_local {
             if let Some(ref mut map) = self.frames[frame].index {

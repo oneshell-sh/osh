@@ -160,12 +160,13 @@ pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
     cmd_name: &[u8],
-    (is_array, is_assoc, is_global): (bool, bool, bool),
+    (is_array, is_assoc, is_global, is_inherit): (bool, bool, bool, bool),
     existing_local: Option<&osh_state::VarSlot>,
     existing_target: Option<&osh_state::VarSlot>,
     name: &SmallBytes,
 ) -> Option<bool> {
     let var = String::from_utf8_lossy(name.as_bytes());
+    let inherit_active = is_inherit || state.get_bash_shopt("localvar_inherit") == Some(true);
     if cmd_name == b"local" && existing_local.is_none() {
         if existing_target.is_some_and(|s| {
             !s.flags.contains(osh_state::VarFlags::LOCAL)
@@ -179,11 +180,14 @@ pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
             );
             return Some(true);
         }
-        return None;
+        if !inherit_active {
+            return None;
+        }
     }
     let existing = existing_target?;
     if existing.flags.contains(osh_state::VarFlags::READONLY) {
-        let pfx = ((is_array || is_assoc) && cmd_name != b"local")
+        let inherited_outer = existing_local.is_none() && inherit_active && !is_global;
+        let pfx = (((is_array || is_assoc) && cmd_name != b"local") || inherited_outer)
             .then(|| active_bash_fn_name(state))
             .flatten();
         write_diag_stderr(
@@ -192,7 +196,7 @@ pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
             pfx.as_deref(),
             format!("{var}: readonly variable").as_bytes(),
         );
-        return Some(cmd_name == b"local");
+        return Some(cmd_name == b"local" || inherited_outer);
     }
     let existing_is_assoc = existing.flags.contains(osh_state::VarFlags::ASSOC)
         || matches!(existing.value, Some(osh_state::Value::AssocArray(_)));
@@ -210,13 +214,14 @@ pub(crate) fn precheck_bash_compound_decl<W: OsWorld>(
     };
     if let Some(msg) = conflict {
         let pfx = active_bash_fn_name(state);
+        let in_fn = pfx.is_some();
         write_diag_stderr(
             state,
             world,
             pfx.as_deref(),
             format!("{var}: {msg}").as_bytes(),
         );
-        return Some(is_global || cmd_name == b"local");
+        return Some(in_fn);
     }
     None
 }

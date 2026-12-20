@@ -559,3 +559,43 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamVal::Scalar(joined)
     }
 }
+
+/// Emits Bash's circular/max-depth nameref warning and returns global fallback (or `Unset`).
+pub(crate) fn resolve_bash_nameref_cycle_expand<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    name: Symbol,
+) -> ParamVal {
+    let (is_circular, fallback) = ctx
+        .state
+        .scopes
+        .resolve_bash_nameref_cycle_fallback(name, ctx.state.policy.scope_mode);
+    let vname = ctx
+        .state
+        .interner
+        .try_resolve(name)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let msg = if is_circular {
+        format!("warning: {vname}: circular name reference")
+    } else {
+        format!(
+            "warning: {vname}: maximum nameref depth ({}) exceeded",
+            osh_state::MAX_NAMEREF_HOPS
+        )
+    };
+    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+    let Some(slot) = fallback else {
+        return ParamVal::Unset;
+    };
+    match slot.value.as_ref() {
+        None => ParamVal::Unset,
+        Some(Value::Scalar(s)) => ParamVal::Scalar(s.clone()),
+        Some(Value::Integer(n)) => ParamVal::Scalar(SmallBytes::from(n.to_string())),
+        Some(Value::Float(f)) => ParamVal::Scalar(SmallBytes::from(f.to_string())),
+        Some(Value::DenseArray(elems)) => ParamVal::Array(elems.clone()),
+        Some(Value::SparseArray(map)) => ParamVal::Array(map.values().cloned().collect()),
+        Some(Value::AssocArray(map)) => {
+            ParamVal::Assoc(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+    }
+}

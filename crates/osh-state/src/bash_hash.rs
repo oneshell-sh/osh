@@ -75,11 +75,22 @@ pub fn sort_assoc_pairs_bash_buckets(
 pub fn sorted_assoc_entries(
     map: &FxHashMap<SmallBytes, SmallBytes>,
 ) -> Vec<(&SmallBytes, &SmallBytes)> {
+    sorted_assoc_entries_buckets(map, ASSOC_HASH_BUCKETS)
+}
+
+/// Collects associative-array entries in GNU Bash 5.3 `hashlib.c` bucket traversal order
+/// starting from `initial_buckets` (`1024` for fresh associative arrays, `128` for converted
+/// scalar-to-associative arrays).
+#[must_use]
+pub fn sorted_assoc_entries_buckets(
+    map: &FxHashMap<SmallBytes, SmallBytes>,
+    initial_buckets: usize,
+) -> Vec<(&SmallBytes, &SmallBytes)> {
     let mut entries: Vec<(&SmallBytes, &SmallBytes)> = map.iter().collect();
     if entries.len() <= 1 {
         return entries;
     }
-    let mask = (effective_buckets(ASSOC_HASH_BUCKETS, entries.len()) - 1) as u32;
+    let mask = (effective_buckets(initial_buckets, entries.len()) - 1) as u32;
     entries.sort_unstable_by(|(ka, _), (kb, _)| {
         let ba = hash_string(ka.as_bytes()) & mask;
         let bb = hash_string(kb.as_bytes()) & mask;

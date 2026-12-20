@@ -470,8 +470,25 @@ impl ShellState {
                     None => self.disabled_patterns.clear(),
                 }
             }
+            let prev_ignoreeof =
+                self.policy.dialect == DialectId::Bash && self.extra_option("ignoreeof", false);
             if restore_options {
                 self.restore_options(saved_options.clone());
+                if self.policy.dialect == DialectId::Bash
+                    && !prev_ignoreeof
+                    && self.extra_option("ignoreeof", false)
+                {
+                    let sym = self.intern_str("IGNOREEOF");
+                    if self.scopes.get(sym, self.policy.scope_mode).is_none() {
+                        let policy = Arc::clone(&self.policy);
+                        let _ = self.scopes.set_var(
+                            sym,
+                            Value::Scalar(SmallBytes::from("10")),
+                            AssignScope::Default,
+                            &policy,
+                        );
+                    }
+                }
             }
             if restore_traps {
                 let keep_posix_exit = self.hot_opt(HotOptions::POSIX_TRAPS);

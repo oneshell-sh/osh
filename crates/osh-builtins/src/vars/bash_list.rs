@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use super::TypesetOpts;
 use super::bash_format::{
     format_bash_assignment, format_bash_declare_p_nameref, format_bash_declare_p_slot,
-    is_assoc_slot, is_indexed_slot,
+    format_bash_declare_p_slot_buckets, is_assoc_slot, is_indexed_slot,
 };
 use crate::util::{write_all_fd, write_builtin_stderr};
 
@@ -303,7 +303,19 @@ fn format_declaration(
                 format_bash_declare_p_slot(state.bash_quoter(), name, &cloned, posix_cmd, out);
                 return;
             }
-            format_bash_declare_p_slot(state.bash_quoter(), name, slot, posix_cmd, out)
+            let buckets = if state.scopes.bash_assoc_default_buckets.contains(&slot.name) {
+                osh_state::DEFAULT_HASH_BUCKETS
+            } else {
+                osh_state::ASSOC_HASH_BUCKETS
+            };
+            format_bash_declare_p_slot_buckets(
+                state.bash_quoter(),
+                name,
+                slot,
+                posix_cmd,
+                buckets,
+                out,
+            )
         }
         ScopeCell::Nameref {
             target,

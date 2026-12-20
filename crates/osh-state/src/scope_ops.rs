@@ -609,14 +609,17 @@ impl ScopeStack {
 
     /// Clears a slot on `unset_var`, preserving special exported global flags (e.g. `SHLVL`).
     pub(crate) fn clear_unset_cell(&mut self, frame: usize, slot: usize) {
-        if frame == GLOBAL_FRAME_IDX
-            && let ScopeCell::Slot(ref mut var_slot) = self.frames[frame].slots[slot]
-            && var_slot
-                .flags
-                .contains(VarFlags::SPECIAL | VarFlags::EXPORT)
-        {
-            var_slot.value = None;
-            return;
+        if let ScopeCell::Slot(ref mut var_slot) = self.frames[frame].slots[slot] {
+            let sym = var_slot.name;
+            self.bash_assoc_default_buckets.retain(|&s| s != sym);
+            if frame == GLOBAL_FRAME_IDX
+                && var_slot
+                    .flags
+                    .contains(VarFlags::SPECIAL | VarFlags::EXPORT)
+            {
+                var_slot.value = None;
+                return;
+            }
         }
         self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
     }

@@ -5,7 +5,7 @@ mod alias;
 pub(crate) use alias::{builtin_alias, builtin_unalias};
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_state::{CallSite, Message, ShellState, TrapTrigger};
+use osh_state::{CallSite, Message, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
@@ -76,6 +76,18 @@ pub(crate) fn builtin_exit<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     }
     state.last_status = code;
+    if state.policy.dialect == DialectId::Bash
+        && !state.trap_run.is_running(TrapTrigger::Exit)
+        && let Some(TrapAction::Run { source, dialect }) = state.traps.remove(TrapTrigger::Exit)
+    {
+        let res = osh_vm::run_trap_text(state, world, host, TrapTrigger::Exit, dialect, &source);
+        let _ = state.traps.remove(TrapTrigger::Exit);
+        if let Err(VmError::Exit(ex) | VmError::Control(ControlFlow::Exit(ex))) = res {
+            state.last_status = ex;
+            return Err(VmError::Exit(ex));
+        }
+        state.last_status = code;
+    }
     Err(VmError::Exit(code))
 }
 
@@ -712,38 +724,27 @@ fn is_let_subscript_arith_err(expr: &[u8], msg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{builtin_dot, run_source_nonfatal};
     use osh_core::{DialectId, ExitStatus, SmallBytes};
     use osh_state::ShellState;
     use osh_sys::MockWorld;
     use osh_vm::{NoopEvalHost, VmError};
-
-    use super::{builtin_dot, run_source_nonfatal};
 
     #[test]
     fn dot_aborts_shell_under_posix_builtins_but_command_dot_does_not() {
         let mut state = ShellState::new(DialectId::Zsh, false);
         state
             .set_zsh_option("posixbuiltins", true)
-            .expect("posixbuiltins option should exist");
-        let mut world = MockWorld::new();
-        let mut host = NoopEvalHost;
-
-        let err = builtin_dot(
-            &[SmallBytes::from("./nonexistent/file")],
-            &mut state,
-            &mut world,
-            &mut host,
+            .expect("posixbuiltins");
+        let (mut world, mut host) = (MockWorld::new(), NoopEvalHost);
+        let p = [SmallBytes::from("./nonexistent/file")];
+        assert!(matches!(
+            builtin_dot(&p, &mut state, &mut world, &mut host),
+            Err(VmError::Exit(ExitStatus::FAILURE))
+        ));
+        assert_eq!(
+            run_source_nonfatal(false, &p, &mut state, &mut world, &mut host).expect("nonfatal"),
+            ExitStatus::NOT_FOUND
         );
-        assert!(matches!(err, Err(VmError::Exit(ExitStatus::FAILURE))));
-
-        let res = run_source_nonfatal(
-            false,
-            &[SmallBytes::from("./nonexistent/file")],
-            &mut state,
-            &mut world,
-            &mut host,
-        )
-        .expect("command . should not abort shell");
-        assert_eq!(res, ExitStatus::NOT_FOUND);
     }
 }

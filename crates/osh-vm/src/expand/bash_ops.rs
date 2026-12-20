@@ -3,7 +3,7 @@
 
 pub(crate) mod transform;
 
-pub(crate) use transform::apply_bash_transform;
+pub(crate) use transform::{apply_bash_transform, resolve_bash_nameref_cycle_expand};
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
 use osh_hir::{CaseMode, HirUnit, WordId};
@@ -489,7 +489,17 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     if parts.len() == 1
         && let osh_hir::WordPart::Param(p) = &parts[0]
     {
-        return crate::expand::expand_param_scalar(ctx, unit, p);
+        let mut res = crate::expand::expand_param_scalar(ctx, unit, p)?;
+        if is_unquoted_bash_star_slice(p) && res.as_bytes().contains(&0x7f) {
+            res = SmallBytes::from(
+                res.as_bytes()
+                    .iter()
+                    .copied()
+                    .filter(|&b| b != 0x7f)
+                    .collect::<Vec<u8>>(),
+            );
+        }
+        return Ok(res);
     }
     let has_param = parts.iter().any(part_has_param);
     if !has_param {
@@ -499,22 +509,46 @@ pub(crate) fn expand_bash_word_scalar<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut qualifiers = Vec::new();
     let mut buf = Vec::new();
     for part in &parts {
-        append_bash_scalar_part(ctx, unit, part, sep.as_bytes(), &mut qualifiers, &mut buf)?;
+        append_bash_scalar_part(
+            ctx,
+            unit,
+            part,
+            false,
+            sep.as_bytes(),
+            &mut qualifiers,
+            &mut buf,
+        )?;
     }
     Ok(SmallBytes::from(buf))
+}
+
+fn is_unquoted_bash_star_slice(p: &osh_hir::ParamExpand) -> bool {
+    matches!(
+        p.op,
+        osh_hir::ParamOp::Slice { .. } | osh_hir::ParamOp::SliceText(_)
+    ) && (matches!(
+        p.target,
+        osh_hir::ParamTarget::Special(
+            osh_hir::SpecialParam::AllStar | osh_hir::SpecialParam::AllAt
+        )
+    ) || matches!(
+        p.subscript,
+        Some(osh_hir::Subscript::Star | osh_hir::Subscript::At)
+    ))
 }
 
 fn append_bash_scalar_part<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     part: &osh_hir::WordPart,
+    in_dq: bool,
     ifs_sep: &[u8],
     qualifiers: &mut Vec<crate::expand::ZshGlobQualifier>,
     buf: &mut Vec<u8>,
 ) -> Result<(), VmError> {
     if let osh_hir::WordPart::DoubleQuoted(inner) = part {
         for sub in inner {
-            append_bash_scalar_part(ctx, unit, sub, ifs_sep, qualifiers, buf)?;
+            append_bash_scalar_part(ctx, unit, sub, true, ifs_sep, qualifiers, buf)?;
         }
         return Ok(());
     }
@@ -527,7 +561,22 @@ fn append_bash_scalar_part<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         ifs_sep
     };
+    let start = buf.len();
     crate::expand::append_fragment_scalar(&frag, elem_sep, buf);
+    if !in_dq
+        && let osh_hir::WordPart::Param(p) = part
+        && is_unquoted_bash_star_slice(p)
+        && buf[start..].contains(&0x7f)
+    {
+        let mut w = start;
+        for r in start..buf.len() {
+            if buf[r] != 0x7f {
+                buf[w] = buf[r];
+                w += 1;
+            }
+        }
+        buf.truncate(w);
+    }
     Ok(())
 }
 
@@ -672,46 +721,4 @@ pub(crate) fn neg_slice_len_error(
             _ => neg.to_string(),
         });
     VmError::Runtime(format!("{expr}: substring expression < 0"))
-}
-
-/// Emits Bash's circular/max-depth nameref warning and returns global fallback (or `Unset`).
-pub(crate) fn resolve_bash_nameref_cycle_expand<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    name: Symbol,
-) -> ParamVal {
-    let (is_circular, fallback) = ctx
-        .state
-        .scopes
-        .resolve_bash_nameref_cycle_fallback(name, ctx.state.policy.scope_mode);
-    let vname = ctx
-        .state
-        .interner
-        .try_resolve(name)
-        .map(|b| String::from_utf8_lossy(b).into_owned())
-        .unwrap_or_default();
-    let msg = if is_circular {
-        format!("warning: {vname}: circular name reference")
-    } else {
-        format!(
-            "warning: {vname}: maximum nameref depth ({}) exceeded",
-            osh_state::MAX_NAMEREF_HOPS
-        )
-    };
-    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
-    let Some(slot) = fallback else {
-        return ParamVal::Unset;
-    };
-    match slot.value.as_ref() {
-        None => ParamVal::Unset,
-        Some(osh_state::Value::Scalar(s)) => ParamVal::Scalar(s.clone()),
-        Some(osh_state::Value::Integer(n)) => ParamVal::Scalar(SmallBytes::from(n.to_string())),
-        Some(osh_state::Value::Float(f)) => ParamVal::Scalar(SmallBytes::from(f.to_string())),
-        Some(osh_state::Value::DenseArray(elems)) => ParamVal::Array(elems.clone()),
-        Some(osh_state::Value::SparseArray(map)) => {
-            ParamVal::Array(map.values().cloned().collect())
-        }
-        Some(osh_state::Value::AssocArray(map)) => {
-            ParamVal::Assoc(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        }
-    }
 }

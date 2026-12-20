@@ -187,14 +187,22 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::CaseMod { mode, pattern } => {
             bash_ops::apply_bash_case_mod(ctx, unit, val, *mode, *pattern)
         }
-        ParamOp::BadSubst(msg) => Err(bad_subst_error(msg)),
+        ParamOp::BadSubst(msg) => Err(bad_subst_error(ctx.state, msg)),
     }
 }
 
-pub(super) fn bad_subst_error(msg: &SmallBytes) -> VmError {
-    VmError::Runtime(if msg.is_empty() {
+pub(super) fn bad_subst_error(state: &osh_state::ShellState, msg: &SmallBytes) -> VmError {
+    let text = if msg.is_empty() {
         "bad substitution".to_owned()
     } else {
         String::from_utf8_lossy(msg.as_bytes()).into_owned()
-    })
+    };
+    if state.policy.dialect == DialectId::Bash
+        && !state.interactive
+        && state.eval_context.is_empty()
+    {
+        VmError::Fatal(text)
+    } else {
+        VmError::Runtime(text)
+    }
 }

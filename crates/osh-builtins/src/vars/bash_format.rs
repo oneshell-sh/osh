@@ -55,7 +55,7 @@ pub(super) fn format_bash_assignment(
     out.push(b'=');
     match value {
         Value::DenseArray(_) | Value::SparseArray(_) | Value::AssocArray(_) => {
-            format_bash_declare_rhs(quoter, value, out);
+            format_bash_declare_rhs(quoter, value, osh_state::ASSOC_HASH_BUCKETS, out);
         }
         Value::Scalar(_) | Value::Integer(_) | Value::Float(_) => {
             let text = value.to_scalar_bytes(b' ');
@@ -74,6 +74,25 @@ pub(super) fn format_bash_declare_p_slot(
     name: &[u8],
     slot: &VarSlot,
     posix_cmd: Option<&str>,
+    out: &mut Vec<u8>,
+) {
+    format_bash_declare_p_slot_buckets(
+        quoter,
+        name,
+        slot,
+        posix_cmd,
+        osh_state::ASSOC_HASH_BUCKETS,
+        out,
+    );
+}
+
+/// Formats a Bash `declare -p` line for a `VarSlot` using an explicit initial assoc bucket count.
+pub(super) fn format_bash_declare_p_slot_buckets(
+    quoter: BashQuoter,
+    name: &[u8],
+    slot: &VarSlot,
+    posix_cmd: Option<&str>,
+    initial_buckets: usize,
     out: &mut Vec<u8>,
 ) {
     let mut letters = bash_attribute_letters(slot);
@@ -107,7 +126,7 @@ pub(super) fn format_bash_declare_p_slot(
     out.extend_from_slice(name);
     if let Some(ref val) = slot.value {
         out.push(b'=');
-        format_bash_declare_rhs(quoter, val, out);
+        format_bash_declare_rhs(quoter, val, initial_buckets, out);
     }
     out.push(b'\n');
 }
@@ -159,7 +178,12 @@ pub(super) fn format_bash_declare_p_nameref(
     out.push(b'\n');
 }
 
-fn format_bash_declare_rhs(quoter: BashQuoter, val: &Value, out: &mut Vec<u8>) {
+fn format_bash_declare_rhs(
+    quoter: BashQuoter,
+    val: &Value,
+    initial_buckets: usize,
+    out: &mut Vec<u8>,
+) {
     match val {
         Value::Scalar(s) => quoter.double(s.as_bytes(), out),
         Value::Integer(n) => quoter.double(n.to_string().as_bytes(), out),
@@ -188,7 +212,7 @@ fn format_bash_declare_rhs(quoter: BashQuoter, val: &Value, out: &mut Vec<u8>) {
         }
         Value::AssocArray(map) => {
             out.push(b'(');
-            for (k, v) in osh_state::sorted_assoc_entries(map) {
+            for (k, v) in osh_state::bash_hash::sorted_assoc_entries_buckets(map, initial_buckets) {
                 out.push(b'[');
                 let key = k.as_bytes();
                 if quoter.needs_quotes(key) || key == b"@" {

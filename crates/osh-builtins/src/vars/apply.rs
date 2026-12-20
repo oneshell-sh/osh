@@ -734,6 +734,14 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         } else if is_bash && matches!(name_b, b"BASHOPTS" | b"SHELLOPTS") {
             super::bash_set::refresh_exported_bash_opt_var(state, name_b);
         }
+        if is_bash
+            && opts.assoc
+            && !existing_is_assoc
+            && exists_in_target_slot
+            && !state.scopes.bash_assoc_default_buckets.contains(&sym)
+        {
+            state.scopes.bash_assoc_default_buckets.push(sym);
+        }
     }
 
     Ok(status)

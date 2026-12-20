@@ -272,7 +272,9 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
         Vec::new()
     };
 
-    let mut script = Vec::with_capacity(name_b.len() + rhs.len() + 4);
+    let pad = state.current_lineno.saturating_sub(1) as usize;
+    let mut script = vec![b'\n'; pad];
+    script.reserve(name_b.len() + rhs.len() + 4);
     script.extend_from_slice(name_b);
     script.extend_from_slice(if append { b"+=" } else { b"=" });
     script.extend_from_slice(rhs);

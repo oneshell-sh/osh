@@ -9,6 +9,17 @@ use std::sync::Arc;
 
 use crate::util::{eval_arith_int_arg, is_valid_ident, write_builtin_stderr, write_shell_stderr};
 
+fn split_target(target: &[u8], dialect: DialectId) -> Option<(&[u8], &[u8])> {
+    if dialect == DialectId::Bash {
+        let open = target.iter().position(|&b| b == b'[')?;
+        if target.ends_with(b"]") && is_valid_ident(&target[..open]) {
+            return Some((&target[..open], &target[open + 1..target.len() - 1]));
+        }
+        return None;
+    }
+    split_subscript(target)
+}
+
 /// Returns `true` if `target` is `name` or `name[subscript]`, and reports it otherwise.
 pub(crate) fn check_target<W: OsWorld>(
     cmd: &str,
@@ -16,7 +27,7 @@ pub(crate) fn check_target<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> bool {
-    let name = split_subscript(target).map_or(target, |(name, _)| name);
+    let name = split_target(target, state.policy.dialect).map_or(target, |(name, _)| name);
     if is_valid_ident(name) {
         return true;
     }
@@ -44,7 +55,7 @@ pub(crate) fn assign_target<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<bool, VmError> {
     let policy = state.policy.clone();
-    let Some((name, subscript)) = split_subscript(target) else {
+    let Some((name, subscript)) = split_target(target, policy.dialect) else {
         let sym = state.intern(target);
         store_text(sym, text, state, world, host)?;
         return Ok(true);
@@ -67,6 +78,9 @@ pub(crate) fn assign_target<W: OsWorld>(
     if matches!(container, Value::AssocArray(_)) {
         container.set_assoc(SmallBytes::from_slice(subscript), text);
     } else {
+        if state.policy.dialect == DialectId::Bash && matches!(subscript, b"@" | b"*") {
+            return report_bad_element(StateError::BadSubscript, name, subscript, state, world);
+        }
         let index = eval_arith_int_arg(subscript, state, world, host)?;
         if let Err(err) = container.set_indexed(index, policy.array_base, text) {
             return report_bad_element(err, name, subscript, state, world);
