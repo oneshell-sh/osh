@@ -372,6 +372,17 @@ fn write_print_output<W: OsWorld>(
     match write_all_fd(world, fd, data) {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(e) if e.errno() == crate::util::ERRNO_EBADF => {
+            if state.policy.dialect == DialectId::Bash {
+                if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        "echo",
+                        &format!("write error: {}", e.reason()),
+                    );
+                }
+                return Ok(ExitStatus::FAILURE);
+            }
             if !(fd == Fd::STDOUT && state.cmd_closed_stdout) {
                 write_shell_stderr(state, world, "write error: bad file descriptor");
             }

@@ -14,7 +14,7 @@ use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
 use crate::private_fd::{PrivateFdHandle, PrivateFdTable, TraceSink};
-use crate::scope::{FuncExitTrap, ScopeFrame, ScopeKind, ScopeStack};
+use crate::scope::{FuncExitTrap, ScopeCell, ScopeFrame, ScopeKind, ScopeStack};
 use crate::tables::{
     AliasTable, FuncTable, FunctionEntry, JobTable, ModuleRegistry, TrapTable, TrapTrigger,
     ZshHookTable,
@@ -598,6 +598,27 @@ impl ShellState {
             self.functions_mut().remove(sym);
             self.unrecord_trap_fn(sym);
         }
+    }
+
+    /// Unbinds a Bash coproc's `<name>_PID` variable directly without following namerefs or
+    /// checking readonly status (matching GNU Bash `coproc_unsetvars` `makunbound`).
+    pub fn unset_bash_coproc_pid_var(&mut self, pid_sym: Symbol) {
+        let Some((frame, slot)) = self
+            .scopes
+            .find_cell_in_visible_frames(pid_sym, self.policy.scope_mode)
+        else {
+            return;
+        };
+        if matches!(
+            self.scopes.frames[frame].slots[slot],
+            ScopeCell::UnsetShadow
+        ) {
+            return;
+        }
+        self.scopes.frames[frame].ensure_index();
+        self.scopes.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+        self.scopes.bump_epoch_pub();
+        self.scopes.mark_export_change(frame);
     }
 
     /// Returns `true` if a subshell may execute `EXIT` traps on exit (`false` when Bash

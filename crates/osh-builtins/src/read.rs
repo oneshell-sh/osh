@@ -2,7 +2,7 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ShellState, StateError, Value};
+use osh_state::{ShellState, StateError, Value, VarFlags};
 use osh_sys::{CtypeLocale, OsWorld, SysError};
 use osh_vm::{EvalHost, VmError, element_text, store_text};
 
@@ -367,6 +367,21 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 );
                 return Ok(ExitStatus::FAILURE);
             }
+            if let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                && (slot.flags.contains(VarFlags::ASSOC)
+                    || matches!(slot.value, Some(Value::AssocArray(_))))
+            {
+                if let Some(s) = scratch_owned {
+                    restore_read_scratch(state, s);
+                }
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "read",
+                    &format!("{}: not an indexed array", String::from_utf8_lossy(target)),
+                );
+                return Ok(ExitStatus::FAILURE);
+            }
         }
         let fields = split_ifs_all_escaped(line, &ifs, loc, bash, &escaped_mask);
         if echo_output {
@@ -538,8 +553,7 @@ fn check_bash_target<W: OsWorld>(
     let valid = if let Some((base, _)) = osh_core::split_subscript(target)
         && is_valid_ident(base)
     {
-        state.get_bash_shopt("assoc_expand_once") == Some(true)
-            || valid_bash_subscript_syntax(target, base.len())
+        valid_bash_subscript_syntax(target, base.len())
     } else {
         false
     };

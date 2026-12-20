@@ -144,6 +144,6 @@ echo "up_after=$UP"
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "line=[  a:b  ] ifs=[:]\ninner\nfoo_after=outer\nro_rc=1 ro=fixed\nup_ok=1\nup_after=INIT\n"
+        "line=[  a:b  ] ifs=[:]\ninner\nfoo_after=outer\nro_rc=0 ro=fixed\nup_ok=1\nup_after=INIT\n"
     );
 }

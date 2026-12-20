@@ -403,7 +403,11 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         }
         finish_wait_chld(completed, chld_fired, state, world, host)?;
         osh_vm::notify_done_jobs(state, world);
-        let _ = state.jobs.reap_done();
+        for entry in state.jobs.reap_done() {
+            for pid in entry.pids {
+                super::wait::cleanup_bash_coproc_for_pid(state, world, pid);
+            }
+        }
         return Ok(ExitStatus::SUCCESS);
     }
 

@@ -113,6 +113,7 @@ pub(super) fn unset_array_element<W: OsWorld>(
             let expanded;
             let eff_key = if is_bash
                 && !state.get_bash_shopt("assoc_expand_once").unwrap_or(false)
+                && !map.contains_key(key)
                 && (key.contains(&b'$')
                     || key.contains(&b'`')
                     || key.contains(&b'\\')

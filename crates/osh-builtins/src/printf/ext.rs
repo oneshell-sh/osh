@@ -384,8 +384,7 @@ pub(super) fn check_printf_target<W: OsWorld>(
     let valid = if let Some((base, _)) = split_subscript(target)
         && is_valid_ident(base)
     {
-        state.get_bash_shopt("assoc_expand_once") == Some(true)
-            || valid_printf_subscript(target, base.len())
+        valid_printf_subscript(target, base.len())
     } else {
         false
     };

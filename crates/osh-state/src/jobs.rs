@@ -31,6 +31,7 @@ pub struct JobEntry {
 #[derive(Clone, Eq, PartialEq, Debug)]
 struct BashCoproc {
     name: Symbol,
+    pid_sym: Symbol,
     pid: Pid,
     rfd: Option<Fd>,
     wfd: Option<Fd>,
@@ -302,9 +303,10 @@ impl JobTable {
     }
 
     /// Registers an active Bash coprocess for FD-close (`-1`) and wait cleanup.
-    pub fn push_bash_coproc(&mut self, name: Symbol, pid: Pid, rfd: Fd, wfd: Fd) {
+    pub fn push_bash_coproc(&mut self, name: Symbol, pid_sym: Symbol, pid: Pid, rfd: Fd, wfd: Fd) {
         self.bash_coprocs.push(BashCoproc {
             name,
+            pid_sym,
             pid,
             rfd: Some(rfd),
             wfd: Some(wfd),
@@ -326,13 +328,13 @@ impl JobTable {
         None
     }
 
-    /// Removes and returns `(name_sym, rfd, wfd)` for the Bash coprocess owned by `pid`, if any.
+    /// Removes and returns `(name_sym, pid_sym, rfd, wfd)` for the Bash coprocess owned by `pid`.
     pub fn take_bash_coproc_by_pid(
         &mut self,
         pid: Pid,
-    ) -> Option<(Symbol, Option<Fd>, Option<Fd>)> {
+    ) -> Option<(Symbol, Symbol, Option<Fd>, Option<Fd>)> {
         let idx = self.bash_coprocs.iter().position(|c| c.pid == pid)?;
         let c = self.bash_coprocs.swap_remove(idx);
-        Some((c.name, c.rfd, c.wfd))
+        Some((c.name, c.pid_sym, c.rfd, c.wfd))
     }
 }

@@ -190,7 +190,8 @@ fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
                         extract_indexed_subscript(ctx, unit, flat, idx, byte_off + 1)?
                 {
                     if extracted.cmdsub {
-                        let tok = String::from_utf8_lossy(extracted.bytes.as_bytes());
+                        let tok =
+                            String::from_utf8_lossy(extracted.bytes.as_bytes().trim_ascii_start());
                         return Err(VmError::Arith(format!(
                             "{tok}: arithmetic syntax error: operand expected (error token is \"{tok}\")"
                         )));

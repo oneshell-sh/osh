@@ -14,9 +14,10 @@ use std::marker::PhantomData;
 
 use osh_core::{DialectId, Interner, SmallBytes, Span};
 use osh_hir::{
-    ArithId, GlobPart, HirUnit, ParamExpand, ProcSubstDir, Reworded, StmtId, TildePrefix, WordExpr,
-    WordId, WordPart,
+    ArithId, BraceExpr, GlobPart, HirUnit, ParamExpand, ProcSubstDir, Reworded, StmtId,
+    TildePrefix, WordExpr, WordId, WordPart,
 };
+use smallvec::smallvec;
 
 use crate::context::{Diagnostic, DiagnosticDetail, DiagnosticKind, HereDocQueue, SyntaxView};
 use crate::cursor::SourceText;
@@ -425,6 +426,27 @@ fn parse_word<S: WordSyntax>(
     let globs = matches!(mode, WordMode::Normal | WordMode::Cond | WordMode::Pattern);
     if !raw.is_empty() && raw.iter().all(|&b| is_plain(b)) {
         return Ok(WordExpr::literal(raw, !globs));
+    }
+    if mode == WordMode::Normal
+        && !S::ZSH
+        && !options.ignore_braces
+        && ctx.has_extensions()
+        && raw.contains(&b'"')
+        && raw.contains(&b'{')
+        && raw.contains(&b'}')
+        && raw.windows(2).any(|w| w == b"${")
+        && let Some(branches) = glob::try_expand_cross_quote_brace(raw)
+    {
+        let mut word_ids: smallvec::SmallVec<[WordId; 4]> =
+            smallvec::SmallVec::with_capacity(branches.len());
+        for branch in branches {
+            let w = parse_word_expr(&branch, span, ctx)?;
+            word_ids.push(ctx.unit.alloc_word(w, span));
+        }
+        return Ok(WordExpr {
+            parts: smallvec![WordPart::Brace(Box::new(BraceExpr::Alternation(word_ids)))],
+            concat_override: None,
+        });
     }
     let has_files = matches!(
         mode,

@@ -437,7 +437,9 @@ pub(super) fn exec_flow_stmt<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state.last_status = ExitStatus::FAILURE;
                     return Err(VmError::Exit(ExitStatus::FAILURE));
                 }
-                if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                if ctx.state.policy.dialect == osh_core::DialectId::Bash
+                    && !ctx.state.extra_option("posix", false)
+                {
                     crate::vm::diag::write_diag_stderr(
                         ctx.state,
                         ctx.world,
@@ -485,12 +487,14 @@ pub(super) fn maybe_handle_orphan_loop_flow<W: OsWorld>(
     } else {
         "continue"
     };
-    crate::vm::diag::write_diag_stderr(
-        state,
-        world,
-        Some(kw),
-        b"only meaningful in a `for', `while', or `until' loop",
-    );
+    if !state.extra_option("posix", false) {
+        crate::vm::diag::write_diag_stderr(
+            state,
+            world,
+            Some(kw),
+            b"only meaningful in a `for', `while', or `until' loop",
+        );
+    }
     state.last_status = ExitStatus::SUCCESS;
     Some(crate::error::ControlFlow::Normal)
 }

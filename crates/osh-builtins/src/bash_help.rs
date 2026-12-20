@@ -512,7 +512,8 @@ fn show_help_list<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<(), V
                 ' '
             };
             let rsyn = if right.synopsis.len() > 36 {
-                format!("{}>", &right.synopsis[..36])
+                let take = if right.synopsis.len() == 37 { 35 } else { 36 };
+                format!("{}>", &right.synopsis[..take])
             } else {
                 right.synopsis.to_owned()
             };

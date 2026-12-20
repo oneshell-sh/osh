@@ -159,8 +159,19 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .scopes
         .export_env_pairs_cached(&ctx.state.interner);
-    let (argv0_env, custom_envp) =
+    let (argv0_env, mut custom_envp) =
         crate::vm::unwind::prepare_child_env_and_argv0(ctx.state, &base_envp, ctx.vm.in_tail_exec);
+    if ctx.state.policy.dialect == DialectId::Bash
+        && let Ok(under) =
+            NulFreeBytes::new([b"_=".as_slice(), program.as_bytes()].concat().as_slice())
+    {
+        let owned = custom_envp.get_or_insert_with(|| base_envp.to_vec());
+        if let Some(slot) = owned.iter_mut().find(|e| e.as_bytes().starts_with(b"_=")) {
+            *slot = under;
+        } else {
+            owned.push(under);
+        }
+    }
     let envp: &[NulFreeBytes] = custom_envp.as_deref().unwrap_or(&base_envp);
     let first_arg =
         argv0_env.or_else(|| login_dash.then(|| SmallBytes::from([b"-", cmd].concat())));

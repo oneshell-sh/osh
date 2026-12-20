@@ -66,8 +66,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
             );
         }
-        let statuses = if let Some(sts) =
-            try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
+        let statuses = if !ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
+            && let Some(sts) =
+                try_exec_pipeline_posix_spawn(ctx, unit, stmt_id, stages, pipe_stderr, &pipes)?
         {
             sts
         } else {

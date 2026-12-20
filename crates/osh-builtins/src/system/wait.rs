@@ -8,7 +8,7 @@ use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use super::jobs::{finish_wait_chld, poll_job_states, poll_wait_interrupt, resolve_jobs_spec};
-use crate::util::{parse_int_arg, write_builtin_stderr};
+use crate::util::{parse_int_arg, write_builtin_stderr, write_shell_stderr};
 
 pub(super) fn assign_wait_pid_var<W: OsWorld>(
     state: &mut ShellState,
@@ -216,7 +216,7 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     if state.policy.dialect != DialectId::Bash {
         return;
     }
-    let Some((name_sym, rfd, wfd)) = state.jobs.take_bash_coproc_by_pid(pid) else {
+    let Some((name_sym, pid_sym, rfd, wfd)) = state.jobs.take_bash_coproc_by_pid(pid) else {
         return;
     };
     if let Some(fd) = rfd {
@@ -225,13 +225,21 @@ pub(super) fn cleanup_bash_coproc_for_pid<W: OsWorld>(
     if let Some(fd) = wfd {
         let _ = world.close_fd(fd);
     }
-    let mut pid_name = state
-        .interner
-        .try_resolve(name_sym)
-        .unwrap_or(b"COPROC")
-        .to_vec();
-    pid_name.extend_from_slice(b"_PID");
-    let pid_sym = state.intern(&pid_name);
-    let _ = state.scopes.unset_var(name_sym, state.policy.scope_mode);
-    let _ = state.scopes.unset_var(pid_sym, state.policy.scope_mode);
+    if let Err(err) = state
+        .scopes
+        .unset_var_bash(name_sym, state.policy.scope_mode, true)
+    {
+        if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
+            let text = String::from_utf8_lossy(state.interner.resolve(name_sym)).into_owned();
+            write_shell_stderr(
+                state,
+                world,
+                &format!("{text}: cannot unset: readonly variable"),
+            );
+        } else {
+            let msg = state.describe_error(&err);
+            write_shell_stderr(state, world, &msg);
+        }
+    }
+    state.unset_bash_coproc_pid_var(pid_sym);
 }

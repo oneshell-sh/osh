@@ -110,7 +110,11 @@ pub(crate) fn apply_command_and_keyword_assigns<W: OsWorld, B: BuiltinDispatcher
 }
 
 /// Returns `true` when Bash prefix assignments on `argv` should persist in the caller scope.
-pub(crate) fn bash_assigns_outlive(argv: &[SmallBytes], dialect: DialectId) -> bool {
+pub(crate) fn bash_assigns_outlive(
+    argv: &[SmallBytes],
+    dialect: DialectId,
+    in_function: bool,
+) -> bool {
     if dialect != DialectId::Bash || argv.is_empty() {
         return false;
     }
@@ -118,14 +122,19 @@ pub(crate) fn bash_assigns_outlive(argv: &[SmallBytes], dialect: DialectId) -> b
     if head == b"export" {
         return true;
     }
-    matches!(head, b"declare" | b"typeset")
-        && argv[1..]
-            .iter()
-            .take_while(|a| a.as_bytes() != b"--")
-            .any(|a| {
-                let b = a.as_bytes();
-                b.starts_with(b"-") && b[1..].contains(&b'x')
-            })
+    if !matches!(head, b"declare" | b"typeset") {
+        return false;
+    }
+    let mut has_x = false;
+    let mut has_g = false;
+    for a in argv[1..].iter().take_while(|a| a.as_bytes() != b"--") {
+        let b = a.as_bytes();
+        if b.starts_with(b"-") {
+            has_x |= b[1..].contains(&b'x');
+            has_g |= b[1..].contains(&b'g');
+        }
+    }
+    has_x && (!in_function || has_g)
 }
 
 pub(crate) fn exec_bash_jobspec<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -174,6 +183,7 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     assigns: &[osh_hir::Assignment],
     outlive_command: bool,
+    is_posix_special: bool,
     keep_pushed: bool,
 ) -> Result<PrefixEnv, VmError> {
     if !outlive_command {
@@ -194,7 +204,11 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
                 a
             })
             .collect();
-        apply_assignments(ctx, unit, &patched, false)
+        let res = apply_assignments(ctx, unit, &patched, false);
+        if is_posix_special && matches!(res, Ok(AssignOutcome::Ok)) {
+            propagate_posix_special_out_of_tempenv(ctx.state, &patched);
+        }
+        res
     } else {
         apply_assignments(ctx, unit, assigns, !outlive_command)
     };
@@ -244,5 +258,46 @@ pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             Err(err)
         }
+    }
+}
+
+fn propagate_posix_special_out_of_tempenv(
+    state: &mut osh_state::ShellState,
+    assigns: &[osh_hir::Assignment],
+) {
+    for assign in assigns {
+        let osh_hir::AssignTarget::Var(sym) = assign.target else {
+            continue;
+        };
+        let top_idx = (0..state.scopes.frames.len())
+            .rev()
+            .find(|&i| state.scopes.frames[i].find_slot(sym).is_some());
+        let Some(top_idx) = top_idx else {
+            continue;
+        };
+        if !matches!(state.scopes.frames[top_idx].kind, ScopeKind::TempEnv) {
+            continue;
+        }
+        let cloned_val = state.scopes.frames[top_idx].find_slot(sym).and_then(|si| {
+            match &state.scopes.frames[top_idx].slots[si] {
+                osh_state::ScopeCell::Slot(s) => s.value.clone(),
+                _ => None,
+            }
+        });
+        let Some(val) = cloned_val else {
+            continue;
+        };
+        let mut temp_frames: Vec<(usize, ScopeFrame)> = Vec::new();
+        for idx in (0..state.scopes.frames.len()).rev() {
+            if matches!(state.scopes.frames[idx].kind, ScopeKind::TempEnv) {
+                temp_frames.push((idx, state.scopes.frames.remove(idx)));
+            }
+        }
+        let policy = state.policy.clone();
+        let _ = state.scopes.set_var(sym, val, AssignScope::Export, &policy);
+        for (idx, frame) in temp_frames.into_iter().rev() {
+            state.scopes.frames.insert(idx, frame);
+        }
+        state.scopes.invalidate_env_cache();
     }
 }

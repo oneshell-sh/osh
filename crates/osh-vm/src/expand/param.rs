@@ -624,11 +624,21 @@ impl ParamEval<'_> {
             mixed_glob_segments = None;
         }
 
+        let preserve_dquote_arr = !flags.type_name
+            && param.subscript.is_none()
+            && matches!(param.target, ParamTarget::Named(sym) if ctx
+                .state
+                .scopes
+                .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
+                .ok()
+                .flatten()
+                .is_some_and(|(_, sub)| sub.as_bytes() == b"@"));
+
         Ok(ParamEvalFull {
             val,
             fallback_word: None,
             mixed_glob_segments,
-            preserve_dquote_arr: false,
+            preserve_dquote_arr,
             force_glob,
         })
     }

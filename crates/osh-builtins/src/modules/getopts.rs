@@ -115,10 +115,6 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
 
     let Some(sp) = spec_pos else {
         advance_getopts_cursor(state, optind, pos, arg_b.len(), posix_builtins)?;
-        if let Some(st) = store_getopts_var(state, world, var_name, SmallBytes::from("?"), &policy)?
-        {
-            return Ok(st);
-        }
         if silent {
             state.scopes.set_var(
                 optarg_sym,
@@ -142,6 +138,10 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
                 );
                 let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
             }
+        }
+        if let Some(st) = store_getopts_var(state, world, var_name, SmallBytes::from("?"), &policy)?
+        {
+            return Ok(st);
         }
         return Ok(ExitStatus::SUCCESS);
     };

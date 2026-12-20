@@ -222,7 +222,13 @@ pub(crate) fn step_select_next<W: OsWorld>(
             .and_then(|idx| items.get(idx))
             .cloned()
             .unwrap_or_default();
-        assign_bash_or_zsh_for_var(state, world, host, var, chosen)?;
+        if !assign_bash_or_zsh_for_var(state, world, host, var, chosen)? {
+            if let Some(active) = frame.loop_stack.last_mut() {
+                active.ran_body = true;
+                active.last_body_status = ExitStatus::FAILURE;
+            }
+            frame.pc = exit_pc as usize;
+        }
         return Ok(());
     }
 }
@@ -273,10 +279,24 @@ pub(crate) fn step_for_in_next<W: OsWorld>(
             }
             let first_v = vals.remove(0);
             trace_loop_value(state, world, host, var, first_v.as_bytes());
-            assign_bash_or_zsh_for_var(state, world, host, var, first_v)?;
+            if !assign_bash_or_zsh_for_var(state, world, host, var, first_v)? {
+                if let Some(active) = frame.loop_stack.last_mut() {
+                    active.ran_body = true;
+                    active.last_body_status = ExitStatus::FAILURE;
+                }
+                frame.pc = exit_pc as usize;
+                return Ok(());
+            }
             for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
                 trace_loop_value(state, world, host, ev_sym, ev_val.as_bytes());
-                assign_bash_or_zsh_for_var(state, world, host, ev_sym, ev_val)?;
+                if !assign_bash_or_zsh_for_var(state, world, host, ev_sym, ev_val)? {
+                    if let Some(active) = frame.loop_stack.last_mut() {
+                        active.ran_body = true;
+                        active.last_body_status = ExitStatus::FAILURE;
+                    }
+                    frame.pc = exit_pc as usize;
+                    return Ok(());
+                }
             }
         }
         None => frame.pc = exit_pc as usize,
@@ -322,7 +342,7 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
     var: osh_core::Symbol,
     val: SmallBytes,
-) -> Result<(), VmError> {
+) -> Result<bool, VmError> {
     if state.policy.dialect == DialectId::Bash {
         if let Some(name) = state.interner.try_resolve(var) {
             let valid = !name.is_empty()
@@ -344,6 +364,22 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
             .lookup_nameref_cell(var, state.policy.scope_mode)
         {
             let b = val.as_bytes();
+            let valid_target = if let Some(lb) = b.iter().position(|&c| c == b'[')
+                && b.ends_with(b"]")
+            {
+                let base = &b[..lb];
+                let sub = &b[lb + 1..b.len() - 1];
+                osh_core::is_valid_ident(base) && !sub.is_empty()
+            } else {
+                osh_core::is_valid_ident(b)
+            };
+            if !valid_target {
+                let s = String::from_utf8_lossy(b);
+                let msg = format!("`{s}': not a valid identifier");
+                crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
+                state.last_status = ExitStatus::FAILURE;
+                return Ok(false);
+            }
             let (target_sym, sub) = if let Some(lb) = b.iter().position(|&c| c == b'[')
                 && b.ends_with(b"]")
             {
@@ -356,10 +392,11 @@ fn assign_bash_or_zsh_for_var<W: OsWorld>(
             state
                 .scopes
                 .declare_nameref_in_frame(frame_idx, var, target_sym, sub, flags);
-            return Ok(());
+            return Ok(true);
         }
     }
-    assign_for_var(state, world, host, var, val)
+    assign_for_var(state, world, host, var, val)?;
+    Ok(true)
 }
 
 /// The loop whose iterator the instruction before `pc` advances.
@@ -385,6 +422,11 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let dialect = attrs.sticky_emulation.unwrap_or(state.policy.dialect);
     let body_root = *body;
+    if state.policy.dialect == DialectId::Bash
+        && let Some(ln) = vm.file_line_at_offset_cached(unit, span.end)
+    {
+        state.current_lineno = state.text_line_base + ln;
+    }
     // Only Zsh counts `LINENO` from the start of the function.
     let func_line_base = (state.policy.dialect == DialectId::Zsh)
         .then(|| vm.file_line_at_offset_cached(unit, span.start))
@@ -417,7 +459,62 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
     let posix_traps = state.hot_opt(osh_state::HotOptions::POSIX_TRAPS);
     let in_fn = state.in_function();
     let has_source = state.current_source_file.is_some() || state.current_lineno > 0;
+    let bash_posix = state.policy.dialect == DialectId::Bash && state.extra_option("posix", false);
+    let raw_name = (state.policy.dialect == DialectId::Bash && names.len() == 1)
+        .then(|| {
+            unit.word(names[0])
+                .and_then(|(_, ws)| unit.source_slice(*ws))
+        })
+        .flatten();
+    let mut def_status = ExitStatus::SUCCESS;
     for name in expanded_names {
+        if state.policy.dialect == DialectId::Bash {
+            if bash_posix && builtins.is_special_builtin(name.as_bytes(), DialectId::Bash) {
+                let fname = String::from_utf8_lossy(name.as_bytes());
+                crate::vm::diag::write_diag_stderr(
+                    state,
+                    world,
+                    None,
+                    format!("`{fname}': is a special builtin").as_bytes(),
+                );
+                state.last_status = ExitStatus::MISUSE;
+                if state.interactive {
+                    return Err(VmError::Aborted(ExitStatus::MISUSE));
+                }
+                return Err(VmError::Exit(ExitStatus::MISUSE));
+            }
+            if !bash_posix {
+                let check = raw_name.unwrap_or_else(|| name.as_bytes());
+                let bad_bash_fn_name = check.is_empty()
+                    || check.iter().any(|&b| {
+                        matches!(
+                            b,
+                            b'$' | b'\''
+                                | b'"'
+                                | b'\\'
+                                | b'<'
+                                | b'>'
+                                | b'('
+                                | b')'
+                                | b' '
+                                | b'\t'
+                                | b'\n'
+                                | b'\r'
+                        )
+                    });
+                if bad_bash_fn_name {
+                    let fname = String::from_utf8_lossy(check);
+                    crate::vm::diag::write_diag_stderr(
+                        state,
+                        world,
+                        None,
+                        format!("`{fname}': not a valid identifier").as_bytes(),
+                    );
+                    def_status = ExitStatus::FAILURE;
+                    continue;
+                }
+            }
+        }
         let sym = state.intern(name.as_bytes());
         if state.policy.dialect == DialectId::Bash && state.scopes.is_readonly_bash_func(sym) {
             let fname = String::from_utf8_lossy(name.as_bytes());
@@ -427,7 +524,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
                 None,
                 format!("{fname}: readonly function").as_bytes(),
             );
-            state.last_status = ExitStatus::FAILURE;
+            def_status = ExitStatus::FAILURE;
             continue;
         }
         let is_local_trapexit = name.as_bytes() == b"TRAPEXIT" && in_fn && !posix_traps;
@@ -488,7 +585,7 @@ pub(crate) fn exec_def_func<W: OsWorld, B: BuiltinDispatcher<W>>(
             state.func_exit_trap = Some(osh_state::FuncExitTrap::Fn(entry));
         }
     }
-    state.last_status = ExitStatus::SUCCESS;
+    state.last_status = def_status;
     Ok(())
 }
 

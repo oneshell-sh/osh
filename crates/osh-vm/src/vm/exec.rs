@@ -337,8 +337,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         && (dialect == DialectId::Posix
             || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS)
             || (dialect == DialectId::Bash && ctx.state.extra_option("posix", false)));
-    let outlive_assigns =
-        is_posix_special || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect);
+    let outlive_assigns = is_posix_special
+        || crate::vm::step::keyword::bash_assigns_outlive(&argv, dialect, ctx.state.in_function());
     let cmd_sym = (!is_posix_special)
         .then(|| ctx.state.interner.lookup(argv[0].as_bytes()))
         .flatten();
@@ -386,7 +386,14 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut env = None;
     if assigns_first {
         if kw_words.is_empty() {
-            match eval_prefix_assigns(ctx, unit, &cmd.assigns, outlive_assigns, keep_pushed)? {
+            match eval_prefix_assigns(
+                ctx,
+                unit,
+                &cmd.assigns,
+                outlive_assigns,
+                is_posix_special,
+                keep_pushed,
+            )? {
                 PrefixEnv::Aborted => {
                     let posix = dialect == DialectId::Posix
                         || (dialect == DialectId::Bash && ctx.state.extra_option("posix", false));
@@ -449,7 +456,14 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     if !cmd.assigns.is_empty() && !assigns_first {
         // The trace goes where stderr went before the redirections.
         let outer_sink = trace_outside_redirs(ctx.state, &saved_redirs);
-        let applied = eval_prefix_assigns(ctx, unit, &cmd.assigns, is_posix_special, keep_pushed);
+        let applied = eval_prefix_assigns(
+            ctx,
+            unit,
+            &cmd.assigns,
+            is_posix_special,
+            is_posix_special,
+            keep_pushed,
+        );
         if traced && !matches!(applied, Ok(PrefixEnv::Aborted) | Err(_)) {
             crate::vm::xtrace::emit_argv(ctx.state, ctx.world, ctx.host, &argv);
         }

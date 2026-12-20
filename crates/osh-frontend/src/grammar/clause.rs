@@ -296,7 +296,13 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 source_text,
             },
         };
-        Ok(self.unit().alloc_stmt(definition, start))
+        let def_span = if Self::Syntax::ZSH {
+            start
+        } else {
+            let end_pos = body_span.end.saturating_sub(1).max(start.start);
+            Span::new(start.source, end_pos, body_span.end.max(end_pos))
+        };
+        Ok(self.unit().alloc_stmt(definition, def_span))
     }
 
     /// Applies `redirs`, if there are any, to `body`.
