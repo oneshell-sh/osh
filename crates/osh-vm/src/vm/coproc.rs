@@ -17,7 +17,6 @@ use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::diag::write_diag_stderr;
-use crate::vm::exec::pipe_above_stdio;
 use crate::vm::fd_ops::{ForkChildPolicy, close_private_handle, lift_to_protected_slot};
 use crate::vm::pipeline::exec_async;
 
@@ -57,8 +56,8 @@ pub(crate) fn exec_coproc<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else {
         None
     };
-    let (raw_from_child_r, raw_from_child_w) = pipe_above_stdio(ctx.world)?;
-    let (raw_to_child_r, raw_to_child_w) = match pipe_above_stdio(ctx.world) {
+    let (raw_from_child_r, raw_from_child_w) = ctx.vm.pipe_above_stdio(ctx.world)?;
+    let (raw_to_child_r, raw_to_child_w) = match ctx.vm.pipe_above_stdio(ctx.world) {
         Ok(pair) => pair,
         Err(err) => {
             let _ = ctx.world.close_fd(raw_from_child_r);

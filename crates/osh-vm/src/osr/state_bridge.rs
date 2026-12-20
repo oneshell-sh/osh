@@ -607,3 +607,79 @@ pub(super) fn resolve_funcnest_cache(state: &ShellState, mode: ScopeLookupMode) 
         SlotLookup::Dynamic => FuncnestCache::Dynamic,
     }
 }
+
+/// Reads `(is_set, optional_int)` for a global variable without mutating state.
+pub(super) fn read_var_state(state: &ShellState, sym: Symbol) -> (bool, Option<i64>) {
+    match resolve_slot_state(&state.scopes, sym, state.policy.scope_mode) {
+        SlotLookup::Found(_, slot) => match &slot.value {
+            None => (false, None),
+            Some(Value::Integer(n)) => (true, Some(*n)),
+            Some(Value::Scalar(text)) => {
+                let b = text.as_bytes();
+                let n = if b.iter().all(u8::is_ascii_whitespace) {
+                    Some(0)
+                } else {
+                    stored_int(state, b)
+                };
+                (true, n)
+            }
+            Some(_) => (true, None),
+        },
+        SlotLookup::Missing | SlotLookup::Dynamic => (false, None),
+    }
+}
+
+/// Captures pre-execution snapshots of every global integer variable in `layout`.
+pub(super) fn snapshot_osr_pre(
+    state: &ShellState,
+    layout: &SlotLayout,
+) -> Vec<(Symbol, Vec<u8>, bool, Option<i64>)> {
+    layout
+        .footprint
+        .int_vars
+        .iter()
+        .filter_map(|var| {
+            let sym = var.global()?;
+            let name = state.interner.resolve(sym).to_vec();
+            let (pre_set, pre_val) = read_var_state(state, sym);
+            Some((sym, name, pre_set, pre_val))
+        })
+        .collect()
+}
+
+/// Finalizes [`crate::vm::trace::OsrIntVarSnapshot`] records after writeback completes.
+pub(super) fn snapshot_osr_post(
+    state: &ShellState,
+    layout: &SlotLayout,
+    frame: &NativeFrame,
+    pre: Vec<(Symbol, Vec<u8>, bool, Option<i64>)>,
+) -> (Vec<crate::vm::trace::OsrIntVarSnapshot>, bool) {
+    let mut pre_iter = pre.into_iter();
+    let mut wrote = false;
+    let mut out = Vec::new();
+    for var in &layout.footprint.int_vars {
+        let Some(sym) = var.global() else {
+            continue;
+        };
+        let Some((psym, name, pre_set, pre_val)) = pre_iter.next() else {
+            continue;
+        };
+        debug_assert_eq!(sym, psym);
+        let (post_set, post_val) = read_var_state(state, sym);
+        if pre_set != post_set || pre_val != post_val {
+            wrote = true;
+        }
+        out.push(crate::vm::trace::OsrIntVarSnapshot {
+            name,
+            written: var.uses.written,
+            has_dirty_slot: var.dirty_slot.is_some(),
+            dirty_flag: frame.is_dirty(var.dirty_slot),
+            slot_val: frame.get(var.slot),
+            pre_set,
+            pre_val,
+            post_set,
+            post_val,
+        });
+    }
+    (out, wrote)
+}

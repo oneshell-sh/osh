@@ -316,24 +316,103 @@ pub fn discard_live_temp_dirfds<W: OsWorld>(state: &mut ShellState, world: &mut 
     prepare_forked_child_fds(state, world, ForkChildPolicy::HELPER);
 }
 
-/// Opens a `FD_CLOEXEC` pipe whose descriptors are guaranteed strictly `> 2`.
-pub(crate) fn pipe_above_stdio<W: OsWorld>(world: &mut W) -> Result<(Fd, Fd), VmError> {
-    let (r, w) = world.pipe_cloexec()?;
+/// Opens a `FD_CLOEXEC` pipe guaranteed strictly `> 2`, emitting [`crate::vm::trace::PipeTraceEvent`]s
+/// when `obs` is `Some`.
+pub(crate) fn pipe_above_stdio_observed<W: OsWorld>(
+    world: &mut W,
+    obs: Option<&crate::vm::trace::PipeObserver>,
+) -> Result<(Fd, Fd), VmError> {
+    use crate::vm::trace::{PipeTraceEvent, emit_pipe};
+
+    let (r, w) = world.pipe_cloexec().inspect_err(|_| {
+        emit_pipe(obs, PipeTraceEvent::PipeCloexecErr);
+    })?;
+    emit_pipe(
+        obs,
+        PipeTraceEvent::PipeCloexecOk {
+            r: r.as_raw(),
+            w: w.as_raw(),
+        },
+    );
     let min_fd = Fd::new(3).expect("fd 3 is valid");
-    let lift = |world: &mut W, fd: Fd| -> Result<Fd, VmError> {
-        if fd.as_raw() > 2 {
-            return Ok(fd);
+    let r2 = if r.as_raw() > 2 {
+        emit_pipe(
+            obs,
+            PipeTraceEvent::LiftReadSkip {
+                r: r.as_raw(),
+                w: w.as_raw(),
+            },
+        );
+        r
+    } else {
+        match world.dup_high_cloexec(r, min_fd).map_err(VmError::Sys) {
+            Ok(hi) => {
+                let _ = world.close_fd(r);
+                emit_pipe(
+                    obs,
+                    PipeTraceEvent::LiftReadDupOk {
+                        old_r: r.as_raw(),
+                        new_r: hi.as_raw(),
+                        w: w.as_raw(),
+                    },
+                );
+                hi
+            }
+            Err(err) => {
+                let cr = world.close_fd(r).is_ok();
+                let cw = world.close_fd(w).is_ok();
+                emit_pipe(
+                    obs,
+                    PipeTraceEvent::LiftReadDupErr {
+                        r: r.as_raw(),
+                        w: w.as_raw(),
+                        closed_r: cr,
+                        closed_w: cw,
+                    },
+                );
+                return Err(err);
+            }
         }
-        let hi = world.dup_high_cloexec(fd, min_fd).map_err(VmError::Sys)?;
-        let _ = world.close_fd(fd);
-        Ok(hi)
     };
-    let r2 = lift(world, r).inspect_err(|_| {
-        let _ = (world.close_fd(r), world.close_fd(w));
-    })?;
-    let w2 = lift(world, w).inspect_err(|_| {
-        let _ = (world.close_fd(r2), world.close_fd(w));
-    })?;
+    let w2 = if w.as_raw() > 2 {
+        emit_pipe(
+            obs,
+            PipeTraceEvent::LiftWriteSkip {
+                r: r2.as_raw(),
+                w: w.as_raw(),
+            },
+        );
+        w
+    } else {
+        match world.dup_high_cloexec(w, min_fd).map_err(VmError::Sys) {
+            Ok(hi) => {
+                let _ = world.close_fd(w);
+                emit_pipe(
+                    obs,
+                    PipeTraceEvent::LiftWriteDupOk {
+                        r: r2.as_raw(),
+                        old_w: w.as_raw(),
+                        new_w: hi.as_raw(),
+                    },
+                );
+                hi
+            }
+            Err(err) => {
+                let cr = world.close_fd(r2).is_ok();
+                let cw = world.close_fd(w).is_ok();
+                emit_pipe(
+                    obs,
+                    PipeTraceEvent::LiftWriteDupErr {
+                        r: r2.as_raw(),
+                        w: w.as_raw(),
+                        closed_r: cr,
+                        closed_w: cw,
+                    },
+                );
+                return Err(err);
+            }
+        }
+    };
     Ok((r2, w2))
 }
 

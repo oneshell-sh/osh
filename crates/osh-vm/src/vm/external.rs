@@ -154,7 +154,7 @@ pub(super) fn spawn_external_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         return Ok(error.report(ctx.state, ctx.world, cmd, None));
     };
 
-    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let base_envp = ctx
         .state
         .scopes

@@ -2,7 +2,7 @@
 EXTENDS Naturals
 
 \* Bounded model of interactive foreground job control (`FgJobControl` in
-\* `crates/osh-vm/src/vm/pipeline.rs`) and RAII terminal raw-mode restoration
+\* `crates/osh-vm/src/vm/jobs.rs`) and RAII terminal raw-mode restoration
 \* (`RawModeGuard` in `crates/osh-zle/src/editor.rs`).
 
 CONSTANTS
@@ -82,7 +82,7 @@ DropRawModeGuard ==
            UNCHANGED <<ttyMode, rawSaved>>
     /\ UNCHANGED <<ttyOwner, jobState, jobRegistered>>
 
-\* `FgJobControl::enter` + child spawn (`crates/osh-vm/src/vm/pipeline.rs:28-41`).
+\* `FgJobControl::enter` + child spawn (`crates/osh-vm/src/vm/jobs.rs`).
 EnterFgJob ==
     /\ shellPhase = "Idle"
     /\ ttyOwner = "Shell"
@@ -93,7 +93,7 @@ EnterFgJob ==
     /\ jobRegistered' = FALSE
     /\ UNCHANGED <<ttyOwner, ttyMode, rawSaved, rawGuardActive>>
 
-\* `FgJobControl::attach_child` (`crates/osh-vm/src/vm/pipeline.rs:47-54`):
+\* `FgJobControl::attach_child` (`crates/osh-vm/src/vm/jobs.rs`):
 \* sets child pgrp and hands controlling TTY via `tcsetpgrp`.
 AttachChildGiveTty ==
     /\ shellPhase = "Spawning"
@@ -102,7 +102,7 @@ AttachChildGiveTty ==
     /\ shellPhase' = "Waiting"
     /\ UNCHANGED <<jobState, jobRegistered, ttyMode, rawSaved, rawGuardActive>>
 
-\* `FgJobControl::wait_children` exit/signal outcome + `reclaim_tty` (`pipeline.rs:80-125`).
+\* `FgJobControl::wait_children` exit/signal outcome + `reclaim_tty` (`jobs.rs`).
 WaitChildExit ==
     /\ shellPhase = "Waiting"
     /\ jobState = "Running"
@@ -111,7 +111,7 @@ WaitChildExit ==
     /\ shellPhase' = "Idle"
     /\ UNCHANGED <<jobRegistered, ttyMode, rawSaved, rawGuardActive>>
 
-\* `FgJobControl::wait_children` non-EINTR wait error + `reclaim_tty` (`pipeline.rs:80-125`).
+\* `FgJobControl::wait_children` non-EINTR wait error + `reclaim_tty` (`jobs.rs`).
 WaitChildError ==
     /\ shellPhase = "Waiting"
     /\ jobState = "Running"
@@ -120,7 +120,7 @@ WaitChildError ==
     /\ shellPhase' = "Idle"
     /\ UNCHANGED <<jobRegistered, ttyMode, rawSaved, rawGuardActive>>
 
-\* `FgJobControl::wait_children` `WaitStatus::Stopped(sig)` (`pipeline.rs:97-123`):
+\* `FgJobControl::wait_children` `WaitStatus::Stopped(sig)` (`jobs.rs`):
 \* reclaims TTY via `tcsetpgrp` and inserts `JobState::Stopped(sig)` into `state.jobs`.
 WaitChildStopped ==
     /\ shellPhase = "Waiting"

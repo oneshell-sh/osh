@@ -13,9 +13,9 @@ pub use jobs::{
 
 use std::sync::Arc;
 
-use osh_core::{DialectId, ExitStatus, Fd, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, Pid, SmallBytes};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RedirId, Stmt, StmtId, format_zsh_stmt};
-use osh_sys::{ForkOutcome, OsWorld, WaitOpts, WaitStatus};
+use osh_sys::{ForkOutcome, OsWorld};
 
 use crate::error::{ControlFlow, VmError};
 use crate::redir::{SavedFdFrame, apply_redirs, is_enosys};
@@ -23,7 +23,6 @@ use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{cmd_subst_needs_alias_reparse, try_exec_cmd_subst_fast};
 use crate::vm::debug_trap::enter_child;
-use crate::vm::exec::pipe_above_stdio;
 use crate::vm::pipeline_fast::try_exec_pipeline_posix_spawn;
 use crate::vm::step::special::try_exec_subshell_inproc;
 use crate::vm::time_report::{Stopwatch, is_zsh_job};
@@ -63,7 +62,9 @@ pub(crate) fn exec_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
         let mut pipes = Vec::with_capacity(stages.len() - 1);
         for _ in 1..stages.len() {
             pipes.push(
-                pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
+                ctx.vm
+                    .pipe_above_stdio(ctx.world)
+                    .inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
             );
         }
         let statuses = if !ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED)
@@ -216,7 +217,7 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
     let n = stages.len();
     let run_last_in_parent = ctx.state.policy.lastpipe;
     let fork_count = if run_last_in_parent { n - 1 } else { n };
-    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let mut child_pids: Vec<Pid> = Vec::with_capacity(fork_count);
 
     for i in 0..fork_count {
@@ -404,7 +405,7 @@ pub(crate) fn exec_subshell<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.tail_exit_eligible = prev_eligible;
         return Err(err);
     }
-    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let st = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             if let Some(job) = fg.as_ref() {
@@ -498,7 +499,7 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(reply);
         }
         if mode == CmdSubstMode::NoFork {
-            let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
+            let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
             let (raw, run_res) =
                 capture_stdout_inproc(ctx, rfd, wfd, |c| exec_function_subst(c, unit, body))?;
             ctx.state.last_status = run_res?;
@@ -543,7 +544,7 @@ fn exec_cmd_subst_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     body: StmtId,
     reparse_src: Option<&[u8]>,
 ) -> Result<Vec<u8>, VmError> {
-    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
+    let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let (raw, st) = match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
             ctx.state.subshell_depth = ctx.state.subshell_depth.saturating_add(1);
@@ -611,7 +612,7 @@ pub(crate) fn exec_proc_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         let data = exec_cmd_subst_raw(ctx, unit, body, None)?;
         return crate::vm::tempfile::create_proc_subst_tempfile(ctx, &data);
     }
-    let (rfd, wfd) = pipe_above_stdio(ctx.world)?;
+    let (rfd, wfd) = ctx.vm.pipe_above_stdio(ctx.world)?;
     let read_from = dir == ProcSubstDir::ReadFrom;
     let (raw_exposed, child_end, dst) = if read_from {
         (rfd, wfd, Fd::STDOUT)
@@ -678,29 +679,12 @@ pub(crate) fn sub_unit_for_stmt(
     Arc::new(sub)
 }
 
-fn wait_pid_blocking<W: OsWorld>(
-    world: &mut W,
-    pid: Pid,
-    untraced: bool,
-) -> (ExitStatus, Option<Signal>) {
-    let opts = WaitOpts {
-        nohang: false,
-        untraced,
-    };
-    loop {
-        match world.wait_pid(pid, opts) {
-            Ok(WaitStatus::Exited(st)) => return (st, None),
-            Ok(WaitStatus::Signaled(sig)) => return (ExitStatus::from_signal(sig), None),
-            Ok(WaitStatus::Stopped(sig)) => return (ExitStatus::from_signal(sig), Some(sig)),
-            Ok(WaitStatus::Running) => return (ExitStatus::SUCCESS, None),
-            Err(err) if err.is_interrupted() => continue,
-            Err(_) => return (ExitStatus::FAILURE, None),
-        }
-    }
-}
-
 pub(crate) fn wait_for_exit_status<W: OsWorld>(world: &mut W, pid: Pid) -> ExitStatus {
-    wait_pid_blocking(world, pid, false).0
+    match jobs::wait_pid_blocking(world, pid, false) {
+        jobs::WaitOutcome::Exit(st) => st,
+        jobs::WaitOutcome::Stopped(sig) => ExitStatus::from_signal(sig),
+        jobs::WaitOutcome::Error => ExitStatus::FAILURE,
+    }
 }
 
 fn close_all_pipes<W: OsWorld>(world: &mut W, pipes: &[(Fd, Fd)]) {

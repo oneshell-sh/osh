@@ -23,6 +23,7 @@ mod step;
 pub(crate) mod sticky;
 pub(crate) mod tempfile;
 mod time_report;
+pub mod trace;
 mod traps;
 pub use pipeline::{
     check_interactive_exit_jobs, format_job_state_label, notify_done_jobs, reap_and_notify_bg_jobs,
@@ -286,6 +287,9 @@ pub struct ShellVm {
     pub(crate) arith_str_depth: u8,
     pub(crate) rng_state: u64,
     start_instant: Instant,
+    pub(crate) fg_job_observer: Option<trace::FgJobObserver>,
+    pub(crate) osr_observer: Option<trace::OsrObserver>,
+    pub(crate) pipe_observer: Option<trace::PipeObserver>,
 }
 
 impl fmt::Debug for ShellVm {
@@ -348,6 +352,9 @@ impl ShellVm {
             arith_str_depth: 0,
             rng_state: 0x9e37_79b9_7f4a_7c15,
             start_instant: Instant::now(),
+            fg_job_observer: None,
+            osr_observer: None,
+            pipe_observer: None,
         }
     }
 

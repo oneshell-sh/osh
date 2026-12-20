@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_state::{KeyBinding, LineEnd, ShellState, WidgetKind};
-use osh_sys::{OsWorld, SavedTermios};
+use osh_sys::OsWorld;
 
 use crate::ZleHost;
 use crate::buffer::EditBuffer;
@@ -20,8 +20,10 @@ use crate::keymap::{
     has_longer_prefix_with_overlay, keymap_uses_standalone_esc, lookup_binding_with_overlay,
     read_keytimeout_ms, resolve_widget_kind, resolve_widget_name_with_overlay,
 };
+use crate::raw_mode::RawModeGuard;
 use crate::render::{RenderFrame, ScreenRenderer, write_all_fd};
 use crate::sync::{read_scalar_bytes, record_history, select_output_fd, sync_term_dimensions};
+use crate::trace::{ZleObserverSlot, ZleTraceEvent, emit, emit_signal_poll};
 use crate::vi::ViState;
 use crate::vi::ops::is_vi_range_widget;
 
@@ -43,49 +45,6 @@ pub enum ReadLineResult {
     Eof,
     /// Interrupted by `^C` or pending `SIGINT`.
     Interrupted,
-}
-
-/// RAII guard restoring terminal attributes on every exit path (normal return, EOF,
-/// `Ctrl-C`, error, or unwind).
-pub(crate) struct RawModeGuard<'w, W: OsWorld> {
-    world: &'w mut W,
-    fd: Fd,
-    saved: Option<SavedTermios>,
-}
-
-impl<'w, W: OsWorld> RawModeGuard<'w, W> {
-    fn enter(world: &'w mut W, fd: Fd) -> Self {
-        let saved = if world.isatty(fd) {
-            world.raw_mode_enter(fd).ok()
-        } else {
-            None
-        };
-        Self { world, fd, saved }
-    }
-
-    fn restore_now(&mut self) {
-        if let Some(saved) = self.saved.as_ref()
-            && self.world.raw_mode_restore(self.fd, saved).is_ok()
-        {
-            self.saved = None;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn world(&self) -> &W {
-        self.world
-    }
-
-    #[inline]
-    pub(crate) fn world_mut(&mut self) -> &mut W {
-        self.world
-    }
-}
-
-impl<W: OsWorld> Drop for RawModeGuard<'_, W> {
-    fn drop(&mut self) {
-        self.restore_now();
-    }
 }
 
 pub(crate) enum LoopAction {
@@ -131,6 +90,7 @@ pub struct ZleEditor {
     pub(crate) widget_event: KeyEvent,
     /// Host-dependent widgets requested by the running user widget.
     pub(crate) deferred_widgets: Vec<SmallBytes>,
+    pub(crate) observer: ZleObserverSlot,
 }
 
 impl ZleEditor {
@@ -206,7 +166,7 @@ impl ZleEditor {
         self.invoke_lifecycle_widget(b"zle-line-init", state, world, host);
 
         // 2. Enter raw terminal mode under a strict RAII restore guard.
-        let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN);
+        let mut raw_guard = RawModeGuard::enter(world, Fd::STDIN, self.observer.0.clone());
 
         // 3. Expand primary prompt and right prompt.
         self.expand_primary_prompts(state, raw_guard.world_mut(), host);
@@ -223,6 +183,7 @@ impl ZleEditor {
             let pending = raw_guard
                 .world_mut()
                 .take_pending_signals_masked(ZLE_SIGNAL_MASK);
+            emit_signal_poll(&self.observer.0, pending);
             if pending.contains(SIGINT) {
                 return self.finish_interrupted(state, &mut raw_guard, out_fd);
             }
@@ -237,9 +198,16 @@ impl ZleEditor {
                 && !state.zle.unread_keys.is_empty()
                 && (self.decoder.pending_len() > 0 || stdin_is_ready(raw_guard.world_mut()));
             if !defer_fd_unread && !state.zle.unread_keys.is_empty() {
+                let was_inj = std::mem::take(&mut self.fd_injected_unread);
                 self.decoder
                     .prepend_unread(&mut state.zle_mut().unread_keys);
-                self.fd_injected_unread = false;
+                if was_inj && self.observer.0.is_some() {
+                    let sr = stdin_is_ready(raw_guard.world_mut());
+                    emit(
+                        &self.observer.0,
+                        ZleTraceEvent::ConsumeFdInjectedUnread { stdin_ready: sr },
+                    );
+                }
             }
 
             // A hook such as `zle-line-init` can end the line before any key is read.

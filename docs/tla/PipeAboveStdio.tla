@@ -1,7 +1,7 @@
 ---- MODULE PipeAboveStdio ----
 EXTENDS Integers, FiniteSets
 
-\* Bounded model of `pipe_above_stdio` (`crates/osh-vm/src/vm/exec.rs:75-95`):
+\* Bounded model of `pipe_above_stdio` (`crates/osh-vm/src/vm/fd_ops.rs`):
 \* allocates a pipe via `pipe_cloexec`, lifts any descriptor `<= 2` above stdio via
 \* `dup_high_cloexec(..., Fd(3))` + `close_fd`, and rolls back both descriptors on error.
 

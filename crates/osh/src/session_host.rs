@@ -20,6 +20,7 @@ use crate::bc_cache::{
 use crate::dialect_dispatch::AnyFrontend;
 use crate::eval_cache::{SmallEvalCache, resume_after_discard};
 use crate::histfile::HistFileTracker;
+use crate::histfile_trace::{HistObserverSlot, ObserverSlot};
 use crate::parse_diag::{
     format_comsub_heredoc_warning, format_open_heredoc_warning, format_parse_diag,
     format_sh_syntax_error,
@@ -50,6 +51,10 @@ pub(crate) struct SessionHost {
     pub(crate) shared_chunk_cache: SharedChunkCache,
     pub(crate) vm_pool: Vec<ShellVm>,
     pub(crate) hist_tracker: HistFileTracker,
+    pub(crate) hist_observer: HistObserverSlot,
+    pub(crate) fg_job_observer: ObserverSlot<osh_vm::FgJobObserver>,
+    pub(crate) osr_observer: ObserverSlot<osh_vm::OsrObserver>,
+    pub(crate) pipe_observer: ObserverSlot<osh_vm::PipeObserver>,
     pub(crate) interactive_hist_enabled: bool,
     pub(crate) bash_hist_prev_on: bool,
     pub(crate) suppress_bash_hist_loop: bool,
@@ -104,6 +109,9 @@ impl SessionHost {
         });
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
         vm.set_shared_jit_runtime(&self.shared_jit);
+        vm.set_fg_job_observer(self.fg_job_observer.0.clone());
+        vm.set_osr_observer(self.osr_observer.0.clone());
+        vm.set_pipe_observer(self.pipe_observer.0.clone());
         vm
     }
 

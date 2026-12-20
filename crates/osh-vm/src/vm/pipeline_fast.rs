@@ -11,9 +11,7 @@ use crate::redir::{SavedFdFrame, is_enosys};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::cmd_subst_fast::{MAX_INPROC_BUILTIN_ARG_BYTES, word_is_pure_no_side_effect};
-use crate::vm::exec::{
-    build_external_spawn_spec, is_safe_print_inproc, pipe_above_stdio, resolve_command_path,
-};
+use crate::vm::exec::{build_external_spawn_spec, is_safe_print_inproc, resolve_command_path};
 use crate::vm::pipeline::{
     FgJobControl, read_all_fd, strip_trailing_newlines, wait_for_exit_status,
 };
@@ -45,10 +43,14 @@ enum Stage0Plan {
 struct PipeSet(Vec<(Option<Fd>, Option<Fd>)>);
 
 impl PipeSet {
-    fn open<W: OsWorld>(world: &mut W, count: usize) -> Result<Self, VmError> {
-        let mut set = Self(Vec::with_capacity(count));
-        for _ in 0..count {
-            match pipe_above_stdio(world) {
+    fn open<W: OsWorld>(
+        world: &mut W,
+        obs: Option<&crate::vm::trace::PipeObserver>,
+        n: usize,
+    ) -> Result<Self, VmError> {
+        let mut set = Self(Vec::with_capacity(n));
+        for _ in 0..n {
+            match crate::vm::fd_ops::pipe_above_stdio_observed(world, obs) {
                 Ok((r, w)) => set.0.push((Some(r), Some(w))),
                 Err(err) => {
                     set.close_all(world);
@@ -204,7 +206,7 @@ pub(super) fn try_exec_pipeline_posix_spawn<W: OsWorld, B: BuiltinDispatcher<W>>
     }
 
     let last_arg = prepared.last().map(|(_, s)| s.last_arg.clone());
-    let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+    let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
     let Some(children) = spawn_prepared_stages(ctx, prepared, 0, fg.as_mut(), |world, i| {
         if i > 0 {
             let _ = world.close_fd(pipes[i - 1].0);
@@ -269,7 +271,7 @@ pub(crate) fn try_exec_pipeline_capture_posix_spawn<W: OsWorld, B: BuiltinDispat
         return Ok(None);
     }
 
-    let mut pipe_set = PipeSet::open(ctx.world, n)?;
+    let mut pipe_set = PipeSet::open(ctx.world, ctx.vm.pipe_observer.as_ref(), n)?;
     let result = exec_pipeline_capture_with_pipes(ctx, unit, stages, pipe_stderr, &mut pipe_set);
     pipe_set.close_all(ctx.world);
     result

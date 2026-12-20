@@ -3,24 +3,17 @@
 
 use std::collections::HashSet;
 
-use osh_core::{Fd, NulFreeBytes, SmallBytes};
+use osh_core::{NulFreeBytes, SmallBytes};
 use osh_state::{HistoryEntry, HistoryStore, ShellState, Value};
-use osh_sys::{OpenFlags, OsWorld, SysError};
+use osh_sys::{OpenFlags, OsWorld};
 
-type FileStamp = (u64, u64, i64, i64);
-
-/// Explicit three-state classification of `$HISTFILE` on disk.
-enum DiskHistState {
-    Missing,
-    Readable {
-        bytes: Vec<u8>,
-        total: u64,
-        stamp: FileStamp,
-    },
-    Unreadable {
-        file_id: Option<(u64, u64)>,
-    },
-}
+use crate::histfile_io::{
+    DiskHistState, FileStamp, atomic_rewrite, disk_matches_imported, format_entries,
+    inspect_disk_hist, read_fd_from_offset, select_entries_for_save, suffix_prefix_overlap,
+    write_file,
+};
+use crate::histfile_lock::{HistFileLock, open_hist_lock};
+use crate::histfile_trace::{HistDiskKind, HistObserver, HistObserverSlot, HistTraceEvent, emit};
 
 /// Tracks `$HISTFILE` synchronization state across one interactive `osh` session.
 #[derive(Clone, Debug, Default)]
@@ -49,9 +42,14 @@ pub(crate) struct HistFileTracker {
     protected_unreadable_inodes: HashSet<(u64, u64)>,
     /// Raw-path fallback used ONLY when `stat(2)`/`fstat(2)` also failed to yield `(dev, ino)`.
     protected_unreadable_paths: HashSet<SmallBytes>,
+    observer: HistObserverSlot,
 }
 
 impl HistFileTracker {
+    pub(crate) fn set_observer(&mut self, observer: Option<HistObserver>) {
+        self.observer.0 = observer;
+    }
+
     /// Lazily runs [`Self::on_startup`] once, deferring `$HISTFILE` I/O until after prompt #1.
     pub(crate) fn ensure_started<W: OsWorld>(&mut self, state: &mut ShellState, world: &mut W) {
         if !self.started {
@@ -140,15 +138,45 @@ impl HistFileTracker {
                 self.imported_ids.clear();
                 self.imported_file_size = total;
                 self.imported_file_stamp = Some(stamp);
+                emit(
+                    &self.observer,
+                    HistTraceEvent::Startup {
+                        disk: HistDiskKind::Readable,
+                        disk_entries: self.file_entry_count,
+                        last_persisted_id: self.last_persisted_id,
+                        imported_file_size: self.imported_file_size,
+                        startup_read_failed: false,
+                    },
+                );
             }
             DiskHistState::Missing => {
                 self.startup_read_failed = false;
                 self.startup_failed_inode = None;
+                emit(
+                    &self.observer,
+                    HistTraceEvent::Startup {
+                        disk: HistDiskKind::Missing,
+                        disk_entries: 0,
+                        last_persisted_id: self.last_persisted_id,
+                        imported_file_size: self.imported_file_size,
+                        startup_read_failed: false,
+                    },
+                );
             }
             DiskHistState::Unreadable { file_id } => {
                 self.startup_read_failed = true;
                 self.startup_failed_inode = file_id;
                 self.record_unreadable(file_id, path.as_bytes());
+                emit(
+                    &self.observer,
+                    HistTraceEvent::Startup {
+                        disk: HistDiskKind::Unreadable,
+                        disk_entries: 0,
+                        last_persisted_id: self.last_persisted_id,
+                        imported_file_size: self.imported_file_size,
+                        startup_read_failed: true,
+                    },
+                );
             }
         }
     }
@@ -167,12 +195,28 @@ impl HistFileTracker {
         };
         let cutoff =
             (state.history.last_id() > self.last_persisted_id).then_some(self.last_persisted_id);
-        if let Ok(fd) = open_hist_lock(world, &path, false) {
+        let before_id = state.history.last_id();
+        let before_unsynced = self.unsynced_local_cmds.len();
+        let ok = if let Ok(fd) = open_hist_lock(world, &path, false) {
             let mut lock = HistFileLock::from_fd(world, fd);
-            let _ = self.sync_locked(state, lock.world_mut(), &path, cutoff);
+            self.sync_locked(state, lock.world_mut(), &path, cutoff)
         } else {
-            let _ = self.sync_locked(state, world, &path, cutoff);
-        }
+            self.sync_locked(state, world, &path, cutoff)
+        };
+        let imported_delta = state.history.last_id().saturating_sub(before_id) as usize;
+        let skipped_own = before_unsynced.saturating_sub(self.unsynced_local_cmds.len());
+        emit(
+            &self.observer,
+            HistTraceEvent::PrePromptSync {
+                ok,
+                raw_delta: imported_delta.saturating_add(skipped_own),
+                skipped_own,
+                imported_delta,
+                imported_file_size: self.imported_file_size,
+                last_persisted_id: self.last_persisted_id,
+                unsynced_local_len: self.unsynced_local_cmds.len(),
+            },
+        );
     }
 
     /// Appends newly recorded commands under `INC_APPEND_HISTORY*` or `SHARE_HISTORY`.
@@ -204,6 +248,7 @@ impl HistFileTracker {
         let Ok(mut lock) = HistFileLock::acquire(world, &path) else {
             return;
         };
+        let prev_imported_file_size = self.imported_file_size;
         let sync_ok = if share {
             self.sync_locked(state, lock.world_mut(), &path, Some(prev_persisted_id))
         } else {
@@ -215,6 +260,18 @@ impl HistFileTracker {
             )
         };
         if write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &payload).is_err() {
+            emit(
+                &self.observer,
+                HistTraceEvent::PostCommandAppend {
+                    sync_ok,
+                    write_ok: false,
+                    appended_count: 0,
+                    prev_imported_file_size,
+                    imported_file_size: self.imported_file_size,
+                    last_persisted_id: self.last_persisted_id,
+                    unsynced_local_len: self.unsynced_local_cmds.len(),
+                },
+            );
             return;
         }
         self.last_persisted_id = state.history.last_id();
@@ -228,6 +285,18 @@ impl HistFileTracker {
         } else {
             self.unsynced_local_cmds.extend(unsaved_cmds);
         }
+        emit(
+            &self.observer,
+            HistTraceEvent::PostCommandAppend {
+                sync_ok,
+                write_ok: true,
+                appended_count: unsaved_count,
+                prev_imported_file_size,
+                imported_file_size: self.imported_file_size,
+                last_persisted_id: self.last_persisted_id,
+                unsynced_local_len: self.unsynced_local_cmds.len(),
+            },
+        );
     }
 
     /// Persists remaining entries on exit, enforcing `$SAVEHIST` and `HIST_SAVE_NO_DUPS`.
@@ -255,6 +324,22 @@ impl HistFileTracker {
             match inspect_disk_hist(lock.world_mut(), &path) {
                 DiskHistState::Unreadable { file_id } => {
                     self.record_unreadable(file_id, path.as_bytes());
+                    emit(
+                        &self.observer,
+                        HistTraceEvent::Exit {
+                            disk: HistDiskKind::Unreadable,
+                            append_mode,
+                            startup_read_failed: self.startup_read_failed,
+                            blocked_unreadable: true,
+                            blocked_startup_fail: false,
+                            wrote_append: false,
+                            rewrote: false,
+                            appended_count: 0,
+                            imported_file_size: self.imported_file_size,
+                            last_persisted_id: self.last_persisted_id,
+                            unsynced_local_len: self.unsynced_local_cmds.len(),
+                        },
+                    );
                     return;
                 }
                 DiskHistState::Missing => (false, None, 0, None),
@@ -264,11 +349,32 @@ impl HistFileTracker {
                     stamp,
                 } => (true, Some(bytes), total, Some(stamp)),
             };
+        let disk_kind = if file_exists {
+            HistDiskKind::Readable
+        } else {
+            HistDiskKind::Missing
+        };
         if !append_mode
             && file_exists
             && (self.startup_read_failed
                 || self.is_write_protected(disk_stamp.map(|s| (s.0, s.1)), path.as_bytes()))
         {
+            emit(
+                &self.observer,
+                HistTraceEvent::Exit {
+                    disk: disk_kind,
+                    append_mode,
+                    startup_read_failed: self.startup_read_failed,
+                    blocked_unreadable: false,
+                    blocked_startup_fail: true,
+                    wrote_append: false,
+                    rewrote: false,
+                    appended_count: 0,
+                    imported_file_size: self.imported_file_size,
+                    last_persisted_id: self.last_persisted_id,
+                    unsynced_local_len: self.unsynced_local_cmds.len(),
+                },
+            );
             return;
         }
         let unsaved = self.unsaved_entries(&state.history);
@@ -294,11 +400,28 @@ impl HistFileTracker {
                 };
             if let Some(total) = append_total {
                 let data = format_entries(&unsaved, ext);
-                if !data.is_empty()
-                    && write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &data).is_ok()
-                {
+                let wrote_append = !data.is_empty()
+                    && write_file(lock.world_mut(), &path, OpenFlags::WRITE_APPEND, &data).is_ok();
+                let appended_count = if wrote_append { unsaved.len() } else { 0 };
+                if wrote_append {
                     self.finish_sync(state, lock.world(), &path, total);
                 }
+                emit(
+                    &self.observer,
+                    HistTraceEvent::Exit {
+                        disk: disk_kind,
+                        append_mode,
+                        startup_read_failed: self.startup_read_failed,
+                        blocked_unreadable: false,
+                        blocked_startup_fail: false,
+                        wrote_append,
+                        rewrote: false,
+                        appended_count,
+                        imported_file_size: self.imported_file_size,
+                        last_persisted_id: self.last_persisted_id,
+                        unsynced_local_len: self.unsynced_local_cmds.len(),
+                    },
+                );
                 return;
             }
         }
@@ -320,10 +443,27 @@ impl HistFileTracker {
             && selected.len() == disk_n
             && source.len() == disk_n;
         let skip = unchanged_disk || (selected.is_empty() && disk_n == 0 && !file_exists);
-        if !skip && atomic_rewrite(lock.world_mut(), &path, &format_entries(&selected, ext)).is_ok()
-        {
+        let rewrote = !skip
+            && atomic_rewrite(lock.world_mut(), &path, &format_entries(&selected, ext)).is_ok();
+        if rewrote {
             self.finish_sync(state, lock.world(), &path, selected.len());
         }
+        emit(
+            &self.observer,
+            HistTraceEvent::Exit {
+                disk: disk_kind,
+                append_mode,
+                startup_read_failed: self.startup_read_failed,
+                blocked_unreadable: false,
+                blocked_startup_fail: false,
+                wrote_append: false,
+                rewrote,
+                appended_count: if rewrote { selected.len() } else { 0 },
+                imported_file_size: self.imported_file_size,
+                last_persisted_id: self.last_persisted_id,
+                unsynced_local_len: self.unsynced_local_cmds.len(),
+            },
+        );
     }
 
     fn sync_locked<W: OsWorld>(
@@ -476,120 +616,6 @@ impl HistFileTracker {
     }
 }
 
-fn inspect_disk_hist<W: OsWorld>(world: &mut W, path: &NulFreeBytes) -> DiskHistState {
-    let fd = match world.open_fd(path, OpenFlags::READ_ONLY_NONBLOCK, 0) {
-        Ok(fd) => fd,
-        Err(e) if e.is_not_found() => return DiskHistState::Missing,
-        Err(_) => {
-            let file_id = world.stat(path).ok().map(|m| (m.dev, m.ino));
-            return DiskHistState::Unreadable { file_id };
-        }
-    };
-    let meta = match world.fstat_fd(fd) {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = world.close_fd(fd);
-            return DiskHistState::Unreadable { file_id: None };
-        }
-    };
-    let file_id = Some((meta.dev, meta.ino));
-    if !meta.is_file {
-        let _ = world.close_fd(fd);
-        return DiskHistState::Unreadable { file_id };
-    }
-    let read_res = read_fd_from_offset(world, fd, 0);
-    let _ = world.close_fd(fd);
-    match read_res {
-        Ok((bytes, total)) => DiskHistState::Readable {
-            bytes,
-            total,
-            stamp: (meta.dev, meta.ino, meta.mtime_sec, meta.mtime_nsec),
-        },
-        Err(_) => DiskHistState::Unreadable { file_id },
-    }
-}
-
-fn disk_matches_imported<W: OsWorld>(
-    world: &W,
-    path: &NulFreeBytes,
-    imported_stamp: Option<FileStamp>,
-    imported_size: u64,
-) -> bool {
-    match world.stat(path) {
-        Ok(m) => {
-            m.is_file
-                && imported_stamp == Some((m.dev, m.ino, m.mtime_sec, m.mtime_nsec))
-                && m.size == imported_size
-        }
-        Err(e) if e.is_not_found() => imported_stamp.is_none() && imported_size == 0,
-        Err(_) => false,
-    }
-}
-
-struct HistFileLock<'w, W: OsWorld> {
-    world: &'w mut W,
-    fd: Option<Fd>,
-}
-
-impl<'w, W: OsWorld> HistFileLock<'w, W> {
-    fn acquire(world: &'w mut W, hist_path: &NulFreeBytes) -> Result<Self, SysError> {
-        Ok(Self {
-            fd: Some(open_hist_lock(world, hist_path, true)?),
-            world,
-        })
-    }
-
-    fn from_fd(world: &'w mut W, fd: Fd) -> Self {
-        Self {
-            world,
-            fd: Some(fd),
-        }
-    }
-
-    #[inline]
-    fn world(&self) -> &W {
-        self.world
-    }
-
-    #[inline]
-    fn world_mut(&mut self) -> &mut W {
-        self.world
-    }
-}
-
-impl<W: OsWorld> Drop for HistFileLock<'_, W> {
-    fn drop(&mut self) {
-        if let Some(fd) = self.fd.take() {
-            let _ = self.world.close_fd(fd);
-        }
-    }
-}
-
-fn open_hist_lock<W: OsWorld>(
-    world: &mut W,
-    hist_path: &NulFreeBytes,
-    exclusive: bool,
-) -> Result<Fd, SysError> {
-    let mut lock_bytes = Vec::with_capacity(hist_path.len() + 9);
-    lock_bytes.extend_from_slice(hist_path.as_bytes());
-    lock_bytes.extend_from_slice(b".osh.lock");
-    let lock_path = NulFreeBytes::new(lock_bytes).map_err(|_| {
-        SysError::from_io(
-            std::io::Error::from(std::io::ErrorKind::InvalidInput),
-            "open",
-        )
-    })?;
-    let flags = OpenFlags::WRITE_CREATE;
-    // Dedicated sibling lockfile is intentionally never unlinked so concurrent sessions
-    // serialize on the exact same inode across atomic `$HISTFILE` renames.
-    let fd = world.open_fd(&lock_path, flags, 0o600)?;
-    if let Err(err) = world.flock_fd(fd, exclusive) {
-        let _ = world.close_fd(fd);
-        return Err(err);
-    }
-    Ok(fd)
-}
-
 fn opt(state: &ShellState, name: &str) -> bool {
     state.get_zsh_option(name).unwrap_or(false)
 }
@@ -617,119 +643,4 @@ fn sync_histsize(state: &mut ShellState) {
     {
         state.history.set_max_entries(n);
     }
-}
-
-fn select_entries_for_save(
-    entries: &[HistoryEntry],
-    savehist: usize,
-    no_dups: bool,
-) -> Vec<&HistoryEntry> {
-    let mut out: Vec<&HistoryEntry> = if no_dups {
-        let mut seen = HashSet::with_capacity(entries.len());
-        let mut rev: Vec<_> = entries
-            .iter()
-            .rev()
-            .filter(|e| seen.insert(e.command.as_bytes()))
-            .collect();
-        rev.reverse();
-        rev
-    } else {
-        entries.iter().collect()
-    };
-    if out.len() > savehist {
-        out.drain(..out.len() - savehist);
-    }
-    out
-}
-
-fn format_entries(entries: &[&HistoryEntry], extended: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len().saturating_mul(32));
-    for e in entries {
-        osh_state::HistoryStore::format_entry_for_file(e, extended, &mut out);
-    }
-    out
-}
-
-fn suffix_prefix_overlap(existing: &[HistoryEntry], incoming: &[HistoryEntry]) -> usize {
-    (1..=existing.len().min(incoming.len()))
-        .rev()
-        .find(|&k| {
-            existing[existing.len() - k..]
-                .iter()
-                .zip(&incoming[..k])
-                .all(|(a, b)| a.command == b.command)
-        })
-        .unwrap_or(0)
-}
-
-fn read_fd_from_offset<W: OsWorld>(
-    world: &mut W,
-    fd: Fd,
-    offset: u64,
-) -> Result<(Vec<u8>, u64), SysError> {
-    let (mut out, mut buf, mut total) = (Vec::new(), [0u8; 8192], 0u64);
-    loop {
-        match world.read_fd(fd, &mut buf) {
-            Ok(0) => return Ok((out, total)),
-            Ok(n) => {
-                let end = total.saturating_add(n as u64);
-                if end > offset {
-                    out.extend_from_slice(&buf[offset.saturating_sub(total) as usize..n]);
-                }
-                total = end;
-            }
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn write_file<W: OsWorld>(
-    world: &mut W,
-    path: &NulFreeBytes,
-    flags: OpenFlags,
-    mut buf: &[u8],
-) -> Result<(), SysError> {
-    let fd: Fd = world.open_fd(path, flags, 0o600)?;
-    let res = loop {
-        if buf.is_empty() {
-            break Ok(());
-        }
-        match world.write_fd(fd, buf) {
-            Ok(0) => break Err(SysError::new(32, "write")),
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.is_interrupted() => continue,
-            Err(e) => break Err(e),
-        }
-    };
-    res.and(world.close_fd(fd))
-}
-
-fn atomic_rewrite<W: OsWorld>(
-    world: &mut W,
-    path: &NulFreeBytes,
-    data: &[u8],
-) -> Result<(), SysError> {
-    if !world.spawn_validates_program() {
-        return write_file(world, path, OpenFlags::WRITE_TRUNC, data);
-    }
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        let sfx = format!(".osh.tmp.{}", world.pid().0);
-        let tmp = NulFreeBytes::new([path.as_bytes(), sfx.as_bytes()].concat())
-            .map_err(|_| SysError::new(22, "open"))?;
-        let tmp_os = OsStr::from_bytes(tmp.as_bytes());
-        write_file(world, &tmp, OpenFlags::WRITE_TRUNC, data)
-            .and_then(|()| {
-                std::fs::rename(tmp_os, OsStr::from_bytes(path.as_bytes()))
-                    .map_err(|e| SysError::from_io(e, "rename"))
-            })
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(tmp_os);
-            })
-    }
-    #[cfg(not(unix))]
-    write_file(world, path, OpenFlags::WRITE_TRUNC, data)
 }

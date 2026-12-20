@@ -219,7 +219,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     } else if let Some(prog) = resolve_command_path(ctx, null_cmd.as_bytes()) {
         match NulFreeBytes::new(null_cmd.as_bytes()) {
             Ok(argv0) => {
-                let mut fg = FgJobControl::enter(ctx.state, ctx.world);
+                let mut fg = ctx.vm.enter_fg_job(ctx.state, ctx.world);
                 let spec = build_external_spawn_spec(
                     ctx.state,
                     prog,

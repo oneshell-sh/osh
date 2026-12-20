@@ -6,9 +6,11 @@ use osh_state::{DisplayRequest, LineEnd, ShellState};
 use osh_sys::OsWorld;
 
 use crate::ZleHost;
-use crate::editor::{RawModeGuard, ZleEditor};
+use crate::editor::ZleEditor;
 use crate::input::{SIGINT, SIGWINCH, ZLE_SIGNAL_MASK};
+use crate::raw_mode::RawModeGuard;
 use crate::sync::sync_term_dimensions;
+use crate::trace::{ZleTraceEvent, emit, emit_signal_poll};
 
 /// Maximum consecutive polls a watched fd may stay immediately readable while its
 /// handler returns a non-zero status before being auto-unregistered.
@@ -80,6 +82,7 @@ impl ZleEditor {
                 let pending = raw_guard
                     .world_mut()
                     .take_pending_signals_masked(ZLE_SIGNAL_MASK);
+                emit_signal_poll(&self.observer.0, pending);
                 if pending.contains(SIGINT) {
                     return FdPollStep::Interrupt;
                 }
@@ -98,6 +101,7 @@ impl ZleEditor {
                         *count = MAX_BURST_FD_CYCLES - 1;
                     }
                 }
+                emit(&self.observer.0, ZleTraceEvent::ThrottledBackoffTimeout);
                 return FdPollStep::ContinueLoop;
             }
             return FdPollStep::ReadStdin;
@@ -145,16 +149,19 @@ impl ZleEditor {
                 raw_guard.world_mut(),
                 host,
             );
-            if state.zle.unread_keys.len() > prev_unread_len {
+            let injected_unread = state.zle.unread_keys.len() > prev_unread_len;
+            if injected_unread {
                 self.fd_injected_unread = true;
             }
             let same_handler = state.zle.fd_handlers.get(&raw_fd) == Some(&handler);
+            let mut still_readable = false;
+            let mut evicted_on_error = false;
             if is_hup && same_handler {
                 state.zle_mut().fd_handlers.remove(&raw_fd);
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
             } else if same_handler {
-                let still_readable = raw_guard
+                still_readable = raw_guard
                     .world_mut()
                     .poll_readable(&[ev.fd], 0)
                     .ok()
@@ -176,12 +183,30 @@ impl ZleEditor {
                         state.zle_mut().fd_handlers.remove(&raw_fd);
                         self.fd_consec_errors.remove(&raw_fd);
                         self.fd_burst_cycles.remove(&raw_fd);
+                        evicted_on_error = true;
                     }
                 }
             } else {
                 self.fd_consec_errors.remove(&raw_fd);
                 self.fd_burst_cycles.remove(&raw_fd);
             }
+            emit(
+                &self.observer.0,
+                ZleTraceEvent::FdHandled {
+                    raw_fd,
+                    status_ok: status.is_success(),
+                    still_readable,
+                    injected_unread,
+                    consec_errors: self.fd_consec_errors.get(&raw_fd).copied().unwrap_or(0),
+                    burst_cycles: self.fd_burst_cycles.get(&raw_fd).copied().unwrap_or(0),
+                    handler_registered: state.zle.fd_handlers.contains_key(&raw_fd),
+                    evicted_on_error,
+                    evicted_healthy: status.is_success()
+                        && same_handler
+                        && !is_hup
+                        && !state.zle.fd_handlers.contains_key(&raw_fd),
+                },
+            );
             handled_any = true;
             match state.zle_mut().take_line_end() {
                 Some(LineEnd::Interrupt) => return FdPollStep::Interrupt,
@@ -203,6 +228,7 @@ impl ZleEditor {
         let stdin_now_ready = stdin_ready || (handled_any && stdin_is_ready(raw_guard.world_mut()));
         if stdin_now_ready {
             self.fd_burst_cycles.clear();
+            emit(&self.observer.0, ZleTraceEvent::ReadStdinPreempts);
             FdPollStep::ReadStdin
         } else {
             FdPollStep::ContinueLoop

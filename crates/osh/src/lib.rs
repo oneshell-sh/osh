@@ -12,6 +12,9 @@ pub mod cli;
 pub mod dialect_dispatch;
 mod eval_cache;
 mod histfile;
+mod histfile_io;
+mod histfile_lock;
+pub mod histfile_trace;
 pub mod interactive;
 mod parse_diag;
 pub mod session;
@@ -23,6 +26,7 @@ mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
 pub use dialect_dispatch::{AnyFrontend, DialectHost};
+pub use histfile_trace::{HistDiskKind, HistObserver, HistTraceEvent};
 pub use session::{AliasAdapter, ShellSession};
 
 #[cfg(test)]

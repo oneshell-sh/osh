@@ -41,6 +41,9 @@ impl<W: OsWorld> ShellSession<W> {
         sync_terminal_size(&mut self.state, &self.world);
 
         self.host.hist_tracker = HistFileTracker::default();
+        self.host
+            .hist_tracker
+            .set_observer(self.host.hist_observer.0.clone());
         self.host.interactive_hist_enabled = true;
         let mut editor = ZleEditor::new();
 

@@ -5,15 +5,47 @@ use osh_core::{DialectId, ExitStatus, Fd, JobId, NulFreeBytes, Pgid, Pid, Signal
 use osh_hir::bash_text::{CommandPart, format_bash_command};
 use osh_hir::{HirUnit, Stmt, StmtId, format_zsh_stmt};
 use osh_state::{HotOptions, JobEntry, JobState, ShellState};
-use osh_sys::{ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, write_all_fd};
+use osh_sys::{
+    ForkOutcome, KillTarget, OpenFlags, OsWorld, SigDisp, WaitOpts, WaitStatus, write_all_fd,
+};
 
-use super::{close_all_pipes, exec_pipeline_stage_stmt, finish_child_and_exit, wait_pid_blocking};
+use super::{close_all_pipes, exec_pipeline_stage_stmt, finish_child_and_exit};
 use crate::error::VmError;
 use crate::redir::is_enosys;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::debug_trap::enter_child;
-use crate::vm::exec::{child_reset_signals, pipe_above_stdio};
+use crate::vm::exec::child_reset_signals;
+use crate::vm::trace::{FgJobObserver, FgJobTraceEvent, emit_fg};
+
+pub(super) enum WaitOutcome {
+    Exit(ExitStatus),
+    Stopped(Signal),
+    Error,
+}
+
+pub(super) fn wait_pid_blocking<W: OsWorld>(
+    world: &mut W,
+    pid: Pid,
+    untraced: bool,
+) -> WaitOutcome {
+    let opts = WaitOpts {
+        nohang: false,
+        untraced,
+    };
+    loop {
+        match world.wait_pid(pid, opts) {
+            Ok(WaitStatus::Exited(st)) => return WaitOutcome::Exit(st),
+            Ok(WaitStatus::Signaled(sig)) => {
+                return WaitOutcome::Exit(ExitStatus::from_signal(sig));
+            }
+            Ok(WaitStatus::Stopped(sig)) => return WaitOutcome::Stopped(sig),
+            Ok(WaitStatus::Running) => return WaitOutcome::Exit(ExitStatus::SUCCESS),
+            Err(err) if err.is_interrupted() => continue,
+            Err(_) => return WaitOutcome::Error,
+        }
+    }
+}
 
 /// Cohesive interactive foreground job-control coordinator (`setpgid`, `tcsetpgrp` handoff,
 /// `WUNTRACED` wait, guaranteed TTY reclaim, and stopped-job registration).
@@ -21,10 +53,15 @@ pub(crate) struct FgJobControl {
     tty_fd: Fd,
     shell_pgid: Pgid,
     job_pgid: Option<Pgid>,
+    observer: Option<FgJobObserver>,
 }
 
 impl FgJobControl {
-    pub(crate) fn enter<W: OsWorld>(state: &ShellState, world: &W) -> Option<Self> {
+    pub(crate) fn enter_observed<W: OsWorld>(
+        state: &ShellState,
+        world: &W,
+        observer: Option<&FgJobObserver>,
+    ) -> Option<Self> {
         if !state.interactive || state.subshell_depth > 0 || !state.hot_opt(HotOptions::MONITOR) {
             return None;
         }
@@ -32,10 +69,13 @@ impl FgJobControl {
             .into_iter()
             .find(|&fd| world.isatty(fd))?;
         let shell_pgid = world.tcgetpgrp(tty_fd).unwrap_or(Pgid(world.pid().0));
+        let observer = observer.cloned();
+        emit_fg(&observer, FgJobTraceEvent::Enter { shell_pgid });
         Some(Self {
             tty_fd,
             shell_pgid,
             job_pgid: None,
+            observer,
         })
     }
 
@@ -47,9 +87,17 @@ impl FgJobControl {
         let is_leader = self.job_pgid.is_none();
         let pgid = *self.job_pgid.get_or_insert(Pgid(pid.0));
         let _ = world.setpgid(pid, pgid);
-        if give_tty && is_leader {
+        let handoff = give_tty && is_leader;
+        if handoff {
             let _ = world.tcsetpgrp(self.tty_fd, pgid);
         }
+        emit_fg(
+            &self.observer,
+            FgJobTraceEvent::AttachChild {
+                pgid,
+                give_tty: handoff,
+            },
+        );
     }
 
     pub(crate) fn reclaim_tty<W: OsWorld>(&self, world: &mut W) {
@@ -89,20 +137,27 @@ impl FgJobControl {
         }
         let mut statuses = Vec::with_capacity(entries.len());
         let mut stopped: Option<(Signal, usize)> = None;
+        let mut saw_wait_error = false;
         for (idx, &entry) in entries.iter().enumerate() {
             match entry {
                 Err(st) => statuses.push(st),
-                Ok(pid) => {
-                    let (st, stop_sig) = wait_pid_blocking(world, pid, true);
-                    statuses.push(st);
-                    if let Some(sig) = stop_sig {
+                Ok(pid) => match wait_pid_blocking(world, pid, true) {
+                    WaitOutcome::Exit(st) => statuses.push(st),
+                    WaitOutcome::Stopped(sig) => {
+                        statuses.push(ExitStatus::from_signal(sig));
                         stopped = Some((sig, idx));
                         break;
                     }
-                }
+                    WaitOutcome::Error => {
+                        statuses.push(ExitStatus::FAILURE);
+                        saw_wait_error = true;
+                    }
+                },
             }
         }
         self.reclaim_tty(world);
+        let tty_owner_is_shell =
+            self.observer.is_some() && world.tcgetpgrp(self.tty_fd).ok() == Some(self.shell_pgid);
         if let Some((sig, stop_idx)) = stopped {
             let live_pids: Vec<Pid> = entries[stop_idx..].iter().filter_map(|e| e.ok()).collect();
             let pgid = self
@@ -123,6 +178,30 @@ impl FgJobControl {
             );
             let _ = write_all_fd(world, Fd::STDERR, msg.as_bytes());
             statuses.resize(entries.len(), ExitStatus::from_signal(sig));
+            emit_fg(
+                &self.observer,
+                FgJobTraceEvent::WaitStopped {
+                    tty_owner_is_shell,
+                    job_registered: state
+                        .jobs
+                        .get(id)
+                        .is_some_and(|j| matches!(j.state, JobState::Stopped(s) if s == sig)),
+                    signal: sig,
+                },
+            );
+        } else if saw_wait_error {
+            emit_fg(
+                &self.observer,
+                FgJobTraceEvent::WaitError { tty_owner_is_shell },
+            );
+        } else {
+            emit_fg(
+                &self.observer,
+                FgJobTraceEvent::WaitExit {
+                    tty_owner_is_shell,
+                    status: statuses.last().copied().unwrap_or(ExitStatus::SUCCESS),
+                },
+            );
         }
         statuses
     }
@@ -229,8 +308,11 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     let n = stages.len();
     let mut pipes = Vec::with_capacity(n - 1);
     for _ in 1..n {
-        pipes
-            .push(pipe_above_stdio(ctx.world).inspect_err(|_| close_all_pipes(ctx.world, &pipes))?);
+        pipes.push(
+            ctx.vm
+                .pipe_above_stdio(ctx.world)
+                .inspect_err(|_| close_all_pipes(ctx.world, &pipes))?,
+        );
     }
 
     let redirect_stdin_devnull =
