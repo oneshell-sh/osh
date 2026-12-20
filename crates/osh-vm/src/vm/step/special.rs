@@ -49,12 +49,12 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     let is_exec = cmd.args.first().is_some_and(|&w| unit.arg_is(w, b"exec"));
     let is_builtin_exec = !is_exec
-        && is_unshadowed_builtin_cmd(ctx.state)
         && cmd
             .args
             .first()
             .is_some_and(|&w| unit.arg_is(w, b"builtin"))
-        && cmd.args.get(1).is_some_and(|&w| unit.arg_is(w, b"exec"));
+        && cmd.args.get(1).is_some_and(|&w| unit.arg_is(w, b"exec"))
+        && is_unshadowed_builtin_cmd(ctx.state);
     if !is_exec && !is_builtin_exec {
         return Ok(None);
     }

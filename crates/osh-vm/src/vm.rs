@@ -152,6 +152,7 @@ pub(crate) struct ActiveLoop {
     pub(super) case_depth: usize,
     pub(super) ran_body: bool,
     pub(crate) last_body_status: ExitStatus,
+    pub(crate) osr_ineligible: bool,
 }
 
 #[derive(Debug)]

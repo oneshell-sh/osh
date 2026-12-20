@@ -398,7 +398,9 @@ pub(crate) fn maybe_enter_cmdstack(
 ) -> Option<Vec<&'static str>> {
     let target = match op {
         Op::ExecSimple(id) | Op::ExecDecl(id) => {
-            if !is_xtrace_active(state) && !stmt_might_expand_prompt(unit, id) {
+            if !is_xtrace_active(state)
+                && (state.policy.dialect != DialectId::Zsh || !stmt_might_expand_prompt(unit, id))
+            {
                 return None;
             }
             CmdStackTarget::Stmt(id)

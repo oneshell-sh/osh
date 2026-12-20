@@ -114,18 +114,17 @@ impl ShellVm {
         builtins: &mut B,
         host: &mut dyn EvalHost<W>,
     ) -> Result<(), VmError> {
-        if let Some(lp) = frames
+        let osr_ineligible = if let Some(lp) = frames
             .last_mut()
             .expect("active frame")
             .loop_stack
             .last_mut()
         {
             lp.last_body_status = state.last_status;
-        }
-        let key = (chunk.func_id.unwrap_or(chunk.chunk_id), loop_id);
-        let count = self.loop_hotness.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-        let hot_count = *count;
+            lp.osr_ineligible
+        } else {
+            true
+        };
         {
             let mut ctx = ExecCtx {
                 state,
@@ -136,7 +135,15 @@ impl ShellVm {
             };
             poll_signal_traps(&mut ctx)?;
         }
-        if self.jit_enabled && hot_count >= OSR_THRESHOLD {
+        if osr_ineligible || !self.jit_enabled {
+            frames.last_mut().expect("active frame").pc = target_pc as usize;
+            return Ok(());
+        }
+        let key = (chunk.func_id.unwrap_or(chunk.chunk_id), loop_id);
+        let count = self.loop_hotness.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        let hot_count = *count;
+        if hot_count >= OSR_THRESHOLD {
             let frame = frames.last_mut().expect("active frame");
             let iter_depth_opt = frame
                 .loop_stack
@@ -188,6 +195,7 @@ impl ShellVm {
         let key = (chunk.chunk_id, loop_id);
         let cached = match self.osr_cache.get(&key) {
             Some(OsrCacheEntry::Ineligible | OsrCacheEntry::CompiledFunc(_)) => {
+                lp.osr_ineligible = true;
                 return Ok(OsrBackedgeOutcome::NotRun);
             }
             Some(OsrCacheEntry::Compiled(cached))
@@ -213,6 +221,7 @@ impl ShellVm {
                     1,
                 ) else {
                     self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                    lp.osr_ineligible = true;
                     return Ok(OsrBackedgeOutcome::NotRun);
                 };
                 let compiled = Arc::new(compiled);

@@ -185,6 +185,22 @@ pub trait EvalHost<W: OsWorld> {
     fn mark_history_file_loaded(&mut self, _file_id: Option<(u64, u64)>, _path: &[u8]) {}
 }
 
+/// Direct function pointer for executing a shell builtin without double lookup.
+pub type BuiltinHandler<W> = fn(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError>;
+
+/// Result of a single-pass builtin table lookup.
+#[derive(Copy, Clone, Debug)]
+pub enum BuiltinLookup<W: OsWorld> {
+    Found(BuiltinHandler<W>),
+    NotFound,
+    Fallback,
+}
+
 /// Builtin command lookup and execution seam implemented by `osh-builtins`.
 pub trait BuiltinDispatcher<W: OsWorld> {
     /// Returns `true` if `name` is a registered builtin under `dialect`.
@@ -192,6 +208,12 @@ pub trait BuiltinDispatcher<W: OsWorld> {
 
     /// Returns `true` if `name` is a POSIX/Zsh special builtin under `dialect`.
     fn is_special_builtin(&self, name: &[u8], dialect: DialectId) -> bool;
+
+    /// Resolves `name` to a direct handler in a single lookup when supported.
+    #[inline]
+    fn resolve_builtin(&self, _name: &[u8], _dialect: DialectId) -> BuiltinLookup<W> {
+        BuiltinLookup::Fallback
+    }
 
     /// Invokes builtin `name` with expanded `args` (excluding `argv[0]`).
     ///

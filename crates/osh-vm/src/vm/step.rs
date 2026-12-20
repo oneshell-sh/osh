@@ -244,7 +244,8 @@ impl ShellVm {
                     check_err_action(state, world, host)
                 }
                 Op::RecordSinglePipeStatus => {
-                    state.pipestatus = vec![state.last_status];
+                    state.pipestatus.clear();
+                    state.pipestatus.push(state.last_status);
                     Ok(ControlFlow::Normal)
                 }
                 Op::ExecSubshell(body) => {
@@ -351,6 +352,7 @@ impl ShellVm {
                         case_depth: frame.case_stack.len(),
                         ran_body: false,
                         last_body_status: nullcmd::initial_loop_body_status(chunk, break_pc, state),
+                        osr_ineligible: false,
                     };
                     frame.loop_stack.push(active);
                     Ok(ControlFlow::Normal)

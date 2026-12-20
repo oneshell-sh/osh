@@ -3,7 +3,7 @@
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
-use osh_vm::{BuiltinDispatcher, EvalHost, VmError};
+use osh_vm::{BuiltinDispatcher, BuiltinLookup, EvalHost, VmError};
 
 use crate::{bash, control, io, modules, private, system, trap, vars, zle_comp, zmodload, zutil};
 
@@ -423,6 +423,14 @@ impl<W: OsWorld> BuiltinDispatcher<W> for BuiltinRegistry {
     #[inline]
     fn is_special_builtin(&self, name: &[u8], _dialect: DialectId) -> bool {
         SPECIAL_BUILTINS.binary_search(&name).is_ok()
+    }
+
+    #[inline]
+    fn resolve_builtin(&self, name: &[u8], dialect: DialectId) -> BuiltinLookup<W> {
+        match lookup_builtin::<W>(name, dialect) {
+            Some(handler) => BuiltinLookup::Found(handler),
+            None => BuiltinLookup::NotFound,
+        }
     }
 
     #[inline]

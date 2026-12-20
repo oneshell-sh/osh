@@ -185,7 +185,18 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
 
     // 1. Expand argv words left-to-right (precommand modifiers, `GLOB_ASSIGN`, `CSH_NULL_GLOB`).
     let dialect = ctx.state.policy.dialect;
-    let dash_active = crate::vm::assign::special::is_unshadowed_dash_precommand(ctx.state);
+    let first_is_non_dash_literal =
+        cmd.args
+            .first()
+            .and_then(|&w| unit.word(w))
+            .is_some_and(|(we, _)| {
+                matches!(
+                    we.parts.as_slice(),
+                    [osh_hir::WordPart::Literal { bytes, .. }] if bytes.as_bytes() != b"-"
+                )
+            });
+    let dash_active = !first_is_non_dash_literal
+        && crate::vm::assign::special::is_unshadowed_dash_precommand(ctx.state);
     let mut login_dash = dash_active && cmd.args.first().is_some_and(|&w| unit.arg_is(w, b"-"));
     let expand_slice = if login_dash {
         &cmd.args[1..]
@@ -585,7 +596,15 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     let decl_resword_active = is_zsh_decl_builtin(argv[0].as_bytes())
         && !ctx.state.disabled_reswords.contains(argv[0].as_bytes());
-    if ctx.builtins.is_builtin(argv[0].as_bytes(), dialect)
+    let (is_builtin, direct_handler) =
+        match ctx.builtins.resolve_builtin(argv[0].as_bytes(), dialect) {
+            crate::traits::BuiltinLookup::Found(h) => (true, Some(h)),
+            crate::traits::BuiltinLookup::NotFound => (false, None),
+            crate::traits::BuiltinLookup::Fallback => {
+                (ctx.builtins.is_builtin(argv[0].as_bytes(), dialect), None)
+            }
+        };
+    if is_builtin
         && ctx.state.modules.is_builtin_enabled(argv[0].as_bytes())
         && (decl_resword_active || !ctx.state.disabled_builtins.contains(argv[0].as_bytes()))
     {
@@ -604,14 +623,19 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ) && matches!(r.kind, osh_hir::RedirKind::Close)
                 })
             });
-            let prev_xtrace_fd = trace_outside_redirs(ctx.state, &saved_redirs);
+            let prev_xtrace_fd =
+                (!saved_redirs.is_empty()).then(|| trace_outside_redirs(ctx.state, &saved_redirs));
             let pushed_source_trace = matches!(cmd_name, b"." | b"source");
             if pushed_source_trace {
                 crate::vm::sticky::push_call_site(ctx.state, None);
             }
-            let res =
-                ctx.builtins
-                    .run_builtin(cmd_name, &argv[1..], ctx.state, ctx.world, ctx.host);
+            let res = match direct_handler {
+                Some(handler) => handler(&argv[1..], ctx.state, ctx.world, ctx.host),
+                None => {
+                    ctx.builtins
+                        .run_builtin(cmd_name, &argv[1..], ctx.state, ctx.world, ctx.host)
+                }
+            };
             let res = match res {
                 Err(VmError::Exit(st))
                     if matches!(cmd_name, b"continue" | b"break") && ctx.state.in_function() =>
@@ -623,7 +647,9 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
             if pushed_source_trace {
                 ctx.state.call_trace.pop();
             }
-            ctx.state.xtrace_fd = prev_xtrace_fd;
+            if let Some(prev_fd) = prev_xtrace_fd {
+                ctx.state.xtrace_fd = prev_fd;
+            }
             ctx.state.cmd_closed_stdout = prev_closed_stdout;
             let decl_word = cmd_name == b"autoload" && res.as_ref().is_ok_and(|st| st.is_success());
             if decl_word && let Some(ref sticky) = ctx.state.active_sticky {
@@ -651,7 +677,11 @@ fn dispatch_command<W: OsWorld, B: BuiltinDispatcher<W>>(
         if builtin_may_mutate_export_flags(argv) {
             ctx.state.scopes.invalidate_env_cache();
         }
-        let restore_res = saved_redirs.restore(ctx.state, ctx.world);
+        let restore_res = if saved_redirs.is_empty() {
+            Ok(())
+        } else {
+            saved_redirs.restore(ctx.state, ctx.world)
+        };
         let status = run_res?;
         restore_res?;
         ctx.state.last_status = status;

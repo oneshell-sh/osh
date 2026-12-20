@@ -642,6 +642,10 @@ pub(super) fn is_tail_exit_op(
     use crate::bytecode::Op;
     if !matches!(op, Op::ExecSimple(_) | Op::ExecSubshell(_))
         || frames.len() != 1
+        || frames[0].is_function
+        || !frames[0].loop_stack.is_empty()
+        || !frames[0].always_stack.is_empty()
+        || frames[0].lexical_scopes != 0
         || state.interactive
         || !state.traps.is_empty()
         || !state.active_trap_fns.is_empty()
@@ -659,17 +663,12 @@ pub(super) fn is_tail_exit_op(
     {
         return false;
     }
-    let f = &frames[0];
-    !f.is_function
-        && f.always_stack.is_empty()
-        && f.loop_stack.is_empty()
-        && f.lexical_scopes == 0
-        && f.chunk.ops[f.pc..].iter().all(|o| {
-            matches!(
-                o,
-                Op::Nop | Op::RecordSinglePipeStatus | Op::ReturnFrame | Op::SuppressErrLeave
-            )
-        })
+    frames[0].chunk.ops[frames[0].pc..].iter().all(|o| {
+        matches!(
+            o,
+            Op::Nop | Op::RecordSinglePipeStatus | Op::ReturnFrame | Op::SuppressErrLeave
+        )
+    })
 }
 
 /// Returns `true` when `ARGV0=` is active (Zsh dialect only) and present in `envp`.
