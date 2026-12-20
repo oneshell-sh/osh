@@ -1,10 +1,10 @@
 //! Variable unset, positional shifting, shell options, and `emulate` builtins.
 
-use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use osh_pattern::{PatternOpts, compile_pattern_bytes};
 use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
-use osh_sys::OsWorld;
+use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
@@ -422,6 +422,7 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 }
                 Some(name_b) => {
                     let opt_s = String::from_utf8_lossy(name_b);
+                    ensure_tty_probed_for_monitor(state, world, &opt_s);
                     if let Err(err) = state.set_zsh_option(&opt_s, enable) {
                         let msg = format_opt_err(err);
                         write_builtin_stderr(state, world, "set", &msg);
@@ -435,6 +436,7 @@ pub(crate) fn builtin_set<W: OsWorld>(
                 if let Some(opt_name) =
                     osh_state::zsh_options::resolve_short_option(other, sh_letters)
                 {
+                    ensure_tty_probed_for_monitor(state, world, opt_name);
                     let _ = state.set_zsh_option(opt_name, enable);
                 } else {
                     write_builtin_stderr(
@@ -616,11 +618,13 @@ fn run_setopt<W: OsWorld>(
             } else {
                 for opt in matching {
                     let name = String::from_utf8_lossy(opt.as_bytes());
+                    ensure_tty_probed_for_monitor(state, world, &name);
                     let _ = state.set_zsh_option(&name, enable);
                 }
             }
         } else {
             let name = String::from_utf8_lossy(b);
+            ensure_tty_probed_for_monitor(state, world, &name);
             if let Err(err) = set_option_checked(state, &name, enable) {
                 write_builtin_stderr(state, world, cmd_name, &err);
                 status = ExitStatus::FAILURE;
@@ -643,6 +647,33 @@ pub(super) fn report_unset_err<W: OsWorld>(
     } else {
         write_builtin_stderr(state, world, cmd_name, &msg);
     }
+}
+
+pub(super) fn ensure_tty_probed_for_monitor<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    name: &str,
+) {
+    if state.interactive || state.has_tty.is_some() {
+        return;
+    }
+    let norm: String = name
+        .chars()
+        .filter(|&c| c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if norm.strip_prefix("no").unwrap_or(&norm) != "monitor" {
+        return;
+    }
+    let dev_tty = NulFreeBytes::new(b"/dev/tty")
+        .ok()
+        .and_then(|p| world.open_fd(&p, OpenFlags::READ_ONLY, 0).ok())
+        .map(|fd| {
+            let _ = world.close_fd(fd);
+        })
+        .is_some();
+    let tty = world.isatty(Fd::STDIN) || world.isatty(Fd::STDERR) || dev_tty;
+    state.has_tty = Some(tty);
 }
 
 fn format_opt_err(err: osh_state::StateError) -> String {

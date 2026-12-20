@@ -7,9 +7,10 @@ use forge_opt::OptLevel;
 use osh_mir::{MirFuncId, MirFunction, MirTy, verify_mir};
 
 use crate::abi::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier, RuntimeHelpers};
+use crate::arena::{ArenaObserver, CodeArena, MAX_JIT_CODE_BYTES};
 use crate::lower::lower_mir_to_forge;
 use crate::osr_rt::default_runtime_helpers;
-use crate::slab::{JitSlab, JitSlabMeta};
+use crate::slab::JitSlabMeta;
 
 /// Tier-2 native JIT backend built on `0xtlt/forge` (`forge-ir`, `forge-opt`,
 /// `forge-codegen`, and the host ISA backend).
@@ -17,6 +18,7 @@ pub struct ForgeJitBackend {
     helpers: RuntimeHelpers,
     isa: Box<dyn TargetIsa>,
     ctx: Mutex<CodegenContext>,
+    arena: CodeArena,
 }
 
 impl fmt::Debug for ForgeJitBackend {
@@ -25,6 +27,7 @@ impl fmt::Debug for ForgeJitBackend {
             .field("isa", &self.isa.name())
             .field("triple", self.isa.triple())
             .field("helpers", &self.helpers)
+            .field("arena", &self.arena)
             .finish()
     }
 }
@@ -63,6 +66,7 @@ impl ForgeJitBackend {
             helpers,
             isa,
             ctx: Mutex::new(CodegenContext::new()),
+            arena: CodeArena::new(),
         })
     }
 
@@ -74,6 +78,7 @@ impl ForgeJitBackend {
 
     /// Returns a mutable reference to the registered runtime helper symbol table.
     pub fn helpers_mut(&mut self) -> &mut RuntimeHelpers {
+        self.arena.release_active_chunk();
         &mut self.helpers
     }
 
@@ -81,6 +86,11 @@ impl ForgeJitBackend {
     #[must_use]
     pub fn target_triple(&self) -> &Triple {
         self.isa.triple()
+    }
+
+    /// Attaches an optional observer receiving `CodeArena` lifecycle trace events.
+    pub fn set_arena_observer(&mut self, observer: Option<ArenaObserver>) {
+        self.arena.set_observer(observer);
     }
 }
 
@@ -148,11 +158,36 @@ impl JitBackend for ForgeJitBackend {
             }),
         };
 
+        if compiled.code.len() > MAX_JIT_CODE_BYTES {
+            return Err(JitCompileError::CodeTooLarge {
+                bytes: compiled.code.len(),
+                limit: MAX_JIT_CODE_BYTES,
+            });
+        }
+
         // SAFETY: `compiled` was emitted by Forge for the host ISA from `mir` after
         // `verify_mir` and lowering in `lower_mir_to_forge`, `meta` records exact MIR bounds,
         // and `self.helpers` only contains pointers registered via `unsafe` or audited built-ins.
-        let slab = unsafe { JitSlab::load(&compiled, &module.decls, &self.helpers, meta)? };
-        Ok(Arc::new(slab))
+        unsafe {
+            self.arena
+                .load(&compiled, &module.decls, &self.helpers, meta)
+        }
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.arena.mapped_bytes()
+    }
+
+    fn code_budget_bytes(&self) -> usize {
+        self.arena.budget_bytes()
+    }
+
+    fn set_code_budget_bytes(&mut self, bytes: usize) {
+        self.arena.set_budget_bytes(bytes);
+    }
+
+    fn release_active_chunk(&mut self) {
+        self.arena.release_active_chunk();
     }
 }
 

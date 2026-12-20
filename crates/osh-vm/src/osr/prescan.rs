@@ -34,7 +34,7 @@ impl VarHints {
         unit: &HirUnit,
         state: &ShellState,
         stmt_id: StmtId,
-        feedback: &BailoutFeedback,
+        _feedback: &BailoutFeedback,
     ) -> Self {
         let mut hints = Self::default();
         prescan_stmt(unit, state, stmt_id, &mut hints);
@@ -42,10 +42,6 @@ impl VarHints {
         hints
             .ints
             .extend(computed.into_iter().filter(|s| !hints.bytes.contains(s)));
-        for &sym in &feedback.avoid_int_syms {
-            hints.ints.remove(&sym);
-            hints.bytes.insert(sym);
-        }
         hints
     }
 }

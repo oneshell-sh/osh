@@ -26,21 +26,26 @@ mod lower_stmt;
 mod native;
 mod plan;
 mod prescan;
+pub(crate) mod runtime;
 mod simple_cmd;
 mod state_bridge;
 mod visit;
 
-pub(crate) use func_jit::{CompiledJitFunc, try_fast_func_dispatch};
+pub use runtime::{JitDisableReason, SharedJitRuntime};
+
+pub(crate) use func_jit::try_fast_func_dispatch;
 pub(crate) use state_bridge::NativeFrame;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use arc_swap::ArcSwapOption;
 use osh_core::ExitStatus;
 use osh_jit_forge::{JitExitCode, JitOptTier};
 use osh_mir::MirFuncId;
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
+use smallvec::SmallVec;
 
 use crate::bytecode::BytecodeChunk;
 use crate::error::VmError;
@@ -48,9 +53,13 @@ use crate::osr::analyze::analyze_loop;
 use crate::osr::feedback::{
     BailoutFeedback, MAX_FRUITLESS_BEFORE_BLACKLIST, MAX_FRUITLESS_BEFORE_RETRY,
 };
+use crate::osr::func_jit::{EntryGuardCache, load_with_guard_cache};
 use crate::osr::lower::{LoopLayout, build_loop_mir};
 use crate::osr::native::{CodeSettings, NativeCode};
-use crate::osr::state_bridge::{funcnest_allows_call, settings_allow_native, state_allows_layout};
+use crate::osr::runtime::{OsrLoopSlot, WeakJitSlot};
+use crate::osr::state_bridge::{
+    CachedLoadStatus, funcnest_allows_call, settings_allow_native, state_allows_layout,
+};
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::poll_signal_traps;
 use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
@@ -58,22 +67,12 @@ use crate::vm::{ActiveLoop, CallFrame, ExecCtx, IterState, ShellVm};
 /// Number of loop backedges before attempting lazy Tier-2 Forge OSR compilation.
 pub const OSR_THRESHOLD: u32 = 32;
 
-/// Sentinel loop ID used to key Whole-Function JIT entries inside `ShellVm::osr_cache`.
-pub(crate) const FUNC_CACHE_LOOP_ID: u32 = u32::MAX;
-
-/// Cached OSR or Whole-Function JIT compilation status in `ShellVm::osr_cache`.
-#[derive(Clone, Debug)]
-pub(crate) enum OsrCacheEntry {
-    Ineligible,
-    Compiled(Arc<CompiledOsrLoop>),
-    CompiledFunc(Arc<CompiledJitFunc>),
-}
-
 /// Native code of a loop, entered at its back edge.
 #[derive(Debug)]
 pub(crate) struct CompiledOsrLoop {
     code: NativeCode,
     layout: LoopLayout,
+    guard_cache: ArcSwapOption<EntryGuardCache>,
     exit_pc: u32,
     /// Entries that deoptimized before finishing one iteration since the last that did.
     fruitless_entries: AtomicU32,
@@ -135,14 +134,18 @@ impl ShellVm {
             };
             poll_signal_traps(&mut ctx)?;
         }
-        if osr_ineligible || !self.jit_enabled {
+        if osr_ineligible || !self.jit_runtime.is_enabled() {
             frames.last_mut().expect("active frame").pc = target_pc as usize;
             return Ok(());
         }
-        let key = (chunk.func_id.unwrap_or(chunk.chunk_id), loop_id);
-        let count = self.loop_hotness.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-        let hot_count = *count;
+        let Some(loop_slot) = chunk.loop_slots.get(loop_id as usize) else {
+            frames.last_mut().expect("active frame").pc = target_pc as usize;
+            return Ok(());
+        };
+        let hot_count = loop_slot
+            .hotness
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         if hot_count >= OSR_THRESHOLD {
             let frame = frames.last_mut().expect("active frame");
             let iter_depth_opt = frame
@@ -187,18 +190,21 @@ impl ShellVm {
         state: &mut ShellState,
         world: &W,
     ) -> Result<OsrBackedgeOutcome, VmError> {
-        if !self.jit_enabled {
+        if !self.jit_runtime.is_enabled() {
             return Ok(OsrBackedgeOutcome::NotRun);
         }
+        let Some(loop_slot) = chunk.loop_slots.get(loop_id as usize) else {
+            return Ok(OsrBackedgeOutcome::NotRun);
+        };
 
         let settings = CodeSettings::of(state);
-        let key = (chunk.chunk_id, loop_id);
-        let cached = match self.osr_cache.get(&key) {
-            Some(OsrCacheEntry::Ineligible | OsrCacheEntry::CompiledFunc(_)) => {
+        let slot_val = loop_slot.osr.load_full();
+        let cached = match slot_val.as_deref() {
+            Some(OsrLoopSlot::Ineligible) => {
                 lp.osr_ineligible = true;
                 return Ok(OsrBackedgeOutcome::NotRun);
             }
-            Some(OsrCacheEntry::Compiled(cached))
+            Some(OsrLoopSlot::Compiled(cached))
                 if cached.code.settings == settings
                     && inline_call::inlined_funcs_ids_match(
                         &cached.layout.inlined_funcs,
@@ -207,11 +213,12 @@ impl ShellVm {
             {
                 Some(Arc::clone(cached))
             }
-            Some(OsrCacheEntry::Compiled(_)) | None => None,
+            Some(OsrLoopSlot::Compiled(_)) | None => None,
         };
         let compiled = match cached {
             Some(compiled) => compiled,
             None => {
+                let slot_weak = WeakJitSlot::Osr(Arc::downgrade(&loop_slot.osr));
                 let Some(compiled) = self.compile_osr_loop(
                     chunk,
                     loop_id,
@@ -219,14 +226,16 @@ impl ShellVm {
                     settings,
                     BailoutFeedback::default(),
                     1,
+                    slot_weak,
                 ) else {
-                    self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                    self.jit_runtime
+                        .store_osr_slot(&loop_slot.osr, OsrLoopSlot::Ineligible);
                     lp.osr_ineligible = true;
                     return Ok(OsrBackedgeOutcome::NotRun);
                 };
                 let compiled = Arc::new(compiled);
-                let cached = OsrCacheEntry::Compiled(Arc::clone(&compiled));
-                self.osr_cache.insert(key, cached);
+                self.jit_runtime
+                    .store_osr_slot(&loop_slot.osr, OsrLoopSlot::Compiled(Arc::clone(&compiled)));
                 compiled
             }
         };
@@ -236,33 +245,62 @@ impl ShellVm {
         if !loop_may_run(state, layout) {
             return Ok(OsrBackedgeOutcome::NotRun);
         }
-        let Some(mut frame) = compiled.code.load(slots, &[], lp.last_body_status, state) else {
-            return Ok(OsrBackedgeOutcome::NotRun);
-        };
-        if !load_iterator(layout, iter_state.as_deref(), state, &mut frame) {
+        let mut frame = self
+            .native_frame_scratch
+            .take()
+            .unwrap_or_else(NativeFrame::new_empty);
+        let protector = state.jit_protector_key();
+        if load_with_guard_cache(
+            &compiled.guard_cache,
+            &compiled.code,
+            slots,
+            protector,
+            &mut frame,
+            &[],
+            lp.last_body_status,
+            state,
+        ) != CachedLoadStatus::Loaded
+        {
+            self.native_frame_scratch = Some(frame);
             return Ok(OsrBackedgeOutcome::NotRun);
         }
-        let entry_slots = frame.local_slots.clone();
+        if !load_iterator(layout, iter_state.as_deref(), state, &mut frame) {
+            self.native_frame_scratch = Some(frame);
+            return Ok(OsrBackedgeOutcome::NotRun);
+        }
+        let entry_slots: SmallVec<[u64; 16]> = frame.local_slots.clone();
         let items = match iter_state.as_deref() {
             Some(IterState::ForIn { items, .. }) if layout.iter_len_slot.is_some() => {
                 Some(items.as_slice())
             }
             _ => None,
         };
-        let outcome = compiled.code.run(slots, &mut frame, items, state, world);
+        let outcome = compiled.code.run(
+            slots,
+            &mut frame,
+            items,
+            &mut self.osr_scratch,
+            state,
+            world,
+        );
 
         let body_ran = frame.body_ran(slots);
-        if body_ran {
+        let effect_res = if body_ran {
             compiled.fruitless_entries.store(0, Ordering::Relaxed);
-            frame.store(slots, state)?;
+            let res = frame.store(slots, state);
             store_iterator(layout, iter_state, &frame);
             let status = frame.status(slots);
             lp.last_body_status = status;
             lp.ran_body = true;
             state.last_status = status;
+            res
         } else if outcome.exit == JitExitCode::Completed {
-            frame.store_condition_effects(&entry_slots, slots, state)?;
-        }
+            frame.store_condition_effects(&entry_slots, slots, state)
+        } else {
+            Ok(())
+        };
+        self.native_frame_scratch = Some(frame);
+        effect_res?;
 
         match outcome.exit {
             JitExitCode::Completed => Ok(OsrBackedgeOutcome::CompletedLoop {
@@ -292,13 +330,14 @@ impl ShellVm {
                         outcome.exit,
                         outcome.deopt_id,
                     ) {
-                        self.osr_cache.insert(key, recompiled);
+                        self.jit_runtime.store_osr_slot(&loop_slot.osr, recompiled);
                     }
                 } else if (compiled.feedback.deopted_once
                     && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
                     || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
                 {
-                    self.osr_cache.insert(key, OsrCacheEntry::Ineligible);
+                    self.jit_runtime
+                        .store_osr_slot(&loop_slot.osr, OsrLoopSlot::Ineligible);
                 }
                 Ok(OsrBackedgeOutcome::DeoptResumeTier1)
             }
@@ -317,24 +356,35 @@ impl ShellVm {
         settings: CodeSettings,
         compiled: &CompiledOsrLoop,
         exit: JitExitCode,
-        deopt_id: u32,
-    ) -> Option<OsrCacheEntry> {
+        _deopt_id: u32,
+    ) -> Option<OsrLoopSlot> {
         if compiled.feedback.deopted_once {
             return None;
         }
         let mut next_feedback = compiled.feedback.clone();
         let has_inlining = !compiled.layout.inlined_funcs.is_empty();
-        // `lower.rs` only strip-mines infallible loops, so counted loops cannot emit overflow deopts.
-        let changed = next_feedback.record_bailout(exit, deopt_id, has_inlining, false, None);
-        if !changed {
+        if !next_feedback.record_bailout(exit, has_inlining) {
             return None;
         }
         next_feedback.mark_recompiled();
         let next_count = compiled.compile_count.saturating_add(1);
-        self.compile_osr_loop(chunk, loop_id, state, settings, next_feedback, next_count)
-            .map(|recompiled| OsrCacheEntry::Compiled(Arc::new(recompiled)))
+        let slot_weak = WeakJitSlot::Osr(Arc::downgrade(&chunk.loop_slots[loop_id as usize].osr));
+        self.compile_osr_loop(
+            chunk,
+            loop_id,
+            state,
+            settings,
+            next_feedback,
+            next_count,
+            slot_weak,
+        )
+        .map(|recompiled| OsrLoopSlot::Compiled(Arc::new(recompiled)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "OSR compiler wires chunk metadata, settings, feedback, and flush registration slot"
+    )]
     fn compile_osr_loop(
         &mut self,
         chunk: &BytecodeChunk,
@@ -343,6 +393,7 @@ impl ShellVm {
         settings: CodeSettings,
         feedback: BailoutFeedback,
         compile_count: u32,
+        slot: WeakJitSlot,
     ) -> Option<CompiledOsrLoop> {
         let meta = *chunk.loop_meta.get(loop_id as usize)?;
         let unit = &chunk.unit;
@@ -355,11 +406,13 @@ impl ShellVm {
             &layout.slots,
             settings,
             JitOptTier::FastOsr,
+            slot,
         )?;
         let feedback_tried = AtomicBool::new(feedback.deopted_once);
         Some(CompiledOsrLoop {
             code,
             layout,
+            guard_cache: ArcSwapOption::empty(),
             exit_pc: meta.exit_pc,
             fruitless_entries: AtomicU32::new(0),
             feedback_tried,
@@ -435,258 +488,5 @@ fn store_iterator(layout: &LoopLayout, iter_state: Option<&mut IterState>, frame
         Some(IterState::Repeat { remaining }) => *remaining = position as u64,
         Some(IterState::ForIn { idx, .. }) => *idx = position as usize,
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod feedback_tests {
-    use std::sync::Arc;
-
-    use osh_core::{DialectId, SmallBytes, SourceId, Span};
-    use osh_hir::{
-        ArithAssignOp, ArithBinOp, ArithExpr, HirUnit, LoopStmt, SimpleCmd, Stmt, WordExpr,
-        WordPart,
-    };
-    use osh_state::{FunctionEntry, ShellState};
-    use smallvec::smallvec;
-
-    use super::*;
-    use crate::bytecode::compile_hir;
-    use crate::osr::func_lower::DEOPT_FALLBACK_ID;
-
-    fn sp() -> Span {
-        Span::new(SourceId(0), 0, 1)
-    }
-
-    #[test]
-    fn non_actionable_loop_bailout_blacklists_without_recompile() {
-        let mut state = ShellState::new(DialectId::Zsh, false);
-        let i_sym = Arc::make_mut(&mut state.interner).intern(b"i");
-        let mut u = HirUnit::new(DialectId::Zsh);
-        let iv = u.alloc_arith(ArithExpr::Var(i_sym), sp());
-        let lim = u.alloc_arith(ArithExpr::Int(100), sp());
-        let cond = u.alloc_arith(
-            ArithExpr::Binary {
-                op: ArithBinOp::Lt,
-                lhs: iv,
-                rhs: lim,
-            },
-            sp(),
-        );
-        let one = u.alloc_arith(ArithExpr::Int(1), sp());
-        let inc = u.alloc_arith(
-            ArithExpr::Assign {
-                op: ArithAssignOp::AddAssign,
-                target: i_sym,
-                index: None,
-                value: one,
-            },
-            sp(),
-        );
-        let body = u.alloc_stmt(
-            Stmt::ArithCmd {
-                expr: inc,
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        let cond_stmt = u.alloc_stmt(
-            Stmt::ArithCmd {
-                expr: cond,
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        let lp = u.alloc_stmt(
-            Stmt::Loop(LoopStmt::While {
-                cond: cond_stmt,
-                body,
-                redirs: smallvec![],
-            }),
-            sp(),
-        );
-        u.set_root(lp);
-        let chunk = compile_hir(Arc::new(u)).expect("compile loop");
-        let mut vm = ShellVm::new_lazy_jit(true);
-        let settings = CodeSettings::of(&state);
-        let compiled = vm
-            .compile_osr_loop(&chunk, 0, &state, settings, BailoutFeedback::default(), 1)
-            .expect("loop compiles");
-        assert_eq!(compiled.compile_count, 1);
-
-        // At 2 fruitless deopts, non-actionable feedback returns `None` without recompiling or
-        // blacklisting immediately so transient mismatches < MAX_FRUITLESS_BEFORE_BLACKLIST recover.
-        let next = vm.handle_loop_bailout(
-            &chunk,
-            0,
-            &state,
-            settings,
-            &compiled,
-            JitExitCode::DeoptRuntimeError,
-            0,
-        );
-        assert!(next.is_none());
-        assert_eq!(compiled.compile_count, 1);
-        assert!(!compiled.feedback.deopted_once);
-
-        // Verify the blacklist threshold is MAX_FRUITLESS_BEFORE_BLACKLIST (16).
-        let should_blacklist = |fruitless: u32| {
-            (compiled.feedback.deopted_once && fruitless >= MAX_FRUITLESS_BEFORE_RETRY)
-                || fruitless >= MAX_FRUITLESS_BEFORE_BLACKLIST
-        };
-        assert!(!should_blacklist(MAX_FRUITLESS_BEFORE_RETRY));
-        assert!(!should_blacklist(MAX_FRUITLESS_BEFORE_BLACKLIST - 1));
-        assert!(should_blacklist(MAX_FRUITLESS_BEFORE_BLACKLIST));
-    }
-
-    #[test]
-    fn func_bailout_recompiles_once_with_no_inlining_then_blacklists() {
-        let mut state = ShellState::new(DialectId::Zsh, false);
-        let helper_sym = Arc::make_mut(&mut state.interner).intern(b"helper");
-        let outer_sym = Arc::make_mut(&mut state.interner).intern(b"outer");
-        let x_sym = Arc::make_mut(&mut state.interner).intern(b"x");
-
-        // helper() { (( x += 1 )); }
-        let mut hu = HirUnit::new(DialectId::Zsh);
-        let one = hu.alloc_arith(ArithExpr::Int(1), sp());
-        let h_inc = hu.alloc_arith(
-            ArithExpr::Assign {
-                op: ArithAssignOp::AddAssign,
-                target: x_sym,
-                index: None,
-                value: one,
-            },
-            sp(),
-        );
-        let h_root = hu.alloc_stmt(
-            Stmt::ArithCmd {
-                expr: h_inc,
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        hu.set_root(h_root);
-        let h_entry = FunctionEntry::new_loaded(
-            1,
-            helper_sym,
-            DialectId::Zsh,
-            Arc::new(hu),
-            h_root,
-            None,
-            sp(),
-            None,
-        );
-        Arc::make_mut(&mut state.functions).insert_entry(helper_sym, Arc::new(h_entry));
-
-        // outer() { if (( x < 0 )); then helper; else (( x += 2 )); fi; }
-        let mut ou = HirUnit::new(DialectId::Zsh);
-        let xv = ou.alloc_arith(ArithExpr::Var(x_sym), sp());
-        let zero = ou.alloc_arith(ArithExpr::Int(0), sp());
-        let cond_e = ou.alloc_arith(
-            ArithExpr::Binary {
-                op: ArithBinOp::Lt,
-                lhs: xv,
-                rhs: zero,
-            },
-            sp(),
-        );
-        let cond_s = ou.alloc_stmt(
-            Stmt::ArithCmd {
-                expr: cond_e,
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        let helper_w = ou.alloc_word(
-            WordExpr {
-                parts: smallvec![WordPart::Literal {
-                    bytes: SmallBytes::from_slice(b"helper"),
-                    quoted: false,
-                }],
-                concat_override: None,
-            },
-            sp(),
-        );
-        let call_s = ou.alloc_stmt(
-            Stmt::Simple(SimpleCmd {
-                assigns: vec![],
-                args: smallvec![helper_w],
-                redirs: smallvec![],
-            }),
-            sp(),
-        );
-        let two = ou.alloc_arith(ArithExpr::Int(2), sp());
-        let else_inc = ou.alloc_arith(
-            ArithExpr::Assign {
-                op: ArithAssignOp::AddAssign,
-                target: x_sym,
-                index: None,
-                value: two,
-            },
-            sp(),
-        );
-        let else_s = ou.alloc_stmt(
-            Stmt::ArithCmd {
-                expr: else_inc,
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        let o_root = ou.alloc_stmt(
-            Stmt::If {
-                branches: smallvec![(cond_s, call_s)],
-                else_body: Some(else_s),
-                redirs: smallvec![],
-            },
-            sp(),
-        );
-        ou.set_root(o_root);
-        let o_entry = FunctionEntry::new_loaded(
-            2,
-            outer_sym,
-            DialectId::Zsh,
-            Arc::new(ou),
-            o_root,
-            None,
-            sp(),
-            None,
-        );
-
-        let mut vm = ShellVm::new_lazy_jit(true);
-        let settings = CodeSettings::of(&state);
-        let compiled = vm
-            .compile_jit_function(&o_entry, &state, settings, BailoutFeedback::default(), 1)
-            .expect("outer compiles");
-        assert_eq!(compiled.compile_count, 1);
-        assert!(!compiled.layout.inlined_funcs.is_empty());
-
-        // First retry drops inlining while keeping the else branch native.
-        let retry = vm.handle_func_bailout(
-            &o_entry,
-            &state,
-            settings,
-            &compiled,
-            JitExitCode::DeoptScopeEpochChanged,
-            DEOPT_FALLBACK_ID,
-        );
-        let Some(OsrCacheEntry::CompiledFunc(recompiled)) = retry else {
-            panic!("expected feedback-guided recompile, got {retry:?}");
-        };
-        assert_eq!(recompiled.compile_count, 2);
-        assert!(recompiled.feedback.no_inlining);
-        assert!(recompiled.feedback.deopted_once);
-        assert!(recompiled.layout.inlined_funcs.is_empty());
-
-        // Second retry is strictly blocked (`None`), and caller blacklists once fruitless >= 2.
-        let final_retry = vm.handle_func_bailout(
-            &o_entry,
-            &state,
-            settings,
-            &recompiled,
-            JitExitCode::DeoptScopeEpochChanged,
-            DEOPT_FALLBACK_ID,
-        );
-        assert!(final_retry.is_none());
-        assert!(recompiled.feedback.deopted_once);
     }
 }

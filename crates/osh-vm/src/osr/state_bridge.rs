@@ -10,12 +10,11 @@ use smallvec::SmallVec;
 
 use crate::arith::stored_int;
 use crate::error::VmError;
-use crate::osr::array_access::array_slot_allows_osr;
 use crate::osr::inline_args::unquoted_args_allow_osr;
-use crate::osr::int_slot::{JUSTIFY_FLAGS, load_int, store_int};
+use crate::osr::int_slot::{JUSTIFY_FLAGS, store_int};
 use crate::osr::int_text::parse_canonical_decimal;
 use crate::osr::layout::SlotLayout;
-use crate::osr::plan::{AssocVar, BytesOrigin, BytesVar, IntOrigin, IntVar};
+use crate::osr::plan::{AssocVar, BytesVar, IntVar};
 
 /// Attributes that change text when it is stored.
 pub(super) const CONVERT_FLAGS: VarFlags = VarFlags::READONLY
@@ -131,67 +130,6 @@ impl NativeFrame {
         self.assoc_locs.clear();
     }
 
-    /// Reads the variables of `layout`. `args` are the arguments of a function call. Returns
-    /// `None` when a value needs something that native code cannot do.
-    pub(super) fn load(
-        layout: &SlotLayout,
-        literals: &[SmallBytes],
-        args: &[SmallBytes],
-        status: ExitStatus,
-        state: &ShellState,
-    ) -> Option<Self> {
-        let footprint = &layout.footprint;
-        // Native lengths count bytes.
-        let needs_ascii = footprint.has_bytes_len && state.hot_opt(HotOptions::MULTIBYTE);
-        let is_allowed = |text: &SmallBytes| !needs_ascii || text.as_bytes().is_ascii();
-        if !literals.iter().all(is_allowed) {
-            return None;
-        }
-
-        let mut frame = Self {
-            local_slots: SmallVec::from_elem(0, layout.total_local_slots),
-            bytes_vars: SmallVec::from_elem(SmallBytes::empty(), footprint.bytes_vars.len()),
-            array_locs: SmallVec::with_capacity(footprint.array_vars.len()),
-            assoc_locs: SmallVec::with_capacity(footprint.assoc_vars.len()),
-        };
-        for var in &footprint.int_vars {
-            frame.set(var.slot, load_int_var(state, var, args)?);
-        }
-        for var in &footprint.bytes_vars {
-            let text = load_bytes_var(state, var, args)?;
-            if !is_allowed(&text) {
-                return None;
-            }
-            frame.bytes_vars[var.init_bytes_idx] = text;
-            frame.local_slots[var.slot.index()] = (literals.len() + var.init_bytes_idx) as u64;
-        }
-        for var in &footprint.array_vars {
-            let (loc, slot) = locate_plain_slot(&state.scopes, var.sym, state.policy.scope_mode)?;
-            if frame.array_locs.contains(&loc)
-                || !array_slot_allows_osr(slot, var.written, needs_ascii)
-            {
-                return None;
-            }
-            frame.array_locs.push(loc);
-        }
-        for var in &footprint.assoc_vars {
-            let (loc, slot) = locate_plain_slot(&state.scopes, var.sym, state.policy.scope_mode)?;
-            let Some(Value::AssocArray(map)) = &slot.value else {
-                return None;
-            };
-            if frame.assoc_locs.contains(&loc)
-                || !assoc_slot_is_plain(slot, var)
-                || !map.values().all(is_allowed)
-            {
-                return None;
-            }
-            frame.assoc_locs.push(loc);
-        }
-        frame.set(layout.control.epoch, state.scopes.scope_epoch() as i64);
-        frame.set(layout.control.status, i64::from(status.0));
-        Some(frame)
-    }
-
     #[inline]
     pub(super) fn get(&self, slot: LocalSlot) -> i64 {
         self.local_slots[slot.index()] as i64
@@ -219,7 +157,11 @@ impl NativeFrame {
     }
 
     /// Stores every variable that native code wrote.
-    pub(super) fn store(&self, layout: &SlotLayout, state: &mut ShellState) -> Result<(), VmError> {
+    pub(super) fn store(
+        &mut self,
+        layout: &SlotLayout,
+        state: &mut ShellState,
+    ) -> Result<(), VmError> {
         for var in &layout.footprint.int_vars {
             if let Some(sym) = var.global()
                 && var.uses.written
@@ -233,7 +175,7 @@ impl NativeFrame {
                 && var.written
                 && self.is_dirty(var.dirty_slot)
             {
-                let text = Value::Scalar(self.bytes_vars[var.init_bytes_idx].clone());
+                let text = Value::Scalar(std::mem::take(&mut self.bytes_vars[var.init_bytes_idx]));
                 state
                     .scopes
                     .set_var(sym, text, AssignScope::Default, &state.policy)?;
@@ -260,15 +202,6 @@ impl NativeFrame {
             }
         }
         Ok(())
-    }
-}
-
-fn load_int_var(state: &ShellState, var: &IntVar, args: &[SmallBytes]) -> Option<i64> {
-    match var.origin {
-        IntOrigin::Global(sym) => load_int(state, sym, var.uses),
-        IntOrigin::Local(_) => Some(0),
-        IntOrigin::ArgCount => i64::try_from(args.len()).ok(),
-        IntOrigin::Positional(pos) => load_int_positional(state, pos, var, args),
     }
 }
 
@@ -303,31 +236,6 @@ pub(super) fn read_slot_int(state: &ShellState, slot: &VarSlot) -> Option<i64> {
                 stored_int(state, text)
             }
         }
-        Some(_) => None,
-    }
-}
-
-fn load_bytes_var(state: &ShellState, var: &BytesVar, args: &[SmallBytes]) -> Option<SmallBytes> {
-    let sym = match var.origin {
-        BytesOrigin::Global(sym) => sym,
-        BytesOrigin::Local(_) | BytesOrigin::Lent(_) => return Some(SmallBytes::empty()),
-        BytesOrigin::Positional(pos) => {
-            let arg = args.get(pos as usize - 1);
-            return Some(arg.cloned().unwrap_or_else(SmallBytes::empty));
-        }
-    };
-    let Some(slot) = state.scopes.try_get(sym, state.policy.scope_mode).ok()? else {
-        let is_error = state.policy.nounset && var.read_before_write;
-        return (!is_error).then(SmallBytes::empty);
-    };
-    if slot.flags.intersects(SPECIAL_FLAGS)
-        || (var.written && (slot.tied_peer.is_some() || slot.flags.intersects(CONVERT_FLAGS)))
-    {
-        return None;
-    }
-    match &slot.value {
-        None => Some(SmallBytes::empty()),
-        Some(Value::Scalar(text)) => Some(text.clone()),
         Some(_) => None,
     }
 }
@@ -558,14 +466,14 @@ pub(super) fn load_int_cached(
     read_slot_int(state, slot).ok_or(CachedLoadStatus::ValueRejected)
 }
 
-pub(super) fn load_bytes_cached(
+pub(super) fn borrow_bytes_cached<'a>(
     var: &BytesVar,
     meta: CachedGlobalSlot,
-    state: &ShellState,
-) -> Result<SmallBytes, CachedLoadStatus> {
+    state: &'a ShellState,
+) -> Result<Option<&'a SmallBytes>, CachedLoadStatus> {
     let Some(loc) = meta.loc else {
         return if meta.missing_ok {
-            Ok(SmallBytes::empty())
+            Ok(None)
         } else {
             Err(CachedLoadStatus::ValueRejected)
         };
@@ -582,10 +490,18 @@ pub(super) fn load_bytes_cached(
         return Err(CachedLoadStatus::ValueRejected);
     }
     match &slot.value {
-        None => Ok(SmallBytes::empty()),
-        Some(Value::Scalar(text)) => Ok(text.clone()),
+        None => Ok(None),
+        Some(Value::Scalar(text)) => Ok(Some(text)),
         Some(_) => Err(CachedLoadStatus::ValueRejected),
     }
+}
+
+pub(super) fn load_bytes_cached(
+    var: &BytesVar,
+    meta: CachedGlobalSlot,
+    state: &ShellState,
+) -> Result<SmallBytes, CachedLoadStatus> {
+    borrow_bytes_cached(var, meta, state).map(|opt| opt.cloned().unwrap_or_else(SmallBytes::empty))
 }
 
 pub(super) fn store_int_direct(
@@ -634,5 +550,60 @@ pub(super) fn store_int_direct(
         true
     } else {
         false
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum FuncnestRawVal {
+    None,
+    Integer(i64),
+    Scalar(SmallBytes),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FuncnestCache {
+    Unset,
+    Slot {
+        loc: ScopeLoc,
+        expected_val: FuncnestRawVal,
+        expected_flags: VarFlags,
+        limit: usize,
+    },
+    Dynamic,
+}
+
+pub(super) fn funcnest_val_matches(slot: &VarSlot, expected: &FuncnestRawVal) -> bool {
+    match (&slot.value, expected) {
+        (None, FuncnestRawVal::None) => true,
+        (Some(Value::Integer(a)), FuncnestRawVal::Integer(b)) => a == b,
+        (Some(Value::Scalar(a)), FuncnestRawVal::Scalar(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(super) fn resolve_funcnest_cache(state: &ShellState, mode: ScopeLookupMode) -> FuncnestCache {
+    let Some(sym) = state.interner.lookup(b"FUNCNEST") else {
+        return FuncnestCache::Unset;
+    };
+    match resolve_slot_state(&state.scopes, sym, mode) {
+        SlotLookup::Missing => FuncnestCache::Unset,
+        SlotLookup::Found(loc, slot) => {
+            let expected_val = match &slot.value {
+                None => Some(FuncnestRawVal::None),
+                Some(Value::Integer(n)) => Some(FuncnestRawVal::Integer(*n)),
+                Some(Value::Scalar(b)) => Some(FuncnestRawVal::Scalar(b.clone())),
+                Some(_) => None,
+            };
+            match expected_val {
+                Some(expected_val) => FuncnestCache::Slot {
+                    loc,
+                    expected_val,
+                    expected_flags: slot.flags,
+                    limit: parse_funcnest_slot(slot, state.max_call_depth),
+                },
+                None => FuncnestCache::Dynamic,
+            }
+        }
+        SlotLookup::Dynamic => FuncnestCache::Dynamic,
     }
 }

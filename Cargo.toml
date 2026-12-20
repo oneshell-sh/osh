@@ -48,6 +48,7 @@ osh-builtins = { path = "crates/osh-builtins" }
 osh-zle = { path = "crates/osh-zle" }
 
 bitflags = "2.9"
+arc-swap = "1"
 fancy-regex = "0.21"
 libc = "0.2"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }

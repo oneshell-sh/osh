@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use osh_core::{DialectId, ExitStatus, Fd, Interner, Pid, SmallBytes, Symbol};
 use osh_hir::{CmdSubstMode, HirUnit, ProcSubstDir, RuntimeParser, StmtId};
-use osh_jit_forge::{CompiledJitEntry, ForgeJitBackend, JitBackend, JitCompileError, JitOptTier};
+use osh_jit_forge::{CompiledJitEntry, JitBackend, JitCompileError, JitOptTier};
 use osh_mir::{MirFuncId, MirFunction};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
@@ -46,7 +46,7 @@ use rustc_hash::FxHashMap;
 
 use crate::bytecode::{BytecodeChunk, compile_hir};
 use crate::error::{ControlFlow, VmError};
-use crate::osr::OsrCacheEntry;
+use crate::osr::{JitDisableReason, SharedJitRuntime};
 use crate::redir::SavedFdFrame;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::exec::resolve_command_path;
@@ -256,17 +256,15 @@ type SymCacheSlot = Option<(usize, usize, Option<Symbol>)>;
 
 /// Tier-1 register/slot bytecode virtual machine with explicit heap frames and Tier-2 JIT hook.
 pub struct ShellVm {
-    jit: Option<Box<dyn JitBackend>>,
-    pub(crate) jit_enabled: bool,
+    pub(crate) jit_runtime: SharedJitRuntime,
     chunk_cache: SharedChunkCache,
     last_func_chunk: Option<(u64, Arc<BytecodeChunk>)>,
     reusable_frames: Vec<CallFrame>,
     /// Of the chunk that runs.
     func_line_base: Option<u32>,
     compiled_jit: FxHashMap<u64, Arc<dyn CompiledJitEntry>>,
-    pub(crate) osr_cache: FxHashMap<(u64, u32), OsrCacheEntry>,
-    pub(super) loop_hotness: FxHashMap<(u64, u32), u32>,
     pub(crate) native_frame_scratch: Option<crate::osr::NativeFrame>,
+    pub(crate) osr_scratch: osh_jit_forge::OsrScratch,
     pub(crate) proc_sub_scopes: Vec<Vec<fd_ops::ProcSubEntry>>,
     pub(crate) temp_file_scopes: Vec<Vec<tempfile::OwnedTempFile>>,
     pub(crate) redir_target_scopes: Vec<smallvec::SmallVec<[Fd; 4]>>,
@@ -295,11 +293,12 @@ impl fmt::Debug for ShellVm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cached_chunks = self.chunk_cache.0.lock().map_or(0, |m| m.len());
         f.debug_struct("ShellVm")
-            .field("has_jit", &self.jit.is_some())
-            .field("jit_enabled", &self.jit_enabled)
+            .field("has_jit", &self.jit_runtime.has_jit())
+            .field("jit_enabled", &self.jit_runtime.is_enabled())
             .field("cached_chunks", &cached_chunks)
             .field("compiled_jit_entries", &self.compiled_jit.len())
-            .field("osr_cache_entries", &self.osr_cache.len())
+            .field("osr_compiled", &self.jit_runtime.osr_compiled_count())
+            .field("func_compiled", &self.jit_runtime.func_jit_compiled_count())
             .finish()
     }
 }
@@ -314,18 +313,23 @@ impl ShellVm {
     /// Creates a new `ShellVm` with an optional pre-built Tier-2 [`JitBackend`].
     #[must_use]
     pub fn new(jit: Option<Box<dyn JitBackend>>) -> Self {
-        let jit_enabled = jit.is_some();
+        let jit_runtime = match jit {
+            Some(backend) => SharedJitRuntime::with_backend(backend),
+            None => SharedJitRuntime::new(false),
+        };
+        Self::with_runtime(jit_runtime)
+    }
+
+    fn with_runtime(jit_runtime: SharedJitRuntime) -> Self {
         Self {
-            jit,
-            jit_enabled,
+            jit_runtime,
             chunk_cache: SharedChunkCache::new(),
             last_func_chunk: None,
             reusable_frames: Vec::new(),
             func_line_base: None,
             compiled_jit: FxHashMap::default(),
-            osr_cache: FxHashMap::default(),
-            loop_hotness: FxHashMap::default(),
             native_frame_scratch: None,
+            osr_scratch: osh_jit_forge::OsrScratch::default(),
             proc_sub_scopes: Vec::new(),
             temp_file_scopes: Vec::new(),
             redir_target_scopes: Vec::new(),
@@ -386,12 +390,16 @@ impl ShellVm {
         self.lookup_sym_cached(2, interner, b"OPTIND")
     }
 
+    /// Attaches a session-wide [`SharedJitRuntime`] shared across top-level and nested VMs.
+    #[inline]
+    pub fn set_shared_jit_runtime(&mut self, runtime: &SharedJitRuntime) {
+        self.jit_runtime = runtime.clone();
+    }
+
     /// Creates a new `ShellVm` with lazy Forge JIT instantiation.
     #[must_use]
     pub fn new_lazy_jit(jit_enabled: bool) -> Self {
-        let mut vm = Self::new(None);
-        vm.jit_enabled = jit_enabled;
-        vm
+        Self::with_runtime(SharedJitRuntime::new(jit_enabled))
     }
 
     /// Registers the frontends that parse arithmetic and parameter references found in values.
@@ -403,47 +411,61 @@ impl ShellVm {
     /// Enables or disables lazy Tier-2 OSR compilation (`--no-jit`).
     #[inline]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
-        self.jit_enabled = enabled;
+        self.jit_runtime.set_enabled(enabled);
     }
 
     /// Returns `true` when lazy or pre-attached Tier-2 OSR JIT is permitted.
     #[inline]
     #[must_use]
-    pub const fn jit_enabled(&self) -> bool {
-        self.jit_enabled
+    pub fn jit_enabled(&self) -> bool {
+        self.jit_runtime.is_enabled()
     }
 
     /// Returns `true` when a Tier-2 [`JitBackend`] has been instantiated or attached.
     #[inline]
     #[must_use]
     pub fn has_jit(&self) -> bool {
-        self.jit.is_some()
+        self.jit_runtime.has_jit()
     }
 
-    /// Returns the number of cached native OSR loop entries compiled in this VM.
+    /// Returns the number of cached native OSR loop entries compiled in this VM's runtime.
+    #[inline]
     #[must_use]
     pub fn osr_compiled_count(&self) -> usize {
-        self.osr_cache
-            .values()
-            .filter(|e| matches!(e, OsrCacheEntry::Compiled(_)))
-            .count()
+        self.jit_runtime.osr_compiled_count()
     }
 
-    /// Lazily instantiates [`ForgeJitBackend::new_with_runtime`] on first eligible hot loop.
-    pub(crate) fn ensure_jit_backend(&mut self) -> Option<&mut (dyn JitBackend + 'static)> {
-        if !self.jit_enabled {
-            return None;
-        }
-        if self.jit.is_none() {
-            match ForgeJitBackend::new_with_runtime() {
-                Ok(backend) => self.jit = Some(Box::new(backend)),
-                Err(_) => {
-                    self.jit_enabled = false;
-                    return None;
-                }
-            }
-        }
-        self.jit.as_deref_mut()
+    /// Returns executable bytes currently mapped by the JIT backend.
+    #[inline]
+    #[must_use]
+    pub fn jit_mapped_bytes(&self) -> usize {
+        self.jit_runtime.mapped_bytes()
+    }
+
+    /// Returns how many times the JIT runtime flushed and retried after budget exhaustion.
+    #[inline]
+    #[must_use]
+    pub fn jit_flush_count(&self) -> u64 {
+        self.jit_runtime.flush_count()
+    }
+
+    /// Returns the reason JIT compilation is currently disabled, or `None` if enabled.
+    #[inline]
+    #[must_use]
+    pub fn jit_disable_reason(&self) -> Option<JitDisableReason> {
+        self.jit_runtime.disable_reason()
+    }
+
+    /// Overrides the executable code byte budget on the underlying JIT runtime.
+    #[inline]
+    pub fn set_jit_code_budget_bytes(&self, bytes: usize) {
+        self.jit_runtime.set_code_budget_bytes(bytes);
+    }
+
+    /// Flushes all live JIT slots and releases the active arena chunk.
+    #[inline]
+    pub fn flush_jit_code_cache(&self) {
+        self.jit_runtime.flush_code_cache();
     }
 
     /// Compiles and caches a Tier-2 native entry via the attached [`JitBackend`].
@@ -456,22 +478,14 @@ impl ShellVm {
         mir: &MirFunction,
         tier: JitOptTier,
     ) -> Result<Option<Arc<dyn CompiledJitEntry>>, JitCompileError> {
-        let Some(ref mut backend) = self.jit else {
+        let Some(compiled) =
+            self.jit_runtime
+                .compile_direct(MirFuncId(func_id as u32), mir, tier)?
+        else {
             return Ok(None);
         };
-        let compiled = backend.compile_function(MirFuncId(func_id as u32), mir, tier)?;
         self.compiled_jit.insert(func_id, Arc::clone(&compiled));
         Ok(Some(compiled))
-    }
-
-    /// Returns the recorded backedge hotness count for `(func_id, loop_id)`.
-    #[inline]
-    #[must_use]
-    pub fn loop_hotness(&self, func_id: u64, loop_id: u32) -> u32 {
-        self.loop_hotness
-            .get(&(func_id, loop_id))
-            .copied()
-            .unwrap_or(0)
     }
 
     /// Returns elapsed whole seconds since VM creation (`$SECONDS`).

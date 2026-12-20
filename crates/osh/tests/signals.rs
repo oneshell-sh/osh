@@ -6,7 +6,23 @@
 
 use std::process::Command;
 
+fn inherited_ignored_traps(args: &[&str]) -> Vec<String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_osh"))
+        .args(args)
+        .arg("trap")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("probe inherited traps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("trap -- '' "))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn check(args: &[&str], cases: &[(&str, &str)]) {
+    let inherited = inherited_ignored_traps(args);
     for (script, expected) in cases {
         let output = Command::new(env!("CARGO_BIN_EXE_osh"))
             .args(args)
@@ -20,6 +36,7 @@ fn check(args: &[&str], cases: &[(&str, &str)]) {
             .lines()
             .map(|line| line.split_once(":kill:1: ").map_or(line, |(_, rest)| rest))
             .map(|line| line.split_once(": line 1: ").map_or(line, |(_, rest)| rest))
+            .filter(|line| !inherited.iter().any(|ignored| ignored == line))
             .collect();
         assert_eq!(lines.join("\n"), *expected, "{script}");
     }

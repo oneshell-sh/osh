@@ -4,10 +4,9 @@ use osh_core::Symbol;
 use osh_hir::AssignScope;
 use osh_state::{ShellState, Value, VarFlags};
 
-use crate::arith::store::{NumberStore, creates_number};
-use crate::arith::{ArithVal, stored_int};
+use crate::arith::ArithVal;
+use crate::arith::store::NumberStore;
 use crate::error::VmError;
-use crate::osr::int_text::int_text_is_exact;
 
 /// Attributes that change the text of a value when it is read.
 pub(super) const JUSTIFY_FLAGS: VarFlags = VarFlags::LEFT_JUSTIFY
@@ -40,47 +39,6 @@ impl IntUse {
         self.written |= write_arith || write_scalar;
         self.written_as_arith |= write_arith;
         self.written_as_scalar |= write_scalar;
-    }
-}
-
-/// Reads the integer `sym` holds, or `None` if native code must not run with it.
-pub(super) fn load_int(state: &ShellState, sym: Symbol, uses: IntUse) -> Option<i64> {
-    let slot = state.scopes.try_get(sym, state.policy.scope_mode).ok()?;
-    if uses.str_read && !int_text_is_exact(slot, uses.str_entry) {
-        return None;
-    }
-    // The first write decides whether the variable becomes a number or a scalar.
-    let takes_new_base = uses.literal_base && uses.written_as_arith;
-    let is_ambiguous = uses.written_as_arith && uses.written_as_scalar;
-    if (takes_new_base || is_ambiguous) && creates_number(state, slot) {
-        return None;
-    }
-    let Some(slot) = slot else {
-        return (!state.policy.nounset || !uses.read_before_write).then_some(0);
-    };
-    let flags = slot.flags;
-    if flags.intersects(JUSTIFY_FLAGS | VarFlags::SPECIAL | VarFlags::FLOAT) {
-        return None;
-    }
-    let fixed = VarFlags::READONLY | VarFlags::LOWERCASE | VarFlags::UPPERCASE;
-    if uses.written && (slot.tied_peer.is_some() || flags.intersects(fixed)) {
-        return None;
-    }
-    if takes_new_base && flags.contains(VarFlags::INTEGER) && flags.int_base().is_none() {
-        return None;
-    }
-    match &slot.value {
-        None => Some(0),
-        Some(Value::Integer(n)) => Some(*n),
-        Some(Value::Scalar(text)) => {
-            let text = text.as_bytes();
-            if text.iter().all(u8::is_ascii_whitespace) {
-                Some(0)
-            } else {
-                stored_int(state, text)
-            }
-        }
-        Some(_) => None,
     }
 }
 

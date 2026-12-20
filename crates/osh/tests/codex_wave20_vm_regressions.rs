@@ -14,8 +14,16 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 
 fn fresh_temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);

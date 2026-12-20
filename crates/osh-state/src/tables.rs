@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 
 pub use crate::exec_tables::{
     EmulationMode, FuncTable, FunctionEntry, JobEntry, JobState, JobTable, ModuleRegistry,
-    ModuleState, StickyEmulation,
+    ModuleState, OpaqueJitValue, StickyEmulation,
 };
 
 /// Kind tag used to domain-separate alias table hashes.
@@ -252,6 +252,7 @@ pub struct TrapTable {
     traps: FxHashMap<TrapTrigger, TrapAction>,
     epoch: u64,
     startup_ignored: u64,
+    startup_probed: u64,
 }
 
 impl PartialEq for TrapTable {
@@ -359,9 +360,29 @@ impl TrapTable {
     /// Records a signal that was `SIG_IGN` when a non-interactive shell started.
     pub fn mark_startup_ignored(&mut self, sig: Signal) {
         if (1..64).contains(&sig.0) {
-            self.startup_ignored |= 1u64 << sig.0;
+            let bit = 1u64 << sig.0;
+            self.startup_probed |= bit;
+            self.startup_ignored |= bit;
         }
         self.set(TrapTrigger::Signal(sig), TrapAction::Ignore);
+    }
+
+    /// Returns `true` if `sig`'s startup `SIG_IGN` status has already been probed.
+    #[inline]
+    #[must_use]
+    pub fn is_startup_probed(&self, sig: Signal) -> bool {
+        (1..64).contains(&sig.0) && (self.startup_probed & (1u64 << sig.0)) != 0
+    }
+
+    /// Records the result of lazily probing whether `sig` was `SIG_IGN` at startup.
+    pub fn record_startup_probe(&mut self, sig: Signal, ignored: bool) {
+        if !(1..64).contains(&sig.0) {
+            return;
+        }
+        self.startup_probed |= 1u64 << sig.0;
+        if ignored {
+            self.mark_startup_ignored(sig);
+        }
     }
 
     /// Returns `true` if `sig` was `SIG_IGN` at non-interactive shell startup.

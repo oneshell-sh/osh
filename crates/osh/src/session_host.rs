@@ -9,7 +9,9 @@ use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
 use osh_vm::vm::SharedChunkCache;
-use osh_vm::{ControlFlow, FileStamp, ShellVm, VmError, compile_hir, fast_hash64};
+use osh_vm::{
+    ControlFlow, FileStamp, SharedJitRuntime, ShellVm, VmError, compile_hir, fast_hash64,
+};
 
 use crate::alias_snapshot::AliasSnapshot;
 pub(crate) use crate::bc_cache::read_file_with_meta_via_world;
@@ -47,6 +49,7 @@ pub(crate) struct SessionHost {
     pub(crate) small_eval_cache: SmallEvalCache,
     pub(crate) next_source_id: u32,
     pub(crate) jit_enabled: bool,
+    pub(crate) shared_jit: SharedJitRuntime,
     pub(crate) shared_chunk_cache: SharedChunkCache,
     pub(crate) vm_pool: Vec<ShellVm>,
     pub(crate) hist_tracker: HistFileTracker,
@@ -77,10 +80,11 @@ impl SessionHost {
             let mut v = ShellVm::new_lazy_jit(self.jit_enabled);
             v.set_runtime_parser(AnyFrontend::runtime_parser);
             v.set_shared_chunk_cache(&self.shared_chunk_cache);
+            v.set_shared_jit_runtime(&self.shared_jit);
             v
         });
-        vm.set_jit_enabled(self.jit_enabled);
         vm.set_shared_chunk_cache(&self.shared_chunk_cache);
+        vm.set_shared_jit_runtime(&self.shared_jit);
         vm
     }
 

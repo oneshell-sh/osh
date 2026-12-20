@@ -18,6 +18,17 @@ pub use dir_trust::{TrustedDir, TrustedDirEntry};
 pub use locale::{CollateLocale, LocalCivilTime, local_civil_time};
 pub use mock::{MockSpawnHook, MockWorld};
 pub use signal::SignalBridge;
+/// File kind reported directly by `readdir` (`d_type`) without an extra `stat`/`lstat`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum DirEntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+    #[default]
+    Unknown,
+}
+
 pub use types::{
     CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,

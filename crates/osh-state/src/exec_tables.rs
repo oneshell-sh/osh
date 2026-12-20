@@ -1,5 +1,8 @@
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use arc_swap::ArcSwapOption;
 
 use osh_core::{DialectId, SmallBytes, Span, Symbol};
 use osh_hir::{CodecError, HirUnit, LazyHirArchive, StmtId};
@@ -64,6 +67,10 @@ impl FuncBody {
     }
 }
 
+/// Type-erased, thread-safe JIT handle stored inline on [`FunctionEntry`].
+#[derive(Debug)]
+pub struct OpaqueJitValue(pub Arc<dyn Any + Send + Sync>);
+
 /// Authoritative shell function definition storing HIR, optional lowered MIR, and hotness counter.
 #[derive(Debug)]
 pub struct FunctionEntry {
@@ -78,6 +85,8 @@ pub struct FunctionEntry {
     pub func_line_base: Option<u32>,
     pub mir: Option<Arc<MirFunction>>,
     pub call_count: AtomicU32,
+    /// Lock-free Tier-2 whole-function JIT slot bound to this entry's lifetime.
+    pub jit_slot: Arc<ArcSwapOption<OpaqueJitValue>>,
     pub defined_at: Span,
     pub source_text: Option<Arc<str>>,
     pub source_file: Option<SmallBytes>,
@@ -100,6 +109,7 @@ impl Clone for FunctionEntry {
             func_line_base: self.func_line_base,
             mir: self.mir.clone(),
             call_count: AtomicU32::new(self.call_count.load(Ordering::Relaxed)),
+            jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at: self.defined_at,
             source_text: self.source_text.clone(),
             source_file: self.source_file.clone(),
@@ -135,6 +145,7 @@ impl FunctionEntry {
             func_line_base,
             mir: None,
             call_count: AtomicU32::new(0),
+            jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,
             source_text,
             source_file: None,
@@ -330,6 +341,7 @@ impl FuncTable {
             func_line_base,
             mir: None,
             call_count: AtomicU32::new(0),
+            jit_slot: Arc::new(ArcSwapOption::empty()),
             defined_at,
             source_text: None,
             source_file,

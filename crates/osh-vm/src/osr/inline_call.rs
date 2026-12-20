@@ -210,6 +210,12 @@ pub(super) fn lower_inline_call(
                 live = next;
                 (Some(bv), Some(iv))
             }
+            InlineArg::IntBoth { expr } => {
+                let (iv, next) = outer.lower_int_expr(expr, live)?;
+                let bv = outer.b.int_to_bytes(iv, span);
+                live = next;
+                (Some(bv), Some(iv))
+            }
         });
     }
     let arg_at = |pos: u32| args.get(pos as usize - 1).copied().unwrap_or((None, None));
@@ -343,6 +349,7 @@ pub(super) fn bytes_expr_may_have_effect(unit: &HirUnit, expr: &BytesExpr) -> bo
 fn arg_is_stable(arg: &InlineArg) -> bool {
     match arg {
         InlineArg::PureUnused | InlineArg::Int { .. } => true,
+        InlineArg::IntBoth { .. } => false,
         InlineArg::Bytes { expr, .. } | InlineArg::Both { bytes: expr, .. } => {
             matches!(expr, BytesExpr::Literal(_) | BytesExpr::Var(_))
         }

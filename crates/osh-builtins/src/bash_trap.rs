@@ -7,7 +7,10 @@ use osh_vm::VmError;
 
 use crate::flags::FlagParser;
 use crate::signals::bash_signal_table;
-use crate::trap::{format_trigger, install_trap, parse_trigger};
+use crate::trap::{
+    format_trigger, install_trap, parse_trigger, probe_all_startup_signals_ignored,
+    probe_startup_signal_ignored,
+};
 use crate::usage::report_usage;
 use crate::util::{single_quote_bytes, write_all_fd, write_builtin_stderr};
 
@@ -85,12 +88,13 @@ pub(crate) fn builtin_bash_trap<W: OsWorld>(
 fn list_traps<W: OsWorld>(
     listing: Listing,
     specs: &[SmallBytes],
-    state: &ShellState,
+    state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
     let mut status = ExitStatus::SUCCESS;
     let mut triggers = Vec::new();
     if specs.is_empty() {
+        probe_all_startup_signals_ignored(state, world);
         triggers.extend(state.traps.iter().map(|(&trigger, _)| trigger));
         triggers.sort_unstable_by_key(|trigger| match trigger {
             TrapTrigger::Exit => (0, 0),
@@ -102,7 +106,12 @@ fn list_traps<W: OsWorld>(
     }
     for spec in specs {
         match trigger_of(spec) {
-            Some(trigger) => triggers.push(trigger),
+            Some(trigger) => {
+                if let TrapTrigger::Signal(sig) = trigger {
+                    probe_startup_signal_ignored(sig, state, world);
+                }
+                triggers.push(trigger);
+            }
             None => {
                 report_bad_signal(spec, state, world);
                 status = ExitStatus::FAILURE;

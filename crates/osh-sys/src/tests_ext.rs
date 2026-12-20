@@ -358,3 +358,286 @@ fn unix_world_poll_readable_pipe_hup_and_nval() {
     assert_eq!(invalid[0].fd, rfd);
     assert!(invalid[0].error);
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_clone_spawn_reuse_enoent_enoexec_and_signals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let nfb = |s: &str| osh_core::NulFreeBytes::new(s.as_bytes()).expect("nfb");
+    let mut world = UnixWorld::new();
+    let spec_for = |prog: &str, argv: &[&str]| crate::SpawnSpec {
+        program: nfb(prog),
+        argv: argv.iter().map(|a| nfb(a)).collect(),
+        envp: Vec::new(),
+        cwd: None,
+        fd_actions: Vec::new(),
+        pgid: None,
+        reset_signals: crate::SignalSet::EMPTY,
+        script_shell: None,
+    };
+
+    // 1. Repeated spawns reusing the dedicated child stack.
+    let true_spec = spec_for("/bin/true", &["/bin/true"]);
+    for _ in 0..20 {
+        let pid = world.spawn_external(&true_spec).expect("spawn /bin/true");
+        assert_eq!(
+            world
+                .wait_pid(pid, crate::WaitOpts::default())
+                .expect("wait"),
+            crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+        );
+    }
+
+    // 2. ENOENT reports exact errno and leaves no zombie child.
+    let missing_spec = spec_for(
+        "/nonexistent/osh_missing_bin",
+        &["/nonexistent/osh_missing_bin"],
+    );
+    let err = world
+        .spawn_external(&missing_spec)
+        .expect_err("missing bin must fail");
+    assert_eq!(err.errno(), libc::ENOENT);
+    let mut st: libc::c_int = 0;
+    // SAFETY: Non-blocking reap check expects no lingering child process.
+    let reaped = unsafe { libc::waitpid(-1, &raw mut st, libc::WNOHANG) };
+    assert!(reaped <= 0, "unexpected unreaped child pid={reaped}");
+
+    // 3. ENOEXEC falls back to script shell for `#!`-less executable text file.
+    let tmp_dir = std::env::temp_dir().join(format!("osh_clone_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let script_path = tmp_dir.join("no_shebang.sh");
+    std::fs::write(&script_path, "exit 7\n").expect("write script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let script_str = script_path.to_str().expect("utf8 path");
+    let script_spec = spec_for(script_str, &[script_str]);
+    let pid = world.spawn_external(&script_spec).expect("spawn script");
+    assert_eq!(
+        world
+            .wait_pid(pid, crate::WaitOpts::default())
+            .expect("wait script"),
+        crate::WaitStatus::Exited(ExitStatus(7))
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. Caught signal is reset to SIG_DFL and unblocked in child, while remaining caught in parent.
+    let sigusr1 = osh_core::Signal(libc::SIGUSR1);
+    let _ = world.take_pending_signals();
+    world
+        .set_signal_disposition(sigusr1, crate::SigDisp::Catch)
+        .expect("catch SIGUSR1");
+    let self_kill = spec_for("/bin/sh", &["/bin/sh", "-c", "kill -USR1 $$"]);
+    let pid = world.spawn_external(&self_kill).expect("spawn self-kill");
+    assert_eq!(
+        world
+            .wait_pid(pid, crate::WaitOpts::default())
+            .expect("wait self-kill"),
+        crate::WaitStatus::Signaled(sigusr1)
+    );
+    assert!(
+        !world.take_pending_signals().contains(sigusr1),
+        "child SIGUSR1 must not fire parent handler"
+    );
+    // Parent handler must still work (use `raise` for synchronous delivery to this test thread).
+    // SAFETY: `SIGUSR1` is caught by our async-signal-safe handler installed above.
+    assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+    assert!(world.take_pending_signals().contains(sigusr1));
+    world
+        .set_signal_disposition(sigusr1, crate::SigDisp::Default)
+        .expect("restore SIGUSR1");
+}
+
+#[cfg(unix)]
+fn simple_spawn_spec(prog: &str) -> crate::SpawnSpec {
+    let nfb = |s: &str| osh_core::NulFreeBytes::new(s.as_bytes()).expect("nfb");
+    crate::SpawnSpec {
+        program: nfb(prog),
+        argv: vec![nfb(prog)],
+        envp: Vec::new(),
+        cwd: None,
+        fd_actions: Vec::new(),
+        pgid: None,
+        reset_signals: crate::SignalSet::EMPTY,
+        script_shell: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_fd_count() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_clone_spawn_survives_concurrent_signal_flood() {
+    let mut world = UnixWorld::new();
+    let sigusr1 = osh_core::Signal(libc::SIGUSR1);
+    world
+        .set_signal_disposition(sigusr1, crate::SigDisp::Catch)
+        .expect("catch SIGUSR1");
+    let _ = world.take_pending_signals();
+    let parent_pid = world.pid();
+
+    match world.fork_subshell().expect("fork signaler") {
+        crate::ForkOutcome::Child => {
+            for _ in 0..60 {
+                // SAFETY: Sends caught `SIGUSR1` to the parent shell test process.
+                let _ = unsafe { libc::kill(parent_pid.0, libc::SIGUSR1) };
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            world.exit_subshell(ExitStatus::SUCCESS);
+        }
+        crate::ForkOutcome::Parent { child } => {
+            let spec = simple_spawn_spec("/bin/true");
+            let wait_reap = |w: &mut UnixWorld, pid: osh_core::Pid| loop {
+                match w.wait_pid(pid, crate::WaitOpts::default()) {
+                    Ok(st) => break st,
+                    Err(e) if e.is_interrupted() => continue,
+                    Err(e) => panic!("waitpid failed: {e:?}"),
+                }
+            };
+            for _ in 0..40 {
+                let pid = world.spawn_external(&spec).expect("spawn during flood");
+                assert_eq!(
+                    wait_reap(&mut world, pid),
+                    crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+                );
+            }
+            assert_eq!(
+                wait_reap(&mut world, child),
+                crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+            );
+            assert!(
+                world.take_pending_signals().contains(sigusr1),
+                "expected at least one SIGUSR1 delivered during spawn flood"
+            );
+            let mut cur = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            // SAFETY: Queries the current thread's signal mask without modifying it.
+            let unblocked = unsafe {
+                libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), cur.as_mut_ptr()) == 0
+                    && libc::sigismember(cur.as_ptr(), libc::SIGUSR1) == 0
+            };
+            assert!(unblocked, "SIGUSR1 must not remain blocked after spawn");
+            world
+                .set_signal_disposition(sigusr1, crate::SigDisp::Default)
+                .expect("restore SIGUSR1");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_clone_spawn_works_after_fork_subshell_cow_stack() {
+    let mut world = UnixWorld::new();
+    let spec = simple_spawn_spec("/bin/true");
+    let pid = world.spawn_external(&spec).expect("warm spawn stack");
+    assert_eq!(
+        world
+            .wait_pid(pid, crate::WaitOpts::default())
+            .expect("wait"),
+        crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+    );
+
+    match world.fork_subshell().expect("fork subshell") {
+        crate::ForkOutcome::Child => {
+            for _ in 0..10 {
+                let Ok(cpid) = world.spawn_external(&spec) else {
+                    world.exit_subshell(ExitStatus(1));
+                };
+                if !matches!(
+                    world.wait_pid(cpid, crate::WaitOpts::default()),
+                    Ok(crate::WaitStatus::Exited(ExitStatus::SUCCESS))
+                ) {
+                    world.exit_subshell(ExitStatus(2));
+                }
+            }
+            world.exit_subshell(ExitStatus::SUCCESS);
+        }
+        crate::ForkOutcome::Parent { child } => {
+            for _ in 0..10 {
+                let ppid = world.spawn_external(&spec).expect("parent spawn");
+                assert_eq!(
+                    world
+                        .wait_pid(ppid, crate::WaitOpts::default())
+                        .expect("wait"),
+                    crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+                );
+            }
+            assert_eq!(
+                world
+                    .wait_pid(child, crate::WaitOpts::default())
+                    .expect("wait subshell"),
+                crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_clone_spawn_error_paths_leave_zero_zombies_and_zero_leaked_fds() {
+    let nfb = |s: &str| osh_core::NulFreeBytes::new(s.as_bytes()).expect("nfb");
+    let mut world = UnixWorld::new();
+    #[cfg(target_os = "linux")]
+    let fds_before = open_fd_count();
+
+    let mut bad_open = simple_spawn_spec("/bin/true");
+    bad_open.fd_actions.push(crate::FdAction::Open {
+        fd: Fd::STDOUT,
+        path: nfb("/nonexistent/osh_missing_dir/file"),
+        flags: crate::OpenFlags::READ_ONLY,
+        mode: 0,
+    });
+    let err = world
+        .spawn_external(&bad_open)
+        .expect_err("missing open target must fail");
+    assert_eq!(err.errno(), libc::ENOENT);
+
+    let mut bad_cwd = simple_spawn_spec("/bin/true");
+    bad_cwd.cwd = Some(nfb("/nonexistent/osh_missing_dir"));
+    let err = world
+        .spawn_external(&bad_cwd)
+        .expect_err("missing cwd must fail");
+    assert_eq!(err.errno(), libc::ENOENT);
+
+    let mut st: libc::c_int = 0;
+    // SAFETY: Non-blocking reap check expects no lingering zombie children.
+    let reaped = unsafe { libc::waitpid(-1, &raw mut st, libc::WNOHANG) };
+    assert!(reaped <= 0, "unexpected unreaped child pid={reaped}");
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        open_fd_count(),
+        fds_before,
+        "spawn errors must not leak FDs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_clone_spawn_handles_dead_pgid_leader_race() {
+    let mut world = UnixWorld::new();
+    let mut leader_spec = simple_spawn_spec("/bin/true");
+    leader_spec.pgid = Some(osh_core::Pgid(0));
+    let leader_pid = world.spawn_external(&leader_spec).expect("spawn leader");
+    assert_eq!(
+        world
+            .wait_pid(leader_pid, crate::WaitOpts::default())
+            .expect("wait leader"),
+        crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+    );
+
+    let mut member_spec = simple_spawn_spec("/bin/true");
+    member_spec.pgid = Some(osh_core::Pgid(leader_pid.0));
+    let member_pid = world
+        .spawn_external(&member_spec)
+        .expect("spawn with dead leader pgid");
+    assert_eq!(
+        world
+            .wait_pid(member_pid, crate::WaitOpts::default())
+            .expect("wait member"),
+        crate::WaitStatus::Exited(ExitStatus::SUCCESS)
+    );
+}

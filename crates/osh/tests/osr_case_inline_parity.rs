@@ -7,10 +7,14 @@ use osh_core::{DialectId, ExitStatus};
 use osh_sys::MockWorld;
 
 fn run_zsh(script: &str) -> (String, String, i32) {
-    let out = Command::new("/usr/bin/zsh")
-        .args(["-fc", script])
-        .output()
-        .expect("run /usr/bin/zsh");
+    let out = Command::new(if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/usr/bin/zsh"
+    })
+    .args(["-fc", script])
+    .output()
+    .expect("run /usr/bin/zsh");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),

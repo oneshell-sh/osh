@@ -13,4 +13,5 @@ osh-core.workspace = true
 osh-hir.workspace = true
 osh-mir.workspace = true
 bitflags.workspace = true
+arc-swap.workspace = true
 rustc-hash.workspace = true

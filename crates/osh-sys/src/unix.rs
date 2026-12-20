@@ -1,5 +1,7 @@
 //! Unix/POSIX [`OsWorld`] implementation backed by direct `libc` syscalls.
 
+#[cfg(target_os = "linux")]
+mod clone_spawn;
 mod dirfd;
 mod environ;
 mod spawn;
@@ -26,8 +28,7 @@ const GETCWD_MAX_CAP: usize = 1 << 20;
 #[derive(Debug, Default)]
 pub struct UnixWorld {
     signals: SignalBridge,
-    argv_ptrs: Vec<*mut libc::c_char>,
-    envp_ptrs: Vec<*mut libc::c_char>,
+    spawn_scratch: spawn::SpawnScratch,
     read_bufs: crate::read_buf::SeekableReadBufCache,
 }
 
@@ -38,8 +39,7 @@ impl UnixWorld {
     pub const fn new() -> Self {
         Self {
             signals: SignalBridge::new(),
-            argv_ptrs: Vec::new(),
-            envp_ptrs: Vec::new(),
+            spawn_scratch: spawn::SpawnScratch::new(),
             read_bufs: crate::read_buf::SeekableReadBufCache::new(),
         }
     }
@@ -71,12 +71,15 @@ impl OsWorld for UnixWorld {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // SAFETY: `fds` is a valid writable 2-element `c_int` array.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(SysError::last_os_error("pipe"));
             }
             for &raw_fd in &fds {
+                // SAFETY: `raw_fd` was just returned by `pipe` and is open.
                 if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
                     let err = SysError::last_os_error("fcntl(FD_CLOEXEC)");
+                    // SAFETY: Both descriptors were opened by `pipe` above and are being closed.
                     unsafe {
                         let _ = libc::close(fds[0]);
                         let _ = libc::close(fds[1]);
@@ -271,7 +274,7 @@ impl OsWorld for UnixWorld {
 
     fn spawn_external(&mut self, spec: &SpawnSpec) -> Result<Pid, SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::spawn_external_with_envp(spec, &spec.envp, &mut self.spawn_scratch, &self.signals)
     }
 
     fn spawn_external_with_envp(
@@ -280,7 +283,7 @@ impl OsWorld for UnixWorld {
         envp: &[NulFreeBytes],
     ) -> Result<Pid, SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::spawn_external_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::spawn_external_with_envp(spec, envp, &mut self.spawn_scratch, &self.signals)
     }
 
     fn exec_replace_with_envp(
@@ -289,7 +292,7 @@ impl OsWorld for UnixWorld {
         envp: &[NulFreeBytes],
     ) -> Result<(), SysError> {
         self.read_bufs.unix_flush_all();
-        spawn::exec_replace_with_envp(spec, envp, &mut self.argv_ptrs, &mut self.envp_ptrs)
+        spawn::exec_replace_with_envp(spec, envp, &mut self.spawn_scratch)
     }
 
     fn fork_subshell(&mut self) -> Result<ForkOutcome, SysError> {
@@ -491,25 +494,19 @@ impl OsWorld for UnixWorld {
             if name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            let is_dir = match d_type {
-                libc::DT_DIR => true,
-                libc::DT_UNKNOWN => {
-                    let mut child_path = Vec::with_capacity(path.len() + 1 + name_bytes.len());
-                    child_path.extend_from_slice(path.as_bytes());
-                    if !child_path.ends_with(b"/") {
-                        child_path.push(b'/');
-                    }
-                    child_path.extend_from_slice(name_bytes);
-                    NulFreeBytes::new(child_path)
-                        .ok()
-                        .and_then(|p| dirfd::stat_impl(&p, false).ok())
-                        .is_some_and(|m| m.is_dir)
+            let (kind, is_dir) = match d_type {
+                libc::DT_DIR => (crate::DirEntryKind::Dir, true),
+                libc::DT_REG => (crate::DirEntryKind::File, false),
+                libc::DT_LNK => (crate::DirEntryKind::Symlink, false),
+                libc::DT_FIFO | libc::DT_CHR | libc::DT_BLK | libc::DT_SOCK => {
+                    (crate::DirEntryKind::Other, false)
                 }
-                _ => false,
+                _ => dirfd::stat_unknown_entry(path, name_bytes),
             };
             entries.push(DirEntry {
                 name: SmallBytes::from_slice(name_bytes),
                 is_dir,
+                kind,
             });
         }
         Ok(entries)

@@ -6,7 +6,11 @@
 
 use std::process::Command;
 
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 fn run_shell_c(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>, i32) {

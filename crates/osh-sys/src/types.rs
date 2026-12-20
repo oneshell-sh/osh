@@ -401,6 +401,7 @@ impl fmt::Debug for SavedTermios {
 pub struct DirEntry {
     pub name: SmallBytes,
     pub is_dir: bool,
+    pub kind: crate::DirEntryKind,
 }
 
 /// Readiness status for a single file descriptor returned by [`OsWorld::poll_readable`].

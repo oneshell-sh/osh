@@ -12,8 +12,13 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      formal: ${{ steps.filter.outputs.formal }}
+      fuzz: ${{ steps.filter.outputs.fuzz }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -30,6 +35,20 @@ jobs:
               - 'scripts/run-upstream-ztst.py'
               - 'scripts/ztst-baseline.json'
               - 'scripts/ztst-upstream-baseline.json'
+              - '.github/workflows/ci.yml'
+            formal:
+              - 'docs/tla/**'
+              - 'scripts/check-formal.sh'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - '.github/workflows/ci.yml'
+            fuzz:
+              - 'fuzz/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - '.github/workflows/ci.yml'
 
   rust:
     needs: changes
@@ -48,12 +67,18 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
+      - name: Install control zsh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh
       - name: Structural gates
         run: bash scripts/check-structure.sh
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Ensure Homebrew bash 5.x
+        run: test -x /opt/homebrew/bin/bash || brew install bash
       - name: Nextest
         run: cargo nextest run --workspace --locked --no-fail-fast -j num-cpus
       - name: Doctests
@@ -62,6 +87,29 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --locked
+
+  macos:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Ensure Homebrew bash 5.x
+        run: test -x /opt/homebrew/bin/bash || brew install bash
+      - name: Nextest
+        run: cargo nextest run --workspace --locked --no-fail-fast -j num-cpus
 
   miri:
     needs: changes
@@ -78,8 +126,53 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: miri
-      - name: Miri
+      - name: Miri (core/hir/mir/zle)
         run: cargo +nightly miri test -p osh-core -p osh-hir -p osh-mir -p osh-zle --locked
+      - name: Miri (osh-jit-forge pure memory tests)
+        run: cargo +nightly miri test -p osh-jit-forge --lib --locked -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory
+
+  formal:
+    needs: changes
+    if: needs.changes.outputs.formal == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_TERM_COLOR: always
+      CARGO_BIN: cargo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install everystate
+        run: npm install -g everystate@0.4.13
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Formal TLA+ model checking and conformance
+        run: bash scripts/check-formal.sh
+
+  fuzz-check:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rui314/setup-mold@v1
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> fuzz/target
+      - name: Check fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked --all-targets
 
   ztst:
     needs: changes
@@ -89,13 +182,12 @@ jobs:
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
       CARGO_TERM_COLOR: always
-      ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
     steps:
       - uses: actions/checkout@v4
-      - name: Install control zsh and UTF-8 locale
+      - name: Install build deps and UTF-8 locale
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh locales
+          sudo apt-get install -y -qq autoconf libncurses-dev libpcre2-dev locales
           sudo locale-gen en_US.UTF-8
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
@@ -103,9 +195,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v4
         with:
+          path: ${{ runner.temp }}/zsh-5.9.2-prefix
+          key: zsh-5.9.2-bin-ubuntu-24.04-ddee3e7a
+      - name: Build control Zsh 5.9.2
+        env:
+          ZSH_PREFIX: ${{ runner.temp }}/zsh-5.9.2-prefix
+          ZSH_SRC: ${{ runner.temp }}/zsh-5.9.2-src
+        run: |
+          if [[ ! -x "$ZSH_PREFIX/bin/zsh" ]]; then
+            rm -rf "$ZSH_SRC" "$ZSH_PREFIX"
+            git clone --depth 1 --branch zsh-5.9.2 https://github.com/zsh-users/zsh.git "$ZSH_SRC"
+            [[ "$(git -C "$ZSH_SRC" rev-parse HEAD)" == "ddee3e7a751a4f03d5a1041fd44bb7af7bc0cebb" ]]
+            (cd "$ZSH_SRC" && ./Util/preconfig && ./configure --prefix="$ZSH_PREFIX" --enable-multibyte --enable-pcre --with-tcsetpgrp && make -j"$(nproc)" install.bin install.modules install.fns)
+            rm -rf "$ZSH_SRC"
+          fi
+      - uses: actions/cache@v4
+        with:
           path: ${{ runner.temp }}/zsh-5.9.2-ztst
           key: zsh-5.9.2-ztst-full-ddee3e7a
       - name: Build osh binary
-        run: cargo build --bin osh --locked
+        run: cargo build --release --bin osh --locked
       - name: Run upstream Zsh 5.9.2 .ztst differential suite (100% gate)
-        run: bash scripts/check-ztst.sh --osh target/debug/osh --zsh /usr/bin/zsh --ztst-dir "$ZTST_CACHE_DIR" --baseline scripts/ztst-baseline.json
+        env:
+          ZTST_CACHE_DIR: ${{ runner.temp }}/zsh-5.9.2-ztst
+          ZSH_BIN: ${{ runner.temp }}/zsh-5.9.2-prefix/bin/zsh
+        run: bash scripts/check-ztst.sh --osh target/release/osh --zsh "$ZSH_BIN" --ztst-dir "$ZTST_CACHE_DIR" --baseline scripts/ztst-baseline.json

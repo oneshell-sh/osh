@@ -43,6 +43,7 @@ use crate::bytecode::codec::lazy::{
 use crate::bytecode::{
     BytecodeChunk, DEFAULT_HOTNESS_THRESHOLD, DebugHook, LoopMeta, NEXT_CHUNK_ID, Op, UnwindEntry,
 };
+use crate::osr::runtime::alloc_loop_slots;
 
 /// Four-byte file magic identifying a compiled `osh` bytecode bundle (`.oshbc` / `.zwc`).
 pub const BYTECODE_CACHE_MAGIC: [u8; 4] = *b"OSHB";
@@ -669,6 +670,7 @@ fn materialize_wire_chunk(
     remap_op_symbols_decode(&mut wire.ops, local_syms)?;
 
     let func_line_base = wire.unit.func_line_base;
+    let loop_slots = alloc_loop_slots(wire.loop_meta.len());
     let chunk = BytecodeChunk {
         chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
         unit: Arc::new(wire.unit),
@@ -679,6 +681,7 @@ fn materialize_wire_chunk(
         redir_lists: wire.redir_lists,
         loop_meta: wire.loop_meta,
         loop_count: wire.loop_count,
+        loop_slots,
         func_id: None,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
         func_line_base,

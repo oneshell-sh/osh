@@ -16,7 +16,11 @@ use osh_state::ShellState;
 use osh_sys::{ForkOutcome, OsWorld, UnixWorld, WaitOpts, WaitStatus};
 use osh_vm::{ControlFlow, ShellVm, VmError};
 
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 const SH_BIN: &str = "/bin/sh";
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 

@@ -77,6 +77,9 @@ extern "C" fn signal_handler(sig: libc::c_int) {
 pub struct SignalBridge {
     wake_read: Option<Fd>,
     wake_write: Option<Fd>,
+    /// Bitmask of signals currently configured to `SigDisp::Catch` (`1u64 << signo`).
+    #[cfg(target_os = "linux")]
+    caught_mask: AtomicU64,
 }
 
 impl SignalBridge {
@@ -87,7 +90,17 @@ impl SignalBridge {
         Self {
             wake_read: None,
             wake_write: None,
+            #[cfg(target_os = "linux")]
+            caught_mask: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the bitmask of signals currently installed with `SigDisp::Catch`.
+    #[cfg(target_os = "linux")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn caught_mask(&self) -> u64 {
+        self.caught_mask.load(Ordering::Relaxed)
     }
 
     /// Creates a non-blocking `O_CLOEXEC` self-pipe and installs its write end into
@@ -158,6 +171,18 @@ impl SignalBridge {
         let rc = unsafe { libc::sigaction(sig.0, &raw const sa, ptr::null_mut()) };
         if rc != 0 {
             return Err(SysError::last_os_error("sigaction"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let bit = 1u64 << (sig.0 as u32);
+            match disp {
+                SigDisp::Catch => {
+                    self.caught_mask.fetch_or(bit, Ordering::Relaxed);
+                }
+                SigDisp::Default | SigDisp::Ignore => {
+                    self.caught_mask.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
         }
         Ok(())
     }

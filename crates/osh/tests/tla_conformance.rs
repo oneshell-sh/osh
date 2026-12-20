@@ -19,6 +19,8 @@ use osh_zle::{ReadLineResult, ZleEditor, ZleHost};
 
 #[path = "tla_conformance/fd_lifecycle.rs"]
 mod fd_lifecycle;
+#[path = "tla_conformance/jit_arena.rs"]
+mod jit_arena;
 
 static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
 

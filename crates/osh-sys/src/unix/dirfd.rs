@@ -206,6 +206,25 @@ fn nsec_to_i64(nsec: libc::c_long) -> i64 {
     nsec as i64
 }
 
+pub(super) fn stat_unknown_entry(dir: &NulFreeBytes, name: &[u8]) -> (crate::DirEntryKind, bool) {
+    let mut child = Vec::with_capacity(dir.len() + 1 + name.len());
+    child.extend_from_slice(dir.as_bytes());
+    if !child.ends_with(b"/") {
+        child.push(b'/');
+    }
+    child.extend_from_slice(name);
+    match NulFreeBytes::new(child)
+        .ok()
+        .and_then(|p| stat_impl(&p, false).ok())
+    {
+        Some(m) if m.is_dir => (crate::DirEntryKind::Dir, true),
+        Some(m) if m.is_file => (crate::DirEntryKind::File, false),
+        Some(m) if m.is_symlink => (crate::DirEntryKind::Symlink, false),
+        Some(_) => (crate::DirEntryKind::Other, false),
+        None => (crate::DirEntryKind::Unknown, false),
+    }
+}
+
 pub(super) struct DirGuard(pub(super) std::ptr::NonNull<libc::DIR>);
 
 impl Drop for DirGuard {

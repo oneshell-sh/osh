@@ -18,6 +18,7 @@ run_tla() {
     everystate docs/tla/ZleFdWatchFairness.tla
     everystate docs/tla/PipeAboveStdio.tla
     everystate docs/tla/FdTableLifecycle.tla
+    everystate docs/tla/JitCodeArenaLifecycle.tla
 
     echo "==> Checking TLA+ negative-control mutants (each must exit 12)"
     local count=0
@@ -51,6 +52,15 @@ run_conform() {
         --locked </dev/null
 }
 
+run_miri() {
+    local miri_cargo="${MIRI_CARGO:-$HOME/.cargo/bin/cargo}"
+    echo "==> Running Miri under Tree Borrows (required for rkyv 0.8 RelPtr)"
+    MIRIFLAGS="-Zmiri-tree-borrows" "$miri_cargo" +nightly miri test \
+        -p osh-core -p osh-hir -p osh-mir -- --test-threads=1
+    MIRIFLAGS="-Zmiri-tree-borrows" "$miri_cargo" +nightly miri test \
+        -p osh-jit-forge --lib -- slab::tests arena::tests::pure_ osr_rt::tests::pure_memory
+}
+
 mode="${1:---all}"
 case "$mode" in
     --tla)
@@ -59,12 +69,20 @@ case "$mode" in
     --conform)
         run_conform
         ;;
+    --miri)
+        run_miri
+        ;;
     --all)
         run_tla
         run_conform
         ;;
+    --full)
+        run_tla
+        run_conform
+        run_miri
+        ;;
     *)
-        echo "usage: $0 [--all|--tla|--conform]" >&2
+        echo "usage: $0 [--all|--tla|--conform|--miri|--full]" >&2
         exit 2
         ;;
 esac

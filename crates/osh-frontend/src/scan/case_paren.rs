@@ -13,7 +13,7 @@ enum CaseStage {
 /// shell command/process substitutions (`$(...)`, `<(...)`, `>(...)`, `=(...)`).
 ///
 /// Outside `case` patterns, `(` and `)` balance normally. Inside a `case` pattern
-/// list, an arm-terminating `)` transitions to [`CaseStage::Body`] instead of
+/// list, an arm-terminating `)` transitions to `CaseStage::Body` instead of
 /// closing the enclosing substitution.
 #[derive(Debug)]
 pub struct CaseParenTracker {

@@ -13,6 +13,7 @@ use osh_hir::{
 use smallvec::SmallVec;
 
 use crate::error::VmError;
+use crate::osr::runtime::{LoopRuntimeSlot, alloc_loop_slots};
 
 static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -188,6 +189,7 @@ pub struct BytecodeChunk {
     pub redir_lists: Vec<SmallVec<[RedirId; 2]>>,
     pub loop_meta: Vec<LoopMeta>,
     pub loop_count: u32,
+    pub(crate) loop_slots: Arc<[LoopRuntimeSlot]>,
     pub func_id: Option<u64>,
     pub hotness_threshold: u32,
     /// The line that line numbers count from in a function.
@@ -317,6 +319,7 @@ pub fn compile_hir_subroot(
         ..
     } = compiler;
 
+    let loop_slots = alloc_loop_slots(loop_meta.len());
     Ok(Arc::new(BytecodeChunk {
         chunk_id: NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed),
         unit,
@@ -327,6 +330,7 @@ pub fn compile_hir_subroot(
         redir_lists,
         loop_meta,
         loop_count,
+        loop_slots,
         func_id,
         hotness_threshold: DEFAULT_HOTNESS_THRESHOLD,
         func_line_base,

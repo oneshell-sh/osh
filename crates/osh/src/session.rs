@@ -7,7 +7,7 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_state::bash_params::HostFacts;
 use osh_state::{ShellState, TrapAction, TrapTrigger};
 use osh_sys::OsWorld;
-use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};
+use osh_vm::{ControlFlow, EvalHost, JitDisableReason, ShellVm, VmError};
 
 pub use crate::alias_snapshot::AliasAdapter;
 use crate::bc_cache::{FileCacheCtx, write_stderr_all};
@@ -48,8 +48,10 @@ impl<W: OsWorld> ShellSession<W> {
     /// Creates a fast, minimal session with no environment scan and lazy JIT initialization.
     #[must_use]
     pub fn new_fast(world: W, dialect: DialectId, interactive: bool) -> Self {
+        let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
+        vm.set_shared_jit_runtime(&host.shared_jit);
         let mut state = ShellState::new(dialect, interactive);
         state.shell_pid = Some(world.pid());
         Self {
@@ -57,7 +59,7 @@ impl<W: OsWorld> ShellSession<W> {
             world,
             vm,
             builtins: BuiltinRegistry::new(),
-            host: SessionHost::for_dialect(dialect),
+            host,
             raw_argv0: SmallBytes::from("osh"),
             exit_requested: false,
         }
@@ -74,14 +76,16 @@ impl<W: OsWorld> ShellSession<W> {
         let mut state = ShellState::from_env_pairs_with(dialect, interactive, pairs);
         init_params(&mut state, &world);
         state.shell_pid = Some(world.pid());
+        let host = SessionHost::for_dialect(dialect);
         let mut vm = ShellVm::new_lazy_jit(true);
         vm.set_runtime_parser(AnyFrontend::runtime_parser);
+        vm.set_shared_jit_runtime(&host.shared_jit);
         Self {
             state,
             world,
             vm,
             builtins: BuiltinRegistry::new(),
-            host: SessionHost::for_dialect(dialect),
+            host,
             raw_argv0: SmallBytes::from("osh"),
             exit_requested: false,
         }
@@ -133,17 +137,14 @@ impl<W: OsWorld> ShellSession<W> {
     #[inline]
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         self.host.jit_enabled = enabled;
-        self.vm.set_jit_enabled(enabled);
-        for vm in &mut self.host.vm_pool {
-            vm.set_jit_enabled(enabled);
-        }
+        self.host.shared_jit.set_enabled(enabled);
     }
 
     /// Returns whether Tier-2 JIT compilation is permitted for hot loops/functions.
     #[inline]
     #[must_use]
-    pub const fn jit_enabled(&self) -> bool {
-        self.host.jit_enabled
+    pub fn jit_enabled(&self) -> bool {
+        self.host.shared_jit.is_enabled()
     }
 
     /// Returns the number of cached native Forge OSR loop entries compiled on the primary VM.
@@ -158,6 +159,33 @@ impl<W: OsWorld> ShellSession<W> {
     #[must_use]
     pub fn func_jit_compiled_count(&self) -> usize {
         self.vm.func_jit_compiled_count()
+    }
+
+    /// Returns executable bytes currently mapped by the session's shared JIT runtime.
+    #[inline]
+    #[must_use]
+    pub fn jit_mapped_bytes(&self) -> usize {
+        self.host.shared_jit.mapped_bytes()
+    }
+
+    /// Returns how many times the session's shared JIT runtime flushed after budget exhaustion.
+    #[inline]
+    #[must_use]
+    pub fn jit_flush_count(&self) -> u64 {
+        self.host.shared_jit.flush_count()
+    }
+
+    /// Returns the reason JIT compilation is disabled on this session, or `None` if enabled.
+    #[inline]
+    #[must_use]
+    pub fn jit_disable_reason(&self) -> Option<JitDisableReason> {
+        self.host.shared_jit.disable_reason()
+    }
+
+    /// Overrides the executable code byte budget on this session's shared JIT runtime.
+    #[inline]
+    pub fn set_jit_code_budget_bytes(&self, bytes: usize) {
+        self.host.shared_jit.set_code_budget_bytes(bytes);
     }
 
     /// Enables or disables the file-backed on-disk bytecode cache (`bc-v1`).

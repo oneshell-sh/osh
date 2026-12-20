@@ -34,6 +34,7 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
                 None => print_options(state, world, on)?,
                 Some(name) => {
                     let name = String::from_utf8_lossy(name);
+                    super::opts::ensure_tty_probed_for_monitor(state, world, &name);
                     if !state.set_bash_option(&name, on) {
                         let message = format!("{name}: invalid option name");
                         write_builtin_stderr(state, world, "set", &message);
@@ -42,6 +43,7 @@ pub(super) fn builtin_bash_set<W: OsWorld>(
                 }
             }
         } else if let Some(name) = ShellState::bash_option_for_letter(letter) {
+            super::opts::ensure_tty_probed_for_monitor(state, world, name);
             state.set_bash_option(name, on);
         } else {
             let option = format!("{}{}", if on { '-' } else { '+' }, letter as char);

@@ -10,8 +10,16 @@
 use std::process::Command;
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
-const BASH_BIN: &str = "/usr/bin/bash";
-const ZSH_BIN: &str = "/usr/bin/zsh";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
+const ZSH_BIN: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else {
+    "/usr/bin/zsh"
+};
 
 fn run_shell(bin: &str, args: &[&str]) -> (Vec<u8>, i32) {
     let out = Command::new(bin)

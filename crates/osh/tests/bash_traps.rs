@@ -5,7 +5,11 @@
 
 use std::process::Command;
 
-const BASH_BIN: &str = "/usr/bin/bash";
+const BASH_BIN: &str = if cfg!(target_os = "macos") {
+    "/opt/homebrew/bin/bash"
+} else {
+    "/usr/bin/bash"
+};
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 
 fn run_pair(script: &str) -> ((String, String, i32), (String, String, i32)) {

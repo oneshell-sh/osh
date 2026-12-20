@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use osh_core::{
     DialectId, Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes,
     Symbol,
@@ -439,20 +437,6 @@ impl ScopeStack {
             },
         );
         Ok(())
-    }
-
-    /// Returns a cached `Arc<[NulFreeBytes]>` snapshot of all visible exported variables,
-    /// rebuilding only when [`Self::export_epoch`] advances.
-    #[must_use]
-    pub fn export_env_pairs_cached(&mut self, interner: &Interner) -> Arc<[NulFreeBytes]> {
-        if let Some((epoch, ref cached)) = self.cached_envp
-            && epoch == self.export_epoch
-        {
-            return Arc::clone(cached);
-        }
-        let built: Arc<[NulFreeBytes]> = Arc::from(self.export_env_pairs(interner));
-        self.cached_envp = Some((self.export_epoch, Arc::clone(&built)));
-        built
     }
 
     /// Formats all currently visible exported variables as `KEY=VALUE` [`NulFreeBytes`]

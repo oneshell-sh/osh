@@ -594,7 +594,10 @@ pub(super) fn parse_subscript_flag_prefix(raw: &[u8]) -> Option<(ParsedSubFlags,
             b'e' => exact = true,
             b'w' => word_split = true,
             b'p' => print_escapes = true,
-            b'f' => {}
+            b'f' => {
+                word_split = true;
+                sep = Some(SmallBytes::from_slice(b"\n"));
+            }
             b'b' => {
                 let arg = read_delim_arg(flag_bytes, &mut i)?;
                 begin_expr = Some(SmallBytes::from_slice(arg));

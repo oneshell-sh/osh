@@ -74,7 +74,12 @@ impl ShellState {
             return false;
         };
         match option.backing {
-            // Turning on `monitor` can fail without a terminal, which Bash does not report.
+            // In Bash, `set -m` / `set -o monitor` updates `monitor` even without a terminal.
+            Backing::Zsh("monitor") => {
+                self.hot_opts
+                    .set(crate::hot_options::HotOptions::MONITOR, on);
+                Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from("monitor"), on);
+            }
             Backing::Zsh(zsh) => drop(self.set_zsh_option(zsh, on)),
             Backing::Flag(_) => {
                 Arc::make_mut(&mut self.extra_options).insert(SmallBytes::from(name), on);

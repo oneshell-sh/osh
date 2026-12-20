@@ -1,6 +1,10 @@
 //! One frame of the scope stack.
 
-use osh_core::{NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol};
+use std::sync::Arc;
+
+use osh_core::{
+    Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
+};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -270,9 +274,192 @@ impl ScopeStack {
     }
 }
 
+/// Cached sorted `envp` snapshot with deferred O(1) patching for exported `$_`.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedEnvp {
+    pub(crate) epoch: u64,
+    pub(crate) entries: Arc<[NulFreeBytes]>,
+    pub(crate) underscore_idx: Option<usize>,
+    pub(crate) underscore_dirty: bool,
+}
+
+impl ScopeStack {
+    /// Updates global `$_` without invalidating the cached `envp` snapshot for other exports.
+    pub fn set_global_underscore(
+        &mut self,
+        sym: Symbol,
+        val: SmallBytes,
+        policy: &SemanticsPolicy,
+    ) {
+        if !val.as_bytes().contains(&0)
+            && let Some(idx) = self.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+            && let ScopeCell::Slot(ref mut slot) = self.frames[GLOBAL_FRAME_IDX].slots[idx]
+            && (slot.flags - VarFlags::EXPORT).is_empty()
+            && slot.tied_peer.is_none()
+            && matches!(slot.value, Some(Value::Scalar(_)))
+        {
+            let exported = slot.flags.contains(VarFlags::EXPORT);
+            if !exported {
+                if !self.allexport {
+                    slot.value = Some(Value::Scalar(val));
+                    return;
+                }
+            } else {
+                if matches!(&slot.value, Some(Value::Scalar(cur)) if cur.as_bytes() == val.as_bytes())
+                {
+                    return;
+                }
+                slot.value = Some(Value::Scalar(val));
+                let shadowed = self.frames[GLOBAL_FRAME_IDX + 1..]
+                    .iter()
+                    .any(|f| f.find_slot(sym).is_some());
+                if !shadowed
+                    && let Some(ref mut cache) = self.cached_envp
+                    && cache.epoch == self.export_epoch
+                    && cache.underscore_idx.is_some()
+                {
+                    cache.underscore_dirty = true;
+                    return;
+                }
+                self.invalidate_env_cache();
+                return;
+            }
+        }
+        let _ = self.set_var(sym, Value::Scalar(val), AssignScope::Global, policy);
+    }
+
+    /// Returns a cached `Arc<[NulFreeBytes]>` snapshot of all visible exported variables,
+    /// patching `$_` in place when only global exported `$_` changed.
+    #[must_use]
+    pub fn export_env_pairs_cached(&mut self, interner: &Interner) -> Arc<[NulFreeBytes]> {
+        if let Some(ref mut cache) = self.cached_envp
+            && cache.epoch == self.export_epoch
+        {
+            if !cache.underscore_dirty {
+                return Arc::clone(&cache.entries);
+            }
+            cache.underscore_dirty = false;
+            if let Some(idx) = cache.underscore_idx
+                && let Some(sym) = interner.lookup(b"_")
+                && !self.frames[GLOBAL_FRAME_IDX + 1..]
+                    .iter()
+                    .any(|f| f.find_slot(sym).is_some())
+                && let Some(slot_idx) = self.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+                && let ScopeCell::Slot(slot) = &self.frames[GLOBAL_FRAME_IDX].slots[slot_idx]
+                && slot.flags.contains(VarFlags::EXPORT)
+                && let Some(Value::Scalar(ref cur_val)) = slot.value
+            {
+                let raw_b = cur_val.as_bytes();
+                let trimmed = match raw_b.iter().position(|&b| b == 0) {
+                    Some(pos) => &raw_b[..pos],
+                    None => raw_b,
+                };
+                if cache.entries[idx].as_bytes().strip_prefix(b"_=") == Some(trimmed) {
+                    return Arc::clone(&cache.entries);
+                }
+                if let Some(entries_mut) = Arc::get_mut(&mut cache.entries) {
+                    let mut buf = Vec::with_capacity(2 + trimmed.len());
+                    buf.extend_from_slice(b"_=");
+                    buf.extend_from_slice(trimmed);
+                    if let Ok(entry) = NulFreeBytes::new(buf) {
+                        entries_mut[idx] = entry;
+                        return Arc::clone(&cache.entries);
+                    }
+                }
+            }
+        }
+        let entries = self.export_env_pairs(interner);
+        let underscore_idx = interner.lookup(b"_").and_then(|sym| {
+            let shadowed = self.frames[GLOBAL_FRAME_IDX + 1..]
+                .iter()
+                .any(|f| f.find_slot(sym).is_some());
+            (!shadowed)
+                .then(|| entries.iter().position(|e| e.as_bytes().starts_with(b"_=")))
+                .flatten()
+        });
+        let built: Arc<[NulFreeBytes]> = Arc::from(entries);
+        self.cached_envp = Some(CachedEnvp {
+            epoch: self.export_epoch,
+            entries: Arc::clone(&built),
+            underscore_idx,
+            underscore_dirty: false,
+        });
+        built
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_underscore_patches_cached_envp_in_place() {
+        let mut interner = Interner::new();
+        let sym_u = interner.intern(b"_");
+        let sym_foo = interner.intern(b"FOO");
+        let policy = SemanticsPolicy::posix();
+        let mut scopes = ScopeStack::new();
+        scopes
+            .set_var(
+                sym_u,
+                Value::Scalar(SmallBytes::from("init")),
+                AssignScope::Export,
+                &policy,
+            )
+            .unwrap();
+        scopes
+            .set_var(
+                sym_foo,
+                Value::Scalar(SmallBytes::from("bar")),
+                AssignScope::Export,
+                &policy,
+            )
+            .unwrap();
+
+        let e1 = scopes.export_env_pairs_cached(&interner);
+        let epoch0 = scopes.export_epoch();
+        let ptr0 = Arc::as_ptr(&e1) as *const ();
+        assert!(e1.iter().any(|e| e.as_bytes() == b"_=init"));
+        drop(e1);
+
+        // Changing exported `_` keeps epoch and Arc allocation intact while updating `_=`.
+        scopes.set_global_underscore(sym_u, SmallBytes::from("/bin/true"), &policy);
+        assert_eq!(scopes.export_epoch(), epoch0);
+        let e2 = scopes.export_env_pairs_cached(&interner);
+        assert_eq!(Arc::as_ptr(&e2) as *const (), ptr0);
+        assert!(e2.iter().any(|e| e.as_bytes() == b"_=/bin/true"));
+        assert!(e2.iter().any(|e| e.as_bytes() == b"FOO=bar"));
+        drop(e2);
+
+        // Writing the identical value is a zero-allocation no-op.
+        scopes.set_global_underscore(sym_u, SmallBytes::from("/bin/true"), &policy);
+        let e3 = scopes.export_env_pairs_cached(&interner);
+        assert_eq!(Arc::as_ptr(&e3) as *const (), ptr0);
+
+        // Holding an old snapshot must prevent in-place mutation of the caller's Arc.
+        scopes.set_global_underscore(sym_u, SmallBytes::from("after"), &policy);
+        let e4 = scopes.export_env_pairs_cached(&interner);
+        assert!(e3.iter().any(|e| e.as_bytes() == b"_=/bin/true"));
+        assert!(e4.iter().any(|e| e.as_bytes() == b"_=after"));
+        assert_ne!(Arc::as_ptr(&e3) as *const (), Arc::as_ptr(&e4) as *const ());
+        drop((e3, e4));
+
+        // Shadowing `_` in an upper frame invalidates instead of patching global `_`.
+        let mut frame = ScopeFrame::new(ScopeKind::TempEnv);
+        frame.push_slot(VarSlot::new(
+            sym_u,
+            Some(Value::Scalar(SmallBytes::from("tmp"))),
+            VarFlags::EXPORT,
+        ));
+        scopes.push_frame(frame);
+        let e5 = scopes.export_env_pairs_cached(&interner);
+        assert!(e5.iter().any(|e| e.as_bytes() == b"_=tmp"));
+        let epoch_shadow = scopes.export_epoch();
+        scopes.set_global_underscore(sym_u, SmallBytes::from("global2"), &policy);
+        assert_ne!(scopes.export_epoch(), epoch_shadow);
+        let e6 = scopes.export_env_pairs_cached(&interner);
+        assert!(e6.iter().any(|e| e.as_bytes() == b"_=tmp"));
+    }
 
     #[test]
     fn namerefs_survive_adding_and_removing_slots() {

@@ -330,12 +330,16 @@ pub(super) enum InlineArg {
     Int { expr: IntExpr, bind: bool },
     /// Pure argument bound to both `$k` (byte string) and `$k` (integer).
     Both { bytes: BytesExpr, int: IntExpr },
+    /// Integer argument bound to both `$k` (integer) and `$k` (decimal byte string via
+    /// `int_to_bytes`), evaluated once.
+    IntBoth { expr: IntExpr },
 }
 
 impl InlineArg {
     pub(super) fn scratch_uses(&self) -> usize {
         match self {
             Self::PureUnused | Self::Int { .. } => 0,
+            Self::IntBoth { .. } => 1,
             Self::Bytes { expr, .. } | Self::Both { bytes: expr, .. } => expr.scratch_uses(),
         }
     }

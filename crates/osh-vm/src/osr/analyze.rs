@@ -134,7 +134,6 @@ impl<'a> Analyzer<'a> {
 
     fn can_be_int(&self, sym: Symbol) -> bool {
         !self.is_forbidden_sym(sym)
-            && !self.feedback.is_avoid_int(sym)
             && !self.is_bytes_sym(sym)
             && !self.array_index.contains_key(&sym)
             && !self.assoc_index.contains_key(&sym)
@@ -485,9 +484,12 @@ pub(super) fn analyze_function_with_int_hints(
 ) -> Option<FuncPlan> {
     let (_, span) = unit.stmt(root)?;
     let mut hints = VarHints::of(unit, state, root, feedback);
-    hints.ints.extend(outer_ints.iter().copied().filter(|s| {
-        !feedback.is_avoid_int(*s) && !hints.bytes.contains(s) && !hints.locals.contains(s)
-    }));
+    hints.ints.extend(
+        outer_ints
+            .iter()
+            .copied()
+            .filter(|s| !hints.bytes.contains(s) && !hints.locals.contains(s)),
+    );
     // Variables used both ways stay integers; their text is derived with `IntToStr`.
     let ints = &hints.ints;
     hints.bytes.retain(|s| !ints.contains(s));

@@ -716,4 +716,30 @@ fn zsh_w5a_modifiers_codepoint_subscript_brace_and_always() {
         brace_fields,
         vec![SmallBytes::from("\\M-^@"), SmallBytes::from("\\M-^A")]
     );
+
+    // 6. `${lines[(f)2]}` splits a scalar on newlines (`(f)` flag).
+    let sym_lines = ctx.state.intern_str("lines");
+    ctx.state
+        .scopes
+        .set_var(
+            sym_lines,
+            Value::Scalar("/dev/sda\n\n/dev/sdb\n".into()),
+            AssignScope::Global,
+            &pol,
+        )
+        .unwrap();
+    let w_f_key = unit.alloc_word(WordExpr::literal("(f)2", false), span());
+    let w_f_sub = param_word(
+        &mut unit,
+        ParamExpand {
+            subscript: Some(Subscript::Key(w_f_key)),
+            ..ParamExpand::named(sym_lines)
+        },
+    );
+    assert_eq!(
+        crate::expand::expand_word_scalar(&mut ctx, &unit, w_f_sub)
+            .unwrap()
+            .as_bytes(),
+        b"/dev/sdb"
+    );
 }
