@@ -35,7 +35,8 @@ pub(crate) fn push_to_state(
 ) -> SyncSnapshot {
     let snap = SyncSnapshot {
         outer_line: state
-            .zle_line
+            .zle_mut()
+            .line
             .replace(ZleLineVars::new(buf.lbuffer(), buf.rbuffer())),
         predisplay: buf.predisplay().to_owned(),
     };
@@ -71,7 +72,7 @@ pub(crate) fn push_to_state(
 pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &mut ShellState) {
     let (text, cursor) = state.resolve_zle_line();
     buf.set_text_and_cursor_char(text, cursor);
-    state.zle_line = snap.outer_line;
+    state.zle_mut().line = snap.outer_line;
 
     if let Some(prebuf) = read_string(state, "PREBUFFER") {
         buf.set_prebuffer(prebuf);

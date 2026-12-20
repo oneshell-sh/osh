@@ -27,7 +27,7 @@ pub(crate) fn builtin_comptags<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
     let Some(first) = args.first().map(SmallBytes::as_bytes) else {
@@ -37,7 +37,7 @@ pub(crate) fn builtin_comptags<W: OsWorld>(
     let fn_depth = current_func_depth(state);
     let prev_level = first.ends_with(b"-");
     let target_level = fn_depth.saturating_sub(if prev_level { 2 } else { 1 });
-    let sess = &mut state.comp_mut().session;
+    let sess = &mut state.completion_mut().session;
     // Automatically prune stale tag frames left behind by returned child functions (e.g. `_wanted`).
     sess.tags_stack.retain(|f| f.level <= target_level);
 
@@ -165,12 +165,12 @@ pub(crate) fn builtin_comptry<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
     let fn_depth = current_func_depth(state);
     let target_level = fn_depth.saturating_sub(1);
-    let sess = &mut state.comp_mut().session;
+    let sess = &mut state.completion_mut().session;
     sess.tags_stack.retain(|f| f.level <= target_level);
     let Some(frame) = sess.tags_stack.last_mut() else {
         return Ok(ExitStatus::FAILURE);
@@ -270,10 +270,10 @@ pub(crate) fn builtin_compgroups<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
-    let sess = &mut state.comp_mut().session;
+    let sess = &mut state.completion_mut().session;
     for arg in args {
         if !sess.group_order.contains(arg) {
             sess.group_order.push(arg.clone());
@@ -289,7 +289,7 @@ pub(crate) fn builtin_compdescribe<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
     let Some(mode) = args.first().map(SmallBytes::as_bytes) else {
@@ -448,7 +448,7 @@ pub(crate) fn builtin_compdescribe<W: OsWorld>(
                 }
             }
 
-            state.comp_mut().session.describe = Some(CompDescribeState {
+            state.completion_mut().session.describe = Some(CompDescribeState {
                 groups,
                 next_index: 0,
             });
@@ -461,15 +461,20 @@ pub(crate) fn builtin_compdescribe<W: OsWorld>(
             else {
                 return Ok(ExitStatus::FAILURE);
             };
-            let next_group = state.comp_mut().session.describe.as_mut().and_then(|desc| {
-                if desc.next_index < desc.groups.len() {
-                    let g = desc.groups[desc.next_index].clone();
-                    desc.next_index += 1;
-                    Some(g)
-                } else {
-                    None
-                }
-            });
+            let next_group = state
+                .completion_mut()
+                .session
+                .describe
+                .as_mut()
+                .and_then(|desc| {
+                    if desc.next_index < desc.groups.len() {
+                        let g = desc.groups[desc.next_index].clone();
+                        desc.next_index += 1;
+                        Some(g)
+                    } else {
+                        None
+                    }
+                });
             if let Some(g) = next_group {
                 let csl2 = if g.has_descriptions {
                     SmallBytes::from("packed")

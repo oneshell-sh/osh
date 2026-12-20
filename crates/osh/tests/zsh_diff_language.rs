@@ -444,3 +444,17 @@ fn diff_comp_06_control_flow_and_scoping() {
     assert_single_parity("06_function_argzero_and_source", &script);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn diff_subshells_keep_changes_to_shared_tables_to_themselves() {
+    assert_single_parity(
+        "subshell_table_isolation",
+        r#"zmodload zsh/zle
+bindkey -e; bindkey '^Xq' kept; zle -N kept; zstyle ':a' kept yes; autoload -U kept_fn
+( bindkey '^Xq' lost; zle -D kept; zle -N lost; zstyle -d ':a'; zstyle ':b' lost yes
+  unfunction kept_fn; autoload -U lost_fn
+  bindkey '^Xq'; print -r -- ${+widgets[kept]} ${+widgets[lost]} ${+functions[kept_fn]}; zstyle -L )
+bindkey '^Xq'; print -r -- ${+widgets[kept]} ${+widgets[lost]} ${+functions[kept_fn]} ${+functions[lost_fn]}
+zstyle -L"#,
+    );
+}

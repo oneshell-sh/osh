@@ -16,11 +16,11 @@ pub(crate) fn lookup_binding_with_overlay<'a>(
     seq: &[u8],
 ) -> Option<&'a KeyBinding> {
     if let Some(ov) = overlay_keymap
-        && let Some(binding) = state.keymaps.lookup_binding(ov, seq)
+        && let Some(binding) = state.zle.keymaps.lookup_binding(ov, seq)
     {
         return Some(binding);
     }
-    state.keymaps.lookup_binding(active_keymap, seq)
+    state.zle.keymaps.lookup_binding(active_keymap, seq)
 }
 
 /// Returns `true` if `prefix` has a longer binding in `overlay_keymap` or `active_keymap`.
@@ -31,12 +31,12 @@ pub(crate) fn has_longer_prefix_with_overlay(
     overlay_keymap: Option<&[u8]>,
     prefix: &[u8],
 ) -> bool {
-    overlay_keymap.is_some_and(|ov| state.keymaps.has_longer_prefix(ov, prefix))
-        || state.keymaps.has_longer_prefix(active_keymap, prefix)
+    overlay_keymap.is_some_and(|ov| state.zle.keymaps.has_longer_prefix(ov, prefix))
+        || state.zle.keymaps.has_longer_prefix(active_keymap, prefix)
 }
 
 /// Resolves the widget name bound to `event` in `overlay_keymap` / `active_keymap`,
-/// checking user `bindkey` definitions in `state.keymaps` first and falling back to defaults.
+/// checking user `bindkey` definitions in `state.zle.keymaps` first and falling back to defaults.
 #[must_use]
 pub(crate) fn resolve_widget_name_with_overlay(
     state: &ShellState,
@@ -49,12 +49,16 @@ pub(crate) fn resolve_widget_name_with_overlay(
     }
 
     if let Some(ov) = overlay_keymap
-        && let Some(bound) = state.keymaps.lookup(ov, event.raw.as_bytes())
+        && let Some(bound) = state.zle.keymaps.lookup(ov, event.raw.as_bytes())
     {
         return Some(bound.clone());
     }
 
-    if let Some(bound) = state.keymaps.lookup(active_keymap, event.raw.as_bytes()) {
+    if let Some(bound) = state
+        .zle
+        .keymaps
+        .lookup(active_keymap, event.raw.as_bytes())
+    {
         return Some(bound.clone());
     }
 
@@ -66,12 +70,12 @@ pub(crate) fn resolve_widget_name_with_overlay(
     fallback.map(SmallBytes::from)
 }
 
-/// Resolves `widget_name` into a [`WidgetKind`] via `state.widgets`, supporting
+/// Resolves `widget_name` into a [`WidgetKind`] via `state.zle.widgets`, supporting
 /// dot-prefixed built-in widgets (such as `.self-insert`) and built-ins not seeded
 /// in the lazy default table.
 #[must_use]
 pub(crate) fn resolve_widget_kind(state: &ShellState, widget_name: &[u8]) -> WidgetKind {
-    if let Some(kind) = state.widgets.get(widget_name) {
+    if let Some(kind) = state.zle.widgets.get(widget_name) {
         return kind.clone();
     }
     let stripped = widget_name.strip_prefix(b".").unwrap_or(widget_name);
@@ -95,7 +99,7 @@ pub(crate) fn read_keytimeout_ms(state: &ShellState) -> i32 {
 /// widget trigger (such as `vi-cmd-mode` in `viins`).
 #[must_use]
 pub(crate) fn keymap_uses_standalone_esc(state: &ShellState, active_keymap: &[u8]) -> bool {
-    if let Some(bound) = state.keymaps.lookup(active_keymap, b"\x1b") {
+    if let Some(bound) = state.zle.keymaps.lookup(active_keymap, b"\x1b") {
         return bound.as_bytes() == b"vi-cmd-mode";
     }
     active_keymap == b"viins"

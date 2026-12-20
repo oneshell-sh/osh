@@ -61,7 +61,7 @@ impl ShellState {
             let sym = self.intern(name);
             let _ = self.scopes.set_var(sym, val, AssignScope::Default, &policy);
         }
-        self.zle_line = Some(vars);
+        self.zle_mut().line = Some(vars);
     }
 
     /// Resolves the edited line as `(text, cursor in characters)` from whichever ZLE parameters
@@ -84,7 +84,8 @@ impl ShellState {
             })
         };
         let base = self
-            .zle_line
+            .zle
+            .line
             .clone()
             .unwrap_or_else(|| ZleLineVars::new("", ""));
         let buffer = text(b"BUFFER").unwrap_or_else(|| base.buffer.clone());

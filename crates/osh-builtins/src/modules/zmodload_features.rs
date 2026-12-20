@@ -283,7 +283,7 @@ pub(crate) fn handle_feature_ops<W: OsWorld>(
     } else {
         state.modules.load(canon.clone());
         if canon.as_bytes() == b"zsh/complist" {
-            let _ = state.keymaps.new_keymap("menuselect");
+            let _ = state.zle_mut().keymaps.new_keymap("menuselect");
         }
         for f in &all_feats {
             apply_feature_disable(f, state);

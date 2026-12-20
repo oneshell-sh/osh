@@ -30,11 +30,13 @@ impl ZleEditor {
         event: &KeyEvent,
         state: &mut ShellState,
     ) {
-        let Some((suf_len, suf_ch)) = state.comp.as_deref().and_then(|c| {
-            (c.auto_suffix_len > 0).then_some((c.auto_suffix_len, c.auto_suffix_char))
-        }) else {
+        let (suf_len, suf_ch) = (
+            state.completion.auto_suffix_len,
+            state.completion.auto_suffix_char,
+        );
+        if suf_len == 0 {
             return;
-        };
+        }
         let remove = match widget_name {
             b"self-insert" | b"self-insert-unmeta" => match (event.kind.clone(), suf_ch) {
                 (KeyKind::Char(ch), Some(b' ')) => {
@@ -74,7 +76,7 @@ impl ZleEditor {
                 }
             }
         }
-        state.comp_mut().clear_auto_suffix();
+        state.completion_mut().clear_auto_suffix();
     }
 
     pub(crate) fn run_builtin_widget<W: OsWorld, H: ZleHost<W>>(
@@ -200,7 +202,7 @@ impl ZleEditor {
                         } else {
                             "zsh: use 'exit' to exit."
                         };
-                        state.zle_status_msg = Some(osh_core::SmallBytes::from(msg));
+                        state.zle_mut().status_msg = Some(osh_core::SmallBytes::from(msg));
                         return Some(LoopAction::Continue);
                     }
                     return Some(LoopAction::Eof);

@@ -28,7 +28,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
     let Some(mode) = args.first().map(SmallBytes::as_bytes) else {
@@ -52,10 +52,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 allow_opt_with_arg,
             );
             if computed.init_failed {
-                state.comp_mut().session.arguments = None;
+                state.completion_mut().session.arguments = None;
                 return Ok(ExitStatus::FAILURE);
             }
-            state.comp_mut().session.arguments = Some(computed);
+            state.completion_mut().session.arguments = Some(computed);
             Ok(ExitStatus::SUCCESS)
         }
         b"-D" => {
@@ -63,11 +63,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
             else {
                 return Ok(ExitStatus::FAILURE);
             };
-            let Some(st) = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.clone())
-            else {
+            let Some(st) = state.completion.session.arguments.clone() else {
                 return Ok(ExitStatus::FAILURE);
             };
             if st.descrs.is_empty() {
@@ -115,11 +111,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
             else {
                 return Ok(ExitStatus::FAILURE);
             };
-            let Some(st) = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.clone())
-            else {
+            let Some(st) = state.completion.session.arguments.clone() else {
                 return Ok(ExitStatus::FAILURE);
             };
             if st.exact_opt_only {
@@ -139,9 +131,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             };
             let mode_val = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.as_ref())
+                .completion
+                .session
+                .arguments
+                .as_ref()
                 .and_then(|st| st.single_mode.clone());
             if let Some(m) = mode_val {
                 set_comp_scalar(state, var.as_bytes(), m);
@@ -157,9 +150,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             };
             let found = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.as_ref())
+                .completion
+                .session
+                .arguments
+                .as_ref()
                 .and_then(|st| st.opt_first_arg.get(opt_name).cloned());
             if let Some((msg, act, subc)) = found {
                 set_comp_array(state, d_var.as_bytes(), vec![msg]);
@@ -175,11 +169,7 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
                 return Ok(ExitStatus::FAILURE);
             };
             let use_nul = rest.get(2).is_some_and(|a| a.as_bytes() == b"1");
-            let Some(st) = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.clone())
-            else {
+            let Some(st) = state.completion.session.arguments.clone() else {
                 return Ok(ExitStatus::FAILURE);
             };
             set_comp_array(state, line_var.as_bytes(), st.line_args);
@@ -201,9 +191,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
         b"-M" => {
             if let Some(var) = rest.first() {
                 let m = state
-                    .comp
-                    .as_deref()
-                    .and_then(|c| c.session.arguments.as_ref())
+                    .completion
+                    .session
+                    .arguments
+                    .as_ref()
                     .map_or_else(SmallBytes::empty, |st| st.matcher.clone());
                 set_comp_scalar(state, var.as_bytes(), m);
             }
@@ -211,9 +202,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
         }
         b"-a" => {
             let has_normal = state
-                .comp
-                .as_deref()
-                .and_then(|c| c.session.arguments.as_ref())
+                .completion
+                .session
+                .arguments
+                .as_ref()
                 .is_some_and(|st| st.has_normal_args);
             Ok(if has_normal {
                 ExitStatus::SUCCESS
@@ -224,9 +216,10 @@ pub(crate) fn builtin_comparguments<W: OsWorld>(
         b"-n" => {
             if let Some(var) = rest.first() {
                 let idx = state
-                    .comp
-                    .as_deref()
-                    .and_then(|c| c.session.arguments.as_ref())
+                    .completion
+                    .session
+                    .arguments
+                    .as_ref()
                     .and_then(|st| st.normarg_idx)
                     .map_or(-1i64, |i| i as i64);
                 let sym = state.intern(var.as_bytes());
