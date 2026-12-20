@@ -1,9 +1,9 @@
 //! Directory stack (`pushd`, `popd`, `dirs`) and `umask` builtins with full Bash 5.3 parity.
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
-use osh_state::ShellState;
+use osh_state::{ShellState, logical_cwd};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, logical_cwd};
+use osh_vm::{EvalHost, VmError};
 
 use super::{CdOpts, change_directory_as, push_dir_stack};
 use crate::flags::FlagParser;

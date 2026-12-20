@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use osh_core::{DialectId, Fd, NulFreeBytes};
+use osh_state::{ForkChildPolicy, prepare_forked_child_fds};
 use osh_sys::{FdIo, MockWorld, OpenFlags};
-use osh_vm::{ForkChildPolicy, SavedFdFrame, prepare_forked_child_fds};
+use osh_vm::SavedFdFrame;
 
 const OSH_BIN: &str = env!("CARGO_BIN_EXE_osh");
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);

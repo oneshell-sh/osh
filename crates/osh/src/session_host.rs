@@ -64,7 +64,6 @@ pub(crate) struct SessionHost {
     pub(crate) fg_job_observer: ObserverSlot<osh_vm::FgJobObserver>,
     pub(crate) osr_observer: ObserverSlot<osh_vm::OsrObserver>,
     pub(crate) pipe_observer: ObserverSlot<osh_vm::PipeObserver>,
-    pub(crate) interactive_hist_enabled: bool,
     pub(crate) bash_hist_prev_on: bool,
     pub(crate) suppress_bash_hist_loop: bool,
     pub(crate) eval_depth: u32,

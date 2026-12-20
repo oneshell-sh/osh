@@ -162,7 +162,7 @@ pub(super) fn build_slashless_shebang_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
     spec: &osh_sys::SpawnSpec,
     pgid: Option<osh_core::Pgid>,
 ) -> Option<osh_sys::SpawnSpec> {
-    let (interp, opt_arg) = read_shebang(ctx.world, &spec.program)?;
+    let (interp, opt_arg) = osh_state::read_shebang(ctx.world, &spec.program)?;
     if interp.contains(&b'/') {
         return None;
     }
@@ -181,42 +181,6 @@ pub(super) fn build_slashless_shebang_spec<W: OsWorld, B: BuiltinDispatcher<W>>(
         Vec::new(),
         Vec::new(),
         pgid,
-    ))
-}
-
-/// Parses the `#!<interp>[ <arg>]` line of an executable script (max 128 bytes).
-pub(crate) fn read_shebang<W: OsWorld>(
-    world: &mut W,
-    program: &NulFreeBytes,
-) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let fd = world.open_fd(program, OpenFlags::READ_ONLY, 0).ok()?;
-    let mut buf = [0u8; 128];
-    let n = world.read_fd(fd, &mut buf).unwrap_or(0);
-    let _ = world.close_fd(fd);
-    let rest = buf[..n].strip_prefix(b"#!")?;
-    let nl_pos = rest.iter().position(|&b| b == b'\n');
-    if nl_pos.is_none() && n == buf.len() {
-        return None;
-    }
-    let line = rest[..nl_pos.unwrap_or(rest.len())]
-        .strip_suffix(b"\r")
-        .unwrap_or(&rest[..nl_pos.unwrap_or(rest.len())]);
-    let trimmed = line
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t'))
-        .map_or(&[][..], |s| &line[s..]);
-    let split = trimmed
-        .iter()
-        .position(|b| matches!(b, b' ' | b'\t'))
-        .unwrap_or(trimmed.len());
-    let interp = &trimmed[..split];
-    if interp.is_empty() {
-        return None;
-    }
-    let opt_arg = trimmed[split..].trim_ascii();
-    Some((
-        interp.to_vec(),
-        (!opt_arg.is_empty()).then(|| opt_arg.to_vec()),
     ))
 }
 

@@ -2,9 +2,9 @@
 
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{TestBinaryOp, TestExpr, TestIntOp, TestParseError, TestToken, parse_test};
-use osh_state::ShellState;
+use osh_state::{ShellState, eval_file_binary, eval_file_unary, is_nameref};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, eval_file_binary, eval_file_unary, is_nameref};
+use osh_vm::{EvalHost, VmError};
 
 use crate::util::write_builtin_stderr;
 

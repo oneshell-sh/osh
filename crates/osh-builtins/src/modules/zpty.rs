@@ -156,7 +156,7 @@ fn zpty_spawn<W: OsWorld>(
     pending.slave_fd = Some(slave_fd);
     // Lift `master_fd` into its final unreserved protected slot BEFORE `fork_subshell()` so
     // post-fork registration is purely in-memory and infallible.
-    let master_fd = match osh_vm::lift_to_protected_slot(state, world, raw_master) {
+    let master_fd = match osh_state::lift_to_protected_slot(state, world, raw_master) {
         Ok(fd) => {
             pending.master_fd = Some(fd);
             fd
@@ -223,7 +223,7 @@ fn zpty_spawn<W: OsWorld>(
     }
     match world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
-            osh_vm::prepare_forked_child_fds(state, world, osh_vm::ForkChildPolicy::HELPER);
+            osh_state::prepare_forked_child_fds(state, world, osh_state::ForkChildPolicy::HELPER);
             let _ = world.close_fd(sync_r);
             let _ = world.close_fd(master_fd);
             if let Err(err) = world.setup_pty_child(slave_fd) {
@@ -607,7 +607,7 @@ fn zpty_delete<W: OsWorld>(
             status = ExitStatus::FAILURE;
             continue;
         };
-        osh_vm::close_private_handle(state, world, &entry.master_fd);
+        osh_state::close_private_handle(state, world, &entry.master_fd);
         terminate_and_reap_entry(world, &mut entry);
     }
     Ok(status)

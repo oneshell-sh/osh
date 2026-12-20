@@ -44,6 +44,8 @@ pub struct HistFileTracker {
     startup_read_failed: bool,
     startup_failed_inode: Option<(u64, u64)>,
     started: bool,
+    /// Whether deferred interactive `$HISTFILE` startup loading is armed for this session.
+    interactive_enabled: bool,
     /// Filesystem identities `(dev, ino)` whose history read failed in this session and have
     /// not yet been read cleanly; persists across `$HISTFILE` reassignments so `fc -W` (via
     /// any path alias, symlink, or hardlink) and `NO_APPEND_HISTORY` exit never truncate them.
@@ -63,6 +65,23 @@ impl HistFileTracker {
     #[must_use]
     pub fn observer(&self) -> Option<HistObserver> {
         self.observer.0.clone()
+    }
+
+    /// Enables or disables deferred interactive `$HISTFILE` startup loading for this session.
+    pub fn set_interactive_enabled(&mut self, enabled: bool) {
+        self.interactive_enabled = enabled;
+    }
+
+    /// Ensures deferred interactive `$HISTFILE` loading has run when armed for this session.
+    pub fn ensure_started_if_interactive<W: OsWorld>(
+        &mut self,
+        core: &CoreState,
+        history: &mut HistoryStore,
+        world: &mut W,
+    ) {
+        if self.interactive_enabled {
+            self.ensure_started_for_scope(core, history, world);
+        }
     }
 
     /// Lazily runs [`Self::on_startup`] once, deferring `$HISTFILE` I/O until after prompt #1.

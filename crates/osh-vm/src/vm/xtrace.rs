@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use osh_core::{DialectId, Fd, SmallBytes};
 use osh_hir::{ArithId, CondId, HirUnit, LoopStmt, Stmt, StmtId, WordPart};
-use osh_state::{OptId, ScopeKind, ShellState, TraceSink};
+use osh_state::{ScopeKind, ShellState, TraceSink};
 use osh_sys::{OsWorld, write_all_fd};
 
 use crate::bytecode::{BytecodeChunk, Op, compile_hir_subroot};
@@ -274,60 +274,6 @@ fn quote_xtrace_pattern(pat: &[u8], out: &mut Vec<u8>) {
         }
         out.push(b);
         i += 1;
-    }
-}
-
-/// Formats raw bytes using Zsh `nicezputs` / `nicechar` visible escaping for error messages.
-pub(crate) fn format_zsh_visible_bytes(state: &ShellState, raw: &[u8]) -> Vec<u8> {
-    let utf8_locale = state.core.options.get(OptId::Multibyte) && state.is_utf8_locale();
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let b = raw[i];
-        if utf8_locale && b >= 0x80 {
-            match std::str::from_utf8(&raw[i..]) {
-                Ok(s) => {
-                    if let Some(ch) = s.chars().next() {
-                        let len = ch.len_utf8();
-                        out.extend_from_slice(&raw[i..i + len]);
-                        i += len;
-                        continue;
-                    }
-                }
-                Err(e) if e.valid_up_to() > 0 => {
-                    let valid = e.valid_up_to();
-                    out.extend_from_slice(&raw[i..i + valid]);
-                    i += valid;
-                    continue;
-                }
-                Err(_) => {}
-            }
-        }
-        push_nice_byte(b, &mut out);
-        i += 1;
-    }
-    out
-}
-
-fn push_nice_byte(b: u8, out: &mut Vec<u8>) {
-    if b >= 0x80 {
-        out.extend_from_slice(b"\\M-");
-        let lo = b & 0x7f;
-        if lo < 0x20 {
-            out.push(b'^');
-            out.push(lo + 0x40);
-        } else if lo == 0x7f {
-            out.extend_from_slice(b"^?");
-        } else {
-            out.push(lo);
-        }
-    } else if b < 0x20 {
-        out.push(b'^');
-        out.push(b + 0x40);
-    } else if b == 0x7f {
-        out.extend_from_slice(b"^?");
-    } else {
-        out.push(b);
     }
 }
 

@@ -125,7 +125,7 @@ pub(crate) fn warn_bad_subscript<W: OsWorld>(state: &ShellState, world: &mut W, 
 }
 
 /// Names the element that a write was meant for in `err`, which comes from the array.
-pub fn name_element(err: StateError, name: &[u8], subscript: &[u8]) -> VmError {
+pub(crate) fn name_element(err: StateError, name: &[u8], subscript: &[u8]) -> VmError {
     match err {
         StateError::BadSubscript => VmError::Runtime(format!(
             "{}[{}]: {err}",

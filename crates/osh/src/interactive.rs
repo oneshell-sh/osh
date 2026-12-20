@@ -44,11 +44,11 @@ impl<W: OsWorld> ShellSession<W> {
             .session
             .histfile
             .set_observer(self.host.hist_observer.0.clone());
-        self.host.interactive_hist_enabled = true;
+        self.state.session.histfile.set_interactive_enabled(true);
         let mut editor = ZleEditor::new();
 
         loop {
-            osh_vm::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
+            osh_state::reap_and_notify_bg_jobs(&mut self.state, &mut self.world);
             self.state.session.histfile.on_pre_prompt(
                 &self.state.core,
                 &mut self.state.session.history,
@@ -130,7 +130,7 @@ impl<W: OsWorld> ShellSession<W> {
                     self.state.core.last_status = EXIT_INTERRUPTED;
                 }
                 ReadLineResult::Eof => {
-                    let _ = osh_vm::check_interactive_exit_jobs(
+                    let _ = osh_state::check_interactive_exit_jobs(
                         &mut self.state,
                         &mut self.world,
                         false,
@@ -149,7 +149,7 @@ impl<W: OsWorld> ShellSession<W> {
             &mut self.state.session.history,
             &mut self.world,
         );
-        self.host.interactive_hist_enabled = false;
+        self.state.session.histfile.set_interactive_enabled(false);
         self.state.core.last_status
     }
 }

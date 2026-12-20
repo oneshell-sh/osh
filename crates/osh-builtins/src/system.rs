@@ -20,9 +20,9 @@ pub(crate) use lookup::{
 
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{Message, ShellState, Value};
+use osh_state::{Message, ShellState, Value, logical_cwd};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, logical_cwd};
+use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::util::{get_var_scalar, is_valid_ident, write_all_fd, write_builtin_stderr};

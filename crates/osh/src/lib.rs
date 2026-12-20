@@ -17,13 +17,15 @@ pub mod session;
 mod session_host;
 mod session_host_batch;
 mod session_host_eval;
+pub mod startup;
 mod stdin_loop;
 mod zle_host;
 
 pub use cli::{CliConfig, CliError, RunMode, help_text, parse_args, version_banner};
-pub use dialect_dispatch::{AnyFrontend, DialectHost};
+pub use dialect_dispatch::AnyFrontend;
 pub use histfile_trace::{HistDiskKind, HistObserver, HistTraceEvent};
 pub use session::{AliasAdapter, ShellSession};
+pub use startup::{RcStage, resolve_argv0_emulation, resolve_startup_pwd, run_cli};
 
 #[cfg(test)]
 mod tests {

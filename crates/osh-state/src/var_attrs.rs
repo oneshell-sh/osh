@@ -1,8 +1,9 @@
 //! Attributes of variables: the case conversion they ask for and the letters Bash shows.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, SmallBytes, Symbol, int_constant_len};
 
 use crate::scope::VarSlot;
+use crate::shell_state::ShellState;
 use crate::value::{Value, VarFlags};
 
 /// How a variable's attributes change the case of its text.
@@ -96,4 +97,69 @@ pub fn bash_attribute_letters(slot: &VarSlot) -> Vec<u8> {
         CaseMap::Upper => b'u',
     }));
     letters
+}
+
+/// Gives the Zsh integer `sym` the base of the last number in `text`, which was assigned to it.
+pub fn adopt_text_base(state: &mut ShellState, sym: Symbol, text: &[u8]) {
+    if state.core.options.dialect == DialectId::Zsh
+        && let Some(base) = literal_base(text)
+    {
+        state.core.scopes.adopt_int_base(sym, base);
+    }
+}
+
+/// Returns the base of the last number in `text` that is written with one, as in `1 + 0xff`.
+fn literal_base(text: &[u8]) -> Option<u8> {
+    let mut last = None;
+    let mut depth = 0usize;
+    let mut pos = 0;
+    while let Some(&b) = text.get(pos) {
+        let len = int_constant_len(&text[pos..]);
+        if len == 0 {
+            match b {
+                // Subscripts are expressions of their own.
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            let is_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+            let name = text[pos..].iter().take_while(|b| is_name(b)).count();
+            pos += name.max(1);
+            continue;
+        }
+        let number = &text[pos..pos + len];
+        let base = match number {
+            [b'0', b'x' | b'X', ..] => Some(16),
+            [b'0', b'b' | b'B', ..] => Some(2),
+            _ => number
+                .iter()
+                .position(|&b| b == b'#')
+                .and_then(|at| std::str::from_utf8(&number[..at]).ok()?.parse().ok()),
+        };
+        if depth == 0 {
+            last = base.or(last);
+        }
+        pos += len;
+    }
+    last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_base;
+
+    #[test]
+    fn the_last_number_with_a_base_counts() {
+        for (text, base) in [
+            (&b"255"[..], None),
+            (b"0xff", Some(16)),
+            (b"-0b11 + 4", Some(2)),
+            (b"8#17 + 16#1", Some(16)),
+            (b"a0x1 + x16", None),
+            (b"a[0x1]", None),
+            (b"", None),
+        ] {
+            assert_eq!(literal_base(text), base, "{}", text.escape_ascii());
+        }
+    }
 }

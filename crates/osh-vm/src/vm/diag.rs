@@ -2,74 +2,13 @@
 
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::{HereDocBody, HirUnit, ParamOp, RedirId, RedirKind, WordPart};
-use osh_state::{CommandSource, OptId, ScopeKind, ShellState};
+use osh_state::{CommandSource, ScopeKind, ShellState};
+pub(crate) use osh_state::{write_diag_stderr, zsh_diag_prefix as vm_zsh_diag_prefix};
 use osh_sys::{OsWorld, write_all_fd};
 
 use crate::error::VmError;
 use crate::vm::ShellVm;
 use crate::vm::unwind::format_vm_err;
-
-/// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
-pub(crate) fn vm_zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
-    if state.core.options.dialect == DialectId::Zsh
-        && (state.core.current_source_file.is_some() || !state.core.arg0.is_empty())
-    {
-        let mut top_ctx: Option<&[u8]> = None;
-        for frame in state.core.eval_context.iter().rev() {
-            match frame.as_bytes() {
-                b"shfunc" | b"file" => return state.diag_prefix(builtin),
-                b"eval" if state.core.options.get(OptId::EvalLineno) => {
-                    return state.diag_prefix(builtin);
-                }
-                b"toplevel" | b"cmdarg" => {
-                    top_ctx = Some(frame.as_bytes());
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let label: &[u8] = state
-            .core
-            .current_source_file
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .map(SmallBytes::as_bytes)
-            .unwrap_or_else(|| {
-                let b = state.core.arg0.as_bytes();
-                b.rsplit(|&c| c == b'/').next().unwrap_or(b)
-            });
-        let include_line = state.core.current_lineno > 0
-            && (state.core.current_source_file.is_some()
-                || (top_ctx != Some(b"toplevel") && label != b"osh"));
-        let mut buf = Vec::with_capacity(label.len() + builtin.map_or(0, |b| b.len() + 1) + 16);
-        buf.extend_from_slice(label);
-        if let Some(b) = builtin {
-            buf.push(b':');
-            buf.extend_from_slice(b.as_bytes());
-        }
-        if include_line {
-            buf.push(b':');
-            buf.extend_from_slice(state.core.current_lineno.to_string().as_bytes());
-        }
-        buf.extend_from_slice(b": ");
-        return buf;
-    }
-    state.diag_prefix(builtin)
-}
-
-/// Writes `<zsh_diag_prefix><msg>\n` to stderr (best-effort).
-pub(crate) fn write_diag_stderr<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    builtin: Option<&str>,
-    msg: &[u8],
-) {
-    let mut buf = vm_zsh_diag_prefix(state, builtin);
-    buf.reserve(msg.len() + 1);
-    buf.extend_from_slice(msg);
-    buf.push(b'\n');
-    let _ = write_all_fd(world, Fd::STDERR, &buf);
-}
 
 /// Reports an error in the arithmetic of `command`, which then fails without ending the line.
 /// Bash puts the name of the command first.

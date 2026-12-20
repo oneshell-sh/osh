@@ -1,8 +1,9 @@
 //! The current directory as the user reached it.
 
 use osh_core::{NulFreeBytes, SmallBytes};
-use osh_state::ShellState;
 use osh_sys::OsWorld;
+
+use crate::shell_state::ShellState;
 
 /// Returns `$PWD` while it names the current directory, and the path without symbolic links
 /// otherwise.

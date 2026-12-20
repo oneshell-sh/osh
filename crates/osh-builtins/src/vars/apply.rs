@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot, adopt_text_base};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, StoreAttr, VmError, adopt_text_base};
+use osh_vm::{EvalHost, StoreAttr, VmError};
 
 pub(super) use super::slot_ops::{
     find_slot_location, local_frame_idx, report_var_state_err, report_var_state_err_opts,

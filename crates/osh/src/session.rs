@@ -530,7 +530,7 @@ impl<W: OsWorld> ShellSession<W> {
                 &mut self.state,
                 &mut self.world,
                 b"TRAPEXIT",
-                &[osh_vm::signal_arg(osh_vm::SIG_EXIT)],
+                &[osh_state::signal_arg(osh_vm::SIG_EXIT)],
             );
             if let Err(VmError::Exit(explicit) | VmError::Control(ControlFlow::Exit(explicit))) =
                 res

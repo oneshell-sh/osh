@@ -248,7 +248,7 @@ impl<'a> FlagParser<'a> {
                 write_builtin_stderr(state, world, cmd, &msg);
                 ExitStatus::FAILURE
             })?;
-        if !osh_vm::check_user_fd(state, fd) {
+        if !osh_state::check_user_fd(state, fd) {
             let msg = if is_bash {
                 format!(
                     "{}: invalid file descriptor: Bad file descriptor",

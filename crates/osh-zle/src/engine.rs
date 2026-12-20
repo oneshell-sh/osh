@@ -10,7 +10,7 @@ use osh_sys::OsWorld;
 use crate::ZleHost;
 use crate::editor::{LoopAction, ZleEditor};
 use crate::input::KeyEvent;
-use crate::sync::{WidgetContext, pull_from_state, push_to_state};
+use crate::sync::{SyncSnapshot, WidgetContext, pull_from_state, push_to_state};
 use crate::widgets::HOST_WIDGETS;
 
 impl ZleEngine for ZleEditor {
@@ -66,13 +66,37 @@ impl ZleEditor {
             .engine
             .replace(Arc::clone(&lent) as SharedZleEngine);
 
-        let out = run(state);
+        struct RestoreLentEditor<'a> {
+            editor: &'a mut ZleEditor,
+            lent: Arc<Mutex<ZleEditor>>,
+            state: &'a mut ShellState,
+            prev_engine: Option<SharedZleEngine>,
+            prev_active: bool,
+            snap: Option<SyncSnapshot>,
+        }
 
-        state.ensure_zle_mut().engine = prev_engine;
-        *self = std::mem::take(&mut *lent.lock().unwrap_or_else(PoisonError::into_inner));
-        state.ensure_zle_mut().active = prev_active;
-        pull_from_state(&mut self.buffer, snap, state);
-        out
+        impl Drop for RestoreLentEditor<'_> {
+            fn drop(&mut self) {
+                let zle = self.state.ensure_zle_mut();
+                zle.engine = self.prev_engine.take();
+                zle.active = self.prev_active;
+                *self.editor =
+                    std::mem::take(&mut *self.lent.lock().unwrap_or_else(PoisonError::into_inner));
+                if let Some(snap) = self.snap.take() {
+                    pull_from_state(&mut self.editor.buffer, snap, self.state);
+                }
+            }
+        }
+
+        let guard = RestoreLentEditor {
+            editor: self,
+            lent,
+            state,
+            prev_engine,
+            prev_active,
+            snap: Some(snap),
+        };
+        run(guard.state)
     }
 
     pub(crate) fn invoke_user_widget<W: OsWorld, H: ZleHost<W>>(
@@ -183,5 +207,31 @@ mod tests {
         assert_eq!(state.resolve_zle_line().1, 6);
         assign(&mut state, "CURSOR", Value::Integer(-3));
         assert_eq!(state.resolve_zle_line().1, 0);
+    }
+
+    #[test]
+    fn run_with_line_vars_restores_editor_and_state_on_panic() {
+        let mut state = ShellState::new(DialectId::Zsh, true);
+        let mut ed = ZleEditor::new();
+        ed.buffer
+            .set_text_and_cursor_char("echo original".to_owned(), 5);
+        ed.last_widget = "prev-widget".into();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ed.run_with_line_vars(b"panic-widget", b"x", &mut state, |st| {
+                assert!(st.zle_ref().is_some_and(|z| z.active));
+                assert!(st.zle_ref().is_some_and(|z| z.engine.is_some()));
+                assign(st, "BUFFER", Value::Scalar("echo changed".into()));
+                assign(st, "CURSOR", Value::Integer(12));
+                panic!("boom inside widget");
+            });
+        }));
+
+        assert!(res.is_err());
+        assert!(state.zle_ref().is_some_and(|z| !z.active));
+        assert!(state.zle_ref().is_some_and(|z| z.engine.is_none()));
+        assert_eq!(ed.last_widget.as_bytes(), b"prev-widget");
+        assert_eq!(ed.buffer.text(), "echo changed");
+        assert_eq!(ed.buffer.cursor_char(), 12);
     }
 }

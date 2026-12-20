@@ -3,7 +3,7 @@
 //! Bash keeps the attributes a variable has. Zsh makes a number out of a variable that did not
 //! exist or held an array, and remembers the base its first value was written in.
 
-use osh_core::{DialectId, SmallBytes, Symbol, int_constant_len};
+use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::{ArithNumberFormat, ArithOutput, AssignScope};
 use osh_state::{OptId, ShellState, Value, VarFlags, VarSlot};
 
@@ -181,71 +181,6 @@ pub(crate) fn format_number(state: &ShellState, val: ArithVal, output: ArithOutp
             sep_group: output.sep_group,
             c_bases: state.core.options.get(OptId::CBases),
             octal_zeroes: state.core.options.get(OptId::OctalZeroes),
-        }
-    }
-}
-
-/// Gives the Zsh integer `sym` the base of the last number in `text`, which was assigned to it.
-pub fn adopt_text_base(state: &mut ShellState, sym: Symbol, text: &[u8]) {
-    if state.core.options.dialect == DialectId::Zsh
-        && let Some(base) = literal_base(text)
-    {
-        state.core.scopes.adopt_int_base(sym, base);
-    }
-}
-
-/// Returns the base of the last number in `text` that is written with one, as in `1 + 0xff`.
-fn literal_base(text: &[u8]) -> Option<u8> {
-    let mut last = None;
-    let mut depth = 0usize;
-    let mut pos = 0;
-    while let Some(&b) = text.get(pos) {
-        let len = int_constant_len(&text[pos..]);
-        if len == 0 {
-            match b {
-                // Subscripts are expressions of their own.
-                b'[' => depth += 1,
-                b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            let is_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-            let name = text[pos..].iter().take_while(|b| is_name(b)).count();
-            pos += name.max(1);
-            continue;
-        }
-        let number = &text[pos..pos + len];
-        let base = match number {
-            [b'0', b'x' | b'X', ..] => Some(16),
-            [b'0', b'b' | b'B', ..] => Some(2),
-            _ => number
-                .iter()
-                .position(|&b| b == b'#')
-                .and_then(|at| std::str::from_utf8(&number[..at]).ok()?.parse().ok()),
-        };
-        if depth == 0 {
-            last = base.or(last);
-        }
-        pos += len;
-    }
-    last
-}
-
-#[cfg(test)]
-mod tests {
-    use super::literal_base;
-
-    #[test]
-    fn the_last_number_with_a_base_counts() {
-        for (text, base) in [
-            (&b"255"[..], None),
-            (b"0xff", Some(16)),
-            (b"-0b11 + 4", Some(2)),
-            (b"8#17 + 16#1", Some(16)),
-            (b"a0x1 + x16", None),
-            (b"a[0x1]", None),
-            (b"", None),
-        ] {
-            assert_eq!(literal_base(text), base, "{}", text.escape_ascii());
         }
     }
 }

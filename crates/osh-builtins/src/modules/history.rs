@@ -43,7 +43,11 @@ fn run_fc<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    host.ensure_history_loaded(state, world);
+    state.session.histfile.ensure_started_if_interactive(
+        &state.core,
+        &mut state.session.history,
+        world,
+    );
     let mut list_mode = default_list;
     let mut no_numbers = false;
     let mut reverse = false;

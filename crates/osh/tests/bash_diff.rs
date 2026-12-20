@@ -9,12 +9,9 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
-use osh::DialectHost;
-use osh_builtins::BuiltinRegistry;
-use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, SmallBytes};
-use osh_state::ShellState;
+use osh::ShellSession;
+use osh_core::{DialectId, Fd, NulFreeBytes, SmallBytes};
 use osh_sys::{FdIo, ForkOutcome, FsOps, ProcessOps, UnixWorld, WaitOpts, WaitStatus};
-use osh_vm::{ControlFlow, ShellVm, VmError};
 
 const BASH_BIN: &str = if cfg!(target_os = "macos") {
     "/opt/homebrew/bin/bash"
@@ -74,35 +71,18 @@ fn run_osh_dialect(
                 .map(|v| SmallBytes::from_slice(v.as_bytes()))
                 .unwrap_or_else(|| SmallBytes::from("/usr/bin:/bin"));
             let pairs = vec![(SmallBytes::from("PATH"), path_env)];
-            let mut state = ShellState::from_env_pairs_with(dialect, false, &pairs);
-            state.core.command_source = osh_state::CommandSource::Argument;
-            state.core.arg0 = SmallBytes::from(if dialect == DialectId::Posix {
-                "sh"
-            } else {
-                "bash"
-            });
-            let mut vm = ShellVm::new_lazy_jit(false);
-            vm.set_runtime_parser(|_| osh_parse::bash::RUNTIME_PARSER);
-            let mut builtins = BuiltinRegistry::new();
-            let mut host = DialectHost::new();
-            let status = match host.eval_incremental(
-                &mut state,
-                &mut world,
-                &mut vm,
-                &mut builtins,
-                script.as_bytes(),
-            ) {
-                Ok(st) => st,
-                Err(VmError::Exit(st) | VmError::Control(ControlFlow::Exit(st))) => st,
-                Err(VmError::SyntaxError(msg)) => {
-                    let _ = world.write_fd(Fd::STDERR, format!("osh: {msg}\n").as_bytes());
-                    ExitStatus::MISUSE
-                }
-                Err(err) => {
-                    let _ = world.write_fd(Fd::STDERR, format!("osh: {err}\n").as_bytes());
-                    ExitStatus::FAILURE
-                }
-            };
+            let mut session = ShellSession::from_env_pairs(world, dialect, false, &pairs);
+            session.state.core.command_source = osh_state::CommandSource::Argument;
+            session.set_invocation_args(
+                SmallBytes::from(if dialect == DialectId::Posix {
+                    "sh"
+                } else {
+                    "bash"
+                }),
+                Vec::new(),
+            );
+            let status = session.eval_source(script.as_bytes());
+            let mut world = session.world;
             world.exit_subshell(status);
         }
         ForkOutcome::Parent { child } => {

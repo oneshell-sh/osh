@@ -181,7 +181,7 @@ pub(crate) fn install_trap<W: OsWorld>(
     };
     if let TrapTrigger::Signal(sig) = trigger {
         if sig == osh_core::Signal::CHLD && matches!(disp, SigDisp::Catch) {
-            let _ = osh_vm::reap_completed_bg_jobs(state, world);
+            let _ = osh_state::reap_completed_bg_jobs(state, world);
         }
         let _ = world.set_signal_disposition(sig, disp);
     }

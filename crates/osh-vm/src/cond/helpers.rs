@@ -3,7 +3,7 @@
 use osh_core::{DialectId, SmallBytes, is_valid_ident};
 use osh_hir::{HirUnit, WordId, WordPart};
 use osh_pattern::escape_pattern_bytes;
-use osh_state::{ShellState, Value, VarFlags};
+use osh_state::{Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::arith::{ArithVal, coerce_scalar_to_arith};
@@ -12,18 +12,6 @@ use crate::expand::param::slice_ops::first_ifs_sep;
 use crate::expand::{WordFragment, expand_part};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
-
-/// `-R name`: whether `name` is a Bash nameref.
-#[must_use]
-pub fn is_nameref(state: &ShellState, raw: &[u8]) -> bool {
-    if raw.is_empty() {
-        return false;
-    }
-    let Some(sym) = state.core.interner.lookup(raw) else {
-        return false;
-    };
-    state.core.scopes.lookup_nameref_direct(sym).is_some()
-}
 
 pub(super) fn pcre_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,

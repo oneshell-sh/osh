@@ -71,7 +71,7 @@ pub(crate) fn builtin_exit<W: OsWorld>(
     };
     if state.core.interactive
         && state.core.subshell_depth == 0
-        && !osh_vm::check_interactive_exit_jobs(state, world, true)
+        && !osh_state::check_interactive_exit_jobs(state, world, true)
     {
         return Ok(ExitStatus::FAILURE);
     }

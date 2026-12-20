@@ -196,7 +196,11 @@ impl<W: OsWorld> ZleHost<W> for SessionZleHost<'_> {
     }
 
     fn on_prompt_rendered(&mut self, state: &mut ShellState, world: &mut W) {
-        self.host.ensure_history_loaded(state, world);
+        state.session.histfile.ensure_started_if_interactive(
+            &state.core,
+            &mut state.session.history,
+            world,
+        );
     }
 }
 

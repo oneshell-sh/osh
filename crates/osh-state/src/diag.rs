@@ -1,6 +1,7 @@
 //! The text in front of error messages.
 
-use osh_core::{DialectId, OptId};
+use osh_core::{DialectId, Fd, OptId, SmallBytes};
+use osh_sys::{OsWorld, write_all_fd};
 
 use crate::scope::{ScopeKind, StateError};
 use crate::shell_state::ShellState;
@@ -187,5 +188,123 @@ impl ShellState {
             .filter(|label| !label.is_empty())
             .unwrap_or(&self.core.arg0)
             .as_bytes()
+    }
+}
+
+/// Formats the Zsh diagnostic prefix, using `$0`/source file + line number for top-level scripts and `-c`.
+#[must_use]
+pub fn zsh_diag_prefix(state: &ShellState, builtin: Option<&str>) -> Vec<u8> {
+    if state.core.options.dialect == DialectId::Zsh
+        && (state.core.current_source_file.is_some() || !state.core.arg0.is_empty())
+    {
+        let mut top_ctx: Option<&[u8]> = None;
+        for frame in state.core.eval_context.iter().rev() {
+            match frame.as_bytes() {
+                b"shfunc" | b"file" => return state.diag_prefix(builtin),
+                b"eval" if state.core.options.get(OptId::EvalLineno) => {
+                    return state.diag_prefix(builtin);
+                }
+                b"toplevel" | b"cmdarg" => {
+                    top_ctx = Some(frame.as_bytes());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let label: &[u8] = state
+            .core
+            .current_source_file
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(SmallBytes::as_bytes)
+            .unwrap_or_else(|| {
+                let b = state.core.arg0.as_bytes();
+                b.rsplit(|&c| c == b'/').next().unwrap_or(b)
+            });
+        let include_line = state.core.current_lineno > 0
+            && (state.core.current_source_file.is_some()
+                || (top_ctx != Some(b"toplevel") && label != b"osh"));
+        let mut buf = Vec::with_capacity(label.len() + builtin.map_or(0, |b| b.len() + 1) + 16);
+        buf.extend_from_slice(label);
+        if let Some(b) = builtin {
+            buf.push(b':');
+            buf.extend_from_slice(b.as_bytes());
+        }
+        if include_line {
+            buf.push(b':');
+            buf.extend_from_slice(state.core.current_lineno.to_string().as_bytes());
+        }
+        buf.extend_from_slice(b": ");
+        return buf;
+    }
+    state.diag_prefix(builtin)
+}
+
+/// Writes `<zsh_diag_prefix><msg>\n` to stderr (best-effort).
+pub fn write_diag_stderr<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    builtin: Option<&str>,
+    msg: &[u8],
+) {
+    let mut buf = zsh_diag_prefix(state, builtin);
+    buf.reserve(msg.len() + 1);
+    buf.extend_from_slice(msg);
+    buf.push(b'\n');
+    let _ = write_all_fd(world, Fd::STDERR, &buf);
+}
+
+/// Formats raw bytes using Zsh `nicezputs` / `nicechar` visible escaping for error messages.
+#[must_use]
+pub fn format_zsh_visible_bytes(state: &ShellState, raw: &[u8]) -> Vec<u8> {
+    let utf8_locale = state.core.options.get(OptId::Multibyte) && state.is_utf8_locale();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if utf8_locale && b >= 0x80 {
+            match std::str::from_utf8(&raw[i..]) {
+                Ok(s) => {
+                    if let Some(ch) = s.chars().next() {
+                        let len = ch.len_utf8();
+                        out.extend_from_slice(&raw[i..i + len]);
+                        i += len;
+                        continue;
+                    }
+                }
+                Err(e) if e.valid_up_to() > 0 => {
+                    let valid = e.valid_up_to();
+                    out.extend_from_slice(&raw[i..i + valid]);
+                    i += valid;
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        push_nice_byte(b, &mut out);
+        i += 1;
+    }
+    out
+}
+
+fn push_nice_byte(b: u8, out: &mut Vec<u8>) {
+    if b >= 0x80 {
+        out.extend_from_slice(b"\\M-");
+        let lo = b & 0x7f;
+        if lo < 0x20 {
+            out.push(b'^');
+            out.push(lo + 0x40);
+        } else if lo == 0x7f {
+            out.extend_from_slice(b"^?");
+        } else {
+            out.push(lo);
+        }
+    } else if b < 0x20 {
+        out.push(b'^');
+        out.push(b + 0x40);
+    } else if b == 0x7f {
+        out.extend_from_slice(b"^?");
+    } else {
+        out.push(b);
     }
 }

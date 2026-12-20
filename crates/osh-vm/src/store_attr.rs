@@ -6,10 +6,9 @@
 
 use osh_core::{DialectId, SmallBytes, Symbol};
 use osh_hir::AssignScope;
-use osh_state::{CaseMap, ShellState, Value, VarFlags};
+use osh_state::{CaseMap, ShellState, Value, VarFlags, adopt_text_base};
 use osh_sys::OsWorld;
 
-use crate::arith::store::adopt_text_base;
 use crate::arith::{ArithVal, signed_int_constant};
 use crate::error::VmError;
 use crate::traits::EvalHost;
