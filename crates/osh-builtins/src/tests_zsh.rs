@@ -526,7 +526,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.widgets.get(b"my-widget"),
+        state.zle.widgets.get(b"my-widget"),
         Some(&WidgetKind::User(SmallBytes::from("my_fn")))
     );
     assert_eq!(
@@ -541,7 +541,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.widgets.get(b"hook-widget"),
+        state.zle.widgets.get(b"hook-widget"),
         Some(&WidgetKind::User(SmallBytes::from("hook-widget")))
     );
     struct CaptureHost(Vec<Vec<u8>>);
@@ -586,7 +586,7 @@ fn zle_bindkey_and_compdef_builtins() {
         }
     }
     let mut cap_host = CaptureHost(Vec::new());
-    state.zle_active = true;
+    state.zle_mut().active = true;
     assert_eq!(
         run(
             &mut reg,
@@ -598,7 +598,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    state.zle_active = false;
+    state.zle_mut().active = false;
     assert_eq!(
         cap_host.0.last().map(Vec::as_slice),
         Some(b"hook-widget arg1".as_slice())
@@ -615,7 +615,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.widgets.get(b"alias-widget"),
+        state.zle.widgets.get(b"alias-widget"),
         Some(&WidgetKind::User(SmallBytes::from("my_fn")))
     );
 
@@ -644,7 +644,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert!(state.widgets.get(b"alias-widget").is_none());
+    assert!(state.zle.widgets.get(b"alias-widget").is_none());
 
     assert_eq!(
         run(
@@ -657,7 +657,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.keymaps.main_target(), b"viins");
+    assert_eq!(state.zle.keymaps.main_target(), b"viins");
     assert_eq!(
         run(
             &mut reg,
@@ -669,7 +669,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.keymaps.main_target(), b"emacs");
+    assert_eq!(state.zle.keymaps.main_target(), b"emacs");
 
     assert_eq!(
         run(
@@ -683,7 +683,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state.keymaps.lookup(b"main", b"\x18\x05"),
+        state.zle.keymaps.lookup(b"main", b"\x18\x05"),
         Some(&SmallBytes::from("my-widget"))
     );
     assert_eq!(
@@ -697,7 +697,7 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert!(state.keymaps.lookup(b"main", b"\x18\x05").is_none());
+    assert!(state.zle.keymaps.lookup(b"main", b"\x18\x05").is_none());
 
     assert_eq!(
         run(
@@ -721,5 +721,8 @@ fn zle_bindkey_and_compdef_builtins() {
         ),
         ExitStatus::SUCCESS
     );
-    assert_eq!(state.compdefs.get(b"g"), Some(&SmallBytes::from("_git")));
+    assert_eq!(
+        state.completion.defs.get(b"g"),
+        Some(&SmallBytes::from("_git"))
+    );
 }

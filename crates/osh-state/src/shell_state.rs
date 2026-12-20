@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -9,7 +9,7 @@ use osh_core::{
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::comp_state::CompletionRuntime;
+use crate::comp_state::CompletionState;
 use crate::emulation::{EmulationMode, StickyEmulation};
 use crate::epoch_set::{EpochSet, JitProtectorKey};
 use crate::hot_options::HotOptions;
@@ -20,10 +20,9 @@ use crate::tables::{
     ZshHookTable,
 };
 use crate::value::Value;
+use crate::zle_state::ZleState;
 use crate::zpty::ZptyEntry;
-use crate::zsh_ext::{
-    AutoloadTable, CompDefTable, HistoryStore, KeymapTable, MathFuncSpec, WidgetTable, ZStyleTable,
-};
+use crate::zsh_ext::{AutoloadTable, HistoryStore, MathFuncSpec, ZStyleTable};
 pub use crate::zsh_options::{ResolvedOption, ZshOption, resolve_option};
 
 /// Default recursion limit for shell function calls (matches Zsh `FUNCNEST` safety guard).
@@ -73,18 +72,10 @@ pub struct ShellState {
     pub max_call_depth: u32,
     pub interactive: bool,
     pub prompt_subst: bool,
-    pub zle_active: bool,
-    pub zle_accept_line: bool,
-    pub zle_send_break: bool,
-    pub zle_fd_handlers: BTreeMap<i32, SmallBytes>,
-    pub zle_unread_keys: VecDeque<u8>,
-    pub zle_status_msg: Option<SmallBytes>,
-    pub zle_invalidate_requested: bool,
-    pub zle_redraw_requested: bool,
-    pub zle_clear_list_requested: bool,
-    /// Editor lent by `osh-zle` while a user widget runs.
-    pub zle_engine: Option<crate::SharedZleEngine>,
-    pub zle_line: Option<crate::ZleLineVars>,
+    /// The line editor, shared with logical subshells until written to.
+    pub zle: Arc<ZleState>,
+    /// Programmable completion, shared with logical subshells until written to.
+    pub completion: Arc<CompletionState>,
     pub cmd_closed_stdout: bool,
     pub arg0: SmallBytes,
     pub arg0_explicit: bool,
@@ -103,9 +94,6 @@ pub struct ShellState {
     pub next_arg0: Option<SmallBytes>,
     pub autoloads: AutoloadTable,
     pub zstyles: ZStyleTable,
-    pub widgets: WidgetTable,
-    pub keymaps: KeymapTable,
-    pub compdefs: CompDefTable,
     pub history: HistoryStore,
     pub named_dirs: FxHashMap<SmallBytes, SmallBytes>,
     pub disabled_builtins: EpochSet<SmallBytes>,
@@ -140,8 +128,6 @@ pub struct ShellState {
     pub has_tty: Option<bool>,
     pub seconds_start: Instant,
     pub private_fds: PrivateFdTable,
-    pub comp: Option<Box<CompletionRuntime>>,
-    pub bash_completions: Option<Box<crate::BashCompletions>>,
 }
 
 impl Default for ShellState {
@@ -190,17 +176,8 @@ impl ShellState {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             interactive,
             prompt_subst: false,
-            zle_active: false,
-            zle_accept_line: false,
-            zle_send_break: false,
-            zle_fd_handlers: BTreeMap::new(),
-            zle_unread_keys: VecDeque::new(),
-            zle_status_msg: None,
-            zle_invalidate_requested: false,
-            zle_redraw_requested: false,
-            zle_clear_list_requested: false,
-            zle_engine: None,
-            zle_line: None,
+            zle: Arc::default(),
+            completion: Arc::default(),
             cmd_closed_stdout: false,
             arg0: SmallBytes::empty(),
             arg0_explicit: false,
@@ -214,9 +191,6 @@ impl ShellState {
             next_arg0: None,
             autoloads: AutoloadTable::new(),
             zstyles: ZStyleTable::new(),
-            widgets: WidgetTable::new(),
-            keymaps: KeymapTable::new(),
-            compdefs: CompDefTable::new(),
             history: HistoryStore::new(),
             named_dirs: FxHashMap::default(),
             disabled_builtins: EpochSet::new(),
@@ -248,8 +222,6 @@ impl ShellState {
             has_tty: None,
             seconds_start: Instant::now(),
             private_fds: PrivateFdTable::new(),
-            comp: None,
-            bash_completions: None,
         }
     }
 
@@ -310,28 +282,20 @@ impl ShellState {
         }
     }
 
-    pub fn reset_zle_ephemeral(&mut self) {
-        self.zle_accept_line = false;
-        self.zle_send_break = false;
-        self.zle_status_msg = None;
-        self.zle_invalidate_requested = false;
-        self.zle_redraw_requested = false;
-        self.zle_clear_list_requested = false;
-        if let Some(comp) = self.comp.as_deref_mut() {
-            comp.reset_menu();
-        }
+    /// Drops the requests and the completion menu that an earlier edited line left behind.
+    pub fn start_zle_line(&mut self) {
+        self.zle_mut().start_line();
+        self.completion_mut().reset_menu();
     }
 
-    /// Lazily initializes and returns the Zsh programmable completion runtime state.
-    pub fn comp_mut(&mut self) -> &mut CompletionRuntime {
-        self.comp
-            .get_or_insert_with(|| Box::new(CompletionRuntime::default()))
+    /// Returns a copy-on-write mutable handle to the line editor state.
+    pub fn zle_mut(&mut self) -> &mut ZleState {
+        Arc::make_mut(&mut self.zle)
     }
 
-    /// Lazily initializes and returns the Bash programmable completion specification table.
-    pub fn bash_completions_mut(&mut self) -> &mut crate::BashCompletions {
-        self.bash_completions
-            .get_or_insert_with(|| Box::new(crate::BashCompletions::default()))
+    /// Returns a copy-on-write mutable handle to the completion state.
+    pub fn completion_mut(&mut self) -> &mut CompletionState {
+        Arc::make_mut(&mut self.completion)
     }
 
     /// Creates an isolated logical subshell clone sharing immutable `Arc` tables via O(1)

@@ -60,7 +60,7 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    if !state.comp.as_deref().is_some_and(|c| c.session.active) {
+    if !state.completion.session.active {
         return Ok(ExitStatus::FAILURE);
     }
 
@@ -184,7 +184,7 @@ pub(crate) fn builtin_compadd<W: OsWorld>(
     let sorted = !opts.group_unsorted;
 
     let added_any = {
-        let sess = &mut state.comp_mut().session;
+        let sess = &mut state.completion_mut().session;
         let grp = sess.group_mut(group_name.as_bytes(), sorted);
         if let Some(order) = sort_order_override {
             grp.sort_order = order;

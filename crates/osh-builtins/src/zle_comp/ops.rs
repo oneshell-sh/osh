@@ -53,9 +53,9 @@ pub(super) fn zle_fd_handler<W: OsWorld>(
             write_builtin_stderr(state, world, "zle", &format!("bad file descriptor: {fd}"));
             return Ok(ExitStatus::FAILURE);
         }
-        state.zle_fd_handlers.insert(fd, handler.clone());
+        state.zle_mut().fd_handlers.insert(fd, handler.clone());
     } else {
-        state.zle_fd_handlers.remove(&fd);
+        state.zle_mut().fd_handlers.remove(&fd);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -76,7 +76,7 @@ fn list_fd_handlers<W: OsWorld>(
 
     let mut out = Vec::new();
     let mut fd_buf = String::with_capacity(12);
-    for (&fd, handler) in &state.zle_fd_handlers {
+    for (&fd, handler) in &state.zle.fd_handlers {
         if !filter_fds.is_empty() && !filter_fds.contains(&fd) {
             continue;
         }
@@ -102,10 +102,10 @@ fn list_fd_handlers<W: OsWorld>(
 /// `zle -I` — invalidates the current ZLE display so external output does not collide
 /// with the prompt.
 pub(super) fn zle_invalidate(state: &mut ShellState) -> Result<ExitStatus, VmError> {
-    if !state.zle_active {
+    if !state.zle.active {
         return Ok(ExitStatus::FAILURE);
     }
-    state.zle_invalidate_requested = true;
+    state.zle_mut().display.invalidate = true;
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -115,7 +115,7 @@ pub(super) fn zle_redisplay(
     args: &[SmallBytes],
     state: &mut ShellState,
 ) -> Result<ExitStatus, VmError> {
-    if !state.zle_active {
+    if !state.zle.active {
         return Ok(ExitStatus::FAILURE);
     }
     let mut clear_list = false;
@@ -126,15 +126,15 @@ pub(super) fn zle_redisplay(
         }
     }
 
-    state.zle_redraw_requested = true;
+    state.zle_mut().display.redraw = true;
     if clear_list {
-        state.zle_clear_list_requested = true;
+        state.zle_mut().display.clear_list = true;
     }
     if let Some(msg) = fp.rest().first() {
         if msg.is_empty() {
-            state.zle_status_msg = None;
+            state.zle_mut().status_msg = None;
         } else {
-            state.zle_status_msg = Some(msg.clone());
+            state.zle_mut().status_msg = Some(msg.clone());
         }
     }
     Ok(ExitStatus::SUCCESS)
@@ -146,7 +146,7 @@ pub(super) fn zle_message<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    if !state.zle_active {
+    if !state.zle.active {
         return Ok(ExitStatus::FAILURE);
     }
     let rest = strip_double_dash(args);
@@ -154,8 +154,8 @@ pub(super) fn zle_message<W: OsWorld>(
         write_builtin_stderr(state, world, "zle", "not enough arguments for -M");
         return Ok(ExitStatus::FAILURE);
     };
-    state.zle_status_msg = Some(msg.clone());
-    state.zle_redraw_requested = true;
+    state.zle_mut().status_msg = Some(msg.clone());
+    state.zle_mut().display.redraw = true;
     Ok(ExitStatus::SUCCESS)
 }
 
@@ -166,7 +166,7 @@ pub(super) fn zle_unget<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    if !state.zle_active {
+    if !state.zle.active {
         return Ok(ExitStatus::FAILURE);
     }
     let rest = strip_double_dash(args);
@@ -175,7 +175,7 @@ pub(super) fn zle_unget<W: OsWorld>(
         return Ok(ExitStatus::FAILURE);
     };
     for &b in keys.as_bytes().iter().rev() {
-        state.zle_unread_keys.push_front(b);
+        state.zle_mut().unread_keys.push_front(b);
     }
     Ok(ExitStatus::SUCCESS)
 }
@@ -243,11 +243,11 @@ mod tests {
             ExitStatus::SUCCESS
         );
         assert_eq!(
-            state.zle_fd_handlers.get(&7),
+            state.zle.fd_handlers.get(&7),
             Some(&SmallBytes::from("on_pipe"))
         );
         assert_eq!(
-            state.zle_fd_handlers.get(&4),
+            state.zle.fd_handlers.get(&4),
             Some(&SmallBytes::from("my handler"))
         );
 
@@ -286,8 +286,8 @@ mod tests {
             run_zle(&mut reg, &["-F", "4"], &mut state, &mut w_rm),
             ExitStatus::SUCCESS
         );
-        assert!(!state.zle_fd_handlers.contains_key(&4));
-        assert!(state.zle_fd_handlers.contains_key(&7));
+        assert!(!state.zle.fd_handlers.contains_key(&4));
+        assert!(state.zle.fd_handlers.contains_key(&7));
     }
 
     #[test]
@@ -314,25 +314,25 @@ mod tests {
             ExitStatus::FAILURE
         );
 
-        state.zle_active = true;
+        state.zle_mut().active = true;
 
         // `zle -I`
         assert_eq!(
             run_zle(&mut reg, &["-I"], &mut state, &mut w),
             ExitStatus::SUCCESS
         );
-        assert!(state.zle_invalidate_requested);
+        assert!(state.zle.display.invalidate);
 
         // `zle -M`
         assert_eq!(
             run_zle(&mut reg, &["-M", "status hello"], &mut state, &mut w),
             ExitStatus::SUCCESS
         );
-        assert_eq!(state.zle_status_msg, Some(SmallBytes::from("status hello")));
-        assert!(state.zle_redraw_requested);
+        assert_eq!(state.zle.status_msg, Some(SmallBytes::from("status hello")));
+        assert!(state.zle.display.redraw);
 
         // `zle -R -c "updated"` and `zle -R ""`
-        state.zle_redraw_requested = false;
+        state.zle_mut().display.redraw = false;
         assert_eq!(
             run_zle(
                 &mut reg,
@@ -342,15 +342,15 @@ mod tests {
             ),
             ExitStatus::SUCCESS
         );
-        assert!(state.zle_redraw_requested);
-        assert!(state.zle_clear_list_requested);
-        assert_eq!(state.zle_status_msg, Some(SmallBytes::from("updated")));
+        assert!(state.zle.display.redraw);
+        assert!(state.zle.display.clear_list);
+        assert_eq!(state.zle.status_msg, Some(SmallBytes::from("updated")));
 
         assert_eq!(
             run_zle(&mut reg, &["-R", ""], &mut state, &mut w),
             ExitStatus::SUCCESS
         );
-        assert_eq!(state.zle_status_msg, None);
+        assert_eq!(state.zle.status_msg, None);
 
         // `zle -U` prepends in order so most recent push is read first.
         assert_eq!(
@@ -361,7 +361,7 @@ mod tests {
             run_zle(&mut reg, &["-U", "hello "], &mut state, &mut w),
             ExitStatus::SUCCESS
         );
-        let drained: Vec<u8> = state.zle_unread_keys.drain(..).collect();
+        let drained: Vec<u8> = state.zle_mut().unread_keys.drain(..).collect();
         assert_eq!(drained, b"hello world");
     }
 }

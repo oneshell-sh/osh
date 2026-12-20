@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use osh_core::{ExitStatus, SmallBytes};
-use osh_state::{SharedZleEngine, ShellState, ZleEngine};
+use osh_state::{LineEnd, SharedZleEngine, ShellState, ZleEngine};
 use osh_sys::OsWorld;
 
 use crate::ZleHost;
@@ -25,8 +25,8 @@ impl ZleEngine for ZleEditor {
 
         let event = self.widget_event.clone();
         match self.run_line_widget(name, &event, state) {
-            Some(LoopAction::Accept) => state.zle_accept_line = true,
-            Some(LoopAction::Interrupt) => state.zle_send_break = true,
+            Some(LoopAction::Accept) => state.zle_mut().end_line(LineEnd::Accept),
+            Some(LoopAction::Interrupt) => state.zle_mut().end_line(LineEnd::Interrupt),
             Some(LoopAction::Continue | LoopAction::Eof) => {
                 state.publish_zle_line(self.buffer.lbuffer(), self.buffer.rbuffer());
             }
@@ -56,20 +56,21 @@ impl ZleEditor {
             keys,
             keymap: self.active_keymap.as_bytes(),
             pending: self.decoder.pending_len(),
-            keys_queued: state.zle_unread_keys.len(),
+            keys_queued: state.zle.unread_keys.len(),
         };
         let snap = push_to_state(&self.buffer, &ctx, state);
-        let prev_active = std::mem::replace(&mut state.zle_active, true);
+        let prev_active = std::mem::replace(&mut state.zle_mut().active, true);
         let lent = Arc::new(Mutex::new(std::mem::take(self)));
         let prev_engine = state
-            .zle_engine
+            .zle_mut()
+            .engine
             .replace(Arc::clone(&lent) as SharedZleEngine);
 
         let out = run(state);
 
-        state.zle_engine = prev_engine;
+        state.zle_mut().engine = prev_engine;
         *self = std::mem::take(&mut *lent.lock().unwrap_or_else(PoisonError::into_inner));
-        state.zle_active = prev_active;
+        state.zle_mut().active = prev_active;
         pull_from_state(&mut self.buffer, snap, state);
         out
     }
@@ -83,20 +84,20 @@ impl ZleEditor {
         world: &mut W,
         host: &mut H,
     ) {
-        let prev_unread_len = state.zle_unread_keys.len();
+        let prev_unread_len = state.zle.unread_keys.len();
         let prev_event = std::mem::replace(&mut self.widget_event, event.clone());
         self.run_with_line_vars(widget_name, event.raw.as_bytes(), state, |state| {
             host.invoke_widget_fn(state, world, func_name, &[])
         });
         self.widget_event = prev_event;
-        if state.zle_unread_keys.len() > prev_unread_len {
+        if state.zle.unread_keys.len() > prev_unread_len {
             self.fd_injected_unread = false;
         }
         self.run_keymap_hook(state, world, host);
         for name in std::mem::take(&mut self.deferred_widgets) {
             match self.run_builtin_widget(name.as_bytes(), event, state, world, host) {
-                LoopAction::Accept => state.zle_accept_line = true,
-                LoopAction::Interrupt => state.zle_send_break = true,
+                LoopAction::Accept => state.zle_mut().end_line(LineEnd::Accept),
+                LoopAction::Interrupt => state.zle_mut().end_line(LineEnd::Interrupt),
                 LoopAction::Continue | LoopAction::Eof => {}
             }
         }

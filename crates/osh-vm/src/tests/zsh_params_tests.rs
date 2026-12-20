@@ -200,8 +200,9 @@ fn subscript_pattern_flags_filtering_and_word_count() {
     state.modules.load("zsh/parameter");
     state.modules.load("zsh/zle");
     state.modules.autoload("zsh/datetime");
-    state.widgets.define_user("zle-line-init", "_my_init");
-    state.widgets.define_user("zle-line-finish", "_my_fin");
+    let widgets = &mut state.zle_mut().widgets;
+    widgets.define_user("zle-line-init", "_my_init");
+    widgets.define_user("zle-line-finish", "_my_fin");
 
     let sym_arr = state.intern_str("arr");
     let sym_words = state.intern_str("words_str");

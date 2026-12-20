@@ -12,7 +12,7 @@ use crate::expand::zsh_flags::ParamVal;
 /// Returns the current history event number (`$HISTCMD`).
 pub(in crate::expand) fn current_event(state: &ShellState) -> u64 {
     let last = state.history.last_id();
-    if state.zle_active { last + 1 } else { last }
+    if state.zle.active { last + 1 } else { last }
 }
 
 fn past_entries(state: &ShellState) -> impl Iterator<Item = &osh_state::HistoryEntry> {

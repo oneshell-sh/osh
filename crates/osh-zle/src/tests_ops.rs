@@ -105,20 +105,21 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
     world.write_fd(wfd, b"async_cmd").expect("write pipe");
 
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(rfd.as_raw(), SmallBytes::from("on_async"));
 
     let mut host = OpsHost {
         on_fd: Some(Box::new(|state, world, handler, fd, is_hup| {
             assert_eq!(handler, b"on_async");
             assert!(!is_hup);
-            assert!(state.zle_active);
+            assert!(state.zle.active);
             let mut buf = [0u8; 64];
             let n = world.read_fd(fd, &mut buf).expect("read watched pipe");
             let text = String::from_utf8_lossy(&buf[..n]).into_owned();
             set_scalar(state, "BUFFER", &text);
             set_scalar(state, "POSTDISPLAY", " ghost");
-            state.zle_status_msg = Some(SmallBytes::from("fd-updated"));
+            state.zle_mut().status_msg = Some(SmallBytes::from("fd-updated"));
             ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
@@ -134,7 +135,7 @@ fn zle_f_fires_on_pipe_data_syncs_buffer_and_persists_across_prompts() {
     assert!(rendered.contains("fd-updated"), "{rendered:?}");
 
     // Handler persists across prompts while ephemeral status is cleared.
-    assert!(state.zle_fd_handlers.contains_key(&rfd.as_raw()));
+    assert!(state.zle.fd_handlers.contains_key(&rfd.as_raw()));
     world.write_fd(wfd, b"second_line").expect("write pipe 2");
     world.set_stdin(b"\r");
     let res2 = editor.read_line(&mut state, &mut world, &mut host);
@@ -153,10 +154,12 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
 
     // Register both an invalid closed fd (99) and the closed-writer pipe.
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(99, SmallBytes::from("bad_fd_fn"));
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(rfd.as_raw(), SmallBytes::from("hup_fn"));
 
     let hup_seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -177,16 +180,22 @@ fn zle_f_auto_removes_invalid_fd_and_handles_hup_without_spinning() {
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("ok")));
     assert_eq!(hup_seen.get(), 1);
     // Invalid fd 99 and pure-HUP fd were both cleaned up so no spin occurs.
-    assert!(!state.zle_fd_handlers.contains_key(&99));
-    assert!(!state.zle_fd_handlers.contains_key(&rfd.as_raw()));
+    assert!(!state.zle.fd_handlers.contains_key(&99));
+    assert!(!state.zle.fd_handlers.contains_key(&rfd.as_raw()));
     world.close_fd(rfd).expect("close rfd");
 }
 
 #[test]
 fn zle_u_injects_keys_ahead_of_stdin_in_order() {
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.widgets.define_user("inject-widget", "inject_fn");
-    state.keymaps.bind(b"main", b"\x18", "inject-widget");
+    state
+        .zle_mut()
+        .widgets
+        .define_user("inject-widget", "inject_fn");
+    state
+        .zle_mut()
+        .keymaps
+        .bind(b"main", b"\x18", "inject-widget");
 
     // User presses ^X (which queues "world" then "hello "), then types "!\r".
     let mut world = mock_tty(b"\x18!\r");
@@ -194,10 +203,10 @@ fn zle_u_injects_keys_ahead_of_stdin_in_order() {
         on_widget: Some(Box::new(|state, _world, fn_name, _args| {
             if fn_name == b"inject_fn" {
                 for &b in b"world".iter().rev() {
-                    state.zle_unread_keys.push_front(b);
+                    state.zle_mut().unread_keys.push_front(b);
                 }
                 for &b in b"hello ".iter().rev() {
-                    state.zle_unread_keys.push_front(b);
+                    state.zle_mut().unread_keys.push_front(b);
                 }
             }
             0
@@ -213,10 +222,19 @@ fn zle_u_injects_keys_ahead_of_stdin_in_order() {
 #[test]
 fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.widgets.define_user("show-msg", "show_msg_fn");
-    state.widgets.define_user("invalidate-w", "inv_fn");
-    state.keymaps.bind(b"main", b"\x18", "show-msg");
-    state.keymaps.bind(b"main", b"\x19", "invalidate-w");
+    state
+        .zle_mut()
+        .widgets
+        .define_user("show-msg", "show_msg_fn");
+    state
+        .zle_mut()
+        .widgets
+        .define_user("invalidate-w", "inv_fn");
+    state.zle_mut().keymaps.bind(b"main", b"\x18", "show-msg");
+    state
+        .zle_mut()
+        .keymaps
+        .bind(b"main", b"\x19", "invalidate-w");
 
     // Tab opens completion menu, ^X triggers `zle -R -c` + `zle -M`, ^Y triggers `zle -I`, then Enter.
     let mut world = mock_tty(b"e\t\x18\x19\r");
@@ -225,12 +243,12 @@ fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
         on_widget: Some(Box::new(|state, world, fn_name, _args| {
             match fn_name {
                 b"show_msg_fn" => {
-                    state.zle_clear_list_requested = true;
-                    state.zle_redraw_requested = true;
-                    state.zle_status_msg = Some(SmallBytes::from("status-banner"));
+                    state.zle_mut().display.clear_list = true;
+                    state.zle_mut().display.redraw = true;
+                    state.zle_mut().status_msg = Some(SmallBytes::from("status-banner"));
                 }
                 b"inv_fn" => {
-                    state.zle_invalidate_requested = true;
+                    state.zle_mut().display.invalidate = true;
                     let _ = world.write_fd(Fd::STDERR, b"EXTERNAL_TUI_LINE\r\n");
                 }
                 _ => {}
@@ -250,16 +268,17 @@ fn zle_m_r_c_and_i_render_status_clear_list_and_invalidate() {
         out.contains("EXTERNAL_TUI_LINE\r\n\r\x1b[J"),
         "expected invalidate clear after external output: {out:?}"
     );
-    assert!(!state.zle_invalidate_requested);
-    assert!(!state.zle_redraw_requested);
-    assert!(!state.zle_clear_list_requested);
-    assert_eq!(state.zle_status_msg, None);
+    assert!(!state.zle.display.invalidate);
+    assert!(!state.zle.display.redraw);
+    assert!(!state.zle.display.clear_list);
+    assert_eq!(state.zle.status_msg, None);
 }
 
 #[test]
 fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state
+        .zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "pre_redraw_fn");
 
@@ -277,8 +296,8 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
                 && val.to_scalar_bytes(b' ').as_bytes() == b"echo"
             {
                 cleared_cb.set(true);
-                state.zle_clear_list_requested = true;
-                state.zle_redraw_requested = true;
+                state.zle_mut().display.clear_list = true;
+                state.zle_mut().display.redraw = true;
             }
             0
         })),
@@ -302,10 +321,11 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
 fn zle_dot_kill_buffer_clears_active_buffer() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     assert!(
-        state.widgets.get(b"kill-buffer").is_some(),
+        state.zle.widgets.get(b"kill-buffer").is_some(),
         "kill-buffer must be registered as a standard ZLE widget"
     );
     state
+        .zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "kill_once_fn");
 
@@ -318,7 +338,7 @@ fn zle_dot_kill_buffer_clears_active_buffer() {
                 let (buf, _) = state.resolve_zle_line();
                 if buf == "abc" {
                     killed_cb.set(true);
-                    let engine = state.zle_engine.clone().expect("zle engine lent");
+                    let engine = state.zle.engine.clone().expect("zle engine lent");
                     let st = engine.lock().unwrap().run_widget(b".kill-buffer", state);
                     assert_eq!(st, Some(osh_core::ExitStatus::SUCCESS));
                 }
@@ -395,7 +415,8 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let (fail_r, fail_w) = world.pipe_cloexec().expect("fail pipe");
     world.write_fd(fail_w, b"stuck_err").expect("write fail");
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(fail_r.as_raw(), SmallBytes::from("fail_fn"));
 
     let fail_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -420,7 +441,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res = editor.read_line(&mut state, &mut world, &mut host);
     assert_eq!(res, ReadLineResult::Line(SmallBytes::from("typed_ok")));
     assert_eq!(fail_calls.get(), cap);
-    assert!(!state.zle_fd_handlers.contains_key(&fail_r.as_raw()));
+    assert!(!state.zle.fd_handlers.contains_key(&fail_r.as_raw()));
 
     // 2. Healthy silent callback draining 12 consecutive lines without modifying UI
     //    must complete all 12 without being falsely unregistered.
@@ -431,7 +452,8 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
             .expect("write silent line");
     }
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(silent_r.as_raw(), SmallBytes::from("silent_fn"));
 
     let silent_lines = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -460,8 +482,8 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
         ReadLineResult::Line(SmallBytes::from("drained12"))
     );
     assert_eq!(silent_lines.get(), 12);
-    assert!(state.zle_fd_handlers.contains_key(&silent_r.as_raw()));
-    state.zle_fd_handlers.remove(&silent_r.as_raw());
+    assert!(state.zle.fd_handlers.contains_key(&silent_r.as_raw()));
+    state.zle_mut().fd_handlers.remove(&silent_r.as_raw());
 
     // 3. Noisy callback injecting `zle -U x` on a permanently readable fd CANNOT starve
     //    real `Fd::STDIN` (`\r` from stdin still accepts the line cleanly).
@@ -471,7 +493,8 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
         .expect("write noisy");
     world.write_fd(stdin_w, b"\r").expect("write stdin enter");
     state
-        .zle_fd_handlers
+        .zle_mut()
+        .fd_handlers
         .insert(noisy_r.as_raw(), SmallBytes::from("noisy_u_fn"));
     let noisy_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let noisy_cb = std::rc::Rc::clone(&noisy_calls);
@@ -480,7 +503,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
             let n = noisy_cb.get() + 1;
             assert!(n <= 4, "noisy zle -U fd handler starved STDIN ({n} calls)");
             noisy_cb.set(n);
-            state.zle_unread_keys.push_front(b'x');
+            state.zle_mut().unread_keys.push_front(b'x');
             ExitStatus::SUCCESS
         })),
         ..OpsHost::default()
@@ -488,10 +511,10 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res_noisy = editor.read_line(&mut state, &mut world, &mut host_noisy);
     assert_eq!(res_noisy, ReadLineResult::Line(SmallBytes::empty()));
     assert!(noisy_calls.get() >= 1);
-    assert!(state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
 
     // Also verify multi-char real stdin input completes without starvation behind `zle -U x`.
-    state.zle_unread_keys.clear();
+    state.zle_mut().unread_keys.clear();
     world
         .write_fd(stdin_w, b"fair\r")
         .expect("write stdin fair");
@@ -499,10 +522,10 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
     let res_fair = editor.read_line(&mut state, &mut world, &mut host_noisy);
     assert_eq!(res_fair, ReadLineResult::Line(SmallBytes::from("fair")));
     assert!(noisy_calls.get() >= 1);
-    assert!(state.zle_fd_handlers.contains_key(&noisy_r.as_raw()));
+    assert!(state.zle.fd_handlers.contains_key(&noisy_r.as_raw()));
 
     // Verify STDIN arriving mid-stream while `zle -U x` is injecting still accepts cleanly.
-    state.zle_unread_keys.clear();
+    state.zle_mut().unread_keys.clear();
     let mid_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let mid_cb = std::rc::Rc::clone(&mid_calls);
     let mut host_mid = OpsHost {
@@ -513,7 +536,7 @@ fn zle_f_auto_unregisters_failing_handler_and_preserves_healthy_silent_callbacks
                 "mid-stream zle -U handler starved STDIN ({n} calls)"
             );
             mid_cb.set(n);
-            state.zle_unread_keys.push_front(b'x');
+            state.zle_mut().unread_keys.push_front(b'x');
             if n == 3 {
                 let _ = world.write_fd(stdin_w, b"\r");
             }

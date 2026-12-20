@@ -284,6 +284,7 @@ fn ctrl_d_exits_on_empty_line_and_deletes_char_when_non_empty() {
     // ^D on empty line still returns Eof even when `delete-char-or-list` is wrapped by a user
     // or completion widget (e.g. `compinit`, `zsh-autosuggestions`, `zsh-syntax-highlighting`).
     state
+        .zle_mut()
         .widgets
         .define_user("delete-char-or-list", "_wrapped_delete_char_or_list");
     world.set_stdin(b"\x04");
@@ -313,17 +314,26 @@ fn user_widgets_sync_zle_vars_highlight_and_postdisplay_ansi() {
     set_scalar(&mut state, "PROMPT", "%{\x1b[32m%}osh%{\x1b[0m%}> ");
     set_scalar(&mut state, "RPROMPT", "\x1b[36m[main]\x1b[0m");
 
-    state.widgets.define_user("zle-line-init", "_on_line_init");
     state
+        .zle_mut()
+        .widgets
+        .define_user("zle-line-init", "_on_line_init");
+    state
+        .zle_mut()
         .widgets
         .define_user("zle-line-pre-redraw", "_on_pre_redraw");
     state
+        .zle_mut()
         .widgets
         .define_user("zle-line-finish", "_on_line_finish");
     state
+        .zle_mut()
         .widgets
         .define_user("my-accept-suggest", "_accept_suggest");
-    state.keymaps.bind(b"main", b"\x18", "my-accept-suggest");
+    state
+        .zle_mut()
+        .keymaps
+        .bind(b"main", b"\x18", "my-accept-suggest");
 
     let mut host = MockHost {
         on_widget: Some(Box::new(|st, _w, fn_name, _args| {
@@ -452,8 +462,9 @@ fn tab_completion_inserts_unique_match_and_common_prefix() {
 fn vi_mode_switches_keymaps_edits_and_fires_zle_keymap_select() {
     let mut state = ShellState::new(DialectId::Zsh, true);
     state.set_zsh_option("bang_hist", false).unwrap();
-    assert!(state.keymaps.select_main("viins"));
+    assert!(state.zle_mut().keymaps.select_main("viins"));
     state
+        .zle_mut()
         .widgets
         .define_user("zle-keymap-select", "_on_keymap_select");
 
@@ -540,8 +551,8 @@ fn widget_cursor_and_highlight_parsing_and_visible_width() {
 
     // Custom widget mutating BUFFER + CURSOR directly
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.widgets.define_user("jump-mid", "_jump_mid");
-    state.keymaps.bind(b"main", b"\x18", "jump-mid");
+    state.zle_mut().widgets.define_user("jump-mid", "_jump_mid");
+    state.zle_mut().keymaps.bind(b"main", b"\x18", "jump-mid");
     let mut host = MockHost {
         on_widget: Some(Box::new(|st, _w, fn_name, _args| {
             if fn_name == b"_jump_mid" {
@@ -561,7 +572,10 @@ fn widget_cursor_and_highlight_parsing_and_visible_width() {
 #[test]
 fn utf8_editing_clear_screen_quoted_insert_and_reset_prompt() {
     let mut state = ShellState::new(DialectId::Zsh, true);
-    state.keymaps.bind(b"main", b"\x18", "reset-prompt");
+    state
+        .zle_mut()
+        .keymaps
+        .bind(b"main", b"\x18", "reset-prompt");
     set_scalar(&mut state, "PROMPT", "v1> ");
 
     let mut host = MockHost {

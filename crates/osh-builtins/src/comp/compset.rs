@@ -19,7 +19,7 @@ pub(crate) fn builtin_compset<W: OsWorld>(
     _world: &mut W,
     _host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let active = state.comp.as_deref().is_some_and(|c| c.session.active);
+    let active = state.completion.session.active;
     if !active {
         return Ok(ExitStatus::FAILURE);
     }

@@ -1,10 +1,10 @@
 //! Runtime state for Zsh programmable completion (`zsh/complete`, `zsh/computil`, `zsh/complist`).
-//!
-//! Stored lazily behind `Option<Box<CompletionRuntime>>` on [`crate::ShellState`] so
-//! non-interactive shell startups pay zero allocation cost.
 
 use osh_core::SmallBytes;
 use rustc_hash::FxHashMap;
+
+use crate::bash_complete::BashCompletions;
+use crate::zsh_ext::CompDefTable;
 
 /// Sorting order applied to a completion match group (`compadd -J` / `-V` / `-o[spec]`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
@@ -298,9 +298,15 @@ impl CompletionSession {
     }
 }
 
-/// Top-level completion runtime state stored lazily on [`crate::ShellState`].
+/// Programmable completion of both dialects.
+///
+/// [`crate::ShellState`] shares it with logical subshells until one of them writes to it.
 #[derive(Clone, Debug, Default)]
-pub struct CompletionRuntime {
+pub struct CompletionState {
+    /// `compdef` assignments of commands to completion functions.
+    pub defs: CompDefTable,
+    /// Bash `complete` specifications.
+    pub bash: BashCompletions,
     pub session: CompletionSession,
     pub menu: CompMenuState,
     /// When set, `zle -R` or the completion driver flushes this formatted list once.
@@ -311,7 +317,7 @@ pub struct CompletionRuntime {
     pub auto_suffix_char: Option<u8>,
 }
 
-impl CompletionRuntime {
+impl CompletionState {
     /// Clears menu state on any non-completion editing command or new line.
     pub fn reset_menu(&mut self) {
         self.menu = CompMenuState::default();
