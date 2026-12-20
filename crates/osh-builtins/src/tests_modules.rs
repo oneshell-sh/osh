@@ -1,7 +1,7 @@
 //! Behavioral unit tests for `zstat`, `strftime`, `sysopen`/`sysread`/`syswrite`/`zsystem`,
 //! `fc`/`history`, `functions`, `disable`/`enable`, `getopts`, `vared`, `bg`, `disown`, `times`.
 
-use osh_core::{DialectId, ExitStatus, Pgid, Pid, ScopeLookupMode, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Pgid, Pid, Signal, SmallBytes};
 use osh_state::{JobState, ShellState, Value};
 use osh_sys::MockWorld;
 use osh_vm::{BuiltinDispatcher, NoopEvalHost};
@@ -26,11 +26,7 @@ fn run(
 
 fn get_var(state: &ShellState, name: &str) -> Option<Value> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    state
-        .scopes
-        .get(sym, ScopeLookupMode::Dynamic)?
-        .value
-        .clone()
+    state.scopes.get(sym)?.value.clone()
 }
 
 #[test]

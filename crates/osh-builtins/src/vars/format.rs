@@ -572,10 +572,7 @@ fn format_typeset_p_line(
         let (scalar_n, array_n, array_val) = if is_arr {
             (peer_name, name, slot.value.as_ref())
         } else {
-            let peer_val = state
-                .scopes
-                .get(peer_sym, state.policy.scope_mode)
-                .and_then(|s| s.value.as_ref());
+            let peer_val = state.scopes.get(peer_sym).and_then(|s| s.value.as_ref());
             (name, peer_name, peer_val)
         };
         out.extend_from_slice(scalar_n);

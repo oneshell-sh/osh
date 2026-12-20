@@ -1,7 +1,7 @@
 //! Bash/Zsh `${var:offset[:length]}` substring/subarray extraction and locale/IFS helpers.
 
 use osh_core::{ArrayBase, DialectId, SmallBytes, Symbol};
-use osh_hir::{FishIndex, HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
+use osh_hir::{HirUnit, ParamExpand, ParamOp, ParamTarget, SpecialParam, Subscript};
 use osh_state::{HotOptions, Value, VarFlags};
 
 use crate::expand::bash_params::resolve_bash_param;
@@ -33,7 +33,7 @@ pub(crate) fn first_ifs_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .interner
         .lookup(b"IFS")
-        .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+        .and_then(|sym| ctx.state.scopes.get(sym))
     else {
         return SmallBytes::from(" ");
     };
@@ -507,38 +507,6 @@ pub(super) fn apply_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
                 &active_str_indexing(ctx),
             ))
         }
-        Subscript::Fish(indices) => {
-            let elems = val.into_elements();
-            let mut out = Vec::new();
-            for item in indices {
-                match item {
-                    FishIndex::Single(a) => {
-                        let idx = eval_arith(ctx, unit, *a)?.to_int();
-                        if let Some(pos) = resolve_pos(idx, elems.len(), ArrayBase::OneBased) {
-                            out.push(elems[pos].clone());
-                        }
-                    }
-                    FishIndex::Range { start, end } => {
-                        let s = match start {
-                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
-                            None => 1,
-                        };
-                        let e = match end {
-                            Some(a) => eval_arith(ctx, unit, *a)?.to_int(),
-                            None => elems.len() as i64,
-                        };
-                        if let (Some(sp), Some(ep)) = (
-                            resolve_pos(s, elems.len(), ArrayBase::OneBased),
-                            resolve_pos(e, elems.len(), ArrayBase::OneBased),
-                        ) && sp <= ep
-                        {
-                            out.extend(elems[sp..=ep].iter().cloned());
-                        }
-                    }
-                }
-            }
-            Ok(ParamVal::Array(out))
-        }
     }
 }
 
@@ -572,7 +540,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         return Ok(None);
     };
     let is_bash = ctx.state.policy.dialect == DialectId::Bash;
-    let container = match ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)? {
+    let container = match ctx.state.scopes.try_get(sym)? {
         Some(slot) => match slot.value.as_ref() {
             Some(Value::AssocArray(_)) => {
                 if ctx.state.interner.try_resolve(sym) == Some(b"sysparams") {
@@ -609,10 +577,9 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
                 }
                 k
             }
-            Subscript::At
-            | Subscript::Star
-            | Subscript::Slice { raw_key: None, .. }
-            | Subscript::Fish(_) => return Ok(None),
+            Subscript::At | Subscript::Star | Subscript::Slice { raw_key: None, .. } => {
+                return Ok(None);
+            }
         };
         if is_bash && key.is_empty() && crate::expand::subscript::is_unquoted_subscript(unit, sub) {
             if matches!(param.op, ParamOp::Length) {
@@ -624,8 +591,7 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
             warn_bad_subscript(ctx.state, ctx.world, name.as_bytes());
             return Ok(Some(ParamVal::Unset));
         }
-        let mode = ctx.state.policy.scope_mode;
-        let found = match ctx.state.scopes.try_get(sym, mode)? {
+        let found = match ctx.state.scopes.try_get(sym)? {
             Some(slot) => match slot.value.as_ref() {
                 Some(Value::AssocArray(map)) => map.get(key.as_bytes()).cloned(),
                 None => None,
@@ -649,9 +615,8 @@ pub(crate) fn try_resolve_direct_scope_subscript<W: OsWorld, B: BuiltinDispatche
         }
         _ => return Ok(None),
     };
-    let mode = ctx.state.policy.scope_mode;
     let base = ctx.state.policy.array_base;
-    let value = ctx.state.scopes.try_get(sym, mode)?;
+    let value = ctx.state.scopes.try_get(sym)?;
     let (is_valid, found) = match value.and_then(|slot| slot.value.as_ref()) {
         Some(Value::DenseArray(elems)) => {
             let pos = resolve_pos(idx, elems.len(), base);

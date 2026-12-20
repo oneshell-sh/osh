@@ -560,7 +560,7 @@ pub(super) fn set_try_block_error(state: &mut ShellState, val: i64) -> Result<()
 
 pub(super) fn read_try_block_error(state: &ShellState) -> Option<i64> {
     let sym = state.interner.lookup(b"TRY_BLOCK_ERROR")?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     slot.value.as_ref().map(Value::to_int)
 }
 
@@ -586,11 +586,10 @@ pub(crate) fn save_zsh_getopts_for_call(
     if dialect != osh_core::DialectId::Zsh {
         return None;
     }
-    let mode = state.policy.scope_mode;
     let optind_sym = vm.lookup_optind_sym(&state.interner);
     let saved_cursor = optind_sym.and_then(|sym| state.scopes.getopts_cursor_for(sym));
     let saved_optind = optind_sym.and_then(|sym| {
-        let prev = state.scopes.get(sym, mode).and_then(|s| s.value.clone())?;
+        let prev = state.scopes.get(sym).and_then(|s| s.value.clone())?;
         let _ = state
             .scopes
             .set_var(sym, Value::Integer(1), AssignScope::Default, &state.policy);
@@ -606,13 +605,12 @@ fn restore_zsh_getopts(
     state: &mut ShellState,
     (prev_optind, prev_cursor): crate::vm::SavedZshGetopts,
 ) {
-    let mode = state.policy.scope_mode;
     if let Some(sym) = state.interner.lookup(b"OPTIND") {
         let _ = match prev_optind {
             Some(v) => state
                 .scopes
                 .set_var(sym, v, AssignScope::Default, &state.policy),
-            None => state.scopes.unset_var(sym, mode).map(|_| ()),
+            None => state.scopes.unset_var(sym).map(|_| ()),
         };
         state.scopes.set_getopts_cursor_for(sym, prev_cursor);
     }

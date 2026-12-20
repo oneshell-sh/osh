@@ -558,7 +558,7 @@ pub(crate) fn maybe_expand_bash_tilde_key<W: OsWorld, B: BuiltinDispatcher<W>>(
             .state
             .interner
             .lookup(b"HOME")
-            .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+            .and_then(|sym| ctx.state.scopes.get(sym))
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))
     {

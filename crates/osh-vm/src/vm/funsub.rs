@@ -89,7 +89,7 @@ pub(super) fn exec_funsub_reply<W: OsWorld, B: BuiltinDispatcher<W>>(
     let reply_val = ctx
         .state
         .scopes
-        .get(reply_sym, ctx.state.policy.scope_mode)
+        .get(reply_sym)
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '))
         .unwrap_or_default();

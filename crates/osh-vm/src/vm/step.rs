@@ -639,7 +639,7 @@ pub(super) fn current_function_depth(state: &ShellState) -> usize {
 pub(super) fn effective_funcnest(vm: &mut ShellVm, state: &ShellState) -> usize {
     let min_nest = i64::from(state.policy.dialect == osh_core::DialectId::Bash);
     vm.lookup_funcnest_sym(&state.interner)
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|s| state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .and_then(|v| {
             std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())

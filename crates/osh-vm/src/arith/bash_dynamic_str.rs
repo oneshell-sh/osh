@@ -196,7 +196,7 @@ fn expand_simple_dollar_vars<W: OsWorld, B: BuiltinDispatcher<W>>(
             };
             if is_valid_ident(name) {
                 if let Some(sym) = ctx.state.interner.lookup(name)
-                    && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                    && let Some(slot) = ctx.state.scopes.get(sym)
                     && let Some(val) = &slot.value
                 {
                     out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());

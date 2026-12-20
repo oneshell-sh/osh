@@ -72,9 +72,7 @@ fn sync_ignoreeof_var(state: &mut ShellState, on: bool) {
             &policy,
         );
     } else {
-        let _ = state
-            .scopes
-            .unset_var_bash(sym, state.policy.scope_mode, true);
+        let _ = state.scopes.unset_var_bash(sym, true);
     }
 }
 

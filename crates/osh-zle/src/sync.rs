@@ -108,7 +108,7 @@ pub(crate) fn pull_from_state(buf: &mut EditBuffer, snap: SyncSnapshot, state: &
 /// Reads a scalar shell variable as `SmallBytes`, returning `None` if unset.
 pub(crate) fn read_scalar_bytes(state: &ShellState, name: &str) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     Some(val.to_scalar_bytes(b' '))
 }
@@ -147,7 +147,7 @@ fn unset_var(state: &mut ShellState, name: &str) {
     let Some(sym) = state.interner.lookup(name.as_bytes()) else {
         return;
     };
-    let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+    let _ = state.scopes.unset_var(sym);
 }
 
 fn read_string(state: &ShellState, name: &str) -> Option<String> {
@@ -157,7 +157,7 @@ fn read_string(state: &ShellState, name: &str) -> Option<String> {
 
 fn read_int(state: &ShellState, name: &str) -> Option<i64> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     let val = slot.value.as_ref()?;
     Some(val.to_int())
 }
@@ -166,7 +166,7 @@ fn read_array(state: &ShellState, name: &str) -> Vec<SmallBytes> {
     let Some(sym) = state.interner.lookup(name.as_bytes()) else {
         return Vec::new();
     };
-    let Some(slot) = state.scopes.get(sym, state.policy.scope_mode) else {
+    let Some(slot) = state.scopes.get(sym) else {
         return Vec::new();
     };
     let Some(val) = slot.value.as_ref() else {

@@ -259,9 +259,7 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
     // consuming any stream bytes or mutating the destination array.
     let sym = state.intern(target_name);
     if let Ok((tsym, sub_opt, is_empty_nr, _)) =
-        state
-            .scopes
-            .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+        state.scopes.resolve_nameref_for_declare(sym, false, false)
     {
         if let Some(sub) = sub_opt {
             let base = state.interner.try_resolve(tsym).unwrap_or(target_name);
@@ -288,17 +286,13 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             );
         }
     }
-    let existing_slot =
-        match state
-            .scopes
-            .check_writable(sym, AssignScope::Array, state.policy.scope_mode)
-        {
-            Ok(slot) => slot,
-            Err(err) => {
-                write_builtin_stderr(state, world, "mapfile", &state.describe_error(&err));
-                return Ok(ExitStatus::FAILURE);
-            }
-        };
+    let existing_slot = match state.scopes.check_writable(sym, AssignScope::Array) {
+        Ok(slot) => slot,
+        Err(err) => {
+            write_builtin_stderr(state, world, "mapfile", &state.describe_error(&err));
+            return Ok(ExitStatus::FAILURE);
+        }
+    };
     if existing_slot.is_some_and(|slot| {
         slot.flags.contains(VarFlags::ASSOC) || matches!(slot.value, Some(Value::AssocArray(_)))
     }) {
@@ -497,7 +491,7 @@ fn store_mapfile_elem(
     if outcome == InPlaceOutcome::Fallback {
         let elems = state
             .scopes
-            .get(sym, policy.scope_mode)
+            .get(sym)
             .and_then(|s| s.value.as_ref())
             .map(Value::as_slice_elements)
             .unwrap_or_default();

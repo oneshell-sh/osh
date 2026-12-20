@@ -139,7 +139,7 @@ fn round_trip_bytecode_bundle_symbol_remap_and_direct_exec_chunk() {
     let x_sym2 = state.interner.lookup(b"x").unwrap();
     let val = state
         .scopes
-        .get(x_sym2, state.policy.scope_mode)
+        .get(x_sym2)
         .and_then(|s| s.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' ').as_bytes().to_vec());
     assert_eq!(val.as_deref(), Some(b"b".as_slice()));
@@ -551,7 +551,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     assert_eq!(
         state
             .scopes
-            .get(probe_sym, state.policy.scope_mode)
+            .get(probe_sym)
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' ')),
         Some(SmallBytes::from("1")),
@@ -576,7 +576,7 @@ fn pure_zstat_cmd_subst_runs_in_process_without_fork() {
     assert_eq!(
         state
             .scopes
-            .get(probe_sym, state.policy.scope_mode)
+            .get(probe_sym)
             .and_then(|s| s.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' ')),
         Some(SmallBytes::from("1")),
@@ -698,7 +698,7 @@ fn lazy_funcdef_bundle_defers_deserialization_until_called_and_executes_identica
     let out_sym = state.interner.lookup(b"lazy_out").unwrap();
     let out_val = state
         .scopes
-        .get(out_sym, state.policy.scope_mode)
+        .get(out_sym)
         .and_then(|s| s.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '));
     assert_eq!(out_val, Some(SmallBytes::from("ok")));

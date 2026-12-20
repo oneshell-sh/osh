@@ -336,10 +336,7 @@ pub(super) fn store_printf_scalar<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let is_bash = state.policy.dialect == DialectId::Bash;
     if is_bash
-        && let Ok((_, None, true, _)) =
-            state
-                .scopes
-                .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+        && let Ok((_, None, true, _)) = state.scopes.resolve_nameref_for_declare(sym, false, false)
     {
         let valid_nr_val = !combined.is_empty()
             && (is_valid_ident(&combined)

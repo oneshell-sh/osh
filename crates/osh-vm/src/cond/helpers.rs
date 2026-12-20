@@ -22,10 +22,7 @@ pub fn is_nameref(state: &ShellState, raw: &[u8]) -> bool {
     let Some(sym) = state.interner.lookup(raw) else {
         return false;
     };
-    state
-        .scopes
-        .lookup_nameref_direct(sym, state.policy.scope_mode)
-        .is_some()
+    state.scopes.lookup_nameref_direct(sym).is_some()
 }
 
 pub(super) fn pcre_cond_enabled<W: OsWorld, B: BuiltinDispatcher<W>>(
@@ -223,13 +220,9 @@ pub(super) fn eval_cond_v_with_bracket<W: OsWorld, B: BuiltinDispatcher<W>>(
         return crate::expand::var_ref::is_set_cond(ctx, raw);
     }
     let is_assoc = if let Some(sym) = ctx.state.interner.lookup(name) {
-        ctx.state
-            .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
-            .is_some_and(|slot| {
-                matches!(slot.value, Some(Value::AssocArray(_)))
-                    || slot.flags.contains(VarFlags::ASSOC)
-            })
+        ctx.state.scopes.try_get(sym)?.is_some_and(|slot| {
+            matches!(slot.value, Some(Value::AssocArray(_))) || slot.flags.contains(VarFlags::ASSOC)
+        })
     } else {
         false
     };

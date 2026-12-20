@@ -7,8 +7,8 @@ use crate::stmt::{
     LoopStmt, RedirKind, Stmt,
 };
 use crate::word::{
-    ArithExpr, BraceExpr, CondExpr, FishIndex, GlobPart, ParamExpand, ParamOp, ParamTarget,
-    Subscript, WordPart, ZshModifier,
+    ArithExpr, BraceExpr, CondExpr, GlobPart, ParamExpand, ParamOp, ParamTarget, Subscript,
+    WordPart, ZshModifier,
 };
 
 /// Structural invariant error detected by [`verify_hir`].
@@ -566,17 +566,6 @@ impl<'a> Verifier<'a> {
                     self.stack.push(Work::EnterArith(*start));
                 }
                 Subscript::Key(w) => self.stack.push(Work::EnterWord(*w)),
-                Subscript::Fish(indices) => {
-                    for item in indices.iter().rev() {
-                        match item {
-                            FishIndex::Single(id) => self.stack.push(Work::EnterArith(*id)),
-                            FishIndex::Range { start, end } => {
-                                self.push_opt_arith(*end);
-                                self.push_opt_arith(*start);
-                            }
-                        }
-                    }
-                }
             }
         }
         if let ParamTarget::Nested(inner) | ParamTarget::Indirect(inner) = &param.target {

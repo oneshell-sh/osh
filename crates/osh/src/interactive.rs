@@ -245,13 +245,13 @@ fn sync_terminal_size_impl<W: OsWorld>(state: &mut ShellState, world: &W, defaul
         return;
     }
     let col_sym = state.intern_str("COLUMNS");
-    if state.scopes.get(col_sym, policy.scope_mode).is_none() {
+    if state.scopes.get(col_sym).is_none() {
         let _ = state
             .scopes
             .set_var(col_sym, Value::Integer(80), AssignScope::Global, &policy);
     }
     let row_sym = state.intern_str("LINES");
-    if state.scopes.get(row_sym, policy.scope_mode).is_none() {
+    if state.scopes.get(row_sym).is_none() {
         let _ = state
             .scopes
             .set_var(row_sym, Value::Integer(24), AssignScope::Global, &policy);

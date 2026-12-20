@@ -625,7 +625,7 @@ impl ShellVm {
                     .is_some_and(|sym| {
                         state
                             .scopes
-                            .get(sym, state.policy.scope_mode)
+                            .get(sym)
                             .is_some_and(|slot| slot.value.is_some())
                     });
             let mut root_frame = CallFrame::new_root(root_chunk);

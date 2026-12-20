@@ -219,9 +219,8 @@ pub(crate) fn read_shebang<W: OsWorld>(
 fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
 ) -> Vec<SmallBytes> {
-    let mode = ctx.state.policy.scope_mode;
     if let Some(sym) = ctx.state.interner.lookup(b"fpath")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let elems = val.as_slice_elements();
@@ -230,7 +229,7 @@ fn resolve_fpath_dirs<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
     if let Some(sym) = ctx.state.interner.lookup(b"FPATH")
-        && let Some(slot) = ctx.state.scopes.get(sym, mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let raw = val.to_scalar_bytes(b':');

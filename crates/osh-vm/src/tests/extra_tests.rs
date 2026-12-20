@@ -1,7 +1,7 @@
 //! Additional tests for C-for/while/break/continue, pathname globbing, 126/127 exit codes,
 //! and in-place subscript/append assignment semantics.
 
-use osh_core::{DialectId, ExitStatus, NulFreeBytes, ScopeLookupMode, SmallBytes};
+use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{
     ArithAssignOp, ArithBinOp, ArithExpr, ArrayInitItem, AssignRhs, AssignScope, AssignTarget,
     Assignment, FlowControl, GlobPart, HirUnit, ListOp, LoopStmt, SimpleCmd, Stmt, WordExpr,
@@ -161,11 +161,7 @@ fn cfor_break_continue_pathname_glob_and_not_found_status() {
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &unit)
         .unwrap();
     assert_eq!(
-        state
-            .scopes
-            .get(sym_acc, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_acc).unwrap().value,
         Some(Value::Integer(12))
     );
 
@@ -329,7 +325,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     );
     let comps_val = state
         .scopes
-        .get(sym_comps, ScopeLookupMode::Dynamic)
+        .get(sym_comps)
         .and_then(|s| s.value.as_ref())
         .unwrap();
     assert_eq!(comps_val.len_elements(), 2);
@@ -404,10 +400,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        state.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "a".into(),
             "B!".into(),
@@ -492,7 +485,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     );
     let assoc_val = state
         .scopes
-        .get(sym_assoc, ScopeLookupMode::Dynamic)
+        .get(sym_assoc)
         .and_then(|s| s.value.as_ref())
         .unwrap();
     assert_eq!(assoc_val.len_elements(), 3);
@@ -527,7 +520,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     assert_eq!(
         state
             .scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
+            .get(sym_arr)
             .and_then(|s| s.value.as_ref())
             .map(Value::len_elements),
         Some(6)
@@ -535,7 +528,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     assert_eq!(
         state
             .scopes
-            .get(sym_assoc, ScopeLookupMode::Dynamic)
+            .get(sym_assoc)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"k_local")),
         Some(SmallBytes::from("v_local"))
@@ -544,7 +537,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     assert_eq!(
         state
             .scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
+            .get(sym_arr)
             .and_then(|s| s.value.as_ref())
             .map(Value::len_elements),
         Some(5)
@@ -552,7 +545,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     assert_eq!(
         state
             .scopes
-            .get(sym_assoc, ScopeLookupMode::Dynamic)
+            .get(sym_assoc)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"k_local")),
         None
@@ -620,10 +613,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
         .is_err()
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_arr, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        state.scopes.get(sym_arr).and_then(|s| s.value.as_ref()),
         Some(&Value::DenseArray(vec![
             "a".into(),
             "B!".into(),
@@ -635,7 +625,7 @@ fn in_place_subscript_append_readonly_and_local_shadowing() {
     assert_eq!(
         state
             .scopes
-            .get(sym_assoc, ScopeLookupMode::Dynamic)
+            .get(sym_assoc)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(b"k1")),
         Some(SmallBytes::from("v1x"))

@@ -89,7 +89,7 @@ fn expand_ps4<W: OsWorld>(state: &ShellState, world: &W) -> SmallBytes {
     let raw = state
         .interner
         .lookup(b"PS4")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|slot| slot.value.as_ref())
         .map(|val| val.to_scalar_bytes(b' '));
     let ps4 = raw.as_ref().map_or(DEFAULT_PS4, SmallBytes::as_bytes);
@@ -127,7 +127,7 @@ fn bash_xtrace_fd(state: &ShellState) -> Option<Fd> {
         return None;
     }
     let sym = state.interner.lookup(b"BASH_XTRACEFD")?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
     Fd::new(std::str::from_utf8(text.as_bytes()).ok()?.parse().ok()?).ok()
 }

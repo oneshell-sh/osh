@@ -231,10 +231,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     }
 
     let reply_sym = state.intern_str("reply");
-    let saved_reply = state
-        .scopes
-        .get(reply_sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone());
+    let saved_reply = state.scopes.get(reply_sym).and_then(|s| s.value.clone());
     let policy = state.policy.clone();
     let _ = state.scopes.set_var(
         reply_sym,
@@ -247,7 +244,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
     let status = host.eval_bytes(state, world, dialect, &code)?;
     let evaluated = state
         .scopes
-        .get(reply_sym, state.policy.scope_mode)
+        .get(reply_sym)
         .and_then(|s| s.value.as_ref())
         .map(Value::as_slice_elements)
         .unwrap_or_default();
@@ -260,7 +257,7 @@ fn lookup_zstyle_resolved<W: OsWorld>(
                 .set_var(reply_sym, prev, AssignScope::Default, &restore_policy);
         }
         None => {
-            let _ = state.scopes.unset_var(reply_sym, state.policy.scope_mode);
+            let _ = state.scopes.unset_var(reply_sym);
         }
     }
 

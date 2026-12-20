@@ -77,7 +77,7 @@ pub(crate) fn builtin_getopts<W: OsWorld>(
         {
             return Ok(st);
         }
-        let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+        let _ = state.scopes.unset_var(optarg_sym);
         return Ok(ExitStatus::FAILURE);
     };
 
@@ -241,10 +241,9 @@ fn store_getopts_var<W: OsWorld>(
     }
     let var_sym = state.intern(var_name);
     if state.policy.dialect == DialectId::Bash
-        && let Ok((_, None, true, _)) =
-            state
-                .scopes
-                .resolve_nameref_for_declare(var_sym, state.policy.scope_mode, false, false)
+        && let Ok((_, None, true, _)) = state
+            .scopes
+            .resolve_nameref_for_declare(var_sym, false, false)
         && !is_valid_ident(val.as_bytes())
     {
         write_builtin_stderr(
@@ -304,7 +303,7 @@ fn unset_getopts_optarg(state: &mut ShellState, optarg_sym: osh_core::Symbol) {
             }
         }
     }
-    let _ = state.scopes.unset_var(optarg_sym, state.policy.scope_mode);
+    let _ = state.scopes.unset_var(optarg_sym);
 }
 
 fn format_opt_token(prefix: u8, opt_char: u8) -> SmallBytes {

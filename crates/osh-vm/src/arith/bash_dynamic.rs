@@ -41,13 +41,10 @@ pub(super) fn is_assoc_var<W: OsWorld, B: BuiltinDispatcher<W>>(
     let Some(sym) = ctx.state.interner.lookup(name) else {
         return false;
     };
-    ctx.state
-        .scopes
-        .get(sym, ctx.state.policy.scope_mode)
-        .is_some_and(|s| {
-            matches!(s.value, Some(Value::AssocArray(_)))
-                || s.flags.contains(osh_state::VarFlags::ASSOC)
-        })
+    ctx.state.scopes.get(sym).is_some_and(|s| {
+        matches!(s.value, Some(Value::AssocArray(_)))
+            || s.flags.contains(osh_state::VarFlags::ASSOC)
+    })
 }
 
 /// Expands `word_id` in Bash arithmetic context and returns `(display_text, eval_result)` in a

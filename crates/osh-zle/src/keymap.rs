@@ -88,7 +88,7 @@ pub(crate) fn read_keytimeout_ms(state: &ShellState) -> i32 {
     let cs = state
         .interner
         .lookup(b"KEYTIMEOUT")
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|s| state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_int())
         .unwrap_or(40);

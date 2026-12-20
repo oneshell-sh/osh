@@ -154,7 +154,7 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let val = ctx
             .state
             .scopes
-            .get(sym, ctx.state.policy.scope_mode)
+            .get(sym)
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '));
         (val.is_none(), val)

@@ -320,7 +320,7 @@ pub(crate) fn handle_functions_math<W: OsWorld>(
 
 fn collect_fpath(state: &ShellState) -> Vec<SmallBytes> {
     if let Some(sym) = state.interner.lookup(b"fpath")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         let elems = val.as_slice_elements();

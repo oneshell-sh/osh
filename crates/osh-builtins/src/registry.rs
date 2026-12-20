@@ -38,7 +38,6 @@ impl DialectMask {
             DialectId::Zsh => 1 << 0,
             DialectId::Posix => 1 << 1,
             DialectId::Bash => 1 << 2,
-            DialectId::Fish => 1 << 3,
         };
         (self.0 & bit) != 0
     }

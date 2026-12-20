@@ -26,7 +26,7 @@ pub(crate) fn eval_lazy_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
     key: Option<&[u8]>,
 ) -> bool {
     if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         return match key {
@@ -136,7 +136,7 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
             let is_assoc = ctx
                 .state
                 .scopes
-                .get(*sym, ctx.state.policy.scope_mode)
+                .get(*sym)
                 .and_then(|s| s.value.as_ref())
                 .is_some_and(|v| matches!(v, Value::AssocArray(_)))
                 || is_lazy_assoc_table(&name_bytes);
@@ -147,7 +147,7 @@ pub(super) fn eval_target_exists<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(eval_lazy_exists(ctx, &name_bytes, None));
             }
             let key = match subscript {
-                None | Some(Subscript::At | Subscript::Star | Subscript::Fish(_)) => None,
+                None | Some(Subscript::At | Subscript::Star) => None,
                 Some(Subscript::Key(w)) => Some(if is_assoc {
                     expand_assoc_key_word(ctx, unit, *w)?
                 } else {
@@ -206,7 +206,7 @@ fn selects_from_set_param<W: OsWorld, B: BuiltinDispatcher<W>>(
         || matches!(
             ctx.state
                 .scopes
-                .get(sym, ctx.state.policy.scope_mode)
+                .get(sym)
                 .and_then(|slot| slot.value.as_ref()),
             Some(Value::Scalar(_) | Value::Integer(_) | Value::Float(_))
         ))

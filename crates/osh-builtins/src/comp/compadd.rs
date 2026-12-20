@@ -319,10 +319,7 @@ fn read_candidates_from_var<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Option<Vec<SmallBytes>> {
     if let Some(sym) = state.interner.lookup(name)
-        && let Some(val) = state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .and_then(|s| s.value.as_ref())
+        && let Some(val) = state.scopes.get(sym).and_then(|s| s.value.as_ref())
     {
         if assoc_keys {
             if let Value::AssocArray(map) = val {

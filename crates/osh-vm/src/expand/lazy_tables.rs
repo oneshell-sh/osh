@@ -473,7 +473,7 @@ pub(super) fn lookup_scope_scalar_sep<W: OsWorld, B: BuiltinDispatcher<W>>(
     sep: u8,
 ) -> Option<SmallBytes> {
     let sym = ctx.state.interner.lookup(name)?;
-    let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
+    let slot = ctx.state.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(sep))
 }
 
@@ -609,7 +609,7 @@ pub(super) fn resolve_single_parameter_type<W: OsWorld, B: BuiltinDispatcher<W>>
     name: &[u8],
 ) -> ParamVal {
     if let Some(sym) = ctx.state.interner.lookup(name)
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(ref val) = slot.value
     {
         return ParamVal::Scalar(describe_slot_param_type(

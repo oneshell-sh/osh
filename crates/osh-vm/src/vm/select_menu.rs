@@ -15,7 +15,7 @@ struct Screen {
 pub(super) fn format_select_menu(state: &ShellState, items: &[SmallBytes]) -> Vec<u8> {
     let dimension = |name: &[u8]| {
         let sym = state.interner.lookup(name)?;
-        let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+        let slot = state.scopes.get(sym)?;
         let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
         let number = std::str::from_utf8(text.as_bytes()).ok()?.trim();
         number.parse().ok().filter(|&n| n > 0)

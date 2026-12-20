@@ -113,7 +113,7 @@ pub(crate) fn run_printf<W: OsWorld>(
         let sym = state.intern(var_name);
         let existing_is_array = state
             .scopes
-            .get(sym, state.policy.scope_mode)
+            .get(sym)
             .and_then(|s| s.value.as_ref())
             .is_some_and(Value::is_array);
         if pass_outputs.len() <= 1 || !existing_is_array {

@@ -145,7 +145,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
                 return Ok(AssignOutcome::Ok);
             }
         }
-        let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+        let slot = ctx.state.scopes.try_get(sym)?;
         let mut map = slot
             .and_then(|s| s.value.as_ref())
             .map_or_else(FxHashMap::default, Value::to_assoc);
@@ -169,7 +169,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         || matches!(
             ctx.state
                 .scopes
-                .try_get(sym, ctx.state.policy.scope_mode)?
+                .try_get(sym)?
                 .and_then(|s| s.value.as_ref()),
             Some(Value::SparseArray(_))
         );
@@ -203,7 +203,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
             let existing = ctx
                 .state
                 .scopes
-                .try_get(sym, ctx.state.policy.scope_mode)?
+                .try_get(sym)?
                 .and_then(|s| s.value.as_ref());
             promote_existing_to_sparse(existing)
         };
@@ -247,7 +247,7 @@ pub(super) fn apply_array_append_assign<W: OsWorld, B: BuiltinDispatcher<W>>(
         let existing = ctx
             .state
             .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
+            .try_get(sym)?
             .and_then(|s| s.value.as_ref());
         promote_existing_to_dense(existing)
     };
@@ -284,7 +284,7 @@ pub(super) fn try_append_scalar_in_place<W: OsWorld, B: BuiltinDispatcher<W>>(
         let Some(existing) = ctx
             .state
             .scopes
-            .try_get(sym, ctx.state.policy.scope_mode)?
+            .try_get(sym)?
             .and_then(|s| s.value.as_ref())
         else {
             return Ok(false);
@@ -387,7 +387,7 @@ pub(super) fn append_value_fallback<W: OsWorld, B: BuiltinDispatcher<W>>(
     let existing = ctx
         .state
         .scopes
-        .try_get(sym, ctx.state.policy.scope_mode)?
+        .try_get(sym)?
         .and_then(|s| s.value.as_ref());
     let Some(old) = existing else {
         return Ok((rhs, false));

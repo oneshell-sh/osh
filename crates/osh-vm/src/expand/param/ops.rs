@@ -120,17 +120,13 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             };
             let is_assoc_wildcard = is_bash
                 && matches!(sub, Subscript::At | Subscript::Star)
-                && ctx
-                    .state
-                    .scopes
-                    .try_get(sym, ctx.state.policy.scope_mode)?
-                    .is_some_and(|s| {
-                        matches!(s.value, Some(Value::AssocArray(_)))
-                            || s.flags.contains(osh_state::VarFlags::ASSOC)
-                    });
+                && ctx.state.scopes.try_get(sym)?.is_some_and(|s| {
+                    matches!(s.value, Some(Value::AssocArray(_)))
+                        || s.flags.contains(osh_state::VarFlags::ASSOC)
+                });
             if is_assoc_wildcard {
                 let key = osh_core::SmallBytes::from("@");
-                let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+                let slot = ctx.state.scopes.try_get(sym)?;
                 let mut map = slot
                     .and_then(|s| s.value.as_ref())
                     .map_or_else(rustc_hash::FxHashMap::default, Value::to_assoc);
@@ -150,10 +146,8 @@ pub(super) fn apply_assign_default_op<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(resolve_named(ctx, sym)?.val);
         }
         if is_bash
-            && let Some((nr_fi, _, target, None, nr_flags)) = ctx
-                .state
-                .scopes
-                .lookup_nameref_cell(sym, ctx.state.policy.scope_mode)
+            && let Some((nr_fi, _, target, None, nr_flags)) =
+                ctx.state.scopes.lookup_nameref_cell(sym)
             && ctx.state.scopes.is_empty_nameref_target(target)
         {
             let vname = ctx
@@ -522,7 +516,7 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_at_nameref = matches!(param.target, osh_hir::ParamTarget::Named(named) if ctx
         .state
         .scopes
-        .resolve_nameref_subscript(named, ctx.state.policy.scope_mode)
+        .resolve_nameref_subscript(named)
         .ok()
         .flatten()
         .is_some_and(|(_, sub)| matches!(sub.as_bytes(), b"@" | b"*")));
@@ -535,7 +529,7 @@ pub(super) fn is_missing_under_nounset<W: OsWorld, B: BuiltinDispatcher<W>>(
     let (Some(sym), Some(_)) = (sym, &param.subscript) else {
         return Ok(is_unset);
     };
-    let slot = ctx.state.scopes.try_get(sym, ctx.state.policy.scope_mode)?;
+    let slot = ctx.state.scopes.try_get(sym)?;
     let value = slot.and_then(|slot| slot.value.as_ref());
     Ok(match value {
         Some(value) => !value.is_array(),

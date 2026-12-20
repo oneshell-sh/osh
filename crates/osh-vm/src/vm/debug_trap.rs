@@ -333,7 +333,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
     let debug_cmd_sym = state.intern_str("ZSH_DEBUG_CMD");
     let prev_debug_cmd = state
         .scopes
-        .get(debug_cmd_sym, state.policy.scope_mode)
+        .get(debug_cmd_sym)
         .and_then(|slot| slot.value.clone());
     let cmd_text = format_zsh_stmt(unit, stmt_id, &state.interner);
     let policy_snap = state.policy.clone();
@@ -402,9 +402,7 @@ fn run_zsh_debug_trap<W: OsWorld>(
                 .set_var(debug_cmd_sym, val, AssignScope::Default, &pol);
         }
         None => {
-            let _ = state
-                .scopes
-                .unset_var(debug_cmd_sym, state.policy.scope_mode);
+            let _ = state.scopes.unset_var(debug_cmd_sym);
         }
     }
     state.noerrexit = prev_noerr;

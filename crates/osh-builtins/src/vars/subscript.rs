@@ -166,7 +166,6 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let sym = state.intern(name_b);
-    let mode = state.policy.scope_mode;
     let is_global = opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
     let existing_readonly = if make_local {
         find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
@@ -184,7 +183,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     } else {
         state
             .scopes
-            .get(sym, mode)
+            .get(sym)
             .is_some_and(|s| s.flags.contains(VarFlags::READONLY))
     };
     if existing_readonly {
@@ -258,7 +257,7 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
             state.scopes.mark_export_change(GLOBAL_FRAME_IDX);
         }
     } else {
-        let exists = state.scopes.get(sym, mode).is_some();
+        let exists = state.scopes.get(sym).is_some();
         if !exists {
             let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
             state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
@@ -344,7 +343,7 @@ pub(super) fn apply_typeset_subscript<W: OsWorld>(
         } else {
             state
                 .scopes
-                .lookup_nameref_cell(base_sym, state.policy.scope_mode)
+                .lookup_nameref_cell(base_sym)
                 .map(|(fi, _, t, _, f)| (fi, t, f))
         };
         if let Some((nr_fi, nr_target, nr_flags)) = nr {

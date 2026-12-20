@@ -384,9 +384,7 @@ impl ShellState {
             }
             ZshOption::RcExpandParam => {
                 self.policy_mut().concat_mode = if eff {
-                    ConcatMode::Cartesian {
-                        empty_annihilates: false,
-                    }
+                    ConcatMode::Cartesian
                 } else {
                     ConcatMode::Splice
                 };
@@ -396,7 +394,6 @@ impl ShellState {
                     match self.syntax.dialect {
                         DialectId::Zsh => AliasMode::GlobalAndSuffix,
                         DialectId::Posix | DialectId::Bash => AliasMode::CommandPosition,
-                        DialectId::Fish => AliasMode::Disabled,
                     }
                 } else {
                     AliasMode::Disabled
@@ -441,7 +438,7 @@ impl ShellState {
             ZshOption::InteractiveComments => self.syntax.interactive_comments,
             ZshOption::KshArrays => self.policy.array_base == ArrayBase::ZeroBased,
             ZshOption::RcExpandParam => {
-                matches!(self.policy.concat_mode, ConcatMode::Cartesian { .. })
+                matches!(self.policy.concat_mode, ConcatMode::Cartesian)
             }
             ZshOption::Aliases => self.syntax.alias_mode != AliasMode::Disabled,
             ZshOption::Extended("interactive") => self.interactive,

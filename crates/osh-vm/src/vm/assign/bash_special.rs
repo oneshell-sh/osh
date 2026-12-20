@@ -67,7 +67,7 @@ fn resolve_path_for_bash_cmds<W: OsWorld>(
     let path_val = state
         .interner
         .lookup(b"PATH")
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|s| state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b':'))
         .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));

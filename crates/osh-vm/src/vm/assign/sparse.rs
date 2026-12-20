@@ -51,9 +51,7 @@ pub(super) fn try_assign_uninit_bash_nameref<W: OsWorld, B: BuiltinDispatcher<W>
     if ctx.state.policy.dialect != DialectId::Bash || scope == AssignScope::EnvPrefix {
         return Ok(None);
     }
-    let mode = ctx.state.policy.scope_mode;
-    let Some((nr_fi, _, target, None, nr_flags)) = ctx.state.scopes.lookup_nameref_cell(sym, mode)
-    else {
+    let Some((nr_fi, _, target, None, nr_flags)) = ctx.state.scopes.lookup_nameref_cell(sym) else {
         return Ok(None);
     };
     if !ctx.state.scopes.is_empty_nameref_target(target) {
@@ -206,10 +204,7 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
     }
     if ctx.state.policy.dialect == DialectId::Bash
         && lhs_sym == target
-        && let Some((_, _, nr_target, Some(_), _)) = ctx
-            .state
-            .scopes
-            .lookup_nameref_cell(lhs_sym, ctx.state.policy.scope_mode)
+        && let Some((_, _, nr_target, Some(_), _)) = ctx.state.scopes.lookup_nameref_cell(lhs_sym)
         && nr_target == lhs_sym
     {
         let tname = crate::vm::assign::resolve_var_name_lossy(ctx, target);
@@ -221,10 +216,8 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         return Ok(AssignOutcome::AbortCommand);
     }
     if ctx.state.policy.dialect == DialectId::Bash
-        && let Some((nr_fi, _, nr_target, _, nr_flags)) = ctx
-            .state
-            .scopes
-            .lookup_nameref_cell(target, ctx.state.policy.scope_mode)
+        && let Some((nr_fi, _, nr_target, _, nr_flags)) =
+            ctx.state.scopes.lookup_nameref_cell(target)
     {
         let tname = crate::vm::assign::resolve_var_name_lossy(ctx, target);
         if nr_flags.contains(VarFlags::READONLY)
@@ -261,19 +254,12 @@ pub(super) fn apply_nameref_subscript_write<W: OsWorld, B: BuiltinDispatcher<W>>
         }
     };
     let strip_nuls = ctx.state.policy.nul_in_scalar == NulPolicy::StripSilent;
-    let is_assoc = ctx
-        .state
-        .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?
-        .is_some_and(|s| {
-            matches!(s.value, Some(Value::AssocArray(_)))
-                || s.flags.contains(osh_state::VarFlags::ASSOC)
-        });
+    let is_assoc = ctx.state.scopes.try_get(target)?.is_some_and(|s| {
+        matches!(s.value, Some(Value::AssocArray(_)))
+            || s.flags.contains(osh_state::VarFlags::ASSOC)
+    });
     if is_assoc {
-        let slot = ctx
-            .state
-            .scopes
-            .try_get(target, ctx.state.policy.scope_mode)?;
+        let slot = ctx.state.scopes.try_get(target)?;
         let mut map = slot
             .and_then(|s| s.value.as_ref())
             .map_or_else(FxHashMap::default, Value::to_assoc);
@@ -360,7 +346,7 @@ pub(super) fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     let (mut val, attr) = convert_for(ctx, var, val)?;
     if idx < 0 || (append && attr.is_numeric()) {
-        let slot = ctx.state.scopes.try_get(var, ctx.state.policy.scope_mode)?;
+        let slot = ctx.state.scopes.try_get(var)?;
         let value = slot.and_then(|slot| slot.value.as_ref());
         if element_position(value, idx).is_none() {
             return Err(bad_subscript(ctx));
@@ -405,7 +391,7 @@ pub(super) fn apply_sparse_subscript_raw<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut map = match ctx
         .state
         .scopes
-        .try_get(var, ctx.state.policy.scope_mode)?
+        .try_get(var)?
         .and_then(|s| s.value.as_ref())
     {
         Some(Value::SparseArray(old)) => (**old).clone(),

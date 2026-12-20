@@ -424,7 +424,6 @@ pub const fn pack_syntax_options(opts: SyntaxOptions) -> [u8; 4] {
         DialectId::Zsh => 0u8,
         DialectId::Posix => 1u8,
         DialectId::Bash => 2u8,
-        DialectId::Fish => 3u8,
     };
     let alias_byte = match alias_mode {
         AliasMode::Disabled => 0u8,
@@ -461,7 +460,6 @@ pub const fn unpack_syntax_options(raw: [u8; 4]) -> Result<SyntaxOptions, CodecE
         0 => DialectId::Zsh,
         1 => DialectId::Posix,
         2 => DialectId::Bash,
-        3 => DialectId::Fish,
         _ => return Err(CodecError::InvalidTag),
     };
     if (raw[1] & !0x07) != 0 {

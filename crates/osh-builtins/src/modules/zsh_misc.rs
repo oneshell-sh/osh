@@ -551,7 +551,7 @@ pub(crate) fn builtin_vared<W: OsWorld>(
     let exists = state
         .interner
         .lookup(var.as_bytes())
-        .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+        .and_then(|s| state.scopes.get(s))
         .is_some();
     if !exists && !create {
         write_builtin_stderr(

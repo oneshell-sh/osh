@@ -579,11 +579,7 @@ impl HistFileTracker {
 
     fn resolve_path(&mut self, state: &ShellState) -> Option<NulFreeBytes> {
         let sym = state.interner.lookup(b"HISTFILE")?;
-        let val = state
-            .scopes
-            .get(sym, state.policy.scope_mode)?
-            .value
-            .as_ref()?;
+        let val = state.scopes.get(sym)?.value.as_ref()?;
         let sb = val.to_scalar_bytes(b' ');
         let nfb = (!sb.is_empty()).then(|| NulFreeBytes::new(sb.as_bytes()).ok())??;
         if self.tracked_path.as_ref() != Some(&sb) {
@@ -622,12 +618,7 @@ fn opt(state: &ShellState, name: &str) -> bool {
 
 fn lookup_usize(state: &ShellState, name: &[u8]) -> Option<usize> {
     let sym = state.interner.lookup(name)?;
-    match state
-        .scopes
-        .get(sym, state.policy.scope_mode)?
-        .value
-        .as_ref()?
-    {
+    match state.scopes.get(sym)?.value.as_ref()? {
         Value::Integer(n) => usize::try_from(*n).ok(),
         v => std::str::from_utf8(v.to_scalar_bytes(b' ').as_bytes())
             .ok()?

@@ -92,7 +92,7 @@ pub(crate) fn subscript_source(
         | Subscript::Slice {
             raw_key: Some(key), ..
         } => SmallBytes::from_slice(unit.written_text(*key)),
-        Subscript::Slice { raw_key: None, .. } | Subscript::Fish(_) => SmallBytes::empty(),
+        Subscript::Slice { raw_key: None, .. } => SmallBytes::empty(),
     }
 }
 

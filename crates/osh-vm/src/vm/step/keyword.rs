@@ -53,7 +53,7 @@ pub(crate) fn apply_keyword_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     let existing_readonly = ctx
         .state
         .scopes
-        .try_get(sym, ctx.state.policy.scope_mode)
+        .try_get(sym)
         .ok()
         .flatten()
         .is_some_and(|s| s.flags.contains(VarFlags::READONLY));

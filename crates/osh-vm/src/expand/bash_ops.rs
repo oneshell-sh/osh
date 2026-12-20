@@ -28,8 +28,7 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
     if ctx.state.policy.dialect != DialectId::Bash {
         return None;
     }
-    let mode = ctx.state.policy.scope_mode;
-    let (mut target, mut sub, _) = ctx.state.scopes.lookup_nameref_direct(sym, mode)?;
+    let (mut target, mut sub, _) = ctx.state.scopes.lookup_nameref_direct(sym)?;
     if ctx.state.scopes.is_empty_nameref_target(target) {
         return None;
     }
@@ -37,7 +36,7 @@ pub(crate) fn try_eval_bash_nameref_name<W: OsWorld, B: BuiltinDispatcher<W>>(
         if sub.is_some() {
             break;
         }
-        let Some((next_target, next_sub, _)) = ctx.state.scopes.lookup_nameref_direct(target, mode)
+        let Some((next_target, next_sub, _)) = ctx.state.scopes.lookup_nameref_direct(target)
         else {
             break;
         };
@@ -69,7 +68,7 @@ pub(crate) fn eval_param_keys<W: OsWorld, B: BuiltinDispatcher<W>>(
     target_sym: Option<Symbol>,
 ) -> ParamVal {
     if let Some(sym) = target_sym
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
     {
         return ParamVal::Array(
@@ -107,7 +106,7 @@ pub(crate) fn decay_bare_zero_based_array<W: OsWorld, B: BuiltinDispatcher<W>>(
         other => return other,
     };
     if let Some(sym) = target_sym
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref()
     {
         return map
@@ -128,13 +127,12 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
     target_sym: Symbol,
     sub_raw: &[u8],
 ) -> Result<ParamVal, VmError> {
-    let mode = ctx.state.policy.scope_mode;
     let base = ctx.state.policy.array_base;
     if matches!(sub_raw, b"@" | b"*") {
         let val = ctx
             .state
             .scopes
-            .try_get(target_sym, mode)?
+            .try_get(target_sym)?
             .and_then(|s| s.value.clone());
         return Ok(match val {
             Some(osh_state::Value::AssocArray(map)) => {
@@ -154,7 +152,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
     let kind = ctx
         .state
         .scopes
-        .try_get(target_sym, mode)?
+        .try_get(target_sym)?
         .and_then(|s| s.value.as_ref())
         .map(|v| match v {
             osh_state::Value::AssocArray(_) => 0u8,
@@ -186,7 +184,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
         Some(0) => Ok(ctx
             .state
             .scopes
-            .try_get(target_sym, mode)?
+            .try_get(target_sym)?
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(sub_raw))
             .map_or(ParamVal::Unset, ParamVal::Scalar)),
@@ -215,7 +213,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             Ok(ctx
                 .state
                 .scopes
-                .try_get(target_sym, mode)?
+                .try_get(target_sym)?
                 .and_then(|s| s.value.as_ref())
                 .map(|v| v.to_scalar_bytes(b' '))
                 .map_or(ParamVal::Unset, ParamVal::Scalar))
@@ -242,7 +240,7 @@ pub(crate) fn resolve_nameref_subscript_val<W: OsWorld, B: BuiltinDispatcher<W>>
             Ok(ctx
                 .state
                 .scopes
-                .try_get(target_sym, mode)?
+                .try_get(target_sym)?
                 .and_then(|s| s.value.as_ref())
                 .and_then(|v| v.get_indexed(idx, base))
                 .map_or(ParamVal::Unset, ParamVal::Scalar))
@@ -264,7 +262,7 @@ pub(crate) fn sparse_array_slice_target_sym<W: OsWorld, B: BuiltinDispatcher<W>>
     let osh_hir::ParamTarget::Named(sym) = param.target else {
         return None;
     };
-    let slot = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)?;
+    let slot = ctx.state.scopes.get(sym)?;
     matches!(slot.value, Some(osh_state::Value::SparseArray(_))).then_some(sym)
 }
 
@@ -275,7 +273,7 @@ pub(crate) fn slice_sparse_offset_len<W: OsWorld, B: BuiltinDispatcher<W>>(
     offset: i64,
     length: Option<i64>,
 ) -> Result<ParamVal, VmError> {
-    let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode) else {
+    let Some(slot) = ctx.state.scopes.get(sym) else {
         return Ok(ParamVal::Array(Vec::new()));
     };
     let Some(osh_state::Value::SparseArray(map)) = slot.value.as_ref() else {

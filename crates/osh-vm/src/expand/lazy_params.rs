@@ -134,7 +134,6 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     sym: Symbol,
     need_meta: bool,
 ) -> Result<ResolvedTarget, VmError> {
-    let mode = ctx.state.policy.scope_mode;
     if ctx.state.policy.dialect != DialectId::Zsh && !need_meta {
         let bash_opt_name: Option<&[u8]> = match ctx.state.interner.try_resolve(sym) {
             Some(b"BASHOPTS") => Some(b"BASHOPTS"),
@@ -146,7 +145,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             return Ok(ResolvedTarget::plain(val, Some(sym)));
         }
     }
-    if let Some((target_sym, sub)) = ctx.state.scopes.resolve_nameref_subscript(sym, mode)? {
+    if let Some((target_sym, sub)) = ctx.state.scopes.resolve_nameref_subscript(sym)? {
         let val = crate::expand::bash_ops::resolve_nameref_subscript_val(
             ctx,
             target_sym,
@@ -158,7 +157,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
             sym: Some(target_sym),
         });
     }
-    if let Some(slot) = ctx.state.scopes.try_get(sym, mode)? {
+    if let Some(slot) = ctx.state.scopes.try_get(sym)? {
         let Some(ref val) = slot.value else {
             let type_meta = need_meta.then(|| {
                 (
@@ -244,7 +243,7 @@ pub(super) fn resolve_named_with_meta<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     match try_autoload_module_feature(ctx, ModuleFeatureKind::Param, name_bytes)? {
         ModAutoloadOutcome::Failed => return Err(VmError::Exit(ExitStatus::FAILURE)),
-        ModAutoloadOutcome::Loaded if ctx.state.scopes.try_get(sym, mode)?.is_some() => {
+        ModAutoloadOutcome::Loaded if ctx.state.scopes.try_get(sym)?.is_some() => {
             return resolve_named_with_meta(ctx, sym, need_meta);
         }
         ModAutoloadOutcome::Loaded | ModAutoloadOutcome::NotRegistered => {}
@@ -441,13 +440,7 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
         }
     }
-    if ctx
-        .state
-        .scopes
-        .try_get(sym, ctx.state.policy.scope_mode)?
-        .is_some()
-        || !is_lazy_assoc_table(&name)
-    {
+    if ctx.state.scopes.try_get(sym)?.is_some() || !is_lazy_assoc_table(&name) {
         return Ok(None);
     }
     if try_autoload_module_feature(ctx, ModuleFeatureKind::Param, &name)?
@@ -474,10 +467,9 @@ pub(super) fn try_resolve_lazy_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             k
         }
-        Subscript::At
-        | Subscript::Star
-        | Subscript::Slice { raw_key: None, .. }
-        | Subscript::Fish(_) => return Ok(None),
+        Subscript::At | Subscript::Star | Subscript::Slice { raw_key: None, .. } => {
+            return Ok(None);
+        }
     };
     lookup_lazy_assoc_entry(ctx, &name, key.as_bytes())
 }
@@ -599,7 +591,7 @@ fn lookup_commands_entry<W: OsWorld, B: BuiltinDispatcher<W>>(
         .state
         .interner
         .lookup(b"PATH")
-        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+        .and_then(|s| ctx.state.scopes.get(s))
         .and_then(|slot| slot.value.as_ref())
         .map(|v| v.to_scalar_bytes(b':'))
         .unwrap_or_else(|| SmallBytes::from("/usr/local/bin:/usr/bin:/bin"));

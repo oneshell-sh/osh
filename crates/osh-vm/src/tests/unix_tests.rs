@@ -248,16 +248,12 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
 
     assert_eq!(final_st, ExitStatus(9));
     assert_eq!(
-        state
-            .scopes
-            .get(sym_res, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_res).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("HELLO-PIPE")))
     );
     assert_eq!(std::fs::read(&f1).unwrap(), b"fanout\n");
     assert_eq!(std::fs::read(&f2).unwrap(), b"fanout\n");
-    assert!(state.scopes.get(sym_sub, state.policy.scope_mode).is_none());
+    assert!(state.scopes.get(sym_sub).is_none());
 
     // 4. Real Unix heredoc into external `/bin/cat` captured via `read_into`.
     let mut hd_unit = HirUnit::new(DialectId::Zsh);
@@ -299,11 +295,7 @@ fn unix_pipeline_cmd_subst_subshell_and_multios() {
     );
     let sym_hd = state.intern_str("hd_out");
     assert_eq!(
-        state
-            .scopes
-            .get(sym_hd, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_hd).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("unix-heredoc-ok")))
     );
     let _ = world.getcwd().unwrap();
@@ -366,7 +358,7 @@ fn run_cmd_subst_pipeline(
         .unwrap();
     let val = match state
         .scopes
-        .get(sym_out, state.policy.scope_mode)
+        .get(sym_out)
         .and_then(|slot| slot.value.as_ref())
     {
         Some(Value::Scalar(sb)) => sb.clone(),

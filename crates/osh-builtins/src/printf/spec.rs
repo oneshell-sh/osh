@@ -456,10 +456,7 @@ fn lookup_var_numeric(name: &[u8], state: &ShellState) -> Option<Value> {
         return None;
     }
     let sym = state.interner.lookup(name)?;
-    state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
+    state.scopes.get(sym).and_then(|s| s.value.clone())
 }
 
 /// Zsh `printf %q` quoting (only escapes `=` at byte 0; leaves `!` unescaped; formats

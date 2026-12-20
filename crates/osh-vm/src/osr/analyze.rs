@@ -335,7 +335,7 @@ impl<'a> Analyzer<'a> {
     pub(super) fn runtime_value_kind(&self, sym: Symbol) -> Option<&Value> {
         self.state
             .scopes
-            .try_get(sym, self.state.policy.scope_mode)
+            .try_get(sym)
             .ok()
             .flatten()
             .and_then(|slot| slot.value.as_ref())

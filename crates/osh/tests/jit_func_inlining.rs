@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, SourceId};
-use osh_frontend::SyntaxView;
 use osh_hir::HirUnit;
-use osh_parse_zsh::{RUNTIME_PARSER, parse_zsh_all};
+use osh_parse::SyntaxView;
+use osh_parse::zsh::{RUNTIME_PARSER, parse_zsh_all};
 use osh_state::ShellState;
 use osh_sys::{MockWorld, OsWorld};
 use osh_vm::{ControlFlow, EvalHost, ShellVm, VmError};

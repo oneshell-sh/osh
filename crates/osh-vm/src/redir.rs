@@ -508,7 +508,7 @@ fn fd_param_value(
         };
         return (false, value);
     }
-    match state.scopes.get(sym, state.policy.scope_mode) {
+    match state.scopes.get(sym) {
         Some(slot) => (
             slot.flags.contains(VarFlags::READONLY),
             slot.value.as_ref().map(|v| v.to_scalar_bytes(b' ')),

@@ -1,6 +1,6 @@
 //! Zsh `typeset -T` tied scalar/array declarations and special tied parameter rules.
 
-use osh_core::{DialectId, ExitStatus, ScopeLookupMode, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ScopeCell, ShellState, Value, VarFlags};
 use osh_sys::OsWorld;
@@ -46,7 +46,7 @@ pub(super) fn is_hidden_special(state: &ShellState, name: &[u8]) -> bool {
     };
     state
         .scopes
-        .get(sym, state.policy.scope_mode)
+        .get(sym)
         .is_some_and(|slot| slot.flags.contains(VarFlags::HIDE_SPECIAL))
 }
 
@@ -284,12 +284,7 @@ pub(super) fn handle_tied_typeset<W: OsWorld>(
                 ScopeCell::Slot(s) => s.value.clone(),
                 _ => None,
             })
-            .or_else(|| {
-                state
-                    .scopes
-                    .get(scalar_sym, ScopeLookupMode::Dynamic)
-                    .and_then(|s| s.value.clone())
-            });
+            .or_else(|| state.scopes.get(scalar_sym).and_then(|s| s.value.clone()));
         if let Some(existing) = existing {
             let scope = if local {
                 AssignScope::Local
@@ -371,13 +366,10 @@ pub(super) fn check_local_special_decl<W: OsWorld>(
     }
     if !opts.add_flags.contains(VarFlags::HIDE_SPECIAL)
         && val_present
-        && state
-            .scopes
-            .get(sym, state.policy.scope_mode)
-            .is_some_and(|slot| {
-                slot.flags.contains(VarFlags::SPECIAL | VarFlags::READONLY)
-                    && !slot.flags.contains(VarFlags::HIDE_SPECIAL)
-            })
+        && state.scopes.get(sym).is_some_and(|slot| {
+            slot.flags.contains(VarFlags::SPECIAL | VarFlags::READONLY)
+                && !slot.flags.contains(VarFlags::HIDE_SPECIAL)
+        })
     {
         return Err(VmError::State(osh_state::StateError::ReadonlyVariable {
             name: sym,

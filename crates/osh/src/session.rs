@@ -279,12 +279,12 @@ impl<W: OsWorld> ShellSession<W> {
         src.push(b' ');
         src.extend_from_slice(trimmed);
         let source_id = self.host.alloc_source_id();
-        let mut cursor = osh_frontend::SourceCursor::new(source_id, &src);
-        let view = osh_frontend::SyntaxView::with_options(&self.state.syntax);
+        let mut cursor = osh_parse::SourceCursor::new(source_id, &src);
+        let view = osh_parse::SyntaxView::with_options(&self.state.syntax);
         let frontend = AnyFrontend::for_dialect(DialectId::Bash);
         let parsed = {
             let interner = std::sync::Arc::make_mut(&mut self.state.interner);
-            <AnyFrontend as osh_frontend::DialectFrontend>::parse_next_unit(
+            <AnyFrontend as osh_parse::DialectFrontend>::parse_next_unit(
                 &frontend,
                 &mut cursor,
                 &view,
@@ -324,15 +324,15 @@ impl<W: OsWorld> ShellSession<W> {
             return ExitStatus::NOT_FOUND;
         };
         let source_id = self.host.alloc_source_id();
-        let mut cursor = osh_frontend::SourceCursor::new(source_id, &bytes);
+        let mut cursor = osh_parse::SourceCursor::new(source_id, &bytes);
         let mut out = Vec::new();
         let mut first = true;
         let frontend = AnyFrontend::for_dialect(DialectId::Bash);
         loop {
-            let view = osh_frontend::SyntaxView::with_options(&self.state.syntax);
+            let view = osh_parse::SyntaxView::with_options(&self.state.syntax);
             let parsed = {
                 let interner = std::sync::Arc::make_mut(&mut self.state.interner);
-                <AnyFrontend as osh_frontend::DialectFrontend>::parse_next_unit(
+                <AnyFrontend as osh_parse::DialectFrontend>::parse_next_unit(
                     &frontend,
                     &mut cursor,
                     &view,
@@ -444,7 +444,7 @@ impl<W: OsWorld> ShellSession<W> {
             .state
             .interner
             .lookup(b"PATH")
-            .and_then(|sym| self.state.scopes.get(sym, self.state.policy.scope_mode))
+            .and_then(|sym| self.state.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b':'))?;
         for dir in path_val.as_bytes().split(|&b| b == b':') {
@@ -544,7 +544,7 @@ impl<W: OsWorld> ShellSession<W> {
         }
         let mut hooks = self.state.hooks.zshexit.clone();
         if let Some(arr_sym) = self.state.interner.lookup(b"zshexit_functions")
-            && let Some(slot) = self.state.scopes.get(arr_sym, self.state.policy.scope_mode)
+            && let Some(slot) = self.state.scopes.get(arr_sym)
             && let Some(val) = slot.value.as_ref()
         {
             for elem in val.as_slice_elements() {

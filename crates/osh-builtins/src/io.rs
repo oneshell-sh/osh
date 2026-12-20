@@ -201,7 +201,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
                 state
                     .interner
                     .lookup(k)
-                    .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+                    .and_then(|s| state.scopes.get(s))
                     .and_then(|slot| slot.value.as_ref())
                     .map(|v| v.to_scalar_bytes(b' '))
                     .filter(|b| !b.is_empty())
@@ -227,7 +227,7 @@ pub(crate) fn builtin_print<W: OsWorld>(
         let home = state
             .interner
             .lookup(b"HOME")
-            .and_then(|s| state.scopes.get(s, state.policy.scope_mode))
+            .and_then(|s| state.scopes.get(s))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '));
         for item in &mut items {

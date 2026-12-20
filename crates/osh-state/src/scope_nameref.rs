@@ -1,6 +1,6 @@
 //! Nameref inspection, subscripted nameref chain resolution, and Bash dynamic-scope `unset`.
 
-use osh_core::{Interner, NulFreeBytes, ScopeLookupMode, SmallBytes, Symbol};
+use osh_core::{Interner, NulFreeBytes, SmallBytes, Symbol};
 use rustc_hash::FxHashMap;
 
 use crate::number_format::format_exported_slot;
@@ -72,9 +72,8 @@ impl ScopeStack {
     pub fn lookup_nameref_cell(
         &self,
         name: Symbol,
-        mode: ScopeLookupMode,
     ) -> Option<(usize, usize, Symbol, Option<&SmallBytes>, VarFlags)> {
-        let (frame, slot) = self.find_cell_in_visible_frames(name, mode)?;
+        let (frame, slot) = self.find_cell_in_visible_frames(name)?;
         match &self.frames[frame].slots[slot] {
             ScopeCell::Nameref {
                 target,
@@ -171,7 +170,6 @@ impl ScopeStack {
     pub fn resolve_nameref_for_declare(
         &self,
         name: Symbol,
-        mode: ScopeLookupMode,
         local_only: bool,
         mkglobal: bool,
     ) -> Result<(Symbol, Option<SmallBytes>, bool, Option<usize>), StateError> {
@@ -186,7 +184,7 @@ impl ScopeStack {
                 let lf = self.local_target_frame_idx();
                 self.frames[lf].find_slot(current).map(|si| (lf, si))
             } else {
-                self.find_cell_in_visible_frames(current, mode)
+                self.find_cell_in_visible_frames(current)
             };
             let Some((frame, slot)) = cell else {
                 return Ok((current, None, false, last_frame));
@@ -225,9 +223,8 @@ impl ScopeStack {
     pub fn lookup_nameref_direct(
         &self,
         name: Symbol,
-        mode: ScopeLookupMode,
     ) -> Option<(Symbol, Option<&SmallBytes>, VarFlags)> {
-        let (frame, slot) = self.find_cell_in_visible_frames(name, mode)?;
+        let (frame, slot) = self.find_cell_in_visible_frames(name)?;
         match &self.frames[frame].slots[slot] {
             ScopeCell::Nameref {
                 target,
@@ -243,14 +240,13 @@ impl ScopeStack {
     pub fn resolve_nameref_subscript(
         &self,
         name: Symbol,
-        mode: ScopeLookupMode,
     ) -> Result<Option<(Symbol, SmallBytes)>, StateError> {
         if !self.has_sub_namerefs {
             return Ok(None);
         }
         let mut current = name;
         for hops in 0..=MAX_NAMEREF_HOPS {
-            let Some((frame, slot)) = self.find_cell_in_visible_frames(current, mode) else {
+            let Some((frame, slot)) = self.find_cell_in_visible_frames(current) else {
                 return Ok(None);
             };
             match &self.frames[frame].slots[slot] {
@@ -285,12 +281,8 @@ impl ScopeStack {
     ///
     /// Returns `Ok(true)` if a binding existed and was removed, or `Err(ReadonlyVariable)` if
     /// the nameref (or plain variable) is marked `readonly`.
-    pub fn unset_nameref_self(
-        &mut self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Result<bool, StateError> {
-        let Some((frame, slot)) = self.find_cell_in_visible_frames(name, mode) else {
+    pub fn unset_nameref_self(&mut self, name: Symbol) -> Result<bool, StateError> {
+        let Some((frame, slot)) = self.find_cell_in_visible_frames(name) else {
             return Ok(false);
         };
         let is_readonly = match &self.frames[frame].slots[slot] {
@@ -320,13 +312,8 @@ impl ScopeStack {
     /// Bash behavior with `localvar_unset` off) and the resolved binding lives in an enclosing
     /// function frame (`GLOBAL_FRAME_IDX < frame < active_local`), the slot is removed from
     /// that frame so any outer/global binding becomes visible again.
-    pub fn unset_var_bash(
-        &mut self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-        reveal_outer: bool,
-    ) -> Result<bool, StateError> {
-        let (resolved, hit) = self.resolve_symbol(name, mode)?;
+    pub fn unset_var_bash(&mut self, name: Symbol, reveal_outer: bool) -> Result<bool, StateError> {
+        let (resolved, hit) = self.resolve_symbol(name)?;
         let LookupHit::Slot { frame, slot } = hit else {
             return Ok(false);
         };
@@ -341,7 +328,7 @@ impl ScopeStack {
             return Err(StateError::ReadonlyVariable { name: resolved });
         }
         if let Some((peer_sym, _)) = tied_peer
-            && self.is_readonly_in_scope(peer_sym, frame, mode)
+            && self.is_readonly_in_scope(peer_sym, frame)
         {
             return Err(StateError::ReadonlyVariable { name: peer_sym });
         }
@@ -399,14 +386,10 @@ impl ScopeStack {
     }
 
     /// Follows plain namerefs for `AssignScope::EnvPrefix` (`ref=val cmd`).
-    pub(crate) fn resolve_nameref_for_tempenv(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> Symbol {
+    pub(crate) fn resolve_nameref_for_tempenv(&self, name: Symbol) -> Symbol {
         let mut current = name;
         for _ in 0..=MAX_NAMEREF_HOPS {
-            let Some((frame, slot)) = self.find_cell_in_visible_frames(current, mode) else {
+            let Some((frame, slot)) = self.find_cell_in_visible_frames(current) else {
                 return current;
             };
             match &self.frames[frame].slots[slot] {
@@ -426,11 +409,10 @@ impl ScopeStack {
     pub(crate) fn resolve_symbol_slow(
         &self,
         name: Symbol,
-        mode: ScopeLookupMode,
     ) -> Result<(Symbol, LookupHit), StateError> {
         let mut current = name;
         for hops in 0..=MAX_NAMEREF_HOPS {
-            match self.find_cell_in_visible_frames(current, mode) {
+            match self.find_cell_in_visible_frames(current) {
                 Some((frame, slot)) => match &self.frames[frame].slots[slot] {
                     ScopeCell::Slot(_) => {
                         return Ok((current, LookupHit::Slot { frame, slot }));
@@ -464,17 +446,13 @@ impl ScopeStack {
 
     /// Classifies a nameref cycle in Bash mode: returns `(is_circular, fallback_global_slot)`.
     #[must_use]
-    pub fn resolve_bash_nameref_cycle_fallback(
-        &self,
-        name: Symbol,
-        mode: ScopeLookupMode,
-    ) -> (bool, Option<&VarSlot>) {
+    pub fn resolve_bash_nameref_cycle_fallback(&self, name: Symbol) -> (bool, Option<&VarSlot>) {
         let mut current = name;
         let mut prev = name;
         let mut orig_frame = None;
         let mut circular = false;
         for hops in 0..=MAX_NAMEREF_HOPS {
-            let Some((frame, slot)) = self.find_cell_in_visible_frames(current, mode) else {
+            let Some((frame, slot)) = self.find_cell_in_visible_frames(current) else {
                 break;
             };
             if hops == 0 {

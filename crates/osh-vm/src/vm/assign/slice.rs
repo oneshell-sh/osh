@@ -443,7 +443,7 @@ fn resolve_array_sub_idx<W: OsWorld, B: BuiltinDispatcher<W>>(
                 match ctx
                     .state
                     .scopes
-                    .try_get(sym, ctx.state.policy.scope_mode)?
+                    .try_get(sym)?
                     .and_then(|s| s.value.as_ref())
                 {
                     Some(Value::DenseArray(v)) => v.as_slice(),

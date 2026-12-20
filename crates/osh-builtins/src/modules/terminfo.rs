@@ -119,7 +119,7 @@ fn current_term_name(state: &ShellState) -> SmallBytes {
     state
         .interner
         .lookup(b"TERM")
-        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+        .and_then(|sym| state.scopes.get(sym))
         .and_then(|s| s.value.as_ref())
         .map(|v| v.to_scalar_bytes(b' '))
         .filter(|b| !b.is_empty())
@@ -161,7 +161,7 @@ fn read_terminfo_from_world<W: OsWorld>(
     let term_s = std::str::from_utf8(term).ok()?;
     let mut roots: Vec<String> = Vec::with_capacity(4);
     if let Some(sym) = state.interner.lookup(b"TERMINFO")
-        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+        && let Some(slot) = state.scopes.get(sym)
         && let Some(val) = slot.value.as_ref()
     {
         let p = String::from_utf8_lossy(val.to_scalar_bytes(b' ').as_bytes()).into_owned();

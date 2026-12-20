@@ -34,7 +34,7 @@ pub(super) fn expand_bash_dirstack_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.state
             .interner
             .lookup(b"PWD")
-            .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+            .and_then(|sym| ctx.state.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .map(|v| v.to_scalar_bytes(b' '))
             .unwrap_or_else(|| {
@@ -88,7 +88,7 @@ pub(super) fn finish_nomatch(
 
 pub(super) fn parse_bash_globsort(state: &ShellState) -> Option<(u8, bool)> {
     let sym = state.interner.lookup(b"GLOBSORT")?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     let val = slot.value.as_ref()?.to_scalar_bytes(b' ');
     let bytes = val.as_bytes();
     if bytes.is_empty() {

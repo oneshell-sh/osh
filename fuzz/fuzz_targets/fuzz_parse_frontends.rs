@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use osh_core::{DialectId, Interner, SourceId, SyntaxOptions};
-use osh_frontend::SyntaxView;
+use osh_parse::SyntaxView;
 use osh_hir::verify_hir;
-use osh_parse_bash::parse_bash_all;
-use osh_parse_zsh::parse_zsh_all;
+use osh_parse::bash::parse_bash_all;
+use osh_parse::zsh::parse_zsh_all;
 use osh_vm::compile_hir;
 
 fuzz_target!(|data: &[u8]| {

@@ -84,11 +84,7 @@ pub(super) fn on_fd_closed(state: &mut ShellState, fd: Fd) {
     let Some((sym, idx)) = state.jobs.mark_bash_coproc_fd_closed(fd) else {
         return;
     };
-    let Some(mut val) = state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
-    else {
+    let Some(mut val) = state.scopes.get(sym).and_then(|s| s.value.clone()) else {
         return;
     };
     if val
@@ -199,17 +195,13 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         .map(|(b, s)| (b.to_vec(), s.to_vec()));
     let (base_sym, sub_owned) = match resolved {
         Some((base, sub)) => (ctx.state.intern(&base), sub),
-        None => match ctx
-            .state
-            .scopes
-            .resolve_nameref_subscript(sym, ctx.state.policy.scope_mode)
-        {
+        None => match ctx.state.scopes.resolve_nameref_subscript(sym) {
             Ok(Some((base, sub))) => (base, sub.as_bytes().to_vec()),
             Ok(None) => return Ok(None),
             Err(err) => return Err(VmError::State(err)),
         },
     };
-    let (readonly, is_assoc) = match ctx.state.scopes.get(base_sym, ctx.state.policy.scope_mode) {
+    let (readonly, is_assoc) = match ctx.state.scopes.get(base_sym) {
         Some(slot) => (
             slot.flags.contains(VarFlags::READONLY),
             matches!(slot.value.as_ref(), Some(Value::AssocArray(_))),
@@ -220,14 +212,14 @@ pub(super) fn read_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
         let key = strip_subscript_quotes(&sub_owned);
         ctx.state
             .scopes
-            .get(base_sym, ctx.state.policy.scope_mode)
+            .get(base_sym)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_assoc(key))
     } else {
         let idx = coerce_scalar_to_arith(ctx, &sub_owned, 0)?.to_int();
         ctx.state
             .scopes
-            .get(base_sym, ctx.state.policy.scope_mode)
+            .get(base_sym)
             .and_then(|s| s.value.as_ref())
             .and_then(|v| v.get_indexed(idx, ArrayBase::ZeroBased))
     };
@@ -242,11 +234,7 @@ fn write_var_alloc_subscript_parts<W: OsWorld, B: BuiltinDispatcher<W>>(
     var_name: &str,
 ) -> Result<(), VmError> {
     let fd_text = SmallBytes::from(hi_fd.as_raw().to_string());
-    let existing = ctx
-        .state
-        .scopes
-        .get(base_sym, ctx.state.policy.scope_mode)
-        .and_then(|s| s.value.clone());
+    let existing = ctx.state.scopes.get(base_sym).and_then(|s| s.value.clone());
     let mut val = existing.unwrap_or_else(|| Value::SparseArray(Box::default()));
     if let Value::AssocArray(map) = &mut val {
         let key = SmallBytes::from_slice(strip_subscript_quotes(sub_owned));
@@ -309,12 +297,11 @@ pub(super) fn assign_bash_var_alloc_fd<W: OsWorld, B: BuiltinDispatcher<W>>(
             ctx, base_sym, &sub_owned, hi_fd, var_name,
         ));
     }
-    let Ok((target_sym, sub_opt, is_empty, _)) = ctx.state.scopes.resolve_nameref_for_declare(
-        sym,
-        ctx.state.policy.scope_mode,
-        false,
-        false,
-    ) else {
+    let Ok((target_sym, sub_opt, is_empty, _)) = ctx
+        .state
+        .scopes
+        .resolve_nameref_for_declare(sym, false, false)
+    else {
         return None;
     };
     if let Some(sub) = sub_opt {

@@ -109,7 +109,7 @@ impl HotOptions {
             | Self::PROMPT_PERCENT.bits()
             | Self::GLOBAL_EXPORT.bits()
             | Self::CASE_MATCH.bits();
-        if matches!(dialect, DialectId::Zsh | DialectId::Fish) {
+        if matches!(dialect, DialectId::Zsh) {
             bits |= Self::NO_MATCH.bits();
         }
         if matches!(dialect, DialectId::Posix) {

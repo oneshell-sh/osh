@@ -351,7 +351,7 @@ pub(crate) fn quote_zsh_minimal(bytes: &[u8]) -> Vec<u8> {
 #[must_use]
 pub(crate) fn get_var_scalar(state: &ShellState, name: &[u8]) -> Option<SmallBytes> {
     let sym = state.interner.lookup(name)?;
-    let slot = state.scopes.get(sym, state.policy.scope_mode)?;
+    let slot = state.scopes.get(sym)?;
     slot.value.as_ref().map(|v| v.to_scalar_bytes(b':'))
 }
 

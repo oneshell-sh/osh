@@ -38,7 +38,7 @@ pub(super) fn eval_subscript_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let is_assoc = ctx
         .state
         .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?
+        .try_get(target)?
         .is_some_and(|s| match &s.value {
             Some(v) => matches!(v, Value::AssocArray(_)),
             None => s.flags.contains(VarFlags::ASSOC),
@@ -62,7 +62,7 @@ pub(super) fn read_subscript_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     loc: &SubscriptLoc,
 ) -> Result<ArithVal, VmError> {
     let policy = &ctx.state.policy;
-    let Some(slot) = ctx.state.scopes.try_get(var, policy.scope_mode)? else {
+    let Some(slot) = ctx.state.scopes.try_get(var)? else {
         check_nounset(ctx.state, var, Some(loc))?;
         return Ok(ArithVal::Int(0));
     };
@@ -144,10 +144,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     mut loc: SubscriptLoc,
     val: ArithVal,
 ) -> Result<ArithVal, VmError> {
-    let existing = ctx
-        .state
-        .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?;
+    let existing = ctx.state.scopes.try_get(target)?;
     let coerced = if existing.is_some_and(|s| s.flags.contains(VarFlags::FLOAT)) {
         ArithVal::Float(val.to_float())
     } else {
@@ -228,7 +225,7 @@ pub(super) fn write_arith_target_at_loc<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut container = ctx
         .state
         .scopes
-        .try_get(target, ctx.state.policy.scope_mode)?
+        .try_get(target)?
         .and_then(|s| s.value.clone())
         .unwrap_or_else(|| {
             if ctx.state.policy.dialect == DialectId::Bash {

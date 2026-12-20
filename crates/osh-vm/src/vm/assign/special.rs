@@ -354,10 +354,9 @@ pub(crate) fn ensure_special_tied_on_assign(state: &mut ShellState, name: &[u8])
         b"MODULE_PATH" | b"module_path" => (b"MODULE_PATH", b"module_path"),
         _ => return,
     };
-    let mode = state.policy.scope_mode;
     for side in [pair.0, pair.1] {
         if let Some(sym) = state.interner.lookup(side)
-            && let Some(slot) = state.scopes.get(sym, mode)
+            && let Some(slot) = state.scopes.get(sym)
             && slot.flags.contains(VarFlags::HIDE_SPECIAL)
         {
             return;

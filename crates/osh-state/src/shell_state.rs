@@ -3,8 +3,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use osh_core::{
-    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, ScopeLookupMode,
-    SemanticsPolicy, SmallBytes, Symbol, SyntaxOptions,
+    DialectId, ExitStatus, Interner, NulFreeBytes, NulPolicy, Pid, SemanticsPolicy, SmallBytes,
+    Symbol, SyntaxOptions,
 };
 use osh_hir::AssignScope;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -388,8 +388,6 @@ impl ShellState {
         dialect: DialectId,
         positional: Vec<SmallBytes>,
     ) {
-        let lexical_barrier =
-            dialect == DialectId::Fish || self.policy.scope_mode == ScopeLookupMode::Lexical;
         let saved_disabled_patterns = (!self.disabled_patterns.is_empty())
             .then(|| Box::new(self.disabled_patterns.clone_inner()));
         let fn_name = ((name.0 as usize) < self.interner.len())
@@ -428,7 +426,6 @@ impl ShellState {
             saved_disabled_patterns,
             saved_arg0,
             saved_script_name,
-            lexical_barrier,
         });
         self.scopes.push_frame(frame);
         if dialect != self.policy.dialect {
@@ -479,7 +476,7 @@ impl ShellState {
                     && self.extra_option("ignoreeof", false)
                 {
                     let sym = self.intern_str("IGNOREEOF");
-                    if self.scopes.get(sym, self.policy.scope_mode).is_none() {
+                    if self.scopes.get(sym).is_none() {
                         let policy = Arc::clone(&self.policy);
                         let _ = self.scopes.set_var(
                             sym,
@@ -620,10 +617,7 @@ impl ShellState {
     /// Unbinds a Bash coproc's `<name>_PID` variable directly without following namerefs or
     /// checking readonly status (matching GNU Bash `coproc_unsetvars` `makunbound`).
     pub fn unset_bash_coproc_pid_var(&mut self, pid_sym: Symbol) {
-        let Some((frame, slot)) = self
-            .scopes
-            .find_cell_in_visible_frames(pid_sym, self.policy.scope_mode)
-        else {
+        let Some((frame, slot)) = self.scopes.find_cell_in_visible_frames(pid_sym) else {
             return;
         };
         if matches!(
@@ -658,11 +652,7 @@ impl ShellState {
             .tie_vars(sym_path_upper, sym_path_lower, b':', false);
         let sym_fpath_upper = self.intern_str("FPATH");
         let sym_fpath_lower = self.intern_str("fpath");
-        let get_val = |sym| {
-            self.scopes
-                .get(sym, ScopeLookupMode::Dynamic)
-                .and_then(|s| s.value.as_ref())
-        };
+        let get_val = |sym| self.scopes.get(sym).and_then(|s| s.value.as_ref());
         let existing = get_val(sym_fpath_lower)
             .map(Value::as_slice_elements)
             .filter(|v| !v.is_empty())
@@ -701,14 +691,13 @@ impl ShellState {
         let shlvl_sym = self.intern_str("SHLVL");
         let cur_shlvl = self
             .scopes
-            .get(shlvl_sym, self.policy.scope_mode)
+            .get(shlvl_sym)
             .and_then(|s| s.value.as_ref())
             .map_or(0, |v| {
                 crate::special_vars::parse_shlvl_strtol(v.to_scalar_bytes(b' ').as_bytes())
             });
         let shlvl = i64::from(cur_shlvl.saturating_add(1));
         let policy = Arc::clone(&self.policy);
-        let mode = policy.scope_mode;
         let is_zsh = policy.dialect == DialectId::Zsh;
         if is_zsh {
             self.scopes.seed_global_special_int(shlvl_sym, shlvl);
@@ -723,7 +712,7 @@ impl ShellState {
         };
         for &(name, val) in params {
             let sym = self.intern_str(name);
-            if self.scopes.get(sym, mode).is_none() {
+            if self.scopes.get(sym).is_none() {
                 let _ = self.scopes.set_var(
                     sym,
                     Value::Scalar(SmallBytes::from(val)),

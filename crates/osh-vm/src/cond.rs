@@ -517,7 +517,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state
                         .interner
                         .lookup(b"IFS")
-                        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                        .and_then(|s| ctx.state.scopes.get(s))
                         .and_then(|slot| slot.value.as_ref())
                         .map(|v| v.to_scalar_bytes(b' '))
                 })
@@ -527,7 +527,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     ctx.state
                         .interner
                         .lookup(b"WORDCHARS")
-                        .and_then(|s| ctx.state.scopes.get(s, ctx.state.policy.scope_mode))
+                        .and_then(|s| ctx.state.scopes.get(s))
                         .and_then(|slot| slot.value.as_ref())
                         .map(|v| v.to_scalar_bytes(b' '))
                 })

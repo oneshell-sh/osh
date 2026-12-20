@@ -154,19 +154,11 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_x, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_x).unwrap().value,
         Some(Value::Integer(57))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_f, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_f).unwrap().value,
         Some(Value::Float(3.5))
     );
 
@@ -205,11 +197,7 @@ fn arith_int_float_pow_div_zero_arrays_and_dollar_plus() {
     vm.exec_hir(&mut state, &mut world, &mut builtins, &mut host, &plus_unit)
         .unwrap();
     assert_eq!(
-        state
-            .scopes
-            .get(sym_total, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_total).unwrap().value,
         Some(Value::Integer(4))
     );
 
@@ -299,30 +287,18 @@ fn cond_regex_glob_file_var_and_option_tests() {
     let sym_match_l = state.intern_str("match");
     let sym_rematch = state.intern_str("BASH_REMATCH");
     assert_eq!(
-        state
-            .scopes
-            .get(sym_match_u, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_match_u).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("ver-42-beta")))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_match_l, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_match_l).unwrap().value,
         Some(Value::DenseArray(vec![
             SmallBytes::from("42"),
             SmallBytes::from("beta")
         ]))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_rematch, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_rematch).unwrap().value,
         Some(Value::DenseArray(vec![
             SmallBytes::from("ver-42-beta"),
             SmallBytes::from("42"),

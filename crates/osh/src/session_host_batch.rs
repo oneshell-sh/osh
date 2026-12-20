@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use osh_builtins::BuiltinRegistry;
 use osh_core::{DialectId, ExitStatus, SourceId, SyntaxOptions};
-use osh_frontend::{DialectFrontend, SourceCursor, SyntaxView};
+use osh_parse::{DialectFrontend, SourceCursor, SyntaxView};
 use osh_state::ShellState;
 use osh_sys::{FileMeta, OsWorld};
 use osh_vm::bytecode::codec::{CachedEntry, exec_cached_entry};
@@ -17,8 +17,9 @@ use crate::bc_cache::{
 use crate::eval_cache::{
     SmallEvalCache, cached_entry_start_line, chunk_is_noop, exec_batch_items, exec_cached_chunks,
 };
-use crate::parse_diag::format_parse_diag;
+use crate::session_host::diag_context;
 use crate::session_host::{ParseOrigin, SessionHost};
+use osh_parse::diag::format_parse_diag;
 
 impl SessionHost {
     pub(crate) fn exec_chunks<W: OsWorld>(
@@ -147,7 +148,7 @@ impl SessionHost {
             let Some(u) = parsed.map_err(|d| {
                 let msg = match file_diag {
                     Some((p, wrapped)) => format_file_syntax_error(p, source, &d, wrapped),
-                    None => format_parse_diag(state, source, &d, origin),
+                    None => format_parse_diag(diag_context(state), source, &d, origin),
                 };
                 VmError::SyntaxError(msg)
             })?

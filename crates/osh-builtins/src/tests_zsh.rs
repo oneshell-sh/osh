@@ -1,7 +1,7 @@
 //! Behavioral unit tests for `emulate`, `setopt`/`unsetopt`, `autoload`, `print -P`,
 //! `zstyle`, `zparseopts`, `zformat`, `zle`, `bindkey`, and `compdef`/`compinit`.
 
-use osh_core::{DialectId, ExitStatus, NulFreeBytes, ScopeLookupMode, SmallBytes};
+use osh_core::{DialectId, ExitStatus, NulFreeBytes, SmallBytes};
 use osh_hir::{AssignScope, HirUnit};
 use osh_state::{ShellState, Value, WidgetKind};
 use osh_sys::{MockWorld, OsWorld};
@@ -27,11 +27,7 @@ fn run<H: EvalHost<MockWorld>>(
 
 fn get_var(state: &ShellState, name: &str) -> Option<Value> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    state
-        .scopes
-        .get(sym, ScopeLookupMode::Dynamic)?
-        .value
-        .clone()
+    state.scopes.get(sym)?.value.clone()
 }
 
 struct EvalRecorder {

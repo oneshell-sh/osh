@@ -177,11 +177,7 @@ fn loops_case_fallthrough_heredoc_and_fd_restoration() {
         .unwrap();
 
     assert_eq!(
-        state
-            .scopes
-            .get(sym_cnt, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_cnt).unwrap().value,
         Some(Value::Integer(3))
     );
     assert_eq!(
@@ -312,22 +308,13 @@ fn try_always_unwind_and_local_options_and_subshell_isolation() {
 
     assert_eq!(world.stdout_bytes(), b"cleanup\n");
     assert_eq!(
-        state
-            .scopes
-            .get(sym_rc, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_rc).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("7")))
     );
     // LOCAL_OPTIONS restored SH_WORD_SPLIT back to false on function exit.
     assert!(!state.policy.word_split_default);
     // Subshell variable did not leak to parent.
-    assert!(
-        state
-            .scopes
-            .get(sym_secret, state.policy.scope_mode)
-            .is_none()
-    );
+    assert!(state.scopes.get(sym_secret).is_none());
 }
 
 #[test]
@@ -359,11 +346,7 @@ fn mock_pipeline_lastpipe_and_signal_traps_and_jit_hook() {
         .unwrap();
     let sym_cap = state.intern_str("captured");
     assert_eq!(
-        state
-            .scopes
-            .get(sym_cap, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_cap).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("piped-ok")))
     );
     assert_eq!(
@@ -575,19 +558,11 @@ fn recursive_shell_function_2000_deep_on_default_stack() {
         ExitStatus::SUCCESS
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_n, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_n).unwrap().value,
         Some(Value::Integer(0))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(sym_sum, state.policy.scope_mode)
-            .unwrap()
-            .value,
+        state.scopes.get(sym_sum).unwrap().value,
         Some(Value::Integer(2000))
     );
 }

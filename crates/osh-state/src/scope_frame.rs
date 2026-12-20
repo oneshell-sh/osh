@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use osh_core::{
-    Interner, NulFreeBytes, NulPolicy, ScopeLookupMode, SemanticsPolicy, SmallBytes, Symbol,
-};
+use osh_core::{Interner, NulFreeBytes, NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
 use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
@@ -183,7 +181,7 @@ impl ScopeStack {
             };
             (name, GLOBAL_FRAME_IDX, idx)
         } else {
-            match self.resolve_symbol(name, policy.scope_mode)? {
+            match self.resolve_symbol(name)? {
                 (t, LookupHit::Slot { frame, slot }) => (t, frame, slot),
                 _ => return Ok(Some(val)),
             }
@@ -210,11 +208,11 @@ impl ScopeStack {
 
     /// Returns `true` when `name` resolves directly to a writable plain scalar slot.
     #[must_use]
-    pub fn is_plain_scalar_slot(&self, name: Symbol, mode: ScopeLookupMode) -> bool {
+    pub fn is_plain_scalar_slot(&self, name: Symbol) -> bool {
         if self.allexport || self.has_sub_namerefs || self.has_private_vars {
             return false;
         }
-        let Ok((target, LookupHit::Slot { frame, slot })) = self.resolve_symbol(name, mode) else {
+        let Ok((target, LookupHit::Slot { frame, slot })) = self.resolve_symbol(name) else {
             return false;
         };
         if frame > GLOBAL_FRAME_IDX && self.has_exported_ancestor(frame, target) {
@@ -244,7 +242,7 @@ impl ScopeStack {
         {
             return false;
         }
-        match self.resolve_symbol(name, policy.scope_mode) {
+        match self.resolve_symbol(name) {
             Ok((resolved, _)) if resolved != name => return false,
             Ok((_, LookupHit::Slot { frame, slot })) => {
                 if let ScopeCell::Slot(existing) = &self.frames[frame].slots[slot] {

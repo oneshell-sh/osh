@@ -52,7 +52,7 @@ impl NumberStore {
         val: ArithVal,
         format: Option<&ArithNumberFormat>,
     ) -> Result<Self, VmError> {
-        let slot = state.scopes.try_get(sym, state.policy.scope_mode)?;
+        let slot = state.scopes.try_get(sym)?;
         let literal_base = format.and_then(|f| f.literal_base);
         let output = format.and_then(|f| f.output);
         if creates_number(state, slot) {

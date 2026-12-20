@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use osh_core::{DialectId, ScopeLookupMode, SmallBytes, SourceId, Span};
+use osh_core::{DialectId, SmallBytes, SourceId, Span};
 use osh_hir::{AssignScope, HirUnit};
 
 use crate::option_table::OPTION_SPECS;
@@ -436,7 +436,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
 
     let path_arr = sh
         .scopes
-        .get(sym_path_lower, ScopeLookupMode::Dynamic)
+        .get(sym_path_lower)
         .and_then(|s| s.value.as_ref())
         .unwrap()
         .as_slice_elements();
@@ -467,9 +467,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes
-            .get(sym_path_upper, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(sym_path_upper).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/opt/bin:/bin".into()))
     );
 
@@ -483,7 +481,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
         .unwrap();
     assert_eq!(
         sh.scopes
-            .get(sym_fpath_upper, ScopeLookupMode::Dynamic)
+            .get(sym_fpath_upper)
             .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/a:/b".into()))
     );
@@ -492,7 +490,7 @@ fn init_default_fpath_ties_path_and_fpath_idempotently() {
     sh.init_default_fpath();
     assert_eq!(
         sh.scopes
-            .get(sym_fpath_upper, ScopeLookupMode::Dynamic)
+            .get(sym_fpath_upper)
             .and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("/a:/b".into()))
     );
@@ -578,22 +576,18 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
         )
         .unwrap();
     assert_eq!(
-        sh.scopes
-            .get(x, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("in_outer".into()))
     );
 
     sh.push_function_frame(inner_fn, DialectId::Zsh, Vec::new());
     // Inner function cannot see outer's private `x`; it sees global `x`.
     assert_eq!(
-        sh.scopes
-            .get(x, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("global".into()))
     );
     // Inner function cannot see outer's private `exp_priv`, but child envp still exports it.
-    assert!(sh.scopes.get(exp, ScopeLookupMode::Dynamic).is_none());
+    assert!(sh.scopes.get(exp).is_none());
     let envp = sh.scopes.export_env_pairs(&sh.interner);
     assert!(envp.iter().any(|e| e.as_bytes() == b"exp_priv=exported"));
 
@@ -609,16 +603,12 @@ fn private_var_visibility_hides_from_nested_functions_and_preserves_exports() {
     sh.pop_function_frame();
 
     assert_eq!(
-        sh.scopes
-            .get(x, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("in_outer".into()))
     );
     sh.pop_function_frame();
     assert_eq!(
-        sh.scopes
-            .get(x, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(x).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("mutated".into()))
     );
 }
@@ -649,15 +639,11 @@ fn module_registry_feature_gating_and_zsh_defaults() {
     let readnullcmd = sh.interner.lookup(b"READNULLCMD").unwrap();
     let run_help = sh.interner.lookup(b"run-help").unwrap();
     assert_eq!(
-        sh.scopes
-            .get(nullcmd, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(nullcmd).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("cat".into()))
     );
     assert_eq!(
-        sh.scopes
-            .get(readnullcmd, ScopeLookupMode::Dynamic)
-            .and_then(|s| s.value.as_ref()),
+        sh.scopes.get(readnullcmd).and_then(|s| s.value.as_ref()),
         Some(&Value::Scalar("more".into()))
     );
     assert_eq!(
@@ -672,18 +658,14 @@ fn shlvl_strtol_parsing_unset_preserves_export_and_arrays_do_not_export() {
         ShellState::from_env_pairs(&[(SmallBytes::from("SHLVL"), SmallBytes::from("1+RANDOM"))]);
     sh.init_defaults();
     let sym_shlvl = sh.interner.lookup(b"SHLVL").unwrap();
-    let slot = sh.scopes.get(sym_shlvl, ScopeLookupMode::Dynamic).unwrap();
+    let slot = sh.scopes.get(sym_shlvl).unwrap();
     assert_eq!(slot.value, Some(Value::Integer(2)));
     assert!(
         slot.flags
             .contains(VarFlags::EXPORT | VarFlags::INTEGER | VarFlags::SPECIAL)
     );
 
-    assert!(
-        sh.scopes
-            .unset_var(sym_shlvl, ScopeLookupMode::Dynamic)
-            .unwrap()
-    );
+    assert!(sh.scopes.unset_var(sym_shlvl).unwrap());
     assert!(
         sh.scopes
             .export_env_pairs(&sh.interner)

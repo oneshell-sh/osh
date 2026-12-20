@@ -522,11 +522,7 @@ fn commit_results<W: OsWorld>(
         } else if !assoc_results.is_empty() || !flags.keep_defaults {
             let sym = state.intern(assoc_name.as_bytes());
             let mut merged = if flags.keep_defaults {
-                match state
-                    .scopes
-                    .get(sym, state.policy.scope_mode)
-                    .and_then(|s| s.value.clone())
-                {
+                match state.scopes.get(sym).and_then(|s| s.value.clone()) {
                     Some(Value::AssocArray(m)) => Arc::unwrap_or_clone(m),
                     _ => FxHashMap::default(),
                 }

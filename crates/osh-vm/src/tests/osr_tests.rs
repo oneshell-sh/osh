@@ -212,10 +212,7 @@ fn scalar(s: &str) -> Option<Value> {
 
 fn get_val(state: &ShellState, name: &str) -> Option<Value> {
     let sym = state.interner.lookup(name.as_bytes())?;
-    state
-        .scopes
-        .get(sym, state.policy.scope_mode)
-        .and_then(|s| s.value.clone())
+    state.scopes.get(sym).and_then(|s| s.value.clone())
 }
 
 fn set_val(state: &mut ShellState, name: &str, val: Value) -> Symbol {

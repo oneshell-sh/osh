@@ -418,11 +418,7 @@ fn source_rc_stage(
 
 fn lookup_non_empty_var(state: &ShellState, name: &[u8]) -> Option<Vec<u8>> {
     let sym = state.interner.lookup(name)?;
-    let val = state
-        .scopes
-        .get(sym, state.policy.scope_mode)?
-        .value
-        .as_ref()?;
+    let val = state.scopes.get(sym)?.value.as_ref()?;
     let bytes = val.to_scalar_bytes(b' ');
     (!bytes.is_empty()).then(|| bytes.as_bytes().to_vec())
 }

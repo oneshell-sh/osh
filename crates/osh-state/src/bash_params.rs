@@ -169,7 +169,7 @@ impl ShellState {
         let names = [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"];
         names.iter().find_map(|name| {
             let symbol = self.interner.lookup(name)?;
-            let slot = self.scopes.get(symbol, self.policy.scope_mode)?;
+            let slot = self.scopes.get(symbol)?;
             let text = slot.value.as_ref()?.to_scalar_bytes(b' ');
             (!text.is_empty()).then_some(text)
         })
@@ -189,7 +189,7 @@ impl ShellState {
 
     fn seed_if_unset(&mut self, name: &str, value: impl FnOnce() -> Value) {
         let symbol = self.intern_str(name);
-        if self.scopes.get(symbol, self.policy.scope_mode).is_none() {
+        if self.scopes.get(symbol).is_none() {
             self.seed(name, value(), VarFlags::empty());
         }
     }

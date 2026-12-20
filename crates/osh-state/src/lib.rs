@@ -11,7 +11,7 @@
 //! # Examples
 //!
 //! ```
-//! use osh_core::{DialectId, ScopeLookupMode, SmallBytes};
+//! use osh_core::{DialectId, SmallBytes};
 //! use osh_hir::AssignScope;
 //! use osh_state::{ShellState, Value};
 //!
@@ -32,7 +32,7 @@
 //!
 //! let arr = sh
 //!     .scopes
-//!     .get(sym_arr, ScopeLookupMode::Dynamic)
+//!     .get(sym_arr)
 //!     .and_then(|s| s.value.as_ref())
 //!     .unwrap();
 //! assert_eq!(

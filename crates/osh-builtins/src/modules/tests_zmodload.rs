@@ -1,7 +1,7 @@
 //! Behavioral unit tests for `zregexparse`, `zmodload` feature/alias/autoload management,
 //! `private` validation, `zstyle` equal-weight tie-breaking, and `strftime` extensions.
 
-use osh_core::{DialectId, ExitStatus, ScopeLookupMode, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::HirUnit;
 use osh_state::{ShellState, Value};
 use osh_sys::MockWorld;
@@ -87,19 +87,11 @@ fn zregexparse_zmodload_features_private_zstyle_and_strftime_extensions() {
     let p1 = state.interner.lookup(b"p1").unwrap();
     let p2 = state.interner.lookup(b"p2").unwrap();
     assert_eq!(
-        state
-            .scopes
-            .get(p1, ScopeLookupMode::Dynamic)
-            .unwrap()
-            .value,
+        state.scopes.get(p1).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("6")))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(p2, ScopeLookupMode::Dynamic)
-            .unwrap()
-            .value,
+        state.scopes.get(p2).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("6")))
     );
     assert_eq!(host.evals, vec![b"print A".to_vec(), b"print B".to_vec()]);
@@ -257,11 +249,7 @@ fn zregexparse_zmodload_features_private_zstyle_and_strftime_extensions() {
     );
     let zout = state.interner.lookup(b"zout").unwrap();
     assert_eq!(
-        state
-            .scopes
-            .get(zout, ScopeLookupMode::Dynamic)
-            .unwrap()
-            .value,
+        state.scopes.get(zout).unwrap().value,
         Some(Value::Scalar(SmallBytes::from("one")))
     );
 

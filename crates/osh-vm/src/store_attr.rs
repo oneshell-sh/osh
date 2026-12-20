@@ -52,7 +52,7 @@ impl StoreAttr {
     pub(crate) fn flags_of(state: &ShellState, sym: Symbol) -> VarFlags {
         state
             .scopes
-            .get(sym, state.policy.scope_mode)
+            .get(sym)
             .map_or(VarFlags::empty(), |slot| slot.flags)
     }
 

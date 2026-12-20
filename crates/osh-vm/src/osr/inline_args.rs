@@ -191,7 +191,7 @@ pub(super) fn unquoted_args_allow_osr(compiled: Option<bool>, state: &ShellState
         || state
             .interner
             .lookup(b"IFS")
-            .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+            .and_then(|sym| state.scopes.get(sym))
             .and_then(|slot| slot.value.as_ref())
             .is_none_or(|ifs| {
                 ifs.to_scalar_bytes(b' ')

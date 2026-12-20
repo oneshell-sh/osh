@@ -291,7 +291,7 @@ fn zle_r_c_clears_active_completion_list_from_pre_redraw() {
             if fn_name == b"pre_redraw_fn"
                 && !cleared_cb.get()
                 && let Some(sym) = state.interner.lookup(b"BUFFER")
-                && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                && let Some(slot) = state.scopes.get(sym)
                 && let Some(val) = slot.value.as_ref()
                 && val.to_scalar_bytes(b' ').as_bytes() == b"echo"
             {
@@ -375,17 +375,11 @@ fn zle_consumes_sigwinch_while_preserving_non_zle_pending_signals() {
     let col_sym = state.interner.lookup(b"COLUMNS").expect("COLUMNS set");
     let row_sym = state.interner.lookup(b"LINES").expect("LINES set");
     assert_eq!(
-        state
-            .scopes
-            .get(col_sym, state.policy.scope_mode)
-            .and_then(|s| s.value.as_ref()),
+        state.scopes.get(col_sym).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(112))
     );
     assert_eq!(
-        state
-            .scopes
-            .get(row_sym, state.policy.scope_mode)
-            .and_then(|s| s.value.as_ref()),
+        state.scopes.get(row_sym).and_then(|s| s.value.as_ref()),
         Some(&Value::Integer(34))
     );
 

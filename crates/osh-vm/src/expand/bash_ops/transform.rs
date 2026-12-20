@@ -288,7 +288,7 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                     let home = state
                         .interner
                         .lookup(b"HOME")
-                        .and_then(|sym| state.scopes.get(sym, state.policy.scope_mode))
+                        .and_then(|sym| state.scopes.get(sym))
                         .and_then(|slot| slot.value.as_ref())
                         .map(|v| v.to_scalar_bytes(b' '))
                         .unwrap_or_default();
@@ -316,7 +316,7 @@ pub(crate) fn expand_bash_prompt_escapes<W: OsWorld>(
                 }
                 b'u' => {
                     if let Some(sym) = state.interner.lookup(b"USER")
-                        && let Some(slot) = state.scopes.get(sym, state.policy.scope_mode)
+                        && let Some(slot) = state.scopes.get(sym)
                         && let Some(ref val) = slot.value
                     {
                         out.extend_from_slice(val.to_scalar_bytes(b' ').as_bytes());
@@ -349,10 +349,9 @@ fn resolve_nameref_final_sym<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     sym: Symbol,
 ) -> Symbol {
-    let mode = ctx.state.policy.scope_mode;
     let mut current = sym;
     for _ in 0..64 {
-        let Some((next, sub, _)) = ctx.state.scopes.lookup_nameref_direct(current, mode) else {
+        let Some((next, sub, _)) = ctx.state.scopes.lookup_nameref_direct(current) else {
             break;
         };
         if sub.is_some() {
@@ -372,7 +371,7 @@ fn format_bash_attrs<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     ctx.state
         .scopes
-        .get(sym, ctx.state.policy.scope_mode)
+        .get(sym)
         .map(|slot| SmallBytes::from(bash_attribute_letters(slot)))
         .unwrap_or_default()
 }
@@ -419,7 +418,7 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
         match val {
             ParamVal::Array(elems) => {
                 out.push(b'(');
-                if let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+                if let Some(slot) = ctx.state.scopes.get(sym)
                     && let Some(Value::SparseArray(map)) = slot.value.as_ref()
                 {
                     for (pos, (idx, elem)) in map.iter().enumerate() {
@@ -483,7 +482,7 @@ fn format_bash_kv<W: OsWorld, B: BuiltinDispatcher<W>>(
 ) -> ParamVal {
     let quoter = ctx.state.bash_quoter();
     if let Some(sym) = target_sym
-        && let Some(slot) = ctx.state.scopes.get(sym, ctx.state.policy.scope_mode)
+        && let Some(slot) = ctx.state.scopes.get(sym)
         && let Some(Value::SparseArray(map)) = slot.value.as_ref()
     {
         let mut parts: Vec<SmallBytes> = Vec::with_capacity(map.len() * 2);
@@ -565,10 +564,7 @@ pub(crate) fn resolve_bash_nameref_cycle_expand<W: OsWorld, B: BuiltinDispatcher
     ctx: &mut ExecCtx<'_, W, B>,
     name: Symbol,
 ) -> ParamVal {
-    let (is_circular, fallback) = ctx
-        .state
-        .scopes
-        .resolve_bash_nameref_cycle_fallback(name, ctx.state.policy.scope_mode);
+    let (is_circular, fallback) = ctx.state.scopes.resolve_bash_nameref_cycle_fallback(name);
     let vname = ctx
         .state
         .interner
