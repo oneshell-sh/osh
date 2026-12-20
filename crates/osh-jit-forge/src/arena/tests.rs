@@ -22,8 +22,10 @@ fn pure_arena_math_trap_padding_and_budget_clamp() {
     assert!(buf.iter().all(|&b| b == 0xCC));
     #[cfg(target_arch = "aarch64")]
     assert!(
-        buf.chunks_exact(4)
-            .all(|c| c == 0xD420_0000u32.to_le_bytes())
+        buf.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|c| *c == 0xD420_0000u32.to_le_bytes())
     );
 
     let mapped = AtomicUsize::new(0);
