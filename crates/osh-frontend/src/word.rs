@@ -20,7 +20,7 @@ use osh_hir::{
 
 use crate::context::{Diagnostic, SyntaxView};
 use crate::cursor::SourceText;
-use crate::scan::{Scanner, is_plain, is_valid_ident};
+use crate::scan::{Scanner, is_plain};
 use crate::token::{Token, TokenKind};
 
 pub use ansi_c::unquote_heredoc_delimiter;
@@ -346,7 +346,7 @@ fn parse_word<S: WordSyntax>(
     let has_files = matches!(mode, WordMode::Normal | WordMode::AssignRhs);
     let mut out = WordBuilder::new(!globs);
     // `name=` gives the rest of a word the tildes of an assignment.
-    let mut assigns = mode == WordMode::AssignRhs;
+    let assigns = mode == WordMode::AssignRhs;
     let mut tilde_allowed = has_files;
     let mut saw_glob = false;
     // Glob operators before this index are members of a bracket expression.
@@ -474,10 +474,6 @@ fn parse_word<S: WordSyntax>(
                 pos += len;
             }
             _ => {
-                if b == b'=' && !S::ZSH && mode == WordMode::Normal && is_valid_ident(&raw[..pos]) {
-                    assigns = ctx.has_extensions();
-                    tilde_allowed = assigns;
-                }
                 tilde_allowed |= b == b':' && assigns;
                 out.byte(b);
                 pos += 1;
@@ -518,25 +514,32 @@ fn parse_dquoted_subword<S: WordSyntax>(
         let next = raw.get(pos + 1).copied();
         match raw[pos] {
             b'"' => {
-                let (parts, end) = parse_double_quoted(raw, pos, span, ctx)?;
+                let (parts, end) = if !S::ZSH && !is_pattern && !is_replacement {
+                    parse_dquoted_param_inner_quoted(raw, pos, span, ctx)?
+                } else {
+                    parse_double_quoted(raw, pos, span, ctx)?
+                };
                 out.push(WordPart::DoubleQuoted(parts));
                 pos = end;
             }
-            b'\'' if is_pattern && crate::scan::skip_single_quoted(raw, pos).is_some() => {
+            b'\''
+                if (is_pattern || is_replacement)
+                    && crate::scan::skip_single_quoted(raw, pos).is_some() =>
+            {
                 let (bytes, end) = parse_single_quoted(raw, pos, ctx.view.options.rc_quotes, span)?;
                 out.push_quoted(bytes);
                 pos = end;
             }
-            b'\\' if is_pattern && let Some(escaped) = next => {
+            b'\\'
+                if (is_pattern || is_replacement)
+                    && let Some(escaped) = next =>
+            {
                 out.push_quoted(SmallBytes::from_slice(&[escaped]));
-                pos += 2;
-            }
-            b'\\' if is_replacement && next == Some(b'\\') => {
-                out.push_quoted(SmallBytes::from_slice(b"\\"));
                 pos += 2;
             }
             b'\\'
                 if !is_pattern
+                    && !is_replacement
                     && let Some(escaped @ (b'"' | b'\\' | b'$' | b'`' | b'}')) = next =>
             {
                 out.byte(escaped);
@@ -586,6 +589,52 @@ fn parse_double_quoted<S: WordSyntax>(
     let mut out = WordBuilder::new(true);
     let end = parse_quoted_text(raw, open + 1, Some(b'"'), &mut out, span, ctx)?;
     Ok((out.into_parts().into_vec(), end))
+}
+
+/// Parses `"..."` inside double-quoted Bash/POSIX parameter expansion (`"${v:+"\p"}"`).
+fn parse_dquoted_param_inner_quoted<S: WordSyntax>(
+    raw: &[u8],
+    open: usize,
+    span: Span,
+    ctx: &mut WordCtx<'_, '_, S>,
+) -> Result<(Vec<WordPart>, usize), Diagnostic> {
+    let mut out = WordBuilder::new(true);
+    let mut pos = open + 1;
+    while pos < raw.len() {
+        match raw[pos] {
+            b'\\' => match raw.get(pos + 1) {
+                Some(b'\n') => pos += 2,
+                Some(&b) => {
+                    out.byte(b);
+                    pos += 2;
+                }
+                None => {
+                    out.byte(b'\\');
+                    pos += 1;
+                }
+            },
+            b'$' => {
+                let (part, end) = parse_dollar_part(raw, pos, true, span, ctx)?;
+                out.push(part);
+                pos = end;
+            }
+            b'`' => {
+                let (part, end) = parse_backtick_part(raw, pos, true, span, ctx)?;
+                out.push(part);
+                pos = end;
+            }
+            b'"' => return Ok((out.into_parts().into_vec(), pos + 1)),
+            b => {
+                out.byte(b);
+                pos += 1;
+            }
+        }
+    }
+    Err(Diagnostic::unclosed(
+        span,
+        b'"',
+        "unterminated double-quoted string",
+    ))
 }
 
 /// Parses text in which only `$`, `` ` `` and `\` are special, up to `close` or the end.

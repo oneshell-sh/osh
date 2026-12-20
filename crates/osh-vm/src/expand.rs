@@ -246,7 +246,8 @@ fn expand_word_fields_with_glob_tracked<W: OsWorld, B: BuiltinDispatcher<W>>(
         && (glob_mode == GlobMode::SuppressOnAssign
             || ctx.state.hot_opt(osh_state::HotOptions::MAGIC_EQUAL_SUBST));
     let mut after_split: Vec<Vec<Segment>> = Vec::with_capacity(combined.len());
-    for field in combined {
+    for mut field in combined {
+        dyn_dir::try_apply_bash_assign_arg_tildes(ctx, &mut field);
         if ksh_typeset_no_split && field_has_assign_eq(&field) {
             after_split.push(field);
         } else {
@@ -395,6 +396,9 @@ fn try_fast_word_into<W: OsWorld, B: BuiltinDispatcher<W>>(
                         && opts.contains(osh_state::HotOptions::EQUALS))
                     || (opts.contains(osh_state::HotOptions::MAGIC_EQUAL_SUBST)
                         && raw.contains(&b'='))
+                    || (ctx.state.policy.dialect == DialectId::Bash
+                        && raw.contains(&b'=')
+                        && raw.contains(&b'~'))
                     || (glob_mode != GlobMode::Disabled
                         && opts.contains(osh_state::HotOptions::BAD_PATTERN)
                         && raw.len() > 1

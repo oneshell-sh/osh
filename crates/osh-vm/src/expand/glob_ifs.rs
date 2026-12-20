@@ -485,9 +485,10 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &ExecCtx<'_, W, B>,
     field: &[Segment],
 ) -> Option<Vec<Segment>> {
-    // Under SH_FILE_EXPANSION (default in sh/ksh emulation), tilde expansion runs BEFORE
-    // parameter expansion, so `~` produced by `$v` must not be tilde-expanded (`E01 #70`).
-    if ctx.state.hot_opt(osh_state::HotOptions::SH_FILE_EXPANSION) {
+    // Only Zsh runs tilde expansion after parameter expansion; Bash/POSIX expand tildes earlier.
+    if ctx.state.policy.dialect != DialectId::Zsh
+        || ctx.state.hot_opt(osh_state::HotOptions::SH_FILE_EXPANSION)
+    {
         return None;
     }
     let first = field.first()?;
@@ -515,6 +516,9 @@ fn try_expand_glob_subst_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
             return None;
         }
     };
+    if rest_offset == b.len() && field.len() > 1 && !field[1].bytes.as_bytes().starts_with(b"/") {
+        return None;
+    }
     let mut new_field = Vec::with_capacity(field.len() + 1);
     new_field.push(Segment {
         bytes: expanded,

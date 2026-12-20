@@ -1,6 +1,6 @@
 //! Zsh dynamic named directories (`zsh_directory_name`), `EQUALS` (`=cmd`), and `MAGIC_EQUAL_SUBST`.
 
-use osh_core::{DialectId, NoMatchPolicy, SmallBytes};
+use osh_core::{DialectId, NoMatchPolicy, SmallBytes, is_valid_ident};
 use osh_hir::{TildePrefix, WordPart};
 use osh_state::{ScopeKind, ShellState};
 use osh_sys::OsWorld;
@@ -298,4 +298,143 @@ fn expand_magic_tilde_rhs<W: OsWorld, B: BuiltinDispatcher<W>>(
     buf.extend_from_slice(dir.as_bytes());
     buf.extend_from_slice(rest);
     Some(SmallBytes::from(buf))
+}
+
+/// Expands unquoted `~` prefixes after `=` and `:` in Bash non-POSIX assignment arguments
+/// (`echo foo=bar:~`, `export PPATH=$XPATH:~/bin`) before IFS splitting clears `split_eligible`.
+pub(crate) fn try_apply_bash_assign_arg_tildes<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    field: &mut Vec<Segment>,
+) {
+    if ctx.state.policy.dialect != DialectId::Bash || ctx.state.extra_option("posix", false) {
+        return;
+    }
+    let mut lhs = Vec::new();
+    let mut eq_loc: Option<(usize, usize)> = None;
+    for (i, seg) in field.iter().enumerate() {
+        if seg.quoted || seg.split_eligible {
+            return;
+        }
+        let b = seg.bytes.as_bytes();
+        if let Some(pos) = b.iter().position(|&c| c == b'=') {
+            lhs.extend_from_slice(&b[..pos]);
+            eq_loc = Some((i, pos));
+            break;
+        }
+        lhs.extend_from_slice(b);
+    }
+    let Some((eq_seg, eq_pos)) = eq_loc else {
+        return;
+    };
+    if !is_valid_ident(&lhs) {
+        return;
+    }
+    let mut out = Vec::with_capacity(field.len() + 2);
+    out.extend(field[..eq_seg].iter().cloned());
+    let mut tilde_ok = true;
+    for (i, seg) in field.iter().enumerate().skip(eq_seg) {
+        let b = seg.bytes.as_bytes();
+        let next_first = field
+            .get(i + 1)
+            .and_then(|s| s.bytes.as_bytes().first())
+            .copied();
+        if i == eq_seg {
+            push_seg_slice(&mut out, seg, 0, eq_pos + 1);
+            if !seg.quoted && !seg.split_eligible {
+                tilde_ok = expand_bash_rhs_tildes(ctx, seg, eq_pos + 1, next_first, &mut out);
+            } else {
+                tilde_ok = false;
+            }
+            continue;
+        }
+        if seg.quoted || seg.split_eligible {
+            out.push(seg.clone());
+            tilde_ok = false;
+            continue;
+        }
+        if tilde_ok {
+            tilde_ok = expand_bash_rhs_tildes(ctx, seg, 0, next_first, &mut out);
+        } else {
+            let mut pos = 0usize;
+            if let Some(colon) = b.iter().position(|&c| c == b':') {
+                push_seg_slice(&mut out, seg, pos, colon + 1);
+                pos = colon + 1;
+                tilde_ok = expand_bash_rhs_tildes(ctx, seg, pos, next_first, &mut out);
+            } else {
+                out.push(seg.clone());
+            }
+        }
+    }
+    *field = out;
+}
+
+fn push_seg_slice(out: &mut Vec<Segment>, seg: &Segment, start: usize, end: usize) {
+    if end > start {
+        out.push(Segment {
+            bytes: seg.bytes.slice(start..end),
+            quoted: seg.quoted,
+            split_eligible: seg.split_eligible,
+            glob_eligible: seg.glob_eligible,
+        });
+    }
+}
+
+fn expand_bash_rhs_tildes<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    seg: &Segment,
+    start: usize,
+    next_first: Option<u8>,
+    out: &mut Vec<Segment>,
+) -> bool {
+    let b = seg.bytes.as_bytes();
+    let mut pos = start;
+    let mut at_boundary = true;
+    while pos < b.len() {
+        if at_boundary && b[pos] == b'~' {
+            let end = b[pos + 1..]
+                .iter()
+                .position(|&c| c == b'/' || c == b':')
+                .map_or(b.len(), |p| pos + 1 + p);
+            let touches_end = end == b.len();
+            let blocked_by_next = touches_end && next_first.is_some_and(|c| c != b'/' && c != b':');
+            let name = &b[pos + 1..end];
+            let prefix = if blocked_by_next {
+                None
+            } else {
+                match name {
+                    b"" => Some(TildePrefix::Home),
+                    b"+" => Some(TildePrefix::Pwd),
+                    b"-" => Some(TildePrefix::OldPwd),
+                    _ if name
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) =>
+                    {
+                        Some(TildePrefix::User(SmallBytes::from_slice(name)))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(p) = prefix {
+                out.push(Segment {
+                    bytes: expand_tilde(ctx, &p),
+                    quoted: true,
+                    split_eligible: false,
+                    glob_eligible: false,
+                });
+                pos = end;
+                at_boundary = false;
+                continue;
+            }
+        }
+        let next_colon = b[pos..].iter().position(|&c| c == b':').map(|p| pos + p);
+        if let Some(colon) = next_colon {
+            push_seg_slice(out, seg, pos, colon + 1);
+            pos = colon + 1;
+            at_boundary = true;
+        } else {
+            push_seg_slice(out, seg, pos, b.len());
+            return false;
+        }
+    }
+    at_boundary
 }
