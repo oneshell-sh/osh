@@ -1,10 +1,13 @@
 //! One frame of the scope stack.
 
-use osh_core::Symbol;
+use osh_core::{NulPolicy, SemanticsPolicy, SmallBytes, Symbol};
+use osh_hir::AssignScope;
 use rustc_hash::FxHashMap;
 
-use crate::scope::{ScopeCell, ScopeKind, ScopeStack, VarSlot};
-use crate::value::VarFlags;
+use crate::scope::{
+    GLOBAL_FRAME_IDX, LookupHit, ScopeCell, ScopeKind, ScopeStack, StateError, VarSlot,
+};
+use crate::value::{Value, VarFlags};
 
 /// Slot count threshold above which a [`ScopeFrame`] builds its lazy hash index.
 const LINEAR_SCAN_LIMIT: usize = 8;
@@ -150,6 +153,54 @@ impl ScopeStack {
             }
         }
         visible
+    }
+}
+
+impl ScopeStack {
+    /// Updates an existing plain scalar slot in place with a single lookup. Returns `Ok(None)`
+    /// when stored, or `Ok(Some(val))` when the caller should fall back to [`Self::set_var`].
+    pub fn try_set_plain_scalar(
+        &mut self,
+        name: Symbol,
+        val: SmallBytes,
+        scope: AssignScope,
+        policy: &SemanticsPolicy,
+    ) -> Result<Option<SmallBytes>, StateError> {
+        if self.allexport
+            || !matches!(scope, AssignScope::Default | AssignScope::Global)
+            || (policy.nul_in_scalar != NulPolicy::Allow && val.as_bytes().contains(&0))
+        {
+            return Ok(Some(val));
+        }
+        let (target, frame_idx, slot_idx) = if scope == AssignScope::Global {
+            let Some(idx) = self.frames[GLOBAL_FRAME_IDX].find_slot(name) else {
+                return Ok(Some(val));
+            };
+            (name, GLOBAL_FRAME_IDX, idx)
+        } else {
+            match self.resolve_symbol(name, policy.scope_mode)? {
+                (t, LookupHit::Slot { frame, slot }) => (t, frame, slot),
+                _ => return Ok(Some(val)),
+            }
+        };
+        let has_exported_anc =
+            frame_idx > GLOBAL_FRAME_IDX && self.has_exported_ancestor(frame_idx, target);
+        if has_exported_anc {
+            return Ok(Some(val));
+        }
+        let frame = &mut self.frames[frame_idx];
+        if let ScopeCell::Slot(slot) = &mut frame.slots[slot_idx]
+            && slot.flags.is_empty()
+            && slot.tied_peer.is_none()
+            && matches!(slot.value, Some(Value::Scalar(_)))
+        {
+            if frame.getopts_cursor.is_some() && Some(target) == self.optind_sym {
+                frame.getopts_cursor = None;
+            }
+            slot.value = Some(Value::Scalar(val));
+            return Ok(None);
+        }
+        Ok(Some(val))
     }
 }
 

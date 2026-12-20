@@ -272,11 +272,14 @@ impl ScopeStack {
     /// Pushes a new scope frame and increments `scope_epoch`.
     pub fn push_frame(&mut self, frame: ScopeFrame) {
         let non_empty = !frame.slots.is_empty();
+        let is_temp = matches!(frame.kind, ScopeKind::TempEnv);
         if matches!(frame.kind, ScopeKind::Function { .. }) {
             self.func_frame_depth = self.func_frame_depth.saturating_add(1);
         }
         self.frames.push(frame);
-        self.bump_epoch();
+        if !is_temp || non_empty {
+            self.bump_epoch();
+        }
         if non_empty {
             self.invalidate_env_cache();
         }

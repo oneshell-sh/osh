@@ -362,10 +362,28 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         return Err(VmError::Runtime(msg));
     }
-    ctx.state
-        .scopes
-        .set_var(sym, val, scope, &ctx.state.policy)
-        .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+    if !env_prefix
+        && scope == AssignScope::Default
+        && existing_flags.is_empty()
+        && let Value::Scalar(s) = val
+    {
+        if let Some(rem) = ctx
+            .state
+            .scopes
+            .try_set_plain_scalar(sym, s, scope, &ctx.state.policy)
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?
+        {
+            ctx.state
+                .scopes
+                .set_var(sym, Value::Scalar(rem), scope, &ctx.state.policy)
+                .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+        }
+    } else {
+        ctx.state
+            .scopes
+            .set_var(sym, val, scope, &ctx.state.policy)
+            .map_err(|e| VmError::Runtime(ctx.state.describe_error(&e)))?;
+    }
     sync_path_after_assign(ctx, path_kind, sym, scope, env_prefix);
     Ok(AssignOutcome::Ok)
 }

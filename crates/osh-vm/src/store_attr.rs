@@ -173,6 +173,14 @@ pub fn store_text<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<(), VmError> {
+    let text =
+        match state
+            .scopes
+            .try_set_plain_scalar(sym, text, AssignScope::Default, &state.policy)?
+        {
+            None => return Ok(()),
+            Some(t) => t,
+        };
     let attr = StoreAttr::of(StoreAttr::flags_of(state, sym), state.policy.dialect);
     let value = attr.scalar(text, |raw| {
         let number = host.eval_arith(state, world, raw)?;

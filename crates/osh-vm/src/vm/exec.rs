@@ -246,12 +246,19 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         .sym_underscore
         .get_or_insert_with(|| ctx.state.intern_str("_"));
     let last_arg = argv.last().cloned().unwrap_or_default();
-    let _ = ctx.state.scopes.set_var(
+    if let Ok(Some(rem)) = ctx.state.scopes.try_set_plain_scalar(
         sym_underscore,
-        Value::Scalar(last_arg),
+        last_arg,
         AssignScope::Global,
         &ctx.state.policy,
-    );
+    ) {
+        let _ = ctx.state.scopes.set_var(
+            sym_underscore,
+            Value::Scalar(rem),
+            AssignScope::Global,
+            &ctx.state.policy,
+        );
+    }
 
     let is_posix_special = (ctx.builtins.is_special_builtin(argv[0].as_bytes(), dialect)
         || argv[0].as_bytes() == b"times")
