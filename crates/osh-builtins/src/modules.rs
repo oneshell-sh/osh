@@ -18,8 +18,8 @@ mod zpty;
 mod zsh_misc;
 
 pub use bash_history::{
-    bash_histchars, load_bash_histfile_bytes, record_bash_history_entry,
-    register_bash_hist_expander, save_bash_histfile_on_exit,
+    bash_histchars, load_bash_histfile_bytes, load_bash_histfile_on_startup,
+    record_bash_history_entry, register_bash_hist_expander, save_bash_histfile_on_exit,
 };
 pub(crate) use bash_jobs::builtin_suspend;
 pub(crate) use datetime::builtin_strftime;

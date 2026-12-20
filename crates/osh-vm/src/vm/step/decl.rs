@@ -216,6 +216,9 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
                             &name,
                         )
                     {
+                        if !finalize_on_err {
+                            return Err(VmError::Aborted(ExitStatus::FAILURE));
+                        }
                         expanded_ops.push(ExpandedDeclOperand::ArrayFinalize {
                             name,
                             pre_status: ExitStatus::FAILURE,

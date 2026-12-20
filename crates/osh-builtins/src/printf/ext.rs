@@ -1,11 +1,13 @@
 //! Extended `printf` specifiers: `%(...)T` strftime, `%ls`/`%S`, `%lc`/`%C`, and locale helpers.
 
-use osh_core::{ExitStatus, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes, Symbol, split_subscript};
 use osh_state::ShellState;
 use osh_sys::OsWorld;
+use osh_vm::{EvalHost, VmError, store_text};
 
 use super::spec::{FmtSpec, char_display_width, eval_int_arg};
-use crate::util::{get_var_scalar, write_builtin_stderr};
+use crate::util::{get_var_scalar, is_valid_ident, write_builtin_stderr};
+use crate::var_target::check_target;
 
 /// Resolves a POSIX locale category (`LC_ALL` > `category` > `LANG`).
 pub(super) fn effective_locale_var(state: &ShellState, category: &[u8]) -> Option<SmallBytes> {
@@ -322,4 +324,118 @@ fn trim_trailing_zeros(s: &str) -> &str {
     }
     let trimmed = s.trim_end_matches('0');
     trimmed.strip_suffix('.').unwrap_or(trimmed)
+}
+
+pub(super) fn store_printf_scalar<W: OsWorld>(
+    sym: Symbol,
+    combined: Vec<u8>,
+    status: ExitStatus,
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let is_bash = state.policy.dialect == DialectId::Bash;
+    if is_bash
+        && let Ok((_, None, true, _)) =
+            state
+                .scopes
+                .resolve_nameref_for_declare(sym, state.policy.scope_mode, false, false)
+    {
+        let valid_nr_val = !combined.is_empty()
+            && (is_valid_ident(&combined)
+                || split_subscript(&combined).is_some_and(|(base, _)| {
+                    is_valid_ident(base) && valid_printf_subscript(&combined, base.len())
+                }));
+        if !valid_nr_val {
+            write_builtin_stderr(
+                state,
+                world,
+                "printf",
+                &format!(
+                    "`{}': not a valid identifier",
+                    String::from_utf8_lossy(&combined)
+                ),
+            );
+            return Ok(ExitStatus::FAILURE);
+        }
+    }
+    match store_text(sym, SmallBytes::from(combined), state, world, host) {
+        Ok(()) => Ok(status),
+        Err(VmError::State(err)) if is_bash => {
+            write_builtin_stderr(state, world, "printf", &state.describe_error(&err));
+            Ok(ExitStatus::FAILURE)
+        }
+        Err(VmError::Runtime(msg)) if is_bash => {
+            write_builtin_stderr(state, world, "printf", &msg);
+            Ok(ExitStatus::FAILURE)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn check_printf_target<W: OsWorld>(
+    target: &[u8],
+    state: &ShellState,
+    world: &mut W,
+) -> bool {
+    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
+        return check_target("printf", target, state, world);
+    }
+    let valid = if let Some((base, _)) = split_subscript(target)
+        && is_valid_ident(base)
+    {
+        state.get_bash_shopt("assoc_expand_once") == Some(true)
+            || valid_printf_subscript(target, base.len())
+    } else {
+        false
+    };
+    if !valid {
+        let text = String::from_utf8_lossy(target);
+        write_builtin_stderr(
+            state,
+            world,
+            "printf",
+            &format!("`{text}': not a valid identifier"),
+        );
+    }
+    valid
+}
+
+fn valid_printf_subscript(target: &[u8], open_idx: usize) -> bool {
+    let mut i = open_idx + 1;
+    let mut depth = 1usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    while i < target.len() {
+        let b = target[i];
+        i += 1;
+        if esc {
+            esc = false;
+            continue;
+        }
+        if !in_sq && b == b'\\' {
+            esc = true;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = !in_sq;
+            continue;
+        }
+        if !in_sq && b == b'"' {
+            in_dq = !in_dq;
+            continue;
+        }
+        if !in_sq && !in_dq {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    return i == target.len();
+                }
+            }
+        }
+    }
+    false
 }

@@ -176,7 +176,17 @@ impl BashParser<'_, '_, '_, '_> {
             let message = "expected function name after 'function'";
             return Err(Diagnostic::new(token.span, message));
         };
-        let name = self.alloc_word(name.as_bytes(), token.span)?;
+        let name = if self.is_bash() && !token.from_alias {
+            let raw_name = self
+                .input()
+                .source()
+                .locate(token.span)
+                .map_or(name.as_bytes(), |(_, src)| src);
+            let word = osh_hir::WordExpr::literal(raw_name, true);
+            self.unit.alloc_word(word, token.span)
+        } else {
+            self.alloc_word(name.as_bytes(), token.span)?
+        };
         // `function f (( ... ))` has arithmetic for a body.
         if self.input().is_text_ahead(b"(") && !self.input().is_text_ahead(b"((") {
             self.next_tok(false)?;

@@ -11,6 +11,7 @@ use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes};
 use osh_hir::{AssignScope, HereDocBody, HirUnit, OpenMode, Redir, RedirFd, RedirId, RedirKind};
 use osh_state::{Message, Value, VarFlags};
 
+pub(crate) use self::bash::try_exec_bash_read_subst;
 use self::bash::{
     bad_fd_error, bash_redir_label, expand_redir_word, map_var_alloc_dup_error, on_fd_closed,
     read_var_alloc_subscript, report_var_alloc_assign_err, write_var_alloc_subscript,
@@ -558,6 +559,12 @@ pub(super) fn open_file_for_mode<W: OsWorld, B: BuiltinDispatcher<W>>(
     mode: OpenMode,
 ) -> Result<Fd, VmError> {
     if mode != OpenMode::Read && ctx.state.hot_opt(osh_state::HotOptions::RESTRICTED) {
+        if ctx.state.policy.dialect == DialectId::Bash {
+            return Err(VmError::Runtime(format!(
+                "{}: restricted: cannot redirect output",
+                String::from_utf8_lossy(raw_path)
+            )));
+        }
         return Err(VmError::Runtime(
             "writing redirection not allowed in restricted mode".to_owned(),
         ));

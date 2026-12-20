@@ -113,6 +113,9 @@ pub(crate) fn builtin_return<W: OsWorld>(
             "can only `return' from a function or sourced script",
         );
         state.last_status = ExitStatus(2);
+        if !state.interactive && state.extra_option("posix", false) {
+            return Err(VmError::Exit(ExitStatus(2)));
+        }
         return Ok(ExitStatus(2));
     }
     let code = match count_arg("return", args, state, world, host)? {
@@ -132,7 +135,17 @@ pub(crate) fn builtin_return<W: OsWorld>(
             ExitStatus(n as i32)
         }
         CountArg::Number(n) => ExitStatus((n & 0xff) as i32),
-        CountArg::Invalid => ExitStatus::MISUSE,
+        CountArg::Invalid => {
+            if !state.interactive
+                && (state.policy.dialect == DialectId::Posix
+                    || (state.policy.dialect == DialectId::Bash
+                        && state.extra_option("posix", false)))
+            {
+                state.last_status = ExitStatus::MISUSE;
+                return Err(VmError::Exit(ExitStatus::MISUSE));
+            }
+            ExitStatus::MISUSE
+        }
     };
     state.last_status = code;
     Err(VmError::Control(ControlFlow::Return(code)))

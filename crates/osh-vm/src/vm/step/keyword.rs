@@ -1,8 +1,8 @@
 //! Bash `set -k` (`keyword`) argument extraction and application.
 
-use osh_core::{DialectId, SmallBytes};
+use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{AssignScope, HirUnit, WordId, WordPart};
-use osh_state::{ScopeKind, Value, VarFlags};
+use osh_state::{ScopeFrame, ScopeKind, Value, VarFlags};
 use osh_sys::OsWorld;
 
 use crate::error::VmError;
@@ -146,4 +146,103 @@ pub(crate) fn exec_bash_jobspec<W: OsWorld, B: BuiltinDispatcher<W>>(
     restore_res?;
     ctx.state.last_status = status;
     Ok(status)
+}
+
+/// Outcome of evaluating prefix assignments before a command.
+pub(crate) enum PrefixEnv {
+    None,
+    KeptPushed,
+    Detached(Box<ScopeFrame>),
+    Aborted,
+}
+
+#[inline]
+pub(crate) fn pop_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    active: bool,
+) {
+    if active && let Some(frame) = ctx.state.scopes.pop_frame() {
+        ctx.state.scopes.recycle_frame(frame);
+    }
+}
+
+/// Evaluates prefix assignments. When `keep_pushed` is true (no tracing/reordering hazard),
+/// leaves the recycled `TempEnv` frame directly on `ctx.state.scopes` to skip pop+repush.
+#[inline(never)]
+pub(crate) fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    assigns: &[osh_hir::Assignment],
+    outlive_command: bool,
+    keep_pushed: bool,
+) -> Result<PrefixEnv, VmError> {
+    if !outlive_command {
+        if keep_pushed && super::special::try_eval_simple_temp_env(ctx, unit, assigns).is_some() {
+            return Ok(PrefixEnv::KeptPushed);
+        }
+        let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
+        ctx.state.scopes.push_frame(frame);
+    }
+    let outcome = if outlive_command && ctx.state.policy.dialect == DialectId::Bash {
+        let patched: smallvec::SmallVec<[osh_hir::Assignment; 4]> = assigns
+            .iter()
+            .cloned()
+            .map(|mut a| {
+                if a.scope == AssignScope::EnvPrefix {
+                    a.scope = AssignScope::Export;
+                }
+                a
+            })
+            .collect();
+        apply_assignments(ctx, unit, &patched, false)
+    } else {
+        apply_assignments(ctx, unit, assigns, !outlive_command)
+    };
+    if !outlive_command && keep_pushed && matches!(outcome, Ok(AssignOutcome::Ok)) {
+        return Ok(PrefixEnv::KeptPushed);
+    }
+    let frame = if outlive_command {
+        None
+    } else {
+        ctx.state.scopes.pop_frame()
+    };
+    match outcome {
+        Ok(AssignOutcome::Ok) => {
+            Ok(frame.map_or(PrefixEnv::None, |f| PrefixEnv::Detached(Box::new(f))))
+        }
+        Ok(_) => {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(PrefixEnv::Aborted)
+        }
+        Err(VmError::Runtime(msg))
+            if !outlive_command && ctx.state.policy.dialect == DialectId::Bash =>
+        {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(PrefixEnv::Aborted)
+        }
+        Err(VmError::State(se))
+            if !outlive_command && ctx.state.policy.dialect == DialectId::Bash =>
+        {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            let msg = ctx.state.describe_error(&se);
+            crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(PrefixEnv::Aborted)
+        }
+        Err(err) => {
+            if let Some(f) = frame {
+                ctx.state.scopes.recycle_frame(f);
+            }
+            Err(err)
+        }
+    }
 }

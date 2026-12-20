@@ -8,6 +8,7 @@ use osh_sys::{OpenFlags, OsWorld};
 use osh_vm::{EvalHost, VmError};
 use std::sync::Arc;
 
+use super::unset::report_unset_err;
 use crate::flags::FlagParser;
 use crate::util::{
     CountArg, count_arg, is_valid_ident, write_all_fd, write_builtin_stderr, write_shell_stderr,
@@ -40,8 +41,30 @@ fn run_unset<W: OsWorld>(
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'f' => func_mode = Some(true),
-            b'v' => func_mode = Some(false),
+            b'f' => {
+                if state.policy.dialect == DialectId::Bash && func_mode == Some(false) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd_name,
+                        "cannot simultaneously unset a function and a variable",
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+                func_mode = Some(true);
+            }
+            b'v' => {
+                if state.policy.dialect == DialectId::Bash && func_mode == Some(true) {
+                    write_builtin_stderr(
+                        state,
+                        world,
+                        cmd_name,
+                        "cannot simultaneously unset a function and a variable",
+                    );
+                    return Ok(ExitStatus::FAILURE);
+                }
+                func_mode = Some(false);
+            }
             b'm' => pattern_mode = true,
             b'n' if state.policy.dialect == DialectId::Bash => unset_nameref = true,
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
@@ -174,6 +197,21 @@ fn run_unset<W: OsWorld>(
             }
         }
 
+        if state.policy.dialect == DialectId::Bash
+            && matches!(
+                raw,
+                b"BASH_LINENO" | b"BASH_SOURCE" | b"BASH_ARGC" | b"BASH_ARGV"
+            )
+        {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!("{}: cannot unset", String::from_utf8_lossy(raw)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
         if let Some(sym) = state.interner.lookup(raw) {
             if unset_nameref {
                 if let Err(err) = state
@@ -306,6 +344,17 @@ pub(crate) fn builtin_shift<W: OsWorld>(
     if targets.is_empty() || !is_zsh {
         let params = state.scopes.positional_params();
         if count > params.len() {
+            if state.policy.dialect == DialectId::Bash
+                && (state.get_bash_shopt("shift_verbose") == Some(true)
+                    || state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
+            {
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "shift",
+                    &format!("{count}: shift count out of range"),
+                );
+            }
             return Ok(ExitStatus::FAILURE);
         }
         let remaining = if pop_end {
@@ -601,36 +650,6 @@ fn run_setopt<W: OsWorld>(
         idx += 1;
     }
     Ok(status)
-}
-
-pub(super) fn report_unset_err<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    cmd_name: &str,
-    err: &osh_state::StateError,
-) {
-    if state.policy.dialect == DialectId::Bash
-        && let osh_state::StateError::ReadonlyVariable { name } = err
-    {
-        let vname = state
-            .interner
-            .try_resolve(*name)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        write_builtin_stderr(
-            state,
-            world,
-            cmd_name,
-            &format!("{vname}: cannot unset: readonly variable"),
-        );
-        return;
-    }
-    let msg = state.describe_error(err);
-    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
-        write_shell_stderr(state, world, &msg);
-    } else {
-        write_builtin_stderr(state, world, cmd_name, &msg);
-    }
 }
 
 pub(super) fn ensure_tty_probed_for_monitor<W: OsWorld>(

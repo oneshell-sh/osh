@@ -170,9 +170,15 @@ pub(super) fn list_bash_functions<W: OsWorld>(
     let names_only = opts.functions_names_only;
     let print_mode = opts.print_mode;
     let want_ro = opts.add_flags.contains(VarFlags::READONLY);
+    let rem_ro = opts.remove_flags.contains(VarFlags::READONLY);
     let want_ex = opts.add_flags.contains(VarFlags::EXPORT);
     let unexport = opts.remove_flags.contains(VarFlags::EXPORT);
     let want_tr = opts.func_trace == Some(true);
+
+    if names.iter().any(|n| n.as_bytes().contains(&b'=')) {
+        write_builtin_stderr(state, world, cmd_name, "cannot use `-f' to make functions");
+        return Ok(ExitStatus::FAILURE);
+    }
 
     let mut out = Vec::new();
     let mut status = ExitStatus::SUCCESS;
@@ -221,7 +227,7 @@ pub(super) fn list_bash_functions<W: OsWorld>(
         return Ok(status);
     }
 
-    if !names_only && !print_mode && (want_ro || want_ex || unexport) {
+    if !names_only && !print_mode && (want_ro || rem_ro || want_ex || unexport) {
         for name in names {
             let nb = name.as_bytes();
             let sym = state.interner.lookup(nb);
@@ -237,6 +243,17 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 status = ExitStatus::FAILURE;
                 continue;
             };
+            if rem_ro && state.scopes.is_readonly_bash_func(sym) {
+                let text = String::from_utf8_lossy(nb);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    cmd_name,
+                    &format!("{text}: readonly function"),
+                );
+                status = ExitStatus::FAILURE;
+                continue;
+            }
             if want_ro {
                 state.scopes.set_readonly_bash_func(sym);
             }

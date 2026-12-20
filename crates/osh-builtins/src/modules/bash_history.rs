@@ -46,6 +46,8 @@ pub(crate) fn apply_bash_histsize(state: &mut ShellState) {
             } else {
                 state.history.set_max_entries(n as usize);
             }
+        } else {
+            state.history.set_max_entries(0);
         }
     } else {
         state.history.set_max_entries(0);
@@ -376,6 +378,26 @@ pub(crate) fn builtin_history_bash<W: OsWorld>(
     }
     write_all_fd(world, Fd::STDOUT, &out)?;
     Ok(ExitStatus::SUCCESS)
+}
+
+pub fn load_bash_histfile_on_startup<W: OsWorld>(state: &mut ShellState, world: &mut W) {
+    if state.policy.dialect != DialectId::Bash {
+        return;
+    }
+    apply_bash_histsize(state);
+    if state.get_bash_option("history") != Some(true) {
+        return;
+    }
+    let Some(path) = resolve_bash_histfile(None, state) else {
+        return;
+    };
+    if let Ok(bytes) = load_bash_histfile_bytes(path.as_bytes(), world) {
+        let parsed = parse_bash_histfile_entries(&bytes);
+        for (ts, cmd) in parsed {
+            state.history.push(ts, SmallBytes::from(cmd));
+        }
+        state.set_bash_hist_cursor(state.history.entries().len());
+    }
 }
 
 pub fn save_bash_histfile_on_exit<W: OsWorld>(state: &ShellState, world: &mut W) {

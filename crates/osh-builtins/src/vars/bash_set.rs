@@ -2,7 +2,7 @@
 
 use osh_core::{ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags};
+use osh_state::{Message, ScopeCell, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::VmError;
 
@@ -17,6 +17,12 @@ fn mark_restricted_readonly(state: &mut ShellState) {
             && let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si]
         {
             slot.flags |= VarFlags::READONLY;
+        } else {
+            state.scopes.frames[super::apply::GLOBAL_FRAME_IDX].put_slot(VarSlot::new(
+                sym,
+                None,
+                VarFlags::READONLY,
+            ));
         }
     }
 }

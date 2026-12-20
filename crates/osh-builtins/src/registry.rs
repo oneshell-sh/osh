@@ -81,9 +81,35 @@ macro_rules! define_builtins {
             }),*
         ];
 
+        fn bash_accepts_double_dash_help(name: &[u8]) -> bool {
+            !matches!(
+                name,
+                b":" | b"[" | b"bind" | b"echo" | b"false" | b"test" | b"true"
+            )
+        }
+
         fn lookup_builtin<W: OsWorld>(name: &[u8], dialect: DialectId) -> Option<BuiltinFn<W>> {
             match name {
-                $($name if builtin_mask!($($mask)?).contains(dialect) => Some($handler),)*
+                $($name if builtin_mask!($($mask)?).contains(dialect) => {
+                    if dialect == DialectId::Bash && bash_accepts_double_dash_help($name) {
+                        fn wrap<W: OsWorld>(
+                            args: &[SmallBytes],
+                            state: &mut ShellState,
+                            world: &mut W,
+                            host: &mut dyn EvalHost<W>,
+                        ) -> Result<ExitStatus, VmError> {
+                            if let Some(st) =
+                                crate::bash_help::try_bash_builtin_help($name, args, state, world)?
+                            {
+                                return Ok(st);
+                            }
+                            $handler(args, state, world, host)
+                        }
+                        Some(wrap::<W>)
+                    } else {
+                        Some($handler)
+                    }
+                })*
                 _ => None,
             }
         }

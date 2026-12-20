@@ -85,7 +85,15 @@ pub(crate) fn builtin_command<W: OsWorld>(
                 host,
             );
         }
-        return dispatch_builtin(cmd, &rest[1..], state, world, host);
+        return match dispatch_builtin(cmd, &rest[1..], state, world, host) {
+            Err(VmError::Exit(st) | VmError::Aborted(st))
+                if cmd != b"exit" && state.policy.dialect != DialectId::Zsh =>
+            {
+                state.last_status = st;
+                Ok(st)
+            }
+            other => other,
+        };
     }
     spawn_external_direct(rest, path_override, state, world)
 }

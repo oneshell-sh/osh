@@ -8,8 +8,7 @@ use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 use std::sync::Arc;
 
-use super::opts::report_unset_err;
-use crate::util::{eval_arith_int_arg, write_builtin_stderr};
+use crate::util::{eval_arith_int_arg, write_builtin_stderr, write_shell_stderr};
 
 fn bash_compat_level(state: &ShellState) -> u32 {
     let Some(sym) = state.interner.lookup(b"BASH_COMPAT") else {
@@ -67,9 +66,11 @@ pub(super) fn unset_array_element<W: OsWorld>(
             .scopes
             .get(sym, state.policy.scope_mode)
             .and_then(|s| {
-                s.value
-                    .clone()
-                    .map(|v| (s.flags.contains(VarFlags::READONLY), v))
+                let v = s.value.clone().or_else(|| {
+                    (is_bash && s.flags.contains(VarFlags::ARRAY))
+                        .then(|| Value::SparseArray(Box::default()))
+                })?;
+                Some((s.flags.contains(VarFlags::READONLY), v))
             })
     else {
         return Ok(true);
@@ -191,6 +192,36 @@ pub(super) fn resolve_unset_array_sym(state: &ShellState, sym: Symbol) -> Symbol
         break;
     }
     cur
+}
+
+pub(super) fn report_unset_err<W: OsWorld>(
+    state: &ShellState,
+    world: &mut W,
+    cmd_name: &str,
+    err: &osh_state::StateError,
+) {
+    if state.policy.dialect == DialectId::Bash
+        && let osh_state::StateError::ReadonlyVariable { name } = err
+    {
+        let vname = state
+            .interner
+            .try_resolve(*name)
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        write_builtin_stderr(
+            state,
+            world,
+            cmd_name,
+            &format!("{vname}: cannot unset: readonly variable"),
+        );
+        return;
+    }
+    let msg = state.describe_error(err);
+    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) {
+        write_shell_stderr(state, world, &msg);
+    } else {
+        write_builtin_stderr(state, world, cmd_name, &msg);
+    }
 }
 
 fn unset_whole<W: OsWorld>(

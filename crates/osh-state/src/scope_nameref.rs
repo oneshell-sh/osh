@@ -648,4 +648,41 @@ impl ScopeStack {
     pub fn is_readonly_bash_func(&self, sym: Symbol) -> bool {
         self.bash_readonly_funcs.contains(&sym)
     }
+
+    /// Temporarily hides non-global bindings of `sym` while evaluating `declare -g name=(...)`.
+    pub fn hide_non_global_cells(&mut self, sym: Symbol) -> Vec<(usize, usize, ScopeCell)> {
+        let mut hidden = Vec::new();
+        for (fi, frame) in self.frames.iter_mut().enumerate().skip(1) {
+            if let Some(si) = frame.find_slot(sym) {
+                let cell = std::mem::replace(&mut frame.slots[si], ScopeCell::UnsetShadow);
+                if let Some(ref mut map) = frame.index {
+                    map.remove(&sym);
+                }
+                hidden.push((fi, si, cell));
+            }
+        }
+        if !hidden.is_empty() {
+            self.bump_epoch_pub();
+        }
+        hidden
+    }
+
+    /// Restores cells previously hidden by [`Self::hide_non_global_cells`].
+    pub fn restore_non_global_cells(
+        &mut self,
+        sym: Symbol,
+        hidden: Vec<(usize, usize, ScopeCell)>,
+    ) {
+        if hidden.is_empty() {
+            return;
+        }
+        for (fi, si, cell) in hidden {
+            let frame = &mut self.frames[fi];
+            frame.slots[si] = cell;
+            if let Some(ref mut map) = frame.index {
+                map.insert(sym, si as u32);
+            }
+        }
+        self.bump_epoch_pub();
+    }
 }

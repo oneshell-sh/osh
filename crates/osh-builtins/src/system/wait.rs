@@ -3,26 +3,26 @@
 use std::time::Duration;
 
 use osh_core::{DialectId, ExitStatus, JobId, Pid, Signal, SmallBytes};
-use osh_hir::AssignScope;
-use osh_state::{JobEntry, JobState, ShellState, Value};
+use osh_state::{JobEntry, JobState, ShellState};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use super::jobs::{finish_wait_chld, poll_job_states, poll_wait_interrupt, resolve_jobs_spec};
 use crate::util::{parse_int_arg, write_builtin_stderr};
 
-pub(super) fn assign_wait_pid_var(
+pub(super) fn assign_wait_pid_var<W: OsWorld>(
     state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
     name: &[u8],
     pid: Pid,
 ) -> Result<(), VmError> {
-    let sym = state.intern(name);
-    let policy = state.policy.clone();
-    state.scopes.set_var(
-        sym,
-        Value::Scalar(SmallBytes::from(pid.0.to_string())),
-        AssignScope::Default,
-        &policy,
+    let _ = crate::var_target::assign_target(
+        name,
+        SmallBytes::from(pid.0.to_string()),
+        state,
+        world,
+        host,
     )?;
     Ok(())
 }
@@ -107,7 +107,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                         cleanup_bash_coproc_for_pid(state, world, pid);
                     }
                     if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
-                        assign_wait_pid_var(state, var.as_bytes(), pid)?;
+                        assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                     }
                     state.jobs.remove(id);
                     finish_wait_chld(1, *chld_fired, state, world, host)?;
@@ -115,7 +115,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                 }
                 JobState::Stopped(sig) if !force_term => {
                     if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
-                        assign_wait_pid_var(state, var.as_bytes(), pid)?;
+                        assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                     }
                     return Ok(ExitStatus::from_signal(sig));
                 }
@@ -145,7 +145,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
             if let Some(sig) = job_stopped {
                 state.jobs.update_state(id, JobState::Stopped(sig));
                 if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
-                    assign_wait_pid_var(state, var.as_bytes(), pid)?;
+                    assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                 }
                 return Ok(ExitStatus::from_signal(sig));
             }
@@ -155,7 +155,7 @@ pub(super) fn wait_any_job<W: OsWorld>(
                 }
                 state.jobs.update_state(id, JobState::Done(last_st));
                 if let (Some(var), Some(&pid)) = (pid_var, entry.pids.last()) {
-                    assign_wait_pid_var(state, var.as_bytes(), pid)?;
+                    assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
                 }
                 state.jobs.remove(id);
                 finish_wait_chld(1, *chld_fired, state, world, host)?;

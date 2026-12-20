@@ -646,3 +646,22 @@ pub(crate) fn builtin_help<W: OsWorld>(
         ExitStatus::FAILURE
     })
 }
+
+/// Handles Bash `--help` on `internal_getopt`-backed builtins (`shift --help`, etc.),
+/// printing the topic entry to stdout and returning status `2`.
+pub(crate) fn try_bash_builtin_help<W: OsWorld>(
+    name: &[u8],
+    args: &[SmallBytes],
+    _state: &ShellState,
+    world: &mut W,
+) -> Result<Option<ExitStatus>, VmError> {
+    if !args.first().is_some_and(|a| a.as_bytes() == b"--help") {
+        return Ok(None);
+    }
+    let Some(topic) = TOPICS.iter().find(|t| t.name.as_bytes() == name) else {
+        return Ok(None);
+    };
+    let text = format!("{}: {}\n{}\n", topic.name, topic.synopsis, topic.desc);
+    write_all_fd(world, Fd::STDOUT, text.as_bytes())?;
+    Ok(Some(ExitStatus::MISUSE))
+}

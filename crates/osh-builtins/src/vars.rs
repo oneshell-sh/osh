@@ -152,6 +152,7 @@ fn run_typeset<W: OsWorld>(
         force_local,
         ..TypesetOpts::default()
     };
+    let mut var_only_flag: Option<(bool, u8)> = None;
     let mut fp = FlagParser::new(args).with_plus();
     loop {
         if fp.take_raw_if(|b| b == b"+").is_some() {
@@ -164,6 +165,16 @@ fn run_typeset<W: OsWorld>(
         let adding = !is_plus;
         if state.policy.dialect != DialectId::Zsh && !bash_options_of(cmd_name).contains(&c) {
             return Ok(fp.bad_option(state, world, cmd_name, c));
+        }
+        if state.policy.dialect == DialectId::Bash
+            && matches!(
+                c,
+                b'a' | b'A' | b'c' | b'g' | b'i' | b'I' | b'l' | b'u' | b'n'
+            )
+            && cmd_name != "export"
+            && cmd_name != "readonly"
+        {
+            var_only_flag.get_or_insert((adding, c));
         }
         match c {
             b'g' if cmd_name == "local" => return Ok(fp.bad_option(state, world, cmd_name, b'g')),
@@ -246,6 +257,7 @@ fn run_typeset<W: OsWorld>(
                     opts.remove_flags |= VarFlags::EXPORT;
                 }
             }
+            b'n' if cmd_name == "readonly" => {}
             b'n' => {
                 opts.nameref = adding;
                 opts.remove_nameref = !adding;
@@ -329,6 +341,21 @@ fn run_typeset<W: OsWorld>(
         rest
     };
     if opts.functions {
+        if state.policy.dialect == DialectId::Bash
+            && let Some((adding, bad_c)) = var_only_flag
+        {
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!(
+                    "{}{}: invalid option",
+                    if adding { '-' } else { '+' },
+                    bad_c as char
+                ),
+            );
+            return Ok(ExitStatus::MISUSE);
+        }
         if (opts.func_trace.is_some()
             || opts.func_trace_local.is_some()
             || opts.func_warn_nested.is_some())

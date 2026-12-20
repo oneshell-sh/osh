@@ -165,7 +165,7 @@ pub(crate) fn exec_async<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let redirect_stdin_devnull =
-        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.vm.pipe_multio_in;
+        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
 
     match ctx.world.fork_subshell() {
         Ok(ForkOutcome::Child) => {
@@ -234,7 +234,7 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let redirect_stdin_devnull =
-        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.vm.pipe_multio_in;
+        !monitor && !ctx.state.private_fds.is_reserved(Fd::STDIN) && !ctx.state.stdin_from_pipeline;
     let mut job_pgid: Option<Pgid> = None;
     let mut child_pids: Vec<Pid> = Vec::with_capacity(n);
     for (i, &stage_id) in stages.iter().enumerate() {
@@ -260,6 +260,9 @@ fn exec_async_pipeline<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_all_pipes(ctx.world, &pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                if i > 0 {
+                    ctx.state.stdin_from_pipeline = true;
+                }
                 enter_child(ctx.state, unit, stage_id);
                 let res = exec_pipeline_stage_stmt(ctx, unit, stage_id);
                 finish_child_and_exit(ctx, res, true, false);

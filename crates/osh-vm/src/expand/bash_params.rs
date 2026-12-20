@@ -96,8 +96,19 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(groups.iter().map(text).collect())
         }
         b"DIRSTACK" => {
-            let current = ctx.world.getcwd();
-            let current = current.map(|dir| SmallBytes::from_slice(dir.as_bytes()));
+            let pwd = ctx
+                .state
+                .interner
+                .lookup(b"PWD")
+                .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+                .and_then(|slot| slot.value.as_ref())
+                .map(|v| v.to_scalar_bytes(b' '));
+            let current = pwd.or_else(|| {
+                ctx.world
+                    .getcwd()
+                    .ok()
+                    .map(|dir| SmallBytes::from_slice(dir.as_bytes()))
+            });
             ParamVal::Array(
                 current
                     .into_iter()

@@ -264,18 +264,30 @@ pub(super) fn change_directory_as<W: OsWorld>(
     let policy = state.policy.clone();
     let sym_old = state.intern_str("OLDPWD");
     let sym_pwd = state.intern_str("PWD");
-    let _ = state.scopes.set_var(
+    let mut assign_err = false;
+    if let Err(err) = state.scopes.set_var(
         sym_old,
         Value::Scalar(old_pwd),
         AssignScope::Default,
         &policy,
-    );
-    let _ = state.scopes.set_var(
+    ) && state.policy.dialect == DialectId::Bash
+    {
+        crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
+        assign_err = true;
+    }
+    if let Err(err) = state.scopes.set_var(
         sym_pwd,
         Value::Scalar(new_pwd.clone()),
         AssignScope::Default,
         &policy,
-    );
+    ) && state.policy.dialect == DialectId::Bash
+    {
+        crate::util::write_shell_stderr(state, world, &state.describe_error(&err));
+        assign_err = true;
+    }
+    if assign_err {
+        return Ok(ExitStatus::FAILURE);
+    }
 
     if opts.print_dir && !opts.quiet {
         let mut line = new_pwd.as_bytes().to_vec();

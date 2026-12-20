@@ -5,7 +5,7 @@ use std::sync::Arc;
 use osh_core::{DialectId, ExitStatus, Fd, NulFreeBytes, Pgid, Signal, SmallBytes};
 use osh_hir::{HirUnit, Stmt, StmtId};
 use osh_state::zsh_ext::ModuleFeatureKind;
-use osh_state::{ScopeFrame, ScopeKind, TrapAction, TrapTrigger};
+use osh_state::{TrapAction, TrapTrigger};
 use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 
 use crate::arith::builtin_may_mutate_export_flags;
@@ -20,6 +20,7 @@ use crate::vm::autoload::{AutoloadOutcome, load_autoloaded_function};
 use crate::vm::diag::write_diag_stderr;
 use crate::vm::external::spawn_external_command;
 use crate::vm::mod_autoload::{ModAutoloadOutcome, try_autoload_module_feature};
+use crate::vm::step::keyword::{PrefixEnv, eval_prefix_assigns, pop_temp_env};
 
 /// Returns signals to reset to `SIG_DFL` in spawned external children.
 ///
@@ -188,18 +189,31 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
             }
             return Ok(SimpleOutcome::Done(ctx.state.last_status));
         }
-        if apply_assignments(ctx, unit, &cmd.assigns, false)? == AssignOutcome::AbortCommand {
-            ctx.state.last_status = ExitStatus::FAILURE;
-            let posix = ctx.state.policy.dialect == DialectId::Posix
-                || (ctx.state.policy.dialect == DialectId::Bash
-                    && ctx.state.extra_option("posix", false));
-            if posix && !ctx.state.interactive {
+        match apply_assignments(ctx, unit, &cmd.assigns, false) {
+            Ok(AssignOutcome::Ok) => {}
+            Ok(AssignOutcome::AbortCommand) => {
+                ctx.state.last_status = ExitStatus::FAILURE;
+                let posix = ctx.state.policy.dialect == DialectId::Posix
+                    || (ctx.state.policy.dialect == DialectId::Bash
+                        && ctx.state.extra_option("posix", false));
+                if posix && !ctx.state.interactive {
+                    return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                if ctx.state.policy.dialect == DialectId::Bash {
+                    return Err(VmError::Aborted(ExitStatus::FAILURE));
+                }
+                return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            }
+            Err(VmError::Runtime(msg))
+                if ctx.state.policy.dialect == DialectId::Bash
+                    && ctx.state.extra_option("posix", false)
+                    && !ctx.state.interactive =>
+            {
+                crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                ctx.state.last_status = ExitStatus::FAILURE;
                 return Err(VmError::Exit(ExitStatus::FAILURE));
             }
-            if ctx.state.policy.dialect == DialectId::Bash {
-                return Err(VmError::Aborted(ExitStatus::FAILURE));
-            }
-            return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
+            Err(err) => return Err(err),
         }
         crate::vm::xtrace::end_assigns(ctx, &cmd.assigns);
         if !ctx.vm.cmd_subst_ran {
@@ -478,69 +492,6 @@ fn recycle_argv(vm: &mut crate::vm::ShellVm, mut argv: Vec<SmallBytes>) {
     argv.clear();
     if argv.capacity() <= 32 {
         vm.argv_scratch = argv;
-    }
-}
-
-/// Outcome of evaluating prefix assignments before a command.
-enum PrefixEnv {
-    None,
-    KeptPushed,
-    Detached(Box<ScopeFrame>),
-    Aborted,
-}
-
-#[inline]
-fn pop_temp_env<W: OsWorld, B: BuiltinDispatcher<W>>(ctx: &mut ExecCtx<'_, W, B>, active: bool) {
-    if active && let Some(frame) = ctx.state.scopes.pop_frame() {
-        ctx.state.scopes.recycle_frame(frame);
-    }
-}
-
-/// Evaluates prefix assignments. When `keep_pushed` is true (no tracing/reordering hazard),
-/// leaves the recycled `TempEnv` frame directly on `ctx.state.scopes` to skip pop+repush.
-#[inline(never)]
-fn eval_prefix_assigns<W: OsWorld, B: BuiltinDispatcher<W>>(
-    ctx: &mut ExecCtx<'_, W, B>,
-    unit: &HirUnit,
-    assigns: &[osh_hir::Assignment],
-    outlive_command: bool,
-    keep_pushed: bool,
-) -> Result<PrefixEnv, VmError> {
-    if !outlive_command {
-        if keep_pushed
-            && crate::vm::step::special::try_eval_simple_temp_env(ctx, unit, assigns).is_some()
-        {
-            return Ok(PrefixEnv::KeptPushed);
-        }
-        let frame = ctx.state.scopes.take_recycled_frame(ScopeKind::TempEnv);
-        ctx.state.scopes.push_frame(frame);
-    }
-    let outcome = apply_assignments(ctx, unit, assigns, !outlive_command);
-    if !outlive_command && keep_pushed && matches!(outcome, Ok(AssignOutcome::Ok)) {
-        return Ok(PrefixEnv::KeptPushed);
-    }
-    let frame = if outlive_command {
-        None
-    } else {
-        ctx.state.scopes.pop_frame()
-    };
-    match outcome {
-        Ok(AssignOutcome::Ok) => {
-            Ok(frame.map_or(PrefixEnv::None, |f| PrefixEnv::Detached(Box::new(f))))
-        }
-        Ok(_) => {
-            if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
-            }
-            ctx.state.last_status = ExitStatus::FAILURE;
-            Ok(PrefixEnv::Aborted)
-        }
-        Err(err) => {
-            if let Some(f) = frame {
-                ctx.state.scopes.recycle_frame(f);
-            }
-            Err(err)
-        }
     }
 }
 

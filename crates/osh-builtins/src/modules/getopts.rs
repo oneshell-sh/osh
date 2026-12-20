@@ -259,9 +259,35 @@ fn store_getopts_var<W: OsWorld>(
         return Ok(Some(ExitStatus::FAILURE));
     }
     let var_sym = state.intern(var_name);
-    state
-        .scopes
-        .set_var(var_sym, Value::Scalar(val), AssignScope::Default, policy)?;
+    if state.policy.dialect == DialectId::Bash
+        && let Ok((_, None, true, _)) =
+            state
+                .scopes
+                .resolve_nameref_for_declare(var_sym, state.policy.scope_mode, false, false)
+        && !is_valid_ident(val.as_bytes())
+    {
+        write_builtin_stderr(
+            state,
+            world,
+            "getopts",
+            &format!(
+                "`{}': not a valid identifier",
+                String::from_utf8_lossy(val.as_bytes())
+            ),
+        );
+        return Ok(Some(ExitStatus::FAILURE));
+    }
+    if let Err(err) =
+        state
+            .scopes
+            .set_var(var_sym, Value::Scalar(val), AssignScope::Default, policy)
+    {
+        if state.policy.dialect == DialectId::Bash {
+            write_builtin_stderr(state, world, "getopts", &state.describe_error(&err));
+            return Ok(Some(ExitStatus::FAILURE));
+        }
+        return Err(err.into());
+    }
     Ok(None)
 }
 

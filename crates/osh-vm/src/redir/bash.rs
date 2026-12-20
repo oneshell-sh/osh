@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use osh_core::{ArrayBase, DialectId, Fd, SmallBytes, Symbol, is_valid_ident};
-use osh_hir::{AssignScope, HirUnit, RedirKind, WordId};
+use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol, is_valid_ident};
+use osh_hir::{AssignScope, HirUnit, OpenMode, RedirFd, RedirKind, Stmt, WordId};
 use osh_state::{ShellState, Value, VarFlags};
 use osh_sys::{OsWorld, write_all_fd};
 
@@ -267,4 +267,74 @@ pub(super) fn write_var_alloc_subscript<W: OsWorld, B: BuiltinDispatcher<W>>(
             .set_var(base_sym, val, AssignScope::Default, &policy)
             .map_err(|e| report_var_alloc_assign_err(ctx.state, ctx.world, var_name, &e)),
     )
+}
+
+/// Evaluates Bash `$(< file)` command substitution using full Bash redirection word expansion
+/// (including pathname globbing and POSIX-mode glob suppression).
+pub(crate) fn try_exec_bash_read_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    mut body: osh_hir::StmtId,
+) -> Result<Option<SmallBytes>, VmError> {
+    if ctx.state.policy.dialect != DialectId::Bash {
+        return Ok(None);
+    }
+    let simple = loop {
+        match &unit.stmt(body) {
+            Some((Stmt::Simple(s), _)) => break s,
+            Some((
+                Stmt::Pipeline {
+                    stages,
+                    negated: false,
+                    timed: None,
+                    ..
+                },
+                _,
+            )) if stages.len() == 1 => body = stages[0],
+            _ => return Ok(None),
+        }
+    };
+    if !simple.args.is_empty() || !simple.assigns.is_empty() || simple.redirs.len() != 1 {
+        return Ok(None);
+    }
+    let Some((redir, _)) = unit.redir(simple.redirs[0]) else {
+        return Ok(None);
+    };
+    if !matches!(redir.fd, RedirFd::Default | RedirFd::Explicit(Fd::STDIN))
+        || !matches!(
+            redir.kind,
+            RedirKind::File {
+                mode: OpenMode::Read,
+                ..
+            }
+        )
+    {
+        return Ok(None);
+    }
+    match crate::redir::open_redir_source_fd(ctx, unit, &redir.kind) {
+        Ok(fd) => {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                match ctx.world.read_fd(fd, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    Err(err) if err.is_interrupted() => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = ctx.world.close_fd(fd);
+            while raw.last() == Some(&b'\n') {
+                raw.pop();
+            }
+            ctx.state.last_status = ExitStatus::SUCCESS;
+            Ok(Some(SmallBytes::from(raw)))
+        }
+        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => Err(err),
+        Err(err) => {
+            write_diag_stderr(ctx.state, ctx.world, None, err.to_string().as_bytes());
+            ctx.state.last_status = ExitStatus::FAILURE;
+            Ok(Some(SmallBytes::empty()))
+        }
+    }
 }

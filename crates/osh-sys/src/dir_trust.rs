@@ -45,8 +45,19 @@ impl TrustedDir {
             Err(e) if Self::is_skip_err(&e, false) => return Ok(None),
             Err(e) => return Err(e),
         };
-        // SAFETY: `raw_fd` is a newly opened descriptor returned by `libc::open` (>= 0).
-        let dirfd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        // Move the long-lived cache dirfd out of FDs 0..63 so user/Bash `{fd}`
+        // redirections (`0..9` and `10..`) never collide with the cache anchor.
+        // SAFETY: `raw_fd` is a valid open descriptor just returned by `libc::open`.
+        let lifted = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 64) };
+        let final_fd = if lifted >= 0 {
+            // SAFETY: `raw_fd` was just returned by `libc::open` and replaced by `lifted`.
+            unsafe { libc::close(raw_fd) };
+            lifted
+        } else {
+            raw_fd
+        };
+        // SAFETY: `final_fd` is a valid open descriptor owned solely by this struct.
+        let dirfd = unsafe { OwnedFd::from_raw_fd(final_fd) };
         Ok(Self::fstat_trusted(dirfd.as_raw_fd(), libc::S_IFDIR)?.map(|_| Self { dirfd }))
     }
 

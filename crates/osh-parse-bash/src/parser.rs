@@ -170,15 +170,49 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 break;
             };
             let (raw, span) = (raw.as_bytes(), token.span);
-            if cmd_pos && let Some(assignment) = self.parse_assignment(raw, span)? {
-                command.assigns.push(assignment);
-                continue;
+            if cmd_pos {
+                if !token.quoted
+                    && self.is_bash()
+                    && self.input().peek_raw() == Some(b'(')
+                    && crate::lexer::ends_with_assign_op(raw)
+                    && !self.input().is_complete_array_literal_ahead()
+                {
+                    let mut full_raw = raw.to_vec();
+                    let mark = self.input().mark_start();
+                    self.lexer.scan_paren_suffix(&mut full_raw, mark)?;
+                    let full_span = Span::new(
+                        span.source,
+                        span.start,
+                        self.input().current_span().end.max(span.end),
+                    );
+                    if let Some(assignment) = self.parse_assignment(&full_raw, full_span)? {
+                        command.assigns.push(assignment);
+                        continue;
+                    }
+                    let word = self.alloc_word(&full_raw, full_span)?;
+                    command.args.push(word);
+                    continue;
+                }
+                if let Some(assignment) = self.parse_assignment(raw, span)? {
+                    command.assigns.push(assignment);
+                    continue;
+                }
             }
             let is_first = cmd_pos && command.assigns.is_empty() && command.redirs.is_empty();
-            if is_first && !token.quoted && self.input().is_text_ahead(b"(") {
+            if is_first && (self.is_bash() || !token.quoted) && self.input().is_text_ahead(b"(") {
                 self.next_tok(false)?;
                 self.expect_func_paren()?;
-                let name = self.alloc_word(raw, span)?;
+                let name = if self.is_bash() && !token.from_alias {
+                    let raw_name = self
+                        .input()
+                        .source()
+                        .locate(span)
+                        .map_or(raw, |(_, src)| src);
+                    let word = osh_hir::WordExpr::literal(raw_name, true);
+                    self.unit.alloc_word(word, span)
+                } else {
+                    self.alloc_word(raw, span)?
+                };
                 return self.finish_func_def(smallvec![name], false, start);
             }
             if cmd_pos {
@@ -194,6 +228,24 @@ impl<'src, 'view, 'b, 'c> BashParser<'src, 'view, 'b, 'c> {
                 let operand = if let Some(array) = self.parse_array_assignment(raw, span, scope)? {
                     declaration.has_array = true;
                     DeclOperand::Array(array)
+                } else if !token.quoted
+                    && self.is_bash()
+                    && self.input().peek_raw() == Some(b'(')
+                    && crate::lexer::ends_with_assign_op(raw)
+                {
+                    let mut full_raw = raw.to_vec();
+                    let mark = self.input().mark_start();
+                    self.lexer.scan_paren_suffix(&mut full_raw, mark)?;
+                    let full_span = Span::new(
+                        span.source,
+                        span.start,
+                        self.input().current_span().end.max(span.end),
+                    );
+                    let word = match self.parse_assignment_arg(&full_raw, full_span)? {
+                        Some(w) => w,
+                        None => self.alloc_word(&full_raw, full_span)?,
+                    };
+                    DeclOperand::Word(word)
                 } else if let Some(word) = self.parse_assignment_arg(raw, span)? {
                     DeclOperand::Word(word)
                 } else {

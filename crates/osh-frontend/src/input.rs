@@ -478,6 +478,74 @@ impl<'src, 'view, 'c> ShellInput<'src, 'view, 'c> {
         None
     }
 
+    /// Returns `false` only when `(...)` closes and non-meta bytes immediately follow `)`
+    /// (e.g. `a=(4*3)/2`, which is a scalar assignment rather than an array literal).
+    #[must_use]
+    pub fn is_complete_array_literal_ahead(&self) -> bool {
+        let (mut i, mut depth, mut quote, mut at_ws) = (1usize, 1usize, None, true);
+        while let Some(b) = self.peek_raw_n(i) {
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\\' => {
+                    at_ws = false;
+                    i += 2;
+                    continue;
+                }
+                b'\'' | b'"' => {
+                    at_ws = false;
+                    quote = Some(b);
+                }
+                b'`' => {
+                    at_ws = false;
+                    let Some(next) = self.skip_backtick_ahead(i + 1) else {
+                        return true;
+                    };
+                    i = next;
+                    continue;
+                }
+                b'$' => {
+                    at_ws = false;
+                    if let Some(next) = self.skip_dollar_ahead(i, true) {
+                        i = next;
+                        continue;
+                    }
+                }
+                b'#' if self.view.options.interactive_comments && at_ws => {
+                    while self.peek_raw_n(i).is_some_and(|c| c != b'\n') {
+                        i += 1;
+                    }
+                    at_ws = true;
+                    continue;
+                }
+                b'(' => {
+                    at_ws = true;
+                    depth += 1;
+                }
+                b')' => {
+                    at_ws = false;
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.peek_raw_n(i + 1).is_none_or(is_meta);
+                    }
+                }
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => at_ws = true,
+                _ => at_ws = false,
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Returns the offset of the first byte at or after `offset` that starts no `\` and newline.
     fn after_escaped_newlines(&self, mut offset: usize) -> usize {
         while self.peek_raw_n(offset) == Some(b'\\') && self.peek_raw_n(offset + 1) == Some(b'\n') {

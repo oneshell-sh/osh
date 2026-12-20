@@ -244,6 +244,9 @@ fn exec_pipeline_forked<W: OsWorld, B: BuiltinDispatcher<W>>(
                 }
                 close_opt_pipes(ctx.world, pipes);
                 (ctx.vm.pipe_multio_in, ctx.vm.pipe_multio_out) = (i > 0, i + 1 < n);
+                if i > 0 {
+                    ctx.state.stdin_from_pipeline = true;
+                }
                 enter_child(ctx.state, unit, stages[i]);
                 let res = exec_pipeline_stage_stmt(ctx, unit, stages[i]);
                 finish_child_and_exit(ctx, res, true, false);
@@ -350,11 +353,16 @@ fn exec_pipeline_in_process<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
 
         let is_last_parent = i + 1 == n && ctx.state.policy.lastpipe;
+        let saved_pipe_stdin = ctx.state.stdin_from_pipeline;
+        if i > 0 {
+            ctx.state.stdin_from_pipeline = true;
+        }
         let stage_res = if is_last_parent {
             ctx.exec_substatement_in_current_shell(unit, stage_id)
         } else {
             ctx.exec_substatement_isolated(unit, stage_id)
         };
+        ctx.state.stdin_from_pipeline = saved_pipe_stdin;
         let _ = saved.restore(ctx.state, ctx.world);
         if i > 0
             && let Some(r) = pipes[i - 1].0.take()
@@ -498,6 +506,11 @@ pub(crate) fn exec_cmd_subst<W: OsWorld, B: BuiltinDispatcher<W>>(
         let reparse_src = (ctx.state.policy.dialect == DialectId::Zsh
             && cmd_subst_needs_alias_reparse(unit, body, ctx.state))
         .then(|| format_zsh_stmt(unit, body, &ctx.state.interner));
+        if reparse_src.is_none()
+            && let Some(out) = crate::redir::try_exec_bash_read_subst(ctx, unit, body)?
+        {
+            return Ok(out);
+        }
         if reparse_src.is_none()
             && let Some(fast) = try_exec_cmd_subst_fast(ctx, unit, body)?
         {

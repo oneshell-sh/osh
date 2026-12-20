@@ -30,6 +30,12 @@ impl<W: OsWorld> ShellSession<W> {
             crate::interactive::install_interactive_signals(&self.state, &mut self.world);
             let is_tty = self.world.isatty(Fd::STDIN);
             let _ = crate::interactive::capture_shell_pgid(&mut self.world, is_tty);
+            if self.state.policy.dialect == osh_core::DialectId::Bash {
+                osh_builtins::modules::load_bash_histfile_on_startup(
+                    &mut self.state,
+                    &mut self.world,
+                );
+            }
         }
         let status = self.run_stdin_loop();
         if self.state.interactive {
@@ -55,6 +61,7 @@ impl<W: OsWorld> ShellSession<W> {
         let mut pending = Vec::new();
         let mut line = Vec::new();
         let mut lines_read = 0;
+        let mut operate_next_id: Option<u64> = None;
 
         loop {
             if self.state.interactive
@@ -73,7 +80,17 @@ impl<W: OsWorld> ShellSession<W> {
                 && self.state.interactive
                 && !self.world.isatty(Fd::STDIN);
             line.clear();
-            match read_stdin_line(&mut self.state, &mut self.world, &mut line) {
+            let read_res = if echo_bash_stdin {
+                read_bash_nontty_readline(
+                    &mut self.state,
+                    &mut self.world,
+                    &mut line,
+                    &mut operate_next_id,
+                )
+            } else {
+                read_stdin_line(&mut self.state, &mut self.world, &mut line)
+            };
+            match read_res {
                 Ok(0) => {
                     if !pending.is_empty() {
                         let _ = self.exec_stdin_unit(&pending);
@@ -409,6 +426,154 @@ fn current_dir_bytes<W: OsWorld>(state: &ShellState, world: &W) -> Vec<u8> {
     world
         .getcwd()
         .map_or_else(|_| b".".to_vec(), |c| c.as_bytes().to_vec())
+}
+
+fn find_rev_history_match(
+    entries: &[osh_state::HistoryEntry],
+    limit: usize,
+    needle: &[u8],
+) -> Option<usize> {
+    if needle.is_empty() {
+        return limit.checked_sub(1);
+    }
+    for idx in (0..limit.min(entries.len())).rev() {
+        let cmd = entries[idx].command.as_bytes();
+        if cmd.windows(needle.len()).any(|w| w == needle) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn read_bash_nontty_readline<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    out: &mut Vec<u8>,
+    operate_next_id: &mut Option<u64>,
+) -> Result<usize, osh_sys::SysError> {
+    let mut buf = Vec::new();
+    let mut cur_idx = state.history.entries().len();
+    let mut cur_id: Option<u64> = None;
+    if let Some(next_id) = operate_next_id.take()
+        && let Some(pos) = state.history.entries().iter().position(|e| e.id == next_id)
+    {
+        let entry = &state.history.entries()[pos];
+        buf.extend_from_slice(entry.command.as_bytes());
+        cur_idx = pos;
+        cur_id = Some(entry.id);
+    }
+    let mut in_search = false;
+    let mut search_query: Vec<u8> = Vec::new();
+    let mut search_limit = state.history.entries().len();
+    let mut saw_any = false;
+    let mut byte = [0u8; 1];
+
+    loop {
+        match world.read_fd(Fd::STDIN, &mut byte) {
+            Ok(0) => {
+                if !saw_any && buf.is_empty() {
+                    return Ok(0);
+                }
+                out.extend_from_slice(&buf);
+                out.push(b'\n');
+                return Ok(out.len());
+            }
+            Ok(_) => {
+                saw_any = true;
+                let entries = state.history.entries();
+                match byte[0] {
+                    b'\n' | b'\r' => {
+                        out.extend_from_slice(&buf);
+                        out.push(b'\n');
+                        return Ok(out.len());
+                    }
+                    0x0f => {
+                        if let Some(id) = cur_id {
+                            *operate_next_id = Some(id + 1);
+                        }
+                        out.extend_from_slice(&buf);
+                        out.push(b'\n');
+                        return Ok(out.len());
+                    }
+                    0x10 => {
+                        in_search = false;
+                        if cur_idx > 0 && !entries.is_empty() {
+                            cur_idx = cur_idx.min(entries.len()) - 1;
+                            buf.clear();
+                            buf.extend_from_slice(entries[cur_idx].command.as_bytes());
+                            cur_id = Some(entries[cur_idx].id);
+                        }
+                    }
+                    0x0e => {
+                        in_search = false;
+                        if cur_idx + 1 < entries.len() {
+                            cur_idx += 1;
+                            buf.clear();
+                            buf.extend_from_slice(entries[cur_idx].command.as_bytes());
+                            cur_id = Some(entries[cur_idx].id);
+                        } else {
+                            cur_idx = entries.len();
+                            cur_id = None;
+                            buf.clear();
+                        }
+                    }
+                    0x12 => {
+                        if !in_search {
+                            in_search = true;
+                            search_query.clear();
+                            search_limit = entries.len();
+                        } else if cur_idx < search_limit {
+                            search_limit = cur_idx;
+                            if let Some(pos) =
+                                find_rev_history_match(entries, search_limit, &search_query)
+                            {
+                                cur_idx = pos;
+                                cur_id = Some(entries[pos].id);
+                                buf.clear();
+                                buf.extend_from_slice(entries[pos].command.as_bytes());
+                            }
+                        }
+                    }
+                    0x08 | 0x7f => {
+                        if in_search {
+                            search_query.pop();
+                        } else {
+                            buf.pop();
+                        }
+                    }
+                    0x15 => {
+                        in_search = false;
+                        buf.clear();
+                        cur_id = None;
+                        cur_idx = entries.len();
+                    }
+                    b if in_search && b >= 0x20 => {
+                        search_query.push(b);
+                        if let Some(pos) =
+                            find_rev_history_match(entries, search_limit, &search_query)
+                        {
+                            cur_idx = pos;
+                            cur_id = Some(entries[pos].id);
+                            buf.clear();
+                            buf.extend_from_slice(entries[pos].command.as_bytes());
+                        }
+                    }
+                    b if b >= 0x20 || b == b'\t' => {
+                        cur_id = None;
+                        buf.push(b);
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) if e.is_interrupted() => {
+                if state.interactive && state.extra_option("notify", true) {
+                    osh_vm::reap_and_notify_bg_jobs(state, world);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn read_stdin_line<W: OsWorld>(

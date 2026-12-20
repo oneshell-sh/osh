@@ -1,12 +1,12 @@
 //! Job control builtins (`jobs`, `wait`).
 
-use osh_core::{DialectId, ExitStatus, Fd, JobId, Pid, Signal, SmallBytes};
+use osh_core::{DialectId, ExitStatus, Fd, JobId, Pid, Signal, SmallBytes, split_subscript};
 use osh_state::{JobState, ShellState, TrapAction, TrapTrigger};
 use osh_sys::{OsWorld, WaitOpts, WaitStatus};
 use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
-use crate::util::{is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr};
+use crate::util::{parse_int_arg, write_all_fd, write_builtin_stderr};
 
 /// `jobs [-lprs] [job ...]`
 pub(crate) fn builtin_jobs<W: OsWorld>(
@@ -337,12 +337,12 @@ pub(crate) fn builtin_wait<W: OsWorld>(
 
     if let Some(ref var) = pid_var {
         let raw = var.as_bytes();
-        if !is_valid_ident(raw) {
-            let msg = format!("`{}': not a valid identifier", String::from_utf8_lossy(raw));
-            write_builtin_stderr(state, world, "wait", &msg);
+        if !crate::var_target::check_target("wait", raw, state, world) {
             return Ok(ExitStatus::MISUSE);
         }
-        let sym = state.intern(raw);
+        let sub = split_subscript(raw);
+        let base = sub.map_or(raw, |(name, _)| name);
+        let sym = state.intern(base);
         if state
             .scopes
             .get(sym, state.policy.scope_mode)
@@ -350,12 +350,14 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         {
             let msg = format!(
                 "{}: cannot unset: readonly variable",
-                String::from_utf8_lossy(raw)
+                String::from_utf8_lossy(base)
             );
             write_builtin_stderr(state, world, "wait", &msg);
             return Ok(ExitStatus::FAILURE);
         }
-        let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+        if sub.is_none() {
+            let _ = state.scopes.unset_var(sym, state.policy.scope_mode);
+        }
     }
 
     let mut chld_fired = 0usize;
@@ -397,7 +399,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
             state.jobs.update_state(id, JobState::Done(last));
         }
         if let (Some(var), Some(pid)) = (pid_var.as_ref(), last_pid) {
-            super::wait::assign_wait_pid_var(state, var.as_bytes(), pid)?;
+            super::wait::assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
         }
         finish_wait_chld(completed, chld_fired, state, world, host)?;
         osh_vm::notify_done_jobs(state, world);
@@ -507,7 +509,7 @@ pub(crate) fn builtin_wait<W: OsWorld>(
         }
     }
     if let (Some(var), Some(pid)) = (pid_var.as_ref(), last_waited_pid) {
-        super::wait::assign_wait_pid_var(state, var.as_bytes(), pid)?;
+        super::wait::assign_wait_pid_var(state, world, host, var.as_bytes(), pid)?;
     }
     finish_wait_chld(completed, chld_fired, state, world, host)?;
     Ok(last_status)

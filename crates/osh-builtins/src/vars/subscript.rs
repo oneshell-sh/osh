@@ -167,10 +167,20 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
 ) -> Result<ExitStatus, VmError> {
     let sym = state.intern(name_b);
     let mode = state.policy.scope_mode;
+    let is_global = opts.global_flag == Some(true) && state.policy.dialect == DialectId::Bash;
     let existing_readonly = if make_local {
         find_slot_location(state, sym, true).is_some_and(|(fi, si)| {
             matches!(&state.scopes.frames[fi].slots[si], ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY))
         })
+    } else if is_global {
+        state.scopes.frames[GLOBAL_FRAME_IDX]
+            .find_slot(sym)
+            .is_some_and(|si| {
+                matches!(
+                    &state.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
+                    ScopeCell::Slot(s) if s.flags.contains(VarFlags::READONLY)
+                )
+            })
     } else {
         state
             .scopes
@@ -228,6 +238,25 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
             }
         }
         let _ = update_slot_flags(state, sym, effective_add, opts.remove_flags, None, true);
+    } else if is_global {
+        let exists = state.scopes.frames[GLOBAL_FRAME_IDX]
+            .find_slot(sym)
+            .is_some_and(|si| {
+                matches!(
+                    &state.scopes.frames[GLOBAL_FRAME_IDX].slots[si],
+                    ScopeCell::Slot(_)
+                )
+            });
+        if !exists {
+            let slot = VarSlot::new(sym, Some(ensure_empty(opts.assoc)), non_ro_add);
+            state.scopes.frames[GLOBAL_FRAME_IDX].put_slot(slot);
+        } else if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+            && let ScopeCell::Slot(ref mut slot) = state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+        {
+            slot.flags.remove(opts.remove_flags);
+            slot.flags |= non_ro_add;
+            state.scopes.mark_export_change(GLOBAL_FRAME_IDX);
+        }
     } else {
         let exists = state.scopes.get(sym, mode).is_some();
         if !exists {
@@ -237,26 +266,41 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
         let _ = update_slot_flags(state, sym, non_ro_add, opts.remove_flags, None, false);
     }
 
+    let hidden_locals = if is_global {
+        state.scopes.hide_non_global_cells(sym)
+    } else {
+        Vec::new()
+    };
+
     let mut script = Vec::with_capacity(name_b.len() + rhs.len() + 4);
     script.extend_from_slice(name_b);
     script.extend_from_slice(if append { b"+=" } else { b"=" });
     script.extend_from_slice(rhs);
-    let st = host.eval_bytes(state, world, DialectId::Bash, &script)?;
+    let eval_res = host.eval_bytes(state, world, DialectId::Bash, &script);
+    state.scopes.restore_non_global_cells(sym, hidden_locals);
+    let st = eval_res?;
     if !st.is_success() {
         return Ok(st);
     }
-    if opts.add_flags.contains(VarFlags::READONLY)
-        && let Err(err) = update_slot_flags(
+    if opts.add_flags.contains(VarFlags::READONLY) {
+        if is_global {
+            if let Some(si) = state.scopes.frames[GLOBAL_FRAME_IDX].find_slot(sym)
+                && let ScopeCell::Slot(ref mut slot) =
+                    state.scopes.frames[GLOBAL_FRAME_IDX].slots[si]
+            {
+                slot.flags |= VarFlags::READONLY;
+            }
+        } else if let Err(err) = update_slot_flags(
             state,
             sym,
             VarFlags::READONLY,
             VarFlags::empty(),
             None,
             make_local,
-        )
-    {
-        write_builtin_stderr(state, world, cmd_name, &err.to_string());
-        return Ok(ExitStatus::FAILURE);
+        ) {
+            write_builtin_stderr(state, world, cmd_name, &err.to_string());
+            return Ok(ExitStatus::FAILURE);
+        }
     }
     Ok(ExitStatus::SUCCESS)
 }

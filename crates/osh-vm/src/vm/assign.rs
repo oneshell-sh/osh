@@ -94,7 +94,13 @@ fn apply_var_assignment<W: OsWorld, B: BuiltinDispatcher<W>>(
     let plain = StoreAttr::Plain;
     if let Some(name) = ctx.state.interner.try_resolve(sym) {
         if restricted && is_restricted_param(name) {
-            let msg = format!("{}: restricted", String::from_utf8_lossy(name));
+            let msg = if ctx.state.policy.dialect == osh_core::DialectId::Bash {
+                ctx.state.message(Message::Readonly {
+                    name: &String::from_utf8_lossy(name),
+                })
+            } else {
+                format!("{}: restricted", String::from_utf8_lossy(name))
+            };
             crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
             return Ok(AssignOutcome::AbortCommand);
         }

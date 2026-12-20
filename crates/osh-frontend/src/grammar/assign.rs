@@ -142,7 +142,13 @@ pub trait AssignGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
         debug_assert!(!self.has_peeked(), "the token after the word has been read");
         let has_arrays =
             Self::Syntax::ZSH || self.word_ctx().view.options.dialect != DialectId::Posix;
-        has_arrays && self.input().peek_raw() == Some(b'(')
+        if !has_arrays || self.input().peek_raw() != Some(b'(') {
+            return false;
+        }
+        if Self::Syntax::ZSH {
+            return true;
+        }
+        self.input().is_complete_array_literal_ahead()
     }
 
     /// Parses the name and the subscript of an assignment whose word is at `span`.

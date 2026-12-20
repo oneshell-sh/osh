@@ -8,12 +8,12 @@ use osh_core::{DialectId, ExitStatus, Fd, SmallBytes, split_subscript};
 use osh_hir::AssignScope;
 use osh_state::{Message, ShellState, Value};
 use osh_sys::OsWorld;
-use osh_vm::{EvalHost, VmError, store_text};
+use osh_vm::{EvalHost, VmError};
 
 use crate::flags::FlagParser;
 use crate::printf::ext::{
-    format_exp, format_fixed, format_general, format_numeric, format_string_spec,
-    format_zero_padded_signed, pad_bytes,
+    check_printf_target, format_exp, format_fixed, format_general, format_numeric,
+    format_string_spec, format_zero_padded_signed, pad_bytes, store_printf_scalar,
 };
 use crate::printf::spec::{
     ArgCursor, FmtSpec, SpecErr, eval_float_arg, eval_int_arg, parse_spec, quote_printf_q,
@@ -21,7 +21,7 @@ use crate::printf::spec::{
 use crate::util::{
     is_valid_ident, unescape_bytes_ex, write_all_fd, write_builtin_stderr, write_shell_stderr,
 };
-use crate::var_target::{assign_target, check_target};
+use crate::var_target::assign_target;
 
 /// Runs `printf [-v var] format [args...]`, writing output to `out_fd` unless `-v` is given.
 pub(crate) fn run_printf<W: OsWorld>(
@@ -117,8 +117,7 @@ pub(crate) fn run_printf<W: OsWorld>(
             .and_then(|s| s.value.as_ref())
             .is_some_and(Value::is_array);
         if pass_outputs.len() <= 1 || !existing_is_array {
-            store_text(sym, SmallBytes::from(combined), state, world, host)?;
-            return Ok(status);
+            return store_printf_scalar(sym, combined, status, state, world, host);
         }
         let policy = state.policy.clone();
         let val = Value::DenseArray(pass_outputs.into_iter().map(SmallBytes::from).collect());
@@ -136,69 +135,6 @@ pub(crate) fn run_printf<W: OsWorld>(
         write_all_fd(world, out_fd, &combined)?;
     }
     Ok(status)
-}
-
-fn check_printf_target<W: OsWorld>(target: &[u8], state: &ShellState, world: &mut W) -> bool {
-    if state.policy.dialect != DialectId::Bash || !target.contains(&b'[') {
-        return check_target("printf", target, state, world);
-    }
-    let valid = if let Some((base, _)) = split_subscript(target)
-        && is_valid_ident(base)
-    {
-        state.get_bash_shopt("assoc_expand_once") == Some(true)
-            || valid_printf_subscript(target, base.len())
-    } else {
-        false
-    };
-    if !valid {
-        let text = String::from_utf8_lossy(target);
-        write_builtin_stderr(
-            state,
-            world,
-            "printf",
-            &format!("`{text}': not a valid identifier"),
-        );
-    }
-    valid
-}
-
-fn valid_printf_subscript(target: &[u8], open_idx: usize) -> bool {
-    let mut i = open_idx + 1;
-    let mut depth = 1usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut esc = false;
-    while i < target.len() {
-        let b = target[i];
-        i += 1;
-        if esc {
-            esc = false;
-            continue;
-        }
-        if !in_sq && b == b'\\' {
-            esc = true;
-            continue;
-        }
-        if !in_dq && b == b'\'' {
-            in_sq = !in_sq;
-            continue;
-        }
-        if !in_sq && b == b'"' {
-            in_dq = !in_dq;
-            continue;
-        }
-        if !in_sq && !in_dq {
-            if b == b'[' {
-                depth += 1;
-            } else if b == b']' {
-                depth -= 1;
-                if depth == 0 {
-                    return i == target.len();
-                }
-            }
-        }
-    }
-    false
 }
 
 fn format_once<W: OsWorld>(

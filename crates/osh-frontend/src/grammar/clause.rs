@@ -145,11 +145,15 @@ pub trait ClauseGrammar<'src: 'c, 'view, 'c>: Grammar<'src, 'view, 'c> {
                 None => self.input().peek_raw().is_none(),
             };
             if is_text_end {
-                return Err(Diagnostic::at_end(start, "unterminated 'case' statement")
-                    .with_detail(DiagnosticDetail::OpenCommand {
-                        keyword: "case",
-                        open_offset: start.start,
-                    }));
+                let eof_span = self.input().current_span();
+                return Err(
+                    Diagnostic::at_end(eof_span, "unterminated 'case' statement").with_detail(
+                        DiagnosticDetail::OpenCommand {
+                            keyword: "case",
+                            open_offset: start.start,
+                        },
+                    ),
+                );
             }
             if self.has_peeked() {
                 let span = self.peek(true)?.span;
