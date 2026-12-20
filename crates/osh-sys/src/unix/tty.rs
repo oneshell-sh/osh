@@ -324,8 +324,14 @@ pub(super) fn setup_pty_child(slave_fd: Fd) -> Result<(), SysError> {
 
 fn ioctl_tiocsctty_retry(slave_fd: Fd) -> Result<(), SysError> {
     for attempt in 0..=TERMIOS_MAX_RETRIES {
+        #[allow(
+            clippy::unnecessary_cast,
+            clippy::cast_lossless,
+            reason = "TIOCSCTTY integer width varies across Unix targets"
+        )]
+        let req = libc::TIOCSCTTY as _;
         // SAFETY: `slave_fd` is an open PTY slave; `TIOCSCTTY` takes integer arg `0`.
-        if unsafe { libc::ioctl(slave_fd.as_raw(), libc::TIOCSCTTY, 0 as libc::c_int) } == 0 {
+        if unsafe { libc::ioctl(slave_fd.as_raw(), req, 0 as libc::c_int) } == 0 {
             return Ok(());
         }
         let err = SysError::last_os_error("ioctl(TIOCSCTTY)");

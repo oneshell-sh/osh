@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-/// Observable lifecycle event emitted by [`super::CodeArena`] matching
+/// Observable lifecycle event emitted by `CodeArena` matching
 /// `docs/tla/JitCodeArenaLifecycle.tla`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ArenaTraceEvent {

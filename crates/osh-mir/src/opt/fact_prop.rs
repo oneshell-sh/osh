@@ -1,7 +1,7 @@
 //! Dominator-scoped integer fact propagation and non-escaping local load forwarding.
 //!
 //! Walks the dominator tree in preorder with an undo log (no per-block map clones).
-//! Propagates [`IntFact`] ranges from `ConstInt` and single-predecessor `Branch` edges
+//! Propagates `IntFact` ranges from `ConstInt` and single-predecessor `Branch` edges
 //! conditioned on `ICmp` (or negated `ICmp`), and forwards redundant `LoadLocalInt` /
 //! `LoadLocalBytes` on non-escaping slots to their dominating SSA value.
 

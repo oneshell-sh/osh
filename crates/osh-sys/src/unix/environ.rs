@@ -1,5 +1,6 @@
 //! The environment the process started with.
 
+#[cfg(not(target_os = "macos"))]
 use std::ffi::CStr;
 
 #[cfg(not(target_os = "macos"))]
