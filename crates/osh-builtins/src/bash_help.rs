@@ -511,13 +511,13 @@ fn show_help_list<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<(), V
             } else {
                 ' '
             };
-            let rsyn = if right.synopsis.len() > 37 {
+            let rsyn = if right.synopsis.len() > 36 {
                 format!("{}>", &right.synopsis[..36])
             } else {
                 right.synopsis.to_owned()
             };
             out.push_str(&format!(
-                "{lmark}{}  {rmark}{rsyn}\n",
+                "{lmark}{} {rmark}{rsyn}\n",
                 format_col(left.synopsis)
             ));
         } else {
@@ -561,8 +561,7 @@ pub(crate) fn builtin_help<W: OsWorld>(
     if rest.is_empty() {
         if let Err(err) = show_help_list(state, world) {
             if matches!(err, VmError::Sys(ref s) if s.errno() == crate::util::ERRNO_EBADF) {
-                write_builtin_stderr(state, world, "help", "write error: Bad file descriptor");
-                return Ok(ExitStatus::FAILURE);
+                return Ok(ExitStatus::SUCCESS);
             }
             return Err(err);
         }

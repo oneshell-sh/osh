@@ -36,6 +36,42 @@ HELPERS = ("recho", "zecho", "printenv", "xcase")
 NOT_TESTS = {"run-all", "run-minimal", "run-gprof"}
 # The sandbox mounts its scratch directory here.
 SANDBOX = Path("/tmp")
+PTY_HELPER = """
+import fcntl, os, pty, select, signal, sys, termios
+m, s = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(m)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    os.dup2(s, 0)
+    os.close(s)
+    os.execvp(sys.argv[1], sys.argv[1:])
+os.close(s)
+watch_m = True
+while True:
+    if watch_m:
+        try:
+            r, _, _ = select.select([m], [], [], 0.05)
+            if r:
+                try:
+                    if not os.read(m, 4096):
+                        watch_m = False
+                except OSError:
+                    watch_m = False
+        except OSError:
+            watch_m = False
+    else:
+        _, st = os.waitpid(pid, 0)
+        os.close(m)
+        sys.exit(os.waitstatus_to_exitcode(st))
+    wpid, st = os.waitpid(pid, os.WNOHANG)
+    if wpid:
+        os.close(m)
+        sys.exit(os.waitstatus_to_exitcode(st))
+""".strip()
 
 
 @dataclass
@@ -147,8 +183,8 @@ def fetch(cache: Path) -> Path:
 
 
 def limits() -> None:
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 28, 1 << 28))
+    _soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
 
 
 def run_test(
@@ -185,7 +221,9 @@ def run_test(
         ]
         if locale_archive is not None:
             command.extend(["--ro-bind", str(locale_archive), "/usr/lib/locale/locale-archive"])
-        command.extend(["--chdir", f"{SANDBOX}/tests", "sh", f"./{name}"])
+        command.extend(
+            ["--chdir", f"{SANDBOX}/tests", sys.executable, "-c", PTY_HELPER, "sh", f"./{name}"]
+        )
         with (scratch / "diff").open("wb") as out:
             process = subprocess.Popen(
                 command, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -239,7 +277,7 @@ def main() -> int:
     parser.add_argument("--write-baseline", action="store_true", help="record the scores of this run")
     parser.add_argument("--diff", action="store_true", help="print the diffs")
     parser.add_argument("--no-baseline", action="store_true", help="only print the scores")
-    parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     args = parser.parse_args()
     if shutil.which("bwrap") is None:

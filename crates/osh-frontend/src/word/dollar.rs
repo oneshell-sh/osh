@@ -39,8 +39,11 @@ pub fn parse_dollar_part<S: WordSyntax>(
             return Ok((WordPart::DoubleQuoted(parts), end));
         }
         b'{' => {
+            let posix = !S::ZSH
+                && (ctx.view.options.dialect == osh_core::DialectId::Posix
+                    || ctx.view.options.posix_aliases);
             let end = S::SCAN
-                .find_matching_param_brace(raw, start, in_double)
+                .find_matching_param_brace_in(raw, start, in_double, posix)
                 .ok_or_else(|| {
                     Diagnostic::unclosed(span, b'}', "unterminated '${...}' parameter expansion")
                 })?;

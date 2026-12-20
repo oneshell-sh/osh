@@ -111,10 +111,20 @@ pub(super) fn unset_array_element<W: OsWorld>(
             let expanded;
             let eff_key = if is_bash
                 && !state.get_bash_shopt("assoc_expand_once").unwrap_or(false)
-                && (key.contains(&b'$') || key.contains(&b'`') || key.contains(&b'\\'))
+                && (key.contains(&b'$')
+                    || key.contains(&b'`')
+                    || key.contains(&b'\\')
+                    || key.contains(&b'"')
+                    || key.contains(&b'\''))
             {
-                expanded = host.expand_text(state, world, osh_core::SmallBytes::from_slice(key))?;
-                expanded.as_bytes()
+                match host.expand_text(state, world, osh_core::SmallBytes::from_slice(key)) {
+                    Ok(res) => {
+                        expanded = res;
+                        expanded.as_bytes()
+                    }
+                    Err(_) if map.contains_key(key) => key,
+                    Err(err) => return Err(err),
+                }
             } else {
                 key
             };

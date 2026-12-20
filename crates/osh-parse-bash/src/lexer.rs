@@ -89,6 +89,7 @@ impl<'src, 'view, 'c> Lexer<'src, 'view, 'c> {
         out: &mut Vec<u8>,
         mark: Mark,
     ) -> Result<(), Diagnostic> {
+        self.input.copy(1, out);
         self.input.scan_shell_parens(out, mark)?;
         let (finished, _) = self.scan_word_from(std::mem::take(out), false, false, mark)?;
         *out = finished;

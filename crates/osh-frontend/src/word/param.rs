@@ -157,8 +157,17 @@ fn parse_replace_op<S: WordSyntax>(
     span: Span,
     ctx: &mut WordCtx<'_, '_, S>,
 ) -> Result<ParamOp, Diagnostic> {
-    // Bash reads a `'` in the pattern as a quote even if the expansion is in double quotes.
-    let (pattern, replacement) = S::SCAN.split_replacement(source, in_double && S::ZSH);
+    // Bash reads a `'` in the pattern as a quote even if the expansion is in double quotes,
+    // and in `${var/pat/repl}` or `${var//pat/repl}` a leading `/` starts the pattern.
+    let (pattern, replacement) = if !S::ZSH
+        && matches!(mode, ReplaceMode::First | ReplaceMode::All)
+        && source.starts_with(b"/")
+    {
+        let (rest_pat, repl) = S::SCAN.split_replacement(&source[1..], false);
+        (&source[..1 + rest_pat.len()], repl)
+    } else {
+        S::SCAN.split_replacement(source, in_double && S::ZSH)
+    };
     let pattern = alloc_pattern_subword(pattern, in_double, span, ctx)?;
     let replacement = if in_double && !S::ZSH {
         let word = parse_dquoted_subword(replacement, false, true, span, ctx)?;

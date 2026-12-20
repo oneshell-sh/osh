@@ -46,6 +46,23 @@ pub fn apply_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     unit: &HirUnit,
     redirs: &[RedirId],
 ) -> Result<SavedFdFrame, VmError> {
+    match apply_redirs_unrestored(ctx, unit, redirs) {
+        Ok(frame) => Ok(frame),
+        Err(boxed) => {
+            let (err, frame) = *boxed;
+            let _ = frame.restore(ctx.state, ctx.world);
+            Err(err)
+        }
+    }
+}
+
+/// Applies redirections and on failure returns `Box<(err, partial_frame)>` BEFORE restoring
+/// saved FDs, allowing callers to emit diagnostics while prior redirections (e.g. `2>&1`) hold.
+pub(crate) fn apply_redirs_unrestored<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    redirs: &[RedirId],
+) -> Result<SavedFdFrame, Box<(VmError, SavedFdFrame)>> {
     if redirs.is_empty() {
         ctx.vm.pipe_multio_in = false;
         ctx.vm.pipe_multio_out = false;
@@ -60,8 +77,7 @@ pub fn apply_redirs<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
 
     if let Err(err) = res {
-        let _ = frame.restore(ctx.state, ctx.world);
-        return Err(err);
+        return Err(Box::new((err, frame)));
     }
     Ok(frame)
 }

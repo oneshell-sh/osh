@@ -8,6 +8,9 @@ pub mod locale;
 pub mod mock;
 #[cfg(unix)]
 mod read_buf;
+#[cfg(unix)]
+#[path = "unix/resource.rs"]
+pub mod resource;
 pub mod signal;
 pub mod types;
 #[cfg(unix)]
@@ -32,6 +35,11 @@ pub enum DirEntryKind {
     Unknown,
 }
 
+#[cfg(unix)]
+pub use resource::{
+    CtypeLocale, MbStep, RlimitKind, eaccess_exec, get_rlimit as get_resource_limit,
+    set_rlimit as set_resource_limit,
+};
 pub use types::{
     CpuTimes, DirEntry, FdAction, FileMeta, ForkOutcome, KillTarget, OpenFlags, OsWorld, PollReady,
     SavedTermios, SigDisp, SignalSet, SignalSetIter, SpawnSpec, SysError, WaitOpts, WaitStatus,

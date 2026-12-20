@@ -237,6 +237,10 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
         .rest()
         .first()
         .map_or(b"MAPFILE".as_slice(), SmallBytes::as_bytes);
+    if target_name.is_empty() {
+        write_builtin_stderr(state, world, "mapfile", "empty array variable name");
+        return Ok(ExitStatus::MISUSE);
+    }
     if !is_valid_ident(target_name) {
         write_builtin_stderr(
             state,
@@ -284,11 +288,12 @@ pub(crate) fn builtin_mapfile<W: OsWorld>(
             let _ = world.close_fd(probe);
         }
         Err(e) => {
+            let reason = osh_sys::SysError::new(e.errno(), "").reason();
             write_builtin_stderr(
                 state,
                 world,
                 "mapfile",
-                &format!("{}: invalid file descriptor: {e}", in_fd.as_raw()),
+                &format!("{}: invalid file descriptor: {reason}", in_fd.as_raw()),
             );
             return Ok(ExitStatus::FAILURE);
         }

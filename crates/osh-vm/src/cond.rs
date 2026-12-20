@@ -6,7 +6,10 @@ pub(crate) mod posix_ere;
 
 pub use file_test::{eval_file_binary, eval_file_unary};
 pub use helpers::is_nameref;
-use helpers::{example_infix_ex_enabled, pcre_cond_enabled};
+use helpers::{
+    cmp_arith_vals, example_infix_ex_enabled, expand_bash_cond_pattern, has_literal_cond_bracket,
+    pcre_cond_enabled,
+};
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_hir::{
     ArrayInitItem, AssignRhs, AssignTarget, CondExpr, CondId, FlowControl, HirUnit, ListOp,
@@ -393,7 +396,13 @@ fn eval_unary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
     let matched = match op {
         b"-z" => raw.is_empty(),
         b"-n" => !raw.is_empty(),
-        b"-v" => crate::expand::var_ref::is_set(ctx, raw)?,
+        b"-v" => {
+            if has_literal_cond_bracket(unit, arg_id) {
+                crate::expand::var_ref::is_set_cond(ctx, raw)?
+            } else {
+                crate::expand::var_ref::is_set(ctx, raw)?
+            }
+        }
         b"-R" if ctx.state.policy.dialect == osh_core::DialectId::Bash => {
             is_nameref(ctx.state, raw)
         }
@@ -433,10 +442,29 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
             CondOutcome::False
         }
     };
+    if ctx.state.policy.dialect == DialectId::Bash
+        && matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge")
+    {
+        let (lhs_text, lhs_res) = crate::arith::expand_arith_string(ctx, unit, lhs_id)?;
+        let (rhs_text, rhs_res) = crate::arith::expand_arith_string(ctx, unit, rhs_id)?;
+        xtrace::cond_term(ctx, Some(lhs_text.as_bytes()), op, rhs_text.as_bytes());
+        let (a, b) = match lhs_res.and_then(|a| Ok((a, rhs_res?))) {
+            Ok(operands) => operands,
+            Err(err) => {
+                crate::vm::diag::report_arith_error(ctx.state, ctx.world, "[[", err)?;
+                return Ok(CondOutcome::False);
+            }
+        };
+        return Ok(to_outcome(cmp_arith_vals(op, a, b)));
+    }
     let lhs = expand_cond_word_maybe_glob(ctx, unit, lhs_id)?;
     match op {
         b"==" | b"=" | b"!=" => {
-            let pat_bytes = expand_word_pattern(ctx, unit, rhs_id)?;
+            let pat_bytes = if ctx.state.policy.dialect == DialectId::Bash {
+                expand_bash_cond_pattern(ctx, unit, rhs_id)?
+            } else {
+                expand_word_pattern(ctx, unit, rhs_id)?
+            };
             xtrace::cond_term(ctx, Some(lhs.as_bytes()), op, pat_bytes.as_bytes());
             let pb = pat_bytes.as_bytes();
             let nocase = ctx.state.policy.glob_nocase || ctx.state.bash_nocasematch();
@@ -563,34 +591,7 @@ fn eval_binary_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
                     return Ok(CondOutcome::False);
                 }
             };
-            let cmp = if matches!(a, crate::arith::ArithVal::Float(_))
-                || matches!(b, crate::arith::ArithVal::Float(_))
-            {
-                let af = a.to_float();
-                let bf = b.to_float();
-                match op {
-                    b"-eq" => af == bf,
-                    b"-ne" => af != bf,
-                    b"-lt" => af < bf,
-                    b"-le" => af <= bf,
-                    b"-gt" => af > bf,
-                    b"-ge" => af >= bf,
-                    _ => unreachable!(),
-                }
-            } else {
-                let ai = a.to_int();
-                let bi = b.to_int();
-                match op {
-                    b"-eq" => ai == bi,
-                    b"-ne" => ai != bi,
-                    b"-lt" => ai < bi,
-                    b"-le" => ai <= bi,
-                    b"-gt" => ai > bi,
-                    b"-ge" => ai >= bi,
-                    _ => unreachable!(),
-                }
-            };
-            Ok(to_outcome(cmp))
+            Ok(to_outcome(cmp_arith_vals(op, a, b)))
         }
         b"-ef" | b"-nt" | b"-ot" => {
             let rhs = expand_cond_word_maybe_glob(ctx, unit, rhs_id)?;

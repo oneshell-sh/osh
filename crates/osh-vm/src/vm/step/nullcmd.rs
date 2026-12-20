@@ -7,7 +7,7 @@ use osh_sys::{OsWorld, write_all_fd};
 use crate::arith::pure_builtin_head;
 use crate::error::VmError;
 use crate::expand::expand_word_fields;
-use crate::redir::apply_redirs;
+use crate::redir::apply_redirs_unrestored;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::exec::{build_external_spawn_spec, resolve_command_path};
@@ -110,19 +110,21 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     {
         ctx.vm
             .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
-        let redir_res = apply_redirs(ctx, unit, redirs);
+        let redir_res = apply_redirs_unrestored(ctx, unit, redirs);
         let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
         let mut saved = match redir_res {
             Ok(s) => s,
-            Err(err) => {
-                ctx.vm
-                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+            Err(boxed) => {
+                let (err, partial) = *boxed;
                 crate::vm::diag::write_diag_stderr(
                     ctx.state,
                     ctx.world,
                     None,
                     err.to_string().as_bytes(),
                 );
+                let _ = partial.restore(ctx.state, ctx.world);
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(Some(ExitStatus::FAILURE));
             }
@@ -182,19 +184,21 @@ pub(super) fn try_exec_nullcmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     ctx.vm
         .push_proc_sub_scope_for_redirs(ctx.state, unit, redirs);
-    let redir_res = apply_redirs(ctx, unit, redirs);
+    let redir_res = apply_redirs_unrestored(ctx, unit, redirs);
     let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved = match redir_res {
         Ok(s) => s,
-        Err(err) => {
-            ctx.vm
-                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+        Err(boxed) => {
+            let (err, partial) = *boxed;
             crate::vm::diag::write_diag_stderr(
                 ctx.state,
                 ctx.world,
                 None,
                 err.to_string().as_bytes(),
             );
+            let _ = partial.restore(ctx.state, ctx.world);
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(Some(ExitStatus::FAILURE));
         }

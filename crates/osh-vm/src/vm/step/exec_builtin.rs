@@ -7,7 +7,7 @@ use osh_sys::OsWorld;
 
 use crate::error::VmError;
 use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
-use crate::redir::apply_redirs;
+use crate::redir::apply_redirs_unrestored;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
@@ -48,11 +48,19 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
             .is_some_and(|&w| unit.arg_is(w, b"builtin"))
         && cmd.args.get(1).is_some_and(|&w| unit.arg_is(w, b"exec"))
         && is_unshadowed_builtin_cmd(ctx.state);
-    if !is_exec && !is_builtin_exec {
+    let is_command_exec = !is_exec
+        && !is_builtin_exec
+        && cmd
+            .args
+            .first()
+            .is_some_and(|&w| unit.arg_is(w, b"command"))
+        && !ctx.state.disabled_builtins.contains(b"command".as_slice())
+        && cmd.args[1..].iter().any(|&w| unit.arg_is(w, b"exec"));
+    if !is_exec && !is_builtin_exec && !is_command_exec {
         return Ok(None);
     }
 
-    let exec_hint = usize::from(is_builtin_exec);
+    let exec_hint = if is_builtin_exec { 1usize } else { 0usize };
     ctx.vm
         .push_proc_sub_scope_for_redirs(ctx.state, unit, &cmd.redirs);
     let mut argv: Vec<SmallBytes> = Vec::with_capacity(cmd.args.len());
@@ -81,14 +89,39 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Err(err);
     }
+    let mut use_std_path = false;
     let exec_pos = if is_builtin_exec
         && argv.first().map(SmallBytes::as_bytes) == Some(b"builtin")
         && argv.get(1).map(SmallBytes::as_bytes) == Some(b"exec")
     {
-        1usize
+        Some(1usize)
+    } else if is_command_exec && argv.first().map(SmallBytes::as_bytes) == Some(b"command") {
+        let mut p = 1usize;
+        let mut query = false;
+        while let Some(arg) = argv.get(p).map(SmallBytes::as_bytes) {
+            if arg == b"--" {
+                p += 1;
+                break;
+            }
+            if !arg.starts_with(b"-") || arg.len() == 1 {
+                break;
+            }
+            for &c in &arg[1..] {
+                match c {
+                    b'p' => use_std_path = true,
+                    b'v' | b'V' => query = true,
+                    _ => {}
+                }
+            }
+            p += 1;
+        }
+        (!query && argv.get(p).map(SmallBytes::as_bytes) == Some(b"exec")).then_some(p)
     } else if argv.first().map(SmallBytes::as_bytes) == Some(b"exec") {
-        0usize
+        Some(0usize)
     } else {
+        None
+    };
+    let Some(exec_pos) = exec_pos else {
         let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
         ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
         return Ok(None);
@@ -160,26 +193,22 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         idx += 1;
     }
 
-    let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
+    let redir_res = apply_redirs_unrestored(ctx, unit, &cmd.redirs);
     let ps = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved = match redir_res {
         Ok(s) => s,
-        Err(err) => {
-            ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
-            if matches!(
-                err,
-                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
-            ) {
-                return Err(err);
-            }
-            crate::vm::diag::write_redir_error(
+        Err(boxed) => {
+            let (err, partial) = *boxed;
+            crate::vm::diag::finish_redir_err(
                 ctx.vm,
                 ctx.state,
                 ctx.world,
                 unit,
                 &cmd.redirs,
-                &err,
-            );
+                err,
+                partial,
+            )?;
+            ctx.vm.cleanup_proc_subs(ctx.state, ctx.world, ps);
             ctx.state.last_status = ExitStatus::FAILURE;
             if (ctx.state.policy.dialect == DialectId::Posix
                 || ctx.state.hot_opt(osh_state::HotOptions::POSIX_BUILTINS))
@@ -274,10 +303,20 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     let argv0_env = crate::vm::unwind::adjust_owned_child_env(ctx.state, &mut envp, dec_shlvl);
 
     let command = rest[0].as_bytes();
+    let execfail =
+        is_bash && (ctx.state.get_bash_shopt("execfail").unwrap_or(false) || ctx.state.interactive);
     let program = if command.contains(&b'/') {
         NulFreeBytes::new(command).ok()
+    } else if use_std_path {
+        resolve_std_exec_path(ctx.world, command)
     } else {
-        resolve_command_path(ctx, command)
+        resolve_command_path(ctx, command).or_else(|| {
+            (!is_bash).then_some(()).and(None).or_else(|| {
+                NulFreeBytes::new(command)
+                    .ok()
+                    .filter(|p| ctx.world.stat(p).is_ok_and(|m| m.is_dir))
+            })
+        })
     };
     let Some(program) = program else {
         let _ = saved.restore(ctx.state, ctx.world);
@@ -285,7 +324,11 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
         let error = LaunchError::unresolved(ctx.state.policy.dialect, command);
         let status = error.report(ctx.state, ctx.world, command, Some("exec"));
         ctx.state.last_status = status;
-        return Err(VmError::Exit(status));
+        return if execfail {
+            Ok(Some(status))
+        } else {
+            Err(VmError::Exit(status))
+        };
     };
 
     if !clear_env {
@@ -323,15 +366,43 @@ pub(crate) fn try_exec_special_simple_cmd<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
 
     let spec = build_external_spawn_spec(ctx.state, program, c_argv, envp, Vec::new(), None);
+    let mut exec_spawn_failed = false;
     let status = match ctx.world.spawn_external(&spec) {
         Ok(pid) => wait_for_exit_status(ctx.world, pid),
         Err(error) => {
-            let error = LaunchError::new(ctx.state.policy.dialect, ctx.world, &spec.program, error);
-            error.report(ctx.state, ctx.world, command, None)
+            exec_spawn_failed = true;
+            let le = LaunchError::new(ctx.state.policy.dialect, ctx.world, &spec.program, error);
+            let builtin = if is_bash && command.contains(&b'/') {
+                None
+            } else {
+                Some("exec")
+            };
+            le.report(ctx.state, ctx.world, command, builtin)
         }
     };
     let _ = saved.restore(ctx.state, ctx.world);
     ctx.vm.cleanup_temp_files(ctx.state, ctx.world, temps);
     ctx.state.last_status = status;
-    Err(VmError::Exit(status))
+    if exec_spawn_failed && execfail {
+        Ok(Some(status))
+    } else {
+        Err(VmError::Exit(status))
+    }
+}
+
+fn resolve_std_exec_path<W: OsWorld>(world: &W, cmd: &[u8]) -> Option<NulFreeBytes> {
+    if cmd.is_empty() || cmd.contains(&0) {
+        return None;
+    }
+    for dir in ["/bin", "/usr/bin"] {
+        let cand = format!("{dir}/{}", String::from_utf8_lossy(cmd));
+        if let Ok(nfb) = NulFreeBytes::new(cand.as_bytes())
+            && world
+                .stat(&nfb)
+                .is_ok_and(|m| m.is_file && (m.mode & 0o111) != 0)
+        {
+            return Some(nfb);
+        }
+    }
+    None
 }

@@ -24,6 +24,14 @@ pub(super) fn try_eval_zero_clone_named<W: OsWorld, B: BuiltinDispatcher<W>>(
     let ParamTarget::Named(sym) = param.target else {
         return Ok(None);
     };
+    if ctx.state.policy.dialect == osh_core::DialectId::Bash
+        && matches!(
+            ctx.state.interner.try_resolve(sym),
+            Some(b"BASHOPTS" | b"SHELLOPTS")
+        )
+    {
+        return Ok(None);
+    }
     let mode = ctx.state.policy.scope_mode;
     let slot = match ctx.state.scopes.try_get(sym, mode) {
         Ok(Some(s)) => s,

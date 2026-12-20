@@ -272,8 +272,21 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                 && ctx.state.interner.try_resolve(var) == Some(b"BASH_ALIASES")
             {
                 let key = index.assoc_key(ctx, unit)?;
+                let key_bytes = key.as_bytes();
+                if key_bytes.is_empty()
+                    || key_bytes
+                        .iter()
+                        .any(|b| b"/$`\\\"' \t\n|&;()<>=".contains(b))
+                {
+                    let msg = format!(
+                        "`{}': invalid alias name",
+                        String::from_utf8_lossy(key_bytes)
+                    );
+                    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                    return Ok(());
+                }
                 let rhs_scalar = rhs.into_scalar();
-                let ksym = ctx.state.intern(key.as_bytes());
+                let ksym = ctx.state.intern(key_bytes);
                 let next_val = if append {
                     let existing = ctx
                         .state
@@ -286,6 +299,40 @@ fn write_element<W: OsWorld, B: BuiltinDispatcher<W>>(
                     rhs_scalar
                 };
                 ctx.state.aliases_mut().set_normal(ksym, next_val);
+                return Ok(());
+            }
+            if !env_prefix
+                && ctx.state.policy.dialect == DialectId::Bash
+                && ctx.state.interner.try_resolve(var) == Some(b"DIRSTACK")
+            {
+                let key = index.index_text(ctx, unit)?;
+                let raw_idx = coerce_scalar_to_arith(ctx, key.as_bytes(), 0)?.to_int();
+                let stack_len = ctx.state.dir_stack.len();
+                let total_len = stack_len + 1;
+                let eff_idx = if raw_idx < 0 {
+                    total_len as i64 + raw_idx
+                } else {
+                    raw_idx
+                };
+                if eff_idx < 0 {
+                    let msg = format!(
+                        "DIRSTACK[{}]: bad array subscript",
+                        String::from_utf8_lossy(key.as_bytes())
+                    );
+                    crate::vm::diag::write_diag_stderr(ctx.state, ctx.world, None, msg.as_bytes());
+                    return Ok(());
+                }
+                let idx_usize = eff_idx as usize;
+                let rhs_scalar = rhs.into_scalar();
+                if idx_usize >= 1 && idx_usize <= stack_len {
+                    let pos = stack_len - idx_usize;
+                    let next_val = if append {
+                        concat_bytes(ctx.state.dir_stack[pos].as_bytes(), rhs_scalar.as_bytes())
+                    } else {
+                        rhs_scalar
+                    };
+                    ctx.state.dir_stack[pos] = next_val;
+                }
                 return Ok(());
             }
             if !env_prefix

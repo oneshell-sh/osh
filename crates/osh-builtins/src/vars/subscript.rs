@@ -205,18 +205,29 @@ pub(super) fn exec_quoted_compound_array<W: OsWorld>(
     };
     if make_local {
         let loc = find_slot_location(state, sym, true);
+        let mut effective_add = non_ro_add;
+        let mut inherited_val = None;
+        if loc.is_none()
+            && state.policy.dialect == DialectId::Bash
+            && let Some((ov, oflags)) = super::inherit::inherited_slot_for_local(sym, opts, state)
+        {
+            inherited_val = ov;
+            effective_add |= oflags.difference(opts.remove_flags);
+        }
+        let is_assoc_effective = effective_add.contains(VarFlags::ASSOC)
+            || matches!(inherited_val, Some(Value::AssocArray(_)));
         if loc.is_none() {
             let empty_val = if !append {
-                Some(ensure_empty(opts.assoc))
+                Some(ensure_empty(is_assoc_effective))
             } else {
-                None
+                inherited_val
             };
-            if let Err(err) = state.scopes.declare_local(sym, empty_val, non_ro_add) {
+            if let Err(err) = state.scopes.declare_local(sym, empty_val, effective_add) {
                 report_var_state_err(state, world, cmd_name, &err);
                 return Ok(ExitStatus::FAILURE);
             }
         }
-        let _ = update_slot_flags(state, sym, non_ro_add, opts.remove_flags, None, true);
+        let _ = update_slot_flags(state, sym, effective_add, opts.remove_flags, None, true);
     } else {
         let exists = state.scopes.get(sym, mode).is_some();
         if !exists {

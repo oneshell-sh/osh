@@ -97,6 +97,11 @@ define_builtins![
     (b"alias", control::builtin_alias),
     (b"autoload", system::builtin_autoload, DialectMask::ZSH_ONLY),
     (b"bg", modules::builtin_bg),
+    (
+        b"bind",
+        crate::bash_ext::builtin_bind,
+        DialectMask::BASH_ONLY
+    ),
     (b"bindkey", zle_comp::builtin_bindkey, DialectMask::ZSH_ONLY),
     (b"break", control::builtin_break),
     (b"builtin", system::builtin_builtin),

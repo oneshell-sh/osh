@@ -51,6 +51,53 @@ pub(crate) fn effective_lc_collate(state: &ShellState) -> Option<SmallBytes> {
     None
 }
 
+/// Resolves the effective `LC_CTYPE` locale name from shell state (`LC_ALL` > `LC_CTYPE` > `LANG`).
+#[must_use]
+pub(crate) fn effective_lc_ctype(state: &ShellState) -> Option<SmallBytes> {
+    for name in [b"LC_ALL".as_slice(), b"LC_CTYPE", b"LANG"] {
+        if let Some(raw) = lookup_nonempty_locale_var(state, name) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+/// Expands a deferred [`osh_hir::WordPart::UnicodeEscape`] according to the active locale.
+pub(crate) fn expand_unicode_escape<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    ch: char,
+) -> Result<crate::expand::WordFragment, crate::error::VmError> {
+    if ctx.state.policy.dialect == osh_core::DialectId::Zsh {
+        if !ctx.state.is_utf8_locale() {
+            return Err(crate::error::VmError::Runtime(
+                "character not in range".to_owned(),
+            ));
+        }
+        let mut buf = [0u8; 4];
+        return Ok(crate::expand::WordFragment::Single(vec![
+            crate::expand::Segment {
+                bytes: SmallBytes::from_slice(ch.encode_utf8(&mut buf).as_bytes()),
+                quoted: true,
+                split_eligible: false,
+                glob_eligible: false,
+            },
+        ]));
+    }
+    let lc_ctype = effective_lc_ctype(ctx.state);
+    let bytes = osh_sys::encode_unicode_for_locale(
+        u32::from(ch),
+        lc_ctype.as_ref().map(SmallBytes::as_bytes),
+    );
+    Ok(crate::expand::WordFragment::Single(vec![
+        crate::expand::Segment {
+            bytes: SmallBytes::from(bytes),
+            quoted: true,
+            split_eligible: false,
+            glob_eligible: false,
+        },
+    ]))
+}
+
 /// Decodes the first valid UTF-8 scalar value at the start of `bytes`, ignoring any trailing invalid bytes.
 #[must_use]
 pub(crate) fn decode_first_utf8_char(bytes: &[u8]) -> Option<char> {

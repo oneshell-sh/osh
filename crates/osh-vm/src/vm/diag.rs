@@ -183,6 +183,44 @@ pub(crate) fn write_redir_error<W: OsWorld>(
     write_diag_stderr(state, world, None, err.to_string().as_bytes());
 }
 
+pub(crate) fn finish_redir_err<W: OsWorld>(
+    vm: &mut ShellVm,
+    state: &mut ShellState,
+    world: &mut W,
+    unit: &HirUnit,
+    redirs: &[RedirId],
+    err: VmError,
+    partial: crate::redir::SavedFdFrame,
+) -> Result<(), VmError> {
+    if matches!(
+        err,
+        VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+    ) {
+        let _ = partial.restore(state, world);
+        return Err(err);
+    }
+    write_redir_error(vm, state, world, unit, redirs, &err);
+    let _ = partial.restore(state, world);
+    Ok(())
+}
+
+pub(crate) fn handle_bash_argv_expand_err<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    err: VmError,
+) -> Result<ExitStatus, VmError> {
+    if let VmError::Arith(ref msg) = err
+        && msg.ends_with(": not a valid identifier")
+        && state.policy.dialect == DialectId::Bash
+        && !state.extra_option("posix", false)
+    {
+        write_diag_stderr(state, world, None, msg.as_bytes());
+        state.last_status = ExitStatus::FAILURE;
+        return Ok(ExitStatus::FAILURE);
+    }
+    Err(err)
+}
+
 fn format_deferred_comsub_eof(state: &ShellState, line: u32) -> Vec<u8> {
     let mut out = state.sh_diag_label().to_vec();
     if state.command_source == CommandSource::Argument && state.current_source_file.is_none() {

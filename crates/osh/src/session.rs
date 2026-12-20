@@ -413,16 +413,22 @@ impl<W: OsWorld> ShellSession<W> {
                 self.state.script_name = prev_script_name;
                 status
             }
-            Err(_) => {
+            Err(err) => {
                 let prog = if self.raw_argv0.is_empty() {
                     "osh".to_owned()
                 } else {
                     String::from_utf8_lossy(self.raw_argv0.as_bytes()).into_owned()
                 };
-                let msg = format!(
-                    "{prog}: can't open input file: {}\n",
-                    String::from_utf8_lossy(path)
-                );
+                let path_s = String::from_utf8_lossy(path);
+                let reason = match err {
+                    osh_vm::VmError::Sys(sys) => sys.reason(),
+                    other => other.to_string(),
+                };
+                let msg = if is_bash {
+                    format!("{prog}: {path_s}: {reason}\n")
+                } else {
+                    format!("{prog}: can't open input file: {path_s}\n")
+                };
                 write_stderr_all(&mut self.world, msg.as_bytes());
                 self.state.last_status = ExitStatus::NOT_FOUND;
                 ExitStatus::NOT_FOUND

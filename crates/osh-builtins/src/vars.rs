@@ -9,9 +9,11 @@ mod emulate;
 pub(crate) mod format;
 mod func_format;
 mod funcs;
+mod inherit;
 mod nameref;
 mod opts;
 mod pattern;
+mod slot_ops;
 mod subscript;
 mod tied;
 mod unset;
@@ -25,7 +27,7 @@ use apply::{GLOBAL_FRAME_IDX, TypesetOpts, apply_typeset_args};
 use bash_list::{Selection, list_assignments, list_declarations, print_declarations};
 pub(super) use format::print_vars_matching;
 use format::{PrintVarMode, list_functions, print_vars_with_mode};
-use funcs::list_bash_functions;
+use funcs::{export_bash_functions, list_bash_functions};
 use osh_core::{DialectId, ExitStatus, SmallBytes};
 use osh_state::{CaseMap, ScopeKind, ShellState, VarFlags};
 use osh_sys::OsWorld;
@@ -260,7 +262,13 @@ fn run_typeset<W: OsWorld>(
                     opts.functions_names_only = true;
                 }
             }
-            b'f' => {}
+            b'f' => {
+                opts.functions = true;
+                if !adding {
+                    opts.unexport = true;
+                }
+            }
+            b'I' if state.policy.dialect == DialectId::Bash => opts.inherit = adding,
             b'm' => {
                 opts.pattern_mode = true;
                 if !adding {
@@ -350,8 +358,18 @@ fn run_typeset<W: OsWorld>(
             }
             return Ok(ExitStatus::SUCCESS);
         }
+        if cmd_name == "export" {
+            return export_bash_functions(rest, opts.unexport, opts.print_mode, state, world);
+        }
         if state.policy.dialect != DialectId::Zsh {
-            return list_bash_functions(rest, opts.functions_names_only, state, world);
+            return list_bash_functions(
+                cmd_name,
+                rest,
+                opts.functions_names_only,
+                opts.print_mode,
+                state,
+                world,
+            );
         }
         return list_functions(
             rest,

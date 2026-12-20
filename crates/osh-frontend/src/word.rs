@@ -108,9 +108,22 @@ impl<'view, 'b, S: WordSyntax> WordCtx<'view, 'b, S> {
     /// Parses the code in the parentheses of a substitution, which Bash prints in its own style.
     fn parse_paren_code(&mut self, code: &[u8], span: Span) -> Result<StmtId, Diagnostic> {
         let code = self.locate_code(code, span);
+        let disable_aliases = !S::ZSH
+            && self.view.options.posix_aliases
+            && self.view.options.alias_mode != osh_core::AliasMode::Disabled;
+        let disabled_opts;
+        let view = if disable_aliases {
+            disabled_opts = osh_core::SyntaxOptions {
+                alias_mode: osh_core::AliasMode::Disabled,
+                ..*self.view.options
+            };
+            SyntaxView::new(&disabled_opts, self.view.aliases)
+        } else {
+            self.view
+        };
         let body = S::parse_code_with_heredocs(
             code,
-            &self.view,
+            &view,
             self.interner,
             self.unit,
             self.heredocs.as_deref_mut(),
@@ -300,6 +313,8 @@ pub trait WordSyntax: Sized {
 enum WordMode {
     /// Everything.
     Normal,
+    /// A conditional word inside `[[ ... ]]`: globs and process substitutions, except inside `[...]`.
+    Cond,
     /// The value of an assignment: no globs and no braces.
     AssignRhs,
     /// A pattern: no tildes and no process substitutions.
@@ -321,6 +336,19 @@ pub fn parse_word_expr<S: WordSyntax>(
     ctx: &mut WordCtx<'_, '_, S>,
 ) -> Result<WordExpr, Diagnostic> {
     parse_word(raw, span, ctx, WordMode::Normal)
+}
+
+/// Parses a word inside `[[ ... ]]`, treating `<(...)`/`>(...)` inside `[...]` as literal text.
+///
+/// # Errors
+///
+/// Returns a [`Diagnostic`] if a quote or an expansion in the word is malformed.
+pub fn parse_cond_word<S: WordSyntax>(
+    raw: &[u8],
+    span: Span,
+    ctx: &mut WordCtx<'_, '_, S>,
+) -> Result<WordExpr, Diagnostic> {
+    parse_word(raw, span, ctx, WordMode::Cond)
 }
 
 /// Parses the value of an assignment, which has no globs and no braces.
@@ -388,11 +416,14 @@ fn parse_word<S: WordSyntax>(
     mode: WordMode,
 ) -> Result<WordExpr, Diagnostic> {
     let options = ctx.view.options;
-    let globs = matches!(mode, WordMode::Normal | WordMode::Pattern);
+    let globs = matches!(mode, WordMode::Normal | WordMode::Cond | WordMode::Pattern);
     if !raw.is_empty() && raw.iter().all(|&b| is_plain(b)) {
         return Ok(WordExpr::literal(raw, !globs));
     }
-    let has_files = matches!(mode, WordMode::Normal | WordMode::AssignRhs);
+    let has_files = matches!(
+        mode,
+        WordMode::Normal | WordMode::Cond | WordMode::AssignRhs
+    );
     let mut out = WordBuilder::new(!globs);
     // `name=` gives the rest of a word the tildes of an assignment.
     let assigns = mode == WordMode::AssignRhs;
@@ -417,6 +448,7 @@ fn parse_word<S: WordSyntax>(
         match b {
             b'<' | b'>' | b'='
                 if has_files
+                    && !(mode == WordMode::Cond && pos < bracket_end)
                     && next == Some(b'(')
                     && (b != b'=' || (S::ZSH && pos == 0))
                     && ctx.has_extensions()

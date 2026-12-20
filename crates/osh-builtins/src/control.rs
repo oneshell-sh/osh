@@ -9,6 +9,7 @@ use osh_state::{CallSite, Message, ShellState, TrapTrigger};
 use osh_sys::{OsWorld, SysError};
 use osh_vm::{ControlFlow, EvalHost, VmError};
 
+use crate::flags::FlagParser;
 use crate::test_expr::run_test;
 use crate::util::{
     CountArg, count_arg, get_var_scalar, write_all_fd, write_builtin_stderr, write_shell_stderr,
@@ -99,6 +100,9 @@ pub(crate) fn builtin_return<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    if state.policy.dialect == DialectId::Bash && args.len() > 1 {
+        let _ = count_arg("return", args, state, world, host)?;
+    }
     let in_func_or_source =
         state.in_function() || state.eval_context.iter().any(|c| c.as_bytes() == b"file");
     if state.policy.dialect == osh_core::DialectId::Bash && !in_func_or_source {
@@ -198,10 +202,24 @@ pub(crate) fn builtin_eval<W: OsWorld>(
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
     let is_zsh = state.policy.dialect == DialectId::Zsh;
-    let args = match args.first().map(SmallBytes::as_bytes) {
-        Some(b"--") => &args[1..],
-        Some(b"-") if is_zsh => &args[1..],
-        _ => args,
+    let is_bash = state.policy.dialect == DialectId::Bash;
+    let args = if is_bash {
+        let mut fp = FlagParser::new(args).with_single_dash();
+        if let Some((_, c)) = fp.next_flag() {
+            let st = fp.bad_option(state, world, "eval", c);
+            state.last_status = st;
+            if !state.interactive && state.extra_option("posix", false) {
+                return Err(VmError::Exit(st));
+            }
+            return Ok(st);
+        }
+        fp.rest()
+    } else {
+        match args.first().map(SmallBytes::as_bytes) {
+            Some(b"--") => &args[1..],
+            Some(b"-") if is_zsh => &args[1..],
+            _ => args,
+        }
     };
     if args.is_empty() {
         return Ok(ExitStatus::SUCCESS);
@@ -382,15 +400,31 @@ fn run_source<W: OsWorld>(
             arg_idx += 1;
             break;
         }
+        if state.policy.dialect == DialectId::Bash && b.starts_with(b"-") && b.len() > 1 {
+            let flag = b[1];
+            let fp = FlagParser::new(&args[arg_idx..arg_idx + 1]);
+            let st = fp.bad_option(state, world, cmd_name, flag);
+            if posix_fatal {
+                state.last_status = st;
+                return Err(VmError::Exit(st));
+            }
+            return Ok(st);
+        }
         break;
     }
     let Some(file) = args.get(arg_idx) else {
-        write_builtin_stderr(state, world, cmd_name, "not enough arguments");
+        let st = if state.policy.dialect == DialectId::Bash {
+            write_builtin_stderr(state, world, cmd_name, "filename argument required");
+            crate::usage::report_usage(cmd_name, state, world)
+        } else {
+            write_builtin_stderr(state, world, cmd_name, "not enough arguments");
+            ExitStatus::FAILURE
+        };
         if posix_fatal {
-            state.last_status = ExitStatus::FAILURE;
-            return Err(VmError::Exit(ExitStatus::FAILURE));
+            state.last_status = st;
+            return Err(VmError::Exit(st));
         }
-        return Ok(ExitStatus::FAILURE);
+        return Ok(st);
     };
     if state.policy.dialect == DialectId::Bash
         && state.hot_opt(osh_state::HotOptions::RESTRICTED)
@@ -442,6 +476,44 @@ fn run_source<W: OsWorld>(
             ExitStatus::FAILURE
         });
     };
+    let is_dir_source = state.policy.dialect != DialectId::Zsh
+        && NulFreeBytes::new(resolved.as_bytes())
+            .ok()
+            .and_then(|p| world.stat(&p).ok())
+            .is_some_and(|m| m.is_dir);
+    if is_dir_source {
+        let msg = format!(
+            "{}: is a directory",
+            String::from_utf8_lossy(resolved.as_bytes())
+        );
+        write_builtin_stderr(state, world, cmd_name, &msg);
+        if posix_fatal {
+            state.last_status = ExitStatus::FAILURE;
+            return Err(VmError::Exit(ExitStatus::FAILURE));
+        }
+        return Ok(ExitStatus::FAILURE);
+    }
+    if state.policy.dialect == DialectId::Bash
+        && let Ok(nfb) = NulFreeBytes::new(resolved.as_bytes())
+        && world.stat(&nfb).is_ok_and(|m| m.is_file)
+        && let Ok(fd) = world.open_fd(&nfb, osh_sys::OpenFlags::READ_ONLY, 0)
+    {
+        let mut head = [0u8; 256];
+        let n = world.read_fd(fd, &mut head).unwrap_or(0);
+        let _ = world.close_fd(fd);
+        if head[..n].contains(&0) {
+            let p = String::from_utf8_lossy(resolved.as_bytes());
+            write_builtin_stderr(
+                state,
+                world,
+                cmd_name,
+                &format!("{p}: cannot execute binary file"),
+            );
+            let st = ExitStatus(126);
+            state.last_status = st;
+            return Ok(st);
+        }
+    }
     let is_empty_source = NulFreeBytes::new(resolved.as_bytes())
         .ok()
         .and_then(|p| world.stat(&p).ok())

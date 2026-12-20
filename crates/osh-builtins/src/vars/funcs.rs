@@ -88,10 +88,81 @@ pub(super) fn list_functions<W: OsWorld>(
     })
 }
 
+/// `export -f [name ...]` / `export -fn [name ...]`.
+pub(super) fn export_bash_functions<W: OsWorld>(
+    names: &[SmallBytes],
+    unexport: bool,
+    print_mode: bool,
+    state: &mut ShellState,
+    world: &mut W,
+) -> Result<ExitStatus, VmError> {
+    if names.is_empty() {
+        let mut exported: Vec<&[u8]> = state
+            .scopes
+            .bash_exported_funcs
+            .iter()
+            .filter_map(|(sym, _)| state.interner.try_resolve(*sym))
+            .collect();
+        exported.sort_unstable();
+        let mut out = Vec::new();
+        for name in exported {
+            out.extend_from_slice(if print_mode {
+                b"export -f "
+            } else {
+                b"declare -fx "
+            });
+            out.extend_from_slice(name);
+            out.push(b'\n');
+        }
+        write_all_fd(world, Fd::STDOUT, &out)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+    let mut status = ExitStatus::SUCCESS;
+    for arg in names {
+        let name = arg.as_bytes();
+        if name.is_empty() || name.contains(&b'=') || name.contains(&b'/') {
+            write_builtin_stderr(
+                state,
+                world,
+                "export",
+                &format!("{}: cannot export", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        }
+        let sym = state.intern(name);
+        if unexport {
+            state.scopes.remove_exported_bash_func(sym);
+            continue;
+        }
+        let Some(entry) = state.functions.get(sym) else {
+            write_builtin_stderr(
+                state,
+                world,
+                "export",
+                &format!("{}: not a function", String::from_utf8_lossy(name)),
+            );
+            status = ExitStatus::FAILURE;
+            continue;
+        };
+        if let Ok(hir) = entry.try_hir() {
+            let formatted =
+                osh_hir::bash_text::format_bash_function(b"", hir, entry.root, &state.interner);
+            let trimmed = formatted.strip_prefix(b" ").unwrap_or(&formatted);
+            state
+                .scopes
+                .set_exported_bash_func(sym, SmallBytes::from_slice(trimmed));
+        }
+    }
+    Ok(status)
+}
+
 /// `declare -f [name ...]`, or `declare -F [name ...]` if `names_only`.
 pub(super) fn list_bash_functions<W: OsWorld>(
+    cmd_name: &str,
     names: &[SmallBytes],
     names_only: bool,
+    print_mode: bool,
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
@@ -127,7 +198,13 @@ pub(super) fn list_bash_functions<W: OsWorld>(
                 out.push(b'\n');
             }
             Some(entry) => format_function_entry(name.as_bytes(), entry, None, state, &mut out),
-            None => status = ExitStatus::FAILURE,
+            None => {
+                if print_mode {
+                    let msg = format!("{}: not found", String::from_utf8_lossy(name.as_bytes()));
+                    write_builtin_stderr(state, world, cmd_name, &msg);
+                }
+                status = ExitStatus::FAILURE;
+            }
         }
     }
     write_all_fd(world, Fd::STDOUT, &out)?;

@@ -271,6 +271,15 @@ fn main() {
             }
         }
 
+        if is_bash
+            && !interactive
+            && !config.restricted
+            && !session.state.extra_option("posix", false)
+            && let Some(bash_env) = lookup_non_empty_var(&session.state, b"BASH_ENV")
+        {
+            session.source_rc_if_exists(&bash_env);
+        }
+
         if !is_bash {
             for stage in [
                 RcStage::Zshenv,

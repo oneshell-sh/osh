@@ -167,6 +167,15 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
+    let args = if state.policy.dialect == DialectId::Bash {
+        let mut fp = FlagParser::new(args);
+        if let Some((_, c)) = fp.next_flag() {
+            return Ok(fp.bad_option(state, world, "builtin", c));
+        }
+        fp.rest()
+    } else {
+        args
+    };
     let Some(name) = args.first() else {
         return Ok(ExitStatus::SUCCESS);
     };
@@ -180,15 +189,13 @@ pub(crate) fn builtin_builtin<W: OsWorld>(
         || !crate::zmodload_features::is_catalog_builtin_enabled(state, name.as_bytes())
         || state.disabled_builtins.contains(name.as_bytes())
     {
-        write_builtin_stderr(
-            state,
-            world,
-            "builtin",
-            &format!(
-                "no such builtin: {}",
-                String::from_utf8_lossy(name.as_bytes())
-            ),
-        );
+        let s = String::from_utf8_lossy(name.as_bytes());
+        let msg = if state.policy.dialect == DialectId::Bash {
+            format!("{s}: not a shell builtin")
+        } else {
+            format!("no such builtin: {s}")
+        };
+        write_builtin_stderr(state, world, "builtin", &msg);
         return Ok(ExitStatus::FAILURE);
     }
     dispatch_builtin(name.as_bytes(), &args[1..], state, world, host)

@@ -101,7 +101,7 @@ pub(crate) fn resolve_bash_param<W: OsWorld, B: BuiltinDispatcher<W>>(
             ParamVal::Array(
                 current
                     .into_iter()
-                    .chain(state.dir_stack.iter().cloned())
+                    .chain(state.dir_stack.iter().rev().cloned())
                     .collect(),
             )
         }

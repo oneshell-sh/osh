@@ -5,7 +5,10 @@ mod brace;
 mod brace_stage;
 mod hist_subst;
 
-use bash_glob::{compile_globignore, finish_nomatch, has_glob_meta_field, parse_bash_globsort};
+use bash_glob::{
+    compile_globignore, expand_bash_dirstack_tilde, finish_nomatch, has_glob_meta_field,
+    parse_bash_globsort,
+};
 pub(crate) use brace::expand_brace;
 pub(crate) use brace_stage::{expand_parts_with_braces, parts_have_brace_syntax};
 
@@ -43,6 +46,11 @@ pub(super) fn expand_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
         }),
         TildePrefix::OldPwd => lookup_scalar(b"OLDPWD").unwrap_or_else(|| SmallBytes::from("~-")),
         TildePrefix::User(user) => {
+            if ctx.state.policy.dialect == DialectId::Bash
+                && let Some(dir) = expand_bash_dirstack_tilde(ctx, user.as_bytes())
+            {
+                return dir;
+            }
             if lookup_scalar(b"USER").as_ref() == Some(user)
                 && let Some(home) = lookup_scalar(b"HOME")
             {

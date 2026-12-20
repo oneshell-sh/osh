@@ -553,9 +553,6 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             *status = ExitStatus::FAILURE;
             return Ok(None);
         }
-        if val_opt.is_none() && !opts.array && !opts.assoc && !opts.remove_flags.is_empty() {
-            return Ok(None);
-        }
         if (opts.array || opts.assoc) && val_opt.is_none() {
             state.scopes.remove_nameref_attr(
                 nr_fi,
@@ -661,7 +658,7 @@ pub(super) fn process_bash_nameref<W: OsWorld>(
             target_sym,
             None,
             opts.add_flags,
-            opts.remove_flags,
+            opts.remove_flags.difference(VarFlags::READONLY),
         );
         return Ok(None);
     }

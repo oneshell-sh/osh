@@ -44,18 +44,25 @@ pub(super) fn apply_param_op<W: OsWorld, B: BuiltinDispatcher<W>>(
         ParamOp::None => Ok(val),
         ParamOp::Length => {
             let indexing = active_str_indexing(ctx);
-            let count = match flags.length_unit {
-                None => param_val_len(&val, indexing),
-                Some(LengthUnit::Chars) => {
-                    param_val_len(&ParamVal::Scalar(val.to_scalar(b" ")), indexing)
-                }
-                Some(unit) => {
-                    let sep = match &flags.split {
-                        Some(text) => Some(eval_flag_text(ctx, text)?),
-                        None => None,
-                    };
-                    let sep = sep.as_ref().map(SmallBytes::as_bytes);
-                    ops::count_words_zsh(&val, sep, unit == LengthUnit::AllWords)
+            let count = if ctx.state.policy.dialect == DialectId::Bash
+                && matches!(param.subscript, Some(Subscript::At | Subscript::Star))
+                && matches!(val, ParamVal::Scalar(_))
+            {
+                1
+            } else {
+                match flags.length_unit {
+                    None => param_val_len(&val, indexing),
+                    Some(LengthUnit::Chars) => {
+                        param_val_len(&ParamVal::Scalar(val.to_scalar(b" ")), indexing)
+                    }
+                    Some(unit) => {
+                        let sep = match &flags.split {
+                            Some(text) => Some(eval_flag_text(ctx, text)?),
+                            None => None,
+                        };
+                        let sep = sep.as_ref().map(SmallBytes::as_bytes);
+                        ops::count_words_zsh(&val, sep, unit == LengthUnit::AllWords)
+                    }
                 }
             };
             Ok(ParamVal::Scalar(SmallBytes::from(count.to_string())))

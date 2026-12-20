@@ -117,7 +117,7 @@ impl ScopeStack {
         self.frame_storage_pool.push((slots, index));
     }
 
-    pub(crate) fn mark_export_change(&mut self, frame_idx: usize) {
+    pub fn mark_export_change(&mut self, frame_idx: usize) {
         self.frames[frame_idx].touched_export = true;
         self.invalidate_env_cache();
     }
@@ -469,6 +469,9 @@ impl ScopeStack {
         } else {
             self.export_env_pairs_slow(interner)
         };
+        if !self.bash_exported_funcs.is_empty() {
+            self.append_exported_bash_funcs(interner, &mut envp);
+        }
         envp.sort_unstable();
         envp
     }

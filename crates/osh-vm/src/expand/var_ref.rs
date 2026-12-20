@@ -92,13 +92,15 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
             val => val?,
         };
         if matches!(val, ParamVal::Unset) {
-            if matches!(
-                outer.op,
-                osh_hir::ParamOp::Default { .. }
-                    | osh_hir::ParamOp::Alternate { .. }
-                    | osh_hir::ParamOp::AssignDefault { .. }
-                    | osh_hir::ParamOp::ErrorIfUnset { .. }
-            ) {
+            if !matches!(inner.target, ParamTarget::Named(_))
+                && matches!(
+                    outer.op,
+                    osh_hir::ParamOp::Default { .. }
+                        | osh_hir::ParamOp::Alternate { .. }
+                        | osh_hir::ParamOp::AssignDefault { .. }
+                        | osh_hir::ParamOp::ErrorIfUnset { .. }
+                )
+            {
                 return Ok(Followed {
                     unit: HirUnit::new(ctx.state.policy.dialect),
                     param: outer.clone(),
@@ -168,10 +170,26 @@ pub(super) fn follow<W: OsWorld, B: BuiltinDispatcher<W>>(
     })
 }
 
-/// `-v text`: whether `text` names a parameter or an element that has a value.
+/// `-v text`: whether `text` names a parameter or an element that has a value (`test -v`).
 pub(crate) fn is_set<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     text: &[u8],
+) -> Result<bool, VmError> {
+    is_set_inner(ctx, text, true)
+}
+
+/// `-v text` inside `[[ -v ... ]]` where word expansion already evaluated the subscript once.
+pub(crate) fn is_set_cond<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    text: &[u8],
+) -> Result<bool, VmError> {
+    is_set_inner(ctx, text, false)
+}
+
+fn is_set_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    text: &[u8],
+    allow_assoc_reexpand: bool,
 ) -> Result<bool, VmError> {
     if ctx.state.policy.dialect == DialectId::Bash
         && let Some(open) = text.iter().position(|&b| b == b'[')
@@ -190,10 +208,13 @@ pub(crate) fn is_set<W: OsWorld, B: BuiltinDispatcher<W>>(
             });
         if is_assoc {
             let expanded_sub;
-            let eff_sub = if ctx.state.get_bash_shopt("assoc_expand_once") != Some(true)
-                && sub.contains(&b'$')
-                && !sub.windows(2).any(|w| w == b"$(")
-                && !sub.contains(&b'`')
+            let eff_sub = if allow_assoc_reexpand
+                && ctx.state.get_bash_shopt("assoc_expand_once") != Some(true)
+                && (sub.contains(&b'$')
+                    || sub.contains(&b'`')
+                    || sub.contains(&b'\\')
+                    || sub.contains(&b'"')
+                    || sub.contains(&b'\''))
             {
                 expanded_sub = ctx.host.expand_text(
                     ctx.state,

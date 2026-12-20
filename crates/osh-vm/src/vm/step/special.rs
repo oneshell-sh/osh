@@ -156,7 +156,7 @@ pub(crate) fn step_select_next<W: OsWorld>(
             .and_then(|idx| items.get(idx))
             .cloned()
             .unwrap_or_default();
-        assign_for_var(state, world, host, var, chosen)?;
+        assign_bash_or_zsh_for_var(state, world, host, var, chosen)?;
         return Ok(());
     }
 }
@@ -207,15 +207,93 @@ pub(crate) fn step_for_in_next<W: OsWorld>(
             }
             let first_v = vals.remove(0);
             trace_loop_value(state, world, host, var, first_v.as_bytes());
-            assign_for_var(state, world, host, var, first_v)?;
+            assign_bash_or_zsh_for_var(state, world, host, var, first_v)?;
             for (&ev_sym, ev_val) in extra_vars.iter().zip(vals) {
                 trace_loop_value(state, world, host, ev_sym, ev_val.as_bytes());
-                assign_for_var(state, world, host, ev_sym, ev_val)?;
+                assign_bash_or_zsh_for_var(state, world, host, ev_sym, ev_val)?;
             }
         }
         None => frame.pc = exit_pc as usize,
     }
     Ok(())
+}
+
+pub(crate) fn validate_bash_loop_ident<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    unit: &HirUnit,
+    stmt: StmtId,
+) -> Result<(), VmError> {
+    if state.policy.dialect != DialectId::Bash {
+        return Ok(());
+    }
+    let var = match unit.stmt(stmt).map(|(s, _)| s) {
+        Some(Stmt::Loop(osh_hir::LoopStmt::ForIn { var, .. }))
+        | Some(Stmt::Loop(osh_hir::LoopStmt::Select { var, .. })) => *var,
+        _ => return Ok(()),
+    };
+    if let Some(name) = state.interner.try_resolve(var) {
+        let valid = !name.is_empty()
+            && !name[0].is_ascii_digit()
+            && name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid {
+            let s = String::from_utf8_lossy(name);
+            let msg = format!("`{s}': not a valid identifier");
+            crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
+            state.last_status = ExitStatus::FAILURE;
+            if state.extra_option("posix", false) && !state.interactive {
+                return Err(VmError::Exit(ExitStatus::FAILURE));
+            }
+            return Err(VmError::Aborted(ExitStatus::FAILURE));
+        }
+    }
+    Ok(())
+}
+
+fn assign_bash_or_zsh_for_var<W: OsWorld>(
+    state: &mut ShellState,
+    world: &mut W,
+    host: &mut dyn EvalHost<W>,
+    var: osh_core::Symbol,
+    val: SmallBytes,
+) -> Result<(), VmError> {
+    if state.policy.dialect == DialectId::Bash {
+        if let Some(name) = state.interner.try_resolve(var) {
+            let valid = !name.is_empty()
+                && !name[0].is_ascii_digit()
+                && name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid {
+                let s = String::from_utf8_lossy(name);
+                let msg = format!("`{s}': not a valid identifier");
+                crate::vm::diag::write_diag_stderr(state, world, None, msg.as_bytes());
+                state.last_status = ExitStatus::FAILURE;
+                if state.extra_option("posix", false) && !state.interactive {
+                    return Err(VmError::Exit(ExitStatus::FAILURE));
+                }
+                return Err(VmError::Aborted(ExitStatus::FAILURE));
+            }
+        }
+        if let Some((frame_idx, _, _, _, flags)) = state
+            .scopes
+            .lookup_nameref_cell(var, state.policy.scope_mode)
+        {
+            let b = val.as_bytes();
+            let (target_sym, sub) = if let Some(lb) = b.iter().position(|&c| c == b'[')
+                && b.ends_with(b"]")
+            {
+                let base = state.intern(&b[..lb]);
+                let sub = SmallBytes::from_slice(&b[lb + 1..b.len() - 1]);
+                (base, Some(sub))
+            } else {
+                (state.intern(b), None)
+            };
+            state
+                .scopes
+                .declare_nameref_in_frame(frame_idx, var, target_sym, sub, flags);
+            return Ok(());
+        }
+    }
+    assign_for_var(state, world, host, var, val)
 }
 
 /// The loop whose iterator the instruction before `pc` advances.

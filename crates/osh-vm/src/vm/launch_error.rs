@@ -114,7 +114,14 @@ impl LaunchError {
                 }
             }
             Self::System(error) if error.is_exec_format() && !is_zsh => {
+                if builtin == Some("exec") {
+                    prefix = builtin;
+                }
                 format!("{command}: cannot execute binary file: {}", error.reason())
+            }
+            Self::System(error) if !is_zsh && builtin == Some("exec") => {
+                prefix = builtin;
+                format!("{command}: cannot execute: {}", error.reason())
             }
             Self::System(error) => state.message(Message::System {
                 subject: &command,

@@ -5,8 +5,11 @@ use osh_hir::{CondExpr, CondId, WordId};
 
 use crate::context::{Diagnostic, DiagnosticDetail};
 use crate::input::ShellInput;
+use crate::scan::{Scanner, is_valid_ident};
 use crate::token::{Token, TokenKind};
-use crate::word::{WordCtx, WordSyntax, parse_word_expr, parse_word_no_glob, unexpected};
+use crate::word::{
+    WordCtx, WordSyntax, parse_cond_word, parse_word_expr, parse_word_no_glob, unexpected,
+};
 
 /// Parses a conditional expression after its `[[`, which is at `start`, up to its `]]`.
 ///
@@ -179,7 +182,7 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
             let expr = CondExpr::Unary { op: word, arg };
             return Ok(self.ctx.unit.alloc_cond(expr, token.span));
         }
-        let lhs = self.alloc_word(&word, token.span)?;
+        let lhs = self.alloc_word(&word, token.span, false)?;
         if !is_binary {
             if !S::ZSH {
                 let next = self.peek()?;
@@ -225,7 +228,7 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
         let TokenKind::Word(text) = &first.kind else {
             return Err(unexpected::<S>(&first, message));
         };
-        let arg = self.alloc_word(text, first.span)?;
+        let arg = self.alloc_word(text, first.span, false)?;
         let is_count = !first.quoted && text.as_bytes().iter().all(u8::is_ascii_digit);
         let expr = if is_count && !self.is_at_term_end() {
             CondExpr::Binary {
@@ -260,11 +263,11 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
                 if !token.is_keyword(b"]]")
                     && (S::ZSH || token.quoted || !matches!(text.as_bytes(), b"<" | b">")) =>
             {
-                if !names_param {
-                    return self.alloc_word(text, token.span);
+                if names_param {
+                    let word = parse_word_no_glob(text.as_bytes(), token.span, self.ctx)?;
+                    return Ok(self.ctx.add_word(word, text.as_bytes(), token.span));
                 }
-                let word = parse_word_no_glob(text.as_bytes(), token.span, self.ctx)?;
-                Ok(self.ctx.add_word(word, text.as_bytes(), token.span))
+                self.alloc_word(text, token.span, is_pattern)
             }
             _ => {
                 if !S::ZSH && token.kind != TokenKind::Eof && !token.is_keyword(b"]]") {
@@ -284,10 +287,29 @@ impl<S: WordSyntax> CondParser<'_, '_, '_, '_, '_, '_, S> {
         }
     }
 
-    fn alloc_word(&mut self, text: &SmallBytes, span: Span) -> Result<WordId, Diagnostic> {
-        let word = parse_word_expr(text.as_bytes(), span, self.ctx)?;
+    fn alloc_word(
+        &mut self,
+        text: &SmallBytes,
+        span: Span,
+        is_pattern: bool,
+    ) -> Result<WordId, Diagnostic> {
+        let word = if S::ZSH {
+            parse_word_expr(text.as_bytes(), span, self.ctx)?
+        } else if !is_pattern && is_subscript_word(text.as_bytes()) {
+            parse_word_no_glob(text.as_bytes(), span, self.ctx)?
+        } else {
+            parse_cond_word(text.as_bytes(), span, self.ctx)?
+        };
         Ok(self.ctx.add_word(word, text.as_bytes(), span))
     }
+}
+
+fn is_subscript_word(raw: &[u8]) -> bool {
+    let Some(open) = raw.iter().position(|&b| b == b'[') else {
+        return false;
+    };
+    is_valid_ident(&raw[..open])
+        && Scanner::BASH.find_matching_bracket(raw, open) == Some(raw.len() - 1)
 }
 
 fn is_unary_op(op: &[u8]) -> bool {

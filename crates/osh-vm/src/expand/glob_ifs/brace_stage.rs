@@ -1,7 +1,7 @@
 //! Deferred Stage-A / Stage-B brace expansion so parameter/splice/`RC_EXPAND_PARAM` expansion
 //! finishes before braces expand independently on each resulting word.
 
-use osh_core::SmallBytes;
+use osh_core::{DialectId, SmallBytes};
 use osh_hir::{BraceExpr, HirUnit, WordPart, ZshGlobQualifier};
 use osh_sys::OsWorld;
 
@@ -75,10 +75,11 @@ pub(crate) fn expand_parts_with_braces<W: OsWorld, B: BuiltinDispatcher<W>>(
         &mut open_dyn_ids,
         &mut atom_frags,
     )?;
+    let bash_mode = ctx.state.policy.dialect == DialectId::Bash;
     let stage_a_words = combine_atoms(atom_frags);
     let mut out = Vec::with_capacity(stage_a_words.len());
     for word_atoms in stage_a_words {
-        out.extend(expand_braces_in_atoms(&word_atoms)?);
+        out.extend(expand_braces_in_atoms(&word_atoms, bash_mode)?);
     }
     Ok(out)
 }
@@ -218,7 +219,10 @@ fn collect_part_atoms<W: OsWorld, B: BuiltinDispatcher<W>>(
     Ok(())
 }
 
-fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmError> {
+fn expand_braces_in_atoms(
+    atoms: &[WordAtom],
+    bash_mode: bool,
+) -> Result<Vec<Vec<Segment>>, VmError> {
     let mut first_op: Option<(usize, Option<usize>)> = None;
     for (idx, atom) in atoms.iter().enumerate() {
         match atom {
@@ -258,7 +262,7 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
             let WordAtom::BraceSeq(items) = &atoms[op_idx] else {
                 return Ok(vec![flatten_literal_atoms(atoms)]);
             };
-            let suffixes = expand_braces_in_atoms(&atoms[op_idx + 1..])?;
+            let suffixes = expand_braces_in_atoms(&atoms[op_idx + 1..], bash_mode)?;
             let mut out = Vec::with_capacity(items.len() * suffixes.len());
             for item in items {
                 for suf in &suffixes {
@@ -273,43 +277,79 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
         }
         Some(close_idx) => match atoms[op_idx] {
             WordAtom::DynBraceOpen(_) => {
-                let inside_segs = flatten_literal_atoms(&atoms[op_idx + 1..close_idx]);
-                let mut raw = Vec::new();
-                for s in &inside_segs {
-                    raw.extend_from_slice(s.bytes.as_bytes());
-                }
-                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..])?;
+                let inner_atoms = &atoms[op_idx + 1..close_idx];
+                let has_inner_braces = inner_atoms.iter().any(|a| {
+                    matches!(
+                        a,
+                        WordAtom::BraceOpen(_) | WordAtom::BraceSeq(_) | WordAtom::DynBraceOpen(_)
+                    )
+                });
+                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..], bash_mode)?;
                 let mut items: Vec<Vec<Segment>> = Vec::new();
-                if let Some(seq) = try_parse_dynamic_brace_seq(&raw) {
-                    match seq {
-                        BraceExpr::IntSeq {
-                            start,
-                            end,
-                            step,
-                            pad_width,
-                        } => expand_int_seq(start, end, step, pad_width, true, &mut items)?,
-                        BraceExpr::CharSeq { start, end, step } => {
-                            expand_char_seq(start, end, step, true, &mut items)?;
-                        }
-                        _ => {}
+                if has_inner_braces {
+                    let expanded_inner = expand_braces_in_atoms(inner_atoms, bash_mode)?;
+                    for inside_segs in expanded_inner {
+                        let mut lit = Vec::with_capacity(inside_segs.len() + 2);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"{"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        lit.extend(inside_segs);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"}"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        items.push(lit);
                     }
-                }
-                if items.is_empty() {
-                    let mut lit = Vec::with_capacity(inside_segs.len() + 2);
-                    lit.push(Segment {
-                        bytes: SmallBytes::from_slice(b"{"),
-                        quoted: false,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    });
-                    lit.extend(inside_segs);
-                    lit.push(Segment {
-                        bytes: SmallBytes::from_slice(b"}"),
-                        quoted: false,
-                        split_eligible: false,
-                        glob_eligible: false,
-                    });
-                    items.push(lit);
+                } else {
+                    let inside_segs = flatten_literal_atoms(inner_atoms);
+                    let mut raw = Vec::new();
+                    for s in &inside_segs {
+                        raw.extend_from_slice(s.bytes.as_bytes());
+                    }
+                    if let Some(seq) = try_parse_dynamic_brace_seq(&raw, bash_mode) {
+                        let reverse_neg = !bash_mode;
+                        match seq {
+                            BraceExpr::IntSeq {
+                                start,
+                                end,
+                                step,
+                                pad_width,
+                            } => expand_int_seq(
+                                start,
+                                end,
+                                step,
+                                pad_width,
+                                reverse_neg,
+                                &mut items,
+                            )?,
+                            BraceExpr::CharSeq { start, end, step } => {
+                                expand_char_seq(start, end, step, reverse_neg, &mut items)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if items.is_empty() {
+                        let mut lit = Vec::with_capacity(inside_segs.len() + 2);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"{"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        lit.extend(inside_segs);
+                        lit.push(Segment {
+                            bytes: SmallBytes::from_slice(b"}"),
+                            quoted: false,
+                            split_eligible: false,
+                            glob_eligible: false,
+                        });
+                        items.push(lit);
+                    }
                 }
                 let mut out = Vec::with_capacity(items.len() * suffixes.len());
                 for item in items {
@@ -335,10 +375,10 @@ fn expand_braces_in_atoms(atoms: &[WordAtom]) -> Result<Vec<Vec<Segment>>, VmErr
                 }
                 alts.push(&inside[start..]);
 
-                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..])?;
+                let suffixes = expand_braces_in_atoms(&atoms[close_idx + 1..], bash_mode)?;
                 let mut out = Vec::new();
                 for alt in alts {
-                    let alt_words = expand_braces_in_atoms(alt)?;
+                    let alt_words = expand_braces_in_atoms(alt, bash_mode)?;
                     for aw in alt_words {
                         for suf in &suffixes {
                             let mut w = Vec::with_capacity(prefix.len() + aw.len() + suf.len());

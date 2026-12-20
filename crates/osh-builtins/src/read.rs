@@ -3,17 +3,17 @@
 use osh_core::{DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
 use osh_state::{ShellState, StateError, Value};
-use osh_sys::{OsWorld, SysError};
+use osh_sys::{CtypeLocale, OsWorld, SysError};
 use osh_vm::{EvalHost, VmError, element_text, store_text};
 
 use crate::flags::FlagParser;
 use crate::io_columns::{get_ifs, split_ifs_all_escaped, split_ifs_n_escaped, trim_ifs_ws};
 use crate::read_stream::{
-    first_delim_unit, is_timeout_arg, parse_bash_timeout_ms, parse_timeout_ms, read_n_chars,
-    read_one_char, read_until_byte_into, read_until_delim, restore_read_scratch,
+    ctype_locale, first_delim_unit, is_timeout_arg, parse_bash_timeout_ms, parse_timeout_ms,
+    read_n_chars, read_one_char, read_until_byte_into, read_until_delim, restore_read_scratch,
 };
 use crate::util::{
-    ERRNO_EBADF, is_utf8_locale, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
+    ERRNO_EBADF, is_valid_ident, parse_int_arg, write_all_fd, write_builtin_stderr,
     write_shell_stderr,
 };
 use crate::var_target::{assign_target, check_target};
@@ -37,8 +37,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let mut no_assign = false;
     let mut in_fd = Fd::STDIN;
     let mut timeout_ms: Option<i32> = None;
-    let mut utf8_cached: Option<bool> = None;
-    let mut is_utf8 = |st: &ShellState| *utf8_cached.get_or_insert_with(|| is_utf8_locale(st));
+    let mut locale_cached: Option<CtypeLocale> = None;
+    fn get_locale<'a>(cached: &'a mut Option<CtypeLocale>, st: &ShellState) -> &'a CtypeLocale {
+        cached.get_or_insert_with(|| ctype_locale(st))
+    }
     let bash = state.policy.dialect == DialectId::Bash;
     let multibyte = state.hot_opt(osh_state::HotOptions::MULTIBYTE);
     let mut fp = FlagParser::new(args).with_single_dash().skip_dash_digit();
@@ -70,8 +72,10 @@ pub(crate) fn builtin_read<W: OsWorld>(
             b'q' => yes_no_mode = true,
             b'z' => from_buffer_stack = true,
             b'e' => {
-                echo_output = true;
-                no_assign = true;
+                if !bash {
+                    echo_output = true;
+                    no_assign = true;
+                }
             }
             b'E' => echo_output = true,
             b'p' if state.policy.dialect == DialectId::Bash => {
@@ -105,8 +109,12 @@ pub(crate) fn builtin_read<W: OsWorld>(
             }
             b'd' => match fp.take_arg_or_err(state, world, "read", b'd') {
                 Ok(dbytes) => {
-                    let utf8 = dbytes.iter().any(|&b| b >= 0x80) && is_utf8(state);
-                    delim = first_delim_unit(dbytes, utf8);
+                    if dbytes.iter().any(|&b| b >= 0x80) {
+                        let loc = get_locale(&mut locale_cached, state);
+                        delim = first_delim_unit(dbytes, loc);
+                    } else {
+                        delim = first_delim_unit(dbytes, &CtypeLocale::single_byte());
+                    }
                 }
                 Err(st) => return Ok(st),
             },
@@ -173,7 +181,31 @@ pub(crate) fn builtin_read<W: OsWorld>(
     if !from_buffer_stack && let Some(ms) = timeout_ms {
         let ready = world.poll_readable(&[in_fd], ms).unwrap_or_default();
         if !ready.iter().any(|r| r.readable || r.hangup || r.error) {
-            return Ok(if bash {
+            if bash && !no_assign {
+                if array_mode {
+                    let target = single_var.unwrap_or(b"reply");
+                    if is_valid_ident(target) {
+                        let sym = state.intern(target);
+                        let policy = state.policy.clone();
+                        let _ = state.scopes.set_var(
+                            sym,
+                            Value::indexed(Vec::new(), state.policy.sparse_arrays),
+                            AssignScope::Default,
+                            &policy,
+                        );
+                    }
+                } else if let Some(first_var) = single_var {
+                    for name in std::iter::once(first_var).chain(extra_vars.iter().copied()) {
+                        if check_target("read", name, state, world) {
+                            let _ = assign_target(name, SmallBytes::empty(), state, world, host);
+                        }
+                    }
+                } else {
+                    let sym = state.intern_str("REPLY");
+                    let _ = store_text(sym, SmallBytes::empty(), state, world, host);
+                }
+            }
+            return Ok(if bash && ms > 0 {
                 ExitStatus(142)
             } else {
                 ExitStatus::FAILURE
@@ -182,8 +214,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
     }
 
     if yes_no_mode {
-        let utf8 = is_utf8(state);
-        let (buf, hit_eof) = match read_one_char(world, in_fd, utf8) {
+        let loc = get_locale(&mut locale_cached, state);
+        let (buf, hit_eof) = match read_one_char(world, in_fd, loc) {
             Ok(pair) => pair,
             Err(err) => return Ok(read_failed(state, world, in_fd, err)),
         };
@@ -212,7 +244,8 @@ pub(crate) fn builtin_read<W: OsWorld>(
         });
     }
 
-    let ifs = validate_ifs(state, world, multibyte, &mut is_utf8);
+    let ifs = validate_ifs(state, world, multibyte, bash, &mut locale_cached);
+    let loc = get_locale(&mut locale_cached, state);
 
     let mut scratch_owned: Option<Vec<u8>> = None;
     let mut escaped_mask: Vec<bool> = Vec::new();
@@ -224,7 +257,15 @@ pub(crate) fn builtin_read<W: OsWorld>(
     } else if read_chars.is_none() && delim.len() == 1 && raw {
         let mut scratch = std::mem::take(&mut state.read_scratch);
         scratch.clear();
-        let res = read_until_byte_into(world, in_fd, delim.as_bytes()[0], true, &mut scratch, None);
+        let res = read_until_byte_into(
+            world,
+            in_fd,
+            delim.as_bytes()[0],
+            true,
+            loc,
+            &mut scratch,
+            None,
+        );
         match res {
             Ok(hit_eof) => {
                 scratch_owned = Some(scratch);
@@ -243,6 +284,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
             in_fd,
             delim.as_bytes()[0],
             false,
+            loc,
             &mut scratch,
             Some(&mut escaped_mask),
         );
@@ -262,7 +304,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 world,
                 in_fd,
                 count,
-                is_utf8(state),
+                loc,
                 (!exact_nchars).then_some(delim.as_bytes()),
                 raw,
                 (!raw).then_some(&mut escaped_mask),
@@ -272,6 +314,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
                 in_fd,
                 delim.as_bytes(),
                 raw,
+                loc,
                 (!raw).then_some(&mut escaped_mask),
             ),
         };
@@ -283,16 +326,25 @@ pub(crate) fn builtin_read<W: OsWorld>(
     let line: &[u8] = scratch_owned.as_deref().unwrap_or(&line_vec);
 
     if array_mode {
-        let utf8 = is_utf8(state);
         let target = single_var.unwrap_or(b"reply");
         if !no_assign && !is_valid_ident(target) {
             if let Some(s) = scratch_owned {
                 restore_read_scratch(state, s);
             }
-            write_builtin_stderr(state, world, "read", "invalid identifier");
+            if bash {
+                let s = String::from_utf8_lossy(target);
+                write_builtin_stderr(
+                    state,
+                    world,
+                    "read",
+                    &format!("`{s}': not a valid identifier"),
+                );
+            } else {
+                write_builtin_stderr(state, world, "read", "invalid identifier");
+            }
             return Ok(ExitStatus::FAILURE);
         }
-        let fields = split_ifs_all_escaped(line, &ifs, utf8, bash, &escaped_mask);
+        let fields = split_ifs_all_escaped(line, &ifs, loc, bash, &escaped_mask);
         if echo_output {
             let mut out = Vec::new();
             for elem in &fields {
@@ -383,8 +435,7 @@ pub(crate) fn builtin_read<W: OsWorld>(
         let trimmed = if ifs.is_empty() {
             SmallBytes::from_slice(line)
         } else if bash {
-            let utf8 = is_utf8(state);
-            let mut parts = split_ifs_n_escaped(line, &ifs, 1, utf8, true, &escaped_mask);
+            let mut parts = split_ifs_n_escaped(line, &ifs, 1, loc, true, &escaped_mask);
             parts.pop().unwrap_or_default()
         } else {
             SmallBytes::from_slice(trim_ifs_ws(line, ifs.as_bytes()))
@@ -400,19 +451,18 @@ pub(crate) fn builtin_read<W: OsWorld>(
         if plain_var {
             let sym = state.intern(name);
             if let Err(err) = store_text(sym, trimmed, state, world, host) {
-                return handle_read_assign_err(err, bash, state, world);
+                return handle_read_assign_err(err, bash, true, state, world);
             }
         } else if !no_assign {
             match assign_target(name, trimmed, state, world, host) {
                 Ok(true) => {}
                 Ok(false) => return Ok(ExitStatus::FAILURE),
-                Err(err) => return handle_read_assign_err(err, bash, state, world),
+                Err(err) => return handle_read_assign_err(err, bash, true, state, world),
             }
         }
     } else {
         let total_vars = 1 + extra_vars.len();
-        let utf8 = is_utf8(state);
-        let parts = split_ifs_n_escaped(line, &ifs, total_vars, utf8, bash, &escaped_mask);
+        let parts = split_ifs_n_escaped(line, &ifs, total_vars, loc, bash, &escaped_mask);
         if let Some(s) = scratch_owned {
             restore_read_scratch(state, s);
         }
@@ -433,10 +483,13 @@ pub(crate) fn builtin_read<W: OsWorld>(
                     return Ok(ExitStatus::FAILURE);
                 }
                 let val = parts.get(idx_v).cloned().unwrap_or_default();
+                let is_last_var = idx_v == extra_vars.len();
                 match assign_target(name, val, state, world, host) {
                     Ok(true) => {}
                     Ok(false) => return Ok(ExitStatus::FAILURE),
-                    Err(err) => return handle_read_assign_err(err, bash, state, world),
+                    Err(err) => {
+                        return handle_read_assign_err(err, bash, is_last_var, state, world);
+                    }
                 }
             }
         }
@@ -462,18 +515,15 @@ fn validate_ifs<W: OsWorld>(
     state: &mut ShellState,
     world: &mut W,
     multibyte: bool,
-    is_utf8: &mut impl FnMut(&ShellState) -> bool,
+    bash: bool,
+    locale_cached: &mut Option<CtypeLocale>,
 ) -> SmallBytes {
     let ifs = get_ifs(state);
-    if !multibyte || ifs.is_empty() || ifs.as_bytes().is_ascii() {
+    if bash || !multibyte || ifs.is_empty() || ifs.as_bytes().is_ascii() {
         return ifs;
     }
-    let invalid = if is_utf8(state) {
-        std::str::from_utf8(ifs.as_bytes()).is_err()
-    } else {
-        true
-    };
-    if invalid {
+    let loc = locale_cached.get_or_insert_with(|| ctype_locale(state));
+    if !loc.validate_bytes(ifs.as_bytes()) {
         write_builtin_stderr(
             state,
             world,
@@ -497,6 +547,7 @@ fn validate_ifs<W: OsWorld>(
 fn handle_read_assign_err<W: OsWorld>(
     err: VmError,
     bash: bool,
+    is_last_var: bool,
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
@@ -506,7 +557,11 @@ fn handle_read_assign_err<W: OsWorld>(
             |b| String::from_utf8_lossy(b).into_owned(),
         );
         write_shell_stderr(state, world, &format!("{name}: readonly variable"));
-        return Ok(ExitStatus::FAILURE);
+        return Ok(if is_last_var {
+            ExitStatus::FAILURE
+        } else {
+            ExitStatus::MISUSE
+        });
     }
     Err(err)
 }

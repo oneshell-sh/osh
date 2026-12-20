@@ -26,13 +26,8 @@ pub(in crate::expand) fn param_label(
             };
             format!("!{}", param_label(state, unit, sym, inner)?)
         }
-        ParamTarget::Positional(n) => {
-            if state.policy.dialect != DialectId::Zsh {
-                format!("${n}")
-            } else {
-                n.to_string()
-            }
-        }
+        ParamTarget::Positional(n) if state.policy.dialect == DialectId::Bash => format!("${n}"),
+        ParamTarget::Positional(n) => n.to_string(),
         ParamTarget::Special(SpecialParam::AllAt) if param.subscript.is_none() => "@".to_owned(),
         ParamTarget::Special(SpecialParam::AllStar) if param.subscript.is_none() => "*".to_owned(),
         ParamTarget::Special(SpecialParam::ArgCount) if param.subscript.is_none() => "#".to_owned(),

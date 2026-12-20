@@ -93,17 +93,31 @@ impl Scanner {
     /// Returns `None` if nothing like that starts there, and `Some(None)` if it does not end.
     #[inline]
     fn skip_atom(self, bytes: &[u8], i: usize, within: Within) -> Option<Option<usize>> {
+        self.skip_atom_in(bytes, i, within, false)
+    }
+
+    #[inline]
+    fn skip_atom_in(
+        self,
+        bytes: &[u8],
+        i: usize,
+        within: Within,
+        posix: bool,
+    ) -> Option<Option<usize>> {
         let after = |end: Option<usize>| Some(end.map(|end| end + 1));
         match bytes[i] {
             b'\\' => Some(Some((i + 2).min(bytes.len()))),
             b'\'' if within == Within::Plain => Some(skip_single_quoted(bytes, i)),
-            b'"' => Some(self.skip_double_quoted(bytes, i)),
+            b'"' => Some(self.skip_double_quoted_in(bytes, i, posix)),
             b'`' => Some(skip_backtick(bytes, i)),
             b'$' => match bytes.get(i + 1)? {
                 b'\'' if within != Within::Double => Some(skip_ansi_c_quoted(bytes, i)),
-                b'{' => {
-                    after(self.find_matching_param_brace(bytes, i + 1, within != Within::Plain))
-                }
+                b'{' => after(self.find_matching_param_brace_in(
+                    bytes,
+                    i + 1,
+                    within != Within::Plain,
+                    posix,
+                )),
                 b'[' => after(self.find_bracket_arith_end(bytes, i + 2)),
                 b'(' => {
                     if bytes.get(i + 2) == Some(&b'(')
@@ -139,12 +153,16 @@ impl Scanner {
     /// Returns the index after the `"` that closes the one at `open`.
     #[must_use]
     pub fn skip_double_quoted(self, bytes: &[u8], open: usize) -> Option<usize> {
+        self.skip_double_quoted_in(bytes, open, false)
+    }
+
+    fn skip_double_quoted_in(self, bytes: &[u8], open: usize, posix: bool) -> Option<usize> {
         let mut i = open + 1;
         while i < bytes.len() {
             if bytes[i] == b'"' {
                 return Some(i + 1);
             }
-            i = match self.skip_atom(bytes, i, Within::Double) {
+            i = match self.skip_atom_in(bytes, i, Within::Double, posix) {
                 Some(end) => end?,
                 None => i + 1,
             };
@@ -160,14 +178,103 @@ impl Scanner {
         open: usize,
         in_double: bool,
     ) -> Option<usize> {
-        // The body of `${ command; }` is not in the quotes around it.
+        self.find_matching_param_brace_in(bytes, open, in_double, false)
+    }
+
+    /// Like [`Scanner::find_matching_param_brace`], applying POSIX double-quoted rules when `posix`.
+    #[must_use]
+    pub fn find_matching_param_brace_in(
+        self,
+        bytes: &[u8],
+        open: usize,
+        in_double: bool,
+        posix: bool,
+    ) -> Option<usize> {
         let is_command = matches!(
             bytes.get(open + 1),
             Some(b' ' | b'\t' | b'\n' | b'\r' | b'|')
         );
-        let within = self.param_context(in_double && !is_command);
+        if !self.zsh && is_command {
+            return self.find_matching_command_brace(bytes, open);
+        }
+        let outer = if in_double {
+            Within::Double
+        } else {
+            Within::Plain
+        };
+        let within =
+            param_inner_within(self.zsh, outer, posix, |n| bytes.get(open + 1 + n).copied());
         let nested = is_command || (self.zsh && !in_double);
-        self.find_close(bytes, open, *b"{}", within, nested)
+        self.find_close_in(bytes, open, *b"{}", within, nested, posix)
+    }
+
+    fn find_matching_command_brace(self, bytes: &[u8], open: usize) -> Option<usize> {
+        if bytes.get(open) != Some(&b'{') {
+            return None;
+        }
+        let mut tracker = CaseParenTracker::new();
+        let mut i = open + 1;
+        if bytes.get(i) == Some(&b'|') {
+            i += 1;
+        }
+        while i < bytes.len() {
+            if let Some(end) = self.skip_atom(bytes, i, Within::Plain) {
+                tracker.on_opaque_part();
+                i = end?;
+                continue;
+            }
+            match bytes[i] {
+                b'#' if tracker.is_between_words() => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                    tracker.on_whitespace();
+                    let rest = &bytes[i..];
+                    i += tracker.heredocs.operator_len(|n| rest.get(n).copied());
+                    continue;
+                }
+                b' ' | b'\t' | b'\r' => tracker.on_whitespace(),
+                b'\n' => {
+                    tracker.on_newline();
+                    let rest = &bytes[i + 1..];
+                    i += tracker
+                        .heredocs
+                        .bodies_len(self.zsh, |n| rest.get(n).copied());
+                }
+                b';' => {
+                    if tracker.on_semi(bytes.get(i + 1).copied()) {
+                        i += 1 + usize::from(bytes[i + 1..].starts_with(b";&"));
+                    }
+                }
+                b'&' | b'|' => tracker.on_amp_or_pipe_byte(bytes[i]),
+                b'(' if tracker.is_at_command()
+                    && bytes.get(i + 1) == Some(&b'(')
+                    && let Some(end) = self.find_arith_end(bytes, i + 2) =>
+                {
+                    tracker.on_opaque_part();
+                    i = end + 2;
+                    continue;
+                }
+                b'(' => tracker.on_lparen(),
+                b')' => {
+                    let _ = tracker.on_rparen(bytes.get(i + 1).copied());
+                }
+                b'{' => {
+                    let _ = tracker.on_lbrace(bytes.get(i + 1).copied());
+                }
+                b'}' => {
+                    if tracker.on_rbrace() {
+                        return Some(i);
+                    }
+                }
+                other => tracker.on_word_byte(other),
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Returns the index of the `}` that closes the `{` at `open`.
@@ -192,9 +299,21 @@ impl Scanner {
         self,
         bytes: &[u8],
         open: usize,
+        delims: [u8; 2],
+        within: Within,
+        nested: bool,
+    ) -> Option<usize> {
+        self.find_close_in(bytes, open, delims, within, nested, false)
+    }
+
+    fn find_close_in(
+        self,
+        bytes: &[u8],
+        open: usize,
         [opener, closer]: [u8; 2],
         within: Within,
         nested: bool,
+        posix: bool,
     ) -> Option<usize> {
         if bytes.get(open) != Some(&opener) {
             return None;
@@ -202,7 +321,7 @@ impl Scanner {
         let mut depth = 1usize;
         let mut i = open + 1;
         while i < bytes.len() {
-            if let Some(end) = self.skip_atom(bytes, i, within) {
+            if let Some(end) = self.skip_atom_in(bytes, i, within, posix) {
                 i = end?;
                 continue;
             }
@@ -429,4 +548,113 @@ impl Scanner {
         }
         (bytes, b"")
     }
+}
+
+pub(crate) fn param_inner_within(
+    zsh: bool,
+    within: Within,
+    posix: bool,
+    peek: impl Fn(usize) -> Option<u8>,
+) -> Within {
+    let is_command = matches!(peek(0), Some(b' ' | b'\t' | b'\n' | b'\r' | b'|'));
+    if is_command {
+        return Within::Plain;
+    }
+    if within != Within::Double {
+        return within;
+    }
+    if zsh {
+        return Within::DoubleParam;
+    }
+    if !posix {
+        return Within::Plain;
+    }
+    let is_param_start = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'$' | b'@' | b'*' | b'#' | b'?' | b'-' | b'!')
+    };
+    let mut pos = 0usize;
+    if let Some(first @ (b'#' | b'!')) = peek(0)
+        && let Some(second) = peek(1)
+        && is_param_start(second)
+    {
+        let is_op_after = matches!(
+            second,
+            b'-' | b'+' | b'=' | b'?' | b':' | b'#' | b'%' | b'/'
+        ) && !((first == b'#' && matches!(second, b'#' | b'?' | b'-')
+            || first == b'!' && matches!(second, b'#' | b'?'))
+            && peek(2) == Some(b'}'));
+        if !is_op_after {
+            pos = 1;
+        }
+    }
+    match peek(pos) {
+        Some(b) if is_ident_start(b) => {
+            pos += 1;
+            while peek(pos).is_some_and(is_ident_cont) {
+                pos += 1;
+            }
+        }
+        Some(b) if b.is_ascii_digit() => {
+            pos += 1;
+            while peek(pos).is_some_and(|c| c.is_ascii_digit()) {
+                pos += 1;
+            }
+        }
+        Some(b) if is_param_start(b) => pos += 1,
+        _ => return Within::DoubleParam,
+    }
+    if peek(pos) == Some(b'[') {
+        pos = skip_bracket_peek(&peek, pos);
+    }
+    if matches!(peek(pos), Some(b'#' | b'%' | b'/' | b'^' | b',')) {
+        Within::Plain
+    } else {
+        Within::DoubleParam
+    }
+}
+
+fn skip_bracket_peek(peek: &impl Fn(usize) -> Option<u8>, start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while let Some(b) = peek(i) {
+        match b {
+            b'\\' => i += 2,
+            b'\'' => {
+                i += 1;
+                while let Some(c) = peek(i) {
+                    i += 1;
+                    if c == b'\'' {
+                        break;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while let Some(c) = peek(i) {
+                    if c == b'\\' {
+                        i += 2;
+                    } else if c == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
 }

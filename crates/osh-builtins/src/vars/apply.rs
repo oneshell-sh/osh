@@ -1,11 +1,17 @@
 //! Helpers for `typeset` option parsing, subscript assignment, and slot flag updates.
 
-use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes, Symbol};
+use std::sync::Arc;
+
+use osh_core::{ArrayBase, DialectId, ExitStatus, Fd, SmallBytes};
 use osh_hir::AssignScope;
-use osh_state::{ScopeCell, ScopeKind, ShellState, Value, VarFlags, VarSlot};
+use osh_state::{ScopeCell, ShellState, Value, VarFlags, VarSlot};
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, StoreAttr, VmError, adopt_text_base};
-use std::sync::Arc;
+
+pub(super) use super::slot_ops::{
+    find_slot_location, local_frame_idx, report_var_state_err, report_var_state_err_opts,
+    report_var_vm_err, update_slot_flags,
+};
 
 use super::format::format_var_assign_only;
 use super::subscript::{
@@ -27,6 +33,7 @@ pub(super) struct TypesetOpts {
     pub(super) justify_width: Option<u16>,
     pub(super) global_flag: Option<bool>,
     pub(super) force_local: bool,
+    pub(super) inherit: bool,
     pub(super) has_attr_flags: bool,
     pub(super) array: bool,
     pub(super) assoc: bool,
@@ -56,7 +63,7 @@ impl TypesetOpts {
     }
 
     /// Why Bash refuses these options for a variable that is an array already.
-    const fn array_conflict(&self, indexed: bool, assoc: bool) -> Option<&'static str> {
+    pub(super) const fn array_conflict(&self, indexed: bool, assoc: bool) -> Option<&'static str> {
         if self.assoc && indexed && !assoc {
             Some("cannot convert indexed to associative array")
         } else if self.array && assoc {
@@ -70,7 +77,7 @@ impl TypesetOpts {
         }
     }
 
-    fn format_flag_masks(&self) -> (VarFlags, VarFlags) {
+    pub(super) fn format_flag_masks(&self) -> (VarFlags, VarFlags) {
         let mut add = self
             .int_base
             .map_or(VarFlags::empty(), VarFlags::of_int_base);
@@ -93,146 +100,6 @@ impl TypesetOpts {
 
 /// Global frame index inside `ScopeStack::frames`.
 pub(super) const GLOBAL_FRAME_IDX: usize = 0;
-
-pub(super) fn local_frame_idx(state: &ShellState) -> usize {
-    for (idx, frame) in state.scopes.frames.iter().enumerate().rev() {
-        if !matches!(frame.kind, ScopeKind::TempEnv) {
-            return idx;
-        }
-    }
-    GLOBAL_FRAME_IDX
-}
-
-pub(super) fn find_slot_location(
-    state: &ShellState,
-    sym: Symbol,
-    local_only: bool,
-) -> Option<(usize, usize)> {
-    let slot_in = |fi: usize| {
-        state.scopes.frames[fi].find_slot(sym).and_then(|si| {
-            matches!(state.scopes.frames[fi].slots[si], ScopeCell::Slot(_)).then_some((fi, si))
-        })
-    };
-    if local_only {
-        slot_in(local_frame_idx(state))
-    } else {
-        (0..state.scopes.frames.len()).rev().find_map(slot_in)
-    }
-}
-
-pub(super) fn report_var_state_err<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    cmd_name: &str,
-    err: &osh_state::StateError,
-) {
-    report_var_state_err_opts(state, world, cmd_name, false, err);
-}
-
-fn report_var_state_err_opts<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    cmd_name: &str,
-    is_array_cmd: bool,
-    err: &osh_state::StateError,
-) {
-    let msg = state.describe_error(err);
-    let prefix_ro = state.policy.dialect == DialectId::Bash
-        && (matches!(cmd_name, "declare" | "local" | "typeset") || is_array_cmd);
-    if matches!(err, osh_state::StateError::ReadonlyVariable { .. }) && !prefix_ro {
-        write_shell_stderr(state, world, &msg);
-    } else {
-        write_builtin_stderr(state, world, cmd_name, &msg);
-    }
-}
-
-pub(super) fn report_var_vm_err<W: OsWorld>(
-    state: &ShellState,
-    world: &mut W,
-    cmd_name: &str,
-    err: &VmError,
-) {
-    match err {
-        VmError::State(se) => report_var_state_err(state, world, cmd_name, se),
-        other => write_builtin_stderr(state, world, cmd_name, &other.to_string()),
-    }
-}
-
-pub(super) fn update_slot_flags(
-    state: &mut ShellState,
-    sym: Symbol,
-    add: VarFlags,
-    remove: VarFlags,
-    justify_width: Option<u16>,
-    local_only: bool,
-) -> Result<(), VmError> {
-    let Some((fi, si)) = find_slot_location(state, sym, local_only) else {
-        return Ok(());
-    };
-    let mut resync_tied: Option<Value> = None;
-    if let ScopeCell::Slot(ref mut slot) = state.scopes.frames[fi].slots[si] {
-        let non_hide_rem = remove.difference(VarFlags::HIDE_SPECIAL);
-        if slot.flags.contains(VarFlags::READONLY) && !non_hide_rem.is_empty() {
-            return Err(VmError::State(osh_state::StateError::ReadonlyVariable {
-                name: sym,
-            }));
-        }
-        slot.flags.remove(remove);
-        slot.flags |= add;
-        if add.contains(VarFlags::PRIVATE) {
-            state.scopes.has_private_vars = true;
-        }
-        if let Some(w) = justify_width {
-            slot.justify_width = w;
-        }
-        if let Some(ref mut val) = slot.value {
-            convert_stored(val, slot.flags, state.policy.dialect);
-            if slot.flags.contains(VarFlags::UNIQUE) {
-                val.apply_unique();
-                if slot.tied_peer.is_some() {
-                    resync_tied = Some(val.clone());
-                }
-            }
-        }
-    }
-    if let Some(val) = resync_tied {
-        let policy = state.policy.clone();
-        let scope = if local_only {
-            AssignScope::Local
-        } else {
-            AssignScope::Default
-        };
-        let _ = state.scopes.set_var(sym, val, scope, &policy);
-    }
-    Ok(())
-}
-
-/// Changes the stored value as the attributes `flags` ask once they apply to its variable.
-fn convert_stored(val: &mut Value, flags: VarFlags, dialect: DialectId) {
-    if dialect == DialectId::Bash {
-        // New attributes leave the text alone, but a scalar becomes element 0 of an array.
-        if val.is_array() {
-            return;
-        }
-        let text = val.to_scalar_bytes(b' ');
-        if flags.contains(VarFlags::ARRAY) {
-            *val = Value::SparseArray(Box::new([(0, text)].into()));
-        } else if flags.contains(VarFlags::ASSOC) {
-            *val = Value::AssocArray(Arc::new(
-                [(SmallBytes::from("0"), text)].into_iter().collect(),
-            ));
-        } else if flags.contains(VarFlags::INTEGER) {
-            let number = val.to_int();
-            if text.as_bytes() == number.to_string().as_bytes() {
-                *val = Value::Integer(number);
-            }
-        }
-    } else if flags.contains(VarFlags::INTEGER) {
-        *val = Value::Integer(if val.is_array() { 0 } else { val.to_int() });
-    } else if flags.contains(VarFlags::FLOAT) {
-        *val = Value::Float(if val.is_array() { 0.0 } else { val.to_float() });
-    }
-}
 
 /// The text that the bare name of a variable stands for, which is element 0 of an array.
 fn named_element(value: &Value) -> Option<SmallBytes> {
@@ -394,7 +261,6 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         }
 
         let sym = state.intern(name_b);
-        let mut make_local = make_local;
         let resolved_name_buf: SmallBytes;
         if is_bash {
             let Some(next_name) = super::nameref::process_bash_nameref(
@@ -415,7 +281,6 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             if next_name.as_bytes() != name_b {
                 resolved_name_buf = next_name;
                 name_b = resolved_name_buf.as_bytes();
-                make_local = false;
                 if !is_valid_ident(name_b) {
                     super::nameref::report_invalid_ident(state, world, cmd_name, name_b, name_b);
                     status = ExitStatus::FAILURE;
@@ -457,13 +322,31 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             write_all_fd(world, Fd::STDOUT, &out)?;
             continue;
         }
-        let existing_is_assoc = existing_in_target.is_some_and(|s| {
+        let mut existing_is_assoc = existing_in_target.is_some_and(|s| {
             s.flags.contains(VarFlags::ASSOC) || matches!(s.value, Some(Value::AssocArray(_)))
         });
-        let existing_is_arr = existing_in_target.is_some_and(|s| {
+        let mut existing_is_arr = existing_in_target.is_some_and(|s| {
             s.flags.contains(VarFlags::ARRAY)
                 || matches!(s.value, Some(Value::DenseArray(_) | Value::SparseArray(_)))
         });
+        if is_bash && make_local && existing_in_target.is_none() {
+            if super::inherit::check_local_outer_readonly(cmd_name, name_b, sym, state, world) {
+                status = ExitStatus::FAILURE;
+                continue;
+            }
+            match super::inherit::check_outer_inherit_conflict(
+                cmd_name, name_b, sym, opts, state, world,
+            ) {
+                Ok((o_arr, o_assoc)) => {
+                    existing_is_arr = o_arr;
+                    existing_is_assoc = o_assoc;
+                }
+                Err(st) => {
+                    status = st;
+                    continue;
+                }
+            }
+        }
         let existing_is_private =
             existing_in_target.is_some_and(|s| s.flags.contains(VarFlags::PRIVATE));
         let appended_to = existing_in_target
@@ -498,7 +381,9 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
 
         if is_bash
             && old_flags.contains(VarFlags::READONLY)
-            && (val_opt.is_some() || !opts.remove_flags.is_empty() || opts.nameref)
+            && (val_opt.is_some()
+                || !(opts.remove_flags - VarFlags::EXPORT).is_empty()
+                || opts.nameref)
         {
             report_var_state_err_opts(
                 state,
@@ -606,9 +491,36 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             {
                 continue;
             }
+            if !exists_in_local
+                && is_bash
+                && let Some(st) = super::inherit::declare_inherited_local(
+                    cmd_name,
+                    sym,
+                    val_opt,
+                    initial_val.clone(),
+                    append,
+                    opts,
+                    is_local_special_arr,
+                    state,
+                    world,
+                )?
+            {
+                if !st.is_success() {
+                    status = st;
+                }
+                continue;
+            }
+            let tempenv = if !exists_in_local && is_bash {
+                super::inherit::tempenv_binding_for_local(sym, state)
+            } else {
+                None
+            };
             let val_to_set = match initial_val {
                 Some(v) => Some(v),
                 None if exists_in_local => None,
+                None if tempenv.as_ref().is_some_and(|(v, _)| v.is_some()) => {
+                    tempenv.as_ref().and_then(|(v, _)| v.clone())
+                }
                 None if typeset_to_unset => None,
                 None if name_b == b"OPTIND" => Some(Value::Integer(1)),
                 None if opts.add_flags.contains(VarFlags::INTEGER) => Some(Value::Integer(0)),
@@ -618,6 +530,9 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
             };
             let (fmt_add, clear) = opts.format_flag_masks();
             let mut effective_add = opts.add_flags | fmt_add;
+            if let Some((_, tflags)) = tempenv {
+                effective_add |= tflags;
+            }
             if is_local_special_arr {
                 effective_add |= VarFlags::ARRAY;
             }
@@ -722,6 +637,8 @@ pub(super) fn apply_typeset_args<W: OsWorld>(
         }
         if name_b == b"PATH" {
             state.path_cache.clear();
+        } else if is_bash && matches!(name_b, b"BASHOPTS" | b"SHELLOPTS") {
+            super::bash_set::refresh_exported_bash_opt_var(state, name_b);
         }
     }
 

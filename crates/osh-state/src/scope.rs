@@ -204,6 +204,8 @@ pub struct ScopeStack {
     /// Ephemeral associative-array keys referenced by `__oshk_<idx>` during Bash dynamic
     /// arithmetic evaluation.
     pub bash_arith_keys: Vec<SmallBytes>,
+    /// Exported Bash functions (`export -f`) emitted as `BASH_FUNC_<name>%%=<body>`.
+    pub bash_exported_funcs: Vec<(Symbol, SmallBytes)>,
 }
 
 impl Default for ScopeStack {
@@ -231,6 +233,7 @@ impl ScopeStack {
             empty_nameref_sym: None,
             bash_rng: crate::bash_hash::BashRandom::new(),
             bash_arith_keys: Vec::new(),
+            bash_exported_funcs: Vec::new(),
         }
     }
 
@@ -671,10 +674,26 @@ impl ScopeStack {
         Ok(match scope {
             AssignScope::Local => {
                 let frame = self.local_target_frame_idx();
+                if let Some(slot) = self.frames[frame].find_slot(name)
+                    && let ScopeCell::Nameref { target, .. } = self.frames[frame].slots[slot]
+                    && !self.is_empty_nameref_target(target)
+                    && let Ok((resolved, _, false, _)) =
+                        self.resolve_nameref_for_declare(name, mode, true, false)
+                {
+                    return Ok((resolved, frame, self.frames[frame].find_slot(resolved)));
+                }
                 (name, frame, self.frames[frame].find_slot(name))
             }
             AssignScope::Global => {
                 let frame = GLOBAL_FRAME_IDX;
+                if let Some(slot) = self.frames[frame].find_slot(name)
+                    && let ScopeCell::Nameref { target, .. } = self.frames[frame].slots[slot]
+                    && !self.is_empty_nameref_target(target)
+                    && let Ok((resolved, _, false, _)) =
+                        self.resolve_nameref_for_declare(name, mode, false, true)
+                {
+                    return Ok((resolved, frame, self.frames[frame].find_slot(resolved)));
+                }
                 (name, frame, self.frames[frame].find_slot(name))
             }
             AssignScope::EnvPrefix => {

@@ -34,19 +34,20 @@ fn run_unset<W: OsWorld>(
     world: &mut W,
     host: &mut dyn EvalHost<W>,
 ) -> Result<ExitStatus, VmError> {
-    let mut funcs = default_funcs;
+    let mut func_mode: Option<bool> = default_funcs.then_some(true);
     let mut pattern_mode = false;
     let mut unset_nameref = false;
     let mut fp = FlagParser::new(args);
     while let Some((_, c)) = fp.next_flag() {
         match c {
-            b'f' => funcs = true,
-            b'v' => funcs = false,
+            b'f' => func_mode = Some(true),
+            b'v' => func_mode = Some(false),
             b'm' => pattern_mode = true,
             b'n' if state.policy.dialect == DialectId::Bash => unset_nameref = true,
             _ => return Ok(fp.bad_option(state, world, cmd_name, c)),
         }
     }
+    let funcs = func_mode.unwrap_or(false);
 
     let mut status = ExitStatus::SUCCESS;
     let opts = PatternOpts::of(&state.syntax, state.policy.glob_nocase);
@@ -90,6 +91,7 @@ fn run_unset<W: OsWorld>(
                     if state.functions_mut().remove(sym).is_some() {
                         existed = true;
                     }
+                    state.scopes.remove_exported_bash_func(sym);
                     if state.autoloads.remove(sym).is_some() {
                         existed = true;
                     }
@@ -239,6 +241,19 @@ fn run_unset<W: OsWorld>(
                 )? {
                     status = ExitStatus::FAILURE;
                 }
+                continue;
+            }
+            let has_var = state
+                .scopes
+                .try_get(sym, state.policy.scope_mode)
+                .is_ok_and(|s| s.is_some())
+                || state
+                    .scopes
+                    .lookup_nameref_cell(sym, state.policy.scope_mode)
+                    .is_some();
+            if func_mode.is_none() && state.policy.dialect == DialectId::Bash && !has_var {
+                state.functions_mut().remove(sym);
+                state.scopes.remove_exported_bash_func(sym);
                 continue;
             }
             let unset_res = if state.policy.dialect == DialectId::Bash {

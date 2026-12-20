@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use crate::error::VmError;
-use crate::expand::expand_word_fields;
-use crate::redir::apply_redirs;
+use crate::expand::{GlobMode, expand_word_fields, expand_word_fields_with_glob};
+use crate::redir::apply_redirs_unrestored;
 use crate::store_attr::StoreAttr;
 use crate::traits::BuiltinDispatcher;
 use crate::vm::assign::apply_assignments;
@@ -90,18 +90,21 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     };
 
-    let redir_res = apply_redirs(ctx, unit, &cmd.redirs);
+    let redir_res = apply_redirs_unrestored(ctx, unit, &cmd.redirs);
     let (psubs, temps) = ctx.vm.pop_proc_sub_scope(ctx.state);
     let mut saved_redirs = match redir_res {
         Ok(s) => s,
-        Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-            ctx.vm
-                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
-            return Err(err);
-        }
-        Err(err) => {
-            ctx.vm
-                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+        Err(boxed) => {
+            let (err, partial) = *boxed;
+            if matches!(
+                err,
+                VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)
+            ) {
+                let _ = partial.restore(ctx.state, ctx.world);
+                ctx.vm
+                    .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
+                return Err(err);
+            }
             crate::vm::diag::write_redir_error(
                 ctx.vm,
                 ctx.state,
@@ -110,6 +113,9 @@ fn exec_decl_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
                 &cmd.redirs,
                 &err,
             );
+            let _ = partial.restore(ctx.state, ctx.world);
+            ctx.vm
+                .cleanup_proc_subs(ctx.state, ctx.world, (psubs, temps));
             ctx.state.last_status = ExitStatus::FAILURE;
             return Ok(());
         }
@@ -152,10 +158,17 @@ fn expand_decl_phase1<W: OsWorld, B: BuiltinDispatcher<W>>(
     let mut expanded_ops = Vec::with_capacity(cmd.operands.len());
     let is_traced = xtrace::is_xtrace_active(ctx.state);
     let mut traced = Vec::new();
+    let decl_glob_mode = if ctx.state.policy.dialect == osh_core::DialectId::Bash
+        || !ctx.state.hot_opt(osh_state::HotOptions::GLOB_ASSIGN)
+    {
+        GlobMode::SuppressOnAssign
+    } else {
+        GlobMode::Normal
+    };
     for op in &cmd.operands {
         match op {
             DeclOperand::Word(wid) => {
-                let fields = expand_word_fields(ctx, unit, *wid)?;
+                let fields = expand_word_fields_with_glob(ctx, unit, *wid, decl_glob_mode)?;
                 if is_traced {
                     traced.extend(fields.iter().map(|field| {
                         let mut text = Vec::new();

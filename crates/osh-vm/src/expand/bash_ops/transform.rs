@@ -409,6 +409,9 @@ fn format_bash_assign_decl<W: OsWorld, B: BuiltinDispatcher<W>>(
     }
     out.extend_from_slice(name);
     if matches!(val, ParamVal::Unset) {
+        if attrs.is_empty() {
+            return SmallBytes::empty();
+        }
         return SmallBytes::from(out);
     }
     out.push(b'=');

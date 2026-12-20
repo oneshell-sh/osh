@@ -121,8 +121,16 @@ impl BashParser<'_, '_, '_, '_> {
     #[expect(clippy::type_complexity, reason = "the two fields of a loop statement")]
     fn parse_loop_header(&mut self) -> Result<(Symbol, Option<SmallVec<[WordId; 4]>>), Diagnostic> {
         let token = self.next_tok(false)?;
+        let is_bash_dialect = self.input().view.options.dialect == osh_core::DialectId::Bash;
         let name = match &token.kind {
-            TokenKind::Word(name) if is_valid_ident(name.as_bytes()) => name.as_bytes(),
+            TokenKind::Word(name) if is_valid_ident(name.as_bytes()) && !token.quoted => {
+                name.as_bytes()
+            }
+            TokenKind::Word(name) if is_bash_dialect => self
+                .input()
+                .source()
+                .locate(token.span)
+                .map_or(name.as_bytes(), |(_, raw)| raw),
             _ => return Err(Diagnostic::new(token.span, "expected loop variable name")),
         };
         let var = self.interner.intern(name);
@@ -151,7 +159,7 @@ impl BashParser<'_, '_, '_, '_> {
 
     pub(crate) fn parse_brace_group(&mut self) -> Result<StmtId, Diagnostic> {
         let start = self.next_tok(true)?.span;
-        let body = self.parse_list_until("}")?;
+        let body = with_open_command(self.parse_list_until("}"), "{", start)?;
         let redirs = self.parse_trailing_redirs()?;
         let group = Stmt::Block {
             body,

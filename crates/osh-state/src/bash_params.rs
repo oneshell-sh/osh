@@ -117,11 +117,24 @@ impl ShellState {
         let int = |number: i64| Value::Integer(number);
         if self.policy.dialect == DialectId::Bash {
             self.seed("BASH", Value::Scalar(host.shell.clone()), VarFlags::empty());
-            self.seed("BASH_VERSION", scalar("5.2.0(1)-osh"), VarFlags::empty());
+            self.seed("BASH_VERSION", scalar("5.3.0(1)-osh"), VarFlags::empty());
             let machine = machine_type();
-            let version = ["5", "2", "0", "1", "osh", &machine].map(SmallBytes::from);
+            let version = ["5", "3", "0", "1", "osh", &machine].map(SmallBytes::from);
             let version = Value::DenseArray(version.to_vec());
             self.seed("BASH_VERSINFO", version, VarFlags::READONLY);
+            let bashopts = self
+                .list_bash_shopts()
+                .into_iter()
+                .filter_map(|(name, on)| on.then_some(name))
+                .collect::<Vec<_>>()
+                .join(":");
+            let shellopts = self
+                .list_bash_options()
+                .filter_map(|(name, on)| on.then_some(name))
+                .collect::<Vec<_>>()
+                .join(":");
+            self.seed("BASHOPTS", scalar(&bashopts), VarFlags::READONLY);
+            self.seed("SHELLOPTS", scalar(&shellopts), VarFlags::READONLY);
         }
         self.seed("IFS", scalar(" \t\n"), VarFlags::empty());
         self.seed("OPTIND", int(1), VarFlags::INTEGER);

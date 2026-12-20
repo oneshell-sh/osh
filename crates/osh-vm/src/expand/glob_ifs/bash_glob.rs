@@ -6,9 +6,51 @@ use osh_pattern::{
     escape_pattern_bytes,
 };
 use osh_state::ShellState;
+use osh_sys::OsWorld;
 
 use super::{Segment, concat_segments_literal, field_pattern, has_glob_meta};
 use crate::error::VmError;
+use crate::traits::BuiltinDispatcher;
+use crate::vm::ExecCtx;
+
+pub(super) fn expand_bash_dirstack_tilde<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &ExecCtx<'_, W, B>,
+    raw: &[u8],
+) -> Option<SmallBytes> {
+    let (negative, digits) = match raw {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, raw),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let idx: usize = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    let stack = &ctx.state.dir_stack;
+    let total = 1 + stack.len();
+    if idx >= total {
+        return None;
+    }
+    let cur_dir = || {
+        ctx.state
+            .interner
+            .lookup(b"PWD")
+            .and_then(|sym| ctx.state.scopes.get(sym, ctx.state.policy.scope_mode))
+            .and_then(|slot| slot.value.as_ref())
+            .map(|v| v.to_scalar_bytes(b' '))
+            .unwrap_or_else(|| {
+                ctx.world
+                    .getcwd()
+                    .map(|c| SmallBytes::from_slice(c.as_bytes()))
+                    .unwrap_or_else(|_| SmallBytes::from("."))
+            })
+    };
+    let resolved_idx = if negative { total - 1 - idx } else { idx };
+    if resolved_idx == 0 {
+        Some(cur_dir())
+    } else {
+        stack.get(stack.len() - resolved_idx).cloned()
+    }
+}
 
 pub(super) fn finish_nomatch(
     dialect: DialectId,

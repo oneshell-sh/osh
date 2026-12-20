@@ -250,7 +250,12 @@ pub(super) fn print_declarations<W: OsWorld>(
     state: &ShellState,
     world: &mut W,
 ) -> Result<ExitStatus, VmError> {
-    let cells = visible_cells(&state.scopes.frames);
+    let cells = if cmd_name == "local" && state.in_function() {
+        let local = state.scopes.active_local_frame_idx();
+        visible_cells(&state.scopes.frames[local..=local])
+    } else {
+        visible_cells(&state.scopes.frames)
+    };
     let mut status = ExitStatus::SUCCESS;
     for name in names {
         let cell = state
@@ -283,6 +288,15 @@ fn format_declaration(
 ) {
     match cell {
         ScopeCell::Slot(slot) => {
+            if state.policy.dialect == osh_core::DialectId::Bash
+                && matches!(name, b"BASHOPTS" | b"SHELLOPTS")
+            {
+                let live = super::bash_set::live_bash_opt_var_value(state, name);
+                let mut cloned = slot.clone();
+                cloned.value = Some(Value::Scalar(live));
+                format_bash_declare_p_slot(state.bash_quoter(), name, &cloned, posix_cmd, out);
+                return;
+            }
             format_bash_declare_p_slot(state.bash_quoter(), name, slot, posix_cmd, out)
         }
         ScopeCell::Nameref {

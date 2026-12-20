@@ -158,11 +158,30 @@ fn decode(
                 let start = i;
                 let code = read_hex_digits(raw, &mut i, max_d);
                 if !zsh {
-                    if i > start {
-                        encode_u32_utf8(code, &mut out);
-                    } else {
+                    if i == start {
                         out.extend_from_slice(&[b'\\', esc]);
                         i = start;
+                        continue;
+                    }
+                    if code <= 0x7f {
+                        out.push(code as u8);
+                    } else if let Some(ch) = char::from_u32(code) {
+                        if !truncated_nul {
+                            if stop_at_nul && let Some(nul) = out.iter().position(|&c| c == 0) {
+                                out.truncate(nul);
+                                truncated_nul = true;
+                            } else {
+                                if !out.is_empty() {
+                                    segs.push(AnsiCSegment::Bytes(SmallBytes::from(
+                                        std::mem::take(&mut out),
+                                    )));
+                                }
+                                segs.push(AnsiCSegment::Unicode(ch));
+                                deferred = true;
+                            }
+                        }
+                    } else {
+                        encode_u32_utf8(code, &mut out);
                     }
                     continue;
                 }

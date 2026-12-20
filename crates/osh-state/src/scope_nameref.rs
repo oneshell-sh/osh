@@ -5,7 +5,8 @@ use rustc_hash::FxHashMap;
 
 use crate::number_format::format_exported_slot;
 use crate::scope::{
-    GLOBAL_FRAME_IDX, LookupHit, MAX_NAMEREF_HOPS, ScopeCell, ScopeStack, StateError, VarSlot,
+    GLOBAL_FRAME_IDX, LookupHit, MAX_NAMEREF_HOPS, ScopeCell, ScopeKind, ScopeStack, StateError,
+    VarSlot,
 };
 use crate::value::VarFlags;
 
@@ -352,6 +353,37 @@ impl ScopeStack {
                 map.remove(&resolved);
             }
             self.frames[frame].slots[slot] = ScopeCell::UnsetShadow;
+        } else if reveal_outer
+            && frame == active_local
+            && frame > GLOBAL_FRAME_IDX
+            && matches!(
+                &self.frames[frame].slots[slot],
+                ScopeCell::Slot(vs) if vs.flags.contains(VarFlags::LOCAL)
+            )
+        {
+            let keep_tempenv_export = matches!(
+                &self.frames[frame].slots[slot],
+                ScopeCell::Slot(vs) if vs.value.is_some()
+            ) && self.frames[..frame]
+                .iter()
+                .rev()
+                .take_while(|f| matches!(f.kind, ScopeKind::TempEnv))
+                .any(|f| {
+                    f.find_slot(resolved).is_some_and(|ti| {
+                        matches!(
+                            &f.slots[ti],
+                            ScopeCell::Slot(ts) if ts.flags.contains(VarFlags::EXPORT)
+                        )
+                    })
+                });
+            if let ScopeCell::Slot(ref mut var_slot) = self.frames[frame].slots[slot] {
+                var_slot.value = None;
+                var_slot.flags = if keep_tempenv_export {
+                    VarFlags::LOCAL | VarFlags::EXPORT
+                } else {
+                    VarFlags::LOCAL
+                };
+            }
         } else {
             self.clear_unset_cell(frame, slot);
         }
@@ -553,5 +585,48 @@ impl ScopeStack {
             }
         }
         out
+    }
+
+    pub(crate) fn append_exported_bash_funcs(
+        &self,
+        interner: &Interner,
+        out: &mut Vec<NulFreeBytes>,
+    ) {
+        for (sym, body) in &self.bash_exported_funcs {
+            let Some(name) = interner.try_resolve(*sym) else {
+                continue;
+            };
+            let mut buf = Vec::with_capacity(10 + name.len() + 3 + body.len());
+            buf.extend_from_slice(b"BASH_FUNC_");
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(b"%%=");
+            buf.extend_from_slice(body.as_bytes());
+            if let Some(nul) = buf.iter().position(|&b| b == 0) {
+                buf.truncate(nul);
+            }
+            if let Ok(entry) = NulFreeBytes::new(buf) {
+                out.push(entry);
+            }
+        }
+    }
+
+    /// Registers or updates an exported Bash function definition (`export -f`).
+    pub fn set_exported_bash_func(&mut self, sym: Symbol, body: SmallBytes) {
+        if let Some(slot) = self.bash_exported_funcs.iter_mut().find(|(s, _)| *s == sym) {
+            slot.1 = body;
+        } else {
+            self.bash_exported_funcs.push((sym, body));
+        }
+        self.mark_export_change(GLOBAL_FRAME_IDX);
+    }
+
+    /// Removes an exported Bash function (`export -nf` / `unset -f`), returning `true` if present.
+    pub fn remove_exported_bash_func(&mut self, sym: Symbol) -> bool {
+        let Some(pos) = self.bash_exported_funcs.iter().position(|(s, _)| *s == sym) else {
+            return false;
+        };
+        self.bash_exported_funcs.remove(pos);
+        self.mark_export_change(GLOBAL_FRAME_IDX);
+        true
     }
 }

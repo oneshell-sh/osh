@@ -330,11 +330,14 @@ pub(crate) fn builtin_compgen<W: OsWorld>(
         }
     }
     if spec.aliases || spec.commands {
-        for &sym in state.aliases.normal.keys() {
-            if let Some(n) = state.interner.try_resolve(sym) {
-                candidates.push(SmallBytes::from_slice(n));
-            }
-        }
+        let mut aliases: Vec<SmallBytes> = state
+            .aliases
+            .normal
+            .keys()
+            .filter_map(|&sym| state.interner.try_resolve(sym).map(SmallBytes::from_slice))
+            .collect();
+        aliases.sort_unstable();
+        candidates.extend(aliases);
     }
     if spec.functions || spec.commands {
         for (&sym, _) in state.functions.iter() {
@@ -458,4 +461,26 @@ fn collect_fs_candidates<W: OsWorld>(
         }
         out.push(SmallBytes::from(full));
     }
+}
+
+/// Bash `bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [keyseq:readline-function | readline-command]`
+pub(crate) fn builtin_bind<W: OsWorld>(
+    args: &[SmallBytes],
+    state: &mut ShellState,
+    world: &mut W,
+    _host: &mut dyn EvalHost<W>,
+) -> Result<ExitStatus, VmError> {
+    let mut fp = FlagParser::new(args);
+    while let Some((_, c)) = fp.next_flag() {
+        match c {
+            b'l' | b'p' | b's' | b'v' | b'P' | b'S' | b'V' | b'X' => {}
+            b'm' | b'f' | b'q' | b'u' | b'r' | b'x' => {
+                if let Err(st) = fp.take_arg_or_err(state, world, "bind", c) {
+                    return Ok(st);
+                }
+            }
+            _ => return Ok(fp.bad_option(state, world, "bind", c)),
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
 }

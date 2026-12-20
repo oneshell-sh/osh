@@ -11,7 +11,7 @@ use osh_sys::{FdAction, OsWorld, SignalSet, SpawnSpec};
 use crate::arith::builtin_may_mutate_export_flags;
 use crate::error::VmError;
 use crate::expand::expand_command_argv_into;
-use crate::redir::{SavedFdFrame, apply_redirs};
+use crate::redir::{SavedFdFrame, apply_redirs_unrestored};
 use crate::traits::BuiltinDispatcher;
 use crate::vm::ExecCtx;
 use crate::vm::assign::apply_assignments;
@@ -190,6 +190,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
         if apply_assignments(ctx, unit, &cmd.assigns, false)? == AssignOutcome::AbortCommand {
             ctx.state.last_status = ExitStatus::FAILURE;
+            if ctx.state.policy.dialect == DialectId::Bash {
+                return Err(VmError::Aborted(ExitStatus::FAILURE));
+            }
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
         crate::vm::xtrace::end_assigns(ctx, &cmd.assigns);
@@ -237,7 +240,8 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     };
     if let Err(err) = expand_res {
         recycle_argv(ctx.vm, argv);
-        return Err(err);
+        return crate::vm::diag::handle_bash_argv_expand_err(ctx.state, ctx.world, err)
+            .map(SimpleOutcome::Done);
     }
     if !login_dash && dash_active && argv.first().map(SmallBytes::as_bytes) == Some(b"-") {
         login_dash = true;
@@ -249,20 +253,19 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         recycle_argv(ctx.vm, argv);
         ctx.vm.pipe_multio_in = stage_pipe_in;
         ctx.vm.pipe_multio_out = stage_pipe_out;
-        let saved = match apply_redirs(ctx, unit, &cmd.redirs) {
+        let saved = match apply_redirs_unrestored(ctx, unit, &cmd.redirs) {
             Ok(s) => s,
-            Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-                return Err(err);
-            }
-            Err(err) => {
-                crate::vm::diag::write_redir_error(
+            Err(boxed) => {
+                let (err, partial) = *boxed;
+                crate::vm::diag::finish_redir_err(
                     ctx.vm,
                     ctx.state,
                     ctx.world,
                     unit,
                     &cmd.redirs,
-                    &err,
-                );
+                    err,
+                    partial,
+                )?;
                 ctx.state.last_status = ExitStatus::FAILURE;
                 return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
             }
@@ -288,6 +291,9 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         restore_res?;
         if outcome == AssignOutcome::AbortCommand {
             ctx.state.last_status = ExitStatus::FAILURE;
+            if ctx.state.policy.dialect == DialectId::Bash {
+                return Err(VmError::Aborted(ExitStatus::FAILURE));
+            }
             return Ok(SimpleOutcome::Done(ExitStatus::FAILURE));
         }
         if !ctx.vm.cmd_subst_ran {
@@ -385,22 +391,21 @@ fn exec_simple_cmd_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
     let saved_redirs = if cmd.redirs.is_empty() && !stage_pipe_in && !stage_pipe_out {
         SavedFdFrame::default()
     } else {
-        match apply_redirs(ctx, unit, &cmd.redirs) {
+        match apply_redirs_unrestored(ctx, unit, &cmd.redirs) {
             Ok(s) => s,
-            Err(err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_))) => {
-                pop_temp_env(ctx, has_env);
-                return Err(err);
-            }
-            Err(err) => {
-                pop_temp_env(ctx, has_env);
-                crate::vm::diag::write_redir_error(
+            Err(boxed) => {
+                let (err, partial) = *boxed;
+                let res = crate::vm::diag::finish_redir_err(
                     ctx.vm,
                     ctx.state,
                     ctx.world,
                     unit,
                     &cmd.redirs,
-                    &err,
+                    err,
+                    partial,
                 );
+                pop_temp_env(ctx, has_env);
+                res?;
                 ctx.state.last_status = ExitStatus::FAILURE;
                 if is_posix_special
                     && !ctx.state.interactive

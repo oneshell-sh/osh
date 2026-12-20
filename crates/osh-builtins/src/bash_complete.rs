@@ -1,7 +1,13 @@
 //! Bash programmable completion builtins: `complete` and `compopt`.
 
+use std::cmp::Reverse;
+
 use osh_core::{ExitStatus, Fd, SmallBytes};
+use osh_state::bash_hash::{effective_buckets, hash_string};
 use osh_state::{BashCompletionSpec, BashCompletions, ShellState, is_valid_compopt};
+
+/// Bucket count used by GNU Bash `pcomplete.c::prog_completes`.
+const PROGCOMP_HASH_BUCKETS: usize = 512;
 use osh_sys::OsWorld;
 use osh_vm::{EvalHost, VmError};
 
@@ -154,7 +160,7 @@ pub(crate) fn builtin_complete<W: OsWorld>(
             table.initial_spec = Some(spec.clone());
         }
         for name in names {
-            table.commands.insert(name.clone(), spec.clone());
+            table.insert(name.clone(), spec.clone());
         }
         return Ok(ExitStatus::SUCCESS);
     }
@@ -306,7 +312,16 @@ fn remove_specs<W: OsWorld>(
 fn print_all_specs<W: OsWorld>(state: &ShellState, world: &mut W) -> Result<ExitStatus, VmError> {
     let table = &state.completion.bash;
     let mut out = Vec::new();
-    for (name, spec) in &table.commands {
+    let mut ordered: Vec<(&SmallBytes, &BashCompletionSpec)> = table.commands.iter().collect();
+    if ordered.len() > 1 {
+        let mask = (effective_buckets(PROGCOMP_HASH_BUCKETS, ordered.len()) - 1) as u32;
+        ordered.sort_unstable_by_key(|(name, _)| {
+            let bucket = hash_string(name.as_bytes()) & mask;
+            let seq = table.insert_order.get(*name).copied().unwrap_or(0);
+            (bucket, Reverse(seq))
+        });
+    }
+    for (name, spec) in ordered {
         format_spec(&mut out, spec, Some(name.as_bytes()), None);
     }
     if let Some(ref spec) = table.default_spec {
@@ -393,11 +408,9 @@ fn format_spec(
         out.extend_from_slice(b" -o ");
         out.extend_from_slice(opt.as_bytes());
     }
-    if !spec.flags.is_empty() {
+    for &f in &spec.flags {
         out.extend_from_slice(b" -");
-        for &f in &spec.flags {
-            out.push(f);
-        }
+        out.push(f);
     }
     for action in &spec.actions {
         out.extend_from_slice(b" -A ");

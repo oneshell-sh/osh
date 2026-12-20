@@ -30,7 +30,7 @@ pub(crate) fn run_test<W: OsWorld>(
     };
     let words: Vec<&[u8]> = args.iter().map(SmallBytes::as_bytes).collect();
     let result = parse_test(&words, TestToken::of)
-        .map_err(|err| TestError::Usage(describe_parse_error(err)))
+        .map_err(|err| TestError::Usage(describe_parse_error(err, &words, state.policy.dialect)))
         .and_then(|expr| eval(&expr, state, world, host));
     match result {
         Ok(true) => Ok(ExitStatus::SUCCESS),
@@ -49,10 +49,22 @@ enum TestError {
     Vm(VmError),
 }
 
-fn describe_parse_error(err: TestParseError<&[u8]>) -> String {
+fn describe_parse_error(err: TestParseError<&[u8]>, words: &[&[u8]], dialect: DialectId) -> String {
     match err {
         TestParseError::UnknownUnary(op) => {
             format!("unknown unary operator: {}", String::from_utf8_lossy(op))
+        }
+        TestParseError::TooManyArguments
+            if dialect == DialectId::Bash
+                && words.len() == 3
+                && TestToken::of(words[0]) != TestToken::Not
+                && !(TestToken::of(words[0]) == TestToken::Open
+                    && TestToken::of(words[2]) == TestToken::Close) =>
+        {
+            format!(
+                "{}: binary operator expected",
+                String::from_utf8_lossy(words[1])
+            )
         }
         TestParseError::TooManyArguments | TestParseError::Dynamic => {
             "too many arguments".to_owned()

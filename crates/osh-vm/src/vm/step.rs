@@ -19,7 +19,6 @@ use crate::bytecode::{BytecodeChunk, Op};
 use crate::cond::eval_cond_status;
 use crate::error::{ControlFlow, VmError};
 use crate::expand::{expand_word_fields, expand_word_pattern, expand_word_scalar};
-use crate::redir::apply_redirs;
 use crate::traits::{BuiltinDispatcher, EvalHost};
 use crate::vm::debug_trap::announce_children;
 use crate::vm::diag::write_diag_stderr;
@@ -67,22 +66,18 @@ impl ShellVm {
                     self.push_proc_sub_scope_for_redirs(state, unit, redirs);
                     let res = {
                         let mut ctx = ExecCtx::new(state, world, builtins, host, self);
-                        apply_redirs(&mut ctx, unit, redirs)
+                        crate::redir::apply_redirs_unrestored(&mut ctx, unit, redirs)
                     };
                     let (psubs, temps) = self.pop_proc_sub_scope(state);
                     let mut saved = match res {
                         Ok(s) => s,
-                        Err(
-                            err @ (VmError::Exit(_) | VmError::Aborted(_) | VmError::Control(_)),
-                        ) => {
-                            self.cleanup_proc_subs(state, world, (psubs, temps));
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            self.cleanup_proc_subs(state, world, (psubs, temps));
-                            crate::vm::diag::write_redir_error(
-                                self, state, world, unit, redirs, &err,
+                        Err(boxed) => {
+                            let (err, partial) = *boxed;
+                            let ferr = crate::vm::diag::finish_redir_err(
+                                self, state, world, unit, redirs, err, partial,
                             );
+                            self.cleanup_proc_subs(state, world, (psubs, temps));
+                            ferr?;
                             state.last_status = ExitStatus::FAILURE;
                             frames.last_mut().expect("active frame").pc = fail_target as usize;
                             return check_err_action(state, world, host);
@@ -400,6 +395,7 @@ impl ShellVm {
                     Ok(ControlFlow::Normal)
                 }
                 Op::ForInInit { stmt, .. } => {
+                    special::validate_bash_loop_ident(state, world, unit, stmt)?;
                     let (items_opt, empty_body, is_select) = match unit.stmt(stmt).map(|(s, _)| s) {
                         Some(Stmt::Loop(LoopStmt::ForIn { items, body, .. })) => (
                             items.clone(),

@@ -86,14 +86,13 @@ fn format_param_literal<W: OsWorld, B: BuiltinDispatcher<W>>(
     SmallBytes::from(out)
 }
 
-/// Evaluates `ArithExpr::Dynamic(word_id)` in Bash dialect, preserving associative-array
-/// subscripts with arbitrary characters (`]`, `[`, `'`, `,`, `$(...)`) and guarding indexed
-/// subscripts from command-substitution re-execution.
-pub(super) fn eval_bash_arith_dynamic<W: OsWorld, B: BuiltinDispatcher<W>>(
+/// Expands `word_id` in Bash arithmetic context and returns `(display_text, eval_result)` in a
+/// single pass without leaking temporary `bash_arith_keys` placeholders.
+pub(super) fn expand_and_eval_bash_arith_word<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     word_id: WordId,
-) -> Result<ArithVal, VmError> {
+) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
     let Some((word, _)) = unit.word(word_id) else {
         return Err(VmError::Runtime(format!("invalid word handle {word_id}")));
     };
@@ -102,17 +101,29 @@ pub(super) fn eval_bash_arith_dynamic<W: OsWorld, B: BuiltinDispatcher<W>>(
     flatten_parts(&word.parts, &mut flat);
 
     let key_base = ctx.state.scopes.bash_arith_keys.len();
-    let res = expand_and_eval_inner(ctx, unit, &flat, key_base);
+    let res = expand_and_eval_inner_with_display(ctx, unit, &flat, key_base);
     ctx.state.scopes.bash_arith_keys.truncate(key_base);
     res
 }
 
-fn expand_and_eval_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
+/// Evaluates `ArithExpr::Dynamic(word_id)` in Bash dialect, preserving associative-array
+/// subscripts with arbitrary characters (`]`, `[`, `'`, `,`, `$(...)`) and guarding indexed
+/// subscripts from command-substitution re-execution.
+pub(super) fn eval_bash_arith_dynamic<W: OsWorld, B: BuiltinDispatcher<W>>(
+    ctx: &mut ExecCtx<'_, W, B>,
+    unit: &HirUnit,
+    word_id: WordId,
+) -> Result<ArithVal, VmError> {
+    let (_, eval_res) = expand_and_eval_bash_arith_word(ctx, unit, word_id)?;
+    eval_res
+}
+
+fn expand_and_eval_inner_with_display<W: OsWorld, B: BuiltinDispatcher<W>>(
     ctx: &mut ExecCtx<'_, W, B>,
     unit: &HirUnit,
     flat: &[FlatPart<'_>],
-    _key_base: usize,
-) -> Result<ArithVal, VmError> {
+    key_base: usize,
+) -> Result<(SmallBytes, Result<ArithVal, VmError>), VmError> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     let mut byte_off = 0usize;
@@ -218,6 +229,22 @@ fn expand_and_eval_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         }
     }
 
+    let display = if ctx.state.scopes.bash_arith_keys.len() > key_base {
+        let mut s = String::from_utf8_lossy(&out).into_owned();
+        for (offset, key) in ctx.state.scopes.bash_arith_keys[key_base..]
+            .iter()
+            .enumerate()
+        {
+            let pat = format!("__oshk_{}", key_base + offset);
+            if s.contains(&pat) {
+                s = s.replace(&pat, &String::from_utf8_lossy(key.as_bytes()));
+            }
+        }
+        SmallBytes::from(s.into_bytes())
+    } else {
+        SmallBytes::from(out.as_slice())
+    };
+
     // Check for empty subscript `ident[]` (from `(( a[]=24 ))` vs `(( y[$none] ))`).
     if let Some((empty_ref, is_assign)) = find_empty_subscript_ref(&out) {
         let msg = if is_assign {
@@ -225,13 +252,14 @@ fn expand_and_eval_inner<W: OsWorld, B: BuiltinDispatcher<W>>(
         } else {
             format!("{empty_ref}: bad array subscript")
         };
-        return Err(VmError::Arith(msg));
+        return Ok((display, Err(VmError::Arith(msg))));
     }
-    if expanded_had_bracket {
+    let eval_res = if expanded_had_bracket {
         str_eval::eval_arith_str_strict(ctx, &out, 0)
     } else {
         str_eval::eval_arith_str_strict_preprocessed(ctx, &out, 0)
-    }
+    };
+    Ok((display, eval_res))
 }
 
 fn trailing_ident(buf: &[u8]) -> Option<&[u8]> {

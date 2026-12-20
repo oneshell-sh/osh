@@ -113,8 +113,9 @@ pub(crate) fn expand_brace<W: OsWorld, B: BuiltinDispatcher<W>>(
             expand_char_seq(*start, *end, *step, reverse_neg, &mut items)?;
         }
         BraceExpr::Ccl(word_id) => {
+            let bash_mode = !reverse_neg;
             let expanded = expand_word_scalar(ctx, unit, *word_id)?;
-            if let Some(seq) = try_parse_dynamic_brace_seq(expanded.as_bytes()) {
+            if let Some(seq) = try_parse_dynamic_brace_seq(expanded.as_bytes(), bash_mode) {
                 match seq {
                     BraceExpr::IntSeq {
                         start,
@@ -263,6 +264,9 @@ pub(super) fn expand_char_seq(
         .into_iter()
         .filter_map(|code| u32::try_from(code).ok().and_then(char::from_u32));
     items.extend(chars.map(|ch| {
+        if !reverse_neg && ch == '\\' {
+            return item(SmallBytes::empty(), false);
+        }
         let text = if ch.is_ascii_control() {
             format_zsh_nicebyte(ch as u8, false)
         } else {
@@ -273,7 +277,7 @@ pub(super) fn expand_char_seq(
     Ok(())
 }
 
-pub(super) fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
+pub(super) fn try_parse_dynamic_brace_seq(raw: &[u8], bash_mode: bool) -> Option<BraceExpr> {
     let text = std::str::from_utf8(raw).ok()?;
     let parts: Vec<&str> = text.split("..").collect();
     if parts.len() != 2 && parts.len() != 3 {
@@ -302,8 +306,11 @@ pub(super) fn try_parse_dynamic_brace_seq(raw: &[u8]) -> Option<BraceExpr> {
     let mut c0 = parts[0].chars();
     let mut c1 = parts[1].chars();
     if let (Some(a), None, Some(b), None) = (c0.next(), c0.next(), c1.next(), c1.next())
-        && a.is_ascii()
-        && b.is_ascii()
+        && if bash_mode {
+            a.is_ascii_alphabetic() && b.is_ascii_alphabetic()
+        } else {
+            a.is_ascii() && b.is_ascii()
+        }
     {
         return Some(BraceExpr::CharSeq {
             start: a,
